@@ -259,7 +259,7 @@ impl AppState {
             if plain_text_only {
                 if let Some(plain) = rec.plain_text_preview() {
                     let tag = rec.id.to_string();
-                    let _ = mac_write_text_plain(&plain, None, None, &tag);
+                    let _ = mac_write_text_plain(&tag, Some(&plain), None, None);
                 }
             } else {
                 let _ = tauri::async_runtime::block_on(async move {
