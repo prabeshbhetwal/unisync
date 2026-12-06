@@ -25,6 +25,14 @@ use unisync_platform_windows::{
     set_autostart as platform_set_autostart, simulate_paste_ctrl_v, WindowsClipboardService,
 };
 
+#[cfg(target_os = "macos")]
+use unisync_platform_macos::{
+    get_cursor_screen_pos as mac_cursor_pos, make_window_non_activating as mac_make_non_activating,
+    recognize_text_from_image_bytes as mac_vision_ocr, set_autostart as mac_set_autostart,
+    simulate_paste_cmd_v, write_record_to_pasteboard as mac_write_record,
+    write_text_with_origin as mac_write_text_plain, MacosClipboardService,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PickerLayout {
@@ -151,6 +159,8 @@ struct AppState {
     discovered: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
     #[cfg(windows)]
     clipboard: Mutex<Option<WindowsClipboardService>>,
+    #[cfg(target_os = "macos")]
+    _mac_clipboard: Mutex<Option<MacosClipboardService>>,
 }
 
 impl AppState {
@@ -243,7 +253,21 @@ impl AppState {
                 svc.write_record(rec, plain_text_only);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let eng = self.engine.clone();
+            if plain_text_only {
+                if let Some(plain) = rec.plain_text_preview() {
+                    let tag = rec.id.to_string();
+                    let _ = mac_write_text_plain(&plain, None, None, &tag);
+                }
+            } else {
+                let _ = tauri::async_runtime::block_on(async move {
+                    mac_write_record(&eng, &rec).await
+                });
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (rec, plain_text_only);
         }
@@ -266,6 +290,13 @@ fn position_and_show_picker(app: &AppHandle, layout: &PickerLayout) {
                 let y = (cy - 24).max(12);
                 let _ = win.set_position(PhysicalPosition::new(x, y));
             }
+            #[cfg(target_os = "macos")]
+            {
+                let (cx, cy) = mac_cursor_pos();
+                let x = ((cx as i32) - (width as i32 / 2)).max(12);
+                let y = ((cy as i32) - 24).max(32);
+                let _ = win.set_position(tauri::LogicalPosition::new(x as f64, y as f64));
+            }
         }
         PickerLayout::BottomStrip => {
             if let Ok(Some(monitor)) = win.current_monitor() {
@@ -284,6 +315,12 @@ fn position_and_show_picker(app: &AppHandle, layout: &PickerLayout) {
     #[cfg(windows)]
     if let Ok(hwnd) = win.hwnd() {
         let _ = make_hwnd_non_activating(hwnd.0 as isize);
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        unsafe {
+            let _ = mac_make_non_activating(ns_win);
+        }
     }
 
     let _ = win.show();
@@ -428,6 +465,10 @@ async fn paste_item(
         {
             let _ = simulate_paste_ctrl_v();
         }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = simulate_paste_cmd_v();
+        }
     }
     Ok(())
 }
@@ -545,7 +586,12 @@ async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<Str
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let text = tokio::task::spawn_blocking(move || mac_vision_ocr(&bytes))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let text = {
         let _ = bytes;
         return Err("OCR adapter not wired for this OS yet".into());
@@ -694,6 +740,11 @@ fn set_autostart(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<(), S
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         platform_set_autostart(enabled, &exe).map_err(|e| e.to_string())?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        mac_set_autostart(enabled, &exe).map_err(|e| e.to_string())?;
+    }
     state.prefs.write().expect("prefs").autostart = enabled;
     state.save_prefs();
     Ok(())
@@ -814,6 +865,20 @@ pub fn run() {
                 }
             };
 
+            #[cfg(target_os = "macos")]
+            let mac_clipboard_service = {
+                let eng_clone = engine.clone();
+                match tauri::async_runtime::block_on(async move {
+                    MacosClipboardService::start(eng_clone)
+                }) {
+                    Ok(svc) => Some(svc),
+                    Err(e) => {
+                        warn!("MacosClipboardService failed to start: {e}");
+                        None
+                    }
+                }
+            };
+
             let app_state = Arc::new(AppState {
                 engine: engine.clone(),
                 data_dir: data_dir.clone(),
@@ -822,6 +887,8 @@ pub fn run() {
                 discovered: RwLock::new(HashMap::new()),
                 #[cfg(windows)]
                 clipboard: Mutex::new(clipboard_service),
+                #[cfg(target_os = "macos")]
+                _mac_clipboard: Mutex::new(mac_clipboard_service),
             });
 
             // Subscribe to engine events -> push UI refresh & update live peer badges

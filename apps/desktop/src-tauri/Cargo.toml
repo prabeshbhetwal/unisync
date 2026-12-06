@@ -30,3 +30,6 @@ directories = "6.0"
 
 [target.'cfg(windows)'.dependencies]
 unisync-platform-windows = { path = "../../../crates/unisync-platform-windows" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unisync-platform-macos = { path = "../../../crates/unisync-platform-macos" }

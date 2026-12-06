@@ -5,6 +5,8 @@ members = [
     "crates/unisync-protocol",
     "crates/unisync-core",
     "crates/unisync-platform-windows",
+    "crates/unisync-platform-macos",
+    "crates/unisync-cli",
     "apps/desktop/src-tauri",
 ]
 
