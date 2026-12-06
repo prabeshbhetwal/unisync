@@ -1,0 +1,4490 @@
+[
+ {
+  "sha256": "d31107e8b5484692e25c1cf4a2dc89e0112435ef1a2dbb8669cda8621385d97c",
+  "bytes": 178476,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/HikariCP-7.1.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/HikariCP-7.1.0.jar"
+   ]
+  ],
+  "members": 98,
+  "files": 84,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.zaxxer.hikari",
+    "Bundle-Version": "7.1.0"
+   },
+   "maven_versions": [
+    "7.1.0"
+   ],
+   "filename_version_or_classifier": "7.1.0"
+  }
+ },
+ {
+  "sha256": "9a8292fe617d6db456c5bdca579bcee1310eb0c3b0182d79800431fc064a7df9",
+  "bytes": 422476,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/animation-core-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/animation-core-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 199,
+  "files": 187,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "06edfaaa45adbf9b035b5b03725529744aa05f25004b6b68edf41fb3dbb7f6fd",
+  "bytes": 518703,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/animation-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/animation-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 187,
+  "files": 177,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "921529e7cdf962fa5e65fe1557ce626f2501bc51444e581dc9523f9bbc1497a3",
+  "bytes": 68557,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/annotation-jvm-1.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/annotation-jvm-1.11.0.jar"
+   ]
+  ],
+  "members": 88,
+  "files": 81,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.11.0"
+  }
+ },
+ {
+  "sha256": "0af584f5dac90e6ab9a943412aa612272bcc9ec8468c5cedcb9f89e8f2b8a65d",
+  "bytes": 34267,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/annotations-23.0.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/annotations-23.0.0.jar"
+   ]
+  ],
+  "members": 68,
+  "files": 59,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "23.0.0"
+  }
+ },
+ {
+  "sha256": "181d2f60f165592e82ce5168ab46066e3c4c5b7d648252116c8e36b7691aa90f",
+  "bytes": 9609315,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/app-desktop-2.3.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/app-desktop-2.3.2.jar"
+   ]
+  ],
+  "members": 3272,
+  "files": 3183,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.3.2"
+  }
+ },
+ {
+  "sha256": "d02c1d8aadf24ac2ae7ef2bcf4ddd6f2004594e9927d11706001980b2bb2ce68",
+  "bytes": 65956,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/atomicfu-jvm-0.33.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/atomicfu-jvm-0.33.0.jar"
+   ]
+  ],
+  "members": 55,
+  "files": 49,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "atomicfu",
+    "Implementation-Version": "0.33.0"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.33.0"
+  }
+ },
+ {
+  "sha256": "6a327e5b762dd9fd88180517ec40a4587b79c3979c60e741bb5817dbef5325d6",
+  "bytes": 1136313,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/caffeine-3.3.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/caffeine-3.3.1.jar"
+   ]
+  ],
+  "members": 811,
+  "files": 804,
+  "version_evidence": {
+   "manifest": {
+    "Bundle-Version": "3.3.1",
+    "Implementation-Title": "A high performance caching library",
+    "Implementation-Version": "3.3.1"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.3.1"
+  }
+ },
+ {
+  "sha256": "cc44b1ccea142e552a37f2b3b98885a14d7842b09f57132590568c90843e97ad",
+  "bytes": 38340,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/charset-jvm-0.0.8.jar"
+   ],
+   [
+    "linux",
+    "lib/app/charset-jvm-0.0.8.jar"
+   ]
+  ],
+  "members": 31,
+  "files": 24,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.0.8"
+  }
+ },
+ {
+  "sha256": "3fcadec6bd5e187d87f87a6b04cf6234a38e7a71e7fda49a7960b6e805c3dd9c",
+  "bytes": 147469,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/coil-compose-core-jvm-3.6.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/coil-compose-core-jvm-3.6.3.jar"
+   ]
+  ],
+  "members": 68,
+  "files": 62,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.3"
+  }
+ },
+ {
+  "sha256": "d912b06477a0bd539581de116b577ad356962c8b659c1e5b3c537627fe033a61",
+  "bytes": 15200,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/coil-compose-jvm-3.6.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/coil-compose-jvm-3.6.3.jar"
+   ]
+  ],
+  "members": 12,
+  "files": 7,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.3"
+  }
+ },
+ {
+  "sha256": "45dcde31cbdaa42d51da1db645d15165b869ba213711bf1e63a9246b2041088d",
+  "bytes": 368605,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/coil-core-jvm-3.6.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/coil-core-jvm-3.6.3.jar"
+   ]
+  ],
+  "members": 243,
+  "files": 227,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.3"
+  }
+ },
+ {
+  "sha256": "47757970d154c9faf00f330f988c86484400b8664b95355d0c5bf8dcbe008ebc",
+  "bytes": 6553,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/coil-jvm-3.6.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/coil-jvm-3.6.3.jar"
+   ]
+  ],
+  "members": 8,
+  "files": 6,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.3"
+  }
+ },
+ {
+  "sha256": "470bdb1b2ebac16bbb6015090dfb2f7b9f655bb94eb03ce9787cb53a881a54b2",
+  "bytes": 27849,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/coil-svg-jvm-3.6.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/coil-svg-jvm-3.6.3.jar"
+   ]
+  ],
+  "members": 26,
+  "files": 21,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.3"
+  }
+ },
+ {
+  "sha256": "cca9bbc15eac39222bd8cb54cda52fa342477c96ab16c81083e1358eb1a90f68",
+  "bytes": 926262,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/collection-jvm-1.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/collection-jvm-1.6.0.jar"
+   ]
+  ],
+  "members": 167,
+  "files": 160,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.6.0"
+  }
+ },
+ {
+  "sha256": "253a49af114b498a098f6df7a5fbedfc45b5c8172047bb831f05a9f04235ca4d",
+  "bytes": 83032,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/common-image-3.15.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/common-image-3.15.3.jar"
+   ]
+  ],
+  "members": 59,
+  "files": 52,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.twelvemonkeys.common.image",
+    "Bundle-Version": "3.15.3",
+    "Implementation-Title": "twelvemonkeys-common-image",
+    "Implementation-Version": "3.15.3"
+   },
+   "maven_versions": [
+    "3.15.3"
+   ],
+   "filename_version_or_classifier": "3.15.3"
+  }
+ },
+ {
+  "sha256": "16295abddcb8dfa93ddd42c4c758e1e61a229a3cf05e7591629231052f1a83af",
+  "bytes": 96743,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/common-io-3.15.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/common-io-3.15.3.jar"
+   ]
+  ],
+  "members": 76,
+  "files": 65,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.twelvemonkeys.common.io",
+    "Bundle-Version": "3.15.3",
+    "Implementation-Title": "twelvemonkeys-common-io",
+    "Implementation-Version": "3.15.3"
+   },
+   "maven_versions": [
+    "3.15.3"
+   ],
+   "filename_version_or_classifier": "3.15.3"
+  }
+ },
+ {
+  "sha256": "93ced6df7e9f5eba3655e0d04451c8e56e500c3decde703e149f80a38f8776b0",
+  "bytes": 128408,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/common-lang-3.15.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/common-lang-3.15.3.jar"
+   ]
+  ],
+  "members": 115,
+  "files": 104,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.twelvemonkeys.common.lang",
+    "Bundle-Version": "3.15.3",
+    "Implementation-Title": "twelvemonkeys-common-lang",
+    "Implementation-Version": "3.15.3"
+   },
+   "maven_versions": [
+    "3.15.3"
+   ],
+   "filename_version_or_classifier": "3.15.3"
+  }
+ },
+ {
+  "sha256": "92f3fae4b7c2ec9f9b6b44c6d133851e6dd9135e26f291a1a14eb62450ebcad8",
+  "bytes": 311867,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/config-1.4.10.jar"
+   ],
+   [
+    "linux",
+    "lib/app/config-1.4.10.jar"
+   ]
+  ],
+  "members": 189,
+  "files": 184,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "typesafe.config",
+    "Bundle-Version": "1.4.10",
+    "Implementation-Title": "config",
+    "Implementation-Version": "1.4.10",
+    "Specification-Version": "1.4.10"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.4.10"
+  }
+ },
+ {
+  "sha256": "845a42f390c3f7864b440d869bf6c7550eb359b05575fe1c593a0bfe6cc3348a",
+  "bytes": 634124,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/core-3.5.4.jar"
+   ],
+   [
+    "linux",
+    "lib/app/core-3.5.4.jar"
+   ]
+  ],
+  "members": 330,
+  "files": 292,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.google.zxing",
+    "Bundle-Version": "3.5.4"
+   },
+   "maven_versions": [
+    "3.5.4"
+   ],
+   "filename_version_or_classifier": "3.5.4"
+  }
+ },
+ {
+  "sha256": "b18a9759da8e4ae589a19e233d0bcab13bfd130cddd4fd1f51705159b38a3323",
+  "bytes": 12809,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/core-common-2.2.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/core-common-2.2.0.jar"
+   ]
+  ],
+  "members": 16,
+  "files": 10,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.2.0"
+  }
+ },
+ {
+  "sha256": "3568a99de550aef414a0b23a44c0d193a26823466122b1075d9e7d710c4c92b4",
+  "bytes": 598313,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/core-desktop-2.3.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/core-desktop-2.3.2.jar"
+   ]
+  ],
+  "members": 296,
+  "files": 272,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.3.2"
+  }
+ },
+ {
+  "sha256": "37937a4dfe3ee5c42d27e554a9a95decb30e98066c5358e24ed8f75dee2bed36",
+  "bytes": 15016,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-bigint-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-bigint-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 15,
+  "files": 10,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "71fdf65f0e3f296cfd92327e30d8241fdb40943e260fcb0625511fd5b3ee3343",
+  "bytes": 322016,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-core-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-core-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 283,
+  "files": 269,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "e91803495a6e9d344ab83c2aab42924f655128cdd4200c2e8d8857d065307e6c",
+  "bytes": 105309,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-provider-base-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-provider-base-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 69,
+  "files": 60,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "8cf8358e77bd17d9d3b36c428cb57916ddf429ec8881ddbc28570ed68dd6dac9",
+  "bytes": 352373,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-provider-jdk-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-provider-jdk-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 207,
+  "files": 196,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "39415b26e3fa3e2235464ba14e4ec511c1a043a3fb6b2755c94ff1b557d41d18",
+  "bytes": 10245,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-random-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-random-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 14,
+  "files": 9,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "a9fb8c6897358a77e669c44456a95395d2a10e8b63def47c87163501f4186199",
+  "bytes": 54325,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-serialization-asn1-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-serialization-asn1-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 36,
+  "files": 29,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "46efda37884a05cd994161d50ba30ee337825d9c1dc2312f54df2131f768bc02",
+  "bytes": 98455,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-serialization-asn1-modules-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-serialization-asn1-modules-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 67,
+  "files": 60,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "2d36c6d3a0e026c20e8aad81d82673212af20dc46aa7ac983725c5a517cd0388",
+  "bytes": 30325,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/cryptography-serialization-pem-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/cryptography-serialization-pem-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 20,
+  "files": 14,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "6ccc7584234dde139370684fa413cf65f1522ff893028682bd13d8d4baab9640",
+  "bytes": 400487,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/dbus-java-core-5.2.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/dbus-java-core-5.2.2.jar"
+   ]
+  ],
+  "members": 248,
+  "files": 219,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "dbus-java-core",
+    "Implementation-Version": "5.2.2"
+   },
+   "maven_versions": [
+    "5.2.2"
+   ],
+   "filename_version_or_classifier": "5.2.2"
+  }
+ },
+ {
+  "sha256": "3ca17db9ab038d44d9c82a043829cf91a40bee41ce5c9e21f1e7c2e3abba5f51",
+  "bytes": 9261,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/dbus-java-transport-native-unixsocket-5.2.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/dbus-java-transport-native-unixsocket-5.2.2.jar"
+   ]
+  ],
+  "members": 19,
+  "files": 9,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "dbus-java-transport-native-unixsocket",
+    "Implementation-Version": "5.2.2"
+   },
+   "maven_versions": [
+    "5.2.2"
+   ],
+   "filename_version_or_classifier": "5.2.2"
+  }
+ },
+ {
+  "sha256": "288be8af5e5b2a67c19a3c05dc133c7f339109549c01f995888467e2a756e3a4",
+  "bytes": 10336,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/desktop-jvm-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/desktop-jvm-1.13.0.jar"
+   ]
+  ],
+  "members": 13,
+  "files": 4,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "fadd2ceab29bd131c5ab522d54a55ce600f7f4a991506cab7550b5ec0a2332fc",
+  "bytes": 23244,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/error_prone_annotations-2.50.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/error_prone_annotations-2.50.0.jar"
+   ]
+  ],
+  "members": 49,
+  "files": 33,
+  "version_evidence": {
+   "manifest": {
+    "Bundle-Version": "2.50.0"
+   },
+   "maven_versions": [
+    "2.50.0"
+   ],
+   "filename_version_or_classifier": "2.50.0"
+  }
+ },
+ {
+  "sha256": "04fa1ddfbde0f24de0a6fa3f834b11c719bde8426656c73c14b349ddc26f051d",
+  "bytes": 164525,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/filekit-core-jvm.jar"
+   ],
+   [
+    "linux",
+    "lib/app/filekit-core-jvm.jar"
+   ]
+  ],
+  "members": 96,
+  "files": 88,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": null
+  }
+ },
+ {
+  "sha256": "5d9ca0c342be54641e75a0efb4aad143973d0326c7c5ee1ce55b0c4f24e67b57",
+  "bytes": 350822,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/filekit-dialogs-jvm.jar"
+   ],
+   [
+    "linux",
+    "lib/app/filekit-dialogs-jvm.jar"
+   ]
+  ],
+  "members": 213,
+  "files": 197,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": null
+  }
+ },
+ {
+  "sha256": "b8cec5c90bbe753eab710ce9fb53a41da4aada74169828e1bbe0f5c4e56950dc",
+  "bytes": 5373448,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/foundation-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/foundation-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 2294,
+  "files": 2247,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "6308b25f7f4b12dbe511bd7435a6a4e7d85298e4ce4cb5e09fc90ca3cd948780",
+  "bytes": 712969,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/foundation-layout-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/foundation-layout-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 328,
+  "files": 317,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "8d04d7e02b260ff9e1e460b58f571f14171c1e8ee84d297c1484cf1205b5e4b2",
+  "bytes": 135193,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/graphics-shapes-desktop-1.1.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/graphics-shapes-desktop-1.1.0.jar"
+   ]
+  ],
+  "members": 63,
+  "files": 56,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.1.0"
+  }
+ },
+ {
+  "sha256": "88471ab0a04e0f0412bf6b043f382d8d2369232f4e0231e01c11545090d5114e",
+  "bytes": 1656394,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/icons-font-awesome-brands-cmp-jvm-2.2.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/icons-font-awesome-brands-cmp-jvm-2.2.1.jar"
+   ]
+  ],
+  "members": 468,
+  "files": 460,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.2.1"
+  }
+ },
+ {
+  "sha256": "464d126098f4fb14644465eabd4ece57f060bb3d6f956b957a6f5a1090fcd597",
+  "bytes": 5348,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/icons-font-awesome-cmp-jvm-2.2.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/icons-font-awesome-cmp-jvm-2.2.1.jar"
+   ]
+  ],
+  "members": 13,
+  "files": 6,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.2.1"
+  }
+ },
+ {
+  "sha256": "afb441507cae6cc32fd549bd50e54d3d7e5c4615e7af553807e1b44bab3cf11a",
+  "bytes": 8201,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/icons-material-symbols-cmp-jvm-2.2.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/icons-material-symbols-cmp-jvm-2.2.1.jar"
+   ]
+  ],
+  "members": 16,
+  "files": 9,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.2.1"
+  }
+ },
+ {
+  "sha256": "d2fbd560d27a92868d7285b623f13917493db3f77f8f2a456d938b4a205b337f",
+  "bytes": 13103883,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/icons-material-symbols-rounded-cmp-jvm-2.2.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/icons-material-symbols-rounded-cmp-jvm-2.2.1.jar"
+   ]
+  ],
+  "members": 3942,
+  "files": 3934,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.2.1"
+  }
+ },
+ {
+  "sha256": "22a574ffc714e125397a7019ecbcb1eb6f27bcb8cc6c97ee17cd02bfb75cb690",
+  "bytes": 12858445,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/icons-material-symbols-rounded-filled-cmp-jvm-2.2.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/icons-material-symbols-rounded-filled-cmp-jvm-2.2.1.jar"
+   ]
+  ],
+  "members": 3942,
+  "files": 3934,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.2.1"
+  }
+ },
+ {
+  "sha256": "a2d54e7144007cbb2279fee86dfddb0baf35ca3045c06e3e027a0f1931a39db1",
+  "bytes": 15587071,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/icu4j-79.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/icu4j-79.1.jar"
+   ]
+  ],
+  "members": 5877,
+  "files": 5838,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.ibm.icu",
+    "Bundle-Version": "79.1",
+    "Implementation-Title": "International Components for Unicode for Java",
+    "Implementation-Version": "79.1",
+    "Specification-Version": "79"
+   },
+   "maven_versions": [
+    "79.1"
+   ],
+   "filename_version_or_classifier": "79.1"
+  }
+ },
+ {
+  "sha256": "348925705da410c501cbc7d1cccd5a456c19ee674506f06aa6d90ca0eab54b17",
+  "bytes": 131526,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/imageio-core-3.15.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/imageio-core-3.15.3.jar"
+   ]
+  ],
+  "members": 112,
+  "files": 99,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.twelvemonkeys.imageio.core",
+    "Bundle-Version": "3.15.3",
+    "Implementation-Title": "twelvemonkeys-imageio-core",
+    "Implementation-Version": "3.15.3"
+   },
+   "maven_versions": [
+    "3.15.3"
+   ],
+   "filename_version_or_classifier": "3.15.3"
+  }
+ },
+ {
+  "sha256": "529b559fbb75f6e97a71ee8f24612b2f6d22f04b5f1dcf2364c16686adb65f48",
+  "bytes": 98492,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/imageio-jpeg-3.15.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/imageio-jpeg-3.15.3.jar"
+   ]
+  ],
+  "members": 67,
+  "files": 57,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.twelvemonkeys.imageio.jpeg",
+    "Bundle-Version": "3.15.3",
+    "Implementation-Title": "twelvemonkeys-imageio-jpeg",
+    "Implementation-Version": "3.15.3"
+   },
+   "maven_versions": [
+    "3.15.3"
+   ],
+   "filename_version_or_classifier": "3.15.3"
+  }
+ },
+ {
+  "sha256": "550432176fcd7276759b8286d12a8dd7100524948ec5157a01be3abd043ad1c9",
+  "bytes": 87713,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/imageio-metadata-3.15.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/imageio-metadata-3.15.3.jar"
+   ]
+  ],
+  "members": 73,
+  "files": 59,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "com.twelvemonkeys.imageio.metadata",
+    "Bundle-Version": "3.15.3",
+    "Implementation-Title": "twelvemonkeys-imageio-metadata",
+    "Implementation-Version": "3.15.3"
+   },
+   "maven_versions": [
+    "3.15.3"
+   ],
+   "filename_version_or_classifier": "3.15.3"
+  }
+ },
+ {
+  "sha256": "b3f82d7a63c2637feba9b61f47b38af340be7ff61501218ece975321a228af31",
+  "bytes": 29540,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/io-core-jvm-0.0.8.jar"
+   ],
+   [
+    "linux",
+    "lib/app/io-core-jvm-0.0.8.jar"
+   ]
+  ],
+  "members": 40,
+  "files": 33,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.0.8"
+  }
+ },
+ {
+  "sha256": "cd9cac6c03aa0f406da22314810cdd73c25a986b8570faba5f8d8522bc60765c",
+  "bytes": 10764,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/javacpp-1.5.12-macosx-arm64.jar"
+   ]
+  ],
+  "members": 20,
+  "files": 7,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JavaCPP",
+    "Implementation-Version": "1.5.12",
+    "Specification-Version": "1.5.12",
+    "Bundle-Version": "1.5.12"
+   },
+   "maven_versions": [
+    "1.5.12"
+   ],
+   "filename_version_or_classifier": "1.5.12-macosx-arm64"
+  }
+ },
+ {
+  "sha256": "3f40c58a542492428e86e89db5b6efc69948b04b612ed3cd4a887708feb70254",
+  "bytes": 533280,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/javacpp-1.5.12.jar"
+   ],
+   [
+    "linux",
+    "lib/app/javacpp-1.5.12.jar"
+   ]
+  ],
+  "members": 284,
+  "files": 268,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JavaCPP",
+    "Implementation-Version": "1.5.12",
+    "Specification-Version": "1.5.12",
+    "Bundle-Version": "1.5.12"
+   },
+   "maven_versions": [
+    "1.5.12"
+   ],
+   "filename_version_or_classifier": "1.5.12"
+  }
+ },
+ {
+  "sha256": "ec4f6724507c5897ec75eac0c01c197dd32c39d17df1d89da8fdb29fdba29485",
+  "bytes": 6947,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/javacpp-platform-1.5.12.jar"
+   ],
+   [
+    "linux",
+    "lib/app/javacpp-platform-1.5.12.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 4,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [
+    "1.5.12"
+   ],
+   "filename_version_or_classifier": "1.5.12"
+  }
+ },
+ {
+  "sha256": "d175f3c89e1a2e63453cf0f3ac556f72749736c0c3896238d7a1e40ddc75bfd3",
+  "bytes": 54573,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/jbr-api-1.9.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/jbr-api-1.9.0.jar"
+   ]
+  ],
+  "members": 72,
+  "files": 66,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.9.0"
+  }
+ },
+ {
+  "sha256": "70c0a60a8d61ca9f560422e1e908d7686c73c5ada3fc795ab8c79b594dead708",
+  "bytes": 24860,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/jdbc-driver-2.4.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/jdbc-driver-2.4.1.jar"
+   ]
+  ],
+  "members": 23,
+  "files": 17,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.4.1"
+  }
+ },
+ {
+  "sha256": "8b03d796ded587b8acd5c37e582bc0b31efe12e943c197c19fa6e59ceb963049",
+  "bytes": 228400,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/jmdns-3.6.5.jar"
+   ],
+   [
+    "linux",
+    "lib/app/jmdns-3.6.5.jar"
+   ]
+  ],
+  "members": 138,
+  "files": 126,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JmDNS",
+    "Automatic-Module-Name": "javax.jmdns",
+    "Implementation-Version": "3.6.5",
+    "Bundle-Version": "3.6.5",
+    "Specification-Version": "3.6.5"
+   },
+   "maven_versions": [
+    "3.6.5"
+   ],
+   "filename_version_or_classifier": "3.6.5"
+  }
+ },
+ {
+  "sha256": "53edbdbb1cc10b9d0f7d34ed39ffb8e7391b76962a743867cb7566c7aba713f5",
+  "bytes": 556218,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/jna-5.19.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/jna-5.19.1.jar"
+   ]
+  ],
+  "members": 165,
+  "files": 131,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "com.sun.jna",
+    "Implementation-Version": "5.19.1 (b0)",
+    "Specification-Version": "5",
+    "Bundle-Version": "5.19.1",
+    "Automatic-Module-Name": "com.sun.jna"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "5.19.1"
+  }
+ },
+ {
+  "sha256": "30b4e6dcc7ea4aa7f7b98b458b6f88dc1fb44d49848419b68a2da04059ecae28",
+  "bytes": 1515809,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/jna-platform-5.19.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/jna-platform-5.19.1.jar"
+   ]
+  ],
+  "members": 1381,
+  "files": 1362,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "com.sun.jna",
+    "Implementation-Version": "5.19.1 (b0)",
+    "Specification-Version": "5",
+    "Bundle-Version": "5.19.1",
+    "Automatic-Module-Name": "com.sun.jna.platform"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "5.19.1"
+  }
+ },
+ {
+  "sha256": "abdf9425ac607fbed32cdf6015df8225703ae56a68679e55f91ae7afa9a0473d",
+  "bytes": 167230,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/jnativehook-2.2.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/jnativehook-2.2.2.jar"
+   ]
+  ],
+  "members": 151,
+  "files": 107,
+  "version_evidence": {
+   "manifest": {
+    "Specification-Version": "2.2",
+    "Implementation-Title": "JNativeHook",
+    "Implementation-Version": "2.2.2"
+   },
+   "maven_versions": [
+    "2.2.2"
+   ],
+   "filename_version_or_classifier": "2.2.2"
+  }
+ },
+ {
+  "sha256": "f6843f614bbde94c6274e6e70f01cd3ef57a0862600ee54e7a4ef3540f371f7f",
+  "bytes": 3616,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/jspecify-1.0.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/jspecify-1.0.1.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 6,
+  "version_evidence": {
+   "manifest": {
+    "Bundle-Version": "1.0.1",
+    "Implementation-Version": "1.0.1"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.0.1"
+  }
+ },
+ {
+  "sha256": "f545e96122a4c3bff1089fc880b5d3fb9e04040023442d63175710b2391ac4fb",
+  "bytes": 206946,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kaml-jvm-0.79.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kaml-jvm-0.79.0.jar"
+   ]
+  ],
+  "members": 117,
+  "files": 112,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.79.0"
+  }
+ },
+ {
+  "sha256": "ba1f3e2105ad1e982a263dbb353c6eeeb81f62ce68d20b422a49209d601a27f5",
+  "bytes": 41934,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/koin-compose-jvm-4.2.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/koin-compose-jvm-4.2.2.jar"
+   ]
+  ],
+  "members": 27,
+  "files": 17,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "4.2.2"
+  }
+ },
+ {
+  "sha256": "d13d287590de017daaab82fa149ff4d19b893ed66f223268499931e6a74e7c55",
+  "bytes": 128621,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/koin-compose-viewmodel-jvm-4.2.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/koin-compose-viewmodel-jvm-4.2.2.jar"
+   ]
+  ],
+  "members": 61,
+  "files": 53,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "4.2.2"
+  }
+ },
+ {
+  "sha256": "ed276ed545cf782987ae671f378bceb21555e8afb38ef6b48ca3aef1149d8416",
+  "bytes": 453465,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/koin-core-jvm-4.2.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/koin-core-jvm-4.2.2.jar"
+   ]
+  ],
+  "members": 244,
+  "files": 214,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "4.2.2"
+  }
+ },
+ {
+  "sha256": "bca5134f5512026e7b364b82c930cf5050eef87a25aa88f6ee901b6c1b358d05",
+  "bytes": 146064,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/koin-core-viewmodel-jvm-4.2.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/koin-core-viewmodel-jvm-4.2.2.jar"
+   ]
+  ],
+  "members": 76,
+  "files": 64,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "4.2.2"
+  }
+ },
+ {
+  "sha256": "6d18d18feadc9bd6036bfbd3e130095fbb88df091f7ade7a9a7e3155c413ff0c",
+  "bytes": 113651,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlin-logging-jvm-8.0.6.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlin-logging-jvm-8.0.6.jar"
+   ]
+  ],
+  "members": 81,
+  "files": 68,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "io.github.oshai.kotlinlogging"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "8.0.6"
+  }
+ },
+ {
+  "sha256": "53084aad08e59c4d9484ae80f42b39a8378c96f10d5ac8a56d2020040193293e",
+  "bytes": 3809098,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlin-reflect-2.3.21.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlin-reflect-2.3.21.jar"
+   ]
+  ],
+  "members": 2433,
+  "files": 2340,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlin-reflect",
+    "Implementation-Version": "2.3.21-release-298"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.3.21"
+  }
+ },
+ {
+  "sha256": "2527beed13534dd91fa306354b6d66bd167a73b4f83dea4e4fbd88d632a75cf4",
+  "bytes": 1451277,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlin-sdk-core-jvm-0.16.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlin-sdk-core-jvm-0.16.0.jar"
+   ]
+  ],
+  "members": 690,
+  "files": 681,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.16.0"
+  }
+ },
+ {
+  "sha256": "6464843f601a1fdff75cdd48e64f77fd900e2c227b0d4de42230a8e6575fba2a",
+  "bytes": 388381,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlin-sdk-server-jvm-0.16.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlin-sdk-server-jvm-0.16.0.jar"
+   ]
+  ],
+  "members": 164,
+  "files": 157,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.16.0"
+  }
+ },
+ {
+  "sha256": "5ce944e29b1424a83fbbbf1183d36f0ae922537029b00a77cec8f30d9ea30226",
+  "bytes": 1929563,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlin-stdlib-2.4.21.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlin-stdlib-2.4.21.jar"
+   ]
+  ],
+  "members": 1059,
+  "files": 1007,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlin-stdlib",
+    "Implementation-Version": "2.4.21"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.4.21"
+  }
+ },
+ {
+  "sha256": "d1f40d66f7442bbf0ebf27ebdea5ebedb4f65ba02c5dd832fc12124a20bfb4a8",
+  "bytes": 249670,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-collections-immutable-jvm-0.5.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-collections-immutable-jvm-0.5.2.jar"
+   ]
+  ],
+  "members": 126,
+  "files": 112,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-collections-immutable",
+    "Implementation-Version": "0.5.2"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.5.2"
+  }
+ },
+ {
+  "sha256": "cb6b7f26216e599a40ac182d42f5d277b6c4f14547a43211a06b1c4fe4873fca",
+  "bytes": 1641780,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-coroutines-core-jvm-1.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-coroutines-core-jvm-1.11.0.jar"
+   ]
+  ],
+  "members": 899,
+  "files": 876,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-coroutines-core",
+    "Implementation-Version": "1.11.0"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.11.0"
+  }
+ },
+ {
+  "sha256": "e55cef10f5587a6a99961fdd096a3e38bac02b263437b8e74a6b18e61f07cacd",
+  "bytes": 5382,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-coroutines-slf4j-1.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-coroutines-slf4j-1.11.0.jar"
+   ]
+  ],
+  "members": 13,
+  "files": 7,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-coroutines-slf4j",
+    "Implementation-Version": "1.11.0"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.11.0"
+  }
+ },
+ {
+  "sha256": "7f416949a09660ee49889e71d654bd1987f860000613e5022d155dacffd226e6",
+  "bytes": 10049,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-coroutines-swing-1.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-coroutines-swing-1.11.0.jar"
+   ]
+  ],
+  "members": 17,
+  "files": 10,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-coroutines-swing",
+    "Implementation-Version": "1.11.0"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.11.0"
+  }
+ },
+ {
+  "sha256": "7ac2c3b1d62916346ae9e0348940209886f62055038a8146b9e560a587bb9896",
+  "bytes": 787277,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-datetime-jvm-0.8.0-0.6.x-compat.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-datetime-jvm-0.8.0-0.6.x-compat.jar"
+   ]
+  ],
+  "members": 464,
+  "files": 452,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-datetime",
+    "Implementation-Version": "0.8.0-0.6.x-compat"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.8.0-0.6.x-compat"
+  }
+ },
+ {
+  "sha256": "336d62fc7096f092adc5f873447a65bf5f32f559c3d02712d1659d112c181be8",
+  "bytes": 26047,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-io-bytestring-jvm-0.9.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-io-bytestring-jvm-0.9.3.jar"
+   ]
+  ],
+  "members": 22,
+  "files": 15,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-io-bytestring",
+    "Implementation-Version": "0.9.3"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.9.3"
+  }
+ },
+ {
+  "sha256": "d32541fe27b2fe6d980d1ec19e179443a828c559e554958446ba90f69eff8cbe",
+  "bytes": 154960,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-io-core-jvm-0.9.3.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-io-core-jvm-0.9.3.jar"
+   ]
+  ],
+  "members": 75,
+  "files": 67,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-io-core",
+    "Implementation-Version": "0.9.3"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.9.3"
+  }
+ },
+ {
+  "sha256": "1a6b2bcaa0c3c5b3c4df1955a6361fe20bfa730bcf3ec71154796df305f6f193",
+  "bytes": 434403,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-serialization-core-jvm-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-serialization-core-jvm-1.13.0.jar"
+   ]
+  ],
+  "members": 250,
+  "files": 236,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-serialization-core",
+    "Implementation-Version": "1.13.0"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "fbbeb83122294cbcfadce9ffe35f97148bd1a5a73fb60985341237c569927f66",
+  "bytes": 9550,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-serialization-json-io-jvm-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-serialization-json-io-jvm-1.13.0.jar"
+   ]
+  ],
+  "members": 12,
+  "files": 6,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-serialization-json-io",
+    "Implementation-Version": "1.13.0"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "b8d6ba361a918db1fb6ec96573f4cdcf35b116516318f5b6b8d1d95d22a00ce5",
+  "bytes": 311546,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-serialization-json-jvm-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-serialization-json-jvm-1.13.0.jar"
+   ]
+  ],
+  "members": 149,
+  "files": 142,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "kotlinx-serialization-json",
+    "Implementation-Version": "1.13.0"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "c96cacbd0aa6f108108770cf889ce9bff012f1e2dca65f40a0e55e29d00d9ac1",
+  "bytes": 18547,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/kotlinx-uuid-core-jvm-0.1.7.jar"
+   ],
+   [
+    "linux",
+    "lib/app/kotlinx-uuid-core-jvm-0.1.7.jar"
+   ]
+  ],
+  "members": 14,
+  "files": 9,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.1.7"
+  }
+ },
+ {
+  "sha256": "01275db55e84b4f86ced8b891fe9f5398cf77ba2f41105e178f99c05396a7132",
+  "bytes": 71064,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ksoup-entities-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ksoup-entities-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 24,
+  "files": 16,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "112d092cab4d4227cf86f17f27be0b812c72708179b3c83cdc62ff06cd285ebc",
+  "bytes": 109119,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ksoup-html-jvm-0.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ksoup-html-jvm-0.6.0.jar"
+   ]
+  ],
+  "members": 62,
+  "files": 54,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.6.0"
+  }
+ },
+ {
+  "sha256": "a506bec96e0efbf81e1fbb752a9090dd550f12b4bd4ee0c4ff8b31f179faad56",
+  "bytes": 723397,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ksoup-jvm-0.2.6.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ksoup-jvm-0.2.6.jar"
+   ]
+  ],
+  "members": 358,
+  "files": 344,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.2.6"
+  }
+ },
+ {
+  "sha256": "8cfa63748879d2c29101d7371404621b9f437c5ef383f5628cd5c2ad0f5bdcff",
+  "bytes": 150193,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-client-cio-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-client-cio-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 73,
+  "files": 63,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-client-cio",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.client.cio"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "8d188ab656f2c929830cee1e888b1f29a88a791467e5353050f339ab031b6d1e",
+  "bytes": 34238,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-client-content-negotiation-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-client-content-negotiation-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 22,
+  "files": 16,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-client-content-negotiation",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.client.content.negotiation"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "ca3793c869b0011be2e7c6b566b01ec7ad0a21194d5b52fd90ed7d32b28a7cf1",
+  "bytes": 1006559,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-client-core-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-client-core-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 525,
+  "files": 502,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-client-core",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.client.core"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "eb695f6c7db1926d0871f5bea687f03f9d1dabf7428ec50a9be82c0f92026339",
+  "bytes": 121521,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-client-logging-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-client-logging-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 74,
+  "files": 68,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-client-logging",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.client.logging"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "5c83bd9f786718a4ed068b3977383e5866d4f3b3ec7b1e36e6b6d7465d009c3b",
+  "bytes": 69797,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-client-okhttp-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-client-okhttp-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 39,
+  "files": 32,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-client-okhttp",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.client.okhttp"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "b577d0db851e4f7ba4f51ee7f40932419559dbcd968faaba25a3131367f5aa5d",
+  "bytes": 2623,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-client-websockets-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-client-websockets-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-client-websockets",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.client.websockets"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "2d91ead44c0385de1bb53c90eaeebbcf43dfd15db5e5cb8f628a4cc8706dda77",
+  "bytes": 7119,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-events-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-events-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 6,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-events",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.events"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "5efc95b303ead2c75f39559858c0f929342e36a55cec172ba028916d00a13722",
+  "bytes": 141360,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-http-cio-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-http-cio-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 75,
+  "files": 69,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-http-cio",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.http.cio"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "95a9baa2e49cd7618e621b410a78f07b53ad14896e49bfa337de366dc510b95e",
+  "bytes": 477389,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-http-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-http-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 256,
+  "files": 245,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-http",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.http"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "eb689e5e536792a7499e642971fa2afaa5b29213c1570762cbebd151d2243ced",
+  "bytes": 322310,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-io-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-io-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 218,
+  "files": 202,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-io",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.io"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "d808e05cb95c635616399ed269cb45b90171740b58c8db24cc758dbb1ee46733",
+  "bytes": 211652,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-network-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-network-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 132,
+  "files": 122,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-network",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.network"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "8bce9927c490d1e92bd92b31346cb87aaebad6782c2d1433f4d25acf5500d429",
+  "bytes": 206153,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-network-tls-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-network-tls-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 109,
+  "files": 101,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-network-tls",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.network.tls"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "094b6a4d014035f7f4410dc7696c39c4d869d63a0b2e2099ffd201273ee9bae3",
+  "bytes": 593578,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-openapi-schema-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-openapi-schema-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 294,
+  "files": 290,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-openapi-schema",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.openapi.schema"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "d960782dafdecab052a64dbb85cce3948b461300b880808d95ad592a1342f6d5",
+  "bytes": 24665,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-serialization-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-serialization-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 23,
+  "files": 19,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-serialization",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.serialization"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "ff6a566227cd08a2105fdf063d9035dd4b34f1b854dfcbeb71592175aed14a16",
+  "bytes": 28470,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-serialization-kotlinx-json-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-serialization-kotlinx-json-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 24,
+  "files": 17,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-serialization-kotlinx-json",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.serialization.kotlinx.json"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "a381a50f5324de145f0f64d2ac9c503c839ba4b0154ee0c624d09b84f7b242d9",
+  "bytes": 30598,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-serialization-kotlinx-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-serialization-kotlinx-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 21,
+  "files": 16,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-serialization-kotlinx",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.serialization.kotlinx"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "94a6a49eec31f254aff02ee621e252268b8a238ca277cacacc2db01d05f89e39",
+  "bytes": 20772,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-auth-api-key-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-auth-api-key-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 18,
+  "files": 12,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-auth-api-key",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.auth.api.key"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "4adfdf9f61c380b4045c9b646d7a3a324dab000c367c294185df1aa1523b7660",
+  "bytes": 505447,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-auth-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-auth-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 252,
+  "files": 247,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-auth",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.auth"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "0e8a269de1f6283b65faa9e3a2ff48b9da8c5847fde665d2367d0360ef044748",
+  "bytes": 125838,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-cio-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-cio-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 66,
+  "files": 59,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-cio",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.cio"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "a7fb9f1d04ac2c526dc72b759608c0f4811f36ba0139eabc8a44636b0f6b1989",
+  "bytes": 55400,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-compression-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-compression-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 32,
+  "files": 26,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-compression",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.compression"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "38e1c7e15ebe3e4efd130535eef8a7371feb95debe55cb77771e98cfa0f4c6b1",
+  "bytes": 44141,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-content-negotiation-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-content-negotiation-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 26,
+  "files": 20,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-content-negotiation",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.content.negotiation"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "d635d1564367073a15bb50e39fa2711613aff1451f807404b5db2a332e22a697",
+  "bytes": 1060687,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-core-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-core-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 522,
+  "files": 502,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-core",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.core"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "0d08bbd80923a7bfa6f7dd223e10afe9f4db9279dd04d3d5312f17f300e6c55f",
+  "bytes": 19790,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-csrf-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-csrf-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 15,
+  "files": 9,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-csrf",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.csrf"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "f3e37f17039505df434a54afd53d21c6921d40be5f36c6f119241fdf6f3ed818",
+  "bytes": 107304,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-routing-openapi-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-routing-openapi-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 56,
+  "files": 50,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-routing-openapi",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.routing.openapi"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "d05e200757c3d26cd46251b6140bb99c97c783036a4572219620bf4f7b86fdae",
+  "bytes": 196974,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-sessions-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-sessions-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 102,
+  "files": 96,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-sessions",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.sessions"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "44fe5a23d2a78b1fa03006029bb73ec4008625c5a33b368f28790167f1d2197d",
+  "bytes": 38479,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-sse-jvm-3.5.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-sse-jvm-3.5.2.jar"
+   ]
+  ],
+  "members": 26,
+  "files": 21,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-sse",
+    "Implementation-Version": "3.5.2",
+    "Automatic-Module-Name": "io.ktor.server.sse"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.5.2"
+  }
+ },
+ {
+  "sha256": "884a080a430bf11892c034c500633e827ea1f6e433a79ff7f3fa806df22898b9",
+  "bytes": 37038,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-status-pages-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-status-pages-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 24,
+  "files": 18,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-status-pages",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.status.pages"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "5dba4beac793b2f7a059f9c7125cde5f8ff7370d6bc45f77a4b6daf09b331259",
+  "bytes": 58851,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-server-websockets-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-server-websockets-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 34,
+  "files": 29,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-server-websockets",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.server.websockets"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "1f76807dd13f63176fe4287ae3d4c3f46493b8faeed0fb3ce4455842ea15bbb9",
+  "bytes": 9137,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-sse-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-sse-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 6,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-sse",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.sse"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "c917c32dc4b45f9096644acaa6b99b2b947872b741b0841c472c3e5cc912d8c9",
+  "bytes": 415850,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-utils-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-utils-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 246,
+  "files": 229,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-utils",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.utils"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "4fd468a2d2ada1c47e3ded2f636639abf0517bd23f053f5277b27f7ac789af98",
+  "bytes": 7990,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-websocket-serialization-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-websocket-serialization-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 5,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-websocket-serialization",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.websocket.serialization"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "1a56a657cfaf5fa8fd439664ce439a9be09239e93f1f227934a8c4c968460184",
+  "bytes": 200328,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ktor-websockets-jvm-3.6.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ktor-websockets-jvm-3.6.2.jar"
+   ]
+  ],
+  "members": 102,
+  "files": 97,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "ktor-websockets",
+    "Implementation-Version": "3.6.2",
+    "Automatic-Module-Name": "io.ktor.websockets"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.6.2"
+  }
+ },
+ {
+  "sha256": "67f09c4dddffda610681aaefc5b0d4d2c7dd97ea8b9d3e216d95f989922cecf2",
+  "bytes": 657823,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/leptonica-1.85.0-1.5.12-macosx-arm64.jar"
+   ]
+  ],
+  "members": 140,
+  "files": 111,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [
+    "1.85.0-1.5.12"
+   ],
+   "filename_version_or_classifier": "1.85.0-1.5.12-macosx-arm64"
+  }
+ },
+ {
+  "sha256": "cb1f922bb1940d81b5e326d1ff80e75387ed6a8c0e1c64176d198c663c34d239",
+  "bytes": 170171,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/leptonica-1.85.0-1.5.12.jar"
+   ],
+   [
+    "linux",
+    "lib/app/leptonica-1.85.0-1.5.12.jar"
+   ]
+  ],
+  "members": 91,
+  "files": 80,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JavaCPP Presets for Leptonica",
+    "Implementation-Version": "1.85.0-1.5.12",
+    "Specification-Version": "1.85.0-1.5.12"
+   },
+   "maven_versions": [
+    "1.85.0-1.5.12"
+   ],
+   "filename_version_or_classifier": "1.85.0-1.5.12"
+  }
+ },
+ {
+  "sha256": "377f44d1f21f7abf0a39f6b32a1a426f32d93aacaaf0d516a1a5f63922bb4354",
+  "bytes": 3689,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/leptonica-platform-1.85.0-1.5.12.jar"
+   ],
+   [
+    "linux",
+    "lib/app/leptonica-platform-1.85.0-1.5.12.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 4,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JavaCPP Presets Platform for Leptonica",
+    "Implementation-Version": "1.85.0-1.5.12",
+    "Specification-Version": "1.85.0-1.5.12"
+   },
+   "maven_versions": [
+    "1.85.0-1.5.12"
+   ],
+   "filename_version_or_classifier": "1.85.0-1.5.12"
+  }
+ },
+ {
+  "sha256": "77827282a30877fa833cf309c5853f3619bc0789520efbdeb373c222db117f8a",
+  "bytes": 7144,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/library-desktop-1.13.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/library-desktop-1.13.0-2.jar"
+   ]
+  ],
+  "members": 14,
+  "files": 7,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0-2"
+  }
+ },
+ {
+  "sha256": "f46d5060037f583a480dd543cef7df76e9ef1fcbf290e7a5eb06bd72b9966b6a",
+  "bytes": 247074,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/library-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/library-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 137,
+  "files": 127,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "0b055a4a4218563c9e133dc3c304581fe894bde6ca80f6dddbbf354275bf8180",
+  "bytes": 5587,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-common-jvm-2.11.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-common-jvm-2.11.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0-2"
+  }
+ },
+ {
+  "sha256": "54b2d021c2306c137c2125b75eb150a783d21ec6d4bc9ce9b9e4c554b6061f4b",
+  "bytes": 69421,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-common-jvm-2.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-common-jvm-2.11.0.jar"
+   ]
+  ],
+  "members": 51,
+  "files": 45,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0"
+  }
+ },
+ {
+  "sha256": "940088969c05696884c688bbe6121b3e807dc31068ff4b728f5b0acecb82be3b",
+  "bytes": 5641,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-runtime-compose-desktop-2.11.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-runtime-compose-desktop-2.11.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0-2"
+  }
+ },
+ {
+  "sha256": "4968e13e10055f38af00407a9f5767887195138744e1feef64104c248f479737",
+  "bytes": 54448,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-runtime-compose-desktop-2.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-runtime-compose-desktop-2.11.0.jar"
+   ]
+  ],
+  "members": 34,
+  "files": 27,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0"
+  }
+ },
+ {
+  "sha256": "906fbfed085d94d9d609248e7ba68328b3252e743b8400713d5512affac77eae",
+  "bytes": 5593,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-runtime-desktop-2.11.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-runtime-desktop-2.11.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0-2"
+  }
+ },
+ {
+  "sha256": "3375cfe4e5600c2da9ad387a6158e0648fe43223657f856521e410e3f6d9ec56",
+  "bytes": 55476,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-runtime-desktop-2.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-runtime-desktop-2.11.0.jar"
+   ]
+  ],
+  "members": 36,
+  "files": 30,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0"
+  }
+ },
+ {
+  "sha256": "2ea65ea09b25a27ff6bdf346a9d7caa90335ae957368ff71ff8f9be62c8dcc36",
+  "bytes": 5653,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-viewmodel-compose-desktop-2.11.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-viewmodel-compose-desktop-2.11.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0-2"
+  }
+ },
+ {
+  "sha256": "f35d10df854b608202576711c9592ff788a4f902470cd26e53240673abac2415",
+  "bytes": 36351,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-viewmodel-compose-desktop-2.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-viewmodel-compose-desktop-2.11.0.jar"
+   ]
+  ],
+  "members": 25,
+  "files": 17,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0"
+  }
+ },
+ {
+  "sha256": "1db5294a58706e2cbad7491a814d8badb5ec3d54c236b8cc38409d18016d937e",
+  "bytes": 5605,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-viewmodel-desktop-2.11.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-viewmodel-desktop-2.11.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0-2"
+  }
+ },
+ {
+  "sha256": "805753c1ecb0e040b96b31f184c9a83b849ddbfef008802f5495719a20cdcbcf",
+  "bytes": 65092,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-viewmodel-desktop-2.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-viewmodel-desktop-2.11.0.jar"
+   ]
+  ],
+  "members": 51,
+  "files": 43,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0"
+  }
+ },
+ {
+  "sha256": "548414b6904b4d5d3070a795c69161d158f1bc08457f990397283625b7040bb4",
+  "bytes": 5671,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-viewmodel-savedstate-desktop-2.11.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-viewmodel-savedstate-desktop-2.11.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0-2"
+  }
+ },
+ {
+  "sha256": "221592e25ec0ffcdc66e26a740f3e88555a6039db335476e84e63667a60c37bf",
+  "bytes": 63115,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/lifecycle-viewmodel-savedstate-desktop-2.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/lifecycle-viewmodel-savedstate-desktop-2.11.0.jar"
+   ]
+  ],
+  "members": 39,
+  "files": 30,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.11.0"
+  }
+ },
+ {
+  "sha256": "54a1dbc9bc8515a5984334b185eabecac822e55c22186417f84c9b4808691444",
+  "bytes": 324577,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/logback-classic-1.6.8.jar"
+   ],
+   [
+    "linux",
+    "lib/app/logback-classic-1.6.8.jar"
+   ]
+  ],
+  "members": 228,
+  "files": 192,
+  "version_evidence": {
+   "manifest": {
+    "Specification-Version": "1.6",
+    "Implementation-Title": "Logback Classic Module",
+    "Implementation-Version": "1.6.8",
+    "Bundle-Version": "1.6.8"
+   },
+   "maven_versions": [
+    "1.6.8"
+   ],
+   "filename_version_or_classifier": "1.6.8"
+  }
+ },
+ {
+  "sha256": "3962c3b6965a2acd5a3dafd0b20cb7c83668e0a2ff0e6e94e631e908ee8389bd",
+  "bytes": 684973,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/logback-core-1.6.8.jar"
+   ],
+   [
+    "linux",
+    "lib/app/logback-core-1.6.8.jar"
+   ]
+  ],
+  "members": 535,
+  "files": 490,
+  "version_evidence": {
+   "manifest": {
+    "Specification-Version": "1.6",
+    "Implementation-Title": "Logback Core Module",
+    "Implementation-Version": "1.6.8",
+    "Bundle-Version": "1.6.8"
+   },
+   "maven_versions": [
+    "1.6.8"
+   ],
+   "filename_version_or_classifier": "1.6.8"
+  }
+ },
+ {
+  "sha256": "10e1cd9ecb211fe61d1995ebd7e83cefb15f0ba059460513960d1827c50c7ea5",
+  "bytes": 600710,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/markdown-jvm-0.7.9.jar"
+   ],
+   [
+    "linux",
+    "lib/app/markdown-jvm-0.7.9.jar"
+   ]
+  ],
+  "members": 275,
+  "files": 250,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.7.9"
+  }
+ },
+ {
+  "sha256": "b7d7a9b37a3467b99378637c57124759d19bbc3fac74fb3ad1e6bd55c1264e52",
+  "bytes": 1520932,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/material-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/material-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 503,
+  "files": 491,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "f9805fd70d952a22adaaba4494abc5845c5ce4b055806622b76fea97c3090198",
+  "bytes": 83197,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/material-ripple-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/material-ripple-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 46,
+  "files": 36,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "68f848e8b9a42a4e552451e9565b726721cebfbd350818ba21ffcacf50275eca",
+  "bytes": 5127613,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/material3-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/material3-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 1327,
+  "files": 1313,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "4836daf38f95fb992250e4d643163aeceabdaf0bdbbb71900710d2cea8720e7d",
+  "bytes": 104779,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/material3-ripple-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/material3-ripple-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 60,
+  "files": 50,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "e6efb3e118c330e668b796ddf991d66d0af5d272303e0d18e1ea3d5b621eded9",
+  "bytes": 858978,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/metadata-extractor-2.22.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/metadata-extractor-2.22.0.jar"
+   ]
+  ],
+  "members": 505,
+  "files": 439,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "metadata-extractor",
+    "Automatic-Module-Name": "com.drew.metadata",
+    "Implementation-Version": "2.22.0"
+   },
+   "maven_versions": [
+    "2.22.0"
+   ],
+   "filename_version_or_classifier": "2.22.0"
+  }
+ },
+ {
+  "sha256": "0240d57196d89b0dcb1714eddc5dbef70b95b0e794a5188d7cfb815b5ef1d953",
+  "bytes": 5667,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigation-common-desktop-2.10.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigation-common-desktop-2.10.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.10.0-2"
+  }
+ },
+ {
+  "sha256": "1afe5708504e62e150952d5f22abd4f9a5b3395eefc0367d478fe7c758851334",
+  "bytes": 307558,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigation-common-desktop-2.10.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigation-common-desktop-2.10.0.jar"
+   ]
+  ],
+  "members": 139,
+  "files": 131,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.10.0"
+  }
+ },
+ {
+  "sha256": "1a7068417955129618025e32f586d05c128bc046323c067cf475e5cdde048f4e",
+  "bytes": 120824,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigation-compose-desktop-2.10.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigation-compose-desktop-2.10.0.jar"
+   ]
+  ],
+  "members": 50,
+  "files": 40,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.10.0"
+  }
+ },
+ {
+  "sha256": "20b1592bfb78eb13188d03dd924439503a8bd22e735fdab0f99ae3c66384f8ef",
+  "bytes": 5673,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigation-runtime-desktop-2.10.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigation-runtime-desktop-2.10.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.10.0-2"
+  }
+ },
+ {
+  "sha256": "02dfa8132f094f2db39ca1e3b3d6fc157333b8813e1f68bbdfb0ee6d717672c5",
+  "bytes": 80882,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigation-runtime-desktop-2.10.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigation-runtime-desktop-2.10.0.jar"
+   ]
+  ],
+  "members": 31,
+  "files": 24,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.10.0"
+  }
+ },
+ {
+  "sha256": "fa9c8bd4c8e7a09cc95a1e4e303f670888ad21a6d2cca401f82e8d11690bf002",
+  "bytes": 5181,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigationevent-compose-desktop-1.1.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigationevent-compose-desktop-1.1.0.jar"
+   ]
+  ],
+  "members": 7,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.1.0"
+  }
+ },
+ {
+  "sha256": "acace0ae45bbbc76390a70a93c146cf6adc8c8170ac11191193ec87d2941becb",
+  "bytes": 33336,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigationevent-compose-desktop-1.1.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigationevent-compose-desktop-1.1.1.jar"
+   ]
+  ],
+  "members": 22,
+  "files": 15,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.1.1"
+  }
+ },
+ {
+  "sha256": "0097e41bf91e6acf1f6177e14642f743eba36bb0a5935be414499621454e7caa",
+  "bytes": 48106,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/navigationevent-desktop-1.1.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/navigationevent-desktop-1.1.1.jar"
+   ]
+  ],
+  "members": 35,
+  "files": 28,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.1.1"
+  }
+ },
+ {
+  "sha256": "a5deca93df3c0caf7dee089b4c593f287785755eda9ae7ed4ea84300fdf5bca0",
+  "bytes": 133841,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/nucleus.core-runtime-3.0.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/nucleus.core-runtime-3.0.2.jar"
+   ]
+  ],
+  "members": 66,
+  "files": 56,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.0.2"
+  }
+ },
+ {
+  "sha256": "013f8905439bd00ed8ab6e1b10995276eeb788a54012334257c81417cd9f55a1",
+  "bytes": 34781,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/nucleus.darkmode-detector-3.0.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/nucleus.darkmode-detector-3.0.2.jar"
+   ]
+  ],
+  "members": 46,
+  "files": 24,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.0.2"
+  }
+ },
+ {
+  "sha256": "7060955c7af6fbd4e28652ef6e3c53cb57b9b8736288ea059a5efdc382fe1e83",
+  "bytes": 295185,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/nucleus.tray-3.0.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/nucleus.tray-3.0.2.jar"
+   ]
+  ],
+  "members": 133,
+  "files": 105,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.0.2"
+  }
+ },
+ {
+  "sha256": "d42a7841cbc1575ccf1c573b8dc30280c29ce075b9753eb18f291964cd552184",
+  "bytes": 987078,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/okhttp-jvm-5.5.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/okhttp-jvm-5.5.1.jar"
+   ]
+  ],
+  "members": 419,
+  "files": 392,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "okhttp3",
+    "Bundle-Version": "5.5.1"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "5.5.1"
+  }
+ },
+ {
+  "sha256": "62d17174590b78f71c02757c6794e816e9acda0dde9fb43a72a049a66ab6f137",
+  "bytes": 399510,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/okio-jvm-3.18.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/okio-jvm-3.18.2.jar"
+   ]
+  ],
+  "members": 126,
+  "files": 123,
+  "version_evidence": {
+   "manifest": {
+    "Automatic-Module-Name": "okio",
+    "Bundle-Version": "3.18.2"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.18.2"
+  }
+ },
+ {
+  "sha256": "902327a5199637725298eee7c6f422a81c04a0aa17700ab89ea0322eb46e93b4",
+  "bytes": 802222,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/richeditor-compose-desktop-1.2.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/richeditor-compose-desktop-1.2.1.jar"
+   ]
+  ],
+  "members": 263,
+  "files": 237,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.2.1"
+  }
+ },
+ {
+  "sha256": "3668b503430afd1df3f4fdb7ca5fdd2b7d03dd869fd1c9ac53b23032e7979188",
+  "bytes": 10791,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/runtime-annotation-jvm-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/runtime-annotation-jvm-1.13.0.jar"
+   ]
+  ],
+  "members": 18,
+  "files": 9,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "902a779625cd75e23b44d2f85503d3f2122f70ca4c69f89c3f65b5e63f254656",
+  "bytes": 5573,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/runtime-desktop-1.13.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/runtime-desktop-1.13.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0-2"
+  }
+ },
+ {
+  "sha256": "7010ca9b0d092822f0628295e3b5bf64ecc711c1e0eadf9ca8478f62380dfbff",
+  "bytes": 2112721,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/runtime-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/runtime-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 811,
+  "files": 779,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "51a747ea75c0929f7f0ac2c974d8b8af30cdd57f62bee05d8cefd872b6aa701c",
+  "bytes": 67164,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/runtime-jvm-2.4.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/runtime-jvm-2.4.1.jar"
+   ]
+  ],
+  "members": 56,
+  "files": 49,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.4.1"
+  }
+ },
+ {
+  "sha256": "303b242edeabb7c10d917bc8df0b3ae155a8067a20ac8b400876f8f16633da08",
+  "bytes": 57182,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/runtime-retain-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/runtime-retain-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 37,
+  "files": 27,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "1943c33db6624d6c864b4adcd20527af9735e519805028b6c351a066ee6305e2",
+  "bytes": 5627,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/runtime-saveable-desktop-1.13.0-2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/runtime-saveable-desktop-1.13.0-2.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0-2"
+  }
+ },
+ {
+  "sha256": "649d52a3ce6bd512dba12915e222a33825fcc0ab98b4705c0e88a5c8704f3dbe",
+  "bytes": 59351,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/runtime-saveable-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/runtime-saveable-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 35,
+  "files": 26,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "33f9916169493f3b69bc49c89c03ca817d51591e8c373704741297bd9ea93185",
+  "bytes": 654,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/savedstate-compose-desktop-1.3.6.jar"
+   ],
+   [
+    "linux",
+    "lib/app/savedstate-compose-desktop-1.3.6.jar"
+   ]
+  ],
+  "members": 3,
+  "files": 2,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.3.6"
+  }
+ },
+ {
+  "sha256": "2bf3cc0f1a7baed9c2c2fda3eac03256cc3b7591be1ebaa357d0ecf3b43683d1",
+  "bytes": 20001,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/savedstate-compose-desktop-1.5.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/savedstate-compose-desktop-1.5.0.jar"
+   ]
+  ],
+  "members": 21,
+  "files": 12,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.5.0"
+  }
+ },
+ {
+  "sha256": "e2028a8f4b36dcc937413db43e1744d99d530a1c50dbb3778dc364d3bef1eae8",
+  "bytes": 229719,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/savedstate-desktop-1.5.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/savedstate-desktop-1.5.0.jar"
+   ]
+  ],
+  "members": 129,
+  "files": 120,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.5.0"
+  }
+ },
+ {
+  "sha256": "4ce381ef122fa7611ee240b623e3ca6e6ad7e48444ab4b12c1fe4df4ac566a30",
+  "bytes": 93371,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/semver-jvm-3.1.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/semver-jvm-3.1.0.jar"
+   ]
+  ],
+  "members": 62,
+  "files": 56,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.1.0"
+  }
+ },
+ {
+  "sha256": "a3c39e0312fad4689fdb4f71250a59d988a116cd21830836404493436b4d640f",
+  "bytes": 794560,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/shared-desktop-2.3.2.jar"
+   ],
+   [
+    "linux",
+    "lib/app/shared-desktop-2.3.2.jar"
+   ]
+  ],
+  "members": 402,
+  "files": 382,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.3.2"
+  }
+ },
+ {
+  "sha256": "6fac5e58c7878bbd2d423624ef536b42d5ea68d2585259862ac36230cb3c06a3",
+  "bytes": 44440,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/shimmer-jvm.jar"
+   ],
+   [
+    "linux",
+    "lib/app/shimmer-jvm.jar"
+   ]
+  ],
+  "members": 29,
+  "files": 23,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": null
+  }
+ },
+ {
+  "sha256": "004e01e35de175f823858d1056a0ce6f8c3e6bcb55d855abb8b2b29e3e8ab780",
+  "bytes": 1365732,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/skiko-awt-0.156.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/skiko-awt-0.156.1.jar"
+   ]
+  ],
+  "members": 742,
+  "files": 726,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.156.1"
+  }
+ },
+ {
+  "sha256": "f4836b945878331bca39e23a144aefd3bd0aee734004563cd0cf4d4361740aaa",
+  "bytes": 1446,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/skiko-awt-runtime-all-0.156.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/skiko-awt-runtime-all-0.156.1.jar"
+   ]
+  ],
+  "members": 6,
+  "files": 5,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.156.1"
+  }
+ },
+ {
+  "sha256": "396c37e668665a39c4a26368411c807af7be0b954d4a7c12a7cf0ee6188b8edb",
+  "bytes": 74399,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/slf4j-api-2.0.20.jar"
+   ],
+   [
+    "linux",
+    "lib/app/slf4j-api-2.0.20.jar"
+   ]
+  ],
+  "members": 71,
+  "files": 60,
+  "version_evidence": {
+   "manifest": {
+    "Bundle-Version": "2.0.20",
+    "Implementation-Title": "slf4j-api",
+    "Implementation-Version": "2.0.20"
+   },
+   "maven_versions": [
+    "2.0.20"
+   ],
+   "filename_version_or_classifier": "2.0.20"
+  }
+ },
+ {
+  "sha256": "894d94e0c4761bc8bc326bb63a750f0f8f288306e0417ae2fdae2bdc2014bf11",
+  "bytes": 466148,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/snakeyaml-engine-kmp-jvm-3.1.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/snakeyaml-engine-kmp-jvm-3.1.1.jar"
+   ]
+  ],
+  "members": 295,
+  "files": 267,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "3.1.1"
+  }
+ },
+ {
+  "sha256": "f1dab23c26862bc32b6afd128bf742d7e1e6c80bc4d66b336689d6dc39d9cc89",
+  "bytes": 21138,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/sqldelight-async-extensions-jvm-2.4.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/sqldelight-async-extensions-jvm-2.4.1.jar"
+   ]
+  ],
+  "members": 18,
+  "files": 12,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.4.1"
+  }
+ },
+ {
+  "sha256": "69f424c61ae7c7f5e84c9e167a7e89a549b4b4c9000e7393288db4982a6b0937",
+  "bytes": 39840,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/sqldelight-coroutines-extensions-jvm-2.4.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/sqldelight-coroutines-extensions-jvm-2.4.1.jar"
+   ]
+  ],
+  "members": 29,
+  "files": 24,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.4.1"
+  }
+ },
+ {
+  "sha256": "770446d8b4edb4891d5b6548682764aa60caf0ec6fd6462a2c5b88e98552f97d",
+  "bytes": 16575,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/sqlite-driver-2.4.1.jar"
+   ],
+   [
+    "linux",
+    "lib/app/sqlite-driver-2.4.1.jar"
+   ]
+  ],
+  "members": 17,
+  "files": 10,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.4.1"
+  }
+ },
+ {
+  "sha256": "7606923c6a65b66d0f2b461781ec51eb3f9c944ca5e4c322a6138311a4ae3b9f",
+  "bytes": 262344,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/sqlite-jdbc-3.53.4.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/sqlite-jdbc-3.53.4.0.jar"
+   ]
+  ],
+  "members": 186,
+  "files": 139,
+  "version_evidence": {
+   "manifest": {
+    "Bundle-Version": "3.53.4.0"
+   },
+   "maven_versions": [
+    "3.53.4.0"
+   ],
+   "filename_version_or_classifier": "3.53.4.0"
+  }
+ },
+ {
+  "sha256": "1a28165fbc4b25737abc8744394f3b8ffb2fa155969ccb4549f971575fcea1cf",
+  "bytes": 12822,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/stately-concurrency-jvm-2.1.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/stately-concurrency-jvm-2.1.0.jar"
+   ]
+  ],
+  "members": 20,
+  "files": 15,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.1.0"
+  }
+ },
+ {
+  "sha256": "ffb9282e7f53de6a5bdac8f07f3e07e4f8b2b22a71b3c67209406188d0591d58",
+  "bytes": 77053,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/stately-concurrent-collections-jvm-2.1.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/stately-concurrent-collections-jvm-2.1.0.jar"
+   ]
+  ],
+  "members": 64,
+  "files": 59,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.1.0"
+  }
+ },
+ {
+  "sha256": "4e870d9d5e8fa692d2e3b5ee8914628a840cd3303fdd5454cb9e7e54f338d517",
+  "bytes": 2183,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/stately-strict-jvm-2.1.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/stately-strict-jvm-2.1.0.jar"
+   ]
+  ],
+  "members": 8,
+  "files": 3,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "2.1.0"
+  }
+ },
+ {
+  "sha256": "ab0a0d7c3520684c5d3efe22d45a7f0e32d2686409727645b0289295f477db47",
+  "bytes": 9188,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/tesseract-5.5.1-1.5.12-macosx-arm64.jar"
+   ]
+  ],
+  "members": 25,
+  "files": 10,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [
+    "5.5.1-1.5.12"
+   ],
+   "filename_version_or_classifier": "5.5.1-1.5.12-macosx-arm64"
+  }
+ },
+ {
+  "sha256": "1d3febe060444e4aae2a645db9bf19c4d1f3d18a59445a32e7ad6507063aadf8",
+  "bytes": 61899,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/tesseract-5.5.1-1.5.12.jar"
+   ],
+   [
+    "linux",
+    "lib/app/tesseract-5.5.1-1.5.12.jar"
+   ]
+  ],
+  "members": 70,
+  "files": 58,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JavaCPP Presets for Tesseract",
+    "Implementation-Version": "5.5.1-1.5.12",
+    "Specification-Version": "5.5.1-1.5.12"
+   },
+   "maven_versions": [
+    "5.5.1-1.5.12"
+   ],
+   "filename_version_or_classifier": "5.5.1-1.5.12"
+  }
+ },
+ {
+  "sha256": "4900b223abbc6462f1ef5590004eb200cdbb7ad8e685e279ab62c3cca86dfc41",
+  "bytes": 3692,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/tesseract-platform-5.5.1-1.5.12.jar"
+   ],
+   [
+    "linux",
+    "lib/app/tesseract-platform-5.5.1-1.5.12.jar"
+   ]
+  ],
+  "members": 10,
+  "files": 4,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JavaCPP Presets Platform for Tesseract",
+    "Implementation-Version": "5.5.1-1.5.12",
+    "Specification-Version": "5.5.1-1.5.12"
+   },
+   "maven_versions": [
+    "5.5.1-1.5.12"
+   ],
+   "filename_version_or_classifier": "5.5.1-1.5.12"
+  }
+ },
+ {
+  "sha256": "201205ae3c0120587dd696e9ad4937313905542511456d8e81568b53ac7bc018",
+  "bytes": 30553,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-backhandler-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-backhandler-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 26,
+  "files": 16,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "27e1f7a548da3f49711425bef9b2e4e68780d289f0435157e79b941f5deff43e",
+  "bytes": 3946630,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 1869,
+  "files": 1819,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "4aef9bf20185910419b0b1f75ccb92b0124a8d44bb604a50b635ddb483ea6464",
+  "bytes": 63566,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-geometry-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-geometry-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 32,
+  "files": 22,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "9bf34fa7c6c57993ca51976624f127e56762ba6fd000d9541d2cf2168bed82c6",
+  "bytes": 677338,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-graphics-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-graphics-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 307,
+  "files": 287,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "ebb9f1f21f5f73d7be0eaf32c3fe999c04beb753b376702a059a64ca5928d2d5",
+  "bytes": 329324,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-skiko-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-skiko-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 142,
+  "files": 126,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "f5751a062c72f0f12458219dd02057dbeb7633ef625afaab553b61b7d048190d",
+  "bytes": 602322,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-text-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-text-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 305,
+  "files": 289,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "97b2b31c0f69efc41af7b774684dc2cd75dbc97c0b9620519db22c577f076fa1",
+  "bytes": 31869,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-tooling-preview-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-tooling-preview-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 43,
+  "files": 26,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "17703f7451cb501786c38981ed34438a972a3db8905eede1865f0fc687b4f7b9",
+  "bytes": 96256,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-unit-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-unit-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 57,
+  "files": 46,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "57b495f66cb07fd25190fd7cf28e8d63df4d1fc4ccf7b71ffce45550b0e27487",
+  "bytes": 24554,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/ui-util-desktop-1.13.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/ui-util-desktop-1.13.0.jar"
+   ]
+  ],
+  "members": 22,
+  "files": 12,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.13.0"
+  }
+ },
+ {
+  "sha256": "4bb18258528265af744bcccecbae691d02e6c798a611050fba1dae48ffab087e",
+  "bytes": 7160,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/urlencoder-lib-jvm-1.6.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/urlencoder-lib-jvm-1.6.0.jar"
+   ]
+  ],
+  "members": 9,
+  "files": 4,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "1.6.0"
+  }
+ },
+ {
+  "sha256": "a79f33734863a7c99dbab62867056dfdf34e3cbdd3195c96c81cd4683363faa1",
+  "bytes": 68514,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/webp-imageio-0.11.0.jar"
+   ],
+   [
+    "linux",
+    "lib/app/webp-imageio-0.11.0.jar"
+   ]
+  ],
+  "members": 54,
+  "files": 31,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [],
+   "filename_version_or_classifier": "0.11.0"
+  }
+ },
+ {
+  "sha256": "b4368692d2a624db5fec4ee6d5a68971af24bf002e49619db147135c4c6d86b8",
+  "bytes": 146865,
+  "locations": [
+   [
+    "mac",
+    "Contents/Resources/xmpcore-6.1.11.jar"
+   ],
+   [
+    "linux",
+    "lib/app/xmpcore-6.1.11.jar"
+   ]
+  ],
+  "members": 70,
+  "files": 60,
+  "version_evidence": {
+   "manifest": {
+    "Bundle-Version": "6.1.11"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": "6.1.11"
+  }
+ },
+ {
+  "sha256": "42a65fc84ba73ed36e57b88d67546654bb50d6f3250f9a1bfd71e088a3a60fe1",
+  "bytes": 10755,
+  "locations": [
+   [
+    "linux",
+    "lib/app/javacpp-1.5.12-linux-x86_64.jar"
+   ]
+  ],
+  "members": 20,
+  "files": 7,
+  "version_evidence": {
+   "manifest": {
+    "Implementation-Title": "JavaCPP",
+    "Implementation-Version": "1.5.12",
+    "Bundle-Version": "1.5.12",
+    "Specification-Version": "1.5.12"
+   },
+   "maven_versions": [
+    "1.5.12"
+   ],
+   "filename_version_or_classifier": "1.5.12-linux-x86_64"
+  }
+ },
+ {
+  "sha256": "3a9b91e67350914c879df4cf65d7fe1b86a156b11655bac50ab0024bc3e7768d",
+  "bytes": 704530,
+  "locations": [
+   [
+    "linux",
+    "lib/app/leptonica-1.85.0-1.5.12-linux-x86_64.jar"
+   ]
+  ],
+  "members": 140,
+  "files": 111,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [
+    "1.85.0-1.5.12"
+   ],
+   "filename_version_or_classifier": "1.85.0-1.5.12-linux-x86_64"
+  }
+ },
+ {
+  "sha256": "2f1df7e0eca11417c8789cd88c3c193709dcaa7f0a3d0f0343e321814af6ed6d",
+  "bytes": 28658,
+  "locations": [
+   [
+    "linux",
+    "lib/app/tesseract-5.5.1-1.5.12-linux-x86_64.jar"
+   ]
+  ],
+  "members": 26,
+  "files": 11,
+  "version_evidence": {
+   "manifest": {},
+   "maven_versions": [
+    "5.5.1-1.5.12"
+   ],
+   "filename_version_or_classifier": "5.5.1-1.5.12-linux-x86_64"
+  }
+ },
+ {
+  "sha256": "918fb26d9347f4be076605e6ff72490c3a7232fa6f8629c2f117d37361d2b638",
+  "bytes": 109853,
+  "locations": [
+   [
+    "linux",
+    "lib/runtime/lib/jrt-fs.jar"
+   ]
+  ],
+  "members": 60,
+  "files": 59,
+  "version_evidence": {
+   "manifest": {
+    "Specification-Version": "25",
+    "Implementation-Title": "Java Runtime Environment",
+    "Implementation-Version": "25.0.4.1"
+   },
+   "maven_versions": [],
+   "filename_version_or_classifier": null
+  }
+ }
+]

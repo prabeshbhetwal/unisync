@@ -1,0 +1,92 @@
+[
+ {
+  "filename": "crosspaste-2.1.7.2461-2.3.2.2845-mac-aarch64.delta",
+  "url": "https://oss.crosspaste.com/site/crosspaste-2.1.7.2461-2.3.2.2845-mac-aarch64.delta",
+  "from": "2.1.7.2461",
+  "expected_bytes": 85083290,
+  "published_sha256": "86ed74c3538caf0ae8991a220deb20bc63f7c6f7bada707ecf3a99ba9aef69c9",
+  "download_exit": 0,
+  "download_message": "",
+  "bytes": 85083290,
+  "sha256": "86ed74c3538caf0ae8991a220deb20bc63f7c6f7bada707ecf3a99ba9aef69c9",
+  "header_hex": "73706b210206fd377a585a000004e6d6",
+  "file": "data",
+  "signature": {
+   "exit": 0,
+   "stdout": "Signature Verified Successfully\n",
+   "stderr": ""
+  }
+ },
+ {
+  "filename": "crosspaste-2.2.0.2544-2.3.2.2845-mac-aarch64.delta",
+  "url": "https://oss.crosspaste.com/site/crosspaste-2.2.0.2544-2.3.2.2845-mac-aarch64.delta",
+  "from": "2.2.0.2544",
+  "expected_bytes": 81529134,
+  "published_sha256": "c17d8d455a24712eb81c2e9378fef415fec3a969ba56b84fb1e3452e75a3642c",
+  "download_exit": 0,
+  "download_message": "",
+  "bytes": 81529134,
+  "sha256": "c17d8d455a24712eb81c2e9378fef415fec3a969ba56b84fb1e3452e75a3642c",
+  "header_hex": "73706b210206fd377a585a000004e6d6",
+  "file": "data",
+  "signature": {
+   "exit": 0,
+   "stdout": "Signature Verified Successfully\n",
+   "stderr": ""
+  }
+ },
+ {
+  "filename": "crosspaste-2.2.1.2706-2.3.2.2845-mac-aarch64.delta",
+  "url": "https://oss.crosspaste.com/site/crosspaste-2.2.1.2706-2.3.2.2845-mac-aarch64.delta",
+  "from": "2.2.1.2706",
+  "expected_bytes": 67444802,
+  "published_sha256": "8d13e6300e2cdf6da201338956661d54f41d7819b26f457bfa2de2f4b5db88cc",
+  "download_exit": 0,
+  "download_message": "",
+  "bytes": 67444802,
+  "sha256": "8d13e6300e2cdf6da201338956661d54f41d7819b26f457bfa2de2f4b5db88cc",
+  "header_hex": "73706b210206fd377a585a000004e6d6",
+  "file": "data",
+  "signature": {
+   "exit": 0,
+   "stdout": "Signature Verified Successfully\n",
+   "stderr": ""
+  }
+ },
+ {
+  "filename": "crosspaste-2.3.0.2767-2.3.2.2845-mac-aarch64.delta",
+  "url": "https://oss.crosspaste.com/site/crosspaste-2.3.0.2767-2.3.2.2845-mac-aarch64.delta",
+  "from": "2.3.0.2767",
+  "expected_bytes": 64388078,
+  "published_sha256": "923a24d1c5db9a71a323ffb49a937aa4470ee29c127596a3c8a25127a5e50424",
+  "download_exit": 0,
+  "download_message": "",
+  "bytes": 64388078,
+  "sha256": "923a24d1c5db9a71a323ffb49a937aa4470ee29c127596a3c8a25127a5e50424",
+  "header_hex": "73706b210206fd377a585a000004e6d6",
+  "file": "data",
+  "signature": {
+   "exit": 0,
+   "stdout": "Signature Verified Successfully\n",
+   "stderr": ""
+  }
+ },
+ {
+  "filename": "crosspaste-2.3.1.2781-2.3.2.2845-mac-aarch64.delta",
+  "url": "https://oss.crosspaste.com/site/crosspaste-2.3.1.2781-2.3.2.2845-mac-aarch64.delta",
+  "from": "2.3.1.2781",
+  "expected_bytes": 64389014,
+  "published_sha256": "b089caac6ab0184132406d0693c870f79c952170bfc8ccbb7b23eac1a93e1b57",
+  "download_exit": 0,
+  "download_message": "",
+  "bytes": 64389014,
+  "sha256": "b089caac6ab0184132406d0693c870f79c952170bfc8ccbb7b23eac1a93e1b57",
+  "header_hex": "73706b210206fd377a585a000004e6d6",
+  "file": "data",
+  "signature": {
+   "exit": 0,
+   "stdout": "Signature Verified Successfully\n",
+   "stderr": ""
+  }
+ }
+]

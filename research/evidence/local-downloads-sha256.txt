@@ -1,0 +1,8 @@
+a979a3815a8147cbaf243087d1db177d1f5f24620290392446024f403a12e8f1  .rea-cache/downloads/crosspaste/appcast-aarch64.rss
+badaad4a0f72bbc2310c1c8aed5a0a4b3d7963bb2c6d52913feda4cdd3e34b14  .rea-cache/downloads/crosspaste/checksum.txt
+23f6593f169ce0cd55a83c7fa97d2b78540ec141b987663fc7a8f7af46fb842c  .rea-cache/downloads/crosspaste/crosspaste-2.3.2-2845-linux-amd64.tar.gz
+ad79aee2a1d828fce598a9dc0910c9a85a0bca44d470778ec70a263103901099  .rea-cache/downloads/crosspaste/crosspaste-2.3.2-2845-mac-aarch64.zip
+581ef7c506edee057e44d153d439eb049d30ecc968b8f14cf2fc8776e079197d  .rea-cache/downloads/crosspaste/crosspaste-chrome-extension-2.3.2.2845.zip
+182dee5e6683a4bd91dc1b85ecadcef8f796f52d4fd3c16ae81dc4d19c574159  .rea-cache/downloads/crosspaste/metadata.properties
+5cc1751ecc54bd2242cd26b63ceb9a1cff1fdac546e6dbc60190f857bbbf4b08  .rea-cache/downloads/syncra/Syncra-macOS-arm64.dmg
+d697498ca579e190962297c63261ae7a55d2d34ea6f8fcd1872e60bbd2bde33b  .rea-cache/downloads/syncra/Syncra-Linux.deb
