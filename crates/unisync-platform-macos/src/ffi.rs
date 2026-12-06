@@ -1,0 +1,152 @@
+use std::ffi::c_void;
+use std::ptr;
+
+pub type LazyFileProvideFn =
+    extern "C" fn(token: u64, out_path_ptr: *mut *mut u8, out_path_len: *mut usize) -> i32;
+pub type LazyFileFreePathFn = extern "C" fn(path_ptr: *mut u8, path_len: usize);
+pub type LazyFileReleaseFn = extern "C" fn(token: u64);
+
+extern "C" {
+    pub fn unisync_macos_free_buffer(ptr: *mut u8, len: usize);
+
+    pub fn unisync_macos_pb_change_count() -> i64;
+    pub fn unisync_macos_pb_probe(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+    pub fn unisync_macos_pb_read_snapshot(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+
+    pub fn unisync_macos_pb_write_text(
+        origin_ptr: *const u8,
+        origin_len: usize,
+        plain_ptr: *const u8,
+        plain_len: usize,
+        html_ptr: *const u8,
+        html_len: usize,
+        rtf_ptr: *const u8,
+        rtf_len: usize,
+    ) -> i64;
+
+    pub fn unisync_macos_pb_write_image(
+        origin_ptr: *const u8,
+        origin_len: usize,
+        bytes_ptr: *const u8,
+        bytes_len: usize,
+        uti_ptr: *const u8,
+        uti_len: usize,
+    ) -> i64;
+
+    pub fn unisync_macos_pb_write_lazy_files(
+        origin_ptr: *const u8,
+        origin_len: usize,
+        tokens_ptr: *const u64,
+        token_count: usize,
+        provide_fn: LazyFileProvideFn,
+        free_path_fn: LazyFileFreePathFn,
+        release_fn: LazyFileReleaseFn,
+    ) -> i64;
+
+    pub fn unisync_macos_pb_fulfill_lazy_token(
+        token: u64,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+
+    pub fn unisync_macos_pb_backup() -> *mut c_void;
+    pub fn unisync_macos_pb_restore(handle: *mut c_void);
+
+    pub fn unisync_macos_make_window_non_activating(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_get_cursor_pos(out_x: *mut f64, out_y: *mut f64) -> i32;
+    pub fn unisync_macos_is_accessibility_trusted(prompt: bool) -> bool;
+    pub fn unisync_macos_simulate_paste_cmd_v() -> i32;
+
+    pub fn unisync_macos_keychain_set(
+        service_ptr: *const u8,
+        service_len: usize,
+        account_ptr: *const u8,
+        account_len: usize,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> i32;
+
+    pub fn unisync_macos_keychain_get(
+        service_ptr: *const u8,
+        service_len: usize,
+        account_ptr: *const u8,
+        account_len: usize,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+
+    pub fn unisync_macos_keychain_delete(
+        service_ptr: *const u8,
+        service_len: usize,
+        account_ptr: *const u8,
+        account_len: usize,
+    ) -> i32;
+
+    pub fn unisync_macos_vision_ocr(
+        image_ptr: *const u8,
+        image_len: usize,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+
+    pub fn unisync_macos_render_text_png(
+        text_ptr: *const u8,
+        text_len: usize,
+        width: i32,
+        height: i32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+}
+
+/// RAII owner for a byte buffer allocated in Swift via `Darwin.malloc`.
+pub struct SwiftBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl SwiftBuffer {
+    pub unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+
+    pub fn to_string_lossy(&self) -> String {
+        String::from_utf8_lossy(self.as_slice()).into_owned()
+    }
+}
+
+impl Drop for SwiftBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                unisync_macos_free_buffer(self.ptr, self.len);
+            }
+            self.ptr = ptr::null_mut();
+            self.len = 0;
+        }
+    }
+}
+
+/// Helper to invoke a Swift FFI function returning `(status, out_ptr, out_len)`.
+pub fn call_swift_buf<F>(f: F) -> (i32, SwiftBuffer)
+where
+    F: FnOnce(*mut *mut u8, *mut usize) -> i32,
+{
+    let mut ptr: *mut u8 = ptr::null_mut();
+    let mut len: usize = 0;
+    let status = f(&mut ptr, &mut len);
+    let buf = unsafe { SwiftBuffer::from_raw(ptr, len) };
+    (status, buf)
+}

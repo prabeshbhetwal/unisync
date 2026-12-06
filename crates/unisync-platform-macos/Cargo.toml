@@ -1,0 +1,29 @@
+[workspace]
+# Standalone workspace root while on feat/platform-macos to avoid merge conflicts
+# with root Cargo.toml; remove this [workspace] table when registering in root Cargo.toml.
+
+[package]
+name = "unisync-platform-macos"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/prabeshbhetwal/unisync"
+description = "Native macOS platform bridge for UniSync (NSPasteboard, lazy file provider, non-activating panel, CGEvent paste, Keychain, Apple Vision OCR, LaunchAgent)"
+
+[dependencies]
+unisync-core = { path = "../unisync-core" }
+unisync-protocol = { path = "../unisync-protocol" }
+tokio = { version = "1.43", features = ["full"] }
+thiserror = "2.0"
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v7", "v4", "serde"] }
+hex = "0.4"
+ciborium = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+blake3 = "1.8"
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = "3.15"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
