@@ -1,0 +1,116 @@
+//! Tier 3 Internet P2P QUIC transport powered by `iroh 1.6`.
+//!
+//! Uses the device's exact `Ed25519` secret key as the `iroh` identity (`EndpointId`),
+//! providing mandatory TLS 1.3 mutual authentication, UDP hole-punching across NATs/5G,
+//! and automatic encrypted public relay fallback at $0 hosting cost.
+
+#[cfg(feature = "iroh-transport")]
+use crate::crypto::DeviceIdentity;
+#[cfg(feature = "iroh-transport")]
+use crate::network::{NetworkError, UNISYNC_PAIR_ALPN};
+#[cfg(feature = "iroh-transport")]
+use iroh::endpoint::presets;
+#[cfg(feature = "iroh-transport")]
+use iroh::{Endpoint, EndpointId, SecretKey};
+#[cfg(feature = "iroh-transport")]
+use std::str::FromStr;
+#[cfg(feature = "iroh-transport")]
+use unisync_protocol::{decode_payload, encode_frame, WireMessage, MAX_FRAME_SIZE, UNISYNC_ALPN};
+
+#[cfg(feature = "iroh-transport")]
+pub struct IrohTransport {
+    endpoint: Endpoint,
+}
+
+#[cfg(feature = "iroh-transport")]
+impl IrohTransport {
+    /// Binds an `iroh` P2P QUIC endpoint using the device's Ed25519 secret key.
+    pub async fn bind(identity: &DeviceIdentity) -> Result<Self, NetworkError> {
+        let secret = SecretKey::from_bytes(&identity.ed25519_secret_bytes());
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(secret)
+            .alpns(vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        Ok(Self { endpoint })
+    }
+
+    /// Returns the string-encoded `EndpointId` advertised in QR codes, mDNS TXT, and Circle profiles.
+    pub fn node_id_string(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Dials a trusted peer over `iroh` P2P QUIC using its `EndpointId` string.
+    /// `iroh` verifies TLS 1.3 possession of the exact Ed25519 key matching `node_id_str`.
+    pub async fn connect_trusted_peer(
+        &self,
+        node_id_str: &str,
+    ) -> Result<iroh::endpoint::Connection, NetworkError> {
+        let endpoint_id = EndpointId::from_str(node_id_str)
+            .map_err(|e| NetworkError::Quic(format!("invalid iroh node id: {e}")))?;
+        self.endpoint
+            .connect(endpoint_id, UNISYNC_ALPN)
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))
+    }
+
+    /// Dials a peer over `iroh` specifically for SPAKE2 pairing (`/unisync/pair/1`).
+    pub async fn connect_for_pairing(
+        &self,
+        node_id_str: &str,
+    ) -> Result<iroh::endpoint::Connection, NetworkError> {
+        let endpoint_id = EndpointId::from_str(node_id_str)
+            .map_err(|e| NetworkError::Quic(format!("invalid iroh node id: {e}")))?;
+        self.endpoint
+            .connect(endpoint_id, UNISYNC_PAIR_ALPN)
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))
+    }
+
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+#[cfg(feature = "iroh-transport")]
+pub async fn write_iroh_message(
+    send: &mut iroh::endpoint::SendStream,
+    msg: &WireMessage,
+) -> Result<(), NetworkError> {
+    let framed = encode_frame(msg)?;
+    send.write_all(&framed)
+        .await
+        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(feature = "iroh-transport")]
+pub async fn read_iroh_message(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<Option<WireMessage>, NetworkError> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(NetworkError::Quic(e.to_string())),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(NetworkError::Protocol(
+            unisync_protocol::ProtocolError::FrameTooLarge {
+                size: len,
+                max: MAX_FRAME_SIZE,
+            },
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload)
+        .await
+        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+    Ok(Some(decode_payload(&payload)?))
+}

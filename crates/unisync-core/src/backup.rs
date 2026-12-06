@@ -1,0 +1,143 @@
+use crate::crypto::{xchacha_open, xchacha_seal, CryptoError};
+use argon2::{Algorithm, Argon2, Params, Version};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use unisync_protocol::PasteRecord;
+
+/// Magic header for encrypted UniSync backup files (`.unisync-backup`).
+pub const BACKUP_MAGIC: &[u8; 8] = b"UNISYNC1";
+
+#[derive(Debug, Error)]
+pub enum BackupError {
+    #[error("invalid backup magic or truncated header")]
+    InvalidFormat,
+    #[error("key derivation failed: {0}")]
+    Kdf(String),
+    #[error("crypto error (wrong passphrase or corrupted backup): {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("serialization error: {0}")]
+    Serialization(String),
+    #[error("unsafe file path inside archive: {0}")]
+    UnsafePath(String),
+}
+
+/// Binary blob bundled inside an encrypted backup archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupBlob {
+    pub blake3: [u8; 32],
+    pub bytes: Vec<u8>,
+}
+
+/// Plaintext payload sealed inside `.unisync-backup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupArchive {
+    pub schema_version: u32,
+    pub exported_at_ms: u64,
+    pub items: Vec<PasteRecord>,
+    pub blobs: Vec<BackupBlob>,
+}
+
+fn derive_backup_key(passphrase: &str, salt: &[u8; 16]) -> Result<[u8; 32], BackupError> {
+    // OWASP-aligned Argon2id parameters (64 MiB, 3 iterations, 1 lane) — fast (~120 ms) yet strong.
+    let params = Params::new(64 * 1024, 3, 1, Some(32))
+        .map_err(|e| BackupError::Kdf(e.to_string()))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|e| BackupError::Kdf(e.to_string()))?;
+    Ok(key)
+}
+
+/// Exports clipboard history + blobs into an Argon2id + XChaCha20-Poly1305 authenticated binary blob.
+/// Layout: `MAGIC (8 B) || SALT (16 B) || NONCE (24 B) || CIPHERTEXT`.
+pub fn export_encrypted_backup(
+    archive: &BackupArchive,
+    passphrase: &str,
+) -> Result<Vec<u8>, BackupError> {
+    for item in &archive.items {
+        item.validate_file_paths().map_err(BackupError::UnsafePath)?;
+    }
+
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let key = derive_backup_key(passphrase, &salt)?;
+
+    let mut plain = Vec::new();
+    ciborium::into_writer(archive, &mut plain)
+        .map_err(|e| BackupError::Serialization(e.to_string()))?;
+
+    let mut aad = Vec::with_capacity(8 + 16);
+    aad.extend_from_slice(BACKUP_MAGIC);
+    aad.extend_from_slice(&salt);
+
+    let (nonce, ct) = xchacha_seal(&key, &aad, &plain)?;
+    let mut out = Vec::with_capacity(8 + 16 + 24 + ct.len());
+    out.extend_from_slice(BACKUP_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts, authenticates, and path-validates an encrypted `.unisync-backup` archive.
+pub fn import_encrypted_backup(
+    data: &[u8],
+    passphrase: &str,
+) -> Result<BackupArchive, BackupError> {
+    if data.len() < 8 + 16 + 24 + 16 || &data[..8] != BACKUP_MAGIC {
+        return Err(BackupError::InvalidFormat);
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&data[8..24]);
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&data[24..48]);
+    let ct = &data[48..];
+
+    let key = derive_backup_key(passphrase, &salt)?;
+    let mut aad = Vec::with_capacity(8 + 16);
+    aad.extend_from_slice(BACKUP_MAGIC);
+    aad.extend_from_slice(&salt);
+
+    let plain = xchacha_open(&key, &nonce, &aad, ct)?;
+    let archive: BackupArchive = ciborium::from_reader(plain.as_slice())
+        .map_err(|e| BackupError::Serialization(e.to_string()))?;
+
+    // Validate all item paths and blob BLAKE3 digests
+    for item in &archive.items {
+        item.validate_file_paths().map_err(BackupError::UnsafePath)?;
+    }
+    for blob in &archive.blobs {
+        let actual = *blake3::hash(&blob.bytes).as_bytes();
+        if actual != blob.blake3 {
+            return Err(BackupError::Crypto(CryptoError::DecryptFailed));
+        }
+    }
+    Ok(archive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_backup_roundtrip_and_wrong_passphrase() {
+        let bytes = b"hello encrypted backup blob".to_vec();
+        let archive = BackupArchive {
+            schema_version: 1,
+            exported_at_ms: 1_733_500_000_000,
+            items: vec![],
+            blobs: vec![BackupBlob {
+                blake3: *blake3::hash(&bytes).as_bytes(),
+                bytes,
+            }],
+        };
+        let sealed = export_encrypted_backup(&archive, "correct-horse-battery-staple").unwrap();
+        let restored = import_encrypted_backup(&sealed, "correct-horse-battery-staple").unwrap();
+        assert_eq!(restored, archive);
+
+        assert!(import_encrypted_backup(&sealed, "wrong-passphrase").is_err());
+    }
+}

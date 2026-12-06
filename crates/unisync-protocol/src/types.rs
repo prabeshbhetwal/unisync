@@ -1,0 +1,409 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use uuid::Uuid;
+
+/// Stable 128-bit device identifier derived from `BLAKE3(ed25519_public_key)[0..16]`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DeviceId(pub [u8; 16]);
+
+impl DeviceId {
+    pub fn from_ed25519_pub(pub_key: &[u8; 32]) -> Self {
+        let hash = blake3::hash(pub_key);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&hash.as_bytes()[..16]);
+        Self(out)
+    }
+
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, hex::FromHexError> {
+        let bytes = hex::decode(s)?;
+        if bytes.len() != 16 {
+            return Err(hex::FromHexError::InvalidStringLength);
+        }
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(&bytes);
+        Ok(Self(arr))
+    }
+}
+
+impl fmt::Debug for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeviceId({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// Stable 128-bit Signed Device Circle identifier.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CircleId(pub [u8; 16]);
+
+impl CircleId {
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, hex::FromHexError> {
+        let bytes = hex::decode(s)?;
+        if bytes.len() != 16 {
+            return Err(hex::FromHexError::InvalidStringLength);
+        }
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(&bytes);
+        Ok(Self(arr))
+    }
+}
+
+impl fmt::Debug for CircleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CircleId({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for CircleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// Operating system / runtime family of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PlatformKind {
+    MacOs = 0,
+    Windows = 1,
+    Linux = 2,
+    Android = 3,
+    Ios = 4,
+    Browser = 5,
+    Headless = 6,
+}
+
+impl PlatformKind {
+    pub fn is_apple(&self) -> bool {
+        matches!(self, Self::MacOs | Self::Ios)
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+            Self::Android => "Android",
+            Self::Ios => "iOS",
+            Self::Browser => "Browser",
+            Self::Headless => "Headless",
+        }
+    }
+}
+
+/// Ordered 4-tier transport preference (lower discriminant = faster / more direct).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TransportTier {
+    /// Physical local Wi-Fi / Ethernet via mDNS.
+    Lan = 0,
+    /// Mesh VPN interfaces (Tailscale 100.64.0.0/10, WireGuard, ZeroTier).
+    MeshVpn = 1,
+    /// Direct internet P2P via iroh QUIC hole-punching + public relay fallback.
+    P2pIroh = 2,
+    /// Optional user-self-hosted zero-knowledge encrypted offline mailbox relay.
+    OfflineRelay = 3,
+}
+
+/// Reachable IP endpoint for a peer (LAN or Mesh VPN).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EndpointAddr {
+    pub ip: String,
+    pub port: u16,
+    pub prefix_len: u8,
+    pub tier: TransportTier,
+    pub interface_name: Option<String>,
+    /// Populated locally on observation; never trusted from untrusted wire payloads.
+    pub last_seen_ms: u64,
+}
+
+/// Canonical 7-type clipboard classification (matches ARCHITECTURE.md §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PasteType {
+    Text = 0,
+    Url = 1,
+    Html = 2,
+    File = 3,
+    Image = 4,
+    Rtf = 5,
+    Color = 6,
+}
+
+impl PasteType {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Text),
+            1 => Some(Self::Url),
+            2 => Some(Self::Html),
+            3 => Some(Self::File),
+            4 => Some(Self::Image),
+            5 => Some(Self::Rtf),
+            6 => Some(Self::Color),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn is_media_or_file(self) -> bool {
+        matches!(self, Self::File | Self::Image)
+    }
+}
+
+/// Metadata for a single file or directory inside a File/Folder paste item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// POSIX-style relative path inside the copied set (validated against path traversal).
+    pub relative_path: String,
+    pub size_bytes: u64,
+    /// BLAKE3-256 cryptographic digest of file contents (all zeros for directories).
+    pub blake3: [u8; 32],
+    pub is_dir: bool,
+    pub unix_mode: Option<u32>,
+}
+
+/// Reference to a lazily-fetched binary blob (image or file bundle).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// BLAKE3-256 hash of the blob (for single images/files) or canonical manifest hash for directories.
+    pub blob_hash: [u8; 32],
+    pub total_size_bytes: u64,
+    /// Original filename if single file/image.
+    pub file_name: Option<String>,
+    /// Image dimensions when `rep_type == PasteType::Image`.
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    /// Optional small preview thumbnail (WebP/PNG bytes, typically ≤ 32 KiB) carried inline for instant UI display.
+    pub thumbnail_bytes: Option<Vec<u8>>,
+    /// Per-file entries when `rep_type == PasteType::File`.
+    pub file_manifest: Vec<FileEntry>,
+}
+
+/// Single representation inside an atomic multi-representation clipboard record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteRepresentation {
+    pub rep_type: PasteType,
+    pub mime_type: String,
+    /// Inline UTF-8 / HTML / RTF / Color payload bytes (absent when stored as lazy blob).
+    pub inline_data: Option<Vec<u8>>,
+    /// Lazy blob descriptor for images and files.
+    pub blob_ref: Option<BlobRef>,
+    /// Total byte size of this representation.
+    pub size_bytes: u64,
+}
+
+/// Hybrid Logical Clock timestamp providing strict total ordering across devices without trusting wall clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HlcTimestamp {
+    pub physical_ms: u64,
+    pub logical: u32,
+    pub node_id: DeviceId,
+}
+
+impl HlcTimestamp {
+    pub fn zero(node_id: DeviceId) -> Self {
+        Self {
+            physical_ms: 0,
+            logical: 0,
+            node_id,
+        }
+    }
+
+    pub fn new(physical_ms: u64, logical: u32, node_id: DeviceId) -> Self {
+        Self {
+            physical_ms,
+            logical,
+            node_id,
+        }
+    }
+}
+
+/// Normalized color payload when `PasteType::Color` is detected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorInfo {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    pub hex: String,
+}
+
+/// Atomic multi-representation clipboard item synced across the Signed Device Circle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteRecord {
+    pub id: Uuid,
+    pub origin_device_id: DeviceId,
+    pub created_hlc: HlcTimestamp,
+    pub updated_hlc: HlcTimestamp,
+    pub primary_type: PasteType,
+    /// BLAKE3-256 content hash over the canonical primary representation for deduplication & integrity.
+    pub content_hash: [u8; 32],
+    pub representations: Vec<PasteRepresentation>,
+    pub source_app_id: Option<String>,
+    pub source_app_name: Option<String>,
+    pub is_code_snippet: bool,
+    pub code_language: Option<String>,
+    pub color_info: Option<ColorInfo>,
+    pub is_pinned: bool,
+    pub is_deleted: bool,
+    pub tags: Vec<String>,
+    pub ocr_text: Option<String>,
+    pub url_title: Option<String>,
+    pub total_size_bytes: u64,
+    pub expires_at_ms: Option<u64>,
+    /// Multi-hop cross-subnet relay loop guard.
+    pub relay_seen: Vec<DeviceId>,
+}
+
+impl PasteRecord {
+    /// Returns the best plain-text preview string for search indexing or UI cards.
+    pub fn plain_text_preview(&self) -> Option<String> {
+        // Prefer explicit Text or Url inline representation
+        for preferred in [PasteType::Text, PasteType::Url, PasteType::Color] {
+            if let Some(rep) = self.representations.iter().find(|r| r.rep_type == preferred) {
+                if let Some(bytes) = &rep.inline_data {
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        // Fallback to any inline UTF-8 representation
+        for rep in &self.representations {
+            if let Some(bytes) = &rep.inline_data {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        // Fallback to OCR text or filenames
+        if let Some(ocr) = &self.ocr_text {
+            return Some(ocr.clone());
+        }
+        for rep in &self.representations {
+            if let Some(blob) = &rep.blob_ref {
+                if !blob.file_manifest.is_empty() {
+                    let names: Vec<&str> = blob
+                        .file_manifest
+                        .iter()
+                        .take(5)
+                        .map(|e| e.relative_path.as_str())
+                        .collect();
+                    return Some(names.join(", "));
+                }
+                if let Some(name) = &blob.file_name {
+                    return Some(name.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Validates all file paths in any `FileEntry` manifest to prevent path traversal attacks.
+    pub fn validate_file_paths(&self) -> Result<(), String> {
+        for rep in &self.representations {
+            if let Some(blob) = &rep.blob_ref {
+                for entry in &blob.file_manifest {
+                    validate_relative_path(&entry.relative_path)?;
+                }
+                if let Some(name) = &blob.file_name {
+                    if name.contains('/') || name.contains('\\') || name == ".." || name == "." {
+                        return Err(format!("invalid file_name: {name}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Strict path traversal guard for incoming remote file manifests.
+pub fn validate_relative_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("empty relative path".into());
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(format!("absolute path rejected: {path}"));
+    }
+    if path.contains('\\') || path.contains('\0') {
+        return Err(format!("invalid separator or NUL in path: {path}"));
+    }
+    // Reject Windows drive prefixes like C:foo
+    if path.len() >= 2 && path.as_bytes()[1] == b':' {
+        return Err(format!("drive prefix rejected: {path}"));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!("unsafe path segment in: {path}"));
+        }
+    }
+    Ok(())
+}
+
+/// CRDT state mutation synced across all devices in the Signed Device Circle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PasteMutation {
+    Delete {
+        item_id: Uuid,
+        hlc: HlcTimestamp,
+    },
+    SetPinned {
+        item_id: Uuid,
+        pinned: bool,
+        hlc: HlcTimestamp,
+    },
+    SetTags {
+        item_id: Uuid,
+        tags: Vec<String>,
+        hlc: HlcTimestamp,
+    },
+    EditText {
+        item_id: Uuid,
+        new_text: String,
+        new_html: Option<String>,
+        hlc: HlcTimestamp,
+    },
+    SetOcrText {
+        item_id: Uuid,
+        ocr_text: String,
+        hlc: HlcTimestamp,
+    },
+}
+
+impl PasteMutation {
+    pub fn item_id(&self) -> Uuid {
+        match self {
+            Self::Delete { item_id, .. }
+            | Self::SetPinned { item_id, .. }
+            | Self::SetTags { item_id, .. }
+            | Self::EditText { item_id, .. }
+            | Self::SetOcrText { item_id, .. } => *item_id,
+        }
+    }
+
+    pub fn hlc(&self) -> HlcTimestamp {
+        match self {
+            Self::Delete { hlc, .. }
+            | Self::SetPinned { hlc, .. }
+            | Self::SetTags { hlc, .. }
+            | Self::EditText { hlc, .. }
+            | Self::SetOcrText { hlc, .. } => *hlc,
+        }
+    }
+}

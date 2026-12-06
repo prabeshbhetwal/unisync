@@ -1,0 +1,12 @@
+[package]
+name = "unisync-sqlcipher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained SQLCipher 4 + SQLite 3.54 + pure-C libtomcrypt static build (zero OpenSSL, zero Perl)"
+build = "build.rs"
+
+[build-dependencies]
+cc = "1.2"
+sqlcipher-src = "420.0.0"

@@ -1,0 +1,6 @@
+# Workaround for upstream `iroh 1.6` shipping `crate-type = ["lib", "cdylib"]`:
+# On Windows MinGW GNU, exporting all internal symbols from debug `iroh.dll` overflows
+# the 16-bit PE export ordinal limit (65,535). Excluding unannotated symbols fixes linking
+# while keeping static `libiroh.rlib` linking intact.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-all-symbols"]

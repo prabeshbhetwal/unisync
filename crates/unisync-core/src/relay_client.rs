@@ -1,0 +1,100 @@
+//! Tier 4 optional user-self-hosted zero-knowledge offline mailbox relay client.
+//!
+//! All payloads are encrypted client-side with `XChaCha20-Poly1305` (`RelayEnvelope`)
+//! derived from the circle's epoch secret key. The relay server only stores opaque
+//! ciphertext envelopes indexed by a blind `circle_routing_tag` with short TTLs.
+
+use crate::clock::now_unix_ms;
+use crate::crypto::{compute_relay_routing_tag, open_relay_envelope, seal_relay_envelope, CryptoError};
+use thiserror::Error;
+use unisync_protocol::{CircleId, RelayEnvelope, WireMessage};
+
+#[derive(Debug, Error)]
+pub enum RelayError {
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("relay rejected request with status {0}")]
+    Status(u16),
+    #[error("relay URL not configured")]
+    NotConfigured,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayClient {
+    base_url: String,
+    bearer_token: Option<String>,
+    http: reqwest::Client,
+}
+
+impl RelayClient {
+    pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        Self {
+            base_url,
+            bearer_token,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Encrypts `msg` into a zero-knowledge `RelayEnvelope` and POSTs it to `/v1/envelopes`.
+    pub async fn upload_message(
+        &self,
+        circle_id: CircleId,
+        epoch: u64,
+        circle_secret_epoch_key: &[u8; 32],
+        msg: &WireMessage,
+        ttl_secs: u64,
+    ) -> Result<RelayEnvelope, RelayError> {
+        let env = seal_relay_envelope(
+            circle_id,
+            epoch,
+            circle_secret_epoch_key,
+            msg,
+            now_unix_ms(),
+            ttl_secs,
+        )?;
+        let url = format!("{}/v1/envelopes", self.base_url);
+        let mut req = self.http.post(&url).json(&env);
+        if let Some(tok) = &self.bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(RelayError::Status(resp.status().as_u16()));
+        }
+        Ok(env)
+    }
+
+    /// Polls `/v1/envelopes/<routing_tag_hex>?since_ms=<ms>` and decrypts valid circle messages.
+    pub async fn poll_messages(
+        &self,
+        circle_id: CircleId,
+        epoch: u64,
+        circle_secret_epoch_key: &[u8; 32],
+        since_ms: u64,
+    ) -> Result<Vec<(RelayEnvelope, WireMessage)>, RelayError> {
+        let tag_hex = hex::encode(compute_relay_routing_tag(circle_id, epoch));
+        let url = format!(
+            "{}/v1/envelopes/{tag_hex}?since_ms={since_ms}",
+            self.base_url
+        );
+        let mut req = self.http.get(&url);
+        if let Some(tok) = &self.bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(RelayError::Status(resp.status().as_u16()));
+        }
+        let envelopes: Vec<RelayEnvelope> = resp.json().await?;
+        let mut decoded = Vec::new();
+        for env in envelopes {
+            if let Ok(msg) = open_relay_envelope(circle_id, circle_secret_epoch_key, &env) {
+                decoded.push((env, msg));
+            }
+        }
+        Ok(decoded)
+    }
+}

@@ -1,0 +1,92 @@
+use crate::types::{CircleId, DeviceId, EndpointAddr, PlatformKind};
+use serde::{Deserialize, Serialize};
+
+/// Public identity and connectivity descriptor for a device in the Signed Device Circle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub platform: PlatformKind,
+    pub os_version: String,
+    pub app_version: String,
+    /// Long-term Ed25519 verifying key (32 bytes).
+    pub ed25519_pub: [u8; 32],
+    /// Long-term X25519 static public key (32 bytes).
+    pub x25519_pub: [u8; 32],
+    /// Optional iroh NodeId (base32/hex string) for Tier 3 internet P2P QUIC traversal.
+    pub iroh_node_id: Option<String>,
+    /// Recently observed LAN / Mesh VPN endpoints (LRU capped at 8).
+    pub endpoints: Vec<EndpointAddr>,
+}
+
+/// Cryptographically signed membership action inside a circle epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CircleAction {
+    Create {
+        founder: DeviceProfile,
+    },
+    AddMember {
+        member: DeviceProfile,
+    },
+    RevokeMember {
+        revoked_device_id: DeviceId,
+        reason: String,
+    },
+    UpdateProfile {
+        profile: DeviceProfile,
+    },
+}
+
+/// Unsigned canonical payload signed by `author_device_id` to produce a `CircleEpoch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircleEpochBody {
+    pub circle_id: CircleId,
+    pub epoch: u64,
+    /// BLAKE3-256 hash of the previous canonical `CircleEpoch` CBOR bytes (all zeros for epoch 0).
+    pub prev_epoch_hash: [u8; 32],
+    pub author_device_id: DeviceId,
+    pub timestamp_ms: u64,
+    pub action: CircleAction,
+    /// Full active member set after applying `action` (sorted by `device_id` for determinism).
+    pub members: Vec<DeviceProfile>,
+    /// Cumulative set of revoked device IDs (sorted by `device_id`).
+    pub revoked_ids: Vec<DeviceId>,
+}
+
+/// Tamper-evident, hash-chained membership epoch for a Signed Device Circle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircleEpoch {
+    pub body: CircleEpochBody,
+    /// Ed25519 signature (64 bytes) by `body.author_device_id` over
+    /// `b"unisync-circle-epoch-v1" || canonical_cbor(body)`.
+    pub signature: Vec<u8>,
+}
+
+impl CircleEpoch {
+    /// Returns the domain-separated message bytes signed by the authorizing member's Ed25519 key.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, crate::wire::ProtocolError> {
+        let mut buf = b"unisync-circle-epoch-v1".to_vec();
+        ciborium::into_writer(&self.body, &mut buf)
+            .map_err(|e| crate::wire::ProtocolError::Encode(e.to_string()))?;
+        Ok(buf)
+    }
+
+    /// Computes the BLAKE3-256 hash of this signed epoch for hash-chaining to `epoch + 1`.
+    pub fn epoch_hash(&self) -> Result<[u8; 32], crate::wire::ProtocolError> {
+        let mut buf = Vec::new();
+        ciborium::into_writer(self, &mut buf)
+            .map_err(|e| crate::wire::ProtocolError::Encode(e.to_string()))?;
+        Ok(*blake3::hash(&buf).as_bytes())
+    }
+}
+
+/// Full circle state transferred ONLY over an authenticated & encrypted channel
+/// (SPAKE2 `k_handshake_aead` during pairing or mTLS during live sync).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircleSnapshot {
+    pub latest_epoch: CircleEpoch,
+    pub epoch_chain: Vec<CircleEpoch>,
+    /// Current 256-bit circle epoch secret (rotated on every device revocation).
+    /// Used to derive offline relay AEAD keys and circle routing tags.
+    pub circle_secret_epoch_key: [u8; 32],
+}

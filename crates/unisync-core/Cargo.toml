@@ -1,0 +1,54 @@
+[package]
+name = "unisync-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared E2EE sync engine, SPAKE2 pairing, Signed Device Circle, SQLCipher storage, and 4-tier transport for UniSync"
+
+[features]
+default = ["sqlcipher", "iroh-transport"]
+sqlcipher = ["rusqlite/in_gecko", "dep:unisync-sqlcipher"]
+plain-sqlite = ["rusqlite/bundled"]
+iroh-transport = ["dep:iroh"]
+
+[dependencies]
+unisync-protocol.workspace = true
+unisync-sqlcipher = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+ciborium.workspace = true
+uuid.workspace = true
+hex.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+spake2.workspace = true
+chacha20poly1305.workspace = true
+argon2.workspace = true
+blake3.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rand.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+tokio.workspace = true
+iroh = { workspace = true, optional = true }
+mdns-sd.workspace = true
+if-addrs.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+
+rusqlite = { version = "0.43", default-features = false, features = ["modern_sqlite", "functions", "vtab"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true
