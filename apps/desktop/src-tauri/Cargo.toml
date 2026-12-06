@@ -1,0 +1,32 @@
+[package]
+name = "unisync-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "UniSync cross-platform E2EE universal clipboard desktop application (Tauri 2)"
+build = "build.rs"
+
+[lib]
+name = "unisync_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+unisync-core = { path = "../../../crates/unisync-core" }
+unisync-protocol = { path = "../../../crates/unisync-protocol" }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v7"] }
+base64 = "0.22"
+directories = "6.0"
+
+[target.'cfg(windows)'.dependencies]
+unisync-platform-windows = { path = "../../../crates/unisync-platform-windows" }

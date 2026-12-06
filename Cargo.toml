@@ -4,6 +4,8 @@ members = [
     "crates/unisync-sqlcipher",
     "crates/unisync-protocol",
     "crates/unisync-core",
+    "crates/unisync-platform-windows",
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]

@@ -1,0 +1,42 @@
+//! Native Windows platform engine for UniSync.
+//!
+//! Provides:
+//! - Pure event-driven clipboard monitoring (`AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`)
+//! - Multi-representation capture & write (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`/`CF_DIB`, `CF_HDROP`)
+//! - Delayed `CF_HDROP` rendering (`WM_RENDERFORMAT`) for lazy on-demand remote file download on Ctrl+V
+//! - Privacy & loop guards (`UniSyncOrigin`, `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`)
+//! - Non-activating floating window helper (`WS_EX_NOACTIVATE`) & `SendInput` `Ctrl+V` auto-paste
+//! - Built-in Windows WinRT OCR (`Windows.Media.Ocr`) & `HKCU\Run` autostart
+
+pub mod cf_html;
+#[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
+pub mod input;
+#[cfg(windows)]
+pub mod system;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("Win32 API call `{api}` failed (code={code})")]
+    Win32 { api: &'static str, code: u32 },
+    #[error("clipboard open timed out due to contention")]
+    ClipboardContention,
+    #[error("OCR failed: {0}")]
+    Ocr(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("engine error: {0}")]
+    Engine(#[from] unisync_core::EngineError),
+    #[error("platform error: {0}")]
+    Other(String),
+}
+
+#[cfg(windows)]
+pub use clipboard::{WindowsClipboardService, ClipboardWriteRequest};
+#[cfg(windows)]
+pub use input::{get_cursor_screen_pos, make_hwnd_non_activating, simulate_paste_ctrl_v};
+#[cfg(windows)]
+pub use system::{recognize_text_from_image_bytes, set_autostart};
