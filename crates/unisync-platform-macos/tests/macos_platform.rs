@@ -1,0 +1,416 @@
+#![cfg(target_os = "macos")]
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
+use unisync_core::{
+    evaluate_capture_policy, CaptureDecision, ClipboardProbe, DeviceIdentity, EngineConfig,
+    EngineEvent, PrivacyPolicyConfig, SecretVault, UniSyncEngine, ORIGIN_MARKER_MACOS,
+};
+use unisync_platform_macos::{
+    fulfill_lazy_file_token, get_cursor_screen_pos, is_accessibility_trusted,
+    make_window_non_activating, probe_pasteboard, read_pasteboard_snapshot,
+    recognize_text_from_image_bytes, register_lazy_remote_files, render_text_png,
+    set_autostart_in_dir, write_image_with_origin, write_text_with_origin, KeychainSecretVault,
+    MacosClipboardService, PasteboardBackupGuard, PlatformError, LAUNCH_AGENT_LABEL,
+};
+use unisync_protocol::{PairingMode, PlatformKind};
+use uuid::Uuid;
+
+/// Serializes tests that touch the global macOS `NSPasteboard.general`.
+fn pasteboard_test_mutex() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn test_engine_config(dir: &Path, name: &str, platform: PlatformKind) -> EngineConfig {
+    let mut cfg = EngineConfig::default_for(dir.to_path_buf(), name.to_string(), platform);
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.enable_mdns = false;
+    cfg.enable_iroh = false;
+    cfg
+}
+
+#[test]
+fn vision_ocr_extracts_text_from_rendered_png() {
+    let png_bytes = render_text_png("UNISYNC MACOS 2026", 840, 200)
+        .expect("CoreGraphics should render test PNG");
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "rendered buffer must be a valid PNG"
+    );
+
+    let extracted = recognize_text_from_image_bytes(&png_bytes)
+        .expect("Apple Vision OCR should succeed on rendered PNG");
+    let upper = extracted.to_uppercase();
+    assert!(
+        upper.contains("UNISYNC") && upper.contains("MACOS") && upper.contains("2026"),
+        "expected Vision OCR to extract 'UNISYNC MACOS 2026', got: {extracted:?}"
+    );
+}
+
+#[test]
+fn pasteboard_write_with_origin_marker_evaluates_to_ignore() {
+    let _lock = pasteboard_test_mutex().blocking_lock();
+    let _backup = PasteboardBackupGuard::capture();
+
+    let plain = "UniSync macOS multi-rep probe test";
+    let html = "<strong>UniSync macOS multi-rep probe test</strong>";
+    let rtf = br"{\rtf1\ansi UniSync macOS multi-rep probe test}";
+
+    let written_cc = write_text_with_origin("test-origin-marker", Some(plain), Some(html), Some(rtf))
+        .expect("write_text_with_origin should succeed");
+    assert!(written_cc >= 0);
+
+    let probe_res = probe_pasteboard().expect("probe_pasteboard should succeed");
+    assert!(!probe_res.torn_read);
+    assert_eq!(probe_res.before_change_count, probe_res.after_change_count);
+    assert!(
+        probe_res
+            .probe
+            .advertised_formats
+            .iter()
+            .any(|f| f == ORIGIN_MARKER_MACOS),
+        "expected {ORIGIN_MARKER_MACOS} in {:?}",
+        probe_res.probe.advertised_formats
+    );
+
+    let decision = evaluate_capture_policy(&probe_res.probe, &PrivacyPolicyConfig::default_enabled());
+    assert_eq!(
+        decision,
+        CaptureDecision::Ignore {
+            reason: "self_origin_marker"
+        }
+    );
+
+    let snap = read_pasteboard_snapshot().expect("read_pasteboard_snapshot should succeed");
+    assert!(!snap.torn_read);
+    assert_eq!(snap.plain_text.as_deref(), Some(plain));
+    assert_eq!(snap.html.as_deref(), Some(html));
+    assert_eq!(snap.rtf.as_deref(), Some(rtf.as_slice()));
+}
+
+#[test]
+fn pasteboard_raw_png_preserves_hidpi_dimensions_and_origin_marker() {
+    let _lock = pasteboard_test_mutex().blocking_lock();
+    let _backup = PasteboardBackupGuard::capture();
+
+    let png = render_text_png("HIDPI", 288, 144).expect("render HiDPI PNG");
+    write_image_with_origin("img-origin-test", &png, "image/png")
+        .expect("write_image_with_origin should succeed");
+
+    let probe_res = probe_pasteboard().expect("probe_pasteboard");
+    assert_eq!(
+        evaluate_capture_policy(&probe_res.probe, &PrivacyPolicyConfig::default_enabled()),
+        CaptureDecision::Ignore {
+            reason: "self_origin_marker"
+        }
+    );
+
+    let snap = read_pasteboard_snapshot().expect("read_pasteboard_snapshot");
+    let img = snap.image.expect("image should be present on pasteboard");
+    assert_eq!(img.mime_type, "image/png");
+    assert_eq!(img.width, Some(288));
+    assert_eq!(img.height, Some(144));
+    assert_eq!(img.bytes, png);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
+    let _lock = pasteboard_test_mutex().lock().await;
+    let _backup = PasteboardBackupGuard::capture();
+
+    let sender_dir = tempdir().unwrap();
+    let receiver_dir = tempdir().unwrap();
+    let staging_dir = tempdir().unwrap();
+
+    let sender = UniSyncEngine::start(test_engine_config(
+        sender_dir.path(),
+        "PrabeshPC",
+        PlatformKind::Windows,
+    ))
+    .await
+    .expect("start sender");
+    let receiver = UniSyncEngine::start(test_engine_config(
+        receiver_dir.path(),
+        "PraBookPro",
+        PlatformKind::MacOs,
+    ))
+    .await
+    .expect("start receiver");
+
+    let mut rx_events = receiver.subscribe();
+
+    // Pair sender and receiver over loopback QUIC TLS 1.3 mTLS
+    let pin = sender
+        .start_pairing_acceptor(PairingMode::Pin6, 120)
+        .unwrap()
+        .pin6
+        .unwrap();
+    receiver
+        .pair_with_pin(sender.local_quic_addr(), &pin)
+        .await
+        .expect("pair");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Sender copies a file
+    let src_file = sender_dir.path().join("quarterly-report.txt");
+    let payload = b"Lazy macOS NSPasteboardItemDataProvider verified payload!\n".repeat(128);
+    std::fs::write(&src_file, &payload).unwrap();
+
+    let file_rec = sender
+        .capture_local_files(
+            vec![src_file],
+            &ClipboardProbe {
+                source_app_name: Some("Explorer".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("captured file");
+    let blob_hash = file_rec.representations[0]
+        .blob_ref
+        .as_ref()
+        .unwrap()
+        .blob_hash;
+
+    // Receiver gets lightweight metadata over QUIC
+    let remote_rec = timeout(Duration::from_secs(5), async {
+        loop {
+            match rx_events.recv().await {
+                Ok(EngineEvent::RemotePasteReceived(r)) if r.id == file_rec.id => return r,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("receiver should get remote file record");
+
+    // Confirm ZERO bytes downloaded prior to paste!
+    assert!(!receiver.blob_store().has_blob(&blob_hash));
+
+    // Register lazy NSPasteboardItemDataProvider promise on macOS pasteboard
+    let reg = register_lazy_remote_files(&receiver, &remote_rec, staging_dir.path().to_path_buf())
+        .expect("register lazy files");
+    assert_eq!(reg.tokens.len(), 1);
+
+    // Probe only metadata: must advertise com.unisync.origin + public.file-url without pulling bytes!
+    let probe_res = probe_pasteboard().expect("probe lazy pasteboard");
+    assert_eq!(
+        evaluate_capture_policy(&probe_res.probe, &PrivacyPolicyConfig::default_enabled()),
+        CaptureDecision::Ignore {
+            reason: "self_origin_marker"
+        }
+    );
+    assert!(
+        probe_res
+            .probe
+            .advertised_formats
+            .iter()
+            .any(|f| f == "public.file-url"),
+        "expected public.file-url promise in {:?}",
+        probe_res.probe.advertised_formats
+    );
+    assert!(
+        !receiver.blob_store().has_blob(&blob_hash),
+        "probe must NOT trigger lazy remote blob download"
+    );
+
+    // Trigger Swift NSPasteboardItemDataProvider -> Rust callback -> QUIC pull -> BLAKE3 verify -> staging!
+    let file_url = fulfill_lazy_file_token(reg.tokens[0])
+        .expect("lazy NSPasteboardItemDataProvider fulfillment should succeed");
+    assert!(
+        file_url.starts_with("file://"),
+        "expected file:// URL, got {file_url}"
+    );
+
+    let staged_path = staging_dir
+        .path()
+        .join(remote_rec.id.to_string())
+        .join("quarterly-report.txt");
+    assert!(
+        staged_path.exists(),
+        "expected staged file at {}",
+        staged_path.display()
+    );
+    let staged_bytes = std::fs::read(&staged_path).expect("read staged file");
+    assert_eq!(staged_bytes, payload);
+    assert!(receiver.blob_store().has_blob(&blob_hash));
+
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[test]
+fn cursor_pos_accessibility_and_window_null_guard_execute_cleanly() {
+    let (x, y) = get_cursor_screen_pos();
+    assert!(x.is_finite() && y.is_finite(), "cursor pos must be finite: ({x}, {y})");
+
+    // Must return cleanly without prompting or crashing
+    let _trusted: bool = is_accessibility_trusted(false);
+
+    // Null pointer must be rejected safely
+    let err = unsafe { make_window_non_activating(std::ptr::null_mut()) };
+    assert!(matches!(err, Err(PlatformError::InvalidArgument(_))));
+}
+
+#[test]
+fn launch_agent_autostart_writes_and_removes_valid_plist() {
+    let dir = tempdir().unwrap();
+    let app_path = Path::new("/Applications/UniSync & Co.app/Contents/MacOS/unisync-desktop");
+
+    set_autostart_in_dir(dir.path(), true, app_path).expect("enable autostart");
+    let plist_path = dir.path().join("com.unisync.desktop.plist");
+    assert!(plist_path.exists());
+
+    let contents = std::fs::read_to_string(&plist_path).unwrap();
+    assert!(contents.contains(LAUNCH_AGENT_LABEL));
+    assert!(contents.contains("UniSync &amp; Co.app/Contents/MacOS/unisync-desktop"));
+    assert!(contents.contains("<key>RunAtLoad</key>"));
+    assert!(contents.contains("<true/>"));
+
+    set_autostart_in_dir(dir.path(), false, app_path).expect("disable autostart");
+    assert!(!plist_path.exists());
+}
+
+#[test]
+fn keychain_secret_vault_roundtrip_update_and_delete() {
+    let test_service = format!("com.unisync.test.{}", Uuid::new_v4());
+    let vault = KeychainSecretVault::with_service_and_account(&test_service, "unit-test-account");
+
+    // Ensure clean state
+    vault.delete_secrets().expect("clean initial keychain entry");
+    assert!(vault.load_secrets().expect("empty load").is_none());
+
+    // Save first identity (SecItemAdd)
+    let id1 = DeviceIdentity::generate();
+    vault.save_secrets(id1.secrets()).expect("SecItemAdd");
+    let loaded1 = vault
+        .load_secrets()
+        .expect("SecItemCopyMatching")
+        .expect("secrets must exist");
+    assert_eq!(
+        DeviceIdentity::from_secrets(loaded1).device_id(),
+        id1.device_id()
+    );
+
+    // Update with second identity (SecItemUpdate)
+    let id2 = DeviceIdentity::generate();
+    vault.save_secrets(id2.secrets()).expect("SecItemUpdate");
+    let loaded2 = vault
+        .load_secrets()
+        .expect("SecItemCopyMatching after update")
+        .expect("updated secrets must exist");
+    assert_eq!(
+        DeviceIdentity::from_secrets(loaded2).device_id(),
+        id2.device_id()
+    );
+
+    // Clean up Keychain entry politely
+    vault.delete_secrets().expect("SecItemDelete");
+    assert!(vault.load_secrets().expect("load after delete").is_none());
+}
+
+#[tokio::test]
+async fn clipboard_service_applies_remote_paste_without_echo_loop() {
+    let _lock = pasteboard_test_mutex().lock().await;
+    let _backup = PasteboardBackupGuard::capture();
+
+    let sender_dir = tempdir().unwrap();
+    let receiver_dir = tempdir().unwrap();
+    let staging_dir = tempdir().unwrap();
+
+    let sender = UniSyncEngine::start(test_engine_config(
+        sender_dir.path(),
+        "PrabeshPC",
+        PlatformKind::Windows,
+    ))
+    .await
+    .expect("start sender");
+    let receiver = UniSyncEngine::start(test_engine_config(
+        receiver_dir.path(),
+        "PraBookPro",
+        PlatformKind::MacOs,
+    ))
+    .await
+    .expect("start receiver");
+
+    let mut sender_events = sender.subscribe();
+
+    let pin = sender
+        .start_pairing_acceptor(PairingMode::Pin6, 120)
+        .unwrap()
+        .pin6
+        .unwrap();
+    receiver
+        .pair_with_pin(sender.local_quic_addr(), &pin)
+        .await
+        .expect("pair");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let service = MacosClipboardService::start_with_staging_root(
+        receiver.clone(),
+        staging_dir.path().to_path_buf(),
+    )
+    .expect("start clipboard service");
+
+    let marker_text = format!("UniSync Remote Auto-Apply {}", Uuid::new_v4());
+    sender
+        .capture_local_text(
+            marker_text.clone(),
+            Some(format!("<em>{marker_text}</em>")),
+            None,
+            &ClipboardProbe {
+                source_app_name: Some("Notepad".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("capture on sender");
+
+    // Wait for receiver's MacosClipboardService to write it to NSPasteboard.general
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(snap) = read_pasteboard_snapshot() {
+                if snap.plain_text.as_deref() == Some(marker_text.as_str()) {
+                    assert!(
+                        snap.probe
+                            .advertised_formats
+                            .iter()
+                            .any(|f| f == ORIGIN_MARKER_MACOS),
+                        "applied remote paste must carry com.unisync.origin"
+                    );
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("receiver clipboard service should apply remote paste to NSPasteboard");
+
+    // Wait past two 200 ms poll ticks and assert sender NEVER receives an echoed paste back!
+    let echo = timeout(Duration::from_millis(600), async {
+        loop {
+            match sender_events.recv().await {
+                Ok(EngineEvent::RemotePasteReceived(rec)) => return Some(rec),
+                _ => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        echo.is_err(),
+        "com.unisync.origin must prevent any echo loop back to sender"
+    );
+
+    service.stop().await;
+    sender.shutdown();
+    receiver.shutdown();
+}
