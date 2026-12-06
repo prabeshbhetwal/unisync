@@ -1,1 +1,40 @@
 .rea-cache/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Rust / Cargo
+target/
+**/*.rs.bk
+*.pdb
+
+# Node / Web / Tauri
+node_modules/
+dist/
+.vite/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# Android / Gradle / Kotlin
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# iOS / Xcode
+apps/ios/build/
+apps/ios/DerivedData/
+*.xcarchive
+*.ipa
+
+# Local UniSync runtime databases & test artifacts
+*.db
+*.db-wal
+*.db-shm
+.unisync-test/
