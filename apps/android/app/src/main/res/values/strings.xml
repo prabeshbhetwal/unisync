@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">UniSync</string>
+    <string name="a11y_description">Detects copy actions so UniSync can automatically sync your Android clipboard to your paired Mac, Windows, and Linux devices with end-to-end encryption.</string>
+</resources>
