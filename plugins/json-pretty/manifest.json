@@ -1,0 +1,10 @@
+{
+  "id": "json-pretty",
+  "name": "Pretty-Print JSON",
+  "version": "1.0.0",
+  "description": "Formats copied JSON strings with 2-space indentation and replaces the clipboard",
+  "command": "node",
+  "args": ["index.js"],
+  "supported_types": ["Text"],
+  "timeout_secs": 10
+}

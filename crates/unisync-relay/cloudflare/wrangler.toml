@@ -1,0 +1,9 @@
+name = "unisync-relay"
+main = "worker.ts"
+compatibility_date = "2026-01-01"
+
+# Create a free KV namespace: `wrangler kv namespace create MAILBOX`
+# Then paste its ID below and set optional secret: `wrangler secret put RELAY_TOKEN`
+[[kv_namespaces]]
+binding = "MAILBOX"
+id = "REPLACE_WITH_YOUR_FREE_KV_NAMESPACE_ID"

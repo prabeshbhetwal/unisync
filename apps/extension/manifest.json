@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "UniSync — Free E2EE Universal Clipboard",
+  "version": "0.1.0",
+  "description": "Zero-cost, open-source universal clipboard history for Chrome/Chromium/Chromebook with automatic UniSync Desktop arbitration.",
+  "permissions": [
+    "clipboardRead",
+    "clipboardWrite",
+    "storage",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_title": "UniSync Clipboard",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+U",
+        "mac": "Command+Shift+U"
+      },
+      "description": "Open UniSync Quick Picker"
+    }
+  }
+}

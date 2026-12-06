@@ -1,0 +1,71 @@
+use clap::Parser;
+use directories::ProjectDirs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use unisync_mcp::{load_or_create_mcp_token, run_stdio_server, spawn_http_mcp_server, McpHandler};
+
+#[derive(Parser)]
+#[command(
+    name = "unisync-mcp",
+    version,
+    about = "Authenticated Model Context Protocol (MCP) server for UniSync"
+)]
+struct Args {
+    /// Override UniSync data directory
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Run over stdio (newline-delimited JSON-RPC 2.0, default if --http is omitted)
+    #[arg(long)]
+    stdio: bool,
+    /// Run authenticated loopback Streamable HTTP server on e.g. 127.0.0.1:14130
+    #[arg(long)]
+    http: Option<SocketAddr>,
+}
+
+fn default_data_dir() -> PathBuf {
+    ProjectDirs::from("org", "unisync", "UniSync")
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".unisync-data"))
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+
+    let handler = match McpHandler::open(&data_dir) {
+        Ok(h) => Arc::new(h),
+        Err(e) => {
+            eprintln!("Failed to open UniSync SQLCipher database: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(bind) = args.http {
+        let (tok_path, token) = match load_or_create_mcp_token(&data_dir) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Failed to load MCP bearer token: {e}");
+                std::process::exit(1);
+            }
+        };
+        let srv = match spawn_http_mcp_server(bind, token, handler).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to bind unisync-mcp HTTP on {bind}: {e}");
+                std::process::exit(1);
+            }
+        };
+        eprintln!(
+            "UniSync authenticated MCP server listening on http://{}/mcp (bearer token stored in {})",
+            srv.local_addr,
+            tok_path.display()
+        );
+        let _ = tokio::signal::ctrl_c().await;
+        srv.shutdown();
+    } else if let Err(e) = run_stdio_server(handler).await {
+        eprintln!("MCP stdio error: {e}");
+        std::process::exit(1);
+    }
+}

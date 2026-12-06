@@ -2,12 +2,100 @@
 
 # UniSync
 
-**Free, open-source, end-to-end encrypted universal clipboard & instant file sync across macOS, Windows, Android, Linux, and iOS.**
+**Free, open-source, end-to-end encrypted universal clipboard & instant file sync across macOS, Windows, Android, Linux, iOS, and Chromium browsers.**
 
-- **100% Free & Open Source (`GPL-3.0-or-later`)** — Zero paywalls, zero subscriptions, zero ads, zero telemetry.
-- **Always-On E2EE & Encrypted Local Storage** — RFC 9382 SPAKE2 pairing (6-digit PIN / QR) into a Signed Device Circle, mandatory QUIC TLS 1.3 mTLS transport, and SQLCipher-encrypted local history protected by OS Keychain / DPAPI / Android Keystore / `libsecret`.
-- **4-Tier $0 Connectivity** — Instant mDNS LAN P2P → Tailscale / WireGuard / ZeroTier mesh NICs → built-in `iroh` QUIC NAT traversal → optional self-hosted zero-knowledge offline relay.
-- **Native OS Fidelity** — 7 multi-representation clipboard types (Text, URL, HTML, RTF, Image, File/Folder, Color), lazy on-demand large-file streaming, non-activating quick-picker (compact vertical popover default + optional horizontal bottom strip), direct auto-paste, and synced deletes/pins/tags.
+- **100% Free & Open Source (`GPL-3.0-or-later`)** — Zero paywalls, zero subscriptions, zero ads, zero telemetry, $0 hosting cost.
+- **Always-On E2EE & Encrypted Local Storage** — RFC 9382 SPAKE2 pairing (6-digit PIN / QR) with `k_handshake_aead`-encrypted identity exchange into a **Signed Device Circle**, mandatory QUIC TLS 1.3 mTLS transport, and SQLCipher 4 encrypted local history protected by OS Keychain / DPAPI / Android Keystore / Secret Service.
+- **4-Tier $0 Connectivity** — Tier 1 mDNS LAN P2P → Tier 2 Tailscale / WireGuard / ZeroTier mesh NICs → Tier 3 built-in `iroh 1.6` QUIC NAT/firewall traversal → Tier 4 optional self-hosted zero-knowledge offline mailbox relay (Docker / free Cloudflare Worker).
+- **Native OS Fidelity** — 7 multi-representation clipboard types (Text, URL, HTML, RTF, Image, File/Folder, Color), lazy on-demand 1 MiB BLAKE3-verified remote file streaming, non-activating quick-picker (compact vertical popover default + optional horizontal bottom strip), direct auto-paste, native OS OCR (Apple Vision / WinRT), and CRDT cross-device deletes/pins/tags/edits.
+
+---
+
+## Quick Start
+
+### 1. Desktop App (macOS, Windows, Linux — Tauri 2 + React 19)
+```bash
+cd apps/desktop
+bun install
+bun run build
+cd ../..
+cargo run -p unisync-desktop
+```
+- Global quick-picker hotkey: `Ctrl+Shift+V` (Windows/Linux) / `Cmd+Shift+V` (macOS)
+- Toggle between **Compact Vertical Popover** (default) and **Full-Width Bottom Strip** in Settings.
+
+### 2. Native CLI & Headless Daemon
+```bash
+# Start background E2EE sync daemon
+cargo run -p unisync-cli -- daemon --name "My-Workstation"
+
+# Show status, endpoints, iroh NodeId, and connected peers
+cargo run -p unisync-cli -- status
+
+# Pair via QR URI or 6-digit PIN (works over LAN, Tailscale, or Tier 3 iroh)
+cargo run -p unisync-cli -- pair show-qr
+cargo run -p unisync-cli -- pair qr "unisync://pair/v1/..."
+cargo run -p unisync-cli -- pair pin <host:port-or-iroh-node-id> <6-DIGIT-PIN>
+
+# Copy text or lazy-synced files, search FTS5 history, pull remote files
+cargo run -p unisync-cli -- copy "Hello circle!"
+cargo run -p unisync-cli -- copy --file ./archive.zip
+cargo run -p unisync-cli -- search "hello"
+cargo run -p unisync-cli -- pull <item-uuid> ./downloaded.zip
+```
+
+### 3. Android App (Kotlin + Jetpack Compose + Rust JNI)
+Requires OpenJDK 17, Android SDK 35 + NDK 27, and `cargo-ndk`:
+```bash
+cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs build -p unisync-ffi --release
+cd apps/android && ./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+Includes all 4 Android capture layers in one direct APK: persistent incoming Foreground Service, Share Sheet + Quick Settings Tile, built-in UniSync Clipboard Keyboard (IME), `AccessibilityService`, and opt-in Shizuku/ADB Power Mode.
+
+### 4. Authenticated MCP Server (AI Agent Integration)
+```bash
+# Stdio MCP transport (Claude Desktop / Cursor / T3 Code / Antigravity)
+cargo run -p unisync-mcp -- --stdio
+
+# Authenticated loopback Streamable HTTP (256-bit Bearer token saved 0600 in <data_dir>/mcp-token)
+cargo run -p unisync-mcp -- --http 127.0.0.1:14130
+```
+`add_to_clipboard` defaults to `sync_to_circle: false` (local-only) unless explicitly requested.
+
+### 5. Optional Tier 4 Zero-Knowledge Offline Relay
+```bash
+# Self-hosted Rust binary or Docker container
+cargo run -p unisync-relay -- --bind 0.0.0.0:8787 --token "your-secret-token"
+# Or deploy $0 Cloudflare Worker from crates/unisync-relay/cloudflare/
+```
+
+### 6. External Script Plugins & Browser Extension
+- **Plugins:** See [plugins/json-pretty](plugins/json-pretty/manifest.json) and `crates/unisync-plugins` (explicit approval gate + automatic re-approval on version bump + 30 s timeout kill).
+- **Browser Extension (MV3):** Load `apps/extension/` via `chrome://extensions` → **Load unpacked** (automatically yields capture when UniSync Desktop Native Messaging host is active).
+
+---
+
+## Workspace Structure
+
+| Path | Description |
+|---|---|
+| `crates/unisync-sqlcipher` | Self-contained pure-C SQLCipher 4 + libtomcrypt (zero OpenSSL/Perl) |
+| `crates/unisync-protocol` | Canonical CBOR wire protocol v1, HLC, CRDT mutations, QR URIs |
+| `crates/unisync-core` | E2EE sync engine, RFC 9382 SPAKE2, Signed Circle, SQLCipher, BlobStore, mDNS, QUIC mTLS, `iroh 1.6` |
+| `crates/unisync-platform-windows` | Event-driven Win32 clipboard listener, delayed `CF_HDROP`, `SendInput`, DPAPI, WinRT OCR |
+| `crates/unisync-platform-macos` | Swift 6 bridge (`NSPasteboard`, lazy `NSPasteboardItemDataProvider`, `.nonactivatingPanel`, Apple Vision OCR, Keychain) |
+| `crates/unisync-platform-linux` | Wayland (`wl-clipboard`) & X11 (`xclip`) clipboard bridge + XDG autostart |
+| `crates/unisync-ffi` | JNI (Android) & C-ABI (iOS) native engine bridge |
+| `crates/unisync-cli` | Native CLI + `--headless` daemon with bearer-authenticated local IPC |
+| `crates/unisync-mcp` | Authenticated MCP server (stdio + loopback bearer-token Streamable HTTP) |
+| `crates/unisync-plugins` | Folder-based stdin/stdout plugin host with version-pinned approval gate |
+| `crates/unisync-relay` | Optional Tier 4 zero-knowledge offline mailbox relay (Rust/Docker + Cloudflare Worker) |
+| `apps/desktop` | Tauri 2 + React 19 + TypeScript + Tailwind 4 desktop app |
+| `apps/android` | Kotlin + Jetpack Compose Android app (16 KB page-aligned `arm64-v8a` APK) |
+| `apps/ios` | SwiftUI iOS bridge targeting `unisync-ffi` C-ABI |
+| `apps/extension` | Chrome / Chromium MV3 clipboard extension with Native Messaging arbitration |
+| `.github/workflows/release.yml` | $0 multi-OS GitHub Actions test & release pipeline |
 
 ## Documentation
 

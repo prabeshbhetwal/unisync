@@ -1,0 +1,14 @@
+[package]
+name = "unisync-platform-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Linux platform bridge for UniSync (Wayland wl-clipboard / X11 xclip capture, Secret Service vault, XDG autostart)"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+unisync-core = { path = "../unisync-core" }
+unisync-protocol.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

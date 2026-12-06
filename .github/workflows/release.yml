@@ -1,0 +1,116 @@
+name: UniSync Multi-OS Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  rust-test:
+    name: Rust Core & Ecosystem Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+      - name: Run workspace unit & E2E tests
+        run: cargo test --workspace --exclude unisync-desktop
+
+  desktop-release:
+    name: Build Tauri Desktop (${{ matrix.platform }})
+    needs: rust-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-14
+            args: ""
+          - platform: windows-x86_64
+            os: windows-latest
+            args: ""
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            args: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+      - name: Build Desktop Frontend & Tauri Binary
+        working-directory: apps/desktop
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun run build
+          cargo build --release -p unisync-desktop -p unisync-cli -p unisync-mcp -p unisync-relay
+      - name: Upload Desktop & CLI Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unisync-${{ matrix.platform }}
+          path: |
+            target/release/unisync-desktop*
+            target/release/unisync*
+            !target/release/*.d
+            !target/release/*.pdb
+
+  android-apk:
+    name: Build Android arm64 APK (16 KB Page-Aligned)
+    needs: rust-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK 27 & cargo-ndk
+        run: |
+          sdkmanager "ndk;27.3.13750724" "platforms;android-35" "build-tools;35.0.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - run: cargo install cargo-ndk --locked
+      - name: Cross-compile libunisync_ffi.so
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build -p unisync-ffi --release
+      - name: Assemble Android APK
+        working-directory: apps/android
+        run: chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unisync-android-apk
+          path: apps/android/app/build/outputs/apk/debug/*.apk
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop-release, android-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Create $0 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/**/*

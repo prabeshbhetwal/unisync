@@ -6,8 +6,12 @@ members = [
     "crates/unisync-core",
     "crates/unisync-platform-windows",
     "crates/unisync-platform-macos",
+    "crates/unisync-platform-linux",
     "crates/unisync-cli",
     "crates/unisync-ffi",
+    "crates/unisync-mcp",
+    "crates/unisync-plugins",
+    "crates/unisync-relay",
     "apps/desktop/src-tauri",
 ]
 
