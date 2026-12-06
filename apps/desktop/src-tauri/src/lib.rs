@@ -637,12 +637,13 @@ async fn pair_with_pin(
     addr: String,
     pin: String,
 ) -> Result<String, String> {
-    let sock: SocketAddr = addr.parse().map_err(|e| format!("invalid addr: {e}"))?;
-    let peer = state
-        .engine
-        .pair_with_pin(sock, &pin)
-        .await
-        .map_err(|e| e.to_string())?;
+    let trimmed = addr.trim();
+    let peer = if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        state.engine.pair_with_pin(sock, &pin).await
+    } else {
+        state.engine.pair_with_iroh_pin(trimmed, &pin).await
+    }
+    .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 

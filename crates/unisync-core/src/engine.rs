@@ -364,6 +364,45 @@ impl UniSyncEngine {
             });
         }
 
+        // Auto-reconnect to already-paired circle members (LAN/VPN first, then Tier 3 iroh)
+        {
+            let eng = engine.clone();
+            tokio::spawn(async move {
+                let local_id = eng.device_id();
+                for member in eng.active_members() {
+                    if member.device_id == local_id {
+                        continue;
+                    }
+                    let mut connected = false;
+                    for ep in &member.endpoints {
+                        if let Ok(ip) = ep.ip.parse::<IpAddr>() {
+                            let addr = SocketAddr::new(ip, ep.port);
+                            if let Ok(Ok(())) = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                eng.connect_peer_quic(member.device_id, addr),
+                            )
+                            .await
+                            {
+                                connected = true;
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(feature = "iroh-transport")]
+                    if !connected {
+                        if let Some(node_id) = member.iroh_node_id.as_deref() {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                eng.connect_peer_iroh(member.device_id, node_id),
+                            )
+                            .await;
+                        }
+                    }
+                    let _ = connected;
+                }
+            });
+        }
+
         info!(
             "UniSyncEngine started: device_id={}, quic={}",
             engine.device_id(),
@@ -428,6 +467,15 @@ impl UniSyncEngine {
             .as_ref()
             .map(|c| c.active_members().to_vec())
             .unwrap_or_default()
+    }
+
+    pub async fn connected_peers(&self) -> Vec<(DeviceId, TransportTier)> {
+        self.peer_links
+            .read()
+            .await
+            .values()
+            .map(|l| (l.device_id, l.tier))
+            .collect()
     }
 
     pub fn update_privacy_config(&self, privacy: PrivacyPolicyConfig) {
@@ -519,8 +567,28 @@ impl UniSyncEngine {
             .await
     }
 
-    /// Parses a `unisync://pair/v1/...` QR URI, dials the best endpoint (LAN/Tailscale/iroh),
-    /// runs the full encrypted SPAKE2 handshake, and joins the Signed Device Circle.
+    /// Connects to a peer over Tier 3 `iroh` P2P QUIC `/unisync/pair/1` using its `EndpointId`
+    /// and a 6-digit SPAKE2 PIN, punching through NATs and OS firewalls with zero firewall rules.
+    pub async fn pair_with_iroh_pin(
+        self: &Arc<Self>,
+        node_id: &str,
+        pin: &str,
+    ) -> Result<DeviceProfile, EngineError> {
+        #[cfg(feature = "iroh-transport")]
+        {
+            self.run_initiator_pairing_iroh(node_id, PairingMode::Pin6, pin.as_bytes())
+                .await
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        {
+            let _ = (node_id, pin);
+            Err(EngineError::State("iroh transport feature is disabled".into()))
+        }
+    }
+
+    /// Parses a `unisync://pair/v1/...` QR URI, dials the best endpoint (LAN/Tailscale first,
+    /// falling back automatically to Tier 3 `iroh` P2P QUIC), runs the full encrypted SPAKE2
+    /// handshake, and joins the Signed Device Circle.
     pub async fn pair_with_qr_uri(
         self: &Arc<Self>,
         uri: &str,
@@ -529,21 +597,106 @@ impl UniSyncEngine {
         if now_unix_ms() > payload.expires_at_ms {
             return Err(PairingError::CredentialConsumed.into());
         }
-        // Try ranked LAN/VPN endpoints first
+        // Try ranked LAN/VPN endpoints first with a crisp 3s timeout so firewalled NICs fall back quickly.
         let mut last_err = None;
         for ep in &payload.endpoints {
             if let Ok(ip) = ep.ip.parse::<IpAddr>() {
                 let addr = SocketAddr::new(ip, ep.port);
-                match self
-                    .run_initiator_pairing_quic(addr, PairingMode::QrSecret, &payload.pake_secret)
-                    .await
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.run_initiator_pairing_quic(addr, PairingMode::QrSecret, &payload.pake_secret),
+                )
+                .await
                 {
-                    Ok(peer) => return Ok(peer),
-                    Err(e) => last_err = Some(e),
+                    Ok(Ok(peer)) => return Ok(peer),
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => {
+                        last_err = Some(NetworkError::Quic(format!("direct connect to {addr} timed out")).into());
+                    }
                 }
             }
         }
+        // Fallback to Tier 3 iroh P2P QUIC (traverses NATs, 5G, and OS firewalls with zero port forwarding)
+        #[cfg(feature = "iroh-transport")]
+        if let Some(node_id) = payload.iroh_node_id.as_deref() {
+            match self
+                .run_initiator_pairing_iroh(node_id, PairingMode::QrSecret, &payload.pake_secret)
+                .await
+            {
+                Ok(peer) => return Ok(peer),
+                Err(e) => last_err = Some(e),
+            }
+        }
         Err(last_err.unwrap_or_else(|| EngineError::State("no reachable endpoint in QR code".into())))
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    async fn run_initiator_pairing_iroh(
+        self: &Arc<Self>,
+        node_id: &str,
+        mode: PairingMode,
+        secret: &[u8],
+    ) -> Result<DeviceProfile, EngineError> {
+        let iroh = self
+            .iroh
+            .as_ref()
+            .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
+        let conn = iroh.connect_for_pairing(node_id).await?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+
+        let (mut initiator, intent) =
+            PairingInitiator::start(self.identity.clone(), self.local_profile(), mode, secret);
+
+        write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Intent(intent))).await?;
+
+        let offer = match read_iroh_message(&mut recv).await? {
+            Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
+            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
+                return Err(PairingError::Spake2(c.reason).into());
+            }
+            _ => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
+        };
+
+        let proof = initiator.process_offer(&offer)?;
+        write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Proof(proof))).await?;
+
+        let commit = match read_iroh_message(&mut recv).await? {
+            Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
+            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
+                return Err(PairingError::Spake2(c.reason).into());
+            }
+            _ => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
+        };
+        let _ = send.finish();
+
+        let (joined_circle, peer_profile) = initiator.finish_commit(&commit)?;
+        let circle_id = joined_circle.circle_id();
+        let epoch = joined_circle.current_epoch();
+        let member_count = joined_circle.active_members().len();
+
+        self.storage.save_circle_snapshot(joined_circle.snapshot())?;
+        *self.circle.write().expect("circle lock") = Some(joined_circle);
+
+        let _ = self.events.send(EngineEvent::CircleUpdated {
+            circle_id,
+            epoch,
+            member_count,
+        });
+        let _ = self.events.send(EngineEvent::PairingCompleted {
+            peer: peer_profile.clone(),
+            circle_id,
+            epoch,
+        });
+
+        let target_node = peer_profile
+            .iroh_node_id
+            .as_deref()
+            .unwrap_or(node_id);
+        let _ = self.connect_peer_iroh(peer_profile.device_id, target_node).await;
+        Ok(peer_profile)
     }
 
     async fn run_initiator_pairing_quic(
@@ -1575,21 +1728,68 @@ impl UniSyncEngine {
     }
 
     #[cfg(feature = "iroh-transport")]
-    async fn handle_incoming_iroh_connection(self: &Arc<Self>, conn: iroh::endpoint::Connection) {
-        let remote_pub = *conn.remote_id().as_bytes();
-        let peer_id = DeviceId::from_ed25519_pub(&remote_pub);
-
-        let peer_name = {
+    /// Connects to a trusted circle peer over Tier 3 `iroh` P2P QUIC and triggers bidirectional causal catch-up.
+    pub async fn connect_peer_iroh(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        node_id: &str,
+    ) -> Result<(), EngineError> {
+        let iroh = self
+            .iroh
+            .as_ref()
+            .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
+        let (peer_pub, peer_name) = {
             let guard = self.circle.read().expect("circle lock");
-            match guard.as_ref().and_then(|c| c.find_member_by_ed25519(&remote_pub)) {
-                Some(m) => m.device_name.clone(),
-                None => {
-                    conn.close(4u32.into(), b"untrusted iroh peer");
-                    return;
-                }
-            }
+            let circle = guard
+                .as_ref()
+                .ok_or_else(|| EngineError::State("no active circle".into()))?;
+            let member = circle
+                .find_member(&peer_id)
+                .ok_or(NetworkError::UntrustedPeer(peer_id))?;
+            (member.ed25519_pub, member.device_name.clone())
         };
 
+        let conn = iroh.connect_trusted_peer(node_id).await?;
+        if *conn.remote_id().as_bytes() != peer_pub {
+            conn.close(4u32.into(), b"peer key mismatch");
+            return Err(NetworkError::UntrustedPeer(peer_id).into());
+        }
+
+        self.register_iroh_peer_link(peer_id, peer_name, conn.clone())
+            .await;
+
+        let (circle_id, circle_epoch) = self.circle_id_and_epoch()?;
+        let _ = self
+            .send_iroh_message(
+                &conn,
+                &WireMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    device: self.local_profile(),
+                    circle_id,
+                    circle_epoch,
+                },
+            )
+            .await;
+        let cursors = self.storage.get_sync_cursors()?;
+        let _ = self
+            .send_iroh_message(
+                &conn,
+                &WireMessage::SyncSummary {
+                    cursors,
+                    circle_epoch,
+                },
+            )
+            .await;
+        Ok(())
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    async fn register_iroh_peer_link(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        peer_name: String,
+        conn: iroh::endpoint::Connection,
+    ) {
         self.peer_links.write().await.insert(
             peer_id,
             ActivePeerLink {
@@ -1617,6 +1817,11 @@ impl UniSyncEngine {
                                     let _ = write_iroh_message(&mut send, &reply).await;
                                 }
                                 let _ = send.finish();
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    send.stopped(),
+                                )
+                                .await;
                             }
                         });
                     }
@@ -1628,13 +1833,208 @@ impl UniSyncEngine {
         });
     }
 
+    #[cfg(feature = "iroh-transport")]
+    async fn handle_incoming_iroh_connection(self: &Arc<Self>, conn: iroh::endpoint::Connection) {
+        let alpn = conn.alpn();
+        if alpn == UNISYNC_PAIR_ALPN {
+            self.handle_incoming_pairing_iroh(conn).await;
+            return;
+        }
+        if alpn != UNISYNC_ALPN {
+            conn.close(2u32.into(), b"unknown alpn");
+            return;
+        }
+
+        let remote_pub = *conn.remote_id().as_bytes();
+        let peer_id = DeviceId::from_ed25519_pub(&remote_pub);
+
+        let peer_name = {
+            let guard = self.circle.read().expect("circle lock");
+            match guard.as_ref().and_then(|c| c.find_member_by_ed25519(&remote_pub)) {
+                Some(m) => m.device_name.clone(),
+                None => {
+                    conn.close(4u32.into(), b"untrusted iroh peer");
+                    return;
+                }
+            }
+        };
+
+        self.register_iroh_peer_link(peer_id, peer_name, conn).await;
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    async fn handle_incoming_pairing_iroh(self: &Arc<Self>, conn: iroh::endpoint::Connection) {
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            return;
+        };
+        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) =
+            read_iroh_message(&mut recv).await
+        else {
+            return;
+        };
+
+        let pending = {
+            let guard = self.pending_pairing.lock().expect("pairing lock");
+            guard.as_ref().map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms))
+        };
+        let Some((expected_mode, secret_bytes, expires_at_ms)) = pending else {
+            let _ = write_iroh_message(
+                &mut send,
+                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
+                    session_id: intent.session_id,
+                    reason: "pairing not active on acceptor".into(),
+                })),
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
+            return;
+        };
+        if now_unix_ms() > expires_at_ms {
+            let _ = write_iroh_message(
+                &mut send,
+                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
+                    session_id: intent.session_id,
+                    reason: "pairing code expired".into(),
+                })),
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
+            return;
+        }
+
+        let accept_res = {
+            let mut guard = self.pairing_guard.lock().expect("guard lock");
+            PairingAcceptor::accept_intent(
+                self.identity.clone(),
+                self.local_profile(),
+                expected_mode,
+                &secret_bytes,
+                &mut guard,
+                &intent,
+            )
+        };
+        let (acceptor, offer) = match accept_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = write_iroh_message(
+                    &mut send,
+                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
+                        session_id: intent.session_id,
+                        reason: e.to_string(),
+                    })),
+                )
+                .await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
+                return;
+            }
+        };
+
+        if write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Offer(offer)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) =
+            read_iroh_message(&mut recv).await
+        else {
+            return;
+        };
+
+        let commit_res = {
+            let mut circle_guard = self.circle.write().expect("circle lock");
+            let mut pguard = self.pairing_guard.lock().expect("guard lock");
+            match circle_guard.as_mut() {
+                Some(circle) => {
+                    let res = acceptor.verify_and_commit(&proof, circle, &mut pguard);
+                    if res.is_ok() {
+                        let _ = self.storage.save_circle_snapshot(circle.snapshot());
+                    }
+                    res.map(|(c, p)| {
+                        (
+                            c,
+                            p,
+                            circle.snapshot().latest_epoch.clone(),
+                            circle.circle_id(),
+                            circle.current_epoch(),
+                            circle.active_members().len(),
+                        )
+                    })
+                }
+                None => Err(PairingError::Spake2("missing local circle".into())),
+            }
+        };
+
+        match commit_res {
+            Ok((commit, joined_profile, new_epoch, circle_id, epoch_num, member_count)) => {
+                *self.pending_pairing.lock().expect("pairing lock") = None;
+                let _ = write_iroh_message(
+                    &mut send,
+                    &WireMessage::Pairing(PairingMessage::Commit(commit)),
+                )
+                .await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), send.stopped()).await;
+
+                self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
+                    .await;
+
+                let _ = self.events.send(EngineEvent::CircleUpdated {
+                    circle_id,
+                    epoch: epoch_num,
+                    member_count,
+                });
+                let _ = self.events.send(EngineEvent::PairingCompleted {
+                    peer: joined_profile,
+                    circle_id,
+                    epoch: epoch_num,
+                });
+            }
+            Err(e) => {
+                let _ = write_iroh_message(
+                    &mut send,
+                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
+                        session_id: intent.session_id,
+                        reason: e.to_string(),
+                    })),
+                )
+                .await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
+            }
+        }
+    }
+
     async fn handle_trusted_message(
         self: &Arc<Self>,
         from_peer: DeviceId,
         msg: WireMessage,
     ) -> Option<WireMessage> {
         match msg {
-            WireMessage::Hello { .. } | WireMessage::Heartbeat { .. } => None,
+            WireMessage::Hello { .. } => {
+                // Send back our SyncSummary so catch-up is 100% bidirectional on connect!
+                if let (Ok((_, circle_epoch)), Ok(cursors)) =
+                    (self.circle_id_and_epoch(), self.storage.get_sync_cursors())
+                {
+                    let eng = self.clone();
+                    tokio::spawn(async move {
+                        eng.send_to_peer(
+                            from_peer,
+                            &WireMessage::SyncSummary {
+                                cursors,
+                                circle_epoch,
+                            },
+                        )
+                        .await;
+                    });
+                }
+                None
+            }
+            WireMessage::Heartbeat { .. } => None,
             WireMessage::PushPaste(mut rec) => {
                 self.clock.observe(rec.updated_hlc);
                 match self.storage.insert_or_merge_paste(&rec, &[], false) {
@@ -1767,14 +2167,28 @@ impl UniSyncEngine {
         if self.peer_links.read().await.contains_key(&peer.device_id) {
             return;
         }
+        let mut connected = false;
         for ep in &peer.endpoints {
             if let Ok(ip) = ep.ip.parse::<IpAddr>() {
                 let addr = SocketAddr::new(ip, ep.port);
-                if self.connect_peer_quic(peer.device_id, addr).await.is_ok() {
+                if let Ok(Ok(())) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.connect_peer_quic(peer.device_id, addr),
+                )
+                .await
+                {
+                    connected = true;
                     break;
                 }
             }
         }
+        #[cfg(feature = "iroh-transport")]
+        if !connected {
+            if let Some(node_id) = peer.iroh_node_id.as_deref() {
+                let _ = self.connect_peer_iroh(peer.device_id, node_id).await;
+            }
+        }
+        let _ = connected;
     }
 
     fn record_peer_endpoint(&self, peer_id: DeviceId, ep: EndpointAddr) {
@@ -1853,15 +2267,24 @@ impl UniSyncEngine {
         }
         #[cfg(feature = "iroh-transport")]
         if let Some(conn) = &link.iroh {
-            let (mut send, _recv) = conn
-                .open_bi()
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string()))?;
-            write_iroh_message(&mut send, msg).await?;
-            let _ = send.finish();
-            return Ok(());
+            return self.send_iroh_message(conn, msg).await;
         }
         Err(NetworkError::Quic("no active transport on link".into()))
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    async fn send_iroh_message(
+        &self,
+        conn: &iroh::endpoint::Connection,
+        msg: &WireMessage,
+    ) -> Result<(), NetworkError> {
+        let (mut send, _recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        write_iroh_message(&mut send, msg).await?;
+        let _ = send.finish();
+        Ok(())
     }
 
     async fn send_quic_message(

@@ -369,6 +369,7 @@ pub mod core_bridge {
                 "qr_uri": o.qr_uri,
                 "expires_at_ms": o.expires_at_ms,
                 "quic_addr": mr.engine.local_quic_addr().to_string(),
+                "iroh_node_id": mr.engine.iroh_node_id(),
             })),
             Err(e) => err_str(e.to_string()),
         }
@@ -379,14 +380,16 @@ pub mod core_bridge {
         let Some(mr) = guard.as_ref() else {
             return err_str("engine not started");
         };
-        let Ok(sock) = addr.parse::<SocketAddr>() else {
-            return err_str("invalid host:port");
-        };
         let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.pair_with_pin(sock, &pin).await })
-        {
+        let trimmed = addr.trim().to_string();
+        let res = mr.rt.block_on(async move {
+            if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+                eng.pair_with_pin(sock, &pin).await
+            } else {
+                eng.pair_with_iroh_pin(&trimmed, &pin).await
+            }
+        });
+        match res {
             Ok(peer) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
                 "peer_id": peer.device_id.to_hex(),

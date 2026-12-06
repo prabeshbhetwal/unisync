@@ -33,6 +33,8 @@ impl IrohTransport {
             .bind()
             .await
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        // Wait briefly for relay registration / address discovery so peers can dial immediately.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
         Ok(Self { endpoint })
     }
 

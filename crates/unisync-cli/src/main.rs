@@ -129,7 +129,7 @@ enum PairCmd {
         #[arg(long, default_value_t = 180)]
         ttl: u64,
     },
-    /// Join an existing circle using its `host:port` and 6-digit SPAKE2 PIN
+    /// Join an existing circle using `host:port` OR an `iroh` NodeId and a 6-digit SPAKE2 PIN
     Pin { addr: String, pin: String },
     /// Join an existing circle using a `unisync://pair/v1/...` QR URI
     Qr { uri: String },
@@ -449,6 +449,17 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                     })
                 })
                 .collect();
+            let connected: Vec<serde_json::Value> = engine
+                .connected_peers()
+                .await
+                .into_iter()
+                .map(|(id, tier)| {
+                    serde_json::json!({
+                        "device_id": id.to_hex(),
+                        "tier": format!("{:?}", tier),
+                    })
+                })
+                .collect();
             ok_json(serde_json::json!({
                 "device_id": engine.device_id().to_hex(),
                 "device_name": prof.device_name,
@@ -459,6 +470,7 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                 "circle_id": snap.as_ref().map(|s| s.latest_epoch.body.circle_id.to_hex()),
                 "circle_epoch": snap.as_ref().map(|s| s.latest_epoch.body.epoch).unwrap_or(0),
                 "members": members,
+                "connected_peers": connected,
             }))
         }
         IpcRequest::History {
@@ -615,6 +627,7 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                 "pin6": o.pin6,
                 "expires_at_ms": o.expires_at_ms,
                 "quic_addr": engine.local_quic_addr().to_string(),
+                "iroh_node_id": engine.iroh_node_id(),
                 "endpoints": engine.local_profile().endpoints.iter().map(|e| format!("{}:{}", e.ip, e.port)).collect::<Vec<_>>(),
             })),
             Err(e) => err_resp(e.to_string()),
@@ -623,20 +636,25 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
             Ok(o) => ok_json(serde_json::json!({
                 "qr_uri": o.qr_uri,
                 "expires_at_ms": o.expires_at_ms,
+                "iroh_node_id": engine.iroh_node_id(),
             })),
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::PairWithPin { addr, pin } => match addr.parse::<SocketAddr>() {
-            Ok(sock) => match engine.pair_with_pin(sock, &pin).await {
+        IpcRequest::PairWithPin { addr, pin } => {
+            let res = if let Ok(sock) = addr.parse::<SocketAddr>() {
+                engine.pair_with_pin(sock, &pin).await
+            } else {
+                engine.pair_with_iroh_pin(&addr, &pin).await
+            };
+            match res {
                 Ok(peer) => ok_json(serde_json::json!({
                     "paired_with": peer.device_name,
                     "peer_device_id": peer.device_id.to_hex(),
                     "circle_members": engine.active_members().len(),
                 })),
                 Err(e) => err_resp(e.to_string()),
-            },
-            Err(e) => err_resp(format!("invalid host:port: {e}")),
-        },
+            }
+        }
         IpcRequest::PairWithQr { uri } => match engine.pair_with_qr_uri(&uri).await {
             Ok(peer) => ok_json(serde_json::json!({
                 "paired_with": peer.device_name,
