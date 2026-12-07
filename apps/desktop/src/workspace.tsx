@@ -318,7 +318,7 @@ export function SendFilesPage({
       const results = await api.sendFiles(selectedPeers, stagedPaths, note.trim() || null);
       const failed = results.filter(result => result.error);
       notify("File transfer offers", results.map(result => {
-        const name = onlinePeers.find(p => p.device_id === result.peer_device_id)?.device_name ?? result.peer_device_id;
+        const name = recipients.find(p => p.device_id === result.peer_device_id)?.device_name ?? result.peer_device_id;
         return name + " — " + (result.error ?? "offered");
       }).join("\n"));
       if (failed.length) {

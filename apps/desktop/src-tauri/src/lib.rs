@@ -2201,8 +2201,10 @@ pub fn run() {
         .with_env_filter("unisync=info,warn")
         .try_init();
 
-    let data_dir = ProjectDirs::from("org", "unisync", "UniSync")
-        .map(|d| d.data_local_dir().to_path_buf())
+    let data_dir = std::env::var_os("UNISYNC_DATA_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| ProjectDirs::from("org", "unisync", "UniSync").map(|d| d.data_local_dir().to_path_buf()))
         .unwrap_or_else(|| PathBuf::from(".unisync-data"));
     let _ = std::fs::create_dir_all(&data_dir);
 
