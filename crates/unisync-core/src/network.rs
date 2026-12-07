@@ -545,12 +545,11 @@ impl MdnsDiscovery {
         device_id: DeviceId,
         device_name: &str,
         platform: PlatformKind,
-        port: u16,
+        bound: SocketAddr,
         iroh_node_id: Option<&str>,
-        supports_ipv6: bool,
     ) -> Result<(Self, mpsc::Receiver<DiscoveryUpdate>), NetworkError> {
         let daemon = ServiceDaemon::new().map_err(|e| NetworkError::Mdns(e.to_string()))?;
-        if !supports_ipv6 {
+        if bound.is_ipv4() {
             daemon.disable_interface(mdns_sd::IfKind::IPv6).map_err(|e| NetworkError::Mdns(e.to_string()))?;
         }
         let instance_name = format!("unisync-{}", &device_id.to_hex()[..12]);
@@ -565,16 +564,12 @@ impl MdnsDiscovery {
             props.insert("iroh".to_string(), node_id.to_string());
         }
 
+        let bound_ip = bound.ip();
+        let advertised_ips: Vec<_> = (!bound_ip.is_unspecified()).then_some(bound_ip).into_iter().collect();
         let service = ServiceInfo::new(
-            MDNS_SERVICE_TYPE,
-            &instance_name,
-            &host_name,
-            "",
-            port,
-            props,
-        )
-        .map_err(|e| NetworkError::Mdns(e.to_string()))?
-        .enable_addr_auto();
+            MDNS_SERVICE_TYPE, &instance_name, &host_name, advertised_ips.as_slice(), bound.port(), props,
+        ).map_err(|e| NetworkError::Mdns(e.to_string()))?;
+        let service = if bound_ip.is_unspecified() { service.enable_addr_auto() } else { service };
 
         let fullname = service.get_fullname().to_string();
         daemon

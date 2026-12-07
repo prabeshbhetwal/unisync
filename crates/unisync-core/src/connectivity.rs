@@ -11,6 +11,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(8);
 const CONTACT_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 impl UniSyncEngine {
+    /// Refresh discovery and retry offline members when a client returns to the foreground.
+    pub fn refresh_connectivity(&self) {
+        self.connectivity.refresh.store(true, Ordering::Release);
+        self.connectivity.wake.notify_one();
+    }
+
     fn dial_lock(&self, id: DeviceId) -> Arc<AsyncMutex<()>> {
         self.connectivity
             .peers
@@ -143,48 +149,71 @@ impl UniSyncEngine {
         let mut interfaces = Vec::new();
         let mut discovery: Option<tokio::sync::mpsc::Receiver<DiscoveryUpdate>> = None;
         loop {
-            tokio::select! {
+            let check_network = tokio::select! {
                 _ = stop.recv() => break,
                 event = async { discovery.as_mut().expect("active discovery").recv().await }, if discovery.is_some() => {
                     if let Some(update) = event { self.observe(update); }
                     else { discovery = None; self.reset_discovery(); }
+                    false
                 }
-                _ = self.connectivity.wake.notified() => {}
-                _ = timer.tick() => {
-                    let now = now_unix_ms();
-                    let routes: Vec<_> = enumerate_ranked_endpoints(self.local_quic_addr().port()).into_iter()
-                        .map(|ep| (ep.ip, ep.prefix_len, ep.interface_name)).collect();
-                    let resumed = now.abs_diff(last_tick) > 12_000;
-                    let changed = interfaces != routes || resumed;
-                    last_tick = now;
-                    if changed {
-                        if resumed {
-                            for link in self.peer_links.read().await.values() { link.close(b"resuming network"); }
-                        }
-                        interfaces = routes;
-                        discovery = None;
-                        self.reset_discovery();
-                        for state in self.connectivity.peers.lock().expect("peer lock").values_mut() {
-                            state.diagnostics.next_retry_ms = None;
-                            state.failures = 0;
-                        }
-                        #[cfg(feature = "iroh-transport")]
-                        if let Some(transport) = self.iroh.read().expect("iroh lock").clone() {
-                            tokio::spawn(async move { transport.endpoint().network_change().await; });
+                _ = self.connectivity.wake.notified() => self.connectivity.refresh.load(Ordering::Acquire),
+                _ = timer.tick() => true,
+            };
+            if check_network {
+                let now = now_unix_ms();
+                let routes: Vec<_> = enumerate_ranked_endpoints(self.local_quic_addr().port())
+                    .into_iter()
+                    .map(|ep| (ep.ip, ep.prefix_len, ep.interface_name))
+                    .collect();
+                let resumed = now.abs_diff(last_tick) > 12_000;
+                let requested = self.connectivity.refresh.swap(false, Ordering::AcqRel);
+                let changed = requested || interfaces != routes || resumed;
+                last_tick = now;
+                if changed {
+                    if resumed {
+                        for link in self.peer_links.read().await.values() {
+                            link.close(b"resuming network");
                         }
                     }
-                    let config = self.config.read().expect("config lock").clone();
-                    if config.enable_mdns && discovery.is_none() {
-                        match MdnsDiscovery::start(self.device_id(), &config.device_name, config.platform,
-                            self.quic.local_addr().port(), self.iroh_node_id().as_deref(), self.quic.local_addr().is_ipv6()) {
-                            Ok((daemon, updates)) => {
-                                let mut slot = self.mdns.lock().expect("mdns lock");
-                                if self.connectivity.stopped.load(Ordering::Acquire) { daemon.shutdown(); break; }
-                                *slot = Some(daemon);
-                                discovery = Some(updates);
+                    interfaces = routes;
+                    discovery = None;
+                    self.reset_discovery();
+                    for state in self
+                        .connectivity
+                        .peers
+                        .lock()
+                        .expect("peer lock")
+                        .values_mut()
+                    {
+                        state.diagnostics.next_retry_ms = None;
+                        state.failures = 0;
+                    }
+                    #[cfg(feature = "iroh-transport")]
+                    if let Some(transport) = self.iroh.read().expect("iroh lock").clone() {
+                        tokio::spawn(async move {
+                            transport.endpoint().network_change().await;
+                        });
+                    }
+                }
+                let config = self.config.read().expect("config lock").clone();
+                if config.enable_mdns && discovery.is_none() {
+                    match MdnsDiscovery::start(
+                        self.device_id(),
+                        &config.device_name,
+                        config.platform,
+                        self.quic.local_addr(),
+                        self.iroh_node_id().as_deref(),
+                    ) {
+                        Ok((daemon, updates)) => {
+                            let mut slot = self.mdns.lock().expect("mdns lock");
+                            if self.connectivity.stopped.load(Ordering::Acquire) {
+                                daemon.shutdown();
+                                break;
                             }
-                            Err(error) => debug!("mDNS unavailable: {error}"),
+                            *slot = Some(daemon);
+                            discovery = Some(updates);
                         }
+                        Err(error) => debug!("mDNS unavailable: {error}"),
                     }
                 }
             }
@@ -329,6 +358,7 @@ pub(super) struct Connectivity {
     peers: Mutex<HashMap<DeviceId, PeerState>>,
     nearby: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
     wake: Notify,
+    refresh: AtomicBool,
     pub(super) stopped: AtomicBool,
 }
 

@@ -2352,9 +2352,6 @@ impl UniSyncEngine {
         }
     }
 
-    async fn try_reconnect_peer(self: &Arc<Self>, peer_id: DeviceId) {
-        let _ = self.ensure_connected(peer_id).await;
-    }
 
     async fn open_bi_on_link(
         &self,
