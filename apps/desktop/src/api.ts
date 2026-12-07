@@ -1,7 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  Appearance,
+  Arrival,
+  ClipKind,
   DiscoveredPeerDto,
+  HistorySummary,
   PairingOfferDto,
   PasteItemDto,
   PasteType,
@@ -16,6 +20,7 @@ export const api = {
     query?: string;
     tag?: string;
     pasteType?: PasteType | null;
+    kind?: ClipKind | null;
     pinnedOnly?: boolean;
     limit?: number;
     offset?: number;
@@ -24,10 +29,23 @@ export const api = {
       query: params.query || null,
       tag: params.tag || null,
       pasteType: params.pasteType || null,
+      kind: params.kind || null,
       pinnedOnly: params.pinnedOnly ?? false,
       limit: params.limit ?? 80,
       offset: params.offset ?? 0,
     }),
+  historySummary: () => invoke<HistorySummary>("history_summary"),
+  getAppearance: () => invoke<Appearance>("get_appearance"),
+  setAppearance: (value: Appearance) => invoke<void>("set_appearance", { ...value }),
+  captureNow: () => invoke<boolean>("capture_now"),
+  getItem: (itemId: string) => invoke<PasteItemDto>("get_item", { itemId }),
+  getImage: (itemId: string, cachedOnly = false) => invoke<string>("get_image", { itemId, cachedOnly }),
+  fetchItem: (itemId: string) => invoke<boolean>("fetch_item", { itemId }),
+  openLink: (itemId: string) => invoke<void>("open_link", { itemId }),
+  copyValue: (value: string) => invoke<void>("copy_value", { value }),
+  setRemoteArrivals: (enabled: boolean) => invoke<void>("set_remote_arrivals", { enabled }),
+  openStandard: (page = "history") => invoke<void>("open_standard", { page }),
+  showStrip: () => invoke<void>("show_strip"),
 
   pasteItem: (itemId: string, plainTextOnly = false, autoPaste = true) =>
     invoke<void>("paste_item", {
@@ -108,6 +126,8 @@ export const api = {
   onEngineChanged: (handler: () => void): Promise<UnlistenFn> =>
     listen("unisync://changed", () => handler()),
 
-  onPickerShown: (handler: () => void): Promise<UnlistenFn> =>
-    listen("unisync://picker-shown", () => handler()),
+  onPickerShown: (handler: (surface: "standard" | "popover" | "strip" | "circle" | "settings") => void): Promise<UnlistenFn> =>
+    listen<"standard" | "popover" | "strip" | "circle" | "settings">("unisync://picker-shown", ({ payload }) => handler(payload)),
+  onArrival: (handler: (arrival: Arrival) => void): Promise<UnlistenFn> =>
+    listen<Arrival>("unisync://item-arrived", ({ payload }) => handler(payload)),
 };

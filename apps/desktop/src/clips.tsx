@@ -1,0 +1,474 @@
+import { Fragment, useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
+import {
+  ArrowDownToLine, Check, ClipboardCopy, CloudDownload, Code2, Copy, ExternalLink,
+  File, Globe, HardDrive, Image, Palette, Pencil, Pin, Plus, ScanText, Sparkles, Tag,
+  Trash2, Type, X, ZoomIn, ZoomOut,
+} from "lucide-react";
+import { api } from "./api";
+import type { ClipKind, ColorInfoDto, PasteItemDto, PeerDto } from "./types";
+
+export const kinds = {
+  Text: { name: "Text", Icon: Type, tint: "text" },
+  Url: { name: "Links", Icon: Globe, tint: "url" },
+  Code: { name: "Code", Icon: Code2, tint: "code" },
+  Image: { name: "Images", Icon: Image, tint: "image" },
+  File: { name: "Files", Icon: File, tint: "file" },
+  Color: { name: "Colors", Icon: Palette, tint: "color" },
+  Rich: { name: "Rich Text / HTML", Icon: Sparkles, tint: "html" },
+} satisfies Record<ClipKind, { name: string; Icon: typeof Type; tint: string }>;
+
+export function kindOf(item: PasteItemDto): ClipKind {
+  if (item.primary_type === "Html" || item.primary_type === "Rtf") return "Rich";
+  if (item.primary_type === "Text" && item.is_code_snippet) return "Code";
+  return item.primary_type;
+}
+
+export function timeAgo(ms: number, now = Date.now()) {
+  const seconds = Math.max(0, (now - ms) / 1000);
+  if (seconds < 60) return "Just now";
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + "h";
+  if (seconds < 604800) return Math.floor(seconds / 86400) + "d";
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+export function formatSize(bytes: number) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + " KB";
+  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + " MB";
+  return (bytes / 1024 ** 3).toFixed(1) + " GB";
+}
+
+const trimMiddle = (text: string, length: number) =>
+  text.length > length ? text.slice(0, Math.ceil(length / 2) - 1) + "…" + text.slice(-Math.floor(length / 2)) : text;
+
+function linkDetails(text: string) {
+  try {
+    const url = new URL(text.trim());
+    if (url.protocol === "https:" || url.protocol === "http:") return url;
+  } catch { /* The original text remains available. */ }
+  return null;
+}
+
+function textStats(text: string, full = false) {
+  const stats = [text.length.toLocaleString() + " chars", (text.trim().match(/\S+/g) ?? []).length.toLocaleString() + " words"];
+  if (full) stats.push(text.split("\n").length.toLocaleString() + " lines");
+  return stats.join(" · ");
+}
+
+function colorValues(color: ColorInfoDto) {
+  const srgb = [color.r, color.g, color.b].map(channel => channel / 255);
+  const [red, green, blue] = srgb;
+  const max = Math.max(...srgb);
+  const min = Math.min(...srgb);
+  const delta = max - min;
+  const lightness = (max + min) / 2;
+  const saturation = delta === 0 ? 0 : delta / (1 - Math.abs(2 * lightness - 1));
+  let hue = 0;
+  if (delta > 0) {
+    if (max === red) hue = (green - blue) / delta;
+    else if (max === green) hue = (blue - red) / delta + 2;
+    else hue = (red - green) / delta + 4;
+  }
+  const [r, g, b] = srgb.map(x => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  const L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+  const a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+  const y = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+  const chroma = Math.hypot(a, y);
+  const angle = chroma < 0.0001 ? 0 : (Math.atan2(y, a) * 180 / Math.PI + 360) % 360;
+  const alpha = color.a / 255;
+  const suffix = alpha < 1 ? " / " + alpha.toFixed(3) : "";
+  return {
+    HEX: color.hex.toUpperCase(),
+    RGB: "rgb(" + [color.r, color.g, color.b].join(" ") + suffix + ")",
+    HSL: "hsl(" + [Math.round((hue * 60 + 360) % 360), Math.round(saturation * 100) + "%", Math.round(lightness * 100) + "%"].join(" ") + suffix + ")",
+    OKLCH: "oklch(" + [(L * 100).toFixed(2) + "%", chroma.toFixed(4), angle.toFixed(1)].join(" ") + suffix + ")",
+    Alpha: Math.round(alpha * 100) + "%",
+  };
+}
+
+const lex = /(?:\/\/|#).*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:const|let|var|function|return|if|else|for|while|fn|pub|use|impl|struct|match|async|await|import|export|from|def|class|new|true|false|null|None|Some)\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*(?=\s*\()|[{}()[\];,.=<>:+*/-]/g;
+function highlight(line: string) {
+  const tokens: ReactNode[] = [];
+  let end = 0;
+  for (const match of line.matchAll(lex)) {
+    tokens.push(line.slice(end, match.index));
+    const value = match[0];
+    let color = "keyword";
+    if (/^(?:\/\/|#)/.test(value)) color = "comment";
+    else if (/^['"]/.test(value)) color = "string";
+    else if (/^\d/.test(value)) color = "number";
+    else if (!/^\w/.test(value)) color = "punctuation";
+    else if (/^\s*\(/.test(line.slice(match.index + value.length))) color = "function";
+    tokens.push(<span key={match.index} style={{ color: "var(--us-code-" + color + ")" }}>{value}</span>);
+    end = match.index + value.length;
+  }
+  tokens.push(line.slice(end));
+  return tokens;
+}
+
+function CodePreview({ item, full, wrap }: { item: PasteItemDto; full?: boolean; wrap?: boolean }) {
+  const lines = item.preview_text.split("\n");
+  return <div className={"code-preview " + (wrap ? "wrap" : "")}>
+    <span className="pill code-language">{item.code_language || "code"}</span>
+    <pre><code>{(full ? lines : lines.slice(0, 4)).map((line, index) =>
+      <span className="code-line" key={index}>
+        {full && <span className="line-number" aria-hidden="true">{index + 1}</span>}
+        <span>{highlight(line || " ")}</span>
+      </span>)}</code></pre>
+  </div>;
+}
+
+function RichPreview({ item }: { item: PasteItemDto }) {
+  if (!item.html_content) return <>{item.preview_text}</>;
+  const template = document.createElement("template");
+  template.innerHTML = item.html_content;
+  function render(node: Node, index: number): ReactNode {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+    if (!(node instanceof Element)) return null;
+    const tag = node.localName;
+    if (["script", "style", "img", "svg", "iframe", "video", "audio", "link", "object", "embed", "noscript"].includes(tag)) return null;
+    const children = Array.from(node.childNodes).map((child, i) => <Fragment key={i}>{render(child, i)}</Fragment>);
+    if (tag === "br") return <br />;
+    if (tag === "strong" || tag === "b") return <strong>{children}</strong>;
+    if (tag === "em" || tag === "i") return <em>{children}</em>;
+    if (tag === "a" || tag === "u") return <u>{children}</u>;
+    if (["p", "div", "li", "section", "blockquote"].includes(tag)) return <div key={index}>{children}</div>;
+    return children;
+  }
+  return Array.from(template.content.childNodes).map((child, index) => <Fragment key={index}>{render(child, index)}</Fragment>);
+}
+
+function FileBadge({ cached, fetching }: { cached: boolean; fetching?: boolean }) {
+  return <span className={"pill " + (cached ? "cached" : "lazy")}>
+    {cached ? <HardDrive size={12} /> : <CloudDownload size={12} />}
+    {cached ? "Cached" : fetching ? "Fetching…" : "Lazy"}
+  </span>;
+}
+
+function imageDetails(item: PasteItemDto) {
+  return [item.image_width && item.image_height ? item.image_width + " × " + item.image_height : null,
+    formatSize(item.total_size_bytes), item.mime_type?.split("/")[1]?.toUpperCase()].filter(Boolean).join(" · ");
+}
+
+function ImageThumbnail({ item }: { item: PasteItemDto }) {
+  const picture = useRef<HTMLDivElement>(null);
+  const [image, setImage] = useState<string | null>(null);
+  useEffect(() => {
+    if (image || item.thumbnail_data_url || !item.blob_cached_locally || !picture.current) return;
+    let current = true;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      void api.getImage(item.id, true).then(source => { if (current) setImage(source); }, () => {});
+    }, { rootMargin: "80px" });
+    observer.observe(picture.current);
+    return () => { current = false; observer.disconnect(); };
+  }, [image, item.blob_cached_locally, item.id, item.thumbnail_data_url]);
+  const source = item.thumbnail_data_url || image;
+  return <div ref={picture}>
+    {source ? <img className="thumbnail" alt="" src={source} /> :
+      <div className="thumbnail thumbnail-empty"><Image size={24} /></div>}
+  </div>;
+}
+
+function fileName(item: PasteItemDto) {
+  return item.file_name || item.file_entries[0]?.relative_path || "File";
+}
+
+export function Transport({ peer }: { peer?: PeerDto }) {
+  const tier = peer?.transport_tier;
+  const label = tier === "Lan" ? "LAN" : tier === "MeshVpn" ? "Tailscale" :
+    tier === "P2pIroh" ? "P2P" : tier === "OfflineRelay" ? "Relay" : "Offline";
+  return <span className={"pill tier tier-" + label.toLowerCase()}><span className="status-dot" />{label}</span>;
+}
+
+type Notify = (title: string, body?: string) => void;
+
+export interface ClipActions {
+  copy: (item: PasteItemDto, plain?: boolean, auto?: boolean) => void;
+  pin: (item: PasteItemDto) => void;
+  remove: (records: PasteItemDto[], cut?: boolean) => void;
+  notify: Notify;
+  refresh: () => void;
+}
+
+export function copyValue(value: string, notify: Notify, label = "Copied to clipboard") {
+  void api.copyValue(value).then(() => notify(label), error => notify("Couldn’t copy", String(error)));
+}
+
+function linkOpen(item: PasteItemDto, notify: Notify) {
+  void api.openLink(item.id).catch(error => notify("Couldn’t open link", String(error)));
+}
+
+export function ClipCard({ item, selfId, active, sequence, fresh, now, onSelect, onToggle, actions, onOcr, dragItems }: {
+  item: PasteItemDto; selfId: string; active: boolean; sequence: number; fresh: boolean; now: number;
+  onSelect: (event: MouseEvent<HTMLElement>) => void; onToggle: () => void;
+  actions: ClipActions; onOcr: () => void; dragItems: PasteItemDto[];
+}) {
+  const kind = kindOf(item);
+  const { Icon, tint } = kinds[kind];
+  const remote = item.origin_device_id !== selfId;
+  const source = item.source_app_name || "Clipboard";
+  const relative = timeAgo(item.created_ms, now);
+  const color = item.color_info ? colorValues(item.color_info) : null;
+  const domain = kind === "Url" ? linkDetails(item.preview_text)?.hostname : null;
+
+  function startDrag(event: DragEvent<HTMLElement>) {
+    const clips = dragItems.length ? dragItems : [item];
+    event.dataTransfer.effectAllowed = "copy";
+    event.dataTransfer.setData("text/plain", clips.map(clip =>
+      clip.primary_type === "File" ? fileName(clip) : clip.preview_text).join("\n"));
+    if (clips.length === 1 && item.html_content) event.dataTransfer.setData("text/html", item.html_content);
+    if (clips.length === 1 && domain) event.dataTransfer.setData("text/uri-list", item.preview_text.trim());
+  }
+
+  return <article id={"clip-" + item.id} className={["clip-card", active && "active", sequence > 0 && "checked", fresh && "fresh"].filter(Boolean).join(" ")}
+    data-kind={kind} aria-label={kind + " from " + source + " on " + item.origin_device_name + ", " + relative + (item.is_pinned ? ", pinned" : "")}
+    onClick={onSelect} onDoubleClick={event => { if (!(event.target as HTMLElement).closest("button,input")) actions.copy(item); }}
+    draggable onDragStart={startDrag}>
+    <div className="clip-meta">
+      <label className="clip-check" onClick={event => event.stopPropagation()} title="Select for sequential paste">
+        <input type="checkbox" checked={sequence > 0} onChange={onToggle} aria-label={"Select " + kind.toLowerCase() + " clip"} />
+        <span aria-hidden="true">{sequence > 0 ? sequence : <Icon className={"type-" + tint} size={14} />}</span>
+      </label>
+      <span className="source-pill" title={source + " · " + item.origin_device_name}>
+        {remote && <ArrowDownToLine size={12} />}<span>{source}{remote && " · " + item.origin_device_name}</span>
+      </span>
+      <time dateTime={new Date(item.created_ms).toISOString()}>{relative}</time>
+      {item.is_pinned && <Pin className="pinned-icon" size={13} aria-label="Pinned" />}
+    </div>
+    <div className="clip-body">
+      {kind === "Text" && <div className="clamp preview-text">{item.preview_text}</div>}
+      {kind === "Code" && <CodePreview item={item} />}
+      {kind === "Url" && <div className="clip-link">
+        <div className="row"><span className="domain"><Globe size={14} className="type-url" />{domain || "Link"}</span></div>
+        <div className="muted single-line" title={item.preview_text}>{trimMiddle(item.preview_text, 67)}</div>
+      </div>}
+      {kind === "Rich" && <div className="clamp rich"><RichPreview item={item} /></div>}
+      {kind === "Image" && <div className="media-preview">
+        <ImageThumbnail item={item} />
+        <div><strong>Image</strong><div className="muted">{imageDetails(item)}</div>
+          {item.ocr_text && <div className="muted">OCR text available</div>}</div>
+      </div>}
+      {kind === "File" && <div className="media-preview">
+        <div className="file-glyph"><File size={22} /></div>
+        <div className="overflow"><strong className="single-line" title={fileName(item)}>{trimMiddle(fileName(item), 38)}</strong>
+          <div className="muted">{formatSize(item.total_size_bytes)}{item.file_entries.length > 1 && " · " + item.file_entries.length + " entries"}</div></div>
+      </div>}
+      {kind === "Color" && color && <div className="media-preview">
+        <div className="color-swatch checker"><span style={{ background: color.RGB }} /></div>
+        <div><strong className="mono">{color.HEX}</strong><div className="muted mono">{color.RGB}</div></div>
+      </div>}
+      {kind === "Color" && !color && <div className="clamp mono">{item.preview_text}</div>}
+    </div>
+    <div className="clip-footer">
+      <div className="pills">
+        {kind === "Text" && <span className="caption muted">{textStats(item.preview_text)}</span>}
+        {kind === "Rich" && <><span className="pill accent-pill">Rich</span><span className="pill">{item.primary_type.toUpperCase()}</span></>}
+        {kind === "File" && <><FileBadge cached={item.blob_cached_locally} />
+          {fileName(item).includes(".") && <span className="pill">{fileName(item).split(".").at(-1)?.slice(0, 8)}</span>}</>}
+        {kind === "Color" && <span className="pill">HEX / RGB / HSL</span>}
+        {item.tags.slice(0, 3).map(tag => <span className="pill tag" key={tag}>{tag}</span>)}
+      </div>
+      <div className="quick-actions" onClick={event => event.stopPropagation()}>
+        {kind === "Url" && domain && <button className="icon-button" title="Open link" aria-label="Open link" onClick={() => linkOpen(item, actions.notify)}><ExternalLink size={15} /></button>}
+        {kind === "Image" && <button className="icon-button" title="Extract text" aria-label="Extract text" onClick={onOcr}><ScanText size={16} /></button>}
+        {kind === "Rich" && <button className="icon-button" title="Copy plain text" aria-label="Copy plain text" onClick={() => actions.copy(item, true)}><ClipboardCopy size={15} /></button>}
+        <button className="icon-button" title="Copy" aria-label="Copy" onClick={() => actions.copy(item)}><Copy size={15} /></button>
+        <button className="icon-button" title={item.is_pinned ? "Unpin" : "Pin"} aria-label={item.is_pinned ? "Unpin" : "Pin"} onClick={() => actions.pin(item)}><Pin size={15} /></button>
+      </div>
+    </div>
+  </article>;
+}
+
+export function Inspector({ item, actions, origin, onClose, startAction, nativeClipboard }: {
+  item: PasteItemDto; actions: ClipActions; origin?: PeerDto; onClose: () => void;
+  startAction: "edit" | "ocr" | null; nativeClipboard: boolean;
+}) {
+  const kind = kindOf(item);
+  const { Icon, tint } = kinds[kind];
+  const [mode, setMode] = useState("Rendered");
+  const [draft, setDraft] = useState<{ text: string; html: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [tag, setTag] = useState("");
+  const [tagBusy, setTagBusy] = useState(false);
+  const [ocr, setOcr] = useState<string | null>(null);
+  const [extracting, setExtracting] = useState(false);
+  const [image, setImage] = useState<string | null>(null);
+  const [zoomed, setZoomed] = useState(false);
+  const [wrap, setWrap] = useState(false);
+  const [fetching, setFetching] = useState(false);
+  const [cached, setCached] = useState(false);
+  const starter = useRef<string | null>(null);
+  const editable = kind === "Text" || kind === "Code" || kind === "Rich" || kind === "Url";
+  const values = item.color_info && colorValues(item.color_info);
+  const lookup = linkDetails(item.preview_text);
+  useEffect(() => {
+    if (item.primary_type !== "Image" || !item.blob_cached_locally || item.thumbnail_data_url) return;
+    let current = true;
+    void api.getImage(item.id, true).then(source => {
+      if (current) setImage(previous => previous ?? source);
+    }, () => {});
+    return () => { current = false; };
+  }, [item.blob_cached_locally, item.id, item.primary_type, item.thumbnail_data_url]);
+  const readOcr = async () => {
+    setExtracting(true);
+    try {
+      setOcr(await api.runOcr(item.id));
+      actions.refresh();
+    } catch (error) {
+      actions.notify("Couldn’t extract text", String(error));
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!startAction) { starter.current = null; return; }
+    if (startAction === starter.current) return;
+    starter.current = startAction;
+    if (startAction === "edit" && editable) setDraft({ text: item.preview_text, html: item.html_content ?? "" });
+    if (startAction === "ocr" && kind === "Image") void readOcr();
+  });
+
+  async function saveEdit() {
+    if (!draft || saving) return;
+    setSaving(true);
+    try {
+      const saved = await api.editText(item.id, draft.text, item.primary_type === "Html" ? draft.html : undefined);
+      if (!saved) throw new Error("The item is no longer available.");
+      setDraft(null);
+      actions.refresh();
+      actions.notify("Clip updated");
+    } catch (error) {
+      actions.notify("Couldn’t save clip", String(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveTags(tags: string[]) {
+    setTagBusy(true);
+    try {
+      if (!await api.setTags(item.id, tags)) throw new Error("The item is no longer available.");
+      actions.refresh();
+      setTag("");
+    } catch (error) {
+      actions.notify("Couldn’t update tags", String(error));
+    } finally {
+      setTagBusy(false);
+    }
+  }
+
+  async function showActualSize() {
+    if (zoomed) { setZoomed(false); return; }
+    setFetching(true);
+    try {
+      if (!image) setImage(await api.getImage(item.id));
+      setZoomed(true);
+    } catch (error) {
+      actions.notify("Couldn’t load full-size image", String(error));
+    } finally {
+      setFetching(false);
+    }
+  }
+
+  return <aside className="inspector" aria-label="Clip inspector">
+    <header className="inspector-heading">
+      <div className="row"><Icon size={16} className={"type-" + tint} /><h2>Clip details</h2></div>
+      <button className="icon-button" onClick={onClose} aria-label="Close details" title="Close details"><X size={17} /></button>
+    </header>
+    <div className="inspector-scroll">
+      <div className="detail-heading"><h3>{kind === "File" ? fileName(item) : kind === "Rich" ? "Rich text" : kind === "Url" ? "Link" : kind}</h3>
+        {editable && !draft && <button className="button ghost" onClick={() => setDraft({ text: item.preview_text, html: item.html_content ?? "" })}><Pencil size={14} />Edit</button>}
+      </div>
+      {draft ? <form className="stack" onSubmit={event => { event.preventDefault(); void saveEdit(); }}
+        onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setDraft(null); } }}>
+        <label>Plain text<textarea autoFocus className={kind === "Code" ? "mono" : undefined} value={draft.text}
+          onChange={event => setDraft({ ...draft, text: event.target.value })} rows={7} /></label>
+        {item.primary_type === "Html" && <label>HTML source<textarea className="mono" value={draft.html}
+          onChange={event => setDraft({ ...draft, html: event.target.value })} rows={6} /></label>}
+        <div className="row"><button className="button primary" disabled={saving} type="submit"><Check size={15} />Save</button>
+          <button type="button" className="button ghost" onClick={() => setDraft(null)}>Cancel</button></div>
+      </form> : <>
+        {kind === "Text" && <><div className="detail-text">{item.preview_text}</div><small>{textStats(item.preview_text, true)}</small></>}
+        {kind === "Code" && <><CodePreview item={item} full wrap={wrap} />
+          <label className="setting-row caption"><span>{item.preview_text.split("\n").length} lines · {item.code_language || "code"}</span>
+            <span className="row"><input type="checkbox" checked={wrap} onChange={event => setWrap(event.target.checked)} />Wrap lines</span></label></>}
+        {kind === "Url" && <div className="stack">
+          {lookup && <button className="button secondary" onClick={() => linkOpen(item, actions.notify)}><Globe size={16} />{lookup.hostname}<ExternalLink size={14} /></button>}
+          <div className="detail-text">{item.preview_text}</div>
+          <small>Link previews are off. UniSync contacts a site only when you open its link.</small>
+        </div>}
+        {kind === "Rich" && <div className="stack">
+          <div className="segments" role="group" aria-label="Rich text preview">{["Rendered", "Source", "Plain"].map(value =>
+            <button key={value} aria-pressed={mode === value} onClick={() => setMode(value)}>{value}</button>)}</div>
+          <div className={"detail-text " + (mode === "Source" ? "mono" : "")}>{mode === "Rendered" ?
+            <RichPreview item={item} /> : mode === "Source" ? item.rich_source ?? item.preview_text : item.preview_text}</div>
+        </div>}
+        {kind === "Color" && (values ? <div className="stack">
+          <div className="color-swatch detail-swatch checker"><span style={{ background: values.RGB }} /></div>
+          {Object.entries(values).map(([label, value]) => <button key={label} className="format-row" title={"Copy " + label}
+            onClick={() => copyValue(value, actions.notify, label + " copied")}>
+            <span className="caption muted">{label}</span><span className="mono">{value}</span><Copy size={14} /></button>)}
+        </div> : <div className="detail-text mono">{item.preview_text}</div>)}
+        {kind === "Image" && <div className="stack">
+          <div className={"image-detail checker " + (zoomed ? "zoomed" : "")}>
+            {image || item.thumbnail_data_url ? <img src={image ?? item.thumbnail_data_url ?? undefined} alt="Clipboard image" />
+              : <Image size={36} className="muted" aria-label="Preview unavailable" />}
+          </div>
+          <small>{imageDetails(item)}</small>
+          <div className="row wrap-row">
+            <button className="button secondary" disabled={fetching} onClick={() => void showActualSize()}>
+              {zoomed ? <ZoomOut size={15} /> : <ZoomIn size={15} />}{fetching ? "Loading…" : zoomed ? "Fit image" : "Actual size"}
+            </button>
+            <button className="button secondary" disabled={extracting} onClick={() => void readOcr()}>
+              <ScanText size={15} />{extracting ? "Extracting…" : "Extract text"}
+            </button>
+          </div>
+          {(ocr !== null || item.ocr_text) && <div className="stack"><div className="detail-text">{(ocr ?? item.ocr_text) || "No text found in this image."}</div>
+            {(ocr ?? item.ocr_text) && <button className="button ghost" onClick={() => copyValue((ocr ?? item.ocr_text)!, actions.notify, "Extracted text copied")}><Copy size={14} />Copy extracted text</button>}</div>}
+        </div>}
+        {kind === "File" && <div className="stack">
+          <div className="row wrap-row"><FileBadge cached={cached || item.blob_cached_locally} fetching={fetching} /><small>{formatSize(item.total_size_bytes)}</small></div>
+          {!cached && !item.blob_cached_locally && <button className="button secondary" disabled={fetching} onClick={() => {
+            setFetching(true);
+            void api.fetchItem(item.id).then(() => { setCached(true); actions.refresh(); }, error => actions.notify("Couldn’t fetch file", String(error)))
+              .finally(() => setFetching(false));
+          }}><CloudDownload size={15} />{fetching ? "Fetching…" : "Lazy — Click to Fetch"}</button>}
+          {item.file_entries.length > 0 && <details open><summary>File manifest</summary><ul className="manifest">
+            {item.file_entries.map((entry, index) => <li key={entry.relative_path + index}>
+              <span>{entry.relative_path}</span><small>{entry.is_dir ? "Folder" : formatSize(entry.size_bytes)}</small>
+            </li>)}</ul></details>}
+        </div>}
+      </>}
+      <dl className="metadata">
+        <div><dt>Source app</dt><dd>{item.source_app_name || "Clipboard"}</dd></div>
+        <div><dt>Device</dt><dd>{item.origin_device_name}{origin?.is_self ? <span className="pill">This device</span> : <Transport peer={origin} />}</dd></div>
+        <div><dt>Captured</dt><dd>{new Date(item.created_ms).toLocaleString()}</dd></div>
+        <div><dt>Size</dt><dd>{formatSize(item.total_size_bytes)}</dd></div>
+      </dl>
+      <div className="stack">
+        <div className="row"><Tag size={14} /><strong>Tags</strong></div>
+        <div className="pills wrap-row">{item.tags.map(value => <button className="pill removable" key={value} disabled={tagBusy}
+          aria-label={"Remove tag " + value} onClick={() => void saveTags(item.tags.filter(old => old !== value))}>{value}<X size={12} /></button>)}</div>
+        <form className="row" onSubmit={event => { event.preventDefault(); if (tag.trim() && !item.tags.includes(tag.trim())) void saveTags([...item.tags, tag.trim()]); }}>
+          <input aria-label="Add a tag" placeholder="Add a tag" maxLength={40} value={tag} onChange={event => setTag(event.target.value)} />
+          <button className="icon-button" type="submit" aria-label="Add tag" disabled={tagBusy || !tag.trim()}><Plus size={16} /></button>
+        </form>
+        {kind !== "File" && kind !== "Image" && <small>Drag the clip into a compatible app to drop its content.</small>}
+      </div>
+    </div>
+    <footer className="inspector-actions">
+      <button className="button primary" onClick={() => actions.copy(item)}><Copy size={15} />Copy</button>
+      <button className="button secondary" onClick={() => actions.copy(item, true)}>Copy plain</button>
+      {nativeClipboard && <button className="button secondary" onClick={() => actions.copy(item, false, true)}>Auto-paste</button>}
+      <button className="icon-button" onClick={() => actions.pin(item)} title={item.is_pinned ? "Unpin" : "Pin"} aria-label={item.is_pinned ? "Unpin" : "Pin"}><Pin size={16} /></button>
+      <button className="icon-button danger-text" onClick={() => actions.remove([item])} title="Remove" aria-label="Remove"><Trash2 size={16} /></button>
+    </footer>
+  </aside>;
+}
