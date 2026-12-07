@@ -1,22 +1,22 @@
 /**
  * UniSync Tier 4 Zero-Knowledge Offline Mailbox Relay — $0 Cloudflare Worker.
  *
- * Uses a single Cloudflare KV namespace (`MAILBOX`) with one immutable key per
- * envelope (`env:<tagHex>:<envelopeId>`) so concurrent uploads never race on a
- * shared read-modify-write array and each envelope keeps its own exact TTL.
+ * Uses a SQLite-backed Durable Object per routing tag (`MAILBOX_DO`, included on
+ * the Workers Free plan via `new_sqlite_classes`) so every write and sequenced
+ * read for a routing tag executes atomically inside a single strongly consistent
+ * instance. This eliminates cross-PoP / cross-isolate KV races and out-of-order
+ * visibility gaps where a reader advancing a numeric `after_seq` cursor could
+ * permanently skip an earlier envelope.
  *
  * Exposes both:
  * - Sequenced mailbox polling: `GET /v1/mailboxes/<64-hex-tag>?after_seq=<u64>&limit=<n>`
- *   returning ascending `[{ sequence, envelope }]` backed by a durable per-tag
- *   high-water counter (`seq:<tagHex>`) that survives isolate restarts and empty
- *   expired queues.
- *   Note: Raw Cloudflare KV is eventually consistent across globally distributed
- *   PoPs; single-writer directional mailboxes (`sender -> recipient`) serialize
- *   cleanly on `$0` KV, whereas multi-PoP concurrent writers on the exact same
- *   route would require a Durable Object for linearizable cross-PoP sequencing.
+ *   returning strictly ascending `[{ sequence, envelope }]` backed by atomic
+ *   Durable Object transactional storage and a persistent high-water sequence
+ *   that survives evictions, restarts, and empty expired queues.
  * - Legacy timestamp polling: `GET /v1/envelopes/<64-hex-tag>?since_ms=<ms>`
- *   merging both `env:<tagHex>:*` and pre-upgrade `tag:<tagHex>` arrays until
- *   legacy keys expire naturally.
+ *   preserving full backward compatibility, including read-only access to any
+ *   pre-upgrade `MAILBOX` KV namespace (`tag:<hex>` arrays and legacy
+ *   `env:<hex>:*` / `seq:<hex>` keys) until existing TTLs expire.
  */
 
 export interface MailboxKVListKey {
@@ -50,8 +50,51 @@ export interface MailboxKV {
   delete(key: string): Promise<void>;
 }
 
+export interface DurableObjectIdLike {
+  toString(): string;
+}
+
+export interface DurableObjectStubLike {
+  fetch(input: Request | string, init?: RequestInit): Promise<Response>;
+}
+
+export interface DurableObjectNamespaceLike {
+  idFromName(name: string): DurableObjectIdLike;
+  get(id: DurableObjectIdLike): DurableObjectStubLike;
+}
+
+export interface DurableObjectTransactionLike {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put<T = unknown>(key: string, value: T): Promise<void>;
+  delete(key: string | string[]): Promise<boolean | number>;
+  list<T = unknown>(options?: {
+    prefix?: string;
+    start?: string;
+    startAfter?: string;
+    end?: string;
+    limit?: number;
+    reverse?: boolean;
+  }): Promise<Map<string, T>>;
+}
+
+export interface DurableObjectStorageLike extends DurableObjectTransactionLike {
+  transaction<T>(closure: (txn: DurableObjectTransactionLike) => Promise<T>): Promise<T>;
+  setAlarm(scheduledTime: number | Date): Promise<void>;
+  getAlarm?(): Promise<number | null>;
+  deleteAlarm?(): Promise<void>;
+}
+
+export interface DurableObjectStateLike {
+  id: DurableObjectIdLike;
+  storage: DurableObjectStorageLike;
+  blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+}
+
 export interface Env {
-  MAILBOX: MailboxKV;
+  /** Strongly consistent per-routing-tag Durable Object namespace (SQLite-backed). */
+  MAILBOX_DO?: DurableObjectNamespaceLike;
+  /** Optional legacy KV namespace retained read-only for pre-upgrade data compatibility. */
+  MAILBOX?: MailboxKV;
   RELAY_TOKEN?: string;
 }
 
@@ -70,31 +113,38 @@ export interface MailboxEntry {
   envelope: RelayEnvelope;
 }
 
-interface StoredEnvelopeV2 {
+interface StoredEnvelopeRecord {
   v: 2;
-  sequence?: number;
+  sequence: number;
   expires_at_ms: number;
   envelope: RelayEnvelope;
 }
 
-interface EnvelopeKeyMetadata {
+interface StoredDoState {
+  v: 1;
+  last_sequence: number;
+  kv_migrated: boolean;
+}
+
+interface LegacyEnvelopeKeyMetadata {
   sequence?: number;
   created_at_ms: number;
   expires_at_ms: number;
   envelope_id: string;
 }
 
-interface StoredSequenceState {
-  v: 1;
-  last_sequence: number;
-}
-
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const MAX_TTL_SECS = 7 * 24 * 60 * 60;
 export const MIN_KV_TTL_SECS = 60;
 export const MAX_ENVELOPES_PER_TAG = 128;
+
+const DO_STATE_KEY = "meta:state";
+const DO_SEQ_PREFIX = "seq:";
+const DO_ID_PREFIX = "id:";
+const DO_DELETE_BATCH_SIZE = 64;
 const FETCH_BATCH_SIZE = 32;
 const ENVELOPE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const TAG_HEX_RE = /^[0-9a-f]{64}$/i;
 
 const textEncoder = new TextEncoder();
 
@@ -157,7 +207,25 @@ function isValidSequence(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
-function parseKeyMetadata(meta: unknown): EnvelopeKeyMetadata | null {
+function seqStorageKey(sequence: number): string {
+  return `${DO_SEQ_PREFIX}${String(sequence).padStart(16, "0")}`;
+}
+
+function idStorageKey(envelopeId: string): string {
+  return `${DO_ID_PREFIX}${envelopeId}`;
+}
+
+/** Cloudflare Durable Object `delete(string[])` accepts at most 128 keys per call. */
+async function deleteKeysBatched(
+  txn: DurableObjectTransactionLike,
+  keys: string[],
+): Promise<void> {
+  for (let i = 0; i < keys.length; i += DO_DELETE_BATCH_SIZE) {
+    await txn.delete(keys.slice(i, i + DO_DELETE_BATCH_SIZE));
+  }
+}
+
+function parseLegacyKeyMetadata(meta: unknown): LegacyEnvelopeKeyMetadata | null {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
   const m = meta as Record<string, unknown>;
   if (
@@ -204,31 +272,6 @@ function parseNonNegativeIntParam(raw: string | null, defaultValue: number): num
   return parsed;
 }
 
-async function readSequenceHighWater(
-  kv: MailboxKV,
-  tagHex: string,
-  scanExistingKeys: boolean,
-): Promise<number> {
-  let highWater = 0;
-  const stateRaw = await kv.get<unknown>(`seq:${tagHex}`, "json");
-  if (stateRaw && typeof stateRaw === "object" && !Array.isArray(stateRaw)) {
-    const last = (stateRaw as Record<string, unknown>).last_sequence;
-    if (typeof last === "number" && Number.isSafeInteger(last) && last >= 0) {
-      highWater = last;
-    }
-  }
-  if (scanExistingKeys && highWater === 0) {
-    const existingKeys = await listKeysByPrefix(kv, `env:${tagHex}:`);
-    for (const key of existingKeys) {
-      const meta = parseKeyMetadata(key.metadata);
-      if (meta?.sequence !== undefined && meta.sequence > highWater) {
-        highWater = meta.sequence;
-      }
-    }
-  }
-  return highWater;
-}
-
 function toHex(bytes: number[]): string {
   return bytes.map((b) => (b & 0xff).toString(16).padStart(2, "0")).join("");
 }
@@ -257,7 +300,7 @@ async function isAuthorized(req: Request, env: Env): Promise<boolean> {
   return diff === 0;
 }
 
-async function listKeysByPrefix(
+async function listKvKeysByPrefix(
   kv: MailboxKV,
   prefix: string,
 ): Promise<MailboxKVListKey[]> {
@@ -274,72 +317,80 @@ async function listKeysByPrefix(
   return keys;
 }
 
-async function pruneTagKeys(
+async function readLegacyKvTagData(
   kv: MailboxKV,
-  tagPrefix: string,
+  tagHex: string,
   now: number,
-  maxEnvelopesPerTag: number,
-): Promise<Set<string>> {
-  const keys = await listKeysByPrefix(kv, tagPrefix);
-  const expiredNames: string[] = [];
-  const liveEntries: Array<{
-    name: string;
-    sequence: number;
-    created_at_ms: number;
-    envelope_id: string;
-  }> = [];
+): Promise<{
+  highWaterSeq: number;
+  envEntries: Array<{ envelope: RelayEnvelope; expiresAtMs: number; sequence?: number }>;
+}> {
+  let highWaterSeq = 0;
+  const [seqRaw, keys] = await Promise.all([
+    kv.get<unknown>(`seq:${tagHex}`, "json"),
+    listKvKeysByPrefix(kv, `env:${tagHex}:`),
+  ]);
 
+  if (seqRaw && typeof seqRaw === "object" && !Array.isArray(seqRaw)) {
+    const last = (seqRaw as Record<string, unknown>).last_sequence;
+    if (typeof last === "number" && Number.isSafeInteger(last) && last >= 0) {
+      highWaterSeq = last;
+    }
+  }
+
+  const candidateKeys: MailboxKVListKey[] = [];
   for (const key of keys) {
-    const meta = parseKeyMetadata(key.metadata);
+    const meta = parseLegacyKeyMetadata(key.metadata);
     if (meta) {
-      if (meta.expires_at_ms <= now) {
-        expiredNames.push(key.name);
-      } else {
-        liveEntries.push({
-          name: key.name,
-          sequence: meta.sequence ?? 0,
-          created_at_ms: meta.created_at_ms,
-          envelope_id: meta.envelope_id,
-        });
+      if (meta.sequence !== undefined && meta.sequence > highWaterSeq) {
+        highWaterSeq = meta.sequence;
+      }
+      if (meta.expires_at_ms > now) {
+        candidateKeys.push(key);
       }
     } else {
-      const value = await kv.get(key.name, "json");
+      candidateKeys.push(key);
+    }
+  }
+
+  const envEntries: Array<{ envelope: RelayEnvelope; expiresAtMs: number; sequence?: number }> = [];
+  for (let i = 0; i < candidateKeys.length; i += FETCH_BATCH_SIZE) {
+    const batch = candidateKeys.slice(i, i + FETCH_BATCH_SIZE);
+    const values = await Promise.all(batch.map((key) => kv.get<unknown>(key.name, "json")));
+    for (const value of values) {
       const unwrapped = unwrapStoredValue(value);
-      if (!unwrapped || unwrapped.expiresAtMs <= now) {
-        expiredNames.push(key.name);
-      } else {
-        liveEntries.push({
-          name: key.name,
-          sequence: unwrapped.sequence ?? 0,
-          created_at_ms: unwrapped.envelope.created_at_ms,
-          envelope_id: unwrapped.envelope.envelope_id,
-        });
+      if (!unwrapped) continue;
+      if (toHex(unwrapped.envelope.circle_routing_tag) !== tagHex) continue;
+      if (unwrapped.sequence !== undefined && unwrapped.sequence > highWaterSeq) {
+        highWaterSeq = unwrapped.sequence;
+      }
+      if (unwrapped.expiresAtMs > now) {
+        envEntries.push(unwrapped);
       }
     }
   }
 
-  const toDelete: string[] = [...expiredNames];
-  if (liveEntries.length > maxEnvelopesPerTag) {
-    // Evict lowest persisted sequence first (FIFO arrival order), falling back to
-    // `(created_at_ms, envelope_id)` for pre-sequence entries.
-    liveEntries.sort(
-      (a, b) =>
-        a.sequence - b.sequence ||
-        a.created_at_ms - b.created_at_ms ||
-        a.envelope_id.localeCompare(b.envelope_id),
-    );
-    const excess = liveEntries.length - maxEnvelopesPerTag;
-    for (let i = 0; i < excess; i++) {
-      toDelete.push(liveEntries[i].name);
+  return { highWaterSeq, envEntries };
+}
+
+async function readLegacyKvArrayEntries(
+  kv: MailboxKV,
+  tagHex: string,
+  now: number,
+  sinceMs: number,
+): Promise<RelayEnvelope[]> {
+  const legacyRaw = await kv.get<unknown>(`tag:${tagHex}`, "json");
+  if (!Array.isArray(legacyRaw)) return [];
+  const results: RelayEnvelope[] = [];
+  for (const item of legacyRaw) {
+    const validated = validateEnvelope(item);
+    if (typeof validated === "string") continue;
+    if (toHex(validated.circle_routing_tag) !== tagHex) continue;
+    if (declaredExpiresAtMs(validated) > now && validated.created_at_ms >= sinceMs) {
+      results.push(validated);
     }
   }
-
-  for (let i = 0; i < toDelete.length; i += FETCH_BATCH_SIZE) {
-    const batch = toDelete.slice(i, i + FETCH_BATCH_SIZE);
-    await Promise.all(batch.map((name) => kv.delete(name)));
-  }
-
-  return new Set(toDelete);
+  return results;
 }
 
 export interface WorkerOptions {
@@ -348,11 +399,471 @@ export interface WorkerOptions {
   maxTtlSecs?: number;
 }
 
+/**
+ * Strongly consistent, SQLite-backed Durable Object owning one routing tag's
+ * sequenced mailbox. All sequence allocation, deduplication, persistence,
+ * expiration GC, and ordered reads execute atomically inside this single object.
+ */
+export class MailboxDurableObject {
+  private readonly state: DurableObjectStateLike;
+  private readonly env: Env;
+  private readonly nowFn: () => number;
+  private readonly maxEnvelopesPerTag: number;
+  private readonly maxTtlSecs: number;
+  private migrationChecked = false;
+  private migrationPromise: Promise<void> | null = null;
+
+  constructor(state: DurableObjectStateLike, env: Env, options: WorkerOptions = {}) {
+    this.state = state;
+    this.env = env;
+    this.nowFn = options.now ?? (() => Date.now());
+    this.maxEnvelopesPerTag = options.maxEnvelopesPerTag ?? MAX_ENVELOPES_PER_TAG;
+    this.maxTtlSecs = options.maxTtlSecs ?? MAX_TTL_SECS;
+  }
+
+  private async ensureLegacyKvSeeded(tagHex: string, now: number): Promise<void> {
+    if (this.migrationChecked) return;
+    if (!this.migrationPromise) {
+      this.migrationPromise = this.state.blockConcurrencyWhile(async () => {
+        const current = await this.state.storage.get<StoredDoState>(DO_STATE_KEY);
+        if (current?.kv_migrated) {
+          this.migrationChecked = true;
+          return;
+        }
+        if (!this.env.MAILBOX) {
+          if (!current) {
+            await this.state.storage.put<StoredDoState>(DO_STATE_KEY, {
+              v: 1,
+              last_sequence: 0,
+              kv_migrated: true,
+            });
+          } else {
+            await this.state.storage.put<StoredDoState>(DO_STATE_KEY, {
+              v: 1,
+              last_sequence: current.last_sequence,
+              kv_migrated: true,
+            });
+          }
+          this.migrationChecked = true;
+          return;
+        }
+
+        // Read pre-upgrade KV state (read-only; never mutates legacy KV) before entering transaction.
+        const kvSnapshot = await readLegacyKvTagData(this.env.MAILBOX, tagHex, now);
+
+        let earliestExpiry: number | null = null;
+        await this.state.storage.transaction(async (txn) => {
+          const existingState = (await txn.get<StoredDoState>(DO_STATE_KEY)) ?? {
+            v: 1,
+            last_sequence: 0,
+            kv_migrated: false,
+          };
+          if (existingState.kv_migrated) return;
+
+          const existingSeqEntries = await txn.list<StoredEnvelopeRecord>({
+            prefix: DO_SEQ_PREFIX,
+          });
+          const usedSequences = new Set<number>();
+          const seenIds = new Set<string>();
+          let highWater = Math.max(existingState.last_sequence, kvSnapshot.highWaterSeq);
+
+          for (const rec of existingSeqEntries.values()) {
+            usedSequences.add(rec.sequence);
+            seenIds.add(rec.envelope.envelope_id);
+            if (rec.sequence > highWater) highWater = rec.sequence;
+          }
+
+          const sequencedKv = kvSnapshot.envEntries
+            .filter((e) => e.sequence !== undefined)
+            .sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
+          const unsequencedKv = kvSnapshot.envEntries
+            .filter((e) => e.sequence === undefined)
+            .sort(
+              (a, b) =>
+                a.envelope.created_at_ms - b.envelope.created_at_ms ||
+                a.envelope.envelope_id.localeCompare(b.envelope.envelope_id),
+            );
+
+          for (const item of sequencedKv) {
+            if (seenIds.has(item.envelope.envelope_id)) continue;
+            const seq = item.sequence!;
+            if (usedSequences.has(seq)) {
+              unsequencedKv.push(item);
+              continue;
+            }
+            usedSequences.add(seq);
+            seenIds.add(item.envelope.envelope_id);
+            if (seq > highWater) highWater = seq;
+            const rec: StoredEnvelopeRecord = {
+              v: 2,
+              sequence: seq,
+              expires_at_ms: item.expiresAtMs,
+              envelope: item.envelope,
+            };
+            await txn.put(seqStorageKey(seq), rec);
+            await txn.put(idStorageKey(item.envelope.envelope_id), seq);
+            if (earliestExpiry === null || rec.expires_at_ms < earliestExpiry) {
+              earliestExpiry = rec.expires_at_ms;
+            }
+          }
+
+          for (const item of unsequencedKv) {
+            if (seenIds.has(item.envelope.envelope_id)) continue;
+            highWater += 1;
+            if (!Number.isSafeInteger(highWater)) break;
+            usedSequences.add(highWater);
+            seenIds.add(item.envelope.envelope_id);
+            const rec: StoredEnvelopeRecord = {
+              v: 2,
+              sequence: highWater,
+              expires_at_ms: item.expiresAtMs,
+              envelope: item.envelope,
+            };
+            await txn.put(seqStorageKey(highWater), rec);
+            await txn.put(idStorageKey(item.envelope.envelope_id), highWater);
+            if (earliestExpiry === null || rec.expires_at_ms < earliestExpiry) {
+              earliestExpiry = rec.expires_at_ms;
+            }
+          }
+
+          // Enforce maxEnvelopesPerTag across migrated + existing records (FIFO by sequence)
+          const postEntries = await txn.list<StoredEnvelopeRecord>({ prefix: DO_SEQ_PREFIX });
+          const allLive: Array<{ key: string; rec: StoredEnvelopeRecord }> = [];
+          for (const [key, rec] of postEntries) {
+            allLive.push({ key, rec });
+          }
+          if (allLive.length > this.maxEnvelopesPerTag) {
+            const excess = allLive.length - this.maxEnvelopesPerTag;
+            const dropKeys: string[] = [];
+            for (let i = 0; i < excess; i++) {
+              dropKeys.push(allLive[i].key, idStorageKey(allLive[i].rec.envelope.envelope_id));
+            }
+            await deleteKeysBatched(txn, dropKeys);
+            allLive.splice(0, excess);
+          }
+          earliestExpiry = null;
+          for (const item of allLive) {
+            if (earliestExpiry === null || item.rec.expires_at_ms < earliestExpiry) {
+              earliestExpiry = item.rec.expires_at_ms;
+            }
+          }
+
+          await txn.put<StoredDoState>(DO_STATE_KEY, {
+            v: 1,
+            last_sequence: highWater,
+            kv_migrated: true,
+          });
+        });
+
+        await this.scheduleNextAlarm(earliestExpiry);
+        this.migrationChecked = true;
+      });
+    }
+    try {
+      await this.migrationPromise;
+    } finally {
+      if (!this.migrationChecked) {
+        this.migrationPromise = null;
+      }
+    }
+  }
+
+  private async scheduleNextAlarm(nextExpiryMs: number | null): Promise<void> {
+    if (nextExpiryMs === null) {
+      if (this.state.storage.deleteAlarm) {
+        await this.state.storage.deleteAlarm();
+      }
+      return;
+    }
+    const existing = this.state.storage.getAlarm ? await this.state.storage.getAlarm() : null;
+    if (existing === null || nextExpiryMs !== existing) {
+      await this.state.storage.setAlarm(nextExpiryMs);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const now = this.nowFn();
+    let nextExpiry: number | null = null;
+    await this.state.storage.transaction(async (txn) => {
+      const entries = await txn.list<StoredEnvelopeRecord>({ prefix: DO_SEQ_PREFIX });
+      const keysToDelete: string[] = [];
+      for (const [key, rec] of entries) {
+        if (rec.expires_at_ms <= now) {
+          keysToDelete.push(key, idStorageKey(rec.envelope.envelope_id));
+        } else if (nextExpiry === null || rec.expires_at_ms < nextExpiry) {
+          nextExpiry = rec.expires_at_ms;
+        }
+      }
+      if (keysToDelete.length > 0) {
+        await deleteKeysBatched(txn, keysToDelete);
+      }
+    });
+    if (nextExpiry !== null) {
+      await this.state.storage.setAlarm(nextExpiry);
+    }
+  }
+
+  private async handleInsert(tagHex: string, envelope: RelayEnvelope): Promise<Response> {
+    if (this.maxEnvelopesPerTag <= 0) {
+      return jsonResponse({ error: "relay capacity reached" }, 429);
+    }
+
+    const now = this.nowFn();
+    const clampedTtlSecs = Math.min(this.maxTtlSecs, Math.ceil(envelope.ttl_secs));
+    const normalized: RelayEnvelope = {
+      ...envelope,
+      ttl_secs: clampedTtlSecs,
+    };
+    const effectiveExpiresAtMs = Math.min(
+      declaredExpiresAtMs(normalized),
+      now + this.maxTtlSecs * 1000,
+    );
+    if (effectiveExpiresAtMs <= now) {
+      return jsonResponse({ error: "envelope already expired" }, 400);
+    }
+
+    await this.ensureLegacyKvSeeded(tagHex, now);
+
+    type TxResult =
+      | { ok: true; sequence: number; nextAlarmMs: number | null }
+      | { ok: false; status: number; error: string };
+
+    const result = await this.state.storage.transaction<TxResult>(async (txn) => {
+      // 1. Idempotent duplicate check (returns existing sequence if still live)
+      const existingSeq = await txn.get<number>(idStorageKey(normalized.envelope_id));
+      if (existingSeq !== undefined) {
+        const existingRec = await txn.get<StoredEnvelopeRecord>(seqStorageKey(existingSeq));
+        if (existingRec && existingRec.expires_at_ms > now) {
+          return { ok: true, sequence: existingRec.sequence, nextAlarmMs: null };
+        }
+        // Stale expired pointer -> clean up before allocating fresh sequence
+        await txn.delete([seqStorageKey(existingSeq), idStorageKey(normalized.envelope_id)]);
+      }
+
+      // 2. Evict expired entries and collect live entries ordered by ascending sequence
+      const allEntries = await txn.list<StoredEnvelopeRecord>({ prefix: DO_SEQ_PREFIX });
+      const keysToDelete: string[] = [];
+      const live: Array<{ key: string; rec: StoredEnvelopeRecord }> = [];
+      for (const [key, rec] of allEntries) {
+        if (rec.expires_at_ms <= now) {
+          keysToDelete.push(key, idStorageKey(rec.envelope.envelope_id));
+        } else {
+          live.push({ key, rec });
+        }
+      }
+
+      // 3. Allocate strictly monotonic positive safe integer sequence atomically
+      const state = (await txn.get<StoredDoState>(DO_STATE_KEY)) ?? {
+        v: 1,
+        last_sequence: 0,
+        kv_migrated: true,
+      };
+      const nextSeq = state.last_sequence + 1;
+      if (!Number.isSafeInteger(nextSeq) || nextSeq <= 0) {
+        return { ok: false, status: 500, error: "mailbox sequence exhausted" };
+      }
+
+      const stored: StoredEnvelopeRecord = {
+        v: 2,
+        sequence: nextSeq,
+        expires_at_ms: effectiveExpiresAtMs,
+        envelope: normalized,
+      };
+      const newKey = seqStorageKey(nextSeq);
+      await txn.put<StoredDoState>(DO_STATE_KEY, {
+        v: 1,
+        last_sequence: nextSeq,
+        kv_migrated: state.kv_migrated,
+      });
+      await txn.put(newKey, stored);
+      await txn.put(idStorageKey(normalized.envelope_id), nextSeq);
+      live.push({ key: newKey, rec: stored });
+
+      // 4. Enforce per-tag capacity in FIFO persisted sequence order
+      if (live.length > this.maxEnvelopesPerTag) {
+        const excess = live.length - this.maxEnvelopesPerTag;
+        for (let i = 0; i < excess; i++) {
+          keysToDelete.push(live[i].key, idStorageKey(live[i].rec.envelope.envelope_id));
+        }
+        live.splice(0, excess);
+      }
+
+      if (keysToDelete.length > 0) {
+        await deleteKeysBatched(txn, keysToDelete);
+      }
+
+      let minExpiry: number | null = null;
+      for (const item of live) {
+        if (minExpiry === null || item.rec.expires_at_ms < minExpiry) {
+          minExpiry = item.rec.expires_at_ms;
+        }
+      }
+
+      return { ok: true, sequence: nextSeq, nextAlarmMs: minExpiry };
+    });
+
+    if (!result.ok) {
+      return jsonResponse({ error: result.error }, result.status);
+    }
+
+    if (result.nextAlarmMs !== null) {
+      await this.scheduleNextAlarm(result.nextAlarmMs);
+    }
+
+    return jsonResponse(
+      { accepted: true, envelope_id: normalized.envelope_id, sequence: result.sequence },
+      202,
+    );
+  }
+
+  private async handleQueryMailbox(
+    tagHex: string,
+    afterSeq: number,
+    limit: number,
+  ): Promise<Response> {
+    const now = this.nowFn();
+    await this.ensureLegacyKvSeeded(tagHex, now);
+
+    const { entries, nextAlarmMs, deletedExpired } = await this.state.storage.transaction(
+      async (txn) => {
+        const all = await txn.list<StoredEnvelopeRecord>({ prefix: DO_SEQ_PREFIX });
+        const expiredKeys: string[] = [];
+        const matched: MailboxEntry[] = [];
+        let minExpiry: number | null = null;
+
+        for (const [key, rec] of all) {
+          if (rec.expires_at_ms <= now) {
+            expiredKeys.push(key, idStorageKey(rec.envelope.envelope_id));
+            continue;
+          }
+          if (minExpiry === null || rec.expires_at_ms < minExpiry) {
+            minExpiry = rec.expires_at_ms;
+          }
+          if (rec.sequence > afterSeq && matched.length < limit) {
+            matched.push({ sequence: rec.sequence, envelope: rec.envelope });
+          }
+        }
+
+        if (expiredKeys.length > 0) {
+          await deleteKeysBatched(txn, expiredKeys);
+        }
+        return {
+          entries: matched,
+          nextAlarmMs: minExpiry,
+          deletedExpired: expiredKeys.length > 0,
+        };
+      },
+    );
+
+    if (deletedExpired) {
+      await this.scheduleNextAlarm(nextAlarmMs);
+    }
+
+    return jsonResponse(entries, 200);
+  }
+
+  private async handleQueryLegacy(tagHex: string, sinceMs: number): Promise<Response> {
+    const now = this.nowFn();
+    await this.ensureLegacyKvSeeded(tagHex, now);
+
+    const { envelopes, nextAlarmMs, deletedExpired } = await this.state.storage.transaction(
+      async (txn) => {
+        const all = await txn.list<StoredEnvelopeRecord>({ prefix: DO_SEQ_PREFIX });
+        const expiredKeys: string[] = [];
+        const matched: RelayEnvelope[] = [];
+        let minExpiry: number | null = null;
+
+        for (const [key, rec] of all) {
+          if (rec.expires_at_ms <= now) {
+            expiredKeys.push(key, idStorageKey(rec.envelope.envelope_id));
+            continue;
+          }
+          if (minExpiry === null || rec.expires_at_ms < minExpiry) {
+            minExpiry = rec.expires_at_ms;
+          }
+          if (rec.envelope.created_at_ms >= sinceMs) {
+            matched.push(rec.envelope);
+          }
+        }
+
+        if (expiredKeys.length > 0) {
+          await deleteKeysBatched(txn, expiredKeys);
+        }
+        return {
+          envelopes: matched,
+          nextAlarmMs: minExpiry,
+          deletedExpired: expiredKeys.length > 0,
+        };
+      },
+    );
+
+    if (deletedExpired) {
+      await this.scheduleNextAlarm(nextAlarmMs);
+    }
+
+    return jsonResponse(envelopes, 200);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const match = url.pathname.match(/^\/internal\/tags\/([0-9a-f]{64})\/(envelopes|mailbox)$/);
+    if (!match) {
+      return jsonResponse({ error: "not found" }, 404);
+    }
+    const tagHex = match[1];
+    const resource = match[2];
+
+    if (request.method === "POST" && resource === "envelopes") {
+      let parsed: unknown;
+      try {
+        parsed = await request.json();
+      } catch {
+        return jsonResponse({ error: "invalid JSON" }, 400);
+      }
+      const validated = validateEnvelope(parsed);
+      if (typeof validated === "string") {
+        return jsonResponse({ error: validated }, 400);
+      }
+      if (toHex(validated.circle_routing_tag) !== tagHex) {
+        return jsonResponse({ error: "routing tag mismatch" }, 400);
+      }
+      return this.handleInsert(tagHex, validated);
+    }
+
+    if (request.method === "GET" && resource === "mailbox") {
+      const afterSeq = parseNonNegativeIntParam(url.searchParams.get("after_seq"), 0);
+      if (afterSeq === null) {
+        return jsonResponse({ error: "invalid after_seq" }, 400);
+      }
+      const defaultLimit = Math.max(1, this.maxEnvelopesPerTag);
+      const rawLimit = parseNonNegativeIntParam(url.searchParams.get("limit"), defaultLimit);
+      if (rawLimit === null || rawLimit <= 0) {
+        return jsonResponse({ error: "invalid limit" }, 400);
+      }
+      const limit = Math.min(rawLimit, defaultLimit);
+      return this.handleQueryMailbox(tagHex, afterSeq, limit);
+    }
+
+    if (request.method === "GET" && resource === "envelopes") {
+      const sinceRaw = Number(url.searchParams.get("since_ms") ?? "0");
+      const sinceMs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+      return this.handleQueryLegacy(tagHex, sinceMs);
+    }
+
+    return jsonResponse({ error: "not found" }, 404);
+  }
+}
+
 export function createHandler(options: WorkerOptions = {}) {
   const nowFn = options.now ?? (() => Date.now());
   const maxEnvelopesPerTag = options.maxEnvelopesPerTag ?? MAX_ENVELOPES_PER_TAG;
   const maxTtlSecs = options.maxTtlSecs ?? MAX_TTL_SECS;
-  const highWaterByTag = new Map<string, number>();
+
+  function getMailboxStub(env: Env, tagHex: string): DurableObjectStubLike | null {
+    if (!env.MAILBOX_DO) return null;
+    const id = env.MAILBOX_DO.idFromName(tagHex);
+    return env.MAILBOX_DO.get(id);
+  }
 
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
@@ -363,8 +874,9 @@ export function createHandler(options: WorkerOptions = {}) {
           ok: true,
           service: "unisync-relay-cf",
           zero_knowledge: true,
-          storage: "kv-per-envelope",
+          storage: "durable-object-sqlite",
           sequenced_mailboxes: true,
+          legacy_kv_attached: Boolean(env.MAILBOX),
         });
       }
 
@@ -394,7 +906,6 @@ export function createHandler(options: WorkerOptions = {}) {
         const now = nowFn();
         const clampedTtlSecs = Math.min(maxTtlSecs, Math.ceil(validated.ttl_secs));
         validated.ttl_secs = clampedTtlSecs;
-
         const effectiveExpiresAtMs = Math.min(
           declaredExpiresAtMs(validated),
           now + maxTtlSecs * 1000,
@@ -404,143 +915,49 @@ export function createHandler(options: WorkerOptions = {}) {
         }
 
         const tagHex = toHex(validated.circle_routing_tag);
-        const tagPrefix = `env:${tagHex}:`;
-        const envKey = `${tagPrefix}${validated.envelope_id}`;
-
-        // Idempotent duplicate POST: preserve existing sequence and avoid duplicate delivery.
-        const existingRaw = await env.MAILBOX.get<unknown>(envKey, "json");
-        const existing = unwrapStoredValue(existingRaw);
-        if (existing && existing.expiresAtMs > now && existing.sequence !== undefined) {
-          return jsonResponse(
-            {
-              accepted: true,
-              envelope_id: validated.envelope_id,
-              sequence: existing.sequence,
-            },
-            202,
-          );
+        const stub = getMailboxStub(env, tagHex);
+        if (!stub) {
+          return jsonResponse({ error: "MAILBOX_DO durable object binding required" }, 503);
         }
 
-        const coldTag = !highWaterByTag.has(tagHex);
-        const persistedSeq = await readSequenceHighWater(env.MAILBOX, tagHex, coldTag);
-        // Synchronous monotonic allocation across concurrent requests inside this isolate.
-        const prevSeq = Math.max(highWaterByTag.get(tagHex) ?? 0, persistedSeq);
-        const nextSeq = prevSeq + 1;
-        if (!Number.isSafeInteger(nextSeq) || nextSeq <= 0) {
-          return jsonResponse({ error: "mailbox sequence exhausted" }, 500);
-        }
-        highWaterByTag.set(tagHex, nextSeq);
-
-        // Persist durable sequence high-water WITHOUT expirationTtl so it survives
-        // isolate restarts and full queue expiry.
-        const seqState: StoredSequenceState = {
-          v: 1,
-          last_sequence: Math.max(highWaterByTag.get(tagHex) ?? nextSeq, nextSeq),
-        };
-        await env.MAILBOX.put(`seq:${tagHex}`, JSON.stringify(seqState));
-
-        const remainingSecs = Math.ceil((effectiveExpiresAtMs - now) / 1000);
-        // Cloudflare KV requires expirationTtl >= 60s; exact sub-minute expiry is enforced via expires_at_ms.
-        const kvTtlSecs = Math.min(maxTtlSecs, Math.max(MIN_KV_TTL_SECS, remainingSecs));
-
-        const stored: StoredEnvelopeV2 = {
-          v: 2,
-          sequence: nextSeq,
-          expires_at_ms: effectiveExpiresAtMs,
-          envelope: validated,
-        };
-        const metadata: EnvelopeKeyMetadata = {
-          sequence: nextSeq,
-          created_at_ms: validated.created_at_ms,
-          expires_at_ms: effectiveExpiresAtMs,
-          envelope_id: validated.envelope_id,
-        };
-
-        await env.MAILBOX.put(envKey, JSON.stringify(stored), {
-          expirationTtl: kvTtlSecs,
-          metadata,
+        return stub.fetch(`https://mailbox.internal/internal/tags/${tagHex}/envelopes`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(validated),
         });
-
-        const deleted = await pruneTagKeys(env.MAILBOX, tagPrefix, now, maxEnvelopesPerTag);
-        if (deleted.has(envKey)) {
-          return jsonResponse({ error: "mailbox full with newer envelopes" }, 429);
-        }
-
-        return jsonResponse(
-          { accepted: true, envelope_id: validated.envelope_id, sequence: nextSeq },
-          202,
-        );
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/v1/mailboxes/")) {
         const tagHexRaw = url.pathname.slice("/v1/mailboxes/".length);
-        if (!/^[0-9a-f]{64}$/i.test(tagHexRaw)) {
+        if (!TAG_HEX_RE.test(tagHexRaw)) {
           return jsonResponse({ error: "invalid routing tag hex" }, 400);
         }
         const afterSeq = parseNonNegativeIntParam(url.searchParams.get("after_seq"), 0);
         if (afterSeq === null) {
           return jsonResponse({ error: "invalid after_seq" }, 400);
         }
-        const rawLimit = parseNonNegativeIntParam(
-          url.searchParams.get("limit"),
-          Math.max(1, maxEnvelopesPerTag),
-        );
+        const defaultLimit = Math.max(1, maxEnvelopesPerTag);
+        const rawLimit = parseNonNegativeIntParam(url.searchParams.get("limit"), defaultLimit);
         if (rawLimit === null || rawLimit <= 0) {
           return jsonResponse({ error: "invalid limit" }, 400);
         }
-        const limit = Math.min(rawLimit, Math.max(1, maxEnvelopesPerTag));
-
+        const limit = Math.min(rawLimit, defaultLimit);
         const tagHex = tagHexRaw.toLowerCase();
-        const now = nowFn();
-        const perEnvelopeKeys = await listKeysByPrefix(env.MAILBOX, `env:${tagHex}:`);
 
-        const candidateKeys = perEnvelopeKeys.filter((key) => {
-          const meta = parseKeyMetadata(key.metadata);
-          if (!meta) return true;
-          if (meta.expires_at_ms <= now) return false;
-          if (meta.sequence !== undefined) return meta.sequence > afterSeq;
-          return false;
-        });
-
-        const entries: MailboxEntry[] = [];
-        for (let i = 0; i < candidateKeys.length; i += FETCH_BATCH_SIZE) {
-          const batch = candidateKeys.slice(i, i + FETCH_BATCH_SIZE);
-          const values = await Promise.all(
-            batch.map((key) => env.MAILBOX.get<unknown>(key.name, "json")),
-          );
-          for (const value of values) {
-            const unwrapped = unwrapStoredValue(value);
-            if (!unwrapped || unwrapped.sequence === undefined) continue;
-            if (unwrapped.expiresAtMs > now && unwrapped.sequence > afterSeq) {
-              entries.push({
-                sequence: unwrapped.sequence,
-                envelope: unwrapped.envelope,
-              });
-            }
-          }
+        const stub = getMailboxStub(env, tagHex);
+        if (!stub) {
+          return jsonResponse({ error: "MAILBOX_DO durable object binding required" }, 503);
         }
 
-        entries.sort(
-          (a, b) =>
-            a.sequence - b.sequence ||
-            a.envelope.envelope_id.localeCompare(b.envelope.envelope_id),
+        return stub.fetch(
+          `https://mailbox.internal/internal/tags/${tagHex}/mailbox?after_seq=${afterSeq}&limit=${limit}`,
+          { method: "GET" },
         );
-
-        // Enforce strictly ascending unique sequences and limit.
-        const result: MailboxEntry[] = [];
-        let lastSeq = afterSeq;
-        for (const entry of entries) {
-          if (entry.sequence <= lastSeq) continue;
-          result.push(entry);
-          lastSeq = entry.sequence;
-          if (result.length >= limit) break;
-        }
-        return jsonResponse(result, 200);
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/v1/envelopes/")) {
         const tagHexRaw = url.pathname.slice("/v1/envelopes/".length);
-        if (!/^[0-9a-f]{64}$/i.test(tagHexRaw)) {
+        if (!TAG_HEX_RE.test(tagHexRaw)) {
           return jsonResponse({ error: "invalid routing tag hex" }, 400);
         }
         const tagHex = tagHexRaw.toLowerCase();
@@ -548,49 +965,45 @@ export function createHandler(options: WorkerOptions = {}) {
         const sinceMs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
         const now = nowFn();
 
-        const [perEnvelopeKeys, legacyRaw] = await Promise.all([
-          listKeysByPrefix(env.MAILBOX, `env:${tagHex}:`),
-          env.MAILBOX.get<unknown>(`tag:${tagHex}`, "json"),
-        ]);
-
-        const candidateKeys = perEnvelopeKeys.filter((key) => {
-          const meta = parseKeyMetadata(key.metadata);
-          if (!meta) return true;
-          return meta.expires_at_ms > now && meta.created_at_ms >= sinceMs;
-        });
-
-        const byId = new Map<string, RelayEnvelope>();
-
-        for (let i = 0; i < candidateKeys.length; i += FETCH_BATCH_SIZE) {
-          const batch = candidateKeys.slice(i, i + FETCH_BATCH_SIZE);
-          const values = await Promise.all(
-            batch.map((key) => env.MAILBOX.get<unknown>(key.name, "json")),
-          );
-          for (const value of values) {
-            const unwrapped = unwrapStoredValue(value);
-            if (!unwrapped) continue;
-            if (
-              unwrapped.expiresAtMs > now &&
-              unwrapped.envelope.created_at_ms >= sinceMs
-            ) {
-              byId.set(unwrapped.envelope.envelope_id, unwrapped.envelope);
-            }
-          }
+        const stub = getMailboxStub(env, tagHex);
+        if (!stub && !env.MAILBOX) {
+          return jsonResponse({ error: "MAILBOX_DO durable object binding required" }, 503);
         }
 
-        // Backward compatibility: merge non-expired entries from legacy `tag:<tagHex>` arrays.
-        if (Array.isArray(legacyRaw)) {
-          for (const item of legacyRaw) {
-            const validated = validateEnvelope(item);
-            if (typeof validated === "string") continue;
-            if (
-              declaredExpiresAtMs(validated) > now &&
-              validated.created_at_ms >= sinceMs &&
-              !byId.has(validated.envelope_id)
-            ) {
-              byId.set(validated.envelope_id, validated);
-            }
-          }
+        const [doRes, legacyArrayEnvelopes] = await Promise.all([
+          stub
+            ? stub.fetch(
+                `https://mailbox.internal/internal/tags/${tagHex}/envelopes?since_ms=${sinceMs}`,
+                { method: "GET" },
+              )
+            : Promise.resolve(null),
+          env.MAILBOX
+            ? readLegacyKvArrayEntries(env.MAILBOX, tagHex, now, sinceMs)
+            : Promise.resolve([] as RelayEnvelope[]),
+        ]);
+
+        if (doRes && !doRes.ok) {
+          return doRes;
+        }
+        const doEnvelopes = doRes ? ((await doRes.json()) as RelayEnvelope[]) : [];
+
+        // If DO was unavailable but legacy KV is still attached, also read legacy `env:<tag>:*` keys.
+        const fallbackKvEntries =
+          !stub && env.MAILBOX
+            ? (await readLegacyKvTagData(env.MAILBOX, tagHex, now)).envEntries
+                .filter((e) => e.envelope.created_at_ms >= sinceMs)
+                .map((e) => e.envelope)
+            : [];
+
+        const byId = new Map<string, RelayEnvelope>();
+        for (const item of doEnvelopes) {
+          byId.set(item.envelope_id, item);
+        }
+        for (const item of fallbackKvEntries) {
+          if (!byId.has(item.envelope_id)) byId.set(item.envelope_id, item);
+        }
+        for (const item of legacyArrayEnvelopes) {
+          if (!byId.has(item.envelope_id)) byId.set(item.envelope_id, item);
         }
 
         const active = Array.from(byId.values()).sort(
