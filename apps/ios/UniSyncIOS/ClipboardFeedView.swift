@@ -11,18 +11,21 @@ struct ClipboardFeedView: View {
         NavigationStack {
             List {
                 ScrollView(.horizontal, showsIndicators: false) { HStack { ForEach(FeedFilter.allCases) { filter in Button(filter.rawValue) { store.filter = filter }.buttonStyle(.bordered).tint(store.filter == filter ? nil : .secondary) } } }.listRowSeparator(.hidden)
+                if store.nativeMode { Text("Native records show previews; full-content retrieval and editing are not yet available.").font(.footnote).foregroundStyle(.secondary) }
                 if store.filtered.isEmpty { ContentUnavailableView("No clipboard items", systemImage: "doc.on.clipboard", description: Text("Use Capture Now to add text from your clipboard.")) }
                 ForEach(store.filtered) { item in
                     Button { if selecting { store.toggleSelection(item.id) } else { detail = item } } label: { PasteCard(item: item, selection: store.selected.firstIndex(of: item.id).map { $0 + 1 }) }
                         .buttonStyle(.plain)
-                        .swipeActions(edge: .leading) { Button(item.pinned ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(item) }.tint(.orange) }
-                        .swipeActions { Button("Delete", systemImage: "trash", role: .destructive) { store.delete(item) } }
+                        .swipeActions(edge: .leading) { if !store.nativeMode { Button(item.pinned ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(item) }.tint(.orange) } }
+                        .swipeActions { if !store.nativeMode { Button("Delete", systemImage: "trash", role: .destructive) { store.delete(item) } } }
                         .contextMenu {
-                            Button("Copy", systemImage: "doc.on.doc") { store.copy(item) }
+                            Button(store.nativeMode ? "Copy Preview" : "Copy", systemImage: "doc.on.doc") { store.copy(item) }
                             Button("Copy Plain Text", systemImage: "text.alignleft") { store.copy(item) }
                             ShareLink(item: item.text)
-                            Button(item.pinned ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(item) }
-                            Button("Delete", systemImage: "trash", role: .destructive) { store.delete(item) }
+                            if !store.nativeMode {
+                                Button(item.pinned ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(item) }
+                                Button("Delete", systemImage: "trash", role: .destructive) { store.delete(item) }
+                            }
                         }
                 }
             }.listStyle(.plain).navigationTitle("Clipboard").searchable(text: $store.query)

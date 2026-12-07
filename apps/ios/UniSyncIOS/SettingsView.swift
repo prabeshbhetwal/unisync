@@ -18,7 +18,7 @@ struct SettingsView: View {
                 Text("Enable the UniSync keyboard in Settings → General → Keyboard → Keyboards. Full Access is required for shared history.")
                 Text("Use the system Share menu to send content to UniSync after the Share Extension is installed.")
             }
-            Section("Privacy & Security") { Text("Local first. Paired Circle transfers use end-to-end encryption. The current local preview keeps captured items in memory only.") }
+            Section("Privacy & Security") { Text("Local first. Paired Circle transfers use end-to-end encryption. Without the native engine, captured items remain in memory only.") }
             Section("About UniSync") { Text("100% Free & Open Source"); Text("GPL-3.0-or-later").foregroundStyle(.secondary) }
         }.navigationTitle("Settings") }
     }

@@ -19,11 +19,11 @@ struct CirclePairingView: View {
             }
             Section("Join a Circle") {
                 TextField("Pairing link", text: $link, axis: .vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Join with pairing link") { store.message = "Pairing requires an initialized native engine. This connection is not yet available in the iOS app." }.disabled(link.isEmpty)
+                Button("Join with pairing link") { store.pairWithQr(link.trimmingCharacters(in: .whitespacesAndNewlines)) }.disabled(link.isEmpty || !store.nativeReady)
                 TextField("6-digit PIN", text: $pin).keyboardType(.numberPad).onChange(of: pin) { _, value in pin = String(value.filter(\.isNumber).prefix(6)) }
                 TextField("Host:port or node ID", text: $address).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Text("PIN joining is not yet available on iOS.").font(.footnote).foregroundStyle(.secondary)
             }
-        }.navigationTitle("Circle") }
+        }.navigationTitle("Circle").toolbar { if store.nativeReady { Button("Refresh", systemImage: "arrow.clockwise") { store.refresh() } } } }
     }
 }
