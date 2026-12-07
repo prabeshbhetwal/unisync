@@ -88,9 +88,12 @@ private let sourceAppPasteboardType = NSPasteboard.PasteboardType("org.nspastebo
 private let pngPasteboardType = NSPasteboard.PasteboardType("public.png")
 private let jpegPasteboardType = NSPasteboard.PasteboardType("public.jpeg")
 private let tiffPasteboardType = NSPasteboard.PasteboardType("public.tiff")
+private let bmpPasteboardType = NSPasteboard.PasteboardType("com.microsoft.bmp")
+private let legacyBmpPasteboardType = NSPasteboard.PasteboardType("public.bmp")
 private let htmlPasteboardType = NSPasteboard.PasteboardType("public.html")
 private let rtfPasteboardType = NSPasteboard.PasteboardType("public.rtf")
 private let utf8TextPasteboardType = NSPasteboard.PasteboardType("public.utf8-plain-text")
+private let urlPasteboardType = NSPasteboard.PasteboardType("public.url")
 private let fileURLPasteboardType = NSPasteboard.PasteboardType("public.file-url")
 
 private func collectAdvertisedTypes(_ pb: NSPasteboard) -> [String] {
@@ -136,14 +139,66 @@ private func resolveSourceApp(_ pb: NSPasteboard) -> (bundleId: String?, appName
     return (frontmost?.bundleIdentifier, frontmost?.localizedName)
 }
 
-private func extractImagePixelDimensions(_ data: Data) -> (UInt32, UInt32) {
+private func canonicalMimeAndUti(for cgSourceType: String) -> (mime: String, uti: String)? {
+    switch cgSourceType.lowercased() {
+    case "public.png":
+        return ("image/png", "public.png")
+    case "public.jpeg", "public.jpg":
+        return ("image/jpeg", "public.jpeg")
+    case "public.tiff":
+        return ("image/tiff", "public.tiff")
+    case "com.microsoft.bmp", "public.bmp":
+        return ("image/bmp", "com.microsoft.bmp")
+    default:
+        return nil
+    }
+}
+
+private func inspectImageData(_ data: Data) -> (mime: String, uti: String, width: UInt32, height: UInt32)? {
     guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+          CGImageSourceGetCount(src) > 0,
+          let sourceType = CGImageSourceGetType(src) as String?,
+          let mapped = canonicalMimeAndUti(for: sourceType),
           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
-        return (0, 0)
+        return nil
     }
     let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.uint32Value ?? 0
     let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.uint32Value ?? 0
-    return (width, height)
+    guard width > 0, height > 0 else {
+        return nil
+    }
+    return (mapped.mime, mapped.uti, width, height)
+}
+
+private func decodeImageForWrite(_ data: Data) -> (cgImage: CGImage, mime: String, uti: String)? {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+          CGImageSourceGetCount(src) > 0,
+          let sourceType = CGImageSourceGetType(src) as String?,
+          let mapped = canonicalMimeAndUti(for: sourceType),
+          let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil),
+          cgImage.width > 0,
+          cgImage.height > 0 else {
+        return nil
+    }
+    return (cgImage, mapped.mime, mapped.uti)
+}
+
+private func encodeCGImageAsPNG(_ image: CGImage) -> Data? {
+    let mutableData = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(
+        mutableData as CFMutableData,
+        UTType.png.identifier as CFString,
+        1,
+        nil
+    ) else {
+        return nil
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        return nil
+    }
+    let out = mutableData as Data
+    return out.isEmpty ? nil : out
 }
 
 private func collectLocalFilePaths(_ pb: NSPasteboard) -> [String] {
@@ -229,33 +284,48 @@ public func unisync_macos_pb_read_snapshot(
     let (bundleId, appName) = resolveSourceApp(pb)
 
     let plainTextData: Data? = {
-        if let s = pb.string(forType: utf8TextPasteboardType) ?? pb.string(forType: .string) {
+        if let s = pb.string(forType: utf8TextPasteboardType)
+            ?? pb.string(forType: .string)
+            ?? pb.string(forType: urlPasteboardType),
+           !s.isEmpty {
             return Data(s.utf8)
         }
         return nil
     }()
 
-    let htmlData: Data? = pb.data(forType: htmlPasteboardType) ?? pb.data(forType: .html)
+    let htmlData: Data? = {
+        if let s = pb.string(forType: htmlPasteboardType) ?? pb.string(forType: .html), !s.isEmpty {
+            return Data(s.utf8)
+        }
+        return pb.data(forType: htmlPasteboardType) ?? pb.data(forType: .html)
+    }()
     let rtfData: Data? = pb.data(forType: rtfPasteboardType) ?? pb.data(forType: .rtf)
 
-    // Raw image bytes preserving exact HiDPI pixel resolution (PNG -> JPEG -> TIFF)
+    // MIME-correct raw image bytes preserving exact HiDPI pixel resolution (PNG -> JPEG -> TIFF -> BMP)
     var imageData: Data? = nil
     var imageMime: Data? = nil
     var imageWidth: UInt32 = 0
     var imageHeight: UInt32 = 0
 
-    if let png = pb.data(forType: pngPasteboardType) ?? pb.data(forType: .png), !png.isEmpty {
-        imageData = png
-        imageMime = Data("image/png".utf8)
-        (imageWidth, imageHeight) = extractImagePixelDimensions(png)
-    } else if let jpg = pb.data(forType: jpegPasteboardType), !jpg.isEmpty {
-        imageData = jpg
-        imageMime = Data("image/jpeg".utf8)
-        (imageWidth, imageHeight) = extractImagePixelDimensions(jpg)
-    } else if let tiff = pb.data(forType: tiffPasteboardType) ?? pb.data(forType: .tiff), !tiff.isEmpty {
-        imageData = tiff
-        imageMime = Data("image/tiff".utf8)
-        (imageWidth, imageHeight) = extractImagePixelDimensions(tiff)
+    let imageCandidates: [NSPasteboard.PasteboardType] = [
+        pngPasteboardType,
+        .png,
+        jpegPasteboardType,
+        tiffPasteboardType,
+        .tiff,
+        bmpPasteboardType,
+        legacyBmpPasteboardType,
+    ]
+    for candidateType in imageCandidates {
+        if let candidate = pb.data(forType: candidateType),
+           !candidate.isEmpty,
+           let info = inspectImageData(candidate) {
+            imageData = candidate
+            imageMime = Data(info.mime.utf8)
+            imageWidth = info.width
+            imageHeight = info.height
+            break
+        }
     }
 
     let filePaths = collectLocalFilePaths(pb)
@@ -287,6 +357,7 @@ public func unisync_macos_pb_read_snapshot(
 }
 
 /// Writes multi-representation text/HTML/RTF atomically with `com.unisync.origin` marker.
+/// Never clears `NSPasteboard.general` when no non-empty payload is provided.
 @_cdecl("unisync_macos_pb_write_text")
 public func unisync_macos_pb_write_text(
     _ originPtr: UnsafePointer<UInt8>?,
@@ -298,19 +369,26 @@ public func unisync_macos_pb_write_text(
     _ rtfPtr: UnsafePointer<UInt8>?,
     _ rtfLen: Int
 ) -> Int64 {
+    let plain = dataFromBytes(plainPtr, plainLen).flatMap { $0.isEmpty ? nil : $0 }
+    let html = dataFromBytes(htmlPtr, htmlLen).flatMap { $0.isEmpty ? nil : $0 }
+    let rtf = dataFromBytes(rtfPtr, rtfLen).flatMap { $0.isEmpty ? nil : $0 }
+    guard plain != nil || html != nil || rtf != nil else {
+        return -1
+    }
+
     let pb = NSPasteboard.general
     let item = NSPasteboardItem()
 
     let originData = dataFromBytes(originPtr, originLen) ?? Data("unisync".utf8)
     item.setData(originData, forType: originPasteboardType)
 
-    if let plain = dataFromBytes(plainPtr, plainLen) {
+    if let plain = plain {
         item.setData(plain, forType: utf8TextPasteboardType)
     }
-    if let html = dataFromBytes(htmlPtr, htmlLen) {
+    if let html = html {
         item.setData(html, forType: htmlPasteboardType)
     }
-    if let rtf = dataFromBytes(rtfPtr, rtfLen) {
+    if let rtf = rtf {
         item.setData(rtf, forType: rtfPasteboardType)
     }
 
@@ -319,7 +397,8 @@ public func unisync_macos_pb_write_text(
     return ok ? Int64(pb.changeCount) : -1
 }
 
-/// Writes raw image bytes (PNG/JPEG/TIFF) atomically with `com.unisync.origin` marker.
+/// Writes verified, MIME-correct image bytes (BMP/PNG/TIFF/JPEG) atomically with `com.unisync.origin`.
+/// Decodes via ImageIO BEFORE calling `pb.clearContents()` so corrupt bytes never wipe the pasteboard.
 @_cdecl("unisync_macos_pb_write_image")
 public func unisync_macos_pb_write_image(
     _ originPtr: UnsafePointer<UInt8>?,
@@ -332,13 +411,24 @@ public func unisync_macos_pb_write_image(
     guard let imageData = dataFromBytes(bytesPtr, bytesLen), !imageData.isEmpty else {
         return -1
     }
-    let utiStr = stringFromBytes(utiPtr, utiLen) ?? "public.png"
+    // Decode and identify true format BEFORE touching NSPasteboard.general
+    guard let decoded = decodeImageForWrite(imageData) else {
+        return -1
+    }
+    let _ = stringFromBytes(utiPtr, utiLen)
+
     let pb = NSPasteboard.general
     let item = NSPasteboardItem()
 
     let originData = dataFromBytes(originPtr, originLen) ?? Data("unisync".utf8)
     item.setData(originData, forType: originPasteboardType)
-    item.setData(imageData, forType: NSPasteboard.PasteboardType(utiStr))
+    item.setData(imageData, forType: NSPasteboard.PasteboardType(decoded.uti))
+
+    // For BMP payloads (e.g. from Windows CF_DIB), also provide a valid transcoded PNG slot
+    // so Chromium/Electron/Notes apps on macOS can paste while BMP-aware apps receive exact BMP.
+    if decoded.uti == "com.microsoft.bmp", let pngBytes = encodeCGImageAsPNG(decoded.cgImage) {
+        item.setData(pngBytes, forType: pngPasteboardType)
+    }
 
     pb.clearContents()
     let ok = pb.writeObjects([item])

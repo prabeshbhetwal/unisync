@@ -9,6 +9,8 @@
 //! - Built-in Windows WinRT OCR (`Windows.Media.Ocr`) & `HKCU\Run` autostart
 
 pub mod cf_html;
+pub mod media;
+pub mod retry;
 #[cfg(windows)]
 pub mod clipboard;
 #[cfg(windows)]
