@@ -474,6 +474,9 @@ struct AppState {
     /// Held until process exit so the headless daemon cannot open the same database.
     #[allow(dead_code)]
     data_owner: unisync_presence::DataDirGuard,
+    /// Same authenticated CLI socket the headless daemon publishes.
+    #[allow(dead_code)]
+    owner_ipc: unisync_cli::OwnerIpc,
     prefs: RwLock<DesktopPrefs>,
     prefs_writer: Mutex<()>,
     paste_lock: tokio::sync::Mutex<()>,
@@ -2278,6 +2281,11 @@ pub fn run() {
                 .map_err(|error| format!("UniSync data directory is unavailable: {error}"))?;
             let engine = tauri::async_runtime::block_on(UniSyncEngine::start(cfg))
                 .map_err(|e| format!("failed to start UniSyncEngine: {e}"))?;
+            let owner_ipc = tauri::async_runtime::block_on(unisync_cli::serve_owner_ipc(
+                engine.clone(),
+                &data_dir,
+            ))
+            .map_err(|error| format!("failed to publish the CLI endpoint: {error}"))?;
 
             if engine.active_members().len() == 1 {
                 let real_name = prefs
@@ -2342,6 +2350,7 @@ pub fn run() {
                 engine: engine.clone(),
                 data_dir: data_dir.clone(),
                 data_owner,
+                owner_ipc,
                 prefs: RwLock::new(prefs.clone()),
                 prefs_writer: Mutex::new(()),
                 paste_lock: tokio::sync::Mutex::new(()),

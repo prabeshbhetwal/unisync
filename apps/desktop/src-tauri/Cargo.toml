@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 unisync-core = { path = "../../../crates/unisync-core" }
+unisync-cli = { path = "../../../crates/unisync-cli" }
 unisync-protocol = { path = "../../../crates/unisync-protocol" }
 unisync-plugins = { path = "../../../crates/unisync-plugins" }
 unisync-presence = { path = "../../../crates/unisync-presence" }

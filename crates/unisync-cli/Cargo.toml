@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Native UniSync CLI and --headless background daemon over authenticated local IPC"
 
+[lib]
+name = "unisync_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "unisync"
 path = "src/main.rs"
