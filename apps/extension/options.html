@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>UniSync settings</title>
+    <link rel="stylesheet" href="design.css" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body class="options">
+    <header><img alt="" src="icons/icon.svg" /><strong>UniSync</strong></header>
+    <main>
+      <h1>Extension settings</h1>
+      <section>
+        <h2>Appearance</h2>
+        <label
+          >Theme
+          <select id="theme">
+            <option value="system">System</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select></label
+        >
+        <h3>Accent color</h3>
+        <div id="accents"></div>
+      </section>
+      <section>
+        <h2>Capture</h2>
+        <p id="bridge" role="status">Checking desktop bridge…</p>
+        <button id="test">Check again</button>
+      </section>
+      <section>
+        <h2>Storage</h2>
+        <p id="count"></p>
+        <p>
+          History is encrypted in this browser profile. Pinned clips are kept
+          alongside the 250 most recent captures.
+        </p>
+      </section>
+      <section>
+        <h2>About</h2>
+        <p>UniSync is free and open source under GPL-3.0-or-later.</p>
+      </section>
+    </main>
+    <script src="options.js" type="module"></script>
+  </body>
+</html>

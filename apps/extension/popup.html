@@ -2,79 +2,71 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>UniSync Clipboard</title>
-    <style>
-      :root { color-scheme: dark; }
-      body {
-        margin: 0;
-        width: 360px;
-        max-height: 500px;
-        background: #0f1117;
-        color: #f3f4f6;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        font-size: 13px;
-      }
-      header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 10px 12px;
-        border-bottom: 1px solid #232734;
-      }
-      .brand { font-weight: 700; letter-spacing: 0.2px; }
-      .badge {
-        font-size: 11px;
-        padding: 2px 7px;
-        border-radius: 999px;
-        background: #1f2937;
-        color: #93c5fd;
-      }
-      .controls { display: flex; gap: 6px; padding: 8px 12px; }
-      input {
-        flex: 1;
-        background: #181c26;
-        border: 1px solid #2a3040;
-        border-radius: 6px;
-        color: #f3f4f6;
-        padding: 6px 8px;
-        outline: none;
-      }
-      button {
-        background: #2563eb;
-        color: white;
-        border: none;
-        border-radius: 6px;
-        padding: 6px 10px;
-        cursor: pointer;
-        font-size: 12px;
-      }
-      button.ghost { background: #1f2433; color: #cbd5e1; padding: 3px 6px; }
-      ul { list-style: none; margin: 0; padding: 0 8px 8px; max-height: 360px; overflow-y: auto; }
-      li {
-        background: #161a24;
-        border: 1px solid #232836;
-        border-radius: 8px;
-        padding: 8px;
-        margin-bottom: 6px;
-        cursor: pointer;
-      }
-      li:hover { border-color: #3b82f6; }
-      .preview { white-space: pre-wrap; word-break: break-word; max-height: 54px; overflow: hidden; }
-      .meta { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 11px; color: #94a3b8; }
-      .actions { display: flex; gap: 4px; }
-      .empty { text-align: center; color: #64748b; padding: 28px 12px; }
-    </style>
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>UniSync clipboard</title>
+    <link rel="icon" href="icons/icon.svg" />
+    <link rel="stylesheet" href="design.css" />
+    <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
     <header>
-      <span class="brand">UniSync</span>
-      <span id="status-badge" class="badge">Browser Mode</span>
+      <img src="icons/icon.svg" alt="" /><strong>UniSync</strong
+      ><span id="status" class="status">Local only</span
+      ><button
+        id="appearance"
+        title="Appearance"
+        aria-label="Appearance"
+        aria-expanded="false"
+      >
+        ◐
+      </button>
     </header>
-    <div class="controls">
-      <input id="search" type="search" placeholder="Search clipboard..." autofocus />
-      <button id="capture-btn" title="Capture current OS clipboard">Capture</button>
-    </div>
-    <ul id="list"></ul>
-    <script src="popup.js"></script>
+    <section id="preferences" hidden>
+      <div class="section-head">
+        <h2>Appearance</h2>
+        <button id="close-appearance" aria-label="Close appearance">×</button>
+      </div>
+      <label
+        >Theme
+        <select id="theme">
+          <option value="system">System</option>
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+        </select></label
+      >
+      <h3>Accent color</h3>
+      <div id="accents"></div>
+    </section>
+    <main>
+      <div class="heading">
+        <h1>Clipboard history</h1>
+        <button id="capture" class="primary">⚡ Capture clipboard</button>
+      </div>
+      <p id="handoff" hidden>
+        Desktop app is syncing. Capture uses the desktop bridge when available.
+      </p>
+      <label class="search"
+        ><span aria-hidden="true">⌕</span
+        ><input
+          autofocus
+          id="search"
+          type="search"
+          placeholder="Search clipboard…"
+          aria-label="Search clipboard"
+        /><kbd>/</kbd></label
+      >
+      <nav id="filters" aria-label="Filter clipboard"></nav>
+      <ul id="list" aria-label="Clipboard history"></ul>
+    </main>
+    <div id="toast" aria-live="polite"></div>
+    <div id="undo-bar" hidden><span></span><button id="undo">Undo</button></div>
+    <footer>
+      <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span
+      ><span><kbd>↵</kbd> Copy</span><span><kbd>P</kbd> Pin</span
+      ><label for="import-file" tabindex="0" role="button" id="choose-file"
+        >Add file</label
+      ><input id="import-file" type="file" multiple hidden />
+    </footer>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="unisync-title">
+  <title id="unisync-title">UniSync</title>
+  <!--
+    UniSync brand mark — "Linked Clipboards" (original artwork, GPL-3.0-or-later).
+    Two interlocking clipboard cards = two devices in one Signed Device Circle; the keyhole sits
+    exactly in their shared overlap = the end-to-end key that only circle members hold.
+    Geometry: 512 grid, 40u strokes (1.25px @16px), 12u true cut-out interlock gaps,
+    emblem optically centred on 256,256. Monochrome tray variant: assets/icon-tray.svg.
+  -->
+  <defs>
+    <linearGradient id="us-bg" x1="56" y1="40" x2="456" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14B8A6"/>
+      <stop offset="0.5" stop-color="#1C8FB8"/>
+      <stop offset="1" stop-color="#4F46E5"/>
+    </linearGradient>
+    <radialGradient id="us-sheen" cx="150" cy="96" r="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="us-cross-top"><circle cx="304" cy="186" r="50"/></clipPath>
+    <clipPath id="us-cross-bottom"><circle cx="208" cy="330" r="50"/></clipPath>
+    <!-- Card B passes over card A at the lower-left crossing: cut A there -->
+    <mask id="us-cut-a" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <g clip-path="url(#us-cross-bottom)">
+        <rect x="208" y="186" width="176" height="208" rx="44" fill="none" stroke="#000000" stroke-width="64"/>
+      </g>
+    </mask>
+    <!-- Card A passes over card B at the upper-right crossing: cut B there -->
+    <mask id="us-cut-b" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <g clip-path="url(#us-cross-top)">
+        <rect x="128" y="122" width="176" height="208" rx="44" fill="none" stroke="#000000" stroke-width="64"/>
+      </g>
+    </mask>
+  </defs>
+
+  <!-- Squircle tile (superellipse) -->
+  <path d="M256 0C437 0 512 75 512 256S437 512 256 512 0 437 0 256 75 0 256 0Z" fill="url(#us-bg)"/>
+
+  <g fill="none" stroke="#FFFFFF" stroke-width="40" stroke-linejoin="round">
+    <!-- Card A (upper-left) and card B (lower-right), interlocked -->
+    <rect x="128" y="122" width="176" height="208" rx="44" mask="url(#us-cut-a)"/>
+    <rect x="208" y="186" width="176" height="208" rx="44" mask="url(#us-cut-b)"/>
+  </g>
+
+  <!-- Clipboard clip on card A -->
+  <rect x="172" y="94" width="88" height="52" rx="26" fill="#FFFFFF"/>
+
+  <!-- Keyhole in the shared overlap (the circle key) -->
+  <path d="M256 232a16 16 0 0 1 7 30.4l3 21.6h-20l3-21.6A16 16 0 0 1 256 232Z" fill="#FFFFFF"/>
+
+  <!-- Soft top-left sheen + hairline edge keep the tile crisp on dark trays and docks -->
+  <path d="M256 0C437 0 512 75 512 256S437 512 256 512 0 437 0 256 75 0 256 0Z" fill="url(#us-sheen)"/>
+  <path d="M256 6C432 6 506 80 506 256S432 506 256 506 6 432 6 256 80 6 256 6Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2"/>
+</svg>
