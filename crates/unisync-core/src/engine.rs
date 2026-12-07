@@ -1,3 +1,4 @@
+mod replication;
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
 use crate::circle::{CircleError, CircleManager};
@@ -23,19 +24,19 @@ use crate::transfer::{
     FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream, TransferDirection,
     TransferSnapshot, TransferStatus,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use thiserror::Error;
-use tokio::sync::{broadcast, oneshot, RwLock as AsyncRwLock};
+use tokio::sync::{broadcast, oneshot, Notify, RwLock as AsyncRwLock};
 use tracing::{debug, info, warn};
 use unisync_protocol::{
     validate_relative_path, BlobRef, CircleId, DeviceId, DeviceProfile, EndpointAddr, FileEntry,
     PairingCancel, PairingMessage, PairingMode, PasteMutation, PasteRecord, PasteRepresentation,
-    PasteType, PlatformKind, QrPairingPayload, TransportTier, WireMessage,
+    PasteType, PlatformKind, QrPairingPayload, SharingScope, TransportTier, WireMessage,
     DEFAULT_LOCAL_REF_THRESHOLD_BYTES, DEFAULT_WAN_MAX_FILE_BYTES, FILE_CHUNK_SIZE,
     PROTOCOL_VERSION, UNISYNC_ALPN,
 };
@@ -117,6 +118,7 @@ impl EngineConfig {
 pub enum EngineEvent {
     LocalPasteCaptured(PasteRecord),
     RemotePasteReceived(PasteRecord),
+    RemoteHistoryUpdated(PasteRecord),
     ItemMutated(PasteMutation),
     PeerConnected {
         device_id: DeviceId,
@@ -180,6 +182,9 @@ pub struct UniSyncEngine {
     pairing_guard: Mutex<PairingGuard>,
     pending_pairing: Mutex<Option<PendingAcceptorSecret>>,
     peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
+    replica_pages: Mutex<HashMap<DeviceId, String>>,
+    replica_wake: Notify,
+    legacy_replica_peers: Mutex<HashSet<DeviceId>>,
     peer_endpoints: RwLock<HashMap<DeviceId, Vec<EndpointAddr>>>,
     transfers: Arc<FileTransferStore>,
     events: broadcast::Sender<EngineEvent>,
@@ -199,7 +204,7 @@ impl UniSyncEngine {
         let blob_store = BlobStore::new(config.data_dir.join("blobs"), *identity.blob_master_key())?
             .with_ref_threshold(config.local_ref_threshold_bytes);
 
-        let clock = HlcClock::new(device_id);
+        let clock = storage.restored_clock(device_id)?;
         let circle_slot: Arc<RwLock<Option<CircleManager>>> = Arc::new(RwLock::new(None));
 
         // Bind Tier 1 & Tier 2 direct QUIC TLS 1.3 mTLS transport (with ephemeral port fallback)
@@ -282,6 +287,9 @@ impl UniSyncEngine {
             pairing_guard: Mutex::new(PairingGuard::new()),
             pending_pairing: Mutex::new(None),
             peer_links: AsyncRwLock::new(HashMap::new()),
+            replica_pages: Mutex::new(HashMap::new()),
+            replica_wake: Notify::new(),
+            legacy_replica_peers: Mutex::new(HashSet::new()),
             peer_endpoints: RwLock::new(HashMap::new()),
             transfers,
             events,
@@ -382,6 +390,34 @@ impl UniSyncEngine {
                         _ = gc_tick.tick() => {
                             let _ = eng.run_gc();
                         }
+                    }
+                }
+            });
+        }
+
+        {
+            let eng = engine.clone();
+            let mut stop = eng.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                loop {
+                    tokio::select! {
+                        _ = stop.recv() => break,
+                        _ = tick.tick() => eng.deliver_replica_pages().await,
+                        _ = eng.replica_wake.notified() => eng.deliver_replica_pages().await,
+                    }
+                }
+            });
+        }
+        {
+            let eng = engine.clone();
+            let mut stop = eng.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        _ = stop.recv() => break,
+                        _ = tick.tick() => eng.exchange_mailboxes().await,
                     }
                 }
             });
@@ -912,6 +948,12 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let inline_bytes = plain_text.len()
+            .saturating_add(html.as_ref().map_or(0, String::len))
+            .saturating_add(rtf.as_ref().map_or(0, Vec::len));
+        if inline_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES {
+            return Err(EngineError::State("clipboard text payload exceeds limit".into()));
+        }
         let (mut primary_type, is_code, code_lang, color_info) = classify_text(&plain_text);
         let mut reps = Vec::new();
         let mut total_size = 0u64;
@@ -945,7 +987,10 @@ impl UniSyncEngine {
         }
 
         let text_bytes = plain_text.into_bytes();
-        let content_hash = *blake3::hash(&text_bytes).as_bytes();
+        let content_hash = crate::storage::text_content_hash(
+            &text_bytes,
+            reps.iter().filter_map(|rep| rep.inline_data.as_deref().map(|bytes| (rep.rep_type, bytes))),
+        );
         total_size += text_bytes.len() as u64;
         let text_rep_type = match primary_type {
             PasteType::Url => PasteType::Url,
@@ -1207,7 +1252,12 @@ impl UniSyncEngine {
         local_refs: &[(usize, PathBuf)],
         decision: CaptureDecision,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        let outcome = self.storage.insert_or_merge_paste(&rec, local_refs, true)?;
+        let scope = match decision {
+            CaptureDecision::CaptureAll => SharingScope::Circle,
+            CaptureDecision::CaptureSkippingApplePeers => SharingScope::NonApple,
+            CaptureDecision::CaptureLocalOnly | CaptureDecision::Ignore { .. } => SharingScope::Local,
+        };
+        let outcome = self.storage.insert_scoped_paste(&rec, local_refs, true, scope)?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             InsertOutcome::SuppressedDuplicateImage | InsertOutcome::IgnoredOlderThanExisting => {
@@ -1217,18 +1267,7 @@ impl UniSyncEngine {
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
 
-        match decision {
-            CaptureDecision::CaptureLocalOnly => {}
-            CaptureDecision::CaptureAll => {
-                self.broadcast_wire_message(&WireMessage::PushPaste(saved.clone()), false)
-                    .await;
-            }
-            CaptureDecision::CaptureSkippingApplePeers => {
-                self.broadcast_wire_message(&WireMessage::PushPaste(saved.clone()), true)
-                    .await;
-            }
-            CaptureDecision::Ignore { .. } => {}
-        }
+        self.publish_live_replica(saved.id).await;
 
         Ok(Some(saved))
     }
@@ -1248,11 +1287,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, local_only)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            if !local_only {
-                self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                    .await;
-            }
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1265,9 +1301,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1284,9 +1319,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1305,9 +1339,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1324,9 +1357,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1343,9 +1375,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1358,6 +1389,7 @@ impl UniSyncEngine {
                 hlc: self.clock.tick(),
             };
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
             return Ok(true);
         }
         let mutation = PasteMutation::Restore {
@@ -1366,9 +1398,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -2405,7 +2436,7 @@ impl UniSyncEngine {
     // -------------------------------------------------------------------------
 
     /// Explicitly connects to a trusted circle peer over direct QUIC TLS 1.3 mTLS (LAN or Tailscale)
-    /// and immediately triggers causal catch-up (`SyncSummary`).
+    /// and starts acknowledged clipboard catch-up.
     pub async fn connect_peer_quic(
         self: &Arc<Self>,
         peer_id: DeviceId,
@@ -2433,7 +2464,7 @@ impl UniSyncEngine {
         self.register_quic_peer_link(peer_id, peer_name, tier, conn.clone())
             .await;
 
-        // Send Hello + SyncSummary for immediate causal catch-up
+        // Legacy Hello remains available for transport handshake interoperability.
         let (circle_id, circle_epoch) = self.circle_id_and_epoch()?;
         let _ = self
             .send_quic_message(
@@ -2442,16 +2473,6 @@ impl UniSyncEngine {
                     protocol_version: PROTOCOL_VERSION,
                     device: self.local_profile(),
                     circle_id,
-                    circle_epoch,
-                },
-            )
-            .await;
-        let cursors = self.storage.get_sync_cursors()?;
-        let _ = self
-            .send_quic_message(
-                &conn,
-                &WireMessage::SyncSummary {
-                    cursors,
                     circle_epoch,
                 },
             )
@@ -2523,6 +2544,7 @@ impl UniSyncEngine {
             eng.peer_links.write().await.remove(&peer_id);
             let _ = eng.events.send(EngineEvent::PeerDisconnected { device_id: peer_id });
         });
+        self.on_peer_ready(peer_id).await;
     }
 
     async fn handle_incoming_quic_connection(self: &Arc<Self>, conn: quinn::Connection) {
@@ -2751,16 +2773,6 @@ impl UniSyncEngine {
                 },
             )
             .await;
-        let cursors = self.storage.get_sync_cursors()?;
-        let _ = self
-            .send_iroh_message(
-                &conn,
-                &WireMessage::SyncSummary {
-                    cursors,
-                    circle_epoch,
-                },
-            )
-            .await;
         Ok(())
     }
 
@@ -2831,6 +2843,7 @@ impl UniSyncEngine {
             eng.peer_links.write().await.remove(&peer_id);
             let _ = eng.events.send(EngineEvent::PeerDisconnected { device_id: peer_id });
         });
+        self.on_peer_ready(peer_id).await;
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -3015,50 +3028,32 @@ impl UniSyncEngine {
         msg: WireMessage,
     ) -> Option<WireMessage> {
         match msg {
-            WireMessage::Hello { .. } => {
-                // Send back our SyncSummary so catch-up is 100% bidirectional on connect!
-                if let (Ok((_, circle_epoch)), Ok(cursors)) =
-                    (self.circle_id_and_epoch(), self.storage.get_sync_cursors())
-                {
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        eng.send_to_peer(
-                            from_peer,
-                            &WireMessage::SyncSummary {
-                                cursors,
-                                circle_epoch,
-                            },
-                        )
-                        .await;
-                    });
+            WireMessage::Hello { .. } | WireMessage::Heartbeat { .. } => None,
+            WireMessage::ReplicaHello => self.replica_peer(from_peer).map(|_| WireMessage::ReplicaHello),
+            WireMessage::ReplicaPush { state, live } => {
+                match self.receive_replica(from_peer, *state, live) {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        warn!("rejected replica from {from_peer}: {error}");
+                        None
+                    }
                 }
-                None
             }
-            WireMessage::Heartbeat { .. } => None,
-            WireMessage::PushPaste(mut rec) => {
-                self.clock.observe(rec.updated_hlc);
+            WireMessage::PushPaste(rec) => {
+                // v1 did not distinguish history, scope, or live delivery.
                 match self.storage.insert_or_merge_paste(&rec, &[], false) {
-                    Ok(InsertOutcome::Inserted(saved)) | Ok(InsertOutcome::PromotedExisting(saved)) => {
-                        let _ = self.events.send(EngineEvent::RemotePasteReceived(saved.clone()));
-
-                        // Cross-subnet relay hop (guarded by `relay_seen` so no frame ever loops)
-                        if !rec.relay_seen.contains(&self.device_id()) {
-                            rec.relay_seen.push(self.device_id());
-                            let eng = self.clone();
-                            let relay_rec = rec;
-                            tokio::spawn(async move {
-                                eng.relay_paste_to_unseen_peers(&relay_rec, from_peer).await;
-                            });
-                        }
+                    Ok(InsertOutcome::Inserted(saved) | InsertOutcome::PromotedExisting(saved)) => {
+                        self.clock.observe(saved.updated_hlc);
+                        let _ = self.events.send(EngineEvent::RemoteHistoryUpdated(saved));
                     }
                     Ok(_) => {}
-                    Err(e) => warn!("rejected incoming paste from {from_peer}: {e}"),
+                    Err(error) => warn!("rejected legacy paste from {from_peer}: {error}"),
                 }
                 None
             }
             WireMessage::StateMutation(mutation) => {
-                self.clock.observe(mutation.hlc());
-                if let Ok(true) = self.storage.apply_mutation(&mutation, false) {
+                if let Ok(true) = self.storage.apply_mutation_inner(&mutation, false, true) {
+                    self.clock.observe(mutation.hlc());
                     let _ = self.events.send(EngineEvent::ItemMutated(mutation));
                 }
                 None
@@ -3147,15 +3142,11 @@ impl UniSyncEngine {
                 }
                 None
             }
-            WireMessage::SyncSummary { cursors, .. } => {
-                // Push all missing items (including tombstones) asynchronously to `from_peer`
-                if let Ok(missing) = self.storage.items_newer_than(&cursors, 500) {
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        for item in missing {
-                            eng.send_to_peer(from_peer, &WireMessage::PushPaste(item)).await;
-                        }
-                    });
+            // Accept the legacy conversation without exposing history to clients
+            // that cannot enforce its audience or distinguish it from live capture.
+            WireMessage::SyncSummary { .. } => {
+                if self.replica_peer(from_peer).is_some() {
+                    self.legacy_replica_peers.lock().expect("legacy replicas").insert(from_peer);
                 }
                 None
             }
@@ -3166,6 +3157,21 @@ impl UniSyncEngine {
                 length,
                 ..
             } => {
+                let allowed = self.replica_peer(from_peer).is_some_and(|(circle, peer)| {
+                    self.storage.replica_for_delivery(circle, item_id).ok().flatten()
+                        .is_some_and(|state| state.scope.allows(peer.platform))
+                        && self.storage.get_item(item_id).ok().flatten()
+                            .filter(|record| !record.is_deleted)
+                            .is_some_and(|record| record.representations.iter().any(|rep| {
+                                rep.blob_ref.as_ref().is_some_and(|blob| {
+                                    blob.blob_hash == blob_hash || blob.file_manifest.iter()
+                                        .any(|file| !file.is_dir && file.blake3 == blob_hash)
+                                })
+                            }))
+                });
+                if !allowed {
+                    return Some(WireMessage::BlobNotFound { item_id, blob_hash });
+                }
                 let ref_path = self.storage.find_local_ref_path(&blob_hash).ok().flatten();
                 match self
                     .blob_store
@@ -3324,53 +3330,11 @@ impl UniSyncEngine {
     }
 
     async fn broadcast_wire_message(&self, msg: &WireMessage, skip_apple_peers: bool) {
-        let apple_ids: Vec<DeviceId> = if skip_apple_peers {
-            self.active_members()
-                .into_iter()
-                .filter(|m| m.platform.is_apple())
-                .map(|m| m.device_id)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
-        let mut delivered = 0usize;
         for link in links {
-            if apple_ids.contains(&link.device_id) {
-                continue;
+            if self.replica_peer(link.device_id).is_some_and(|(_, peer)| !skip_apple_peers || !peer.platform.is_apple()) {
+                let _ = self.send_via_link(&link, msg).await;
             }
-            if self.send_via_link(&link, msg).await.is_ok() {
-                delivered += 1;
-            }
-        }
-
-        // If no peers were directly reachable and a Tier 4 offline relay is configured, upload encrypted envelope
-        if delivered == 0 {
-            if let Some(relay) = self.relay.read().expect("relay lock").clone() {
-                if let Some(snap) = self.circle_snapshot() {
-                    let cid = snap.latest_epoch.body.circle_id;
-                    let ep = snap.latest_epoch.body.epoch;
-                    let key = snap.circle_secret_epoch_key;
-                    let msg_clone = msg.clone();
-                    tokio::spawn(async move {
-                        let _ = relay
-                            .upload_message(cid, ep, &key, &msg_clone, 86_400)
-                            .await;
-                    });
-                }
-            }
-        }
-    }
-
-    async fn relay_paste_to_unseen_peers(&self, rec: &PasteRecord, from_peer: DeviceId) {
-        let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
-        let msg = WireMessage::PushPaste(rec.clone());
-        for link in links {
-            if link.device_id == from_peer || rec.relay_seen.contains(&link.device_id) {
-                continue;
-            }
-            let _ = self.send_via_link(&link, &msg).await;
         }
     }
 
@@ -3443,36 +3407,10 @@ impl UniSyncEngine {
                 } => {
                     self.delete_item(item_id, local_only).await.map(|_| ())
                 }
-                TaskKind::SyncPushPaste { item_id } => {
-                    if let Some(item) = self.storage.get_item(item_id)? {
-                        self.broadcast_wire_message(&WireMessage::PushPaste(item), false)
-                            .await;
-                    }
-                    Ok(())
-                }
-                TaskKind::SyncPushMutation { mutation, .. } => {
-                    self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                        .await;
-                    Ok(())
-                }
                 TaskKind::BlobGc => self.run_gc().map(|_| ()),
-                TaskKind::RelayUploadEnvelope { item_id } => {
-                    let relay = self.relay.read().expect("relay lock").clone();
-                    let snap = self.circle_snapshot();
-                    let item = self.storage.get_item(item_id)?;
-                    if let (Some(item), Some(relay), Some(snap)) = (item, relay, snap) {
-                        let _ = relay
-                            .upload_message(
-                                snap.latest_epoch.body.circle_id,
-                                snap.latest_epoch.body.epoch,
-                                &snap.circle_secret_epoch_key,
-                                &WireMessage::PushPaste(item),
-                                86_400,
-                            )
-                            .await;
-                    }
-                    Ok(())
-                }
+                TaskKind::SyncPushPaste { .. }
+                | TaskKind::SyncPushMutation { .. }
+                | TaskKind::RelayUploadEnvelope { .. } => Ok(()),
             };
             match res {
                 Ok(()) => self.storage.complete_task(task.id)?,

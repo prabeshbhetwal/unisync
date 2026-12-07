@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use unisync_core::{
-    now_unix_ms, HlcClock, PlatformSecretVault, SearchFilter, Storage,
+    HlcClock, PlatformSecretVault, SearchFilter, Storage,
 };
 use unisync_protocol::{PasteRecord, PasteRepresentation, PasteType};
 use uuid::Uuid;
@@ -65,9 +65,10 @@ impl McpHandler {
         let identity = vault.load_or_create_identity()?;
         let device_id = identity.device_id();
         let storage = Storage::open(data_dir.join("unisync.db"), identity.db_master_key())?;
+        let clock = storage.restored_clock(device_id)?;
         Ok(Self {
             storage,
-            clock: HlcClock::new(device_id),
+            clock,
             device_id,
         })
     }
@@ -290,18 +291,23 @@ impl McpHandler {
             relay_seen: vec![self.device_id],
         };
 
-        self.storage
-            .insert_or_merge_paste(&rec, &[], true)
-            .map_err(|e| e.to_string())?;
-        if sync_to_circle {
-            let _ = self.storage.enqueue_task(
-                &unisync_core::TaskKind::SyncPushPaste { item_id: rec.id },
-                now_unix_ms(),
-            );
+        if size > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+            return Err("clipboard text payload exceeds limit".into());
         }
+        let scope = if sync_to_circle {
+            unisync_protocol::SharingScope::Circle
+        } else {
+            unisync_protocol::SharingScope::Local
+        };
+        let saved = match self.storage.insert_scoped_paste(&rec, &[], true, scope)
+            .map_err(|e| e.to_string())? {
+            unisync_core::InsertOutcome::Inserted(saved)
+            | unisync_core::InsertOutcome::PromotedExisting(saved) => saved,
+            _ => return Err("clipboard item was not saved".into()),
+        };
 
         Ok(json!({
-            "id": rec.id.to_string(),
+            "id": saved.id.to_string(),
             "synced_to_circle": sync_to_circle,
             "size_bytes": size,
         }))
@@ -578,6 +584,35 @@ async fn write_http(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn replication_mcp_persists_requested_audience_and_returns_promoted_id() {
+        let identity = unisync_core::DeviceIdentity::generate();
+        let device_id = identity.device_id();
+        let storage = Storage::open_in_memory(identity.db_master_key()).unwrap();
+        let circle = unisync_core::CircleManager::create(&identity, unisync_protocol::DeviceProfile {
+            device_id,
+            device_name: "MCP provider".into(),
+            platform: unisync_protocol::PlatformKind::Headless,
+            os_version: String::new(),
+            app_version: String::new(),
+            ed25519_pub: identity.ed25519_public_bytes(),
+            x25519_pub: identity.x25519_public_bytes(),
+            iroh_node_id: None,
+            endpoints: Vec::new(),
+        }).unwrap();
+        storage.save_circle_snapshot(circle.snapshot()).unwrap();
+        let handler = McpHandler { clock: storage.restored_clock(device_id).unwrap(), storage, device_id };
+        let private = handler.tool_add_to_clipboard(&json!({ "text": "same" })).unwrap();
+        let shared_args = json!({ "text": "same", "sync_to_circle": true });
+        let shared = handler.tool_add_to_clipboard(&shared_args).unwrap();
+        let duplicate = handler.tool_add_to_clipboard(&shared_args).unwrap();
+        assert_ne!(private["id"], shared["id"]);
+        assert_eq!(shared["id"], duplicate["id"]);
+        let replay = handler.storage.items_newer_than(&[], 100).unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].id.to_string(), shared["id"].as_str().unwrap());
+    }
 
     #[tokio::test]
     async fn authenticated_mcp_http_and_tools_roundtrip() {
