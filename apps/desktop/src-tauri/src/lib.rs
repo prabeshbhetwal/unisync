@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{info, warn};
 use unisync_core::{
@@ -21,13 +21,12 @@ use uuid::Uuid;
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    get_cursor_screen_pos, make_hwnd_non_activating, recognize_text_from_image_bytes,
-    set_autostart as platform_set_autostart, simulate_paste_ctrl_v, WindowsClipboardService,
+    recognize_text_from_image_bytes, set_autostart as platform_set_autostart,
+    simulate_paste_ctrl_v, WindowsClipboardService,
 };
 
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
-    get_cursor_screen_pos as mac_cursor_pos, make_window_non_activating as mac_make_non_activating,
     recognize_text_from_image_bytes as mac_vision_ocr, set_autostart as mac_set_autostart,
     simulate_paste_cmd_v, write_record_to_pasteboard as mac_write_record,
     write_text_with_origin as mac_write_text_plain, MacosClipboardService,
@@ -274,56 +273,36 @@ impl AppState {
     }
 }
 
-fn position_and_show_picker(app: &AppHandle, layout: &PickerLayout) {
+fn position_and_show_picker(app: &AppHandle, layout: &PickerLayout, reset_geometry: bool) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
 
     match layout {
         PickerLayout::CompactPopover => {
-            let width = 440u32;
-            let height = 600u32;
-            let _ = win.set_size(PhysicalSize::new(width, height));
-            #[cfg(windows)]
-            if let Ok((cx, cy)) = get_cursor_screen_pos() {
-                let x = (cx - (width as i32 / 2)).max(12);
-                let y = (cy - 24).max(12);
-                let _ = win.set_position(PhysicalPosition::new(x, y));
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let (cx, cy) = mac_cursor_pos();
-                let x = ((cx as i32) - (width as i32 / 2)).max(12);
-                let y = ((cy as i32) - 24).max(32);
-                let _ = win.set_position(tauri::LogicalPosition::new(x as f64, y as f64));
+            if reset_geometry {
+                let _ = win.set_size(LogicalSize::new(900.0, 680.0));
+                let _ = win.center();
             }
         }
         PickerLayout::BottomStrip => {
             if let Ok(Some(monitor)) = win.current_monitor() {
-                let size = monitor.size();
-                let pos = monitor.position();
-                let strip_h = 340u32;
-                let _ = win.set_size(PhysicalSize::new(size.width.saturating_sub(24), strip_h));
-                let _ = win.set_position(PhysicalPosition::new(
-                    pos.x + 12,
-                    pos.y + size.height as i32 - strip_h as i32 - 48,
-                ));
+                let scale = monitor.scale_factor();
+                let size = monitor.size().to_logical::<f64>(scale);
+                let pos = monitor.position().to_logical::<f64>(scale);
+                let strip_h = 360.0_f64;
+                let strip_w = (size.width - 32.0).max(640.0);
+                let x = pos.x + 16.0;
+                let y = (pos.y + size.height - strip_h - 64.0).max(pos.y + 32.0);
+                let _ = win.set_size(LogicalSize::new(strip_w, strip_h));
+                let _ = win.set_position(LogicalPosition::new(x, y));
             }
         }
     }
 
-    #[cfg(windows)]
-    if let Ok(hwnd) = win.hwnd() {
-        let _ = make_hwnd_non_activating(hwnd.0 as isize);
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(ns_win) = win.ns_window() {
-        unsafe {
-            let _ = mac_make_non_activating(ns_win);
-        }
-    }
-
+    let _ = win.unminimize();
     let _ = win.show();
+    let _ = win.set_focus();
     let _ = app.emit("unisync://picker-shown", ());
 }
 
@@ -331,12 +310,14 @@ fn toggle_picker(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    if win.is_visible().unwrap_or(false) {
+    let visible = win.is_visible().unwrap_or(false);
+    let minimized = win.is_minimized().unwrap_or(false);
+    if visible && !minimized {
         let _ = win.hide();
     } else {
         let state = app.state::<Arc<AppState>>();
         let layout = state.prefs.read().expect("prefs lock").picker_layout.clone();
-        position_and_show_picker(app, &layout);
+        position_and_show_picker(app, &layout, false);
     }
 }
 
@@ -455,11 +436,11 @@ async fn paste_item(
         .ok_or_else(|| "item not found".to_string())?;
 
     state.write_to_os_clipboard(rec, plain_text_only);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
 
     if auto_paste {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
         tokio::time::sleep(std::time::Duration::from_millis(65)).await;
         #[cfg(windows)]
         {
@@ -710,7 +691,7 @@ fn set_capture_enabled(app: AppHandle, state: State<'_, Arc<AppState>>, enabled:
 fn set_picker_layout(app: AppHandle, state: State<'_, Arc<AppState>>, layout: PickerLayout) {
     state.prefs.write().expect("prefs").picker_layout = layout.clone();
     state.save_prefs();
-    position_and_show_picker(&app, &layout);
+    position_and_show_picker(&app, &layout, true);
     let _ = app.emit("unisync://changed", ());
 }
 
@@ -972,14 +953,25 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Show picker on first interactive launch unless `--minimized` was passed
+            // Show centered native app window on interactive launch unless `--minimized` was passed
             let start_minimized = std::env::args().any(|a| a == "--minimized");
-            if !start_minimized {
-                position_and_show_picker(&handle, &prefs.picker_layout);
+            if start_minimized {
+                if let Some(win) = handle.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            } else {
+                position_and_show_picker(&handle, &prefs.picker_layout, true);
             }
 
             info!("UniSync Desktop ready");
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window hides UniSync to the System Tray / Menu Bar so E2EE sync stays live
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -1006,6 +998,23 @@ pub fn run() {
             import_backup,
             hide_picker,
         ])
-        .run(tauri::generate_context!())
-        .expect("error running UniSync desktop");
+        .build(tauri::generate_context!())
+        .expect("error building UniSync desktop")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+            {
+                if !has_visible_windows {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

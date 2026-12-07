@@ -4,6 +4,7 @@ import {
   Check,
   Clipboard,
   Code2,
+  Copy,
   Download,
   Edit3,
   File as FileIcon,
@@ -12,6 +13,7 @@ import {
   Image as ImageIcon,
   Laptop,
   Lock,
+  Minimize2,
   Palette,
   Pause,
   Pin,
@@ -197,6 +199,18 @@ export default function App() {
   const layout: PickerLayout = status?.picker_layout ?? "compact_popover";
   const isStrip = layout === "bottom_strip" && tab === "history";
 
+  const handleCopyOnly = useCallback(
+    async (item: PasteItemDto, plainTextOnly = false) => {
+      try {
+        await api.pasteItem(item.id, plainTextOnly, false);
+        showToast(plainTextOnly ? "Copied plain text" : "Copied to clipboard");
+      } catch (e) {
+        showToast(`Copy failed: ${String(e)}`);
+      }
+    },
+    [showToast],
+  );
+
   const handlePaste = useCallback(
     async (item: PasteItemDto, plainTextOnly = false) => {
       try {
@@ -208,7 +222,7 @@ export default function App() {
     [showToast],
   );
 
-  // Keyboard navigation in history view (↑/↓ or ←/→, Enter, Shift+Enter, Cmd/Ctrl+1..9, Esc)
+  // Keyboard navigation in history view (↑/↓ or ←/→, Enter, Shift+Enter, Cmd/Ctrl+1..9)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (editingItem) {
@@ -216,10 +230,20 @@ export default function App() {
         return;
       }
       if (e.key === "Escape") {
-        api.hidePicker();
+        if (query) {
+          setQuery("");
+        } else if (multiSelected.length > 0) {
+          setMultiSelected([]);
+        }
         return;
       }
       if (tab !== "history") return;
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      if (targetTag === "INPUT" || targetTag === "TEXTAREA") {
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Enter") {
+          return;
+        }
+      }
 
       const nextKey = isStrip ? "ArrowRight" : "ArrowDown";
       const prevKey = isStrip ? "ArrowLeft" : "ArrowUp";
@@ -248,7 +272,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tab, isStrip, items, selectedIndex, multiSelected, editingItem, handlePaste]);
+  }, [tab, isStrip, items, selectedIndex, multiSelected, editingItem, handlePaste, query]);
 
   const connectedPeersCount = useMemo(
     () => (status?.peers ?? []).filter((p) => !p.is_self && p.connected).length,
@@ -262,30 +286,30 @@ export default function App() {
   };
 
   return (
-    <div className="h-full w-full flex flex-col bg-zinc-950/92 backdrop-blur-2xl border border-zinc-800/90 rounded-2xl shadow-2xl overflow-hidden text-zinc-100">
+    <div className="h-screen w-screen flex flex-col bg-zinc-950 overflow-hidden text-zinc-100 relative">
       {/* Header / Top Bar */}
-      <header className="flex items-center justify-between px-3.5 py-2.5 border-b border-zinc-800/80 bg-zinc-900/60 shrink-0">
-        <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-indigo-500 to-cyan-400 flex items-center justify-center shadow-sm">
-            <ShieldCheck className="w-3.5 h-3.5 text-zinc-950" />
+      <header className="flex items-center justify-between gap-3 px-5 py-3 border-b border-zinc-800/80 bg-zinc-900/75 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-cyan-400 flex items-center justify-center shadow-sm shrink-0">
+            <ShieldCheck className="w-4 h-4 text-zinc-950" />
           </div>
           <span className="font-semibold text-sm tracking-tight">UniSync</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 flex items-center gap-1">
+          <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 flex items-center gap-1 shrink-0">
             <Lock className="w-2.5 h-2.5" />
             E2EE
           </span>
           {connectedPeersCount > 0 && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/25 flex items-center gap-1">
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/25 flex items-center gap-1 shrink-0">
               <Wifi className="w-2.5 h-2.5" />
               {connectedPeersCount} online
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => setTab("history")}
-            className={`px-2 py-1 rounded-md text-xs font-medium transition ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
               tab === "history"
                 ? "bg-zinc-800 text-white"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
@@ -295,7 +319,7 @@ export default function App() {
           </button>
           <button
             onClick={() => setTab("devices")}
-            className={`px-2 py-1 rounded-md text-xs font-medium transition ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
               tab === "devices"
                 ? "bg-zinc-800 text-white"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
@@ -305,7 +329,7 @@ export default function App() {
           </button>
           <button
             onClick={() => setTab("settings")}
-            className={`p-1.5 rounded-md transition ${
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition flex items-center gap-1.5 ${
               tab === "settings"
                 ? "bg-zinc-800 text-white"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
@@ -313,10 +337,12 @@ export default function App() {
             title="Settings"
           >
             <Settings className="w-3.5 h-3.5" />
+            Settings
           </button>
+          <div className="w-px h-4 bg-zinc-800 mx-0.5" />
           <button
             onClick={() => api.setCaptureEnabled(!(status?.capture_enabled ?? true))}
-            className={`p-1.5 rounded-md transition ${
+            className={`p-1.5 rounded-lg transition ${
               status?.capture_enabled === false
                 ? "bg-amber-500/20 text-amber-300"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
@@ -331,10 +357,10 @@ export default function App() {
           </button>
           <button
             onClick={() => api.hidePicker()}
-            className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800/50"
-            title="Hide (Esc)"
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/60"
+            title="Hide to System Tray / Menu Bar (keeps syncing)"
           >
-            <X className="w-3.5 h-3.5" />
+            <Minimize2 className="w-3.5 h-3.5" />
           </button>
         </div>
       </header>
@@ -343,9 +369,9 @@ export default function App() {
       {tab === "history" && (
         <div className="flex-1 flex flex-col min-h-0">
           {/* Search + Type Filter Strip */}
-          <div className="px-3 py-2 border-b border-zinc-800/70 flex flex-wrap items-center gap-2 shrink-0">
-            <div className="flex-1 min-w-[180px] flex items-center gap-2 bg-zinc-900/90 border border-zinc-800 rounded-lg px-2.5 py-1.5 focus-within:border-indigo-500/60">
-              <Search className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+          <div className="px-5 py-3 border-b border-zinc-800/70 flex flex-wrap items-center gap-2.5 shrink-0 bg-zinc-950">
+            <div className="flex-1 min-w-[220px] flex items-center gap-2 bg-zinc-900/90 border border-zinc-800 rounded-lg px-3 py-2 focus-within:border-indigo-500/60">
+              <Search className="w-4 h-4 text-zinc-500 shrink-0" />
               <input
                 ref={searchRef}
                 value={query}
@@ -360,12 +386,12 @@ export default function App() {
               )}
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
               {(["Text", "Url", "Image", "File", "Color"] as PasteType[]).map((t) => (
                 <button
                   key={t}
                   onClick={() => setTypeFilter((cur) => (cur === t ? null : t))}
-                  className={`px-2 py-1 rounded-md text-[11px] transition ${
+                  className={`px-2.5 py-1.5 rounded-lg text-xs transition ${
                     typeFilter === t
                       ? "bg-indigo-500/25 text-indigo-200 border border-indigo-400/40"
                       : "bg-zinc-900/70 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
@@ -376,7 +402,7 @@ export default function App() {
               ))}
               <button
                 onClick={() => setPinnedOnly((p) => !p)}
-                className={`p-1.5 rounded-md border transition ${
+                className={`px-2.5 py-1.5 rounded-lg border text-xs transition flex items-center gap-1 ${
                   pinnedOnly
                     ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
                     : "bg-zinc-900/70 text-zinc-400 border-zinc-800 hover:text-zinc-200"
@@ -384,6 +410,7 @@ export default function App() {
                 title="Pinned only"
               >
                 <Pin className="w-3 h-3" />
+                Pinned
               </button>
             </div>
           </div>
@@ -413,9 +440,9 @@ export default function App() {
             </div>
           )}
 
-          {/* Items list (vertical compact popover OR horizontal bottom strip) */}
+          {/* Items list (standard desktop list OR horizontal bottom strip) */}
           <div
-            className={`flex-1 min-h-0 p-2.5 gap-2 ${
+            className={`flex-1 min-h-0 px-5 py-3.5 gap-2.5 ${
               isStrip
                 ? "flex flex-row overflow-x-auto overflow-y-hidden items-stretch"
                 : "flex flex-col overflow-y-auto overflow-x-hidden"
@@ -441,11 +468,13 @@ export default function App() {
                       if (e.ctrlKey || e.metaKey) {
                         toggleMultiSelect(item.id);
                       } else {
-                        handlePaste(item, e.shiftKey);
+                        setSelectedIndex(idx);
+                        handleCopyOnly(item, e.shiftKey);
                       }
                     }}
+                    onDoubleClick={(e) => handlePaste(item, e.shiftKey)}
                     className={`group rounded-xl border transition cursor-pointer flex flex-col justify-between ${
-                      isStrip ? "w-64 shrink-0 p-3" : "w-full px-3 py-2.5"
+                      isStrip ? "w-72 shrink-0 p-3.5" : "w-full px-4 py-3"
                     } ${
                       isMulti
                         ? "bg-indigo-500/18 border-indigo-400/60"
@@ -547,7 +576,14 @@ export default function App() {
                         ))}
                       </div>
 
-                      <div className="flex items-center gap-0.5 opacity-80 group-hover:opacity-100">
+                      <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
+                        <button
+                          onClick={() => handleCopyOnly(item, false)}
+                          className="p-1 rounded hover:bg-zinc-700 text-zinc-400 hover:text-emerald-300"
+                          title="Copy to clipboard"
+                        >
+                          <Copy className="w-3 h-3" />
+                        </button>
                         {item.primary_type === "Image" && (
                           <button
                             onClick={async () => {
@@ -618,16 +654,16 @@ export default function App() {
           </div>
 
           {/* Bottom hint footer */}
-          <footer className="px-3 py-1.5 border-t border-zinc-800/70 bg-zinc-900/50 flex items-center justify-between text-[10px] text-zinc-500 shrink-0">
-            <span>Enter: Paste · Shift+Enter: Plain Text · Ctrl+Click: Multi-Select</span>
-            <span>{status?.hotkey ?? "Ctrl+Shift+V"}</span>
+          <footer className="px-5 py-2 border-t border-zinc-800/70 bg-zinc-900/60 flex items-center justify-between text-[11px] text-zinc-500 shrink-0">
+            <span>Click: Copy · Double-Click / Enter: Auto-Paste · Shift: Plain Text · Ctrl/Cmd+Click: Multi-Select</span>
+            <span className="font-mono text-zinc-400">{status?.hotkey ?? "Ctrl+Shift+V"}</span>
           </footer>
         </div>
       )}
 
       {/* TAB 2: SIGNED DEVICE CIRCLE & SPAKE2 PAIRING */}
       {tab === "devices" && (
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800">
             <div className="flex items-center justify-between mb-2">
               <div>
@@ -728,9 +764,21 @@ export default function App() {
                     <div className="text-2xl font-mono tracking-[0.35em] font-bold text-indigo-300">
                       {offer.pin6}
                     </div>
-                    <div className="text-[11px] text-zinc-400 font-mono">
-                      Listen address: {offer.listen_addr}
+                    <div className="text-[11px] text-zinc-400 font-mono text-center break-all">
+                      LAN/VPN: {offer.listen_addr}
                     </div>
+                    {status?.iroh_node_id && (
+                      <button
+                        onClick={() => {
+                          navigator.clipboard.writeText(status.iroh_node_id!);
+                          showToast("Copied iroh NodeId");
+                        }}
+                        className="text-[11px] text-indigo-300 hover:underline font-mono max-w-full truncate"
+                        title="Click to copy iroh NodeId (works across firewalls & NAT)"
+                      >
+                        Copy iroh P2P ID: {status.iroh_node_id.slice(0, 20)}…
+                      </button>
+                    )}
                   </>
                 )}
                 {qrDataUrl && (
@@ -741,15 +789,20 @@ export default function App() {
                   />
                 )}
                 {offer.qr_uri && (
-                  <button
-                    onClick={() => {
-                      navigator.clipboard.writeText(offer.qr_uri!);
-                      showToast("Copied QR URI");
-                    }}
-                    className="text-[11px] text-indigo-300 hover:underline"
-                  >
-                    Copy pairing URI
-                  </button>
+                  <div className="flex flex-col items-center gap-1">
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(offer.qr_uri!);
+                        showToast("Copied QR pairing URI");
+                      }}
+                      className="px-3 py-1 rounded-lg bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 text-xs font-medium"
+                    >
+                      Copy QR Pairing URI
+                    </button>
+                    <span className="text-[10px] text-zinc-500">
+                      Works over LAN, Tailscale, or Tier 3 iroh P2P through firewalls automatically
+                    </span>
+                  </div>
                 )}
               </div>
             )}
@@ -783,7 +836,7 @@ export default function App() {
               <input
                 value={joinAddr}
                 onChange={(e) => setJoinAddr(e.target.value)}
-                placeholder="Host:Port (e.g. 100.121.82.75:14129)"
+                placeholder="Host:Port or iroh NodeId"
                 className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs outline-none focus:border-indigo-500"
               />
               <input
@@ -838,25 +891,25 @@ export default function App() {
 
       {/* TAB 3: SETTINGS (Layout Toggle, Privacy, Offline Relay, Encrypted Backup) */}
       {tab === "settings" && status && (
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
-          {/* Picker Layout Toggle */}
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
-            <div className="font-semibold text-zinc-100">Quick-Picker Layout</div>
-            <div className="grid grid-cols-2 gap-2">
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs">
+          {/* Window Layout Toggle */}
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
+            <div className="font-semibold text-zinc-100">Desktop Window Mode</div>
+            <div className="grid grid-cols-2 gap-2.5">
               <button
                 onClick={async () => {
                   await api.setPickerLayout("compact_popover");
                   refresh();
                 }}
-                className={`p-2.5 rounded-lg border text-left transition ${
+                className={`p-3 rounded-lg border text-left transition ${
                   status.picker_layout === "compact_popover"
                     ? "bg-indigo-500/20 border-indigo-400 text-indigo-100"
                     : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                 }`}
               >
-                <div className="font-medium">Compact Vertical Popover</div>
-                <div className="text-[10px] opacity-80 mt-0.5">
-                  Default · Anchored near cursor/tray (Raycast/Maccy style)
+                <div className="font-medium">Standard App Window</div>
+                <div className="text-[11px] opacity-80 mt-0.5">
+                  Default · Centered, movable, resizable native desktop window
                 </div>
               </button>
               <button
@@ -864,15 +917,15 @@ export default function App() {
                   await api.setPickerLayout("bottom_strip");
                   refresh();
                 }}
-                className={`p-2.5 rounded-lg border text-left transition ${
+                className={`p-3 rounded-lg border text-left transition ${
                   status.picker_layout === "bottom_strip"
                     ? "bg-indigo-500/20 border-indigo-400 text-indigo-100"
                     : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 <div className="font-medium">Horizontal Bottom Strip</div>
-                <div className="text-[10px] opacity-80 mt-0.5">
-                  CrossPaste style · Full-width docked bottom bar
+                <div className="text-[11px] opacity-80 mt-0.5">
+                  Full-width docked bottom bar (HiDPI logical scaling)
                 </div>
               </button>
             </div>

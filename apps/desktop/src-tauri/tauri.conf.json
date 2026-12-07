@@ -15,14 +15,17 @@
       {
         "label": "main",
         "title": "UniSync",
-        "width": 440,
-        "height": 620,
+        "width": 900,
+        "height": 680,
+        "minWidth": 640,
+        "minHeight": 500,
+        "center": true,
         "resizable": true,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "visible": false
+        "decorations": true,
+        "transparent": false,
+        "alwaysOnTop": false,
+        "skipTaskbar": false,
+        "visible": true
       }
     ],
     "security": {
