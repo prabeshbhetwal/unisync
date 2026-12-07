@@ -216,6 +216,9 @@ impl Storage {
                 digest BLOB NOT NULL,
                 state_cbor BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS replica_evictions (
+                item_id TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS replica_ack (
                 peer_id TEXT NOT NULL,
                 item_id TEXT NOT NULL,
@@ -1017,12 +1020,7 @@ impl Storage {
             }
         }
 
-        // Private clipboard state has no outstanding delivery after local eviction.
-        tx.execute(
-            "DELETE FROM replica_state WHERE scope = 0
-               AND NOT EXISTS (SELECT 1 FROM paste_items p WHERE p.id = replica_state.item_id)",
-            [],
-        )?;
+        replication::prune_evicted_replicas(&tx)?;
 
         // Only return hashes that have ZERO remaining references in `paste_representations`
         let mut orphaned = Vec::new();
@@ -1603,6 +1601,44 @@ mod tests {
         assert!(storage.insert_scoped_paste(&oversized, &[], true, SharingScope::Circle).is_err());
         assert!(storage.get_item(oversized.id).unwrap().is_none());
         assert!(storage.replica_for_delivery(circle, oversized.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn replication_gc_discards_expired_payloads_and_preserves_retained_backfill() {
+        use unisync_protocol::PlatformKind;
+
+        let storage = Storage::open_in_memory(&[9; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let already_synced = DeviceId([2; 16]);
+        let newly_paired = DeviceId([3; 16]);
+        let mut expired = make_text_record(origin, "expired shared clipboard", 100, 0);
+        expired.expires_at_ms = Some(200);
+        let retained = make_text_record(origin, "retained shared clipboard", 300, 0);
+        for item in [&expired, &retained] {
+            storage
+                .insert_scoped_paste(item, &[], true, SharingScope::Circle)
+                .unwrap();
+        }
+
+        let stale = storage.replica_for_delivery(circle, expired.id).unwrap().unwrap();
+        let (_, digest) = storage.accept_replica(&stale, None).unwrap();
+        storage.acknowledge_replica(already_synced, expired.id, digest).unwrap();
+        storage.run_gc(400, 1_000, u64::MAX).unwrap();
+
+        assert!(storage.get_item(expired.id).unwrap().is_none());
+        assert!(storage.replica_for_delivery(circle, expired.id).unwrap().is_none());
+        let payload_retained: bool = storage.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_state WHERE item_id = ?1)",
+            [expired.id.to_string()],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(!payload_retained);
+        let pending = storage.pending_replicas(circle, newly_paired, PlatformKind::Linux, "", 8).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.base.id, retained.id);
+        assert!(storage.accept_replica(&stale, Some(origin)).unwrap().0.is_none());
+        assert!(storage.get_item(expired.id).unwrap().is_none());
     }
 
     #[test]

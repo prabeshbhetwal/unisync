@@ -728,6 +728,11 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     let offset = start_offset.min(total_size);
     let remaining = total_size.saturating_sub(offset);
 
+    // The receiver starts its stream idle timer after it sees the opening frame.
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    hash_prefix(&mut file, offset, &mut hasher, &mut buf, cancel_flag).await?;
+
     send.write_wire(&WireMessage::FileTransferStreamOpen {
         transfer_id,
         file_index,
@@ -737,9 +742,6 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
-    hash_prefix(&mut file, offset, &mut hasher, &mut buf).await?;
     let mut sent_for_file = offset;
 
     loop {
@@ -794,8 +796,12 @@ async fn hash_prefix(
     mut length: u64,
     hash: &mut blake3::Hasher,
     buf: &mut [u8],
+    cancel_flag: &AtomicBool,
 ) -> Result<(), String> {
     while length > 0 {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("transfer cancelled".into());
+        }
         let n = length.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n])
             .await
@@ -908,7 +914,7 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
         if file.metadata().await.map_err(|e| e.to_string())?.len() != start_offset {
             return Err("resume prefix length changed".into());
         }
-        hash_prefix(&mut file, start_offset, &mut hasher, &mut buf).await?;
+        hash_prefix(&mut file, start_offset, &mut hasher, &mut buf, cancel_flag).await?;
         file
     } else {
         let mut options = OpenOptions::new();

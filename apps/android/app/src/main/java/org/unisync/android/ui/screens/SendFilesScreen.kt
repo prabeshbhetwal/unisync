@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,13 +89,13 @@ fun SendFilesScreen(
     val recipients = remember(status) {
         status?.peers?.filter { !it.isSelf }.orEmpty()
     }
-    var selectedPeerId by remember(recipients) {
-        mutableStateOf(
-            recipients.firstOrNull { it.connected }?.deviceId ?: recipients.firstOrNull()?.deviceId
-        )
-    }
+    var chosenPeerId by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedPeerId = recipients.firstOrNull { it.deviceId == chosenPeerId }?.deviceId
+        ?: recipients.firstOrNull { it.connected }?.deviceId
+        ?: recipients.firstOrNull()?.deviceId
+    var pickerPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
-    var note by remember { mutableStateOf("") }
+    var note by rememberSaveable { mutableStateOf("") }
     var autoAccept by remember { mutableStateOf(true) }
     var sending by remember { mutableStateOf(false) }
 
@@ -118,7 +119,8 @@ fun SendFilesScreen(
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        val peerId = selectedPeerId
+        val peerId = pickerPeerId
+        pickerPeerId = null
         if (uris.isEmpty() || peerId == null) return@rememberLauncherForActivityResult
         sending = true
         scope.launch(Dispatchers.IO) {
@@ -189,7 +191,7 @@ fun SendFilesScreen(
                                 else -> "Offline"
                             }
                             OutlinedButton(
-                                onClick = { selectedPeerId = peer.deviceId },
+                                onClick = { chosenPeerId = peer.deviceId },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -225,7 +227,10 @@ fun SendFilesScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                         Button(
-                            onClick = { filePicker.launch(arrayOf("*/*")) },
+                            onClick = {
+                                pickerPeerId = selectedPeerId
+                                filePicker.launch(arrayOf("*/*"))
+                            },
                             enabled = !sending && selectedPeerId != null,
                             colors = ButtonDefaults.buttonColors(containerColor = c.accent.solid),
                             modifier = Modifier

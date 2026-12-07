@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct SendFilesView: View {
     @EnvironmentObject private var store: UniSyncStore
     @State private var selectedPeerId: String?
+    @State private var pickerPeerId: String?
     @State private var note = ""
     @State private var pickingFiles = false
 
@@ -43,6 +44,8 @@ struct SendFilesView: View {
                         }
                         TextField("Optional note", text: $note)
                         Button {
+                            guard let peerId = selectedRecipient?.deviceId else { return }
+                            pickerPeerId = peerId
                             pickingFiles = true
                         } label: {
                             Label(selectedRecipient?.online == false ? "Reconnect and send" : "Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
@@ -98,8 +101,9 @@ struct SendFilesView: View {
                 allowedContentTypes: [.item],
                 allowsMultipleSelection: true
             ) { result in
+                defer { pickerPeerId = nil }
                 if case .success(let urls) = result,
-                   let peerId = selectedRecipient?.deviceId {
+                   let peerId = pickerPeerId {
                     store.sendFiles(toPeerId: peerId, urls: urls, note: note.isEmpty ? nil : note)
                     note = ""
                 }

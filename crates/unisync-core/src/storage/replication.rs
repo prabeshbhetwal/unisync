@@ -167,12 +167,33 @@ pub(super) fn replica_state(
 ) -> Result<Option<ReplicaState>, StorageError> {
     let raw: Option<Vec<u8>> = tx
         .query_row(
-            "SELECT state_cbor FROM replica_state WHERE item_id = ?1",
+            "SELECT s.state_cbor FROM replica_state s
+             JOIN paste_items p ON p.id = s.item_id WHERE s.item_id = ?1",
             [id.to_string()],
             |row| row.get(0),
         )
         .optional()?;
     raw.as_deref().map(decode).transpose()
+}
+
+pub(super) fn prune_evicted_replicas(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    // Retention applies to backfill as well as visible history. Retain the ID so
+    // another replica of an evicted item cannot refill local storage after GC.
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO replica_evictions (item_id)
+           SELECT item_id FROM replica_state s WHERE s.scope > 0 AND NOT EXISTS (
+               SELECT 1 FROM paste_items p WHERE p.id = s.item_id
+           );
+         DELETE FROM replica_state WHERE NOT EXISTS (
+             SELECT 1 FROM paste_items p WHERE p.id = replica_state.item_id
+         );
+         DELETE FROM replica_ack WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM mailbox_upload WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM replica_live_offer WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM browser_relay_offer WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM replica_pending WHERE item_id IN (SELECT item_id FROM replica_evictions);",
+    )?;
+    Ok(())
 }
 
 pub(super) fn save_state(tx: &Transaction<'_>, state: &ReplicaState) -> Result<(), StorageError> {
@@ -250,6 +271,14 @@ impl Storage {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let id = mutation.item_id();
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
+               AND NOT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1)",
+            [id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
         let raw: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT record_cbor FROM paste_items WHERE id = ?1",
@@ -364,6 +393,18 @@ impl Storage {
         }
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
+        let item = incoming.base.id.to_string();
+        let evicted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
+               OR EXISTS(SELECT 1 FROM replica_state WHERE item_id = ?1 AND NOT EXISTS (
+                   SELECT 1 FROM paste_items WHERE id = ?1
+               ))",
+            [&item],
+            |row| row.get(0),
+        )?;
+        if evicted {
+            return Ok((None, digest));
+        }
         let mut state = incoming.clone();
         let mut changed = true;
         if let Some(previous) = replica_state(&tx, incoming.base.id)? {
@@ -428,9 +469,9 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT s.item_id, s.state_cbor FROM replica_state s
              LEFT JOIN replica_ack a ON a.item_id = s.item_id AND a.peer_id = ?1
-             LEFT JOIN paste_items p ON p.id = s.item_id
+             JOIN paste_items p ON p.id = s.item_id
              WHERE s.item_id > ?2 AND s.scope >= ?3 AND s.circle_id = ?4
-               AND COALESCE(p.local_only_deleted, 0) = 0
+               AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
              ORDER BY s.item_id LIMIT ?5",
         )?;
@@ -453,9 +494,9 @@ impl Storage {
     ) -> Result<Option<ReplicaState>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let raw: Option<Vec<u8>> = conn.query_row(
-            "SELECT s.state_cbor FROM replica_state s LEFT JOIN paste_items p ON p.id = s.item_id
+            "SELECT s.state_cbor FROM replica_state s JOIN paste_items p ON p.id = s.item_id
              WHERE s.item_id = ?1 AND s.scope > 0 AND s.circle_id = ?2
-               AND COALESCE(p.local_only_deleted, 0) = 0",
+               AND p.local_only_deleted = 0",
             params![id.to_string(), circle.to_hex()], |row| row.get(0),
         ).optional()?;
         raw.as_deref().map(decode).transpose()
@@ -483,10 +524,10 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT s.state_cbor FROM replica_state s
              LEFT JOIN replica_ack a ON a.item_id = s.item_id AND a.peer_id = ?1
-             LEFT JOIN paste_items p ON p.id = s.item_id
+             JOIN paste_items p ON p.id = s.item_id
              LEFT JOIN mailbox_upload u ON u.item_id = s.item_id AND u.route = ?2
              WHERE s.scope >= ?3 AND s.circle_id = ?4
-               AND COALESCE(p.local_only_deleted, 0) = 0
+               AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
                AND (u.digest IS NULL OR u.digest != s.digest OR u.sent_at <= ?5)
              ORDER BY COALESCE(u.sent_at, 0), s.item_id LIMIT ?6",
