@@ -1,11 +1,14 @@
 //! Tier 4 optional user-self-hosted zero-knowledge offline mailbox relay client.
 //!
 //! All payloads are encrypted client-side with `XChaCha20-Poly1305` (`RelayEnvelope`)
-//! derived from the circle's epoch secret key. The relay server only stores opaque
-//! ciphertext envelopes indexed by a blind `circle_routing_tag` with short TTLs.
+//! derived from the circle's epoch secret key. Native mailboxes also use the
+//! devices' pairwise secret and a distinct routing tag for each direction.
+//! The relay stores opaque ciphertext indexed by the routing tag.
 
 use crate::clock::now_unix_ms;
-use crate::crypto::{compute_relay_routing_tag, open_relay_envelope, seal_relay_envelope, CryptoError};
+use crate::crypto::{
+    compute_relay_routing_tag, open_relay_envelope, seal_relay_envelope, CryptoError,
+};
 use serde::Deserialize;
 use thiserror::Error;
 use unisync_protocol::{CircleId, RelayEnvelope, WireMessage};
@@ -43,7 +46,8 @@ impl RelayClient {
             bearer_token,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
-                .build().expect("relay client"),
+                .build()
+                .expect("relay client"),
         }
     }
 
@@ -86,7 +90,10 @@ impl RelayClient {
         tag: &str,
         after_seq: u64,
     ) -> Result<Vec<MailboxEntry>, RelayError> {
-        let url = format!("{}/v1/mailboxes/{tag}?after_seq={after_seq}&limit=8", self.base_url);
+        let url = format!(
+            "{}/v1/mailboxes/{tag}?after_seq={after_seq}&limit=8",
+            self.base_url
+        );
         let mut req = self.http.get(url);
         if let Some(token) = &self.bearer_token {
             req = req.bearer_auth(token);
@@ -104,10 +111,19 @@ impl RelayClient {
             }
             body.extend_from_slice(&chunk);
         }
-        let entries: Vec<MailboxEntry> = serde_json::from_slice(&body)
-            .map_err(|_| RelayError::Status(502))?;
-        if entries.len() > 8 || entries.first().is_some_and(|entry| entry.sequence <= after_seq)
-            || entries.windows(2).any(|pair| pair[0].sequence >= pair[1].sequence) {
+        let entries: Vec<MailboxEntry> =
+            serde_json::from_slice(&body).map_err(|_| RelayError::Status(502))?;
+        if entries.len() > 8
+            || entries
+                .first()
+                .is_some_and(|entry| entry.sequence <= after_seq)
+            || entries
+                .last()
+                .is_some_and(|entry| entry.sequence > i64::MAX as u64)
+            || entries
+                .windows(2)
+                .any(|pair| pair[0].sequence >= pair[1].sequence)
+        {
             return Err(RelayError::Status(502));
         }
         Ok(entries)
