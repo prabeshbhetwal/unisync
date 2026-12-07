@@ -139,14 +139,24 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - name: Install Android NDK 27 & cargo-ndk
+      - name: Install Android NDK 27 & SDK 35
+        shell: bash
         run: |
-          sdkmanager "ndk;27.3.13750724" "platforms;android-35" "build-tools;35.0.1"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          { yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.3.13750724" "platforms;android-35" "build-tools;35.0.1"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.3.13750724" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-ndk --locked
       - name: Derive Sparkle SUPublicEDKey for Android JNI
         env:
@@ -195,9 +205,11 @@ jobs:
             echo "UNISYNC_SPARKLE_PUBLIC_ED_KEY=$PUBKEY" >> "$GITHUB_ENV"
           fi
       - name: Cross-compile libunisync_ffi.a for iOS & Simulator
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         run: |
-          cargo build --release -p unisync-ffi --target aarch64-apple-ios
-          cargo build --release -p unisync-ffi --target aarch64-apple-ios-sim
+          cargo rustc --release -p unisync-ffi --target aarch64-apple-ios --lib --crate-type staticlib
+          cargo rustc --release -p unisync-ffi --target aarch64-apple-ios-sim --lib --crate-type staticlib
       - name: Package UniSyncFFI.xcframework + SwiftUI Sources
         run: |
           mkdir -p ios-stage/headers ios-dist
