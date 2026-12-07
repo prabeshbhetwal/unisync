@@ -398,6 +398,7 @@ impl Storage {
         let conn = self.conn.lock().expect("db lock");
         let tx = conn.unchecked_transaction()?;
         Self::write_circle_snapshot(&tx, circle)?;
+        tx.execute("DELETE FROM circle_admission_recovery", [])?;
         tx.execute(
             "INSERT OR REPLACE INTO pairing_join_receipts VALUES (?1, ?2, ?3)",
             params![receipt.peer.to_hex(), receipt.expires_at_ms as i64, bytes],
