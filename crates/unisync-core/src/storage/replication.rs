@@ -1,3 +1,9 @@
+mod browser;
+mod legacy_blobs;
+mod live;
+
+pub(super) use live::replace_live_offers;
+
 use super::{update_cursor, write_paste_row, Storage, StorageError};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -140,6 +146,21 @@ fn materialize(state: &ReplicaState) -> PasteRecord {
     record
 }
 
+fn record_ack(
+    conn: &rusqlite::Connection,
+    peer: DeviceId,
+    item: Uuid,
+    digest: [u8; 32],
+) -> Result<(), StorageError> {
+    // An ACK for an older revision cannot replace an ACK for the current one.
+    conn.execute(
+        "INSERT OR REPLACE INTO replica_ack (peer_id, item_id, digest)
+         SELECT ?1, item_id, digest FROM replica_state WHERE item_id = ?2 AND digest = ?3",
+        params![peer.to_hex(), item.to_string(), digest.as_slice()],
+    )?;
+    Ok(())
+}
+
 pub(super) fn replica_state(
     tx: &Transaction<'_>,
     id: Uuid,
@@ -246,6 +267,7 @@ impl Storage {
             )? > 0;
             tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", [id.to_string()])?;
             if changed {
+                live::clear_live_offers(&tx, id)?;
                 update_cursor(&tx, mutation.hlc().node_id, mutation.hlc())?;
             }
             tx.commit()?;
@@ -260,6 +282,9 @@ impl Storage {
             }
             save_state(&tx, &state)?;
             let rec = materialize(&state);
+            if rec.is_deleted {
+                live::clear_live_offers(&tx, id)?;
+            }
             write_paste_row(&tx, &rec, &[])?;
             update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
             tx.commit()?;
@@ -306,6 +331,7 @@ impl Storage {
     pub(crate) fn accept_replica(
         &self,
         incoming: &ReplicaState,
+        live_from: Option<DeviceId>,
     ) -> Result<(Option<(PasteRecord, bool)>, [u8; 32]), StorageError> {
         incoming
             .base
@@ -338,13 +364,8 @@ impl Storage {
         }
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
-        let first: bool = tx.query_row(
-            "SELECT NOT EXISTS (SELECT 1 FROM paste_items WHERE id = ?1)
-                AND NOT EXISTS (SELECT 1 FROM replica_state WHERE item_id = ?1)",
-            [incoming.base.id.to_string()],
-            |row| row.get(0),
-        )?;
         let mut state = incoming.clone();
+        let mut changed = true;
         if let Some(previous) = replica_state(&tx, incoming.base.id)? {
             let current_circle: bool = tx.query_row(
                 "SELECT circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), '')
@@ -373,16 +394,26 @@ impl Storage {
             for mutation in &incoming.mutations {
                 merge_mutation(&mut state.mutations, mutation)?;
             }
-            if state == previous {
-                return Ok((None, digest));
-            }
+            changed = state != previous;
         }
         let rec = materialize(&state);
-        save_state(&tx, &state)?;
-        write_paste_row(&tx, &rec, &[])?;
-        update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
+        if changed {
+            save_state(&tx, &state)?;
+            write_paste_row(&tx, &rec, &[])?;
+            if rec.is_deleted {
+                live::clear_live_offers(&tx, rec.id)?;
+            }
+            update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
+        }
+        let applied_live = live_from == Some(rec.origin_device_id)
+            && !rec.is_deleted
+            && incoming.base.updated_hlc == state.base.updated_hlc
+            && live::record_live_receipt(&tx, &state.base)?;
         tx.commit()?;
-        Ok((Some((rec, first)), digest))
+        Ok((
+            (changed || applied_live).then_some((rec, applied_live)),
+            digest,
+        ))
     }
 
     pub(crate) fn pending_replicas(
@@ -437,13 +468,7 @@ impl Storage {
         digest: [u8; 32],
     ) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("db lock");
-        // An ACK for an older revision cannot replace an ACK for the current one.
-        conn.execute(
-            "INSERT OR REPLACE INTO replica_ack (peer_id, item_id, digest)
-             SELECT ?1, item_id, digest FROM replica_state WHERE item_id = ?2 AND digest = ?3",
-            params![peer.to_hex(), item.to_string(), digest.as_slice()],
-        )?;
-        Ok(())
+        record_ack(&conn, peer, item, digest)
     }
 
     pub(crate) fn pending_mailbox_replicas(

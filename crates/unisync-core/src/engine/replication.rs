@@ -1,5 +1,7 @@
 use super::*;
-use crate::crypto::{compute_relay_routing_tag, hkdf_sha256_32, open_relay_envelope};
+use crate::crypto::{
+    compute_relay_routing_tag, hkdf_sha256_32, open_relay_envelope, seal_relay_envelope_with_id,
+};
 use unisync_protocol::{ReplicaState, SharingScope};
 
 const DIRECT_PAGE: u32 = 32;
@@ -43,11 +45,14 @@ impl UniSyncEngine {
         .flatten()
     }
 
-    async fn send_replica(&self, link: &ActivePeerLink, circle: CircleId, id: Uuid, live: bool) {
+    async fn send_history_replica(&self, link: &ActivePeerLink, circle: CircleId, id: Uuid) {
         let Some((current_circle, peer)) = self.replica_peer(link.device_id) else {
             return;
         };
-        let Ok(Some(state)) = self.storage.replica_for_delivery(circle, id) else {
+        let Ok(Some(state)) =
+            self.storage
+                .direct_history_replica(circle, peer.device_id, id, now_unix_ms() as i64)
+        else {
             return;
         };
         if current_circle != circle || !state.scope.allows(peer.platform) {
@@ -55,61 +60,103 @@ impl UniSyncEngine {
         }
         let message = WireMessage::ReplicaPush {
             state: Box::new(state),
-            live,
+            live: false,
         };
         if let Some(WireMessage::ReplicaAck { item_id, digest }) =
             Self::replica_exchange(link, self, &message).await
         {
             if item_id == id {
-                let _ = self.storage.acknowledge_replica(link.device_id, id, digest);
+                let _ = self
+                    .storage
+                    .acknowledge_direct_replica(link.device_id, id, digest);
             }
         }
     }
 
-    pub(super) async fn publish_live_replica(&self, id: Uuid) {
+    async fn send_live_offer(
+        &self,
+        link: &ActivePeerLink,
+        circle: CircleId,
+        id: Uuid,
+        legacy: bool,
+    ) {
+        let Some((current_circle, peer)) = self.replica_peer(link.device_id) else {
+            return;
+        };
+        if current_circle != circle {
+            return;
+        }
+        let Ok(Some(offer)) = self.storage.claim_live_offer(
+            circle,
+            peer.device_id,
+            peer.platform,
+            id,
+            now_unix_ms() as i64,
+        ) else {
+            return;
+        };
+        if legacy {
+            // Legacy peers may relay a PushPaste without an audience or a live ACK.
+            if offer.state.scope == SharingScope::Circle && offer.state.mutations.is_empty() {
+                let msg = WireMessage::PushPaste(offer.state.base);
+                let delivered = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.send_via_link(link, &msg),
+                )
+                .await;
+                if matches!(delivered, Ok(Ok(()))) {
+                    let _ = self.storage.finish_browser_offer(id, &offer.capture_id);
+                }
+            }
+            return;
+        }
+        let msg = WireMessage::ReplicaPush {
+            state: Box::new(offer.state),
+            live: true,
+        };
+        if let Some(WireMessage::ReplicaAck { item_id, digest }) =
+            Self::replica_exchange(link, self, &msg).await
+        {
+            if item_id == id && digest == offer.digest {
+                let _ =
+                    self.storage
+                        .finish_live_offer(peer.device_id, id, &offer.capture_id, digest);
+            }
+        }
+    }
+
+    pub(super) async fn live_replica_recipients(&self, scope: SharingScope) -> Vec<DeviceId> {
+        if scope == SharingScope::Local {
+            return Vec::new();
+        }
+        let ids: Vec<_> = self.peer_links.read().await.keys().copied().collect();
+        ids.into_iter()
+            .filter(|id| {
+                self.replica_peer(*id)
+                    .is_some_and(|(_, peer)| scope.allows(peer.platform))
+            })
+            .collect()
+    }
+
+    pub(super) async fn publish_live_replica(&self, id: Uuid, peers: &[DeviceId]) {
         let Ok((circle, _)) = self.circle_id_and_epoch() else {
             return;
         };
-        let Ok(Some(state)) = self.storage.replica_for_delivery(circle, id) else {
-            return;
-        };
-        let links: Vec<_> = self.peer_links.read().await.values().cloned().collect();
-        for link in links {
-            if !self
-                .replica_peer(link.device_id)
-                .is_some_and(|(_, peer)| state.scope.allows(peer.platform))
-            {
+        for peer_id in peers {
+            let Some(link) = self.peer_links.read().await.get(peer_id).cloned() else {
                 continue;
-            }
-            if matches!(
+            };
+            let negotiated = matches!(
                 Self::replica_exchange(&link, self, &WireMessage::ReplicaHello).await,
                 Some(WireMessage::ReplicaHello)
-            ) {
-                self.send_replica(&link, circle, state.base.id, true).await;
-            } else if state.scope == SharingScope::Circle
-                && state.base.origin_device_id == self.device_id()
-                && state.mutations.is_empty()
-                && self
-                    .legacy_replica_peers
-                    .lock()
-                    .expect("legacy replicas")
-                    .contains(&link.device_id)
-                && self
-                    .replica_peer(link.device_id)
-                    .is_some_and(|(current, _)| current == circle)
-                && self
-                    .storage
-                    .replica_for_delivery(circle, id)
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    == Some(&state)
-            {
-                // Legacy peers may relay a PushPaste without its original audience.
-                // Only a new circle-wide capture can use this compatibility path.
-                let _ = self
-                    .send_via_link(&link, &WireMessage::PushPaste(state.base.clone()))
-                    .await;
+            );
+            let legacy = self
+                .legacy_replica_peers
+                .lock()
+                .expect("legacy replicas")
+                .contains(peer_id);
+            if negotiated || legacy {
+                self.send_live_offer(&link, circle, id, !negotiated).await;
             }
         }
     }
@@ -137,6 +184,26 @@ impl UniSyncEngine {
             .unwrap_or_default();
         let mut negotiated = false;
         let started = Instant::now();
+        if let Ok(due) =
+            self.storage
+                .due_live_offers(circle, peer_id, now_unix_ms() as i64, DIRECT_PAGE)
+        {
+            if !due.is_empty() {
+                if !matches!(
+                    Self::replica_exchange(&link, self, &WireMessage::ReplicaHello).await,
+                    Some(WireMessage::ReplicaHello)
+                ) {
+                    return;
+                }
+                negotiated = true;
+                for item in due {
+                    self.send_live_offer(&link, circle, item, false).await;
+                    if started.elapsed() >= std::time::Duration::from_secs(2) {
+                        return;
+                    }
+                }
+            }
+        }
         loop {
             let Ok(page) =
                 self.storage
@@ -160,7 +227,8 @@ impl UniSyncEngine {
             let has_more = page.len() == DIRECT_PAGE as usize;
             for (_, state) in page {
                 after = state.base.id.to_string();
-                self.send_replica(&link, circle, state.base.id, false).await;
+                self.send_history_replica(&link, circle, state.base.id)
+                    .await;
                 if started.elapsed() >= std::time::Duration::from_secs(2) {
                     break;
                 }
@@ -191,15 +259,16 @@ impl UniSyncEngine {
             return Ok(None);
         }
         let id = state.base.id;
-        let (changed, digest) = self.storage.accept_replica(&state)?;
-        if let Some((record, first)) = changed {
+        let (changed, digest) = self
+            .storage
+            .accept_replica(&state, live.then_some(from_peer))?;
+        if let Some((record, applied_live)) = changed {
             self.clock.observe(record.updated_hlc);
-            let event =
-                if live && first && from_peer == record.origin_device_id && !record.is_deleted {
-                    EngineEvent::RemotePasteReceived(record)
-                } else {
-                    EngineEvent::RemoteHistoryUpdated(record)
-                };
+            let event = if applied_live {
+                EngineEvent::RemotePasteReceived(record)
+            } else {
+                EngineEvent::RemoteHistoryUpdated(record)
+            };
             let _ = self.events.send(event);
         }
         // The sender already has this revision. This also avoids echo on relays.
@@ -220,6 +289,8 @@ impl UniSyncEngine {
         let circle = snapshot.latest_epoch.body.circle_id;
         let epoch = snapshot.latest_epoch.body.epoch;
         let epoch_key = &snapshot.circle_secret_epoch_key;
+        self.publish_browser_offers(&relay, circle, epoch, epoch_key)
+            .await;
         for peer in self.active_members() {
             let id = peer.device_id;
             if id == self.device_id() || self.replica_peer(id).is_none() {
@@ -330,6 +401,76 @@ impl UniSyncEngine {
                 if let WireMessage::ReplicaPush { state, .. } = msg {
                     let _ = self.storage.mark_mailbox_uploaded(&route, &state);
                 }
+            }
+        }
+    }
+
+    pub(super) fn browser_relay_key(
+        &self,
+        scope: SharingScope,
+        record: &PasteRecord,
+    ) -> Option<String> {
+        // The current web reader consumes the inline primary representation.
+        if scope != SharingScope::Circle
+            || !record
+                .representations
+                .iter()
+                .any(|rep| rep.rep_type == record.primary_type && rep.inline_data.is_some())
+        {
+            return None;
+        }
+        self.relay
+            .read()
+            .expect("relay lock")
+            .as_ref()
+            .map(|relay| relay.checkpoint_key("browser"))
+    }
+
+    async fn publish_browser_offers(
+        &self,
+        relay: &RelayClient,
+        circle: CircleId,
+        epoch: u64,
+        epoch_key: &[u8; 32],
+    ) {
+        let key = relay.checkpoint_key("browser");
+        for _ in 0..MAILBOX_PAGE {
+            if self.circle_id_and_epoch().ok() != Some((circle, epoch)) {
+                return;
+            }
+            let Ok(mut offers) = self.storage.claim_browser_offers(
+                circle,
+                &key,
+                self.device_id(),
+                now_unix_ms() as i64,
+                1,
+            ) else {
+                return;
+            };
+            let Some((capture, record)) = offers.pop() else {
+                return;
+            };
+            if self
+                .browser_relay_key(SharingScope::Circle, &record)
+                .as_deref()
+                != Some(&key)
+            {
+                continue;
+            }
+            let id = record.id;
+            let Ok(envelope) = seal_relay_envelope_with_id(
+                circle,
+                epoch,
+                epoch_key,
+                &WireMessage::PushPaste(record),
+                now_unix_ms(),
+                86_400,
+                capture,
+            ) else {
+                continue;
+            };
+            if relay.upload_envelope(&envelope).await.is_ok() {
+                let _ = self.storage.finish_browser_offer(id, &capture.to_string());
             }
         }
     }

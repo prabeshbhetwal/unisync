@@ -1326,7 +1326,9 @@ impl UniSyncEngine {
             CaptureDecision::CaptureSkippingApplePeers => SharingScope::NonApple,
             CaptureDecision::CaptureLocalOnly | CaptureDecision::Ignore { .. } => SharingScope::Local,
         };
-        let outcome = self.storage.insert_scoped_paste(&rec, local_refs, true, scope)?;
+        let peers = self.live_replica_recipients(scope).await;
+        let browser_relay_key = self.browser_relay_key(scope, &rec);
+        let outcome = self.storage.insert_paste_with_offers(&rec, local_refs, true, scope, &peers, browser_relay_key.as_deref())?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             InsertOutcome::SuppressedDuplicateImage | InsertOutcome::IgnoredOlderThanExisting => {
@@ -1336,7 +1338,7 @@ impl UniSyncEngine {
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
 
-        self.publish_live_replica(saved.id).await;
+        self.publish_live_replica(saved.id, &peers).await;
 
         Ok(Some(saved))
     }
@@ -3089,16 +3091,8 @@ impl UniSyncEngine {
                 ..
             } => {
                 let allowed = self.replica_peer(from_peer).is_some_and(|(circle, peer)| {
-                    self.storage.replica_for_delivery(circle, item_id).ok().flatten()
-                        .is_some_and(|state| state.scope.allows(peer.platform))
-                        && self.storage.get_item(item_id).ok().flatten()
-                            .filter(|record| !record.is_deleted)
-                            .is_some_and(|record| record.representations.iter().any(|rep| {
-                                rep.blob_ref.as_ref().is_some_and(|blob| {
-                                    blob.blob_hash == blob_hash || blob.file_manifest.iter()
-                                        .any(|file| !file.is_dir && file.blake3 == blob_hash)
-                                })
-                            }))
+                    self.storage.may_serve_replica_blob(circle, from_peer, peer.platform, item_id, &blob_hash)
+                        .unwrap_or(false)
                 });
                 if !allowed {
                     return Some(WireMessage::BlobNotFound { item_id, blob_hash });

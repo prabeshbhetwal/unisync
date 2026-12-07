@@ -223,6 +223,16 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     let tombstone = capture(&sender, "offline delete".into(), &[]).await;
     public_ids.insert(tombstone);
     sender.delete_item(tombstone, false).await.unwrap();
+    let mut legacy = sender.storage.get_item(tombstone).unwrap().unwrap();
+    legacy.id = Uuid::now_v7();
+    legacy.is_deleted = false;
+    sender
+        .storage
+        .insert_or_merge_paste(&legacy, &[], false)
+        .unwrap();
+    sender.configure_relay(Some(url.clone()), Some(TOKEN.into()));
+    let web_id = capture(&sender, "browser-compatible fresh capture".into(), &[]).await;
+    public_ids.insert(web_id);
     let private = capture(
         &sender,
         "local-only record".into(),
@@ -236,7 +246,6 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     )
     .await;
     let receiver_ids: HashSet<_> = public_ids.iter().copied().chain([skip_apple]).collect();
-    sender.configure_relay(Some(url.clone()), Some(TOKEN.into()));
     let uploaded = eventually(
         "multiple mailbox pages while both recipients are offline",
         || async {
@@ -254,6 +263,26 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     assert_eq!(
         delivered_ids(&uploaded.1, apple_route, &apple_key),
         public_ids
+    );
+    // The unchanged web reader polls the original circle-wide route for PushPaste.
+    let browser = http
+        .poll_messages(circle, epoch, &snapshot.circle_secret_epoch_key, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        browser.len(),
+        1,
+        "only the eligible fresh capture is published to web"
+    );
+    let (envelope, message) = &browser[0];
+    assert_eq!(envelope.envelope_id, web_id);
+    let WireMessage::PushPaste(web_record) = message else {
+        panic!("expected browser-compatible PushPaste")
+    };
+    assert_eq!(web_record.id, web_id);
+    assert_eq!(
+        web_record.plain_text_preview().as_deref(),
+        Some("browser-compatible fresh capture")
     );
     assert!(sender.connected_peers().await.is_empty());
     sender.configure_relay(None, None);
