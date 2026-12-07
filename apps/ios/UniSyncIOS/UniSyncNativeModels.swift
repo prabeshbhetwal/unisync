@@ -46,6 +46,12 @@ struct NativePeer: Decodable {
     let is_self: Bool
     let connected: Bool
     let transport_tier: String?
+    let seen_on_lan: Bool?
+    let last_error: String?
+    let direct_lookup_ready: Bool?
+    let direct_close_reason: String?
+    let iroh_lookup_ready: Bool?
+    let iroh_close_reason: String?
     var peer: CirclePeer {
         let tier: TransportTier
         switch transport_tier {
@@ -55,7 +61,12 @@ struct NativePeer: Decodable {
         case "OfflineRelay": tier = .relay
         default: tier = .offline
         }
-        return CirclePeer(deviceId: device_id, name: device_name, platform: platform, transportTier: tier, online: connected)
+        return CirclePeer(
+            deviceId: device_id, name: device_name, platform: platform, transportTier: tier, online: connected,
+            seenOnLan: seen_on_lan ?? false, lastError: last_error, directLookupReady: direct_lookup_ready ?? false,
+            directCloseReason: direct_close_reason, irohLookupReady: iroh_lookup_ready ?? false,
+            irohCloseReason: iroh_close_reason
+        )
     }
 }
 struct NativeStatus: Decodable {

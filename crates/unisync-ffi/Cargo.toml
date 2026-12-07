@@ -12,6 +12,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 unisync-core = { path = "../unisync-core" }
+unisync-presence = { path = "../unisync-presence" }
 unisync-protocol.workspace = true
 tokio.workspace = true
 serde.workspace = true

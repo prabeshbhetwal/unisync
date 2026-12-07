@@ -3,6 +3,7 @@ use directories::ProjectDirs;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,10 @@ use unisync_core::{
     SearchFilter, SparkleEnclosure, SparkleItem, UniSyncEngine, UpdateTarget, DEFAULT_QUIC_PORT,
     DEFAULT_SPARKLE_FEED_URL,
 };
-use unisync_protocol::{DeviceId, PairingMode, PasteType, PlatformKind};
+use unisync_presence::{
+    assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
+};
+use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteType, PlatformKind};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -88,10 +92,7 @@ enum Commands {
         json: bool,
     },
     /// Lazily pull a remote file blob in 1 MiB verified BLAKE3 chunks and save to disk
-    Pull {
-        item_id: String,
-        out_path: PathBuf,
-    },
+    Pull { item_id: String, out_path: PathBuf },
     /// Delete an item across all circle devices (or locally only with --local-only)
     Delete {
         item_id: String,
@@ -105,10 +106,7 @@ enum Commands {
         unpin: bool,
     },
     /// Set tags on an item (synced across circle)
-    Tag {
-        item_id: String,
-        tags: Vec<String>,
-    },
+    Tag { item_id: String, tags: Vec<String> },
     /// Manage Signed Device Circle pairing and revocation
     Pair {
         #[command(subcommand)]
@@ -396,6 +394,7 @@ async fn run_daemon(
         .try_init();
 
     std::fs::create_dir_all(&data_dir)?;
+    let _data_owner = unisync_presence::try_acquire_data_dir(&data_dir, "daemon")?;
     let device_name = name.unwrap_or_else(|| {
         std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
@@ -444,22 +443,32 @@ async fn run_daemon(
     {
         let mut rx = engine.subscribe();
         tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                match ev {
-                    EngineEvent::RemotePasteReceived(rec) => {
+            loop {
+                match rx.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) => {
                         info!(
                             "REMOTE PASTE received id={} type={:?} preview={:?}",
                             rec.id,
                             rec.primary_type,
-                            rec.plain_text_preview().map(|s| s.chars().take(60).collect::<String>())
+                            rec.plain_text_preview()
+                                .map(|s| s.chars().take(60).collect::<String>())
                         );
                     }
-                    EngineEvent::PeerConnected {
+                    Ok(EngineEvent::PeerConnected {
                         device_name, tier, ..
-                    } => {
+                    }) => {
                         info!("PEER CONNECTED {} via {:?}", device_name, tier);
                     }
-                    _ => {}
+                    Ok(EngineEvent::PeerDiscoveryChanged) => {
+                        info!("peer discovery snapshot changed");
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        info!(
+                            "engine event stream lagged by {skipped}; status reads the live snapshot"
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -495,11 +504,7 @@ async fn run_daemon(
     Ok(())
 }
 
-async fn handle_ipc_client(
-    stream: TcpStream,
-    engine: Arc<UniSyncEngine>,
-    expected_token: &str,
-) {
+async fn handle_ipc_client(stream: TcpStream, engine: Arc<UniSyncEngine>, expected_token: &str) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -549,47 +554,99 @@ async fn write_ipc_resp(
     w.write_all(json.as_bytes()).await
 }
 
+fn cli_member(member: &DeviceProfile) -> MemberView {
+    MemberView {
+        device_id: member.device_id.to_hex(),
+        device_name: member.device_name.clone(),
+        platform: member.platform.display_name().to_string(),
+        iroh_node_id: member.iroh_node_id.clone(),
+        endpoints: member
+            .endpoints
+            .iter()
+            .filter_map(|endpoint| format_socket(&endpoint.ip, endpoint.port))
+            .collect(),
+    }
+}
+
+async fn status_payload(engine: &Arc<UniSyncEngine>) -> serde_json::Value {
+    let snap = engine.circle_snapshot();
+    let prof = engine.local_profile();
+    let connected = engine
+        .connected_peers()
+        .await
+        .into_iter()
+        .map(|(id, tier)| (id.to_hex(), format!("{tier:?}")))
+        .collect::<Vec<_>>();
+    let discovered = engine
+        .discovered_peers()
+        .iter()
+        .map(|peer| {
+            let endpoints: Vec<String> = peer
+                .endpoints
+                .iter()
+                .filter_map(|endpoint| format_socket(&endpoint.ip, endpoint.port))
+                .collect();
+            DiscoveredView {
+                device_id: peer.device_id.to_hex(),
+                device_name: peer.device_name.clone(),
+                platform: peer.platform.display_name().to_string(),
+                addr: endpoints.first().cloned(),
+                iroh_node_id: peer.iroh_node_id.clone(),
+                has_direct_endpoint: !endpoints.is_empty(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let members = engine.active_members();
+    let mut diagnostics = HashMap::new();
+    for member in &members {
+        let diag = engine.peer_diagnostics(member.device_id);
+        diagnostics.insert(
+            member.device_id.to_hex(),
+            DiagnosticsView {
+                last_seen_ms: diag.last_seen_ms,
+                last_connected_ms: diag.last_connected_ms,
+                last_error: diag.last_error,
+                next_retry_ms: diag.next_retry_ms,
+            },
+        );
+    }
+    let presence = assemble_presence(
+        &engine.device_id().to_hex(),
+        &members.iter().map(cli_member).collect::<Vec<_>>(),
+        &connected,
+        &discovered,
+        &diagnostics,
+    );
+    let connected_peers: Vec<serde_json::Value> = presence
+        .peers
+        .iter()
+        .filter(|peer| peer.connected && !peer.is_self)
+        .map(|peer| {
+            serde_json::json!({
+                "device_id": peer.device_id,
+                "tier": peer.transport_tier,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "device_id": engine.device_id().to_hex(),
+        "device_name": prof.device_name,
+        "platform": prof.platform.display_name(),
+        "quic_addr": engine.local_quic_addr().to_string(),
+        "endpoints": prof.endpoints.iter().map(|endpoint| format!("{}:{} ({:?})", endpoint.ip, endpoint.port, endpoint.tier)).collect::<Vec<_>>(),
+        "iroh_node_id": engine.iroh_node_id(),
+        "circle_id": snap.as_ref().map(|circle| circle.latest_epoch.body.circle_id.to_hex()),
+        "circle_epoch": snap.as_ref().map(|circle| circle.latest_epoch.body.epoch).unwrap_or(0),
+        "members": presence.peers.clone(),
+        "peers": presence.peers,
+        "nearby_unpaired": presence.nearby_unpaired,
+        "connected_peers": connected_peers,
+    })
+}
+
 async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcResponse {
     match req {
-        IpcRequest::Status => {
-            let snap = engine.circle_snapshot();
-            let prof = engine.local_profile();
-            let members: Vec<serde_json::Value> = engine
-                .active_members()
-                .into_iter()
-                .map(|m| {
-                    serde_json::json!({
-                        "device_id": m.device_id.to_hex(),
-                        "device_name": m.device_name,
-                        "platform": m.platform.display_name(),
-                        "iroh_node_id": m.iroh_node_id,
-                    })
-                })
-                .collect();
-            let connected: Vec<serde_json::Value> = engine
-                .connected_peers()
-                .await
-                .into_iter()
-                .map(|(id, tier)| {
-                    serde_json::json!({
-                        "device_id": id.to_hex(),
-                        "tier": format!("{:?}", tier),
-                    })
-                })
-                .collect();
-            ok_json(serde_json::json!({
-                "device_id": engine.device_id().to_hex(),
-                "device_name": prof.device_name,
-                "platform": prof.platform.display_name(),
-                "quic_addr": engine.local_quic_addr().to_string(),
-                "endpoints": prof.endpoints.iter().map(|e| format!("{}:{} ({:?})", e.ip, e.port, e.tier)).collect::<Vec<_>>(),
-                "iroh_node_id": engine.iroh_node_id(),
-                "circle_id": snap.as_ref().map(|s| s.latest_epoch.body.circle_id.to_hex()),
-                "circle_epoch": snap.as_ref().map(|s| s.latest_epoch.body.epoch).unwrap_or(0),
-                "members": members,
-                "connected_peers": connected,
-            }))
-        }
+        IpcRequest::Status => ok_json(status_payload(&engine).await),
         IpcRequest::History {
             query,
             pinned_only,
@@ -742,24 +799,28 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
             },
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::PairShowPin { ttl } => match engine.start_pairing_acceptor(PairingMode::Pin6, ttl) {
-            Ok(o) => ok_json(serde_json::json!({
-                "pin6": o.pin6,
-                "expires_at_ms": o.expires_at_ms,
-                "quic_addr": engine.local_quic_addr().to_string(),
-                "iroh_node_id": engine.iroh_node_id(),
-                "endpoints": engine.local_profile().endpoints.iter().map(|e| format!("{}:{}", e.ip, e.port)).collect::<Vec<_>>(),
-            })),
-            Err(e) => err_resp(e.to_string()),
-        },
-        IpcRequest::PairShowQr { ttl } => match engine.start_pairing_acceptor(PairingMode::QrSecret, ttl) {
-            Ok(o) => ok_json(serde_json::json!({
-                "qr_uri": o.qr_uri,
-                "expires_at_ms": o.expires_at_ms,
-                "iroh_node_id": engine.iroh_node_id(),
-            })),
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::PairShowPin { ttl } => {
+            match engine.start_pairing_acceptor(PairingMode::Pin6, ttl) {
+                Ok(o) => ok_json(serde_json::json!({
+                    "pin6": o.pin6,
+                    "expires_at_ms": o.expires_at_ms,
+                    "quic_addr": engine.local_quic_addr().to_string(),
+                    "iroh_node_id": engine.iroh_node_id(),
+                    "endpoints": engine.local_profile().endpoints.iter().map(|e| format!("{}:{}", e.ip, e.port)).collect::<Vec<_>>(),
+                })),
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
+        IpcRequest::PairShowQr { ttl } => {
+            match engine.start_pairing_acceptor(PairingMode::QrSecret, ttl) {
+                Ok(o) => ok_json(serde_json::json!({
+                    "qr_uri": o.qr_uri,
+                    "expires_at_ms": o.expires_at_ms,
+                    "iroh_node_id": engine.iroh_node_id(),
+                })),
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
         IpcRequest::PairWithPin { addr, pin } => {
             let res = if let Ok(sock) = addr.parse::<SocketAddr>() {
                 engine.pair_with_pin(sock, &pin).await
@@ -821,6 +882,9 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
             let Some(peer_id) = target_id else {
                 return err_resp(format!("no circle peer matching '{peer}'"));
             };
+            if let Err(error) = engine.ensure_connected(peer_id).await {
+                return err_resp(error.to_string());
+            }
             match engine.send_files_to_peer(peer_id, paths, note).await {
                 Ok(snap) => ok_json(serde_json::to_value(&snap).unwrap_or_default()),
                 Err(e) => err_resp(e.to_string()),
@@ -879,10 +943,17 @@ fn err_resp(msg: impl Into<String>) -> IpcResponse {
 async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
     let ep_path = endpoint_file_path(data_dir);
     let raw = std::fs::read_to_string(&ep_path).map_err(|_| {
-        eprintln!(
-            "UniSync daemon is not running (missing {}). Start it with `unisync daemon`.",
-            ep_path.display()
-        );
+        if let Some(owner) = unisync_presence::read_live_owner(data_dir) {
+            eprintln!(
+                "UniSync data directory is owned by the {} process (pid {}). `unisync` commands use `unisync daemon`, which cannot start while that owner holds the directory.",
+                owner.role, owner.pid
+            );
+        } else {
+            eprintln!(
+                "UniSync daemon is not running (missing {}). Start it with `unisync daemon`.",
+                ep_path.display()
+            );
+        }
         3 // Exit code 3 = daemon not running
     })?;
     let ep: CliEndpointFile = serde_json::from_str(&raw).map_err(|e| {
@@ -1021,8 +1092,9 @@ async fn run_update_command(
         UpdateCmd::Check { feed_url } => {
             let current = env!("CARGO_PKG_VERSION");
             let target = UpdateTarget::current();
-            let res = check_sparkle_appcast(&feed_url, current, &target, pinned_sparkle_public_key())
-                .await?;
+            let res =
+                check_sparkle_appcast(&feed_url, current, &target, pinned_sparkle_public_key())
+                    .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         UpdateCmd::Install { feed_url, out_dir } => {
@@ -1038,7 +1110,10 @@ async fn run_update_command(
             let dir = out_dir.unwrap_or_else(|| data_dir.join("updates"));
             let dl = download_and_verify_update(&check, pub_key, &dir, |done, total| {
                 if total > 0 {
-                    eprint!("\rDownloading v{}: {} / {} bytes", check.latest_version, done, total);
+                    eprint!(
+                        "\rDownloading v{}: {} / {} bytes",
+                        check.latest_version, done, total
+                    );
                 }
             })
             .await?;
@@ -1069,9 +1144,7 @@ async fn run_update_command(
                 .or_else(|| std::env::var("SPARKLE_ED_PRIVATE_KEY").ok())
                 .ok_or("provide --private-key or set SPARKLE_ED_PRIVATE_KEY")?;
             let (sig, len, sha) = sign_update_file(&priv_b64, &file)?;
-            println!(
-                "sparkle:edSignature=\"{sig}\" length=\"{len}\" unisync:sha256=\"{sha}\""
-            );
+            println!("sparkle:edSignature=\"{sig}\" length=\"{len}\" unisync:sha256=\"{sha}\"");
         }
         UpdateCmd::GenerateAppcast {
             version,
@@ -1091,8 +1164,10 @@ async fn run_update_command(
             collect_release_files(&dist_dir, &mut files);
             files.sort();
 
-            let mut best_by_target: std::collections::BTreeMap<(&'static str, &'static str), (u8, PathBuf, &'static str, Option<&'static str>)> =
-                std::collections::BTreeMap::new();
+            let mut best_by_target: std::collections::BTreeMap<
+                (&'static str, &'static str),
+                (u8, PathBuf, &'static str, Option<&'static str>),
+            > = std::collections::BTreeMap::new();
             for path in files {
                 let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
@@ -1142,11 +1217,8 @@ async fn run_update_command(
                 });
             }
 
-            let xml = generate_sparkle_appcast_xml(
-                "UniSync Updates",
-                DEFAULT_SPARKLE_FEED_URL,
-                &items,
-            );
+            let xml =
+                generate_sparkle_appcast_xml("UniSync Updates", DEFAULT_SPARKLE_FEED_URL, &items);
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
@@ -1179,7 +1251,13 @@ fn collect_release_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn classify_release_asset(
     name: &str,
-) -> Option<(&'static str, &'static str, &'static str, Option<&'static str>, u8)> {
+) -> Option<(
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    u8,
+)> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".app.tar.gz")
         || (lower.contains("mac") && lower.ends_with(".zip"))
@@ -1199,7 +1277,13 @@ fn classify_release_asset(
         } else {
             10
         };
-        return Some(("macos", arch, "application/octet-stream", Some("13.0"), priority));
+        return Some((
+            "macos",
+            arch,
+            "application/octet-stream",
+            Some("13.0"),
+            priority,
+        ));
     }
     if lower.ends_with(".exe") || lower.ends_with(".msi") {
         let arch = if lower.contains("arm64") || lower.contains("aarch64") {
@@ -1228,7 +1312,13 @@ fn classify_release_asset(
         return Some(("linux", arch, "application/octet-stream", None, priority));
     }
     if lower.ends_with(".apk") {
-        return Some(("android", "arm64-v8a", "application/vnd.android.package-archive", None, 20));
+        return Some((
+            "android",
+            "arm64-v8a",
+            "application/vnd.android.package-archive",
+            None,
+            20,
+        ));
     }
     if lower.contains("extension") && lower.ends_with(".zip") {
         return Some(("browser", "universal", "application/zip", None, 20));

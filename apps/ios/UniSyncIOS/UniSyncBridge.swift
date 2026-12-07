@@ -12,6 +12,7 @@ import UniSyncFFI
 @_silgen_name("unisync_ffi_start_engine") private func c_start(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_stop_engine") private func c_stop() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_get_status") private func c_status() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_refresh_connectivity") private func c_refresh_connectivity() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_search_items") private func c_search(_ query: UnsafePointer<CChar>?, _ pinned: Bool, _ limit: UInt32) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_capture_text") private func c_capture(_ text: UnsafePointer<CChar>, _ html: UnsafePointer<CChar>?, _ app: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_pair_with_qr") private func c_pair(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
@@ -56,6 +57,14 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func stop() -> String {
         #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
         return take(c_stop())
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func refreshConnectivity() -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return take(c_refresh_connectivity())
         #else
         return unavailable
         #endif

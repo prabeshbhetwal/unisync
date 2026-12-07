@@ -14,22 +14,24 @@ use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::raw::c_char;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 use unisync_core::{
     check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key, ClipboardProbe,
     EngineConfig, EngineEvent, SearchFilter, TransferSnapshot, UniSyncEngine, UpdateTarget,
     DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
 };
+use unisync_presence::{
+    assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
+};
 use unisync_protocol::{
-    DeviceId, PairingMode, PasteRecord, PasteType, PlatformKind, TransportTier,
+    DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, PlatformKind,
 };
 use uuid::Uuid;
 
 struct MobileRuntime {
     rt: Runtime,
     engine: Arc<UniSyncEngine>,
-    connected_tiers: Arc<RwLock<HashMap<DeviceId, TransportTier>>>,
 }
 
 static RUNTIME_SLOT: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
@@ -73,10 +75,7 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         .map(|m| m.device_name)
         .unwrap_or_else(|| rec.origin_device_id.to_hex()[..8].to_string());
 
-    let blob_ref = rec
-        .representations
-        .iter()
-        .find_map(|r| r.blob_ref.as_ref());
+    let blob_ref = rec.representations.iter().find_map(|r| r.blob_ref.as_ref());
 
     serde_json::json!({
         "id": rec.id.to_string(),
@@ -123,6 +122,69 @@ fn transfer_to_json(t: &TransferSnapshot) -> serde_json::Value {
     })
 }
 
+fn ffi_member(member: &DeviceProfile) -> MemberView {
+    MemberView {
+        device_id: member.device_id.to_hex(),
+        device_name: member.device_name.clone(),
+        platform: member.platform.display_name().to_string(),
+        iroh_node_id: member.iroh_node_id.clone(),
+        endpoints: member
+            .endpoints
+            .iter()
+            .filter_map(|endpoint| format_socket(&endpoint.ip, endpoint.port))
+            .collect(),
+    }
+}
+
+async fn ffi_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::PresenceSnapshot {
+    let connected = engine
+        .connected_peers()
+        .await
+        .into_iter()
+        .map(|(id, tier)| (id.to_hex(), format!("{tier:?}")))
+        .collect::<Vec<_>>();
+    let discovered = engine
+        .discovered_peers()
+        .iter()
+        .map(|peer| {
+            let endpoints: Vec<String> = peer
+                .endpoints
+                .iter()
+                .filter_map(|endpoint| format_socket(&endpoint.ip, endpoint.port))
+                .collect();
+            DiscoveredView {
+                device_id: peer.device_id.to_hex(),
+                device_name: peer.device_name.clone(),
+                platform: peer.platform.display_name().to_string(),
+                addr: endpoints.first().cloned(),
+                iroh_node_id: peer.iroh_node_id.clone(),
+                has_direct_endpoint: !endpoints.is_empty(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let members = engine.active_members();
+    let mut diagnostics = HashMap::new();
+    for member in &members {
+        let diag = engine.peer_diagnostics(member.device_id);
+        diagnostics.insert(
+            member.device_id.to_hex(),
+            DiagnosticsView {
+                last_seen_ms: diag.last_seen_ms,
+                last_connected_ms: diag.last_connected_ms,
+                last_error: diag.last_error,
+                next_retry_ms: diag.next_retry_ms,
+            },
+        );
+    }
+    assemble_presence(
+        &engine.device_id().to_hex(),
+        &members.iter().map(ffi_member).collect::<Vec<_>>(),
+        &connected,
+        &discovered,
+        &diagnostics,
+    )
+}
+
 /// Core shared command dispatcher used by BOTH Android JNI and iOS C-ABI.
 pub mod core_bridge {
     use super::*;
@@ -156,8 +218,6 @@ pub mod core_bridge {
             Err(e) => return err_str(format!("engine start failed: {e}")),
         };
 
-        let connected_tiers = Arc::new(RwLock::new(HashMap::new()));
-        let tiers_clone = connected_tiers.clone();
         let eng_clone = engine.clone();
         let mut rx = engine.subscribe();
 
@@ -172,16 +232,7 @@ pub mod core_bridge {
                             cb();
                         }
                     }
-                    Ok(EngineEvent::PeerConnected {
-                        device_id, tier, ..
-                    }) => {
-                        tiers_clone.write().expect("tiers").insert(device_id, tier);
-                        if let Some(cb) = &on_state_change {
-                            cb();
-                        }
-                    }
-                    Ok(EngineEvent::PeerDisconnected { device_id }) => {
-                        tiers_clone.write().expect("tiers").remove(&device_id);
+                    Ok(EngineEvent::PeerDiscoveryChanged) => {
                         if let Some(cb) = &on_state_change {
                             cb();
                         }
@@ -192,7 +243,11 @@ pub mod core_bridge {
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(cb) = &on_state_change {
+                            cb();
+                        }
+                    }
                 }
             }
         });
@@ -204,11 +259,7 @@ pub mod core_bridge {
             "app_version": env!("CARGO_PKG_VERSION"),
         });
 
-        *guard = Some(MobileRuntime {
-            rt,
-            engine,
-            connected_tiers,
-        });
+        *guard = Some(MobileRuntime { rt, engine });
         ok_str(info)
     }
 
@@ -226,28 +277,11 @@ pub mod core_bridge {
         let Some(mr) = guard.as_ref() else {
             return err_str("engine not started");
         };
-        let tiers = mr.connected_tiers.read().expect("tiers").clone();
         let self_id = mr.engine.device_id();
         let snap = mr.engine.circle_snapshot();
         let prof = mr.engine.local_profile();
-
-        let peers: Vec<serde_json::Value> = mr
-            .engine
-            .active_members()
-            .into_iter()
-            .map(|m| {
-                let is_self = m.device_id == self_id;
-                let tier = tiers.get(&m.device_id).copied();
-                serde_json::json!({
-                    "device_id": m.device_id.to_hex(),
-                    "device_name": m.device_name,
-                    "platform": m.platform.display_name(),
-                    "is_self": is_self,
-                    "connected": is_self || tier.is_some(),
-                    "transport_tier": tier.map(|t| format!("{t:?}")),
-                })
-            })
-            .collect();
+        let presence = mr.rt.block_on(ffi_presence(&mr.engine));
+        let peers = serde_json::to_value(&presence.peers).unwrap_or_else(|_| serde_json::json!([]));
 
         ok_str(serde_json::json!({
             "device_id": self_id.to_hex(),
@@ -260,6 +294,17 @@ pub mod core_bridge {
             "iroh_node_id": mr.engine.iroh_node_id(),
             "peers": peers,
         }))
+    }
+
+    /// Wakes the engine supervisor after the app returns to the foreground.
+    /// Sleep gaps on macOS and Windows are handled inside the engine.
+    pub fn refresh_connectivity() -> String {
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        mr.engine.refresh_connectivity();
+        ok_str(serde_json::json!({ "refreshed": true }))
     }
 
     pub fn search_items(query: Option<String>, pinned_only: bool, limit: u32) -> String {
@@ -403,10 +448,10 @@ pub mod core_bridge {
         };
         let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
         let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.send_files_to_peer(peer_id, pbs, note).await })
-        {
+        match mr.rt.block_on(async move {
+            eng.ensure_connected(peer_id).await?;
+            eng.send_files_to_peer(peer_id, pbs, note).await
+        }) {
             Ok(snap) => ok_str(transfer_to_json(&snap)),
             Err(e) => err_str(e.to_string()),
         }
@@ -617,7 +662,10 @@ pub mod core_bridge {
             return err_str("engine not started");
         };
         let eng = mr.engine.clone();
-        match mr.rt.block_on(async move { eng.pair_with_qr_uri(&uri).await }) {
+        match mr
+            .rt
+            .block_on(async move { eng.pair_with_qr_uri(&uri).await })
+        {
             Ok(peer) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
                 "peer_id": peer.device_id.to_hex(),
@@ -763,12 +811,21 @@ pub extern "C" fn unisync_ffi_get_status() -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn unisync_ffi_refresh_connectivity() -> *mut c_char {
+    into_c_string(core_bridge::refresh_connectivity())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_search_items(
     query: *const c_char,
     pinned_only: bool,
     limit: u32,
 ) -> *mut c_char {
-    into_c_string(core_bridge::search_items(from_c_str(query), pinned_only, limit))
+    into_c_string(core_bridge::search_items(
+        from_c_str(query),
+        pinned_only,
+        limit,
+    ))
 }
 
 #[no_mangle]
@@ -797,7 +854,9 @@ pub unsafe extern "C" fn unisync_ffi_capture_text(
 
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_pair_with_qr(uri: *const c_char) -> *mut c_char {
-    into_c_string(core_bridge::pair_with_qr(from_c_str(uri).unwrap_or_default()))
+    into_c_string(core_bridge::pair_with_qr(
+        from_c_str(uri).unwrap_or_default(),
+    ))
 }
 
 #[no_mangle]
@@ -991,6 +1050,14 @@ mod android_jni {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRefreshConnectivity(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        ret_str(&env, core_bridge::refresh_connectivity())
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSearchItems(
         mut env: JNIEnv,
         _class: JClass,
@@ -1017,7 +1084,10 @@ mod android_jni {
         let t = get_str(&mut env, text);
         let h = get_opt_str(&mut env, html);
         let src = get_opt_str(&mut env, source_app);
-        ret_str(&env, core_bridge::capture_text(t, h, src, is_sensitive != 0))
+        ret_str(
+            &env,
+            core_bridge::capture_text(t, h, src, is_sensitive != 0),
+        )
     }
 
     #[no_mangle]

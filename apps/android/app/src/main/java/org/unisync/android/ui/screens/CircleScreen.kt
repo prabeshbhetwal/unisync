@@ -49,6 +49,7 @@ import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.copyPlainText
+import org.unisync.android.ui.state.lookupLine
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.state.tier
 import org.unisync.android.ui.theme.UniSyncCaption
@@ -209,10 +210,23 @@ private fun DeviceRow(peer: PeerInfo, actions: ClipActions) {
                 if (peer.isSelf) UniSyncPill("This device", style = PillStyle.ACCENT)
             }
             Text(
-                text = platformLabel(peer.platform) + if (peer.isSelf) " · this phone" else if (peer.connected) " · connected" else " · not connected",
+                text = platformLabel(peer.platform) + when {
+                    peer.isSelf -> " · this phone"
+                    peer.connected -> " · connected"
+                    peer.seenOnLan -> " · seen on LAN"
+                    else -> " · not connected"
+                },
                 style = UniSyncCaption,
                 color = c.text.tertiary
             )
+            if (!peer.isSelf) {
+                Text(
+                    text = peer.lookupLine(),
+                    style = UniSyncCaption,
+                    color = c.text.tertiary,
+                    maxLines = 3
+                )
+            }
         }
         if (!peer.isSelf) {
             TransportBadge(peer.tier())

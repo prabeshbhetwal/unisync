@@ -30,7 +30,16 @@ data class PeerInfo(
     val platform: String,
     val isSelf: Boolean,
     val connected: Boolean,
-    val transportTier: String?
+    val transportTier: String?,
+    val seenOnLan: Boolean = false,
+    val lastSeenMs: Long? = null,
+    val lastConnectedMs: Long? = null,
+    val lastError: String? = null,
+    val nextRetryMs: Long? = null,
+    val directLookupReady: Boolean = false,
+    val directCloseReason: String? = null,
+    val irohLookupReady: Boolean = false,
+    val irohCloseReason: String? = null
 )
 
 data class EngineStatus(
@@ -113,6 +122,7 @@ object UniSyncBridge {
 
     private external fun nativeStop(): String
     private external fun nativeGetStatus(): String
+    private external fun nativeRefreshConnectivity(): String
     private external fun nativeSearchItems(query: String, pinnedOnly: Boolean, limit: Int): String
     private external fun nativeCaptureText(
         text: String,
@@ -163,6 +173,11 @@ object UniSyncBridge {
         nativeStop()
     }
 
+    fun refreshConnectivity() {
+        if (!libraryLoaded) return
+        nativeRefreshConnectivity()
+    }
+
     fun getStatus(): EngineStatus? {
         if (!libraryLoaded) return null
         val resp = JSONObject(nativeGetStatus())
@@ -177,7 +192,16 @@ object UniSyncBridge {
                 platform = p.optString("platform"),
                 isSelf = p.optBoolean("is_self"),
                 connected = p.optBoolean("connected"),
-                transportTier = p.optString("transport_tier").takeIf { it.isNotEmpty() && it != "null" }
+                transportTier = p.optString("transport_tier").takeIf { it.isNotEmpty() && it != "null" },
+                seenOnLan = p.optBoolean("seen_on_lan"),
+                lastSeenMs = p.takeLong("last_seen_ms"),
+                lastConnectedMs = p.takeLong("last_connected_ms"),
+                lastError = p.optString("last_error").takeIf { it.isNotEmpty() && it != "null" },
+                nextRetryMs = p.takeLong("next_retry_ms"),
+                directLookupReady = p.optBoolean("direct_lookup_ready"),
+                directCloseReason = p.optString("direct_close_reason").takeIf { it.isNotEmpty() && it != "null" },
+                irohLookupReady = p.optBoolean("iroh_lookup_ready"),
+                irohCloseReason = p.optString("iroh_close_reason").takeIf { it.isNotEmpty() && it != "null" }
             )
         }
         return EngineStatus(
@@ -364,6 +388,9 @@ object UniSyncBridge {
         ensureLoaded()
         return JSONObject(nativeConfigureRelay(url ?: "", token ?: ""))
     }
+
+    private fun JSONObject.takeLong(key: String): Long? =
+        if (has(key) && !isNull(key)) optLong(key) else null
 
     private fun parsePasteItem(o: JSONObject): PasteItem {
         val tagsArr = o.optJSONArray("tags") ?: JSONArray()

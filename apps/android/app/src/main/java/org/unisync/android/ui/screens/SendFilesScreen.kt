@@ -85,11 +85,13 @@ fun SendFilesScreen(
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val onlinePeers = remember(status) {
-        status?.peers?.filter { !it.isSelf && it.connected }.orEmpty()
+    val recipients = remember(status) {
+        status?.peers?.filter { !it.isSelf }.orEmpty()
     }
-    var selectedPeerId by remember(onlinePeers) {
-        mutableStateOf(onlinePeers.firstOrNull()?.deviceId)
+    var selectedPeerId by remember(recipients) {
+        mutableStateOf(
+            recipients.firstOrNull { it.connected }?.deviceId ?: recipients.firstOrNull()?.deviceId
+        )
     }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
     var note by remember { mutableStateOf("") }
@@ -171,16 +173,21 @@ fun SendFilesScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = c.text.secondary
                     )
-                    if (onlinePeers.isEmpty()) {
+                    if (recipients.isEmpty()) {
                         Text(
-                            "No other Circle devices are currently online. Open UniSync on a paired Mac, Windows, or Linux device to send files.",
+                            "No other devices are paired. Pair one in Circle before sending files.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.text.tertiary
                         )
                     } else {
                         Text("Recipient", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
-                        onlinePeers.forEach { peer ->
+                        recipients.forEach { peer ->
                             val selected = peer.deviceId == selectedPeerId
+                            val state = when {
+                                peer.connected -> peer.transportTier ?: "Direct"
+                                peer.seenOnLan -> "Seen on LAN"
+                                else -> "Offline"
+                            }
                             OutlinedButton(
                                 onClick = { selectedPeerId = peer.deviceId },
                                 modifier = Modifier.fillMaxWidth()
@@ -195,11 +202,18 @@ fun SendFilesScreen(
                                         color = if (selected) c.accent.fg else c.text.primary
                                     )
                                     UniSyncPill(
-                                        text = if (selected) "Selected · ${peer.transportTier ?: "Direct"}" else (peer.transportTier ?: "Online"),
+                                        text = if (selected) "Selected · $state" else state,
                                         uppercase = false
                                     )
                                 }
                             }
+                        }
+                        if (recipients.any { !it.connected }) {
+                            Text(
+                                "Sending to an offline device reconnects over LAN and iroh first.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.text.tertiary
+                            )
                         }
                         OutlinedTextField(
                             value = note,
@@ -218,7 +232,14 @@ fun SendFilesScreen(
                                 .fillMaxWidth()
                                 .height(48.dp)
                         ) {
-                            Text(if (sending) "Preparing stream…" else "Pick & Send Files (Any Size)")
+                            Text(
+                                when {
+                                    sending -> "Preparing stream…"
+                                    recipients.any { it.deviceId == selectedPeerId && !it.connected } ->
+                                        "Reconnect and send"
+                                    else -> "Pick & Send Files (Any Size)"
+                                }
+                            )
                         }
                     }
                 }

@@ -179,11 +179,24 @@ function fileName(item: PasteItemDto) {
   return item.file_name || item.file_entries[0]?.relative_path || "File";
 }
 
+export function presenceDetail(peer: PeerDto) {
+  if (peer.is_self) return "";
+  const direct = "Direct lookup " + (peer.direct_lookup_ready ? "ready" : "not ready") +
+    (peer.direct_close_reason ? " · " + peer.direct_close_reason : "");
+  const iroh = "iroh lookup " + (peer.iroh_lookup_ready ? "ready" : "not ready") +
+    (peer.iroh_close_reason ? " · " + peer.iroh_close_reason : "");
+  const retry = peer.next_retry_ms ? " · retry " + new Date(peer.next_retry_ms).toLocaleTimeString() : "";
+  return direct + " · " + iroh + retry;
+}
+
 export function Transport({ peer }: { peer?: PeerDto }) {
+  if (peer && !peer.is_self && !peer.connected && peer.seen_on_lan) {
+    return <span className="pill tier tier-lan" title={presenceDetail(peer)}><span className="status-dot" />Seen on LAN</span>;
+  }
   const tier = peer?.transport_tier;
   const label = tier === "Lan" ? "LAN" : tier === "MeshVpn" ? "Tailscale" :
     tier === "P2pIroh" ? "P2P" : tier === "OfflineRelay" ? "Relay" : "Offline";
-  return <span className={"pill tier tier-" + label.toLowerCase()}><span className="status-dot" />{label}</span>;
+  return <span className={"pill tier tier-" + label.toLowerCase()} title={peer && !peer.is_self ? presenceDetail(peer) : undefined}><span className="status-dot" />{label}</span>;
 }
 
 type Notify = (title: string, body?: string) => void;

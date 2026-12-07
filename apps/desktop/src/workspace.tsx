@@ -9,7 +9,7 @@ import QRCode from "qrcode";
 import { api } from "./api";
 import { AppearanceControls } from "./appearance";
 import { Brand } from "./brand";
-import { copyValue, formatSize, Transport } from "./clips";
+import { copyValue, formatSize, presenceDetail, Transport } from "./clips";
 import type {
   Appearance, DiscoveredPeerDto, FileTransferDto, PairingOfferDto, PeerDto, PluginDto,
   StatusDto, UpdateCheckDto, UpdateProgressDto,
@@ -150,9 +150,10 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
     <Section title="Your devices" icon={<UsersRound size={17} />}>
       <div className="setting-row"><small className="mono">Circle {status.circle_id.slice(0, 12) || "—"}</small>
         <small>{connected} online · {peers.length} devices</small></div>
+      {peers.length === 1 && peers[0]?.is_self && <p>Only this device is paired. Nearby devices you have not paired stay in the list below, and that list is empty when none are on the network.</p>}
       {peers.map(peer => <div className="device-row" key={peer.device_id}>
         <div className="device-icon"><Laptop size={18} /></div>
-        <div className="grow overflow"><strong>{peer.device_name}</strong><small>{peer.platform}{peer.is_self && " · This device"}</small></div>
+        <div className="grow overflow"><strong>{peer.device_name}</strong><small>{peer.platform}{peer.is_self && " · This device"}{!peer.is_self && presenceDetail(peer) ? " · " + presenceDetail(peer) : ""}</small></div>
         {peer.is_self ? <span className="pill cached"><Check size={12} />This device</span> : <Transport peer={peer} />}
         {peer.iroh_node_id && <button className="icon-button" aria-label={"Copy iroh Node ID for " + peer.device_name} title="Copy iroh Node ID"
           onClick={() => copyValue(peer.iroh_node_id!, notify, "Node ID copied")}><Copy size={15} /></button>}
@@ -259,7 +260,7 @@ export function SendFilesPage({
   run: Run;
   notify: Notify;
 }) {
-  const onlinePeers = status.peers.filter(p => !p.is_self && p.connected);
+  const recipients = status.peers.filter(p => !p.is_self);
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
   const [stagedPaths, setStagedPaths] = useState<string[]>([]);
   const [note, setNote] = useState("");
@@ -267,9 +268,10 @@ export function SendFilesPage({
 
   useEffect(() => {
     setSelectedPeers(prev => {
-      const valid = prev.filter(id => onlinePeers.some(p => p.device_id === id));
+      const valid = prev.filter(id => recipients.some(p => p.device_id === id));
       if (valid.length > 0) return valid;
-      return onlinePeers.length === 1 ? [onlinePeers[0].device_id] : [];
+      const preferred = recipients.find(peer => peer.connected) ?? recipients[0];
+      return preferred ? [preferred.device_id] : [];
     });
   }, [status.peers]);
 
@@ -304,7 +306,7 @@ export function SendFilesPage({
 
   async function sendNow() {
     if (!selectedPeers.length) {
-      notify("Choose at least one online device");
+      notify("Choose at least one paired device");
       return;
     }
     if (!stagedPaths.length) {
@@ -345,33 +347,36 @@ export function SendFilesPage({
       <span className="pill accent-pill"><ShieldCheck size={14} />Direct E2EE · No Size Limit</span>
     </div>
 
-    <Section title="1. Choose connected recipients" icon={<UsersRound size={17} />}>
-      {onlinePeers.length === 0 ? (
-        <p className="muted">No other Circle devices are currently online. Open UniSync on another paired device on LAN, Tailscale, or P2P iroh to send any size file.</p>
+    <Section title="1. Choose recipients" icon={<UsersRound size={17} />}>
+      {recipients.length === 0 ? (
+        <p className="muted">No other devices are paired. Pair one in Device Circle before sending files.</p>
       ) : (
         <div className="pills wrap-row">
-          {onlinePeers.map(peer => {
+          {recipients.map(peer => {
             const active = selectedPeers.includes(peer.device_id);
+            const state = peer.connected ? (peer.transport_tier ?? "Direct") : peer.seen_on_lan ? "Seen on LAN" : "Offline";
             return <button
               key={peer.device_id}
               className={"button " + (active ? "primary" : "secondary")}
               aria-pressed={active}
+              title={presenceDetail(peer)}
               onClick={() => setSelectedPeers(prev => active ? prev.filter(id => id !== peer.device_id) : [...prev, peer.device_id])}
             >
               <Laptop size={14} />{peer.device_name}
-              <small>({peer.transport_tier ?? "Direct"})</small>
+              <small>({state})</small>
             </button>;
           })}
-          {onlinePeers.length > 1 && (
+          {recipients.length > 1 && (
             <button
               className="button ghost"
-              onClick={() => setSelectedPeers(selectedPeers.length === onlinePeers.length ? [] : onlinePeers.map(p => p.device_id))}
+              onClick={() => setSelectedPeers(selectedPeers.length === recipients.length ? [] : recipients.map(p => p.device_id))}
             >
-              {selectedPeers.length === onlinePeers.length ? "Clear all" : "Select all online"}
+              {selectedPeers.length === recipients.length ? "Clear all" : "Select all paired"}
             </button>
           )}
         </div>
       )}
+      {recipients.some(peer => !peer.connected) && <p className="muted">Sending to an offline device reconnects over LAN and iroh first.</p>}
     </Section>
 
     <Section title="2. Drop or pick any files & folders" icon={<FileUp size={17} />}>
@@ -397,7 +402,7 @@ export function SendFilesPage({
       <div className="setting-row">
         <small>Streams directly in 256 KiB chunks (&lt; 1 MiB RAM) with live BLAKE3 integrity verification.</small>
         <button className="button primary" disabled={sending || !selectedPeers.length || !stagedPaths.length} onClick={() => void sendNow()}>
-          <Send size={15} />{sending ? "Starting…" : "Send Now"}
+          <Send size={15} />{sending ? "Starting…" : selectedPeers.some(id => recipients.some(peer => peer.device_id === id && !peer.connected)) ? "Reconnect and send" : "Send Now"}
         </button>
       </div>
     </Section>
@@ -616,7 +621,9 @@ export function Settings({
       <details><summary>Transport diagnostics</summary><p className="mono break-word">{status.quic_addr}</p>
         {status.iroh_node_id && <button className="button secondary" onClick={() => copyValue(status.iroh_node_id!, notify, "Node ID copied")}><Copy size={14} />Copy iroh Node ID</button>}
         <div className="stack">{status.peers.filter(peer => !peer.is_self).map(peer =>
-          <div className="setting-row" key={peer.device_id}><span>{peer.device_name}</span><Transport peer={peer} /></div>)}</div>
+          <div className="setting-row" key={peer.device_id}><span>{peer.device_name}<small>{presenceDetail(peer)}</small></span><Transport peer={peer} /></div>)}
+          {status.peers.filter(peer => !peer.is_self).length === 0 && <p>No paired devices. This list stays empty until you pair one.</p>}
+        </div>
       </details>
     </Section>
 

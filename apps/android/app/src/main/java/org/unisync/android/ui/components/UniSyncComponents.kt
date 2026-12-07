@@ -145,6 +145,7 @@ fun transportColor(tier: TransportTier): Color {
         TransportTier.MESH -> t.meshVpn
         TransportTier.P2P -> t.p2p
         TransportTier.RELAY -> t.relay
+        TransportTier.SEEN_LAN -> t.lan
         TransportTier.OFFLINE -> t.offline
     }
 }

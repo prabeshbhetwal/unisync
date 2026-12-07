@@ -7,8 +7,12 @@ struct SendFilesView: View {
     @State private var note = ""
     @State private var pickingFiles = false
 
-    private var onlinePeers: [CirclePeer] {
-        store.circle.peers.filter(\.online)
+    private var recipients: [CirclePeer] {
+        store.circle.peers
+    }
+
+    private var selectedNeedsReconnect: Bool {
+        recipients.first { $0.deviceId == selectedPeerId }?.online == false
     }
 
     var body: some View {
@@ -18,23 +22,28 @@ struct SendFilesView: View {
                     Text("Send any size file directly to connected Circle devices with streaming BLAKE3 verification.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    if onlinePeers.isEmpty {
-                        Text("No other Circle devices are currently online. Open UniSync on a paired Mac, Windows, Linux, or Android device.")
+                    if recipients.isEmpty {
+                        Text("No other devices are paired. Pair one in Circle before sending files.")
                             .foregroundStyle(.secondary)
                     } else {
                         Picker("Recipient", selection: Binding(
-                            get: { selectedPeerId ?? onlinePeers.first?.deviceId ?? "" },
+                            get: { selectedPeerId ?? recipients.first { $0.online }?.deviceId ?? recipients.first?.deviceId ?? "" },
                             set: { selectedPeerId = $0 }
                         )) {
-                            ForEach(onlinePeers) { peer in
-                                Text("\(peer.name) (\(peer.platform))").tag(peer.deviceId)
+                            ForEach(recipients) { peer in
+                                Text("\(peer.name) (\(peer.badgeTier.title))").tag(peer.deviceId)
                             }
+                        }
+                        if recipients.contains(where: { !$0.online }) {
+                            Text("Sending to an offline device reconnects over LAN and iroh first.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                         TextField("Optional note", text: $note)
                         Button {
                             pickingFiles = true
                         } label: {
-                            Label("Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
+                            Label(selectedNeedsReconnect ? "Reconnect and send" : "Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
                         }
                         .disabled(!store.nativeReady)
                     }

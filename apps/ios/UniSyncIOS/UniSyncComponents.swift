@@ -38,7 +38,7 @@ struct E2EEStatusChip: View {
 struct TransportTierBadge: View {
     let tier: TransportTier
     @Environment(\.colorScheme) private var scheme
-    var body: some View { Label(tier.title, systemImage: "circle.fill").font(.caption2.weight(.semibold)).foregroundStyle(UniSyncTokens.color("transport.\(tier.rawValue)", scheme)).padding(6).background(UniSyncTokens.color("surface.overlay", scheme), in: Capsule()) }
+    var body: some View { Label(tier.title, systemImage: "circle.fill").font(.caption2.weight(.semibold)).foregroundStyle(UniSyncTokens.color("transport.\(tier.colorToken)", scheme)).padding(6).background(UniSyncTokens.color("surface.overlay", scheme), in: Capsule()) }
 }
 struct ContentTypeBadge: View {
     let type: PasteContentType

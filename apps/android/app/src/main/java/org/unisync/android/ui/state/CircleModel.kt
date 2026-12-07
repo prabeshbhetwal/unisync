@@ -10,6 +10,7 @@ enum class TransportTier(val label: String) {
     MESH("Tailscale"),
     P2P("P2P"),
     RELAY("Relay"),
+    SEEN_LAN("Seen on LAN"),
     OFFLINE("Offline");
 
     companion object {
@@ -29,8 +30,20 @@ enum class TransportTier(val label: String) {
     }
 }
 
-fun PeerInfo.tier(): TransportTier =
-    if (connected) TransportTier.fromWire(transportTier) else TransportTier.OFFLINE
+fun PeerInfo.tier(): TransportTier = when {
+    isSelf || connected -> TransportTier.fromWire(transportTier)
+    seenOnLan -> TransportTier.SEEN_LAN
+    else -> TransportTier.OFFLINE
+}
+
+fun PeerInfo.lookupLine(): String {
+    if (isSelf) return ""
+    val direct = "Direct " + (if (directLookupReady) "ready" else "not ready") +
+        (directCloseReason?.let { " · $it" } ?: "")
+    val iroh = "iroh " + (if (irohLookupReady) "ready" else "not ready") +
+        (irohCloseReason?.let { " · $it" } ?: "")
+    return "$direct · $iroh"
+}
 
 enum class E2eeState { LOCAL_ONLY, ONLINE, SYNCING, IDLE, VIA_RELAY }
 
@@ -55,8 +68,10 @@ fun buildE2eeChip(
         )
     }
     val online = others.filter { it.connected }
+    val seen = others.count { it.seenOnLan && !it.connected }
     val detail = online.joinToString(", ") { "${it.deviceName} (${it.tier().label})" }
     val summary = "End-to-end encrypted. ${online.size} of ${others.size} devices online" +
+        (if (seen > 0) " · $seen seen on LAN" else "") +
         if (detail.isEmpty()) "." else ": $detail."
     return when {
         syncing -> E2eeChipModel(E2eeState.SYNCING, "E2EE · syncing", summary)
