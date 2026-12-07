@@ -119,6 +119,11 @@ export default function App() {
   const [editDraft, setEditDraft] = useState("");
   const [tagDraft, setTagDraft] = useState("");
 
+  // First-Run Setup drafts
+  const [setupDeviceName, setSetupDeviceName] = useState("");
+  const [setupCapture, setSetupCapture] = useState(true);
+  const [setupAutostart, setSetupAutostart] = useState(false);
+
   // Settings drafts
   const [relayUrlDraft, setRelayUrlDraft] = useState("");
   const [relayTokenDraft, setRelayTokenDraft] = useState("");
@@ -149,6 +154,7 @@ export default function App() {
       setItems(list);
       setDiscovered(disc);
       setRelayUrlDraft((prev) => (prev ? prev : st.relay_url ?? ""));
+      setSetupDeviceName((prev) => (prev ? prev : st.device_name));
       setSelectedIndex((idx) => Math.min(idx, Math.max(0, list.length - 1)));
     } catch (err) {
       console.error("refresh error:", err);
@@ -285,6 +291,121 @@ export default function App() {
     );
   };
 
+  // First-Run Onboarding Screen (pauses clipboard capture until user explicitly finishes setup)
+  if (status && !status.setup_completed) {
+    const finishSetup = async (openPairing: boolean) => {
+      try {
+        await api.completeSetup(
+          setupDeviceName.trim() || status.device_name,
+          setupCapture,
+          setupAutostart,
+        );
+        if (openPairing) {
+          setTab("devices");
+        }
+        await refresh();
+        showToast(
+          openPairing
+            ? "Setup complete — pair your other devices below"
+            : "UniSync is ready (Local only until you pair a device)",
+        );
+      } catch (e) {
+        showToast(`Setup failed: ${String(e)}`);
+      }
+    };
+
+    return (
+      <div className="h-screen w-screen flex flex-col items-center justify-center bg-zinc-950 text-zinc-100 p-6 overflow-y-auto">
+        <div className="w-full max-w-lg rounded-2xl bg-zinc-900/85 border border-zinc-800 p-6 space-y-5 shadow-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-indigo-500 to-cyan-400 flex items-center justify-center shadow-md shrink-0">
+              <ShieldCheck className="w-6 h-6 text-zinc-950" />
+            </div>
+            <div>
+              <h1 className="text-lg font-semibold tracking-tight">Welcome to UniSync</h1>
+              <p className="text-xs text-zinc-400">
+                100% free, open-source, end-to-end encrypted universal clipboard
+              </p>
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-zinc-950/90 border border-zinc-800/90 space-y-2 text-xs text-zinc-300">
+            <div className="flex items-center gap-2 text-emerald-300 font-medium">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              Private by default — nothing leaves this device until you pair
+            </div>
+            <ul className="space-y-1 text-[11px] text-zinc-400 list-disc pl-4">
+              <li>Local history is encrypted at rest with SQLCipher + OS Keychain/DPAPI.</li>
+              <li>Password managers & sensitive clipboard entries are automatically skipped.</li>
+              <li>Unpaired devices on your network can never read or connect to your clipboard.</li>
+            </ul>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                This device&apos;s name
+              </label>
+              <input
+                value={setupDeviceName}
+                onChange={(e) => setSetupDeviceName(e.target.value)}
+                placeholder="e.g. PraBookPro or PrabeshPC"
+                className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800/80 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-zinc-200">
+                  Enable automatic local clipboard capture
+                </div>
+                <div className="text-[11px] text-zinc-400 mt-0.5">
+                  Saves copied text, links, images, and files to your encrypted local history
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={setupCapture}
+                onChange={(e) => setSetupCapture(e.target.checked)}
+                className="accent-indigo-500 mt-0.5"
+              />
+            </label>
+
+            <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800/80 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-zinc-200">Launch UniSync at login</div>
+                <div className="text-[11px] text-zinc-400 mt-0.5">
+                  Starts quietly in the System Tray / Menu Bar (toggle anytime in Settings)
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={setupAutostart}
+                onChange={(e) => setSetupAutostart(e.target.checked)}
+                className="accent-indigo-500 mt-0.5"
+              />
+            </label>
+          </div>
+
+          <div className="flex items-center gap-2.5 pt-1">
+            <button
+              onClick={() => finishSetup(false)}
+              className="flex-1 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-medium transition"
+            >
+              Start Locally Only
+            </button>
+            <button
+              onClick={() => finishSetup(true)}
+              className="flex-1 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-medium transition"
+            >
+              Start &amp; Pair a Device
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="h-screen w-screen flex flex-col bg-zinc-950 overflow-hidden text-zinc-100 relative">
       {/* Header / Top Bar */}
@@ -294,15 +415,31 @@ export default function App() {
             <ShieldCheck className="w-4 h-4 text-zinc-950" />
           </div>
           <span className="font-semibold text-sm tracking-tight">UniSync</span>
-          <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 flex items-center gap-1 shrink-0">
-            <Lock className="w-2.5 h-2.5" />
-            E2EE
-          </span>
-          {connectedPeersCount > 0 && (
-            <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/25 flex items-center gap-1 shrink-0">
-              <Wifi className="w-2.5 h-2.5" />
-              {connectedPeersCount} online
+          {(status?.peers.length ?? 1) <= 1 ? (
+            <span
+              className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700 flex items-center gap-1 shrink-0"
+              title="No other devices paired yet — clipboard stays strictly on this machine"
+            >
+              <Lock className="w-2.5 h-2.5 text-emerald-400" />
+              Local only
             </span>
+          ) : (
+            <>
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 flex items-center gap-1 shrink-0">
+                <Lock className="w-2.5 h-2.5" />
+                E2EE
+              </span>
+              <span
+                className={`text-[11px] px-2 py-0.5 rounded-full border flex items-center gap-1 shrink-0 ${
+                  connectedPeersCount > 0
+                    ? "bg-sky-500/15 text-sky-300 border-sky-500/25"
+                    : "bg-zinc-800/80 text-zinc-400 border-zinc-700"
+                }`}
+              >
+                <Wifi className="w-2.5 h-2.5" />
+                {connectedPeersCount} online
+              </span>
+            </>
           )}
         </div>
 
@@ -821,12 +958,19 @@ export default function App() {
                   <button
                     key={d.device_id}
                     onClick={() => setJoinAddr(d.addr)}
-                    className="w-full text-left px-2.5 py-1.5 rounded-lg bg-zinc-950/70 hover:bg-zinc-800 border border-zinc-800 flex items-center justify-between text-xs"
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg bg-zinc-950/70 hover:bg-zinc-800 border border-zinc-800 flex items-center justify-between gap-2 text-xs"
                   >
-                    <span>
+                    <span className="truncate">
                       {d.device_name} <span className="text-zinc-500">({d.platform})</span>
                     </span>
-                    <span className="font-mono text-[10px] text-emerald-300">{d.addr}</span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      {d.iroh_node_id && (
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-violet-500/15 text-violet-300 border border-violet-500/25">
+                          P2P
+                        </span>
+                      )}
+                      <span className="font-mono text-[10px] text-emerald-300">{d.addr}</span>
+                    </span>
                   </button>
                 ))}
               </div>

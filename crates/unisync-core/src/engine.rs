@@ -482,6 +482,29 @@ impl UniSyncEngine {
         self.config.write().expect("cfg lock").privacy = privacy;
     }
 
+    pub fn update_device_name(&self, device_name: String) {
+        let trimmed = device_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.config.write().expect("cfg lock").device_name = trimmed;
+        // If this device is still alone in its initial epoch-0 circle, refresh the stored solo profile name
+        let is_solo_epoch0 = self
+            .circle
+            .read()
+            .expect("circle lock")
+            .as_ref()
+            .map(|c| c.current_epoch() == 0 && c.active_members().len() == 1)
+            .unwrap_or(false);
+        if is_solo_epoch0 {
+            let prof = self.local_profile();
+            if let Ok(fresh) = CircleManager::create(&self.identity, prof) {
+                let _ = self.storage.save_circle_snapshot(fresh.snapshot());
+                *self.circle.write().expect("circle lock") = Some(fresh);
+            }
+        }
+    }
+
     pub fn configure_relay(&self, url: Option<String>, token: Option<String>) {
         let mut cfg = self.config.write().expect("cfg lock");
         cfg.relay_url = url.clone();
@@ -565,6 +588,45 @@ impl UniSyncEngine {
     ) -> Result<DeviceProfile, EngineError> {
         self.run_initiator_pairing_quic(addr, PairingMode::Pin6, pin.as_bytes())
             .await
+    }
+
+    /// Pairs using either a direct `host:port` (with crisp 3 s timeout and automatic fallback to
+    /// `fallback_iroh_node_id` if firewalled) OR a direct `iroh` NodeId.
+    pub async fn pair_with_pin_auto(
+        self: &Arc<Self>,
+        target: &str,
+        pin: &str,
+        fallback_iroh_node_id: Option<&str>,
+    ) -> Result<DeviceProfile, EngineError> {
+        let trimmed = target.trim();
+        if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.pair_with_pin(sock, pin),
+            )
+            .await
+            {
+                Ok(Ok(peer)) => return Ok(peer),
+                Ok(Err(e)) => {
+                    if let Some(node_id) = fallback_iroh_node_id {
+                        if let Ok(peer) = self.pair_with_iroh_pin(node_id, pin).await {
+                            return Ok(peer);
+                        }
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    if let Some(node_id) = fallback_iroh_node_id {
+                        return self.pair_with_iroh_pin(node_id, pin).await;
+                    }
+                    return Err(NetworkError::Quic(format!(
+                        "direct connect to {sock} timed out (tip: use QR or iroh NodeId if blocked by firewall)"
+                    ))
+                    .into());
+                }
+            }
+        }
+        self.pair_with_iroh_pin(trimmed, pin).await
     }
 
     /// Connects to a peer over Tier 3 `iroh` P2P QUIC `/unisync/pair/1` using its `EndpointId`
@@ -1185,8 +1247,14 @@ impl UniSyncEngine {
             (ep, secret, circle.circle_id(), circle.active_members().len())
         };
 
-        // Sever revoked peer immediately
+        // Notify the revoked peer of the signed revocation epoch (WITHOUT the new epoch secret!)
+        // so it cleanly resets its UI to solo mode, then immediately sever its connection.
         if let Some(link) = self.peer_links.write().await.remove(&target) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.send_via_link(&link, &WireMessage::CircleUpdate(signed_epoch.clone())),
+            )
+            .await;
             if let Some(q) = link.quic {
                 q.close(1u32.into(), b"revoked");
             }
@@ -2064,16 +2132,34 @@ impl UniSyncEngine {
                 None
             }
             WireMessage::CircleUpdate(epoch) => {
+                let mut self_was_revoked = false;
                 let updated = {
                     let mut guard = self.circle.write().expect("circle lock");
                     if let Some(circle) = guard.as_mut() {
                         if circle.apply_remote_epoch(epoch).is_ok() {
-                            let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                            Some((
-                                circle.circle_id(),
-                                circle.current_epoch(),
-                                circle.active_members().len(),
-                            ))
+                            if !circle.is_active_member(&self.device_id()) {
+                                self_was_revoked = true;
+                                let prof = self.local_profile();
+                                if let Ok(fresh) = CircleManager::create(&self.identity, prof) {
+                                    let _ = self.storage.save_circle_snapshot(fresh.snapshot());
+                                    let info = (
+                                        fresh.circle_id(),
+                                        fresh.current_epoch(),
+                                        fresh.active_members().len(),
+                                    );
+                                    *guard = Some(fresh);
+                                    Some(info)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let _ = self.storage.save_circle_snapshot(circle.snapshot());
+                                Some((
+                                    circle.circle_id(),
+                                    circle.current_epoch(),
+                                    circle.active_members().len(),
+                                ))
+                            }
                         } else {
                             None
                         }
@@ -2081,6 +2167,27 @@ impl UniSyncEngine {
                         None
                     }
                 };
+                if self_was_revoked {
+                    let drained: Vec<ActivePeerLink> = self
+                        .peer_links
+                        .write()
+                        .await
+                        .drain()
+                        .map(|(_, l)| l)
+                        .collect();
+                    for link in drained {
+                        if let Some(q) = link.quic {
+                            q.close(1u32.into(), b"revoked");
+                        }
+                        #[cfg(feature = "iroh-transport")]
+                        if let Some(i) = link.iroh {
+                            i.close(1u32.into(), b"revoked");
+                        }
+                        let _ = self.events.send(EngineEvent::PeerDisconnected {
+                            device_id: link.device_id,
+                        });
+                    }
+                }
                 if let Some((circle_id, epoch, member_count)) = updated {
                     let _ = self.events.send(EngineEvent::CircleUpdated {
                         circle_id,

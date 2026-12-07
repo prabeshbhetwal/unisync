@@ -77,6 +77,7 @@ export interface StatusDto {
   quic_addr: string;
   iroh_node_id: string | null;
   capture_enabled: boolean;
+  setup_completed: boolean;
   picker_layout: PickerLayout;
   hotkey: string;
   local_only_delete: boolean;

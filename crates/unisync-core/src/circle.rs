@@ -155,22 +155,17 @@ impl CircleManager {
                 "member device_id does not match ed25519_pub".into(),
             ));
         }
-        if self
-            .snapshot
-            .latest_epoch
-            .body
-            .revoked_ids
-            .contains(&new_member.device_id)
-        {
-            return Err(CircleError::RevokedDevice(new_member.device_id));
-        }
-
         let prev = &self.snapshot.latest_epoch;
         let prev_hash = prev.epoch_hash()?;
         let mut members = prev.body.members.clone();
         members.retain(|m| m.device_id != new_member.device_id);
         members.push(new_member.clone());
         members.sort_by_key(|m| m.device_id);
+
+        // If an active member explicitly re-pairs a previously revoked device via a fresh
+        // authenticated SPAKE2 handshake, clear its prior revocation entry in the new epoch.
+        let mut revoked_ids = prev.body.revoked_ids.clone();
+        revoked_ids.retain(|id| *id != new_member.device_id);
 
         let body = CircleEpochBody {
             circle_id: prev.body.circle_id,
@@ -180,7 +175,7 @@ impl CircleManager {
             timestamp_ms: now_unix_ms(),
             action: CircleAction::AddMember { member: new_member },
             members,
-            revoked_ids: prev.body.revoked_ids.clone(),
+            revoked_ids,
         };
         let signed = sign_epoch(body, author_identity)?;
         self.snapshot.epoch_chain.push(signed.clone());
@@ -331,9 +326,6 @@ pub fn verify_next_epoch(prev: &CircleEpoch, next: &CircleEpoch) -> Result<(), C
     // Validate deterministic state transition
     match &next.body.action {
         CircleAction::AddMember { member } => {
-            if prev.body.revoked_ids.contains(&member.device_id) {
-                return Err(CircleError::RevokedDevice(member.device_id));
-            }
             if DeviceId::from_ed25519_pub(&member.ed25519_pub) != member.device_id {
                 return Err(CircleError::InvalidState(
                     "added member device_id does not match ed25519_pub".into(),
@@ -342,6 +334,11 @@ pub fn verify_next_epoch(prev: &CircleEpoch, next: &CircleEpoch) -> Result<(), C
             if !next.body.members.iter().any(|m| m.device_id == member.device_id) {
                 return Err(CircleError::InvalidState(
                     "added member missing from members list".into(),
+                ));
+            }
+            if next.body.revoked_ids.contains(&member.device_id) {
+                return Err(CircleError::InvalidState(
+                    "re-admitted member still present in revoked_ids".into(),
                 ));
             }
         }
@@ -439,5 +436,17 @@ mod tests {
         let rogue_id = DeviceIdentity::generate();
         let rogue_prof = make_profile(&rogue_id, "Rogue", PlatformKind::Linux);
         assert!(mac_circle.add_member(&android_id, rogue_prof).is_err());
+
+        // 5. Active member explicitly re-pairs previously revoked Android -> cleanly re-admitted!
+        let android_rejoin = make_profile(&android_id, "S24 Ultra", PlatformKind::Android);
+        let ep4 = mac_circle.add_member(&mac_id, android_rejoin).unwrap();
+        win_circle.apply_remote_epoch(ep4).unwrap();
+        assert!(win_circle.is_active_member(&android_id.device_id()));
+        assert!(!win_circle
+            .snapshot()
+            .latest_epoch
+            .body
+            .revoked_ids
+            .contains(&android_id.device_id()));
     }
 }

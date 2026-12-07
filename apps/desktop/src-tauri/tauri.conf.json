@@ -25,7 +25,8 @@
         "transparent": false,
         "alwaysOnTop": false,
         "skipTaskbar": false,
-        "visible": true
+        "visible": true,
+        "theme": "Dark"
       }
     ],
     "security": {

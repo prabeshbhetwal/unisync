@@ -605,25 +605,47 @@ impl MdnsDiscovery {
                         .get_property_val_str("iroh")
                         .map(|s| s.to_string());
                     let now = now_unix_ms();
-                    let endpoints = info
+                    let mut endpoints: Vec<EndpointAddr> = info
                         .get_addresses()
                         .iter()
-                        .map(|ip| {
+                        .filter_map(|ip| {
                             let std_ip = ip.to_ip_addr();
                             let tier = match std_ip {
-                                IpAddr::V4(v4) => classify_ipv4(v4, false),
-                                IpAddr::V6(v6) => classify_ipv6(v6, false),
+                                IpAddr::V4(v4) => {
+                                    if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                                    {
+                                        return None;
+                                    }
+                                    classify_ipv4(v4, false)
+                                }
+                                IpAddr::V6(v6) => {
+                                    if v6.is_loopback()
+                                        || v6.is_unspecified()
+                                        || is_ipv6_link_local(v6)
+                                    {
+                                        return None;
+                                    }
+                                    classify_ipv6(v6, false)
+                                }
                             };
-                            EndpointAddr {
+                            Some(EndpointAddr {
                                 ip: std_ip.to_string(),
                                 port: info.get_port(),
                                 prefix_len: if std_ip.is_ipv4() { 24 } else { 64 },
                                 tier,
                                 interface_name: None,
                                 last_seen_ms: now,
-                            }
+                            })
                         })
                         .collect();
+                    // Prefer IPv4 LAN first, then MeshVpn IPv4, then routable IPv6
+                    endpoints.sort_by(|a, b| {
+                        a.tier
+                            .cmp(&b.tier)
+                            .then_with(|| a.ip.contains(':').cmp(&b.ip.contains(':')))
+                            .then_with(|| a.ip.cmp(&b.ip))
+                    });
+                    endpoints.dedup_by(|a, b| a.ip == b.ip && a.port == b.port);
 
                     let _ = tx.send(DiscoveredPeer {
                         device_id: peer_id,

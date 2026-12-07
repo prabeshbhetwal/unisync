@@ -76,6 +76,9 @@ export const api = {
   revokeDevice: (deviceId: string, reason: string) =>
     invoke<void>("revoke_device", { deviceId, reason }),
 
+  completeSetup: (deviceName: string, enableCapture: boolean, autostart: boolean) =>
+    invoke<void>("complete_setup", { deviceName, enableCapture, autostart }),
+
   setCaptureEnabled: (enabled: boolean) =>
     invoke<void>("set_capture_enabled", { enabled }),
 

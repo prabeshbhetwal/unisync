@@ -49,6 +49,10 @@ struct DesktopPrefs {
     excluded_apps: Vec<String>,
     relay_url: Option<String>,
     relay_token: Option<String>,
+    #[serde(default)]
+    setup_completed: bool,
+    #[serde(default)]
+    device_name: Option<String>,
 }
 
 impl Default for DesktopPrefs {
@@ -66,7 +70,43 @@ impl Default for DesktopPrefs {
             excluded_apps: Vec::new(),
             relay_url: None,
             relay_token: None,
+            setup_completed: false,
+            device_name: None,
         }
+    }
+}
+
+fn detect_os_device_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        for key in ["ComputerName", "LocalHostName"] {
+            if let Ok(out) = std::process::Command::new("scutil")
+                .args(["--get", key])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+        }
+        return std::env::var("HOSTNAME").unwrap_or_else(|_| "UniSync Mac".to_string());
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "UniSync PC".to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| "UniSync Desktop".to_string())
     }
 }
 
@@ -141,6 +181,7 @@ struct StatusDto {
     quic_addr: String,
     iroh_node_id: Option<String>,
     capture_enabled: bool,
+    setup_completed: bool,
     picker_layout: PickerLayout,
     hotkey: String,
     local_only_delete: bool,
@@ -375,6 +416,7 @@ fn get_status(state: State<'_, Arc<AppState>>) -> StatusDto {
         quic_addr: state.engine.local_quic_addr().to_string(),
         iroh_node_id: state.engine.iroh_node_id(),
         capture_enabled: prefs.capture_enabled,
+        setup_completed: prefs.setup_completed,
         picker_layout: prefs.picker_layout,
         hotkey: prefs.hotkey,
         local_only_delete: prefs.local_only_delete,
@@ -601,7 +643,11 @@ fn start_pairing_acceptor(
     let best_addr = prof
         .endpoints
         .first()
-        .map(|e| format!("{}:{}", e.ip, e.port))
+        .and_then(|e| {
+            e.ip.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, e.port).to_string())
+        })
         .unwrap_or_else(|| state.engine.local_quic_addr().to_string());
     Ok(PairingOfferDto {
         mode,
@@ -619,12 +665,27 @@ async fn pair_with_pin(
     pin: String,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
-    let peer = if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        state.engine.pair_with_pin(sock, &pin).await
-    } else {
-        state.engine.pair_with_iroh_pin(trimmed, &pin).await
-    }
-    .map_err(|e| e.to_string())?;
+    // Look up matching mDNS discovered peer so PIN pairing automatically falls back to iroh P2P if firewalled!
+    let fallback_iroh = {
+        let map = state.discovered.read().expect("discovered lock");
+        map.values()
+            .find(|p| {
+                p.iroh_node_id.as_deref() == Some(trimmed)
+                    || p.endpoints.iter().any(|ep| {
+                        ep.ip
+                            .parse::<std::net::IpAddr>()
+                            .ok()
+                            .map(|ip| SocketAddr::new(ip, ep.port).to_string() == trimmed)
+                            .unwrap_or(false)
+                    })
+            })
+            .and_then(|p| p.iroh_node_id.clone())
+    };
+    let peer = state
+        .engine
+        .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
@@ -646,12 +707,21 @@ fn get_discovered_peers(state: State<'_, Arc<AppState>>) -> Vec<DiscoveredPeerDt
         .expect("discovered lock")
         .values()
         .filter_map(|p| {
-            let ep = p.endpoints.first()?;
+            let formatted_addr = p
+                .endpoints
+                .iter()
+                .find_map(|ep| {
+                    ep.ip
+                        .parse::<std::net::IpAddr>()
+                        .ok()
+                        .map(|ip| SocketAddr::new(ip, ep.port).to_string())
+                })
+                .or_else(|| p.iroh_node_id.clone())?;
             Some(DiscoveredPeerDto {
                 device_id: p.device_id.to_hex(),
                 device_name: p.device_name.clone(),
                 platform: p.platform.display_name().to_string(),
-                addr: format!("{}:{}", ep.ip, ep.port),
+                addr: formatted_addr,
                 iroh_node_id: p.iroh_node_id.clone(),
             })
         })
@@ -670,6 +740,47 @@ async fn revoke_device(
         .revoke_device(id, reason)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn complete_setup(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    device_name: String,
+    enable_capture: bool,
+    autostart: bool,
+) -> Result<(), String> {
+    let clean_name = device_name.trim().to_string();
+    if !clean_name.is_empty() {
+        state.engine.update_device_name(clean_name.clone());
+    }
+    {
+        let mut prefs = state.prefs.write().expect("prefs");
+        prefs.setup_completed = true;
+        prefs.capture_enabled = enable_capture;
+        if !clean_name.is_empty() {
+            prefs.device_name = Some(clean_name);
+        }
+        prefs.autostart = autostart;
+        state.engine.update_privacy_config(PrivacyPolicyConfig {
+            capture_enabled: prefs.capture_enabled,
+            excluded_app_ids: Vec::new(),
+            excluded_app_substrings: prefs.excluded_apps.clone(),
+        });
+    }
+    if autostart {
+        #[cfg(windows)]
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = platform_set_autostart(true, &exe);
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = mac_set_autostart(true, &exe);
+        }
+    }
+    state.save_prefs();
+    let _ = app.emit("unisync://changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -790,14 +901,16 @@ pub fn run() {
         .unwrap_or_else(|| PathBuf::from(".unisync-data"));
     let _ = std::fs::create_dir_all(&data_dir);
 
-    let prefs: DesktopPrefs = std::fs::read_to_string(data_dir.join("desktop_prefs.json"))
+    let mut prefs: DesktopPrefs = std::fs::read_to_string(data_dir.join("desktop_prefs.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    let device_name = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "UniSync Desktop".to_string());
+    let device_name = prefs
+        .device_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(detect_os_device_name);
 
     let platform = if cfg!(target_os = "macos") {
         PlatformKind::MacOs
@@ -811,7 +924,8 @@ pub fn run() {
     cfg.relay_url = prefs.relay_url.clone();
     cfg.relay_token = prefs.relay_token.clone();
     cfg.privacy = PrivacyPolicyConfig {
-        capture_enabled: prefs.capture_enabled,
+        // Hold clipboard capture paused until First-Run Setup completes!
+        capture_enabled: prefs.setup_completed && prefs.capture_enabled,
         excluded_app_ids: Vec::new(),
         excluded_app_substrings: prefs.excluded_apps.clone(),
     };
@@ -831,6 +945,25 @@ pub fn run() {
             let handle = app.handle().clone();
             let engine = tauri::async_runtime::block_on(UniSyncEngine::start(cfg))
                 .map_err(|e| format!("failed to start UniSyncEngine: {e}"))?;
+
+            // Keep solo circle display name synced with real OS ComputerName if previously generic
+            if engine.active_members().len() == 1 {
+                let real_name = prefs
+                    .device_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(detect_os_device_name);
+                engine.update_device_name(real_name);
+            }
+            // If this device is already paired in a multi-device circle, auto-mark setup complete
+            if !prefs.setup_completed && engine.active_members().len() > 1 {
+                prefs.setup_completed = true;
+                engine.update_privacy_config(PrivacyPolicyConfig {
+                    capture_enabled: prefs.capture_enabled,
+                    excluded_app_ids: Vec::new(),
+                    excluded_app_substrings: prefs.excluded_apps.clone(),
+                });
+            }
 
             #[cfg(windows)]
             let clipboard_service = {
@@ -988,6 +1121,7 @@ pub fn run() {
             pair_with_qr_uri,
             get_discovered_peers,
             revoke_device,
+            complete_setup,
             set_capture_enabled,
             set_picker_layout,
             set_local_only_delete,
