@@ -772,6 +772,7 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
         return Err(UpdateError::SignatureInvalid);
     }
     let path = &downloaded.saved_path;
+    #[allow(unused_variables)]
     let ext = path
         .extension()
         .and_then(|s| s.to_str())

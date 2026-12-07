@@ -221,6 +221,15 @@ async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
         "probe must NOT trigger lazy remote blob download"
     );
 
+    let staged_path = staging_dir
+        .path()
+        .join(remote_rec.id.to_string())
+        .join("quarterly-report.txt");
+    assert!(
+        !staged_path.exists(),
+        "probe must NOT stage remote file prior to fulfillment"
+    );
+
     // Trigger Swift NSPasteboardItemDataProvider -> Rust callback -> QUIC pull -> BLAKE3 verify -> staging!
     let file_url = fulfill_lazy_file_token(reg.tokens[0])
         .expect("lazy NSPasteboardItemDataProvider fulfillment should succeed");
@@ -229,10 +238,6 @@ async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
         "expected file:// URL, got {file_url}"
     );
 
-    let staged_path = staging_dir
-        .path()
-        .join(remote_rec.id.to_string())
-        .join("quarterly-report.txt");
     assert!(
         staged_path.exists(),
         "expected staged file at {}",
@@ -240,7 +245,11 @@ async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
     );
     let staged_bytes = std::fs::read(&staged_path).expect("read staged file");
     assert_eq!(staged_bytes, payload);
-    assert!(receiver.blob_store().has_blob(&blob_hash));
+    assert_eq!(
+        *blake3::hash(&staged_bytes).as_bytes(),
+        blob_hash,
+        "staged file BLAKE3 digest must match announced blob hash"
+    );
 
     sender.shutdown();
     receiver.shutdown();

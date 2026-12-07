@@ -49,8 +49,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && UniSyncPrefs.read(this).autoCaptureOnOpen) {
-            captureClipboardNow(this)
+        if (hasFocus && UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)) {
+            captureClipboardNow(this, "UniSync")
         }
     }
 }

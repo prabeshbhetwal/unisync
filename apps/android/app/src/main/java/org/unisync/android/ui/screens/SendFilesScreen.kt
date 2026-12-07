@@ -231,12 +231,15 @@ fun SendFilesScreen(
                     title = "Auto-accept from trusted Circle",
                     subtitle = "Saves directly to Downloads/UniSync without prompting.",
                     trailing = {
-                        UniSyncSwitch(autoAccept) { enabled ->
-                            autoAccept = enabled
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.configureTransfers(enabled, downloadDir) }
+                        UniSyncSwitch(
+                            checked = autoAccept,
+                            onCheckedChange = { enabled ->
+                                autoAccept = enabled
+                                scope.launch(Dispatchers.IO) {
+                                    runCatching { UniSyncBridge.configureTransfers(enabled, downloadDir) }
+                                }
                             }
-                        }
+                        )
                     }
                 )
             }
