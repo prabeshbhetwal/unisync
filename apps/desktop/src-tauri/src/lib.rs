@@ -2243,6 +2243,9 @@ pub fn run() {
         .unwrap_or_else(|| default_download_dir(&data_dir));
 
     let mut cfg = EngineConfig::default_for(data_dir.clone(), device_name, platform);
+    if let Some(address) = std::env::var_os("UNISYNC_BIND_ADDR") {
+        cfg.bind_addr = address.to_string_lossy().parse().expect("UNISYNC_BIND_ADDR must be an IP address and port");
+    }
     cfg.relay_url = prefs.relay_url.clone();
     cfg.relay_token = prefs.relay_token.clone();
     cfg.download_dir = dl_dir;
