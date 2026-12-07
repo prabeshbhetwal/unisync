@@ -1100,7 +1100,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::tempdir;
     use unisync_core::EngineConfig;
-    use unisync_protocol::{BlobRef, HlcTimestamp, PasteRepresentation};
+    use unisync_protocol::{BlobRef, DeviceId, HlcTimestamp, PasteRepresentation};
+    use uuid::Uuid;
 
     fn make_test_state(engine: Arc<UniSyncEngine>, staging_root: PathBuf) -> SharedHookState {
         SharedHookState {
