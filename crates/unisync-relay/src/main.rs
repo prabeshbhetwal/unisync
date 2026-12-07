@@ -1,5 +1,6 @@
 use clap::Parser;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use unisync_relay::{spawn_relay_server, RelayConfig};
 
 #[derive(Parser)]
@@ -15,6 +16,16 @@ struct Args {
     /// Optional Bearer authentication token required on /v1/envelopes requests
     #[arg(long, env = "UNISYNC_RELAY_TOKEN")]
     token: Option<String>,
+    /// Persistent on-disk mailbox directory (survives restarts; ignored if --in-memory is set)
+    #[arg(
+        long,
+        env = "UNISYNC_RELAY_DATA_DIR",
+        default_value = "./unisync-relay-data"
+    )]
+    data_dir: PathBuf,
+    /// Run strictly in-memory without persisting envelopes to disk
+    #[arg(long, env = "UNISYNC_RELAY_IN_MEMORY", default_value_t = false)]
+    in_memory: bool,
     /// Maximum stored envelopes per routing tag
     #[arg(long, env = "UNISYNC_RELAY_MAX_PER_TAG", default_value_t = 256)]
     max_per_tag: usize,
@@ -33,6 +44,11 @@ async fn main() {
     let cfg = RelayConfig {
         bind_addr: args.bind,
         bearer_token: args.token,
+        storage_dir: if args.in_memory {
+            None
+        } else {
+            Some(args.data_dir)
+        },
         max_envelopes_per_tag: args.max_per_tag,
         max_ttl_secs: args.max_ttl_secs,
         ..Default::default()
