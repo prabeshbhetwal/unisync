@@ -82,9 +82,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
       - name: Install Android NDK 27 & cargo-ndk
         run: |
+          # ubuntu-latest ships the Android SDK (ANDROID_HOME) and sdkmanager preinstalled
+          yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "ndk;27.3.13750724" "platforms;android-35" "build-tools;35.0.1"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
       - uses: dtolnay/rust-toolchain@stable
