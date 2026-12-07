@@ -1984,22 +1984,28 @@ impl UniSyncEngine {
         transfer_id: Uuid,
         file_index: Option<u32>,
     ) -> Result<WireMessage, String> {
-        let link = self.transfer_link(peer).await?;
+        // A simultaneous dial can supersede the transport between looking it
+        // up and reading the reply. Querying receiver state is idempotent.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let (mut send, mut recv) = self.open_bi_on_link(&link).await?;
-            send.write_wire(&WireMessage::FileTransferQuery {
-                transfer_id,
-                file_index,
-            })
-            .await?;
-            send.finish().await;
-            recv.read_wire()
-                .await?
-                .ok_or_else(|| NetworkError::Quic("missing transfer checkpoint".into()))
+            let request = WireMessage::FileTransferQuery { transfer_id, file_index };
+            for attempt in 0..2 {
+                let link = self.transfer_link(peer).await?;
+                let result = async {
+                    let (mut send, mut recv) = self.open_bi_on_link(&link).await?;
+                    send.write_wire(&request).await?;
+                    send.finish().await;
+                    recv.read_wire().await?.ok_or_else(|| NetworkError::Quic("missing transfer checkpoint".into()))
+                }.await;
+                match result {
+                    Ok(reply) => return Ok(reply),
+                    Err(e) if attempt == 1 => return Err(e.to_string()),
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                }
+            }
+            unreachable!()
         })
         .await
         .map_err(|_| "transfer checkpoint timed out".to_string())?
-        .map_err(|e| e.to_string())
     }
 
     fn resume_peer_transfers(self: &Arc<Self>, peer: DeviceId) {

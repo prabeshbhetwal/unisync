@@ -418,7 +418,11 @@ impl SessionSelection {
         // while our UDP endpoint still considers that connection open.
         let abandoned = self.local == Some(incumbent.session)
             && self.remote.is_some_and(|id| id != incumbent.session);
-        !abandoned && !incumbent.is_closed() && incumbent.rank() <= candidate.rank()
+        let agreed = self.local == Some(incumbent.session) && self.local == self.remote;
+        !abandoned
+            && !incumbent.is_closed()
+            && (incumbent.rank() <= candidate.rank()
+                || (agreed && incumbent.tier <= candidate.tier))
     }
 }
 
