@@ -43,6 +43,8 @@ mdns-sd.workspace = true
 if-addrs.workspace = true
 quinn.workspace = true
 rustls.workspace = true
+rustls-webpki = { version = "0.103", features = ["std"] }
+socket2 = "0.6"
 rcgen.workspace = true
 reqwest.workspace = true
 

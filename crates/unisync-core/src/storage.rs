@@ -625,6 +625,22 @@ impl Storage {
         Ok(out)
     }
 
+    pub(crate) fn peer_contact(&self, circle: unisync_protocol::CircleId, peer: DeviceId) -> Result<Option<String>, StorageError> {
+        let key = format!("contact/{circle}/{peer}");
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT value FROM kv_config WHERE key = ?1", [key], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn save_peer_contact(&self, circle: unisync_protocol::CircleId, peer: DeviceId, value: &str) -> Result<(), StorageError> {
+        let key = format!("contact/{circle}/{peer}");
+        self.conn.lock().expect("db lock").execute(
+            "INSERT INTO kv_config (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key,value],
+        )?;
+        Ok(())
+    }
+
     /// Enqueues a durable background task (persisted in SQLite immediately).
     pub fn enqueue_task(&self, kind: &TaskKind, run_at_ms: u64) -> Result<i64, StorageError> {
         let mut payload = Vec::new();

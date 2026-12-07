@@ -205,17 +205,9 @@ pub fn build_identity_cert(
 
 /// Extracts the 32-byte Ed25519 public key from a peer's X.509 DER certificate.
 pub fn extract_ed25519_pub_from_cert(cert: &CertificateDer<'_>) -> Option<[u8; 32]> {
-    let bytes = cert.as_ref();
-    // Locate the unique ASN.1 Ed25519 SPKI header inside the TBSCertificate
-    for pos in 0..bytes.len().saturating_sub(ED25519_SPKI_PREFIX.len() + 32) {
-        if bytes[pos..pos + ED25519_SPKI_PREFIX.len()] == ED25519_SPKI_PREFIX {
-            let key_start = pos + ED25519_SPKI_PREFIX.len();
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes[key_start..key_start + 32]);
-            return Some(key);
-        }
-    }
-    None
+    let parsed = webpki::EndEntityCert::try_from(cert).ok()?;
+    let spki = parsed.subject_public_key_info();
+    spki.as_ref().strip_prefix(&ED25519_SPKI_PREFIX)?.try_into().ok()
 }
 
 /// Custom TLS 1.3 verifier that pins peers directly to the active `CircleManager`'s
@@ -362,6 +354,13 @@ pub struct QuicTransport {
     circle: Arc<RwLock<Option<CircleManager>>>,
 }
 
+fn direct_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut config = quinn::TransportConfig::default();
+    config.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    config.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(45_000))));
+    Arc::new(config)
+}
+
 impl QuicTransport {
     /// Binds a QUIC server+client endpoint using the device's Ed25519 identity cert.
     /// Accepts both `/unisync/sync/1` (trusted circle peers) and `/unisync/pair/1` (SPAKE2 pairing).
@@ -392,10 +391,20 @@ impl QuicTransport {
 
         let quic_server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
             .map_err(|e| NetworkError::Tls(e.to_string()))?;
-        let server_cfg = ServerConfig::with_crypto(Arc::new(quic_server_crypto));
+        let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server_crypto));
+        server_cfg.transport_config(direct_transport_config());
 
-        let endpoint = Endpoint::server(server_cfg, bind_addr)
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        let endpoint = if bind_addr.ip().is_unspecified() {
+            let dual_stack = || -> Result<Endpoint, std::io::Error> {
+                let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+                socket.set_only_v6(false)?;
+                socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bind_addr.port()).into())?;
+                Endpoint::new(Default::default(), Some(server_cfg.clone()), socket.into(), Arc::new(quinn::TokioRuntime))
+            };
+            dual_stack().or_else(|_| Endpoint::server(server_cfg, bind_addr))?
+        } else {
+            Endpoint::server(server_cfg, bind_addr)?
+        };
         let local_addr = endpoint
             .local_addr()
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
@@ -469,7 +478,9 @@ impl QuicTransport {
         tls.alpn_protocols = alpn;
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|e| NetworkError::Tls(e.to_string()))?;
-        Ok(ClientConfig::new(Arc::new(quic_crypto)))
+        let mut cfg = ClientConfig::new(Arc::new(quic_crypto));
+        cfg.transport_config(direct_transport_config());
+        Ok(cfg)
     }
 
     /// Extracts the authenticated peer's `Ed25519` public key & `DeviceId` from a live QUIC connection.
@@ -524,6 +535,11 @@ pub struct MdnsDiscovery {
     fullname: String,
 }
 
+pub enum DiscoveryUpdate {
+    Resolved(DiscoveredPeer),
+    Removed(DeviceId),
+}
+
 impl MdnsDiscovery {
     pub fn start(
         device_id: DeviceId,
@@ -531,8 +547,12 @@ impl MdnsDiscovery {
         platform: PlatformKind,
         port: u16,
         iroh_node_id: Option<&str>,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<DiscoveredPeer>), NetworkError> {
+        supports_ipv6: bool,
+    ) -> Result<(Self, mpsc::Receiver<DiscoveryUpdate>), NetworkError> {
         let daemon = ServiceDaemon::new().map_err(|e| NetworkError::Mdns(e.to_string()))?;
+        if !supports_ipv6 {
+            daemon.disable_interface(mdns_sd::IfKind::IPv6).map_err(|e| NetworkError::Mdns(e.to_string()))?;
+        }
         let instance_name = format!("unisync-{}", &device_id.to_hex()[..12]);
         let host_name = format!("{instance_name}.local.");
 
@@ -565,11 +585,17 @@ impl MdnsDiscovery {
             .browse(MDNS_SERVICE_TYPE)
             .map_err(|e| NetworkError::Mdns(e.to_string()))?;
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(64);
         let own_id = device_id;
 
         std::thread::spawn(move || {
+            let mut instances = HashMap::new();
             while let Ok(event) = receiver.recv() {
+                if let ServiceEvent::ServiceRemoved(_, ref name) = event {
+                    if let Some(id) = instances.remove(name) {
+                        if tx.blocking_send(DiscoveryUpdate::Removed(id)).is_err() { break; }
+                    }
+                }
                 if let ServiceEvent::ServiceResolved(info) = event {
                     let props = info.get_properties();
                     let Some(id_str) = props.get_property_val_str("id") else {
@@ -604,6 +630,7 @@ impl MdnsDiscovery {
                     let iroh_node_id = props
                         .get_property_val_str("iroh")
                         .map(|s| s.to_string());
+                    instances.insert(info.get_fullname().to_owned(), peer_id);
                     let now = now_unix_ms();
                     let mut endpoints: Vec<EndpointAddr> = info
                         .get_addresses()
@@ -631,7 +658,8 @@ impl MdnsDiscovery {
                             Some(EndpointAddr {
                                 ip: std_ip.to_string(),
                                 port: info.get_port(),
-                                prefix_len: if std_ip.is_ipv4() { 24 } else { 64 },
+                                // DNS-SD does not carry a remote interface prefix.
+                                prefix_len: 0,
                                 tier,
                                 interface_name: None,
                                 last_seen_ms: now,
@@ -647,14 +675,14 @@ impl MdnsDiscovery {
                     });
                     endpoints.dedup_by(|a, b| a.ip == b.ip && a.port == b.port);
 
-                    let _ = tx.send(DiscoveredPeer {
+                    if tx.blocking_send(DiscoveryUpdate::Resolved(DiscoveredPeer {
                         device_id: peer_id,
                         device_name: name,
                         platform,
                         iroh_node_id,
                         endpoints,
                         protocol_version: version,
-                    });
+                    })).is_err() { break; }
                 }
             }
         });

@@ -61,6 +61,15 @@ impl IrohTransport {
             .map_err(|e| NetworkError::Quic(e.to_string()))
     }
 
+    pub(crate) async fn connect_trusted_with_hint(
+        &self, node_id: &str, hint: Option<&str>,
+    ) -> Result<iroh::endpoint::Connection, NetworkError> {
+        let id = EndpointId::from_str(node_id).map_err(|e| NetworkError::Quic(e.to_string()))?;
+        let addr = hint.and_then(|value| serde_json::from_str::<iroh::EndpointAddr>(value).ok())
+            .filter(|addr| addr.id == id).unwrap_or_else(|| id.into());
+        self.endpoint.connect(addr, UNISYNC_ALPN).await.map_err(|e| NetworkError::Quic(e.to_string()))
+    }
+
     /// Dials a peer over `iroh` specifically for SPAKE2 pairing (`/unisync/pair/1`).
     pub async fn connect_for_pairing(
         &self,

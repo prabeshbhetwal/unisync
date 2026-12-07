@@ -41,6 +41,11 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
+#[path = "connectivity.rs"]
+mod connectivity;
+pub use connectivity::PeerDiagnostics;
+use connectivity::Connectivity;
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("crypto error: {0}")]
@@ -132,6 +137,7 @@ pub enum EngineEvent {
         member_count: usize,
     },
     PeerDiscovered(DiscoveredPeer),
+    PeerDiscoveryChanged,
     PairingCompleted {
         peer: DeviceProfile,
         circle_id: CircleId,
@@ -157,6 +163,8 @@ struct PendingAcceptorSecret {
 
 #[derive(Clone)]
 struct ActivePeerLink {
+    session: Uuid,
+    initiator: DeviceId,
     device_id: DeviceId,
     tier: TransportTier,
     quic: Option<quinn::Connection>,
@@ -174,13 +182,13 @@ pub struct UniSyncEngine {
     circle: Arc<RwLock<Option<CircleManager>>>,
     quic: Arc<QuicTransport>,
     #[cfg(feature = "iroh-transport")]
-    iroh: Option<Arc<IrohTransport>>,
+    iroh: RwLock<Option<Arc<IrohTransport>>>,
     mdns: Mutex<Option<MdnsDiscovery>>,
     relay: RwLock<Option<RelayClient>>,
     pairing_guard: Mutex<PairingGuard>,
     pending_pairing: Mutex<Option<PendingAcceptorSecret>>,
     peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
-    peer_endpoints: RwLock<HashMap<DeviceId, Vec<EndpointAddr>>>,
+    connectivity: Connectivity,
     transfers: Arc<FileTransferStore>,
     events: broadcast::Sender<EngineEvent>,
     shutdown_tx: broadcast::Sender<()>,
@@ -244,7 +252,7 @@ impl UniSyncEngine {
                 let prof = build_local_profile(
                     &identity,
                     &config,
-                    quic.local_addr().port(),
+                    quic.local_addr(),
                     iroh_node_id.clone(),
                 );
                 let created = CircleManager::create(&identity, prof)?;
@@ -276,48 +284,19 @@ impl UniSyncEngine {
             circle: circle_slot,
             quic,
             #[cfg(feature = "iroh-transport")]
-            iroh,
+            iroh: RwLock::new(iroh),
             mdns: Mutex::new(None),
             relay: RwLock::new(relay),
             pairing_guard: Mutex::new(PairingGuard::new()),
             pending_pairing: Mutex::new(None),
             peer_links: AsyncRwLock::new(HashMap::new()),
-            peer_endpoints: RwLock::new(HashMap::new()),
+            connectivity: Connectivity::default(),
             transfers,
             events,
             shutdown_tx,
         });
 
-        // Start Tier 1 mDNS advertiser/browser if enabled
-        if config.enable_mdns {
-            match MdnsDiscovery::start(
-                engine.device_id(),
-                &config.device_name,
-                config.platform,
-                engine.quic.local_addr().port(),
-                iroh_node_id.as_deref(),
-            ) {
-                Ok((mdns, mut rx)) => {
-                    *engine.mdns.lock().expect("mdns lock") = Some(mdns);
-                    let eng = engine.clone();
-                    let mut stop = eng.shutdown_tx.subscribe();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                _ = stop.recv() => break,
-                                Some(peer) = rx.recv() => {
-                                    eng.handle_discovered_peer(peer).await;
-                                }
-                                else => break,
-                            }
-                        }
-                    });
-                }
-                Err(err) => {
-                    warn!("mDNS discovery unavailable: {err}");
-                }
-            }
-        }
+        engine.start_connectivity();
 
         // Spawn direct QUIC incoming accept loop
         {
@@ -334,30 +313,6 @@ impl UniSyncEngine {
                                 match incoming.await {
                                     Ok(conn) => eng2.handle_incoming_quic_connection(conn).await,
                                     Err(e) => warn!("incoming QUIC handshake rejected: {e}"),
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-        }
-
-        // Spawn Tier 3 iroh incoming accept loop
-        #[cfg(feature = "iroh-transport")]
-        if let Some(iroh_ep) = engine.iroh.clone() {
-            let eng = engine.clone();
-            let mut stop = eng.shutdown_tx.subscribe();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = stop.recv() => break,
-                        incoming = iroh_ep.endpoint().accept() => {
-                            let Some(incoming) = incoming else { break; };
-                            let eng2 = eng.clone();
-                            tokio::spawn(async move {
-                                match incoming.await {
-                                    Ok(conn) => eng2.handle_incoming_iroh_connection(conn).await,
-                                    Err(e) => debug!("incoming iroh handshake rejected: {e}"),
                                 }
                             });
                         }
@@ -387,45 +342,6 @@ impl UniSyncEngine {
             });
         }
 
-        // Auto-reconnect to already-paired circle members (LAN/VPN first, then Tier 3 iroh)
-        {
-            let eng = engine.clone();
-            tokio::spawn(async move {
-                let local_id = eng.device_id();
-                for member in eng.active_members() {
-                    if member.device_id == local_id {
-                        continue;
-                    }
-                    let mut connected = false;
-                    for ep in &member.endpoints {
-                        if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                            let addr = SocketAddr::new(ip, ep.port);
-                            if let Ok(Ok(())) = tokio::time::timeout(
-                                std::time::Duration::from_secs(3),
-                                eng.connect_peer_quic(member.device_id, addr),
-                            )
-                            .await
-                            {
-                                connected = true;
-                                break;
-                            }
-                        }
-                    }
-                    #[cfg(feature = "iroh-transport")]
-                    if !connected {
-                        if let Some(node_id) = member.iroh_node_id.as_deref() {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(10),
-                                eng.connect_peer_iroh(member.device_id, node_id),
-                            )
-                            .await;
-                        }
-                    }
-                    let _ = connected;
-                }
-            });
-        }
-
         info!(
             "UniSyncEngine started: device_id={}, quic={}",
             engine.device_id(),
@@ -445,7 +361,7 @@ impl UniSyncEngine {
     pub fn iroh_node_id(&self) -> Option<String> {
         #[cfg(feature = "iroh-transport")]
         {
-            self.iroh.as_ref().map(|i| i.node_id_string())
+            self.iroh.read().expect("iroh lock").as_ref().map(|i| i.node_id_string())
         }
         #[cfg(not(feature = "iroh-transport"))]
         {
@@ -458,7 +374,7 @@ impl UniSyncEngine {
         build_local_profile(
             &self.identity,
             &cfg,
-            self.quic.local_addr().port(),
+            self.quic.local_addr(),
             self.iroh_node_id(),
         )
     }
@@ -497,6 +413,7 @@ impl UniSyncEngine {
             .read()
             .await
             .values()
+            .filter(|link| !link.is_closed())
             .map(|l| (l.device_id, l.tier))
             .collect()
     }
@@ -571,7 +488,14 @@ impl UniSyncEngine {
 
     /// Shuts down mDNS, QUIC, and background workers gracefully.
     pub fn shutdown(&self) {
+        self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
+        #[cfg(feature = "iroh-transport")]
+        if let Some(transport) = self.iroh.write().expect("iroh lock").take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move { transport.endpoint().close().await; });
+            }
+        }
         if let Some(mdns) = self.mdns.lock().expect("mdns lock").take() {
             mdns.shutdown();
         }
@@ -757,8 +681,7 @@ impl UniSyncEngine {
         secret: &[u8],
     ) -> Result<DeviceProfile, EngineError> {
         let iroh = self
-            .iroh
-            .as_ref()
+            .iroh.read().expect("iroh lock").clone()
             .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
         let conn = iroh.connect_for_pairing(node_id).await?;
         let (mut send, mut recv) = conn
@@ -864,18 +787,6 @@ impl UniSyncEngine {
         *self.circle.write().expect("circle lock") = Some(joined_circle);
 
         // Remember the endpoint we just paired over and immediately open a trusted mTLS sync session!
-        self.record_peer_endpoint(
-            peer_profile.device_id,
-            EndpointAddr {
-                ip: addr.ip().to_string(),
-                port: addr.port(),
-                prefix_len: if addr.is_ipv4() { 24 } else { 64 },
-                tier: TransportTier::Lan,
-                interface_name: None,
-                last_seen_ms: now_unix_ms(),
-            },
-        );
-
         let _ = self.events.send(EngineEvent::CircleUpdated {
             circle_id,
             epoch,
@@ -2175,43 +2086,7 @@ impl UniSyncEngine {
     }
 
     async fn try_reconnect_peer(self: &Arc<Self>, peer_id: DeviceId) {
-        let member = self
-            .active_members()
-            .into_iter()
-            .find(|m| m.device_id == peer_id);
-        let Some(member) = member else {
-            return;
-        };
-        let mut endpoints = self
-            .peer_endpoints
-            .read()
-            .expect("endpoints lock")
-            .get(&peer_id)
-            .cloned()
-            .unwrap_or_default();
-        endpoints.extend(member.endpoints);
-
-        for ep in &endpoints {
-            if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, ep.port);
-                if let Ok(Ok(())) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    self.connect_peer_quic(peer_id, addr),
-                )
-                .await
-                {
-                    return;
-                }
-            }
-        }
-        #[cfg(feature = "iroh-transport")]
-        if let Some(node_id) = member.iroh_node_id.as_deref() {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(6),
-                self.connect_peer_iroh(peer_id, node_id),
-            )
-            .await;
-        }
+        let _ = self.ensure_connected(peer_id).await;
     }
 
     async fn open_bi_on_link(
@@ -2411,118 +2286,15 @@ impl UniSyncEngine {
         peer_id: DeviceId,
         addr: SocketAddr,
     ) -> Result<(), EngineError> {
-        let (peer_pub, peer_name) = {
-            let guard = self.circle.read().expect("circle lock");
-            let circle = guard
-                .as_ref()
-                .ok_or_else(|| EngineError::State("no active circle".into()))?;
-            let member = circle
-                .find_member(&peer_id)
-                .ok_or(NetworkError::UntrustedPeer(peer_id))?;
-            (member.ed25519_pub, member.device_name.clone())
+        let peer = self.member_profile(peer_id)?;
+        let conn = self.quic.connect_trusted_peer(addr, peer.ed25519_pub).await?;
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: self.device_id(), session: Uuid::new_v4(),
+            tier: connectivity::route_tier(addr.ip()), quic: Some(conn),
+            #[cfg(feature = "iroh-transport")]
+            iroh: None,
         };
-
-        let conn = self.quic.connect_trusted_peer(addr, peer_pub).await?;
-        let tier = match addr.ip() {
-            IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 => {
-                TransportTier::MeshVpn
-            }
-            _ => TransportTier::Lan,
-        };
-
-        self.register_quic_peer_link(peer_id, peer_name, tier, conn.clone())
-            .await;
-
-        // Send Hello + SyncSummary for immediate causal catch-up
-        let (circle_id, circle_epoch) = self.circle_id_and_epoch()?;
-        let _ = self
-            .send_quic_message(
-                &conn,
-                &WireMessage::Hello {
-                    protocol_version: PROTOCOL_VERSION,
-                    device: self.local_profile(),
-                    circle_id,
-                    circle_epoch,
-                },
-            )
-            .await;
-        let cursors = self.storage.get_sync_cursors()?;
-        let _ = self
-            .send_quic_message(
-                &conn,
-                &WireMessage::SyncSummary {
-                    cursors,
-                    circle_epoch,
-                },
-            )
-            .await;
-
-        Ok(())
-    }
-
-    async fn register_quic_peer_link(
-        self: &Arc<Self>,
-        peer_id: DeviceId,
-        peer_name: String,
-        tier: TransportTier,
-        conn: quinn::Connection,
-    ) {
-        self.peer_links.write().await.insert(
-            peer_id,
-            ActivePeerLink {
-                device_id: peer_id,
-                tier,
-                quic: Some(conn.clone()),
-                #[cfg(feature = "iroh-transport")]
-                iroh: None,
-            },
-        );
-        let _ = self.events.send(EngineEvent::PeerConnected {
-            device_id: peer_id,
-            device_name: peer_name,
-            tier,
-        });
-
-        let eng = self.clone();
-        tokio::spawn(async move {
-            loop {
-                match conn.accept_bi().await {
-                    Ok((mut send, mut recv)) => {
-                        let eng2 = eng.clone();
-                        tokio::spawn(async move {
-                            if let Ok(Some(msg)) = read_wire_message(&mut recv).await {
-                                if let WireMessage::FileTransferStreamOpen {
-                                    transfer_id,
-                                    file_index,
-                                    start_offset,
-                                    expected_remaining_bytes,
-                                } = msg
-                                {
-                                    eng2.handle_incoming_file_stream(
-                                        peer_id,
-                                        transfer_id,
-                                        file_index,
-                                        start_offset,
-                                        expected_remaining_bytes,
-                                        PeerSendStream::Quic(send),
-                                        PeerRecvStream::Quic(recv),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                if let Some(reply) = eng2.handle_trusted_message(peer_id, msg).await {
-                                    let _ = write_wire_message(&mut send, &reply).await;
-                                }
-                                let _ = send.finish();
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-            eng.peer_links.write().await.remove(&peer_id);
-            let _ = eng.events.send(EngineEvent::PeerDisconnected { device_id: peer_id });
-        });
+        self.establish_session(link, Some(addr)).await
     }
 
     async fn handle_incoming_quic_connection(self: &Arc<Self>, conn: quinn::Connection) {
@@ -2546,26 +2318,19 @@ impl UniSyncEngine {
             conn.close(3u32.into(), b"missing peer cert");
             return;
         };
-        let peer_name = {
-            let guard = self.circle.read().expect("circle lock");
-            match guard.as_ref().and_then(|c| c.find_member_by_ed25519(&peer_pub)) {
-                Some(m) => m.device_name.clone(),
-                None => {
-                    conn.close(4u32.into(), b"untrusted peer");
-                    return;
-                }
-            }
+        if self.member_profile(peer_id).map(|m| m.ed25519_pub).ok() != Some(peer_pub) {
+            conn.close(4u32.into(), b"untrusted peer");
+            return;
+        }
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
+            tier: connectivity::route_tier(conn.remote_address().ip()), quic: Some(conn),
+            #[cfg(feature = "iroh-transport")]
+            iroh: None,
         };
-
-        let remote = conn.remote_address();
-        let tier = match remote.ip() {
-            IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 => {
-                TransportTier::MeshVpn
-            }
-            _ => TransportTier::Lan,
-        };
-        self.register_quic_peer_link(peer_id, peer_name, tier, conn)
-            .await;
+        if let Err(error) = self.establish_session(link, None).await {
+            self.record_connect_error(peer_id, &error);
+        }
     }
 
     async fn handle_incoming_pairing_quic(self: &Arc<Self>, conn: quinn::Connection) {
@@ -2715,122 +2480,20 @@ impl UniSyncEngine {
         peer_id: DeviceId,
         node_id: &str,
     ) -> Result<(), EngineError> {
-        let iroh = self
-            .iroh
-            .as_ref()
-            .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
-        let (peer_pub, peer_name) = {
-            let guard = self.circle.read().expect("circle lock");
-            let circle = guard
-                .as_ref()
-                .ok_or_else(|| EngineError::State("no active circle".into()))?;
-            let member = circle
-                .find_member(&peer_id)
-                .ok_or(NetworkError::UntrustedPeer(peer_id))?;
-            (member.ed25519_pub, member.device_name.clone())
-        };
-
-        let conn = iroh.connect_trusted_peer(node_id).await?;
-        if *conn.remote_id().as_bytes() != peer_pub {
+        let iroh = self.iroh.read().expect("iroh lock").clone()
+            .ok_or_else(|| EngineError::State("iroh P2P transport is unavailable".into()))?;
+        let peer = self.member_profile(peer_id)?;
+        let hint = self.saved_contact(peer_id).iroh;
+        let conn = iroh.connect_trusted_with_hint(node_id, hint.as_deref()).await?;
+        if *conn.remote_id().as_bytes() != peer.ed25519_pub {
             conn.close(4u32.into(), b"peer key mismatch");
             return Err(NetworkError::UntrustedPeer(peer_id).into());
         }
-
-        self.register_iroh_peer_link(peer_id, peer_name, conn.clone())
-            .await;
-
-        let (circle_id, circle_epoch) = self.circle_id_and_epoch()?;
-        let _ = self
-            .send_iroh_message(
-                &conn,
-                &WireMessage::Hello {
-                    protocol_version: PROTOCOL_VERSION,
-                    device: self.local_profile(),
-                    circle_id,
-                    circle_epoch,
-                },
-            )
-            .await;
-        let cursors = self.storage.get_sync_cursors()?;
-        let _ = self
-            .send_iroh_message(
-                &conn,
-                &WireMessage::SyncSummary {
-                    cursors,
-                    circle_epoch,
-                },
-            )
-            .await;
-        Ok(())
-    }
-
-    #[cfg(feature = "iroh-transport")]
-    async fn register_iroh_peer_link(
-        self: &Arc<Self>,
-        peer_id: DeviceId,
-        peer_name: String,
-        conn: iroh::endpoint::Connection,
-    ) {
-        self.peer_links.write().await.insert(
-            peer_id,
-            ActivePeerLink {
-                device_id: peer_id,
-                tier: TransportTier::P2pIroh,
-                quic: None,
-                iroh: Some(conn.clone()),
-            },
-        );
-        let _ = self.events.send(EngineEvent::PeerConnected {
-            device_id: peer_id,
-            device_name: peer_name,
-            tier: TransportTier::P2pIroh,
-        });
-
-        let eng = self.clone();
-        tokio::spawn(async move {
-            loop {
-                match conn.accept_bi().await {
-                    Ok((mut send, mut recv)) => {
-                        let eng2 = eng.clone();
-                        tokio::spawn(async move {
-                            if let Ok(Some(msg)) = read_iroh_message(&mut recv).await {
-                                if let WireMessage::FileTransferStreamOpen {
-                                    transfer_id,
-                                    file_index,
-                                    start_offset,
-                                    expected_remaining_bytes,
-                                } = msg
-                                {
-                                    eng2.handle_incoming_file_stream(
-                                        peer_id,
-                                        transfer_id,
-                                        file_index,
-                                        start_offset,
-                                        expected_remaining_bytes,
-                                        PeerSendStream::Iroh(send),
-                                        PeerRecvStream::Iroh(recv),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                if let Some(reply) = eng2.handle_trusted_message(peer_id, msg).await {
-                                    let _ = write_iroh_message(&mut send, &reply).await;
-                                }
-                                let _ = send.finish();
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
-                                    send.stopped(),
-                                )
-                                .await;
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-            eng.peer_links.write().await.remove(&peer_id);
-            let _ = eng.events.send(EngineEvent::PeerDisconnected { device_id: peer_id });
-        });
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: self.device_id(), session: Uuid::new_v4(),
+            tier: TransportTier::P2pIroh, quic: None, iroh: Some(conn),
+        };
+        self.establish_session(link, None).await
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -2848,18 +2511,17 @@ impl UniSyncEngine {
         let remote_pub = *conn.remote_id().as_bytes();
         let peer_id = DeviceId::from_ed25519_pub(&remote_pub);
 
-        let peer_name = {
-            let guard = self.circle.read().expect("circle lock");
-            match guard.as_ref().and_then(|c| c.find_member_by_ed25519(&remote_pub)) {
-                Some(m) => m.device_name.clone(),
-                None => {
-                    conn.close(4u32.into(), b"untrusted iroh peer");
-                    return;
-                }
-            }
+        if self.member_profile(peer_id).map(|m| m.ed25519_pub).ok() != Some(remote_pub) {
+            conn.close(4u32.into(), b"untrusted peer");
+            return;
+        }
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
+            tier: TransportTier::P2pIroh, quic: None, iroh: Some(conn),
         };
-
-        self.register_iroh_peer_link(peer_id, peer_name, conn).await;
+        if let Err(error) = self.establish_session(link, None).await {
+            self.record_connect_error(peer_id, &error);
+        }
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -3014,26 +2676,11 @@ impl UniSyncEngine {
         from_peer: DeviceId,
         msg: WireMessage,
     ) -> Option<WireMessage> {
+        if self.member_profile(from_peer).is_err() {
+            return None;
+        }
         match msg {
-            WireMessage::Hello { .. } => {
-                // Send back our SyncSummary so catch-up is 100% bidirectional on connect!
-                if let (Ok((_, circle_epoch)), Ok(cursors)) =
-                    (self.circle_id_and_epoch(), self.storage.get_sync_cursors())
-                {
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        eng.send_to_peer(
-                            from_peer,
-                            &WireMessage::SyncSummary {
-                                cursors,
-                                circle_epoch,
-                            },
-                        )
-                        .await;
-                    });
-                }
-                None
-            }
+            WireMessage::Hello { .. } => None,
             WireMessage::Heartbeat { .. } => None,
             WireMessage::PushPaste(mut rec) => {
                 self.clock.observe(rec.updated_hlc);
@@ -3271,58 +2918,6 @@ impl UniSyncEngine {
         }
     }
 
-    async fn handle_discovered_peer(self: &Arc<Self>, peer: DiscoveredPeer) {
-        let _ = self.events.send(EngineEvent::PeerDiscovered(peer.clone()));
-        for ep in &peer.endpoints {
-            self.record_peer_endpoint(peer.device_id, ep.clone());
-        }
-
-        // Automatically establish mTLS QUIC connection to trusted circle peers on discovery
-        let is_member = self
-            .circle
-            .read()
-            .expect("circle lock")
-            .as_ref()
-            .map(|c| c.is_active_member(&peer.device_id))
-            .unwrap_or(false);
-        if !is_member {
-            return;
-        }
-        if self.peer_links.read().await.contains_key(&peer.device_id) {
-            return;
-        }
-        let mut connected = false;
-        for ep in &peer.endpoints {
-            if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, ep.port);
-                if let Ok(Ok(())) = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    self.connect_peer_quic(peer.device_id, addr),
-                )
-                .await
-                {
-                    connected = true;
-                    break;
-                }
-            }
-        }
-        #[cfg(feature = "iroh-transport")]
-        if !connected {
-            if let Some(node_id) = peer.iroh_node_id.as_deref() {
-                let _ = self.connect_peer_iroh(peer.device_id, node_id).await;
-            }
-        }
-        let _ = connected;
-    }
-
-    fn record_peer_endpoint(&self, peer_id: DeviceId, ep: EndpointAddr) {
-        let mut map = self.peer_endpoints.write().expect("endpoints lock");
-        let list = map.entry(peer_id).or_default();
-        list.retain(|e| !(e.ip == ep.ip && e.port == ep.port));
-        list.insert(0, ep);
-        list.truncate(8); // LRU-8
-    }
-
     async fn broadcast_wire_message(&self, msg: &WireMessage, skip_apple_peers: bool) {
         let apple_ids: Vec<DeviceId> = if skip_apple_peers {
             self.active_members()
@@ -3490,9 +3085,17 @@ impl UniSyncEngine {
 fn build_local_profile(
     identity: &DeviceIdentity,
     config: &EngineConfig,
-    quic_port: u16,
+    bound: SocketAddr,
     iroh_node_id: Option<String>,
 ) -> DeviceProfile {
+    let endpoints = if bound.ip().is_unspecified() {
+        enumerate_ranked_endpoints(bound.port()).into_iter()
+            .filter(|ep| bound.is_ipv6() || ep.ip.parse::<Ipv4Addr>().is_ok()).collect()
+    } else {
+        vec![EndpointAddr { ip: bound.ip().to_string(), port: bound.port(),
+            tier: connectivity::route_tier(bound.ip()), prefix_len: 0, interface_name: None,
+            last_seen_ms: now_unix_ms() }]
+    };
     DeviceProfile {
         device_id: identity.device_id(),
         device_name: config.device_name.clone(),
@@ -3502,7 +3105,7 @@ fn build_local_profile(
         ed25519_pub: identity.ed25519_public_bytes(),
         x25519_pub: identity.x25519_public_bytes(),
         iroh_node_id,
-        endpoints: enumerate_ranked_endpoints(quic_port),
+        endpoints,
     }
 }
 

@@ -45,6 +45,14 @@ pub enum WireMessage {
     Hello {
         protocol_version: u32,
         device: DeviceProfile,
+        /// Echoed by the accepting peer before either side publishes a ready session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<crate::types::TransportTier>,
+        /// Authenticated iroh endpoint and relay hints, independent of the direct QUIC port.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iroh_contact: Option<String>,
         circle_id: CircleId,
         circle_epoch: u64,
     },

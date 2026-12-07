@@ -7,6 +7,45 @@ use unisync_core::{
 };
 use unisync_protocol::{PairingMode, PasteType, PlatformKind};
 
+#[tokio::test]
+async fn direct_session_survives_duplicate_dials_and_idle_then_recovers_after_restart() {
+    let first_dir = tempdir().unwrap();
+    let second_dir = tempdir().unwrap();
+    let first = UniSyncEngine::start(test_config(first_dir.path(), "first", PlatformKind::MacOs)).await.unwrap();
+    let config = test_config(second_dir.path(), "second", PlatformKind::Windows);
+    let second = UniSyncEngine::start(config.clone()).await.unwrap();
+    let offer = first.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
+    let first_id = first.device_id();
+    let second_id = second.device_id();
+    second.pair_with_pin(first.local_quic_addr(), &offer.pin6.unwrap()).await.unwrap();
+    let (a, b) = tokio::join!(first.connect_peer_quic(second_id, second.local_quic_addr()),
+        second.connect_peer_quic(first_id, first.local_quic_addr()));
+    assert!(a.is_ok() || b.is_ok());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first_seen = first.peer_diagnostics(second_id).last_connected_ms.unwrap();
+    let second_seen = second.peer_diagnostics(first_id).last_connected_ms.unwrap();
+    // Cross the previous Quinn default idle timeout with no clipboard traffic.
+    tokio::time::sleep(Duration::from_secs(36)).await;
+    assert_eq!(first.connected_peers().await.len(), 1);
+    assert_eq!(second.connected_peers().await.len(), 1);
+    assert_eq!(first.peer_diagnostics(second_id).last_connected_ms, Some(first_seen));
+    assert_eq!(second.peer_diagnostics(first_id).last_connected_ms, Some(second_seen));
+    second.shutdown();
+    drop(second);
+    timeout(Duration::from_secs(5), async {
+        while !first.connected_peers().await.is_empty() { tokio::time::sleep(Duration::from_millis(50)).await; }
+    }).await.unwrap();
+    let restarted = UniSyncEngine::start(config).await.unwrap();
+    assert_eq!(restarted.device_id(), second_id);
+    timeout(Duration::from_secs(20), async {
+        while first.connected_peers().await.is_empty() || restarted.connected_peers().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("restore the actual listener address after a port change");
+    first.shutdown();
+    restarted.shutdown();
+}
+
 fn test_config(dir: &std::path::Path, name: &str, platform: PlatformKind) -> EngineConfig {
     let mut cfg = EngineConfig::default_for(dir.to_path_buf(), name.to_string(), platform);
     cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
