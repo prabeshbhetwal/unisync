@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.unisync.android.R
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.MainActivity
@@ -123,7 +124,7 @@ class UniSyncForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("UniSync")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setSmallIcon(R.drawable.ic_stat_unisync)
             .setOngoing(true)
             .setContentIntent(pi)
             .build()

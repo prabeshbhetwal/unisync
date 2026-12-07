@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Light by default; values-night overrides. In-app theme (Compose) takes over after the first frame. -->
+    <style name="Theme.UniSync" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/unisync_canvas</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

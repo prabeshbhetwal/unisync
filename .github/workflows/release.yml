@@ -160,11 +160,85 @@ jobs:
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build -p unisync-ffi --release
       - name: Assemble Android APK
         working-directory: apps/android
-        run: chmod +x gradlew && ./gradlew assembleDebug
+        run: |
+          chmod +x gradlew && ./gradlew assembleDebug
+          mkdir -p out-apk
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            cp app/build/outputs/apk/debug/app-debug.apk "out-apk/UniSync-${TAG_VER}-android.apk"
+          else
+            cp app/build/outputs/apk/debug/app-debug.apk "out-apk/UniSync-android.apk"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: unisync-android-apk
-          path: apps/android/app/build/outputs/apk/debug/*.apk
+          path: apps/android/out-apk/*.apk
+
+  ios-xcframework:
+    name: Build iOS XCFramework & Verify SwiftUI (arm64 + Simulator)
+    needs: rust-test
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Typecheck iOS SwiftUI App Sources
+        run: xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios17.0-simulator apps/ios/UniSyncIOS/*.swift
+      - name: Derive Sparkle SUPublicEDKey for iOS C-ABI
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          if [ -n "$SPARKLE_ED_PRIVATE_KEY" ]; then
+            PUBKEY=$(cargo run --release -p unisync-cli -- update pubkey)
+            echo "UNISYNC_SPARKLE_PUBLIC_ED_KEY=$PUBKEY" >> "$GITHUB_ENV"
+          fi
+      - name: Cross-compile libunisync_ffi.a for iOS & Simulator
+        run: |
+          cargo build --release -p unisync-ffi --target aarch64-apple-ios
+          cargo build --release -p unisync-ffi --target aarch64-apple-ios-sim
+      - name: Package UniSyncFFI.xcframework + SwiftUI Sources
+        run: |
+          mkdir -p ios-stage/headers ios-dist
+          cat > ios-stage/headers/unisync_ffi.h <<'EOF'
+          #ifndef UNISYNC_FFI_H
+          #define UNISYNC_FFI_H
+          #include <stdbool.h>
+          #include <stdint.h>
+          char *unisync_ffi_start_engine(const char *data_dir, const char *device_name, uint16_t port);
+          char *unisync_ffi_stop_engine(void);
+          char *unisync_ffi_get_status(void);
+          char *unisync_ffi_search_items(const char *query, bool pinned_only, uint32_t limit);
+          char *unisync_ffi_capture_text(const char *text, const char *html, const char *source_app);
+          char *unisync_ffi_pair_with_qr(const char *uri);
+          char *unisync_ffi_send_files(const char *peer_id, const char *paths_json, const char *note);
+          char *unisync_ffi_list_transfers(void);
+          char *unisync_ffi_accept_transfer(const char *transfer_id, const char *save_dir);
+          char *unisync_ffi_decline_transfer(const char *transfer_id, const char *reason);
+          char *unisync_ffi_cancel_transfer(const char *transfer_id, const char *reason);
+          char *unisync_ffi_configure_transfers(bool auto_accept, const char *download_dir);
+          char *unisync_ffi_check_for_updates(const char *feed_url);
+          void unisync_ffi_free_string(char *ptr);
+          #endif
+          EOF
+          cat > ios-stage/headers/module.modulemap <<'EOF'
+          module UniSyncFFI {
+            header "unisync_ffi.h"
+            export *
+          }
+          EOF
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libunisync_ffi.a -headers ios-stage/headers \
+            -library target/aarch64-apple-ios-sim/release/libunisync_ffi.a -headers ios-stage/headers \
+            -output ios-stage/UniSyncFFI.xcframework
+          cp -R apps/ios/UniSyncIOS ios-stage/UniSyncIOS
+          cp apps/ios/README.md ios-stage/README.md 2>/dev/null || true
+          (cd ios-stage && zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncIOS README.md)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unisync-ios-xcframework
+          path: ios-dist/*.zip
 
   browser-extension:
     name: Package MV3 Browser Extension
@@ -181,9 +255,29 @@ jobs:
           name: unisync-browser-extension
           path: ext-dist/*.zip
 
+  web-companion:
+    name: Build & Package Web Companion
+    needs: rust-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Test & build Web Companion
+        working-directory: apps/web
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun test
+          bun run build
+          mkdir -p ../../web-dist
+          (cd dist && zip -r ../../../web-dist/unisync-web-companion.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unisync-web-companion
+          path: web-dist/*.zip
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [desktop-release, android-apk, browser-extension]
+    needs: [desktop-release, android-apk, ios-xcframework, browser-extension, web-companion]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

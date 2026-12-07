@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="unisync-tray-title">
+  <title id="unisync-tray-title">UniSync</title>
+  <!--
+    Monochrome tray / menu-bar template of the UniSync "Linked Clipboards" mark.
+    Pure #000000 on transparent: macOS uses it as an NSImage template (auto-tints for light/dark menu bars);
+    Windows/Linux trays should recolor to text.primary of the active theme. Interlock gaps are true cut-outs.
+  -->
+  <defs>
+    <mask id="t-cut-a" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <g clip-path="url(#t-cross-bottom)">
+        <rect x="208" y="186" width="176" height="208" rx="44" fill="none" stroke="#000000" stroke-width="76"/>
+      </g>
+    </mask>
+    <mask id="t-cut-b" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <g clip-path="url(#t-cross-top)">
+        <rect x="128" y="122" width="176" height="208" rx="44" fill="none" stroke="#000000" stroke-width="76"/>
+      </g>
+    </mask>
+    <clipPath id="t-cross-top"><circle cx="304" cy="186" r="50"/></clipPath>
+    <clipPath id="t-cross-bottom"><circle cx="208" cy="330" r="50"/></clipPath>
+  </defs>
+  <g transform="translate(256 256) scale(1.4) translate(-256 -254)" fill="none" stroke="#000000" stroke-width="48" stroke-linejoin="round">
+    <rect x="128" y="122" width="176" height="208" rx="44" mask="url(#t-cut-a)"/>
+    <rect x="208" y="186" width="176" height="208" rx="44" mask="url(#t-cut-b)"/>
+    <rect x="172" y="90" width="88" height="56" rx="28" fill="#000000" stroke="none"/>
+    <path d="M256 232a16 16 0 0 1 7 30.4l3 21.6h-20l3-21.6A16 16 0 0 1 256 232Z" fill="#000000" stroke="none"/>
+  </g>
+</svg>

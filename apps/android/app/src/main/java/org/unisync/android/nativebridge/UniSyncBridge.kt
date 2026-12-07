@@ -183,7 +183,7 @@ object UniSyncBridge {
         return EngineStatus(
             deviceId = d.optString("device_id"),
             deviceName = d.optString("device_name"),
-            appVersion = d.optString("app_version", "0.1.0"),
+            appVersion = d.optString("app_version", "0.2.0"),
             circleId = d.optString("circle_id"),
             circleEpoch = d.optLong("circle_epoch"),
             quicAddr = d.optString("quic_addr"),

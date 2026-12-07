@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "UniSync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "org.unisync.desktop",
   "build": {
     "beforeDevCommand": "bun run dev",
@@ -15,10 +15,10 @@
       {
         "label": "main",
         "title": "UniSync",
-        "width": 980,
-        "height": 700,
-        "minWidth": 720,
-        "minHeight": 520,
+        "width": 1040,
+        "height": 720,
+        "minWidth": 760,
+        "minHeight": 540,
         "center": true,
         "resizable": true,
         "decorations": true,
@@ -26,8 +26,7 @@
         "alwaysOnTop": false,
         "skipTaskbar": false,
         "visible": true,
-        "dragDropEnabled": true,
-        "theme": "Dark"
+        "dragDropEnabled": true
       }
     ],
     "security": {

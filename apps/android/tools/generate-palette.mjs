@@ -1,0 +1,139 @@
+// Generates apps/android/.../ui/theme/UniSyncPalette.kt from design/tokens.json (1:1, no hand-typed hex).
+// Usage: node apps/android/tools/generate-palette.mjs
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const tokens = JSON.parse(readFileSync(resolve(here, "../../../design/tokens.json"), "utf8"));
+const outPath = resolve(here, "../app/src/main/java/org/unisync/android/ui/theme/UniSyncPalette.kt");
+
+function color(hex) {
+  const h = hex.replace("#", "").toUpperCase();
+  if (h.length === 6) return `c(0x${h})`;
+  if (h.length === 8) return `ca(0x${h.slice(0, 6)}, 0x${h.slice(6)})`; // CSS #RRGGBBAA -> alpha separated
+  throw new Error(`bad color ${hex}`);
+}
+
+const pad = (n) => " ".repeat(n);
+function args(indent, entries) {
+  return entries.map(([k, v]) => `${pad(indent)}${k} = ${v}`).join(",\n");
+}
+function tone(obj, keys, indent) {
+  return keys.map((k) => [k, color(obj[k])]);
+}
+
+function mode(m, name) {
+  const statusTone = (s) =>
+    `StatusTone(fg = ${color(s.fg)}, solid = ${color(s.solid)}, onSolid = ${color(s.onSolid)})`;
+  const chip = (s) =>
+    `ChipTone(fg = ${color(s.fg)}, bg = ${color(s.bg)}, border = ${color(s.border)})`;
+  const o = (k) => m[k];
+  return `    private val ${name}Mode = ModeTokens(
+        surface = SurfaceTokens(
+${args(12, tone(m.surface, ["sunken", "canvas", "base", "raised", "overlay", "floating"]))}
+        ),
+        border = BorderTokens(
+${args(12, tone(m.border, ["subtle", "default", "strong"]))}
+        ),
+        text = TextTokens(
+${args(12, tone(m.text, ["primary", "secondary", "tertiary", "disabled", "inverse"]))}
+        ),
+        scrim = ${color(o("scrim"))},
+        highlight = ${color(o("highlight"))},
+        focusRingOffset = ${color(o("focusRingOffset"))},
+        status = StatusTokens(
+            success = ${statusTone(m.status.success)},
+            warning = ${statusTone(m.status.warning)},
+            danger = ${statusTone(m.status.danger)},
+            info = ${statusTone(m.status.info)}
+        ),
+        transport = TransportTokens(
+${args(12, tone(m.transport, ["lan", "meshVpn", "p2p", "relay", "offline"]))}
+        ),
+        contentType = ContentTypeTokens(
+${args(12, tone(m.contentType, ["text", "code", "url", "html", "rtf", "image", "file", "color"]))}
+        ),
+        e2ee = E2eeTokens(
+            online = ${chip(m.e2ee.online)},
+            localOnly = ${chip(m.e2ee.localOnly)},
+            syncing = ${chip(m.e2ee.syncing)},
+            attention = ${chip(m.e2ee.attention)}
+        ),
+        code = CodeTokens(
+${args(12, tone(m.code, ["bg", "fg", "comment", "keyword", "string", "number", "function", "punctuation"]))}
+        )
+    )
+`;
+}
+
+const accentKeys = ["solid", "solidHover", "solidPressed", "onSolid", "fg", "subtle", "subtleHover", "subtleOnCanvas", "border", "ring", "glow"];
+function accent(p) {
+  return `AccentTokens(\n${args(16, tone(p, accentKeys))}\n            )`;
+}
+
+const order = tokens.accent.order;
+const accentEntries = order
+  .map(
+    (n) => `        AccentName.${n.toUpperCase()} to Pair(
+            ${accent(tokens.accent.palettes[n].dark)},
+            ${accent(tokens.accent.palettes[n].light)}
+        )`
+  )
+  .join(",\n");
+
+const b = tokens.brand.gradient;
+const out = `// GENERATED FILE — DO NOT EDIT BY HAND.
+// Source: design/tokens.json (DESIGN.md §3). Regenerate with: node apps/android/tools/generate-palette.mjs
+package org.unisync.android.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+/** Opaque token \`#RRGGBB\`. */
+private fun c(rgb: Long): Color = Color(0xFF000000L or rgb)
+
+/** Translucent token: CSS \`#RRGGBBAA\` reordered to ARGB (see tokens.json meta.color_format). */
+private fun ca(rgb: Long, alpha: Long): Color = Color((alpha shl 24) or rgb)
+
+object UniSyncPalettes {
+
+${mode(tokens.color.dark, "dark")}
+${mode(tokens.color.light, "light")}
+    private val brand = BrandTokens(from = ${color(b.from)}, via = ${color(b.via)}, to = ${color(b.to)})
+
+    /** accent -> (dark palette, light palette) */
+    private val accents: Map<AccentName, Pair<AccentTokens, AccentTokens>> = mapOf(
+${accentEntries}
+    )
+
+    fun mode(dark: Boolean): ModeTokens = if (dark) darkMode else lightMode
+
+    fun accent(name: AccentName, dark: Boolean): AccentTokens {
+        val pair = accents.getValue(name)
+        return if (dark) pair.first else pair.second
+    }
+
+    fun extended(dark: Boolean, accentName: AccentName): UniSyncExtendedColors {
+        val m = mode(dark)
+        return UniSyncExtendedColors(
+            isDark = dark,
+            accentName = accentName,
+            surface = m.surface,
+            border = m.border,
+            text = m.text,
+            scrim = m.scrim,
+            highlight = m.highlight,
+            focusRingOffset = m.focusRingOffset,
+            status = m.status,
+            transport = m.transport,
+            contentType = m.contentType,
+            e2ee = m.e2ee,
+            code = m.code,
+            accent = accent(accentName, dark),
+            brand = brand
+        )
+    }
+}
+`;
+writeFileSync(outPath, out);
+console.log(`wrote ${outPath} (${out.split("\n").length} lines)`);

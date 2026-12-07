@@ -1,0 +1,269 @@
+package org.unisync.android.ui
+
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.E2eeStatusChip
+import org.unisync.android.ui.components.UniSyncIconButton
+import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.components.UniSyncMark
+import org.unisync.android.ui.screens.CaptureScreen
+import org.unisync.android.ui.screens.CircleScreen
+import org.unisync.android.ui.screens.ClipboardScreen
+import org.unisync.android.ui.screens.OnboardingScreen
+import org.unisync.android.ui.screens.SendFilesScreen
+import org.unisync.android.ui.screens.SettingsScreen
+import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.ClipFilter
+import org.unisync.android.ui.state.PendingDeletes
+import org.unisync.android.ui.state.buildE2eeChip
+import org.unisync.android.ui.theme.UniSyncPrefsState
+import org.unisync.android.ui.theme.UniSyncSpacing
+import org.unisync.android.ui.theme.UniSyncTheme
+
+/** Bottom-navigation destinations (Clipboard · Send · Circle · Capture · Settings). */
+enum class AppTab(val label: String) {
+    CLIPBOARD("Clipboard"),
+    SEND("Send"),
+    CIRCLE("Circle"),
+    CAPTURE("Capture"),
+    SETTINGS("Settings");
+
+    val icon: ImageVector
+        get() = when (this) {
+            CLIPBOARD -> UniSyncIcons.Clipboard
+            SEND -> UniSyncIcons.Share
+            CIRCLE -> UniSyncIcons.Circle
+            CAPTURE -> UniSyncIcons.Capture
+            SETTINGS -> UniSyncIcons.Settings
+        }
+}
+
+/** Root composable: theme + onboarding gate + 4-tab scaffold. */
+@Composable
+fun UniSyncApp(prefs: UniSyncPrefsState) {
+    UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
+        var tabOrdinal by rememberSaveable { mutableStateOf(AppTab.CLIPBOARD.ordinal) }
+        if (!prefs.onboardingDone) {
+            OnboardingScreen(
+                prefs = prefs,
+                onStartLocal = {
+                    tabOrdinal = AppTab.CLIPBOARD.ordinal
+                    prefs.updateOnboardingDone(true)
+                },
+                onPairDevice = {
+                    tabOrdinal = AppTab.CIRCLE.ordinal
+                    prefs.updateOnboardingDone(true)
+                }
+            )
+        } else {
+            MainScaffold(
+                prefs = prefs,
+                tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
+                onTabChange = { tabOrdinal = it.ordinal }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (AppTab) -> Unit) {
+    val c = UniSyncTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    val actions = remember(context, scope, snackbar, prefs) { ClipActions(context, scope, snackbar, prefs) }
+
+    val stateVersion by UniSyncBridge.stateVersion.collectAsState()
+    val pending by PendingDeletes.pending.collectAsState()
+    var query by rememberSaveable { mutableStateOf("") }
+    var filterOrdinal by rememberSaveable { mutableStateOf(ClipFilter.ALL.ordinal) }
+    val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
+    var status by remember { mutableStateOf<EngineStatus?>(null) }
+    var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
+    var syncing by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(stateVersion, query) {
+        if (query.isNotEmpty()) delay(120) // search debounce
+        val loaded = withContext(Dispatchers.IO) {
+            val s = runCatching { UniSyncBridge.getStatus() }.getOrNull()
+            val list = runCatching { UniSyncBridge.searchItems(query, false, 200) }.getOrDefault(emptyList())
+            s to list
+        }
+        status = loaded.first
+        items = loaded.second
+    }
+
+    // E2EE chip shows "syncing" for at least 1.2 s after engine activity.
+    LaunchedEffect(stateVersion) {
+        if (stateVersion > 0L) {
+            syncing = true
+            delay(1_200)
+            syncing = false
+        }
+    }
+
+    // Relative times tick every 30 s; every second while the undo countdown is visible.
+    LaunchedEffect(pending.isNotEmpty()) {
+        while (true) {
+            delay(if (pending.isNotEmpty()) 1_000L else 30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    val chip = buildE2eeChip(status, syncing, prefs.relayUrl.isNotBlank())
+    val visibleItems = items.filter { it.id !in pending && filter.matches(it) }
+    val secondsLeft = pending.values.maxOrNull()?.let { ((it - nowMs) / 1000L).toInt() } ?: 0
+
+    Scaffold(
+        containerColor = c.surface.canvas,
+        topBar = {
+            UniSyncTopBar(
+                chip = chip,
+                onChipClick = { onTabChange(AppTab.CIRCLE) },
+                onCaptureNow = actions::captureNow
+            )
+        },
+        bottomBar = {
+            Column {
+                HorizontalDivider(color = c.border.subtle)
+                NavigationBar(containerColor = c.surface.base, tonalElevation = 0.dp) {
+                    AppTab.entries.forEach { item ->
+                        NavigationBarItem(
+                            selected = item == tab,
+                            onClick = { onTabChange(item) },
+                            icon = { Icon(item.icon, contentDescription = null) },
+                            label = { Text(item.label, style = MaterialTheme.typography.labelMedium) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = c.accent.fg,
+                                selectedTextColor = c.accent.fg,
+                                indicatorColor = c.accent.subtle,
+                                unselectedIconColor = c.text.secondary,
+                                unselectedTextColor = c.text.secondary
+                            )
+                        )
+                    }
+                }
+            }
+        },
+        snackbarHost = {
+            SnackbarHost(snackbar) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    shape = RoundedCornerShape(12.dp),
+                    containerColor = c.surface.floating,
+                    contentColor = c.text.primary,
+                    actionColor = c.accent.fg
+                )
+            }
+        }
+    ) { padding ->
+        Crossfade(
+            targetState = tab,
+            animationSpec = tween(180),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            label = "tab"
+        ) { current ->
+            when (current) {
+                AppTab.CLIPBOARD -> ClipboardScreen(
+                    items = visibleItems,
+                    status = status,
+                    query = query,
+                    onQueryChange = { query = it },
+                    filter = filter,
+                    onFilterChange = { filterOrdinal = it.ordinal },
+                    pendingRemovalCount = pending.size,
+                    pendingSecondsLeft = secondsLeft,
+                    nowMs = nowMs,
+                    actions = actions,
+                    onUndoRemovals = PendingDeletes::undoAll
+                )
+                AppTab.SEND -> SendFilesScreen(status = status, actions = actions)
+                AppTab.CIRCLE -> CircleScreen(status = status, actions = actions)
+                AppTab.CAPTURE -> CaptureScreen(prefs = prefs, actions = actions)
+                AppTab.SETTINGS -> SettingsScreen(prefs = prefs, status = status, actions = actions)
+            }
+        }
+    }
+}
+
+/** Top app bar (64 dp, `surface.canvas`): brand mark · UniSync · E2EE chip · Capture now. */
+@Composable
+private fun UniSyncTopBar(
+    chip: org.unisync.android.ui.state.E2eeChipModel,
+    onChipClick: () -> Unit,
+    onCaptureNow: () -> Unit
+) {
+    val c = UniSyncTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(c.surface.canvas)
+            .statusBarsPadding()
+            .height(64.dp)
+            .padding(start = UniSyncSpacing.screen, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        UniSyncMark(size = 32.dp)
+        Text(
+            "UniSync",
+            style = MaterialTheme.typography.titleLarge,
+            color = c.text.primary,
+            modifier = Modifier.weight(1f),
+            maxLines = 1
+        )
+        E2eeStatusChip(model = chip, onClick = onChipClick)
+        UniSyncIconButton(
+            icon = UniSyncIcons.Capture,
+            contentDescription = "Capture now",
+            onClick = onCaptureNow,
+            tint = c.accent.fg
+        )
+    }
+}

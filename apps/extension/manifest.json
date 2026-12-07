@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "UniSync — Free E2EE Universal Clipboard",
-  "version": "0.1.0",
-  "description": "Zero-cost, open-source universal clipboard history for Chrome/Chromium/Chromebook with automatic UniSync Desktop arbitration and Sparkle Appcast update checks.",
+  "name": "UniSync — Private clipboard",
+  "version": "0.2.0",
+  "description": "Capture, search, and pin encrypted clipboard history in your browser or hand capture to UniSync Desktop, with Sparkle Appcast update checks.",
   "permissions": [
     "clipboardRead",
     "clipboardWrite",
@@ -13,21 +13,38 @@
     "https://github.com/prabeshbhetwal/unisync/*",
     "https://objects.githubusercontent.com/*"
   ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
   "action": {
-    "default_title": "UniSync Clipboard",
+    "default_title": "UniSync clipboard",
     "default_popup": "popup.html"
   },
   "background": {
-    "service_worker": "background.js",
-    "type": "module"
+    "scripts": ["background.js"],
+    "service_worker": "background.js"
   },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "extension@unisync.org",
+      "strict_min_version": "121.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "minimum_chrome_version": "121",
   "commands": {
     "_execute_action": {
       "suggested_key": {
         "default": "Ctrl+Shift+U",
         "mac": "Command+Shift+U"
       },
-      "description": "Open UniSync Quick Picker"
+      "description": "Open UniSync quick picker"
     }
   }
 }

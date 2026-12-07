@@ -1233,8 +1233,9 @@ fn classify_release_asset(
     if lower.contains("extension") && lower.ends_with(".zip") {
         return Some(("browser", "universal", "application/zip", None, 20));
     }
-    if lower.ends_with(".ipa") {
-        return Some(("ios", "aarch64", "application/octet-stream", None, 20));
+    if lower.ends_with(".ipa") || (lower.contains("ios") && lower.ends_with(".zip")) {
+        let priority = if lower.ends_with(".ipa") { 20 } else { 10 };
+        return Some(("ios", "aarch64", "application/octet-stream", None, priority));
     }
     None
 }
