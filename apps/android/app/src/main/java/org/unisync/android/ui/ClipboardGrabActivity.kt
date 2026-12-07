@@ -1,19 +1,20 @@
 package org.unisync.android.ui
 
 import android.app.Activity
-import android.content.ClipboardManager
-import android.content.Context
 import android.os.Bundle
-import org.unisync.android.nativebridge.UniSyncBridge
-import org.unisync.android.service.ShizukuClipboardBridge
+import android.widget.Toast
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.state.captureClipboardNow
 
 /**
  * Invisible 1-frame activity that acquires window focus for ~30 ms so Android 10+
  * permits reading `ClipboardManager.primaryClip`, immediately syncs it over E2EE,
- * and finishes cleanly without disturbing the foreground app.
+ * and finishes cleanly without disturbing the foreground app. A short toast confirms
+ * the capture (Quick Tile / Accessibility triggers otherwise give no feedback).
  */
 class ClipboardGrabActivity : Activity() {
+
+    private var handled = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -22,19 +23,17 @@ class ClipboardGrabActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) return
+        if (!hasFocus || handled) return
+        handled = true
         val source = intent.getStringExtra(EXTRA_SOURCE_APP) ?: "Android"
-        runCatching {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = cm.primaryClip
-            if (clip != null && clip.itemCount > 0) {
-                val sensitive = ShizukuClipboardBridge.isClipSensitive(clip.description)
-                val item = clip.getItemAt(0)
-                val text = item.coerceToText(this)?.toString()
-                if (!text.isNullOrBlank()) {
-                    UniSyncBridge.captureText(text, item.htmlText, source, sensitive)
-                }
-            }
+        val captured = captureClipboardNow(this, source)
+        // Only the explicit Quick Tile tap shows a toast; passive Accessibility triggers stay silent.
+        if (source == "Quick Tile") {
+            Toast.makeText(
+                applicationContext,
+                if (captured) "Synced to your Circle · E2EE" else "Clipboard is empty",
+                Toast.LENGTH_SHORT
+            ).show()
         }
         finish()
         @Suppress("DEPRECATION")

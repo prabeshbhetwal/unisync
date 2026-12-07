@@ -1,57 +1,146 @@
 package org.unisync.android.ui
 
-import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.widget.Toast
+import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.E2eeStatusChip
+import org.unisync.android.ui.components.UniSyncCard
+import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.components.UniSyncMark
+import org.unisync.android.ui.state.E2eeChipModel
+import org.unisync.android.ui.state.E2eeState
+import org.unisync.android.ui.state.buildE2eeChip
+import org.unisync.android.ui.theme.UniSyncCaption
+import org.unisync.android.ui.theme.UniSyncPrefsState
+import org.unisync.android.ui.theme.UniSyncTheme
+import org.unisync.android.ui.theme.rememberUniSyncPrefsState
 import java.io.File
+
+private enum class SharePhase { SENDING, DONE, FAILED }
+
+private data class SharePreview(val typeLabel: String, val summary: String)
 
 /**
  * Layer 1a: Android Share Sheet ingress.
  * Share any text, URL, screenshot, or file to UniSync from any Android app to E2EE-sync
- * it immediately to your paired Mac, Windows, and Linux devices.
+ * it immediately to your paired Mac, Windows, and Linux devices. A compact "Send to your
+ * Circle" sheet confirms the hand-off and dismisses itself.
  */
-class ShareActivity : Activity() {
+class ShareActivity : ComponentActivity() {
+
+    private var phase by mutableStateOf(SharePhase.SENDING)
+    private var chip by mutableStateOf(
+        E2eeChipModel(E2eeState.LOCAL_ONLY, "Local only", "Local only.")
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         UniSyncForegroundService.start(this)
 
         val action = intent?.action
         val mime = intent?.type ?: "text/plain"
+        if (action != Intent.ACTION_SEND) {
+            finish()
+            return
+        }
 
-        if (action == Intent.ACTION_SEND) {
-            CoroutineScope(Dispatchers.IO).launch {
-                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        val uri: Uri? = if (sharedText.isNullOrBlank()) readStreamUri() else null
+        val preview = describe(sharedText, uri, mime)
+
+        setContent {
+            val prefs: UniSyncPrefsState = rememberUniSyncPrefsState()
+            UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
+                ShareSheet(preview = preview, phase = phase, chip = chip, onDismiss = { finish() })
+            }
+        }
+
+        CoroutineScope(Dispatchers.IO).launch {
+            val ok = runCatching {
                 if (!sharedText.isNullOrBlank()) {
                     UniSyncBridge.captureText(sharedText, null, "Android Share", false)
-                } else {
-                    val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                    }
-                    if (uri != null) {
-                        handleSharedUri(uri, mime)
-                    }
+                } else if (uri != null) {
+                    handleSharedUri(uri, mime)
                 }
-                runOnUiThread {
-                    Toast.makeText(this@ShareActivity, "Synced via UniSync E2EE", Toast.LENGTH_SHORT).show()
-                    finish()
-                }
+                Unit
+            }.isSuccess
+            val status = runCatching { UniSyncBridge.getStatus() }.getOrNull()
+            val model = buildE2eeChip(status, syncing = false, relayConfigured = false)
+            withContext(Dispatchers.Main) {
+                chip = model
+                phase = if (ok) SharePhase.DONE else SharePhase.FAILED
             }
-        } else {
-            finish()
+            delay(if (ok) 1_100L else 2_200L)
+            withContext(Dispatchers.Main) {
+                if (!isFinishing) finish()
+                Unit
+            }
         }
     }
+
+    private fun readStreamUri(): Uri? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+
+    private fun describe(text: String?, uri: Uri?, mime: String): SharePreview = when {
+        !text.isNullOrBlank() -> {
+            val isUrl = text.trim().startsWith("http://") || text.trim().startsWith("https://")
+            SharePreview(if (isUrl) "Link" else "Text", text.trim().take(160))
+        }
+        uri != null && mime.startsWith("image/") -> SharePreview("Image", displayName(uri) ?: "Shared image")
+        uri != null -> SharePreview("File", displayName(uri) ?: "Shared file")
+        else -> SharePreview("Clip", "Nothing to send")
+    }
+
+    private fun displayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
 
     private fun handleSharedUri(uri: Uri, mime: String) {
         val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
@@ -61,6 +150,80 @@ class ShareActivity : Activity() {
             val cacheFile = File(cacheDir, "shared-${System.currentTimeMillis()}.bin")
             cacheFile.writeBytes(bytes)
             UniSyncBridge.captureFile(cacheFile.absolutePath, "Android Share")
+        }
+    }
+}
+
+@Composable
+private fun ShareSheet(
+    preview: SharePreview,
+    phase: SharePhase,
+    chip: E2eeChipModel,
+    onDismiss: () -> Unit
+) {
+    val c = UniSyncTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.scrim)
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                .background(c.surface.base)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .navigationBarsPadding()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                UniSyncMark(size = 32.dp)
+                Text(
+                    "Send to your Circle",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = c.text.primary,
+                    modifier = Modifier.weight(1f)
+                )
+                E2eeStatusChip(model = chip, onClick = {})
+            }
+            UniSyncCard(modifier = Modifier.fillMaxWidth()) {
+                Text(preview.typeLabel.uppercase(), style = UniSyncCaption, color = c.text.tertiary)
+                Text(
+                    preview.summary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.text.primary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                when (phase) {
+                    SharePhase.SENDING -> CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = c.accent.solid
+                    )
+                    SharePhase.DONE -> Icon(UniSyncIcons.CheckCircle, null, tint = c.status.success.fg, modifier = Modifier.size(20.dp))
+                    SharePhase.FAILED -> Icon(UniSyncIcons.Warning, null, tint = c.status.warning.fg, modifier = Modifier.size(20.dp))
+                }
+                Text(
+                    text = when (phase) {
+                        SharePhase.SENDING -> "Encrypting and sending…"
+                        SharePhase.DONE -> "Sent · end-to-end encrypted"
+                        SharePhase.FAILED -> "Couldn't send. Open UniSync to check your Circle."
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = c.text.primary
+                )
+            }
         }
     }
 }

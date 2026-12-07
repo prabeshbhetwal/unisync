@@ -11,11 +11,19 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
+    <!-- Package visibility (Android 11+): lets the Capture Hub detect the optional Shizuku app -->
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+    </queries>
+
     <application
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher"
         android:label="UniSync"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/Theme.UniSync">
 
         <!-- Main Jetpack Compose App -->
         <activity
@@ -68,6 +76,7 @@
         <service
             android:name=".service.UniSyncQuickTileService"
             android:exported="true"
+            android:icon="@drawable/ic_stat_unisync"
             android:label="Sync Clipboard"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
