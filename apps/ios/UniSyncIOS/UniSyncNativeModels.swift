@@ -1,0 +1,68 @@
+import Foundation
+
+// JSON envelopes and records emitted by crates/unisync-ffi's C ABI.
+struct NativeResult<Value: Decodable>: Decodable {
+    let ok: Bool
+    let data: Value?
+    let error: String?
+}
+struct NativeRecord: Decodable {
+    let id: UUID
+    let origin_device_name: String
+    let created_ms: Double
+    let primary_type: String
+    let preview_text: String
+    let source_app_name: String?
+    let is_code_snippet: Bool
+    let is_pinned: Bool
+    let tags: [String]
+    let total_size_bytes: Int
+    let file_name: String?
+    let thumbnail_b64: String?
+    let blob_cached: Bool
+
+    var item: PasteItem {
+        let type: PasteContentType
+        switch primary_type {
+        case "Text": type = is_code_snippet ? .code : .plainText
+        case "Url": type = .url
+        case "Html", "Rtf": type = .richHtml
+        case "Color": type = .color
+        case "Image": type = .image
+        case "File": type = .file
+        default: type = .plainText
+        }
+        return PasteItem(id: id, type: type, text: preview_text.isEmpty ? (file_name ?? "") : preview_text,
+                         pinned: is_pinned, tags: tags, sourceDevice: origin_device_name,
+                         sourceApp: source_app_name, createdAt: Date(timeIntervalSince1970: created_ms / 1000),
+                         cached: blob_cached, byteSize: total_size_bytes,
+                         data: thumbnail_b64.flatMap { Data(base64Encoded: $0) })
+    }
+}
+struct NativePeer: Decodable {
+    let device_id: String
+    let device_name: String
+    let platform: String
+    let is_self: Bool
+    let connected: Bool
+    let transport_tier: String?
+    var peer: CirclePeer {
+        let tier: TransportTier
+        switch transport_tier {
+        case "Lan": tier = .lan
+        case "MeshVpn": tier = .meshVpn
+        case "P2pIroh": tier = .p2p
+        case "OfflineRelay": tier = .relay
+        default: tier = .offline
+        }
+        return CirclePeer(deviceId: device_id, name: device_name, platform: platform, transportTier: tier, online: connected)
+    }
+}
+struct NativeStatus: Decodable {
+    let circle_id: String?
+    let circle_epoch: Int
+    let peers: [NativePeer]
+}
+struct NativeCapture: Decodable { let suppressed: Bool? }
+struct NativePair: Decodable { let peer_name: String; let peer_id: String }
+struct NativeStart: Decodable { let already_running: Bool? }

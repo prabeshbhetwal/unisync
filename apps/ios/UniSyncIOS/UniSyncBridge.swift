@@ -1,69 +1,73 @@
-// UniSync iOS SwiftUI Bridge — binds directly to `crates/unisync-ffi` C-ABI (`libunisync_ffi.a` / XCFramework).
-//
-// Build XCFramework on macOS:
-//   cargo build -p unisync-ffi --target aarch64-apple-ios --release
-//   cargo build -p unisync-ffi --target aarch64-apple-ios-sim --release
-//   xcodebuild -create-xcframework -library target/aarch64-apple-ios/release/libunisync_ffi.a \
-//     -library target/aarch64-apple-ios-sim/release/libunisync_ffi.a -output UniSyncFFI.xcframework
-
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
-@_silgen_name("unisync_ffi_start_engine")
-private func c_start_engine(_ dataDir: UnsafePointer<CChar>, _ deviceName: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+// The native C ABI is available only when the XCFramework is linked as UniSyncFFI.
+#if canImport(UniSyncFFI)
+import UniSyncFFI
+#endif
+#if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+@_silgen_name("unisync_ffi_start_ios") private func c_start(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_get_status") private func c_status() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_search") private func c_search(_ query: UnsafePointer<CChar>?, _ pinned: Bool, _ limit: UInt32) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_capture_text") private func c_capture(_ text: UnsafePointer<CChar>, _ html: UnsafePointer<CChar>?, _ app: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_pair_with_qr") private func c_pair(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_free_string") private func c_free(_ ptr: UnsafeMutablePointer<CChar>?)
+#endif
 
-@_silgen_name("unisync_ffi_stop_engine")
-private func c_stop_engine() -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("unisync_ffi_get_status")
-private func c_get_status() -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("unisync_ffi_search_items")
-private func c_search_items(_ query: UnsafePointer<CChar>?, _ pinnedOnly: Bool, _ limit: UInt32) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("unisync_ffi_capture_text")
-private func c_capture_text(_ text: UnsafePointer<CChar>, _ isSensitive: Bool) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("unisync_ffi_pair_with_qr")
-private func c_pair_with_qr(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("unisync_ffi_free_string")
-private func c_free_string(_ ptr: UnsafeMutablePointer<CChar>?)
-
-public final class UniSyncIOSBridge {
+public final class UniSyncIOSBridge: @unchecked Sendable {
     public static let shared = UniSyncIOSBridge()
     private init() {}
-
-    private func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
-        guard let ptr else { return #"{"ok":false,"error":"null ffi pointer"}"# }
-        defer { c_free_string(ptr) }
+    #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+    private func take(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+        guard let ptr else { return #"{"ok":false,"error":"null FFI response"}"# }
+        defer { c_free(ptr) }
         return String(cString: ptr)
     }
-
-    public func start(dataDir: String, deviceName: String = UIDevice.current.name) -> String {
-        dataDir.withCString { dirPtr in
-            deviceName.withCString { namePtr in
-                takeString(c_start_engine(dirPtr, namePtr))
-            }
-        }
+    #endif
+    public var available: Bool {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        true
+        #else
+        false
+        #endif
     }
-
-    public func stop() -> String { takeString(c_stop_engine()) }
-    public func status() -> String { takeString(c_get_status()) }
-
+    public func start(dataDir: String, deviceName: String) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return dataDir.withCString { dir in deviceName.withCString { take(c_start(dir, $0, 0)) } }
+        #else
+        return unavailable
+        #endif
+    }
+    public func status() -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return take(c_status())
+        #else
+        return unavailable
+        #endif
+    }
     public func search(query: String? = nil, pinnedOnly: Bool = false, limit: UInt32 = 50) -> String {
-        if let query {
-            return query.withCString { qPtr in takeString(c_search_items(qPtr, pinnedOnly, limit)) }
-        }
-        return takeString(c_search_items(nil, pinnedOnly, limit))
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        if let query { return query.withCString { take(c_search($0, pinnedOnly, limit)) } }
+        return take(c_search(nil, pinnedOnly, limit))
+        #else
+        return unavailable
+        #endif
     }
-
-    public func captureLocalPasteboard() -> String? {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else { return nil }
-        return text.withCString { tPtr in takeString(c_capture_text(tPtr, false)) }
+    public func capture(text: String) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return text.withCString { take(c_capture($0, nil, nil)) }
+        #else
+        return unavailable
+        #endif
     }
-
     public func pairWithQr(_ uri: String) -> String {
-        uri.withCString { uPtr in takeString(c_pair_with_qr(uPtr)) }
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return uri.withCString { take(c_pair($0)) }
+        #else
+        return unavailable
+        #endif
     }
+    private var unavailable: String { #"{"ok":false,"error":"Native engine unavailable"}"# }
 }
