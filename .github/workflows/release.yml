@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest, ubuntu-latest]
+        os: [macos-15, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +41,7 @@ jobs:
       matrix:
         include:
           - platform: macos-aarch64
-            os: macos-14
+            os: macos-15
           - platform: windows-x86_64
             os: windows-latest
           - platform: linux-x86_64
@@ -177,7 +177,7 @@ jobs:
   ios-xcframework:
     name: Build iOS XCFramework & Verify SwiftUI (arm64 + Simulator)
     needs: rust-test
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
