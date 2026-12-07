@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Monochrome silhouette of the Linked Clipboards mark (assets/icon-tray.svg) used as the
+    notification small icon and the Quick Settings tile icon. Strokes are 48 units so it stays
+    legible at 24 dp; the system tints it, so it is drawn in plain white.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:scaleX="1.4"
+        android:scaleY="1.4"
+        android:translateX="-102.4"
+        android:translateY="-99.6">
+        <path
+            android:pathData="M172,330 A44,44 0 0 1 128,286 V166 A44,44 0 0 1 172,122 H260 A44,44 0 0 1 304,166 V286 A44,44 0 0 1 260,330 H246"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="48"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M340,186 A44,44 0 0 1 384,230 V350 A44,44 0 0 1 340,394 H252 A44,44 0 0 1 208,350 V230 A44,44 0 0 1 252,186 H266"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="48"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M198,94 H234 A26,26 0 0 1 234,146 H198 A26,26 0 0 1 198,94 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M256,232 A16,16 0 0 1 263,262.4 L266,284 H246 L249,262.4 A16,16 0 0 1 256,232 Z" />
+    </group>
+</vector>

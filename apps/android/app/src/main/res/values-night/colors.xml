@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- surface.canvas (dark) -->
+    <color name="unisync_canvas">#FF0B0D12</color>
+</resources>

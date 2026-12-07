@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed (monochrome) launcher layer: same emblem, single color; the system tints it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.2"
+        android:scaleY="0.2"
+        android:translateX="2.8"
+        android:translateY="2.8">
+        <path
+            android:pathData="M176,330 H172 A44,44 0 0 1 128,286 V166 A44,44 0 0 1 172,122 H260 A44,44 0 0 1 304,166 V286 A44,44 0 0 1 260,330 H240"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="40"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M336,186 H340 A44,44 0 0 1 384,230 V350 A44,44 0 0 1 340,394 H252 A44,44 0 0 1 208,350 V230 A44,44 0 0 1 252,186 H272"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="40"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round" />
+        <path
+            android:fillColor="#FF000000"
+            android:pathData="M198,94 H234 A26,26 0 0 1 234,146 H198 A26,26 0 0 1 198,94 Z" />
+        <path
+            android:fillColor="#FF000000"
+            android:pathData="M256,232 A16,16 0 0 1 263,262.4 L266,284 H246 L249,262.4 A16,16 0 0 1 256,232 Z" />
+    </group>
+</vector>

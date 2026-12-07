@@ -1,0 +1,261 @@
+package org.unisync.android.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.ui.components.ClipCard
+import org.unisync.android.ui.components.ClipDetailSheet
+import org.unisync.android.ui.components.SectionLabel
+import org.unisync.android.ui.components.UniSyncFilterChips
+import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.components.UniSyncSearchField
+import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.ClipFilter
+import org.unisync.android.ui.state.isToday
+import org.unisync.android.ui.theme.UniSyncCaption
+import org.unisync.android.ui.theme.UniSyncSpacing
+import org.unisync.android.ui.theme.UniSyncTheme
+
+private data class FeedSection(val title: String, val items: List<PasteItem>)
+
+private fun buildSections(items: List<PasteItem>, nowMs: Long): List<FeedSection> {
+    val pinned = items.filter { it.isPinned }
+    val rest = items.filter { !it.isPinned }
+    val today = rest.filter { isToday(it.updatedMs, nowMs) }
+    val earlier = rest.filter { !isToday(it.updatedMs, nowMs) }
+    return listOf(
+        FeedSection("Pinned", pinned),
+        FeedSection("Today", today),
+        FeedSection("Earlier", earlier)
+    ).filter { it.items.isNotEmpty() }
+}
+
+/** Tab 1 — search, filter chips, sectioned clip feed, detail sheet, undo (DESIGN.md §10.3). */
+@Composable
+fun ClipboardScreen(
+    items: List<PasteItem>,
+    status: EngineStatus?,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    filter: ClipFilter,
+    onFilterChange: (ClipFilter) -> Unit,
+    pendingRemovalCount: Int,
+    pendingSecondsLeft: Int,
+    nowMs: Long,
+    actions: ClipActions,
+    onUndoRemovals: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = UniSyncTheme.colors
+    val listState = rememberLazyListState()
+    val fabExpanded by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
+    var detailId by remember { mutableStateOf<String?>(null) }
+    var confirmPinned by remember { mutableStateOf<PasteItem?>(null) }
+    val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
+    val sections = remember(items, nowMs / 60_000L) { buildSections(items, nowMs) }
+
+    fun requestDelete(item: PasteItem) {
+        if (item.isPinned) confirmPinned = item else actions.delete(item)
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            UniSyncSearchField(
+                value = query,
+                onValueChange = onQueryChange,
+                modifier = Modifier.padding(horizontal = UniSyncSpacing.screen)
+            )
+            Spacer(Modifier.height(8.dp))
+            UniSyncFilterChips(
+                options = ClipFilter.entries.toList(),
+                selected = filter,
+                label = { it.label },
+                onSelect = onFilterChange
+            )
+            if (pendingRemovalCount > 0) {
+                RecentlyRemovedChip(pendingRemovalCount, pendingSecondsLeft, onUndoRemovals)
+            }
+            if (sections.isEmpty()) {
+                EmptyFeed(
+                    searching = query.isNotBlank() || filter != ClipFilter.ALL,
+                    onCapture = actions::captureNow
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = UniSyncSpacing.screen,
+                        end = UniSyncSpacing.screen,
+                        top = 8.dp,
+                        bottom = 96.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
+                ) {
+                    sections.forEach { section ->
+                        item(key = "header-${section.title}") { SectionLabel(section.title) }
+                        items(section.items, key = { it.id }) { item ->
+                            ClipCard(
+                                item = item,
+                                thisDeviceId = thisDeviceId,
+                                nowMs = nowMs,
+                                onCopy = { actions.copy(item) },
+                                onTogglePin = { actions.togglePin(item) },
+                                onShare = { actions.share(item.previewText.ifBlank { item.fileName ?: "" }) },
+                                onDelete = { requestDelete(item) },
+                                onOpenDetail = { detailId = item.id }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        ExtendedFloatingActionButton(
+            onClick = actions::captureNow,
+            expanded = fabExpanded,
+            icon = { Icon(UniSyncIcons.Capture, contentDescription = null) },
+            text = { Text("Capture now", style = MaterialTheme.typography.labelLarge) },
+            containerColor = c.accent.solid,
+            contentColor = c.accent.onSolid,
+            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(UniSyncSpacing.screen)
+        )
+    }
+
+    val detailItem = detailId?.let { id -> items.firstOrNull { it.id == id } }
+    if (detailItem != null) {
+        ClipDetailSheet(
+            item = detailItem,
+            thisDeviceId = thisDeviceId,
+            onDismiss = { detailId = null },
+            onCopyPlain = { text ->
+                actions.copy(detailItem, text)
+                detailId = null
+            },
+            onShare = { text -> actions.share(text) },
+            onTogglePin = { actions.togglePin(detailItem) },
+            onDelete = {
+                detailId = null
+                requestDelete(detailItem)
+            },
+            onSaveEdit = { text -> actions.saveEditAsNew(text) },
+            onPullBlob = { actions.pullBlob(detailItem) },
+            onCopyValue = { text -> actions.copy(detailItem, text) }
+        )
+    }
+
+    confirmPinned?.let { pinned ->
+        AlertDialog(
+            onDismissRequest = { confirmPinned = null },
+            containerColor = c.surface.floating,
+            titleContentColor = c.text.primary,
+            textContentColor = c.text.secondary,
+            title = { Text("Remove pinned item?") },
+            text = { Text("It will disappear from every device in your Circle. You can undo for 60 seconds.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmPinned = null
+                        actions.delete(pinned)
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
+                ) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPinned = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit) {
+    val c = UniSyncTheme.colors
+    Row(
+        modifier = Modifier
+            .padding(horizontal = UniSyncSpacing.screen, vertical = 8.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onUndo)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(UniSyncIcons.Syncing, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
+        Text(
+            text = "Recently removed · $count · 0:${secondsLeft.coerceIn(0, 59).toString().padStart(2, '0')}",
+            style = UniSyncCaption,
+            color = c.accent.fg
+        )
+        Text("Undo", style = UniSyncCaption, color = c.accent.fg)
+    }
+}
+
+@Composable
+private fun EmptyFeed(searching: Boolean, onCapture: () -> Unit) {
+    val c = UniSyncTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(UniSyncIcons.Clipboard, null, tint = c.text.tertiary, modifier = Modifier.size(48.dp))
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = if (searching) "No matching clips" else "Nothing here yet",
+            style = MaterialTheme.typography.titleSmall,
+            color = c.text.primary
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = if (searching) "Try a different search or filter." else "Copy anything — it'll appear here, encrypted.",
+            style = MaterialTheme.typography.bodySmall,
+            color = c.text.secondary,
+            textAlign = TextAlign.Center
+        )
+        if (!searching) {
+            Spacer(Modifier.height(16.dp))
+            TextButton(onClick = onCapture) {
+                Text("Capture now", color = c.accent.fg)
+            }
+        }
+    }
+}

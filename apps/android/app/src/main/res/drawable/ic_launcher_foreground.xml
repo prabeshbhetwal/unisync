@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    UniSync "Linked Clipboards" emblem (assets/icon.svg, 512 grid) for the adaptive icon.
+    The 512-unit artwork is scaled by 0.2 and centered in the 108 dp canvas: the emblem
+    (256 x 300 units -> ~51 x 60 dp) stays inside the 66 dp safe zone.
+    The interlock gaps are real cut-outs: each card outline is an open path that stops
+    12 units short of the other card's stroke, so no masks are needed.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.2"
+        android:scaleY="0.2"
+        android:translateX="2.8"
+        android:translateY="2.8">
+        <!-- Card A (upper-left), cut where card B passes over it -->
+        <path
+            android:pathData="M176,330 H172 A44,44 0 0 1 128,286 V166 A44,44 0 0 1 172,122 H260 A44,44 0 0 1 304,166 V286 A44,44 0 0 1 260,330 H240"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="40"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round" />
+        <!-- Card B (lower-right), cut where card A passes over it -->
+        <path
+            android:pathData="M336,186 H340 A44,44 0 0 1 384,230 V350 A44,44 0 0 1 340,394 H252 A44,44 0 0 1 208,350 V230 A44,44 0 0 1 252,186 H272"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="40"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round" />
+        <!-- Clipboard clip on card A -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M198,94 H234 A26,26 0 0 1 234,146 H198 A26,26 0 0 1 198,94 Z" />
+        <!-- Keyhole in the shared overlap (the circle key) -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M256,232 A16,16 0 0 1 263,262.4 L266,284 H246 L249,262.4 A16,16 0 0 1 256,232 Z" />
+    </group>
+</vector>

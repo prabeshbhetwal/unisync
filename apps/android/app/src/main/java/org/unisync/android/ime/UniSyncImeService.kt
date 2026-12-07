@@ -2,148 +2,320 @@ package org.unisync.android.ime
 
 import android.content.ClipboardManager
 import android.content.Context
-import android.graphics.Color
+import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.ShizukuClipboardBridge
+import org.unisync.android.ui.state.ClipKind
+import org.unisync.android.ui.state.buildE2eeChip
+import org.unisync.android.ui.state.displayText
+import org.unisync.android.ui.state.formatBytes
+import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.middleTruncate
+import org.unisync.android.ui.state.parseColorClip
+import org.unisync.android.ui.state.relativeTime
+import org.unisync.android.ui.state.urlDomain
+import org.unisync.android.ui.theme.UniSyncExtendedColors
+import org.unisync.android.ui.theme.UniSyncPrefs
 
 /**
- * Layer 2: Built-in UniSync Clipboard Keyboard (IME).
- * Because active IMEs always hold input focus on Android 10+, switching to the UniSync
- * Clipboard Keyboard lets you:
- *  1. Capture the current Android clipboard with 1 tap (zero OS restrictions)
- *  2. Browse & paste any synced item from Mac, Windows, or Linux directly into the active text field
- *  3. Tap the globe/keyboard button to jump straight back to your regular keyboard
+ * Layer 2: Built-in UniSync Clipboard Keyboard (IME), restyled with the Encrypted Precision
+ * tokens and the user's Dark/Light + accent choice (`UniSyncPrefs`).
+ *
+ * Because an active IME always holds input focus on Android 10+, switching to this keyboard lets you:
+ *  1. Capture the current Android clipboard with 1 tap (zero OS restrictions) via **Grab**
+ *  2. Browse & paste any synced item (1-tap commit into the focused field)
+ *  3. Jump back to your regular keyboard with the keyboard-switcher button
  */
 class UniSyncImeService : InputMethodService() {
 
-    private var listContainer: LinearLayout? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    override fun onCreateInputView(): View {
+    private var colors: UniSyncExtendedColors? = null
+    private var listContainer: LinearLayout? = null
+    private var chipRow: LinearLayout? = null
+    private var e2eeLabel: TextView? = null
+    private var showPinned = false
+
+    private fun systemDark(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun resolveColors(): UniSyncExtendedColors =
+        UniSyncPrefs.resolveColors(this, systemDark())
+
+    override fun onCreateInputView(): View = buildRoot(resolveColors())
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        val fresh = resolveColors()
+        val old = colors
+        // Theme or accent changed in Settings since this view was built -> rebuild it.
+        if (old != null && (old.isDark != fresh.isDark || old.accentName != fresh.accentName)) {
+            setInputView(buildRoot(fresh))
+        }
+        captureCurrentClipboard()
+        refreshItems()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun buildRoot(c: UniSyncExtendedColors): View {
+        colors = c
+        val ripple = c.accent.ring.argb()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0F1117"))
-            setPadding(24, 18, 24, 24)
+            setBackgroundColor(c.surface.base.argb())
         }
+        root.addView(hairline(c.border.subtle.argb()))
 
+        // Header (44 dp): mark · UniSync · E2EE status · Grab · keyboard switcher
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(8), dp(6))
         }
-
-        val title = TextView(this).apply {
-            text = "UniSync E2EE Clipboard"
-            setTextColor(Color.WHITE)
-            textSize = 14f
+        header.addView(MarkView(this, c.brand.from.argb(), c.brand.via.argb(), c.brand.to.argb()).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+        })
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        titleCol.addView(imeLabel("UniSync", 15f, c.text.primary.argb(), bold = true))
+        val e2ee = imeLabel("Local only", 11f, c.e2ee.localOnly.fg.argb())
+        e2eeLabel = e2ee
+        titleCol.addView(e2ee)
+        header.addView(titleCol)
 
-        val syncBtn = Button(this).apply {
-            text = "Sync Now"
-            setOnClickListener {
-                captureCurrentClipboard()
+        header.addView(
+            pillButton("⚡ Grab", c.accent.onSolid.argb(), c.accent.solid.argb(), null, ripple) {
+                captureCurrentClipboard(announce = true)
                 refreshItems()
             }
-        }
-
-        val switchKbBtn = Button(this).apply {
-            text = "Keyboard"
-            setOnClickListener {
+        )
+        header.addView(
+            pillButton("⌨", c.text.primary.argb(), c.surface.overlay.argb(), c.border.default.argb(), ripple) {
                 val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                 imm.showInputMethodPicker()
+            }.apply {
+                contentDescription = "Switch keyboard"
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = dp(8) }
             }
-        }
-
-        header.addView(title)
-        header.addView(syncBtn)
-        header.addView(switchKbBtn)
+        )
         root.addView(header)
 
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                540
-            )
+        // Filter chips: Recent · Pinned
+        val chips = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12), dp(2), dp(12), dp(8))
         }
-        val itemsLayout = LinearLayout(this).apply {
+        chipRow = chips
+        rebuildChips(c)
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chips)
+        })
+
+        // Clip panel: 264 dp scrollable list of rich cards
+        val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 12, 0, 12)
+            setPadding(dp(12), dp(4), dp(12), dp(12))
         }
-        listContainer = itemsLayout
-        scroll.addView(itemsLayout)
-        root.addView(scroll)
+        listContainer = list
+        root.addView(ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(264))
+            addView(list)
+        })
 
         refreshItems()
         return root
     }
 
-    override fun onStartInputView(info: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
-        super.onStartInputView(info, restarting)
-        captureCurrentClipboard()
-        refreshItems()
+    private fun rebuildChips(c: UniSyncExtendedColors) {
+        val row = chipRow ?: return
+        row.removeAllViews()
+        listOf("Recent" to false, "Pinned" to true).forEach { (text, pinned) ->
+            val selected = showPinned == pinned
+            val chip = imeLabel(
+                text, 12f,
+                if (selected) c.accent.fg.argb() else c.text.secondary.argb(),
+                bold = selected
+            ).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(32)
+                setPadding(dp(14), 0, dp(14), 0)
+                background = rippleBg(
+                    if (selected) c.accent.subtle.argb() else c.surface.overlay.argb(),
+                    8f,
+                    if (selected) c.accent.border.argb() else c.border.default.argb(),
+                    c.accent.ring.argb()
+                )
+                isClickable = true
+                contentDescription = "$text clips"
+                setOnClickListener {
+                    showPinned = pinned
+                    rebuildChips(c)
+                    refreshItems()
+                }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) })
+        }
     }
 
-    private fun captureCurrentClipboard() {
-        runCatching {
+    private fun captureCurrentClipboard(announce: Boolean = false) {
+        val captured = runCatching {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = cm.primaryClip ?: return
-            if (clip.itemCount == 0) return
+            val clip = cm.primaryClip ?: return@runCatching false
+            if (clip.itemCount == 0) return@runCatching false
             val sensitive = ShizukuClipboardBridge.isClipSensitive(clip.description)
             val item = clip.getItemAt(0)
-            val text = item.coerceToText(this)?.toString() ?: return
-            if (text.isNotBlank()) {
-                UniSyncBridge.captureText(text, item.htmlText, "UniSync IME", sensitive)
-            }
+            val text = item.coerceToText(this)?.toString() ?: return@runCatching false
+            if (text.isBlank()) return@runCatching false
+            UniSyncBridge.captureText(text, item.htmlText, "UniSync IME", sensitive)
+            true
+        }.getOrDefault(false)
+        if (announce) {
+            Toast.makeText(this, if (captured) "Grabbed clipboard" else "Clipboard is empty", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun refreshItems() {
+        val c = colors ?: return
+        scope.launch {
+            val (status, items) = withContext(Dispatchers.IO) {
+                val s = runCatching { UniSyncBridge.getStatus() }.getOrNull()
+                val list = runCatching { UniSyncBridge.searchItems("", showPinned, 30) }.getOrDefault(emptyList())
+                s to list
+            }
+            val chip = buildE2eeChip(status, syncing = false, relayConfigured = false)
+            e2eeLabel?.text = chip.label
+            renderItems(c, items)
+        }
+    }
+
+    private fun renderItems(c: UniSyncExtendedColors, items: List<PasteItem>) {
         val container = listContainer ?: return
         container.removeAllViews()
-        val items = UniSyncBridge.searchItems("", false, 20)
         if (items.isEmpty()) {
-            container.addView(TextView(this).apply {
-                text = "No synced clipboard items yet."
-                setTextColor(Color.parseColor("#9CA3AF"))
-                setPadding(12, 24, 12, 24)
-            })
+            container.addView(
+                imeLabel(
+                    if (showPinned) "No pinned clips yet." else "Copy anything — it'll appear here, encrypted.",
+                    13f, c.text.tertiary.argb()
+                ).apply { setPadding(dp(4), dp(24), dp(4), dp(24)) }
+            )
             return
         }
+        val now = System.currentTimeMillis()
+        items.forEach { item -> container.addView(buildCard(c, item, now)) }
+    }
 
-        for (item in items) {
-            val card = LinearLayout(this).apply {
+    private fun buildCard(c: UniSyncExtendedColors, item: PasteItem, now: Long): View {
+        val kind = item.kind()
+        val text = item.displayText()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rippleBg(c.surface.raised.argb(), 12f, c.border.subtle.argb(), c.accent.ring.argb())
+            isClickable = true
+            isFocusable = true
+            contentDescription = "${kind.label}: ${text.take(60)}"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+            // 1-tap commit into the focused input field
+            setOnClickListener { currentInputConnection?.commitText(text, 1) }
+            // Long-press = pin / unpin
+            setOnLongClickListener {
+                scope.launch(Dispatchers.IO) { runCatching { UniSyncBridge.setPinned(item.id, !item.isPinned) } }
+                Toast.makeText(
+                    this@UniSyncImeService,
+                    if (item.isPinned) "Unpinned" else "Pinned",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshItems()
+                true
+            }
+        }
+        val tint = when (kind) {
+            ClipKind.TEXT -> c.contentType.text
+            ClipKind.CODE -> c.contentType.code
+            ClipKind.URL -> c.contentType.url
+            ClipKind.RICH -> c.contentType.html
+            ClipKind.IMAGE -> c.contentType.image
+            ClipKind.FILE -> c.contentType.file
+            ClipKind.COLOR -> c.contentType.color
+        }.argb()
+        val meta = buildString {
+            append(kind.label.uppercase())
+            append("  ·  ").append(item.originDeviceName.ifBlank { "This phone" })
+            append("  ·  ").append(relativeTime(item.updatedMs, now))
+            if (item.isPinned) append("  ·  Pinned")
+        }
+        card.addView(imeLabel(meta, 10f, tint, bold = true))
+
+        val body: View = when (kind) {
+            ClipKind.CODE -> imeLabel(text.take(240), 12.5f, c.code.fg.argb(), mono = true).apply {
+                maxLines = 4
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = roundedBg(c.code.bg.argb(), 8f)
+            }
+            ClipKind.URL -> LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#181B25"))
-                setPadding(24, 18, 24, 18)
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                lp.setMargins(0, 6, 0, 6)
-                layoutParams = lp
-                setOnClickListener {
-                    currentInputConnection?.commitText(item.previewText, 1)
+                addView(imeLabel(urlDomain(text), 14f, c.text.primary.argb(), bold = true))
+                addView(imeLabel(middleTruncate(text.trim(), 48), 12f, c.accent.fg.argb()))
+            }
+            ClipKind.COLOR -> {
+                val parsed = parseColorClip(text)
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(View(this@UniSyncImeService).apply {
+                        background = roundedBg(parsed?.color?.argb() ?: 0, 8f, c.border.default.argb())
+                        layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(10) }
+                    })
+                    addView(imeLabel(parsed?.hex ?: text.trim(), 14f, c.text.primary.argb(), mono = true))
                 }
             }
-            card.addView(TextView(this).apply {
-                text = "${item.originDeviceName} · ${item.primaryType}"
-                setTextColor(Color.parseColor("#818CF8"))
-                textSize = 11f
-            })
-            card.addView(TextView(this).apply {
-                text = item.previewText.take(180)
-                setTextColor(Color.parseColor("#F3F4F6"))
-                textSize = 13f
-                maxLines = 2
-            })
-            container.addView(card)
+            ClipKind.IMAGE -> imeLabel(
+                listOfNotNull(item.fileName ?: "Image", formatBytes(item.totalSizeBytes)).joinToString(" · "),
+                13f, c.text.secondary.argb()
+            )
+            ClipKind.FILE -> imeLabel(
+                "${middleTruncate(item.fileName ?: text, 32)} · ${formatBytes(item.totalSizeBytes)} · " +
+                    if (item.blobCached) "Cached" else "Lazy",
+                13f, c.text.primary.argb()
+            )
+            ClipKind.TEXT, ClipKind.RICH -> imeLabel(text.take(200), 13f, c.text.primary.argb()).apply { maxLines = 2 }
         }
+        body.setPadding(body.paddingLeft, body.paddingTop + dp(6), body.paddingRight, body.paddingBottom)
+        card.addView(body)
+        return card
     }
 }
