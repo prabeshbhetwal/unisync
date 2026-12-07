@@ -37,6 +37,31 @@ pub struct RelayEnvelope {
     pub ttl_secs: u64,
 }
 
+/// Persistent audience for an item and its mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharingScope {
+    Local,
+    NonApple,
+    Circle,
+}
+
+impl SharingScope {
+    pub fn allows(self, platform: crate::PlatformKind) -> bool {
+        match self {
+            Self::Local => false,
+            Self::NonApple => !platform.is_apple(),
+            Self::Circle => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaState {
+    pub scope: SharingScope,
+    pub base: PasteRecord,
+    pub mutations: Vec<PasteMutation>,
+}
+
 /// Top-level wire message exchanged over QUIC / iroh streams (always inside TLS 1.3 mTLS
 /// except `Pairing` which runs its own authenticated & encrypted SPAKE2 handshake).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +101,15 @@ pub enum WireMessage {
         cursors: Vec<(DeviceId, HlcTimestamp)>,
         /// Highest circle epoch known locally.
         circle_epoch: u64,
+    },
+    ReplicaHello,
+    ReplicaPush {
+        state: Box<ReplicaState>,
+        live: bool,
+    },
+    ReplicaAck {
+        item_id: Uuid,
+        digest: [u8; 32],
     },
     /// Live or catch-up clipboard item push (metadata + inline representations; blobs pulled lazily).
     PushPaste(PasteRecord),
@@ -219,6 +253,28 @@ mod tests {
     use super::*;
     use crate::types::{PasteRepresentation, PasteType, PlatformKind, TransportTier};
     use crate::PROTOCOL_VERSION;
+
+    #[test]
+    fn replication_keeps_the_legacy_summary_wire_shape() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum LegacyMessage {
+            SyncSummary {
+                cursors: Vec<(DeviceId, HlcTimestamp)>,
+                circle_epoch: u64,
+            },
+        }
+
+        let legacy = LegacyMessage::SyncSummary { cursors: Vec::new(), circle_epoch: 2 };
+        let mut payload = Vec::new();
+        ciborium::into_writer(&legacy, &mut payload).unwrap();
+        assert_eq!(decode_payload(&payload).unwrap(), WireMessage::SyncSummary {
+            cursors: Vec::new(),
+            circle_epoch: 2,
+        });
+        let hello = encode_frame(&WireMessage::ReplicaHello).unwrap();
+        assert!(ciborium::from_reader::<LegacyMessage, _>(&hello[4..]).is_err());
+        assert_eq!(decode_payload(&hello[4..]).unwrap(), WireMessage::ReplicaHello);
+    }
 
     #[test]
     fn roundtrip_wire_frame_and_qr_uri() {

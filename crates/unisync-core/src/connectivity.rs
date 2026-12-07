@@ -662,24 +662,9 @@ impl UniSyncEngine {
         });
         let engine = self.clone();
         tokio::spawn(async move {
-            engine.sync_ready_peer(id).await;
+            engine.on_peer_ready(id).await;
         });
         Ok(())
-    }
-
-    async fn sync_ready_peer(self: &Arc<Self>, id: DeviceId) {
-        if let (Ok((_, circle_epoch)), Ok(cursors)) =
-            (self.circle_id_and_epoch(), self.storage.get_sync_cursors())
-        {
-            self.send_to_peer(
-                id,
-                &WireMessage::SyncSummary {
-                    cursors,
-                    circle_epoch,
-                },
-            )
-            .await;
-        }
     }
 
     async fn serve_session(self: Arc<Self>, link: ActivePeerLink) {

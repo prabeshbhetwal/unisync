@@ -81,6 +81,7 @@ async fn e2e_pairing_circle_sync_lazy_files_mutations_revocation_and_backup() {
 
     let mut win_events = win.subscribe();
     let mut mac_events = mac.subscribe();
+    let mut android_events = android.subscribe();
 
     // -------------------------------------------------------------------------
     // 1. SPAKE2 6-digit PIN Pairing: PrabeshPC joins PraBookPro's Signed Circle
@@ -283,15 +284,16 @@ async fn e2e_pairing_circle_sync_lazy_files_mutations_revocation_and_backup() {
         .await
         .expect("Android connects directly to Windows via signed circle trust!");
 
-    // Android automatically catches up historical items (including `captured`!) via SyncSummary
+    // Catch-up updates history on Android without emitting a live clipboard event.
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(Some(item)) = android.storage().get_item(captured.id) {
-                if item.is_pinned {
-                    return;
+            match android_events.recv().await.unwrap() {
+                EngineEvent::RemoteHistoryUpdated(item) if item.id == captured.id && item.is_pinned => return,
+                EngineEvent::RemotePasteReceived(item) if item.id == captured.id => {
+                    panic!("historical replay emitted a live clipboard event");
                 }
+                _ => {}
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
         }
     })
     .await

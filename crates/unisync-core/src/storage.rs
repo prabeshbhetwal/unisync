@@ -1,3 +1,5 @@
+mod replication;
+
 use crate::clock::now_unix_ms;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -5,12 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 use unisync_protocol::{
-    CircleSnapshot, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteType,
+    CircleSnapshot, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteType, ReplicaState,
+    SharingScope,
 };
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("replication rejected: {0}")]
+    Replication(String),
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("CBOR serialization error: {0}")]
@@ -203,6 +208,37 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_tasks_due
                 ON durable_tasks (status, next_run_at_ms);
 
+            CREATE TABLE IF NOT EXISTS replica_state (
+                item_id TEXT PRIMARY KEY,
+                circle_id TEXT NOT NULL,
+                scope INTEGER NOT NULL,
+                digest BLOB NOT NULL,
+                state_cbor BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS replica_ack (
+                peer_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                digest BLOB NOT NULL,
+                PRIMARY KEY(peer_id, item_id)
+            );
+            CREATE TABLE IF NOT EXISTS replica_pending (
+                item_id TEXT NOT NULL,
+                field INTEGER NOT NULL,
+                mutation_cbor BLOB NOT NULL,
+                PRIMARY KEY(item_id, field)
+            );
+            CREATE TABLE IF NOT EXISTS mailbox_upload (
+                route TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                digest BLOB NOT NULL,
+                sent_at INTEGER NOT NULL,
+                PRIMARY KEY(route, item_id)
+            );
+            CREATE TABLE IF NOT EXISTS mailbox_checkpoint (
+                route TEXT PRIMARY KEY,
+                sequence INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS kv_config (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -333,17 +369,25 @@ impl Storage {
         let mut bytes = Vec::new();
         ciborium::into_writer(snapshot, &mut bytes)
             .map_err(|e| StorageError::Cbor(e.to_string()))?;
-        let conn = self.conn.lock().expect("db lock");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let circle_id = snapshot.latest_epoch.body.circle_id.to_hex();
+        tx.execute(
             "INSERT INTO circle_state (id, circle_id, epoch, snapshot_cbor)
              VALUES (1, ?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET circle_id = excluded.circle_id, epoch = excluded.epoch, snapshot_cbor = excluded.snapshot_cbor",
             params![
-                snapshot.latest_epoch.body.circle_id.to_hex(),
+                &circle_id,
                 snapshot.latest_epoch.body.epoch as i64,
                 bytes
             ],
         )?;
+        // MCP can explicitly queue a share before the native engine creates its first circle.
+        tx.execute(
+            "UPDATE replica_state SET circle_id = ?1 WHERE circle_id = '' AND scope > 0",
+            [&circle_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -378,6 +422,16 @@ impl Storage {
         local_ref_paths: &[(usize, PathBuf)],
         is_local_capture: bool,
     ) -> Result<InsertOutcome, StorageError> {
+        self.insert_scoped_paste(record, local_ref_paths, is_local_capture, SharingScope::Local)
+    }
+
+    pub fn insert_scoped_paste(
+        &self,
+        record: &PasteRecord,
+        local_ref_paths: &[(usize, PathBuf)],
+        is_local_capture: bool,
+        scope: SharingScope,
+    ) -> Result<InsertOutcome, StorageError> {
         record
             .validate_file_paths()
             .map_err(StorageError::UnsafePath)?;
@@ -397,10 +451,11 @@ impl Storage {
         if let Some(existing_raw) = existing_by_id {
             let existing: PasteRecord = ciborium::from_reader(existing_raw.as_slice())
                 .map_err(|e| StorageError::Cbor(e.to_string()))?;
-            if record.updated_hlc <= existing.updated_hlc {
+            if replica_state(&tx, record.id)?.is_some() || !replication::wins(record.updated_hlc, record, existing.updated_hlc, &existing)? {
                 return Ok(InsertOutcome::IgnoredOlderThanExisting);
             }
-            write_paste_row(&tx, record, local_ref_paths)?;
+            let record = replication::apply_pending(&tx, record.clone())?;
+            write_paste_row(&tx, &record, local_ref_paths)?;
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
             tx.commit()?;
             return Ok(InsertOutcome::PromotedExisting(record.clone()));
@@ -418,12 +473,20 @@ impl Storage {
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND created_phys_ms BETWEEN ?3 AND ?4
+                           AND origin_device_id = ?5
+                           AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?6
+                           AND (?6 = 0 OR EXISTS (
+                               SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
+                                 AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
+                           ))
                          LIMIT 1",
                         params![
                             record.content_hash.as_slice(),
                             record.primary_type.as_u8() as i64,
                             min_ts,
-                            max_ts
+                            max_ts,
+                            record.origin_device_id.to_hex(),
+                            replication::scope_value(scope)
                         ],
                         |r| r.get(0),
                     )
@@ -431,7 +494,7 @@ impl Storage {
                 if dup.is_some() {
                     return Ok(InsertOutcome::SuppressedDuplicateImage);
                 }
-            } else if record.primary_type != PasteType::File {
+            } else if record.primary_type != PasteType::File && record.tags.is_empty() {
                 // 24-hour non-file content dedup: promote existing untagged/unpinned row's timestamp
                 let cutoff = record.created_hlc.physical_ms.saturating_sub(86_400_000) as i64;
                 let dup_raw: Option<Vec<u8>> = tx
@@ -439,12 +502,21 @@ impl Storage {
                         "SELECT record_cbor FROM paste_items
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
-                           AND created_phys_ms >= ?3
+                           AND created_phys_ms >= ?3 AND is_pinned = 0
+                           AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
+                           AND origin_device_id = ?4
+                           AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
+                           AND (?5 = 0 OR EXISTS (
+                               SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
+                                 AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
+                           ))
                          ORDER BY updated_phys_ms DESC LIMIT 1",
                         params![
                             record.content_hash.as_slice(),
                             record.primary_type.as_u8() as i64,
-                            cutoff
+                            cutoff,
+                            record.origin_device_id.to_hex(),
+                            replication::scope_value(scope)
                         ],
                         |r| r.get(0),
                     )
@@ -452,6 +524,13 @@ impl Storage {
                 if let Some(raw) = dup_raw {
                     let mut promoted: PasteRecord = ciborium::from_reader(raw.as_slice())
                         .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    if promoted.updated_hlc >= record.updated_hlc {
+                        return Ok(InsertOutcome::IgnoredOlderThanExisting);
+                    }
+                    if let Some(mut state) = replica_state(&tx, promoted.id)? {
+                        state.base.updated_hlc = record.updated_hlc;
+                        replication::save_state(&tx, &state)?;
+                    }
                     promoted.updated_hlc = record.updated_hlc;
                     write_paste_row(&tx, &promoted, local_ref_paths)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
@@ -461,8 +540,16 @@ impl Storage {
             }
         }
 
-        // 3. Normal insert
-        write_paste_row(&tx, record, local_ref_paths)?;
+        // Persist the audience and initial revision in the same transaction.
+        if is_local_capture {
+            replication::save_state(&tx, &ReplicaState {
+                scope,
+                base: record.clone(),
+                mutations: Vec::new(),
+            })?;
+        }
+        let record = replication::apply_pending(&tx, record.clone())?;
+        write_paste_row(&tx, &record, local_ref_paths)?;
         update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
         tx.commit()?;
         Ok(InsertOutcome::Inserted(record.clone()))
@@ -475,108 +562,7 @@ impl Storage {
         mutation: &PasteMutation,
         local_only_delete: bool,
     ) -> Result<bool, StorageError> {
-        let mut conn = self.conn.lock().expect("db lock");
-        let tx = conn.transaction()?;
-
-        let item_id = mutation.item_id().to_string();
-        let raw: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT record_cbor FROM paste_items WHERE id = ?1",
-                params![item_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        let Some(raw) = raw else {
-            return Ok(false);
-        };
-        let mut rec: PasteRecord =
-            ciborium::from_reader(raw.as_slice()).map_err(|e| StorageError::Cbor(e.to_string()))?;
-
-        if local_only_delete {
-            if let PasteMutation::Delete { .. } = mutation {
-                tx.execute(
-                    "UPDATE paste_items SET local_only_deleted = 1 WHERE id = ?1",
-                    params![item_id],
-                )?;
-                tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![item_id])?;
-                tx.commit()?;
-                return Ok(true);
-            }
-        }
-
-        if mutation.hlc() <= rec.updated_hlc {
-            return Ok(false);
-        }
-
-        match mutation {
-            PasteMutation::Delete { hlc, .. } => {
-                rec.is_deleted = true;
-                rec.updated_hlc = *hlc;
-            }
-            PasteMutation::Restore { hlc, .. } => {
-                rec.is_deleted = false;
-                rec.updated_hlc = *hlc;
-            }
-            PasteMutation::SetPinned { pinned, hlc, .. } => {
-                rec.is_pinned = *pinned;
-                rec.updated_hlc = *hlc;
-            }
-            PasteMutation::SetTags { tags, hlc, .. } => {
-                rec.tags = tags.clone();
-                rec.updated_hlc = *hlc;
-            }
-            PasteMutation::EditText {
-                new_text,
-                new_html,
-                hlc,
-                ..
-            } => {
-                let text_bytes = new_text.as_bytes().to_vec();
-                rec.content_hash = *blake3::hash(&text_bytes).as_bytes();
-                if let Some(rep) = rec
-                    .representations
-                    .iter_mut()
-                    .find(|r| r.rep_type == PasteType::Text || r.rep_type == PasteType::Url)
-                {
-                    rep.size_bytes = text_bytes.len() as u64;
-                    rep.inline_data = Some(text_bytes);
-                }
-                if let Some(html) = new_html {
-                    let html_bytes = html.as_bytes().to_vec();
-                    if let Some(rep) = rec
-                        .representations
-                        .iter_mut()
-                        .find(|r| r.rep_type == PasteType::Html)
-                    {
-                        rep.size_bytes = html_bytes.len() as u64;
-                        rep.inline_data = Some(html_bytes);
-                    }
-                }
-                rec.updated_hlc = *hlc;
-            }
-            PasteMutation::SetOcrText { ocr_text, hlc, .. } => {
-                rec.ocr_text = Some(ocr_text.clone());
-                rec.updated_hlc = *hlc;
-            }
-            PasteMutation::SetUrlTitle { url_title, hlc, .. } => {
-                rec.url_title = Some(url_title.clone());
-                rec.updated_hlc = *hlc;
-            }
-        }
-
-        // If Restore mutation arrives, also clear any local_only_deleted flag so undo works cleanly
-        if matches!(mutation, PasteMutation::Restore { .. }) {
-            tx.execute(
-                "UPDATE paste_items SET local_only_deleted = 0 WHERE id = ?1",
-                params![item_id],
-            )?;
-        }
-
-        write_paste_row(&tx, &rec, &[])?;
-        update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
-        tx.commit()?;
-        Ok(true)
+        self.apply_mutation_inner(mutation, local_only_delete, false)
     }
 
     pub fn get_item(&self, item_id: Uuid) -> Result<Option<PasteRecord>, StorageError> {
@@ -743,7 +729,10 @@ impl Storage {
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
             "SELECT record_cbor FROM paste_items
-             WHERE local_only_deleted = 0
+             WHERE local_only_deleted = 0 AND EXISTS (
+                 SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
+                   AND s.scope = 2 AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
+             )
              ORDER BY updated_phys_ms ASC, updated_logical ASC",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
@@ -915,7 +904,10 @@ impl Storage {
         )?;
         tx.execute(
             "DELETE FROM paste_items
-             WHERE is_pinned = 0
+             WHERE is_pinned = 0 AND is_deleted = 0
+               AND NOT (local_only_deleted = 1 AND EXISTS (
+                   SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id AND s.scope > 0
+               ))
                AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                AND (
                    (primary_type IN (3, 4) AND updated_phys_ms < ?1)
@@ -940,7 +932,7 @@ impl Storage {
             {
                 let mut stmt = tx.prepare(
                     "SELECT id, total_size_bytes FROM paste_items
-                     WHERE is_deleted = 0 AND is_pinned = 0
+                     WHERE is_deleted = 0 AND is_pinned = 0 AND local_only_deleted = 0
                        AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                      ORDER BY updated_phys_ms ASC, updated_logical ASC",
                 )?;
@@ -974,6 +966,13 @@ impl Storage {
                 tx.execute("DELETE FROM paste_items WHERE id = ?1", params![&id])?;
             }
         }
+
+        // Private clipboard state has no outstanding delivery after local eviction.
+        tx.execute(
+            "DELETE FROM replica_state WHERE scope = 0
+               AND NOT EXISTS (SELECT 1 FROM paste_items p WHERE p.id = replica_state.item_id)",
+            [],
+        )?;
 
         // Only return hashes that have ZERO remaining references in `paste_representations`
         let mut orphaned = Vec::new();
@@ -1055,6 +1054,29 @@ fn index_manifest(
     Ok(())
 }
 
+use replication::replica_state;
+
+pub(crate) fn text_content_hash(
+    plain: &[u8],
+    rich: impl IntoIterator<Item = (PasteType, impl AsRef<[u8]>)>,
+) -> [u8; 32] {
+    let mut rich = rich.into_iter().peekable();
+    if rich.peek().is_none() {
+        return *blake3::hash(plain).as_bytes();
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"unisync-rich-text-v1");
+    hash.update(&(plain.len() as u64).to_be_bytes());
+    hash.update(plain);
+    for (kind, bytes) in rich {
+        let bytes = bytes.as_ref();
+        hash.update(&[kind.as_u8()]);
+        hash.update(&(bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn write_paste_row(
     tx: &rusqlite::Transaction<'_>,
     rec: &PasteRecord,
@@ -1074,6 +1096,14 @@ fn write_paste_row(
             total_size_bytes, expires_at_ms, record_cbor
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18)
         ON CONFLICT(id) DO UPDATE SET
+            origin_device_id = excluded.origin_device_id,
+            created_phys_ms = excluded.created_phys_ms,
+            created_logical = excluded.created_logical,
+            created_node_id = excluded.created_node_id,
+            primary_type = excluded.primary_type,
+            source_app_id = excluded.source_app_id,
+            source_app_name = excluded.source_app_name,
+            is_code_snippet = excluded.is_code_snippet,
             updated_phys_ms = excluded.updated_phys_ms,
             updated_logical = excluded.updated_logical,
             updated_node_id = excluded.updated_node_id,
@@ -1330,6 +1360,207 @@ mod tests {
         }
     }
 
+    fn replication_circle(storage: &Storage) -> unisync_protocol::CircleId {
+        let circle = unisync_protocol::CircleId([8; 16]);
+        storage.conn.lock().unwrap().execute(
+            "INSERT INTO circle_state VALUES (1, ?1, 1, x'00')",
+            [circle.to_hex()],
+        ).unwrap();
+        circle
+    }
+
+    #[test]
+    fn replication_deduplicates_exact_rich_text_and_bounds_delivery_payloads() {
+        let storage = Storage::open_in_memory(&[7; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let first = make_text_record(origin, "same text", 400, 0);
+        let rich_record = |mut record: PasteRecord, html: &str| {
+            record.content_hash = text_content_hash(b"same text", [(PasteType::Html, html)]);
+            record.primary_type = PasteType::Html;
+            record.representations.push(PasteRepresentation {
+                rep_type: PasteType::Html,
+                mime_type: "text/html".into(),
+                inline_data: Some(html.as_bytes().to_vec()),
+                blob_ref: None,
+                size_bytes: html.len() as u64,
+            });
+            record
+        };
+        let first = rich_record(first, "<b>same text</b>");
+        let second = rich_record(make_text_record(origin, "same text", 401, 0), "<i>same text</i>");
+        for record in [&first, &second] {
+            assert!(matches!(storage.insert_scoped_paste(record, &[], true, SharingScope::Circle).unwrap(),
+                InsertOutcome::Inserted(_)));
+        }
+        let third = rich_record(make_text_record(origin, "same text", 402, 0), "<i>same text</i>");
+        assert!(matches!(storage.insert_scoped_paste(&third, &[], true, SharingScope::Circle).unwrap(),
+            InsertOutcome::PromotedExisting(record) if record.id == second.id));
+
+        let oversized = make_text_record(origin, &"x".repeat(256 * 1024), 403, 0);
+        assert!(storage.insert_scoped_paste(&oversized, &[], true, SharingScope::Circle).is_err());
+        assert!(storage.get_item(oversized.id).unwrap().is_none());
+        assert!(storage.replica_for_delivery(circle, oversized.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn replication_repairs_older_gaps_across_pages_and_recipient_restarts() {
+        use unisync_protocol::PlatformKind;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("replication.db");
+        let storage = Storage::open(&path, &[9; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let peer = DeviceId([2; 16]);
+        let other = DeviceId([3; 16]);
+        let receiver = Storage::open_in_memory(&[7; 32]).unwrap();
+        replication_circle(&receiver);
+        let latest = 9_000_000_000_000;
+        let records: Vec<_> = (0..503).map(|i| {
+            let row = make_text_record(origin, &format!("record {i}"), latest, i);
+            storage.insert_scoped_paste(&row, &[], true, SharingScope::Circle).unwrap();
+            row
+        }).collect();
+        let last = records.last().unwrap();
+        let state = storage.replica_for_delivery(circle, last.id).unwrap().unwrap();
+        let (_, digest) = receiver.accept_replica(&state).unwrap();
+        storage.acknowledge_replica(peer, last.id, digest).unwrap();
+        assert_eq!(receiver.get_sync_cursors().unwrap()[0].1, last.updated_hlc);
+
+        let deleted = records[0].id;
+        storage.apply_mutation(&PasteMutation::Delete {
+            item_id: deleted,
+            hlc: HlcTimestamp::new(latest, 503, origin),
+        }, false).unwrap();
+        let first = storage.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap();
+        assert_eq!(first.len(), 32);
+        for (_, state) in &first {
+            let (_, digest) = receiver.accept_replica(state).unwrap();
+            storage.acknowledge_replica(peer, state.base.id, digest).unwrap();
+        }
+        drop(storage);
+
+        let storage = Storage::open(&path, &[9; 32]).unwrap();
+        assert!(storage.restored_clock(origin).unwrap().tick() > HlcTimestamp::new(latest, 503, origin));
+        let mut remaining = 0;
+        loop {
+            let page = storage.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap();
+            if page.is_empty() { break; }
+            remaining += page.len();
+            for (_, state) in page {
+                let (changed, digest) = receiver.accept_replica(&state).unwrap();
+                assert!(changed.is_some());
+                assert!(receiver.accept_replica(&state).unwrap().0.is_none());
+                storage.acknowledge_replica(peer, state.base.id, digest).unwrap();
+            }
+        }
+        assert_eq!(remaining, 470);
+        assert!(receiver.get_item(deleted).unwrap().unwrap().is_deleted);
+        assert_eq!(storage.pending_replicas(circle, other, PlatformKind::Linux, "", 600).unwrap().len(), 503);
+
+        // A previous ACK must never satisfy a new revision of the same item.
+        storage.apply_mutation(&PasteMutation::SetPinned {
+            item_id: last.id,
+            pinned: true,
+            hlc: HlcTimestamp::new(latest, 504, origin),
+        }, false).unwrap();
+        storage.acknowledge_replica(peer, last.id, digest).unwrap();
+        assert_eq!(storage.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn replication_keeps_private_and_unscoped_rows_out_of_direct_and_mailbox_replay() {
+        use unisync_protocol::PlatformKind;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("privacy.db");
+        let storage = Storage::open(&path, &[9; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let peer = DeviceId([2; 16]);
+        let legacy = make_text_record(origin, "private or public legacy item", 500, 0);
+        storage.insert_or_merge_paste(&legacy, &[], false).unwrap();
+        let private = make_text_record(origin, "same text", 501, 0);
+        let skip = make_text_record(origin, "same text", 502, 0);
+        let public = make_text_record(origin, "same text", 503, 0);
+        for (record, scope) in [(&private, SharingScope::Local), (&skip, SharingScope::NonApple),
+            (&public, SharingScope::Circle)] {
+            assert!(matches!(storage.insert_scoped_paste(record, &[], true, scope).unwrap(),
+                InsertOutcome::Inserted(_)));
+            storage.apply_mutation(&PasteMutation::SetPinned {
+                item_id: record.id,
+                pinned: true,
+                hlc: HlcTimestamp::new(504, 0, peer),
+            }, false).unwrap();
+        }
+        storage.advance_mailbox("example route", 42).unwrap();
+        drop(storage);
+
+        let storage = Storage::open(&path, &[9; 32]).unwrap();
+        assert_eq!(storage.mailbox_checkpoint("example route").unwrap(), 42);
+        assert_eq!(storage.all_visible_items().unwrap().len(), 4);
+        let apple = storage.pending_replicas(circle, peer, PlatformKind::MacOs, "", 20).unwrap();
+        assert_eq!(apple.iter().map(|(_, s)| s.base.id).collect::<Vec<_>>(), vec![public.id]);
+        let android = storage.pending_replicas(circle, peer, PlatformKind::Android, "", 20).unwrap();
+        assert_eq!(android.len(), 2);
+        let offline = storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", 8).unwrap();
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].base.id, public.id);
+        storage.mark_mailbox_uploaded("route", &offline[0]).unwrap();
+        assert!(storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", 8).unwrap().is_empty());
+        storage.apply_mutation(&PasteMutation::Delete {
+            item_id: public.id,
+            hlc: HlcTimestamp::new(505, 0, origin),
+        }, true).unwrap();
+        assert!(storage.pending_replicas(circle, peer, PlatformKind::MacOs, "", 20).unwrap().is_empty());
+        assert!(!storage.get_item(public.id).unwrap().unwrap().is_deleted);
+        assert!(storage.restore_local_only_deleted(public.id).unwrap());
+        assert_eq!(storage.items_newer_than(&[], 20).unwrap()[0].id, public.id);
+    }
+
+    #[test]
+    fn replication_merges_out_of_order_fields_and_equal_version_conflicts() {
+        let left = Storage::open_in_memory(&[7; 32]).unwrap();
+        let right = Storage::open_in_memory(&[8; 32]).unwrap();
+        let circle = replication_circle(&left);
+        replication_circle(&right);
+        let origin = DeviceId([1; 16]);
+        let base = make_text_record(origin, "copy", 400, 0);
+        let mut first = ReplicaState {
+            scope: SharingScope::Circle,
+            base: base.clone(),
+            mutations: vec![
+                PasteMutation::Delete { item_id: base.id, hlc: HlcTimestamp::new(500, 0, origin) },
+                PasteMutation::SetPinned { item_id: base.id, pinned: true, hlc: HlcTimestamp::new(450, 0, origin) },
+            ],
+        };
+        let mut second = ReplicaState {
+            scope: SharingScope::Circle,
+            base: base.clone(),
+            mutations: vec![PasteMutation::SetPinned {
+                item_id: base.id, pinned: false, hlc: HlcTimestamp::new(450, 0, origin),
+            }],
+        };
+        second.base.source_app_name = Some("equal-clock divergent metadata".into());
+        left.accept_replica(&first).unwrap();
+        left.accept_replica(&second).unwrap();
+        right.accept_replica(&second).unwrap();
+        right.accept_replica(&first).unwrap();
+        let merged = left.replica_for_delivery(circle, base.id).unwrap().unwrap();
+        assert_eq!(merged, right.replica_for_delivery(circle, base.id).unwrap().unwrap());
+        assert!(left.get_item(base.id).unwrap().unwrap().is_deleted);
+        assert_eq!(merged.mutations.len(), 2);
+        first.scope = SharingScope::NonApple;
+        assert!(left.accept_replica(&first).is_err());
+
+        let legacy = make_text_record(origin, "legacy", 100, 0);
+        let delete = PasteMutation::Delete { item_id: legacy.id, hlc: HlcTimestamp::new(120, 0, origin) };
+        assert!(!left.apply_mutation_inner(&delete, false, true).unwrap());
+        left.insert_or_merge_paste(&legacy, &[], false).unwrap();
+        assert!(left.get_item(legacy.id).unwrap().unwrap().is_deleted);
+        assert!(left.replica_for_delivery(circle, legacy.id).unwrap().is_none());
+    }
     #[test]
     fn legacy_bundle_reference_migrates_without_changing_record() {
         let dir = tempdir().unwrap();
