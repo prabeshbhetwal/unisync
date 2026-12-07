@@ -11,6 +11,18 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(8);
 const CONTACT_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 impl UniSyncEngine {
+
+    pub(super) fn remember_pairing_address(&self, circle: CircleId, peer: DeviceId, address: SocketAddr) {
+        let mut contact = self.saved_contact(peer);
+        contact.observed = now_unix_ms();
+        contact.addresses.retain(|addr| addr != &address);
+        contact.addresses.insert(0, address);
+        if let Ok(json) = serde_json::to_string(&contact) {
+            if let Err(e) = self.storage.save_peer_contact(circle, peer, &json) {
+                warn!("could not persist pairing route: {e}");
+            }
+        }
+    }
     /// Refresh discovery and retry offline members when a client returns to the foreground.
     pub fn refresh_connectivity(&self) {
         self.connectivity.refresh.store(true, Ordering::Release);
@@ -662,7 +674,10 @@ impl UniSyncEngine {
         });
         let engine = self.clone();
         tokio::spawn(async move {
-            engine.on_peer_ready(id).await;
+            if let Err(error) = engine.reconcile_circle_with_peer(id).await {
+                debug!(peer = %id, %error, "circle reconciliation deferred");
+            }
+            if engine.member_profile(id).is_ok() { engine.on_peer_ready(id).await; }
         });
         Ok(())
     }
