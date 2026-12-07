@@ -8,6 +8,7 @@ const MAILBOX_PAGE: u32 = 8;
 impl UniSyncEngine {
     /// Transport calls this on both sides after authenticating and registering the link.
     pub(super) async fn on_peer_ready(self: &Arc<Self>, peer_id: DeviceId) {
+        self.resume_peer_transfers(peer_id);
         self.legacy_replica_peers
             .lock()
             .expect("legacy replicas")

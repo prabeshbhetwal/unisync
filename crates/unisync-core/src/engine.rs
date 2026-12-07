@@ -20,7 +20,7 @@ use crate::policy::{
 use crate::relay_client::RelayClient;
 use crate::storage::{InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
-    collect_transfer_entries, compute_speed_and_eta, stream_recv_file, stream_send_file,
+    collect_transfer_entries, compute_speed_and_eta, receive_file_part, ack_file, stream_open_file,
     FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream, TransferDirection,
     TransferSnapshot, TransferStatus,
 };
@@ -229,7 +229,7 @@ pub struct UniSyncEngine {
     config: RwLock<EngineConfig>,
     identity: DeviceIdentity,
     clock: HlcClock,
-    storage: Storage,
+    storage: Arc<Storage>,
     blob_store: BlobStore,
     circle: Arc<RwLock<Option<CircleManager>>>,
     quic: Arc<QuicTransport>,
@@ -260,9 +260,13 @@ impl UniSyncEngine {
         let identity = vault.load_or_create_identity()?;
         let device_id = identity.device_id();
 
-        let storage = Storage::open(config.data_dir.join("unisync.db"), identity.db_master_key())?;
-        let blob_store = BlobStore::new(config.data_dir.join("blobs"), *identity.blob_master_key())?
-            .with_ref_threshold(config.local_ref_threshold_bytes);
+        let storage = Arc::new(Storage::open(
+            config.data_dir.join("unisync.db"),
+            identity.db_master_key(),
+        )?);
+        let blob_store =
+            BlobStore::new(config.data_dir.join("blobs"), *identity.blob_master_key())?
+                .with_ref_threshold(config.local_ref_threshold_bytes);
 
         let clock = storage.restored_clock(device_id)?;
         let circle_slot: Arc<RwLock<Option<CircleManager>>> = Arc::new(RwLock::new(None));
@@ -327,10 +331,16 @@ impl UniSyncEngine {
         let (events, _) = broadcast::channel(512);
         let (shutdown_tx, _) = broadcast::channel(8);
 
-        let transfers = Arc::new(FileTransferStore::new(
+        let journal = crate::storage::transfers::TransferJournal::new(
+            storage.clone(),
+            &identity,
+            circle_slot.clone(),
+        )?;
+        let transfers = Arc::new(FileTransferStore::open(
             config.download_dir.clone(),
             config.auto_accept_file_transfers,
-        ));
+            journal,
+        )?);
 
         let engine = Arc::new(Self {
             config: RwLock::new(config.clone()),
@@ -578,6 +588,7 @@ impl UniSyncEngine {
 
     /// Shuts down mDNS, QUIC, and background workers gracefully.
     pub fn shutdown(&self) {
+        self.transfers.stop();
         self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
         #[cfg(feature = "iroh-transport")]
@@ -1811,7 +1822,7 @@ impl UniSyncEngine {
         let (resp_tx, resp_rx) = oneshot::channel();
         let cancel_flag = self
             .transfers
-            .insert_outgoing(snapshot.clone(), source_map, resp_tx);
+            .insert_outgoing(snapshot.clone(), source_map, resp_tx)?;
         let _ = self
             .events
             .send(EngineEvent::FileTransferUpdated(snapshot.clone()));
@@ -1881,9 +1892,12 @@ impl UniSyncEngine {
 
         // Spawn async sender worker
         let eng = self.clone();
+        let mut stop = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
-            eng.run_outgoing_transfer_worker(transfer_id, peer_id, entries, cancel_flag, resp_rx)
-                .await;
+            tokio::select! {
+                _ = stop.recv() => {},
+                _ = eng.run_outgoing_transfer_worker(transfer_id, peer_id, entries, cancel_flag, resp_rx, false) => {}
+            }
         });
 
         Ok(snapshot)
@@ -1979,6 +1993,19 @@ impl UniSyncEngine {
         .map_err(|e| e.to_string())
     }
 
+    fn resume_peer_transfers(self: &Arc<Self>, peer: DeviceId) {
+        for (snapshot, flag, rx) in self.transfers.recovered_workers(peer) {
+            let engine = self.clone();
+            let mut stop = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.recv() => {},
+                    _ = engine.run_outgoing_transfer_worker(snapshot.transfer_id, peer, snapshot.entries, flag, rx, true) => {}
+                }
+            });
+        }
+    }
+
     async fn run_outgoing_transfer_worker(
         self: &Arc<Self>,
         transfer_id: Uuid,
@@ -1986,6 +2013,7 @@ impl UniSyncEngine {
         entries: Vec<unisync_protocol::TransferFileEntry>,
         cancel_flag: Arc<std::sync::atomic::AtomicBool>,
         resp_rx: oneshot::Receiver<OfferDecision>,
+        recovering: bool,
     ) {
         let mut resp_rx = resp_rx;
         let decision = match tokio::time::timeout(std::time::Duration::from_secs(600), async {
@@ -2016,6 +2044,7 @@ impl UniSyncEngine {
             Err(_) => {
                 if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
                     st.snapshot.status = TransferStatus::Failed;
+                    st.sender_accepted = false;
                     st.snapshot.error = Some("timed out waiting for recipient to accept".into());
                 }) {
                     let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
@@ -2039,7 +2068,11 @@ impl UniSyncEngine {
                 TransferStatus::Declined
             };
             if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
-                if !st.snapshot.is_terminal() {
+                if !matches!(
+                    st.snapshot.status,
+                    TransferStatus::Completed | TransferStatus::Cancelled
+                ) {
+                    st.sender_accepted = false;
                     st.snapshot.status = status;
                     st.snapshot.error = decision.reason.clone();
                 }
@@ -2051,10 +2084,22 @@ impl UniSyncEngine {
 
         let started_at = Instant::now();
         if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
+            if st.cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
             st.started_at = started_at;
+            st.sender_accepted = true;
+            if recovering {
+                st.completed_file_bytes = 0;
+                st.snapshot.completed_files = 0;
+                st.snapshot.transferred_bytes = 0;
+                st.snapshot.error = None;
+            }
             st.snapshot.status = TransferStatus::Transferring;
         }) {
             let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+        } else {
+            return;
         }
 
         let resume_map: HashMap<u32, u64> = decision
@@ -2069,14 +2114,14 @@ impl UniSyncEngine {
             }
             let local_path = {
                 let mut found = None;
-                let _ = self.transfers.update_state(transfer_id, |st| {
+                let _ = self.transfers.progress(transfer_id, |st| {
                     found = st.local_sources.get(&entry.file_index).cloned();
                     st.snapshot.current_file = Some(entry.relative_path.clone());
                     st.active_file_bytes = 0;
                 });
                 match found {
                     Some(p) => p,
-                    None => continue,
+                    None => return,
                 }
             };
 
@@ -2087,7 +2132,7 @@ impl UniSyncEngine {
                     return;
                 }
                 let result: Result<(), String> = async {
-                    if attempt > 0 {
+                    if recovering || attempt > 0 {
                         match self
                             .query_transfer(peer_id, transfer_id, Some(entry.file_index))
                             .await?
@@ -2115,12 +2160,21 @@ impl UniSyncEngine {
                         .await
                         .map_err(|e| e.to_string())?;
                     let mut last_emit = Instant::now();
-                    stream_send_file(
+                    let file = tokio::fs::File::open(&local_path)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.transfers.authorize_source(
+                        transfer_id,
+                        entry.file_index,
+                        &file.metadata().await.map_err(|e| e.to_string())?,
+                    )?;
+                    stream_open_file(
                         &mut send,
                         &mut recv,
                         transfer_id,
                         entry.file_index,
                         &local_path,
+                        file,
                         start_offset,
                         &cancel_flag,
                         |file_bytes_sent| {
@@ -2129,7 +2183,7 @@ impl UniSyncEngine {
                             if !should_emit {
                                 return;
                             }
-                            if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
+                            if let Some(snap) = self.transfers.progress(transfer_id, |st| {
                                 st.active_file_bytes = file_bytes_sent;
                                 let total_done =
                                     st.completed_file_bytes.saturating_add(file_bytes_sent);
@@ -2187,6 +2241,7 @@ impl UniSyncEngine {
                             } else {
                                 TransferStatus::Failed
                             };
+                            st.restart_worker = !is_cancel;
                             st.snapshot.error = Some(err.clone());
                             st.snapshot.bytes_per_sec = 0;
                             st.snapshot.eta_secs = None;
@@ -2229,8 +2284,9 @@ impl UniSyncEngine {
         let _guard = lock.lock().await;
         let save_dir = save_dir_override.unwrap_or_else(|| self.transfers.default_download_dir());
         std::fs::create_dir_all(&save_dir)?;
+        let save_dir = std::fs::canonicalize(save_dir)?;
 
-        let (peer_id, entries, total_files) = {
+        let (peer_id, entries) = {
             let snap = self
                 .transfers
                 .get_snapshot(transfer_id)
@@ -2241,36 +2297,20 @@ impl UniSyncEngine {
             if snap.status != TransferStatus::Offered {
                 return Err(EngineError::State("offer already decided".into()));
             }
-            (snap.peer_device_id, snap.entries, snap.total_files)
+            (snap.peer_device_id, snap.entries)
         };
 
         // Pre-create any directory entries safely under `save_dir`
         for entry in entries.iter().filter(|e| e.is_dir) {
-            if validate_relative_path(&entry.relative_path).is_ok() {
-                let mut dir = save_dir.clone();
-                for seg in entry.relative_path.split('/') {
-                    dir.push(seg);
-                }
-                std::fs::create_dir_all(&dir)?;
-            }
+            let dir = crate::transfer::checked_destination(&save_dir, &entry.relative_path)
+                .map_err(EngineError::State)?;
+            std::fs::create_dir_all(dir)?;
         }
 
         let updated = self
             .transfers
-            .update_state(transfer_id, |st| {
-                st.started_at = Instant::now();
-                st.snapshot.save_dir = Some(save_dir.clone());
-                st.snapshot.status = if total_files == 0 {
-                    TransferStatus::Completed
-                } else {
-                    TransferStatus::Transferring
-                };
-                if total_files == 0 {
-                    st.snapshot.eta_secs = Some(0);
-                }
-            })
-            .ok_or_else(|| EngineError::State("transfer disappeared".into()))?;
-
+            .decide_incoming(transfer_id, Some(save_dir), None)
+            .map_err(EngineError::State)?;
         let _ = self
             .events
             .send(EngineEvent::FileTransferUpdated(updated.clone()));
@@ -2304,21 +2344,10 @@ impl UniSyncEngine {
             .receive_lock(transfer_id, current.peer_device_id)
             .ok_or_else(|| EngineError::State("not an incoming offer".into()))?;
         let _guard = lock.lock().await;
-        if !self
-            .transfers
-            .get_snapshot(transfer_id)
-            .is_some_and(|s| s.status == TransferStatus::Offered)
-        {
-            return Err(EngineError::State("offer already decided".into()));
-        }
         let snap = self
             .transfers
-            .update_state(transfer_id, |st| {
-                st.cancel_flag.store(true, Ordering::SeqCst);
-                st.snapshot.status = TransferStatus::Declined;
-                st.snapshot.error = reason.clone();
-            })
-            .ok_or_else(|| EngineError::State("transfer not found".into()))?;
+            .decide_incoming(transfer_id, None, reason.clone())
+            .map_err(EngineError::State)?;
         let _ = self
             .events
             .send(EngineEvent::FileTransferUpdated(snap.clone()));
@@ -2371,6 +2400,9 @@ impl UniSyncEngine {
             return;
         };
         let _guard = lock.lock().await;
+        if self.transfers.reconcile_install(transfer_id).is_err() {
+            return;
+        }
         let Some(snap) = self.transfers.get_snapshot(transfer_id) else {
             let _ = send
                 .write_wire(&WireMessage::FileTransferAck {
@@ -2421,10 +2453,9 @@ impl UniSyncEngine {
         {
             return;
         }
-        let save_dir = snap
-            .save_dir
-            .clone()
-            .unwrap_or_else(|| self.transfers.default_download_dir());
+        let Some(part_path) = self.transfers.partial_path(transfer_id, file_index) else {
+            return;
+        };
         let cancel_flag = self
             .transfers
             .cancel_flag(transfer_id)
@@ -2438,13 +2469,13 @@ impl UniSyncEngine {
         });
 
         let mut last_emit = Instant::now();
-        let res = stream_recv_file(
+        let res = receive_file_part(
             &mut send,
             &mut recv,
             transfer_id,
             file_index,
-            &save_dir,
             &entry.relative_path,
+            &part_path,
             start_offset,
             expected_remaining_bytes,
             entry.unix_mode,
@@ -2454,7 +2485,7 @@ impl UniSyncEngine {
                 if !should_emit {
                     return;
                 }
-                if let Some(updated) = self.transfers.update_state(transfer_id, |st| {
+                if let Some(updated) = self.transfers.progress(transfer_id, |st| {
                     st.active_file_bytes = file_bytes_recv;
                     let total_done = st.completed_file_bytes.saturating_add(file_bytes_recv);
                     st.snapshot.transferred_bytes = total_done.min(st.snapshot.total_bytes);
@@ -2473,29 +2504,24 @@ impl UniSyncEngine {
         )
         .await;
 
-        match res {
-            Ok(saved_path) => {
-                if let Some(updated) = self.transfers.update_state(transfer_id, |st| {
-                    st.finished_indices.insert(file_index);
-                    st.completed_file_bytes =
-                        st.completed_file_bytes.saturating_add(entry.size_bytes);
-                    st.active_file_bytes = 0;
-                    st.snapshot.completed_files = st.snapshot.completed_files.saturating_add(1);
-                    st.snapshot.saved_paths.push(saved_path.clone());
-                    st.snapshot.transferred_bytes =
-                        st.completed_file_bytes.min(st.snapshot.total_bytes);
-                    if st.snapshot.completed_files >= st.snapshot.total_files {
-                        st.snapshot.status = TransferStatus::Completed;
-                        st.snapshot.current_file = None;
-                        st.snapshot.transferred_bytes = st.snapshot.total_bytes;
-                        st.snapshot.eta_secs = Some(0);
-                    }
-                }) {
-                    let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
-                }
+        match res.and_then(|digest| {
+            self.transfers
+                .install_file(transfer_id, file_index, &part_path, digest)
+        }) {
+            Ok(updated) => {
+                let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
+                ack_file(&mut send, transfer_id, file_index).await;
             }
             Err(err) => {
                 let is_cancel = cancel_flag.load(Ordering::Relaxed);
+                if is_cancel
+                    && self
+                        .transfers
+                        .get_snapshot(transfer_id)
+                        .is_some_and(|s| s.status == TransferStatus::Cancelled)
+                {
+                    let _ = std::fs::remove_file(&part_path);
+                }
                 if let Some(updated) = self.transfers.update_state(transfer_id, |st| {
                     if !st.snapshot.is_terminal() {
                         st.snapshot.status = if is_cancel {
@@ -3109,6 +3135,7 @@ impl UniSyncEngine {
             } => {
                 let lock = self.transfers.receive_lock(transfer_id, from_peer)?;
                 let _guard = lock.lock().await;
+                self.transfers.reconcile_install(transfer_id).ok()?;
                 let snap = self.transfers.get_snapshot(transfer_id)?;
                 if snap.direction != TransferDirection::Incoming
                     || snap.status == TransferStatus::Offered
@@ -3126,10 +3153,7 @@ impl UniSyncEngine {
                         .entries
                         .iter()
                         .find(|entry| entry.file_index == index && !entry.is_dir)?;
-                    let path = snap
-                        .save_dir?
-                        .join(&entry.relative_path)
-                        .with_file_name(format!(".unisync-part-{transfer_id}-{index}.tmp"));
+                    let path = self.transfers.partial_path(transfer_id, index)?;
                     let completed = self.transfers.file_finished(transfer_id, index);
                     let offset = if completed {
                         entry.size_bytes
@@ -3217,8 +3241,18 @@ impl UniSyncEngine {
                     created_at_ms: if created_at_ms > 0 { created_at_ms } else { now },
                     updated_at_ms: now,
                 };
-                if !self.transfers.insert_incoming(snapshot.clone()) {
-                    return None;
+                match self.transfers.insert_incoming(snapshot.clone()) {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(error) => {
+                        warn!("persist incoming offer: {error}");
+                        return Some(WireMessage::FileTransferResponse {
+                            transfer_id,
+                            accepted: false,
+                            reason: Some("could not record file offer".into()),
+                            resume_offsets: Vec::new(),
+                        });
+                    }
                 }
                 let _ = self.events.send(EngineEvent::FileTransferUpdated(snapshot));
 
@@ -3611,6 +3645,7 @@ impl UniSyncEngine {
                 None => (HashSet::new(), false, None),
             }
         };
+        self.transfers.remove_unauthorized();
         let removed: Vec<ActivePeerLink> = {
             let mut links = self.peer_links.write().await;
             let ids: Vec<DeviceId> = links
@@ -3861,9 +3896,10 @@ fn collect_clipboard_dir_entries(
 mod transfer_recovery_tests {
     use super::*;
     use tempfile::tempdir;
+    use crate::transfer::stream_send_file;
     use unisync_protocol::TransferFileEntry;
 
-    fn config(root: &Path, name: &str) -> EngineConfig {
+    pub(super) fn config(root: &Path, name: &str) -> EngineConfig {
         let mut cfg =
             EngineConfig::default_for(root.to_owned(), name.to_string(), PlatformKind::MacOs);
         cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
@@ -3875,7 +3911,7 @@ mod transfer_recovery_tests {
         cfg
     }
 
-    async fn pair(a: &Arc<UniSyncEngine>, b: &Arc<UniSyncEngine>) {
+    pub(super) async fn pair(a: &Arc<UniSyncEngine>, b: &Arc<UniSyncEngine>) {
         let pin = a
             .start_pairing_acceptor(PairingMode::Pin6, 120)
             .unwrap()
@@ -3939,7 +3975,19 @@ mod transfer_recovery_tests {
             Some(WireMessage::FileTransferAck { ok: false, .. })
         ));
         link.quic.as_ref().unwrap().close(0u32.into(), b"interrupted transfer");
-        a.ensure_connected(peer).await.unwrap();
+        let replacement = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Ok(next) = a.transfer_link(peer).await {
+                    if next.session != link.session && !next.is_closed() {
+                        return next;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(replacement.session, link.session);
         assert!(matches!(
             a.query_transfer(peer, id, Some(0)).await.unwrap(),
             WireMessage::FileTransferCheckpoint {
@@ -3970,22 +4018,10 @@ mod transfer_recovery_tests {
             }
         };
         // A valid suffix cannot conceal a damaged local prefix.
-        std::fs::write(
-            dst.path()
-                .join("downloads")
-                .join(format!(".unisync-part-{id}-0.tmp")),
-            b"xxx",
-        )
-        .unwrap();
+        std::fs::write(b.transfers.partial_path(id, 0).unwrap(), b"xxx").unwrap();
         assert!(send_remaining(3).await.unwrap_err().contains("integrity"));
         assert!(!dst.path().join("downloads/file").exists());
-        std::fs::write(
-            dst.path()
-                .join("downloads")
-                .join(format!(".unisync-part-{id}-0.tmp")),
-            b"abc",
-        )
-        .unwrap();
+        std::fs::write(b.transfers.partial_path(id, 0).unwrap(), b"abc").unwrap();
         let mut snapshot = b.get_transfer(id).unwrap();
         snapshot.direction = TransferDirection::Outgoing;
         snapshot.peer_device_id = peer;
@@ -3994,7 +4030,8 @@ mod transfer_recovery_tests {
         let (tx, rx) = oneshot::channel();
         let flag = a
             .transfers
-            .insert_outgoing(snapshot, HashMap::from([(0, path)]), tx);
+            .insert_outgoing(snapshot, HashMap::from([(0, path)]), tx)
+            .unwrap();
         // Trigger the worker's real retry loop with an obsolete offset. The receiver
         // reports the durable prefix, and the worker hashes it before resuming.
         a.transfers.deliver_offer_response(
@@ -4010,7 +4047,7 @@ mod transfer_recovery_tests {
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            a.run_outgoing_transfer_worker(id, peer, entries, flag, rx),
+            a.run_outgoing_transfer_worker(id, peer, entries, flag, rx, false),
         )
         .await
         .unwrap();
@@ -4039,21 +4076,20 @@ mod transfer_recovery_tests {
         incoming.status = TransferStatus::Offered;
         incoming.completed_files = 0;
         incoming.saved_paths.clear();
-        b.transfers.insert_incoming(incoming.clone());
+        b.transfers.insert_incoming(incoming.clone()).unwrap();
         b.accept_transfer(next, None).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         incoming.direction = TransferDirection::Outgoing;
         incoming.peer_device_id = peer;
         let entries = incoming.entries.clone();
         let (tx, rx) = oneshot::channel();
-        let flag = a.transfers.insert_outgoing(
-            incoming,
-            HashMap::from([(0, src.path().join("file"))]),
-            tx,
-        );
+        let flag = a
+            .transfers
+            .insert_outgoing(incoming, HashMap::from([(0, src.path().join("file"))]), tx)
+            .unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(12),
-            a.run_outgoing_transfer_worker(next, peer, entries, flag, rx),
+            a.run_outgoing_transfer_worker(next, peer, entries, flag, rx, false),
         )
         .await
         .unwrap();
@@ -4136,3 +4172,7 @@ mod transfer_recovery_tests {
             .is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "engine/transfer_restart_tests.rs"]
+mod transfer_restart_tests;

@@ -50,7 +50,7 @@ reqwest.workspace = true
 
 rusqlite = { version = "0.43", default-features = false, features = ["modern_sqlite", "functions", "vtab"] }
 tracing.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tracing-subscriber.workspace = true
