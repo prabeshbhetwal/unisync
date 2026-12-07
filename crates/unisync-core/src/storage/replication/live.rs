@@ -208,8 +208,8 @@ impl Storage {
     ) -> Result<Option<ReplicaState>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let raw: Option<Vec<u8>> = conn.query_row(
-            "SELECT s.state_cbor FROM replica_state s LEFT JOIN paste_items p ON p.id = s.item_id
-             WHERE s.item_id = ?1 AND s.circle_id = ?2 AND s.scope > 0 AND COALESCE(p.local_only_deleted, 0) = 0
+            "SELECT s.state_cbor FROM replica_state s JOIN paste_items p ON p.id = s.item_id
+             WHERE s.item_id = ?1 AND s.circle_id = ?2 AND s.scope > 0 AND p.local_only_deleted = 0
              AND NOT EXISTS (
                  SELECT 1 FROM replica_live_offer o WHERE o.peer_id = ?3 AND o.item_id = s.item_id
                     AND o.expires_ms > ?4 AND (o.attempts < ?5 OR o.next_attempt_ms > ?4)
