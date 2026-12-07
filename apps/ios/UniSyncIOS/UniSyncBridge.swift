@@ -16,6 +16,8 @@ import UniSyncFFI
 @_silgen_name("unisync_ffi_search_items") private func c_search(_ query: UnsafePointer<CChar>?, _ pinned: Bool, _ limit: UInt32) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_capture_text") private func c_capture(_ text: UnsafePointer<CChar>, _ html: UnsafePointer<CChar>?, _ app: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_pair_with_qr") private func c_pair(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_request_nearby_pairing") private func c_request_nearby(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_respond_to_nearby_pairing") private func c_respond_nearby(_ id: UnsafePointer<CChar>, _ approve: Bool) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_send_files") private func c_send_files(_ peerId: UnsafePointer<CChar>, _ pathsJson: UnsafePointer<CChar>, _ note: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_list_transfers") private func c_list_transfers() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_accept_transfer") private func c_accept_transfer(_ transferId: UnsafePointer<CChar>, _ saveDir: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
@@ -103,6 +105,22 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func pairWithQr(_ uri: String) -> String {
         #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
         return uri.withCString { take(c_pair($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func requestNearbyPairing(_ id: String) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return id.withCString { take(c_request_nearby($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func respondToNearbyPairing(_ id: String, approve: Bool) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return id.withCString { take(c_respond_nearby($0, approve)) }
         #else
         return unavailable
         #endif

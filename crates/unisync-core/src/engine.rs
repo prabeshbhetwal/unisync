@@ -1,4 +1,7 @@
 mod replication;
+mod nearby_pairing;
+pub use nearby_pairing::NearbyPairingPrompt;
+use nearby_pairing::NearbyPairing;
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
 use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
@@ -148,6 +151,7 @@ pub enum EngineEvent {
         circle_id: CircleId,
         epoch: u64,
     },
+    NearbyPairingChanged,
     FileTransferUpdated(TransferSnapshot),
 }
 
@@ -247,6 +251,7 @@ pub struct UniSyncEngine {
     pairing_guard: Mutex<PairingGuard>,
     pending_pairing: Mutex<Option<PendingAcceptorSecret>>,
     pairing_sessions: Mutex<AcceptorSessionTable>,
+    nearby_pairing: NearbyPairing,
     reconcile_inflight: Mutex<HashSet<DeviceId>>,
     peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
     connectivity: Connectivity,
@@ -364,6 +369,7 @@ impl UniSyncEngine {
             pairing_guard: Mutex::new(PairingGuard::new()),
             pending_pairing: Mutex::new(None),
             pairing_sessions: Mutex::new(AcceptorSessionTable::new()),
+            nearby_pairing: NearbyPairing::default(),
             reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: AsyncRwLock::new(HashMap::new()),
             connectivity: Connectivity::default(),
@@ -2741,6 +2747,11 @@ impl UniSyncEngine {
 
         if alpn.as_deref() == Some(UNISYNC_PAIR_ALPN) {
             self.handle_incoming_pairing_quic(conn).await;
+            return;
+        }
+
+        if alpn.as_deref() == Some(crate::network::NEARBY_PAIR_ALPN) {
+            self.serve_nearby_pairing(conn).await;
             return;
         }
 

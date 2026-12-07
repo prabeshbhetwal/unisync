@@ -73,7 +73,26 @@ struct NativeStatus: Decodable {
     let circle_id: String?
     let circle_epoch: Int
     let peers: [NativePeer]
+    let nearby_unpaired: [NativeNearbyDevice]?
+    let nearby_pairing: NativeNearbyPairing?
 }
+struct NativeNearbyDevice: Decodable, Identifiable, Sendable {
+    let device_id: String
+    let device_name: String
+    let platform: String
+    let supports_nearby_pairing: Bool
+    var id: String { device_id }
+}
+struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
+    let request_id: String
+    let device_name: String
+    let platform: String
+    let verification_code: String
+    let incoming: Bool
+    var id: String { request_id }
+}
+struct NativeNearbyPairingResult: Decodable { let peer_name: String }
+struct NativeNearbyPairingDecision: Decodable { let responded: Bool }
 struct NativeCapture: Decodable { let suppressed: Bool? }
 struct NativePair: Decodable { let peer_name: String; let peer_id: String }
 struct NativeStart: Decodable { let already_running: Bool? }

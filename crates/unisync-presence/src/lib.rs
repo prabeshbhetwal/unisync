@@ -39,6 +39,7 @@ pub struct DiscoveredView {
     pub addr: Option<String>,
     pub iroh_node_id: Option<String>,
     pub has_direct_endpoint: bool,
+    pub supports_nearby_pairing: bool,
 }
 
 /// `UniSyncEngine::peer_diagnostics` fields, copied so this crate does not
@@ -82,6 +83,7 @@ pub struct NearbyDevice {
     pub platform: String,
     pub addr: String,
     pub iroh_node_id: Option<String>,
+    pub supports_nearby_pairing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +215,7 @@ pub fn unpaired_nearby(
                 platform: peer.platform.clone(),
                 addr,
                 iroh_node_id: nonempty(peer.iroh_node_id.clone()),
+                supports_nearby_pairing: peer.supports_nearby_pairing,
             })
         })
         .collect()
@@ -505,6 +508,7 @@ mod tests {
             addr: addr.map(str::to_string),
             iroh_node_id: iroh.map(str::to_string),
             has_direct_endpoint: direct,
+            supports_nearby_pairing: false,
         }
     }
 

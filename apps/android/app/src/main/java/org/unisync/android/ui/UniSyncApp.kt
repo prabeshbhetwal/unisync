@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -24,6 +25,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -128,6 +130,29 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
     var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
     var syncing by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    status?.nearbyPairing?.takeIf { it.incoming }?.let { prompt ->
+        var responding by remember(prompt.requestId) { mutableStateOf(false) }
+        fun respond(approve: Boolean) {
+            responding = true
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve) }.getOrNull()
+                }
+                if (result?.optBoolean("ok") != true) {
+                    responding = false
+                    actions.message(result?.optString("error") ?: "Pairing request expired")
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { if (!responding) respond(false) },
+            title = { Text("Pair with ${prompt.deviceName}?") },
+            text = { Text("${prompt.platform} · Confirm the requesting device shows code ${prompt.code}.") },
+            confirmButton = { TextButton(enabled = !responding, onClick = { respond(true) }) { Text("Approve") } },
+            dismissButton = { TextButton(enabled = !responding, onClick = { respond(false) }) { Text("Deny") } }
+        )
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         scope.launch {

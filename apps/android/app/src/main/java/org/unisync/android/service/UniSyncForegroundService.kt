@@ -19,6 +19,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.unisync.android.R
 import org.unisync.android.nativebridge.PasteItem
@@ -70,6 +72,31 @@ class UniSyncForegroundService : Service() {
                 applyRemotePasteToAndroidClipboard(item)
             }
         }
+        scope.launch {
+            val notifications = getSystemService(NotificationManager::class.java)
+            UniSyncBridge.stateVersion.map {
+                runCatching { UniSyncBridge.getStatus()?.nearbyPairing?.takeIf { it.incoming } }.getOrNull()
+            }.distinctUntilChanged().collect { prompt ->
+                if (prompt == null) {
+                    notifications.cancel(PAIRING_NOTIFICATION_ID)
+                } else {
+                    val openApp = PendingIntent.getActivity(
+                        this@UniSyncForegroundService, PAIRING_NOTIFICATION_ID,
+                        Intent(this@UniSyncForegroundService, MainActivity::class.java),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                    val notification = NotificationCompat.Builder(this@UniSyncForegroundService, PAIRING_CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_stat_unisync)
+                        .setContentTitle("UniSync pairing request")
+                        .setContentText("${prompt.deviceName} wants to pair. Open UniSync to respond.")
+                        .setContentIntent(openApp)
+                        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                        .setAutoCancel(true)
+                        .build()
+                    runCatching { notifications.notify(PAIRING_NOTIFICATION_ID, notification) }
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -83,6 +110,7 @@ class UniSyncForegroundService : Service() {
             if (multicastLock?.isHeld == true) multicastLock?.release()
         }
         UniSyncBridge.stop()
+        getSystemService(NotificationManager::class.java).cancel(PAIRING_NOTIFICATION_ID)
         super.onDestroy()
     }
 
@@ -110,6 +138,9 @@ class UniSyncForegroundService : Service() {
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
+            nm.createNotificationChannel(NotificationChannel(
+                PAIRING_CHANNEL_ID, "UniSync pairing requests", NotificationManager.IMPORTANCE_DEFAULT
+            ))
         }
     }
 
@@ -133,6 +164,8 @@ class UniSyncForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "unisync_sync_channel"
         private const val NOTIFICATION_ID = 14129
+        private const val PAIRING_CHANNEL_ID = "unisync_pairing_requests"
+        private const val PAIRING_NOTIFICATION_ID = 14130
 
         fun start(context: Context) {
             val intent = Intent(context, UniSyncForegroundService::class.java)

@@ -22,6 +22,7 @@ use unisync_protocol::{
 
 /// ALPN for unpaired devices performing RFC 9382 SPAKE2 pairing over encrypted QUIC.
 pub const UNISYNC_PAIR_ALPN: &[u8] = b"/unisync/pair/1";
+pub(crate) const NEARBY_PAIR_ALPN: &[u8] = b"/unisync/pair/nearby/1";
 
 /// Default UDP/QUIC listen port (falls back to OS ephemeral port if occupied).
 pub const DEFAULT_QUIC_PORT: u16 = 14129;
@@ -61,6 +62,7 @@ pub struct DiscoveredPeer {
     pub iroh_node_id: Option<String>,
     pub endpoints: Vec<EndpointAddr>,
     pub protocol_version: u32,
+    pub supports_nearby_pairing: bool,
 }
 
 /// Enumerates local network interfaces and ranks them strictly by UniSync's 4-tier priority:
@@ -387,7 +389,11 @@ impl QuicTransport {
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(vec![cert], key)
             .map_err(|e| NetworkError::Tls(e.to_string()))?;
-        server_tls.alpn_protocols = vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()];
+        server_tls.alpn_protocols = vec![
+            UNISYNC_ALPN.to_vec(),
+            UNISYNC_PAIR_ALPN.to_vec(),
+            NEARBY_PAIR_ALPN.to_vec(),
+        ];
 
         let quic_server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
             .map_err(|e| NetworkError::Tls(e.to_string()))?;
@@ -454,6 +460,18 @@ impl QuicTransport {
             .await
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
         Ok(conn)
+    }
+
+    pub(crate) async fn connect_for_nearby_pairing(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<quinn::Connection, NetworkError> {
+        let cfg = self.build_client_config(vec![NEARBY_PAIR_ALPN.to_vec()], true, None)?;
+        self.endpoint
+            .connect_with(cfg, addr, "unisync.local")
+            .map_err(|e| NetworkError::Quic(e.to_string()))?
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))
     }
 
     fn build_client_config(
@@ -560,6 +578,7 @@ impl MdnsDiscovery {
         props.insert("id".to_string(), device_id.to_hex());
         props.insert("name".to_string(), device_name.to_string());
         props.insert("os".to_string(), (platform as u8).to_string());
+        props.insert("nearby-pair".to_string(), "1".to_string());
         if let Some(node_id) = iroh_node_id {
             props.insert("iroh".to_string(), node_id.to_string());
         }
@@ -677,6 +696,7 @@ impl MdnsDiscovery {
                         iroh_node_id,
                         endpoints,
                         protocol_version: version,
+                        supports_nearby_pairing: props.get_property_val_str("nearby-pair") == Some("1"),
                     })).is_err() { break; }
                 }
             }

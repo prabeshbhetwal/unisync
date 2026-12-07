@@ -1,5 +1,5 @@
 use crate::circle::{CircleEpoch, CircleKeyGrant, DeviceProfile};
-use crate::pairing::PairingMessage;
+use crate::pairing::{NearbyPairingMessage, PairingMessage};
 use crate::types::{
     CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, TransferFileEntry,
     TransferResumeOffset,
@@ -228,6 +228,7 @@ pub enum WireMessage {
     CircleKeyGrant(CircleKeyGrant),
     /// Both peers selected this authenticated link for application traffic.
     SessionReady { session: Uuid },
+    NearbyPairing(Box<NearbyPairingMessage>),
 }
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.

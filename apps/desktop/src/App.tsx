@@ -10,7 +10,7 @@ import { capitalize, defaults, useAppearance } from "./appearance";
 import { Brand } from "./brand";
 import { ClipCard, formatSize, Inspector, kinds } from "./clips";
 import { useHistory } from "./history";
-import { CircleHub, Modal, SendFilesPage, Settings, Setup } from "./workspace";
+import { CircleHub, Modal, PairingRequest, SendFilesPage, Settings, Setup } from "./workspace";
 import type {
   Appearance, Arrival, ClipKind, DiscoveredPeerDto, FileTransferDto, PasteItemDto,
   StatusDto, UpdateCheckDto, UpdateProgressDto,
@@ -379,6 +379,13 @@ export default function App() {
   const activeTransfers = transfers.filter(t => t.status === "transferring" || t.status === "offered").length;
 
   const toastStack = <div className="toast-stack" aria-live="polite">
+    {status?.nearby_pairing && !status.nearby_pairing.incoming && <div className="toast" role="status">
+      <ShieldCheck size={16} />
+      <div className="grow">
+        <strong>Waiting for {status.nearby_pairing.device_name}</strong>
+        <small>Match this code on both devices · {status.nearby_pairing.verification_code}</small>
+      </div>
+    </div>}
     {pendingOffers.map(offer => <div className="toast" key={offer.transfer_id} role="status">
       <Download size={16} />
       <div className="grow overflow">
@@ -406,6 +413,9 @@ export default function App() {
     </div>)}
   </div>;
 
+  const pairing = status?.nearby_pairing;
+  const pairingDialog = pairing?.incoming && <PairingRequest key={pairing.request_id} prompt={pairing} run={run} />;
+
   if (!status) return <main className="startup">
     <Brand size={48} /><h1>UniSync</h1>
     <p role="status">{failure ? "Couldn’t load clipboard history" : "Opening UniSync…"}</p>
@@ -419,6 +429,7 @@ export default function App() {
         if (pair) showView("circle", { pairing: true });
       })} />
     {toastStack}
+    {pairingDialog}
   </>;
 
   const encrypted = encryption(status, syncUntil > 0);
@@ -550,6 +561,7 @@ export default function App() {
         run={run} notify={notify} removeUnpinned={history.clearUnpinned} />}
     </div>
     {toastStack}
+    {pairingDialog}
     {confirm && <Modal {...confirm} cancel={() => setConfirm(null)} confirm={() => { setConfirm(null); confirm.confirm(); }} />}
   </div>;
 }
