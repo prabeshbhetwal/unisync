@@ -2,22 +2,28 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Theme as WindowTheme,
+    WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{info, warn};
 use unisync_core::{
     DiscoveredPeer, EngineConfig, EngineEvent, PrivacyPolicyConfig, SearchFilter, UniSyncEngine,
 };
 use unisync_protocol::{
-    ColorInfo, DeviceId, PairingMode, PasteRecord, PasteType, PlatformKind, TransportTier,
+    ColorInfo, DeviceId, HlcTimestamp, PairingMode, PasteRecord, PasteRepresentation, PasteType,
+    PlatformKind, TransportTier,
 };
 use uuid::Uuid;
+
+mod manual_capture;
 
 #[cfg(windows)]
 use unisync_platform_windows::{
@@ -39,7 +45,45 @@ pub enum PickerLayout {
     BottomStrip,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Theme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Accent {
+    #[default]
+    Indigo,
+    Teal,
+    Sky,
+    Violet,
+    Emerald,
+    Amber,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Density {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Appearance {
+    theme: Theme,
+    accent: Accent,
+    density: Density,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct DesktopPrefs {
     picker_layout: PickerLayout,
     hotkey: String,
@@ -53,6 +97,9 @@ struct DesktopPrefs {
     setup_completed: bool,
     #[serde(default)]
     device_name: Option<String>,
+    #[serde(flatten)]
+    appearance: Appearance,
+    remote_arrivals: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -72,6 +119,8 @@ impl Default for DesktopPrefs {
             relay_token: None,
             setup_completed: false,
             device_name: None,
+            appearance: Appearance::default(),
+            remote_arrivals: true,
         }
     }
 }
@@ -105,7 +154,11 @@ fn detect_os_device_name() -> String {
         std::env::var("HOSTNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+            .or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            })
             .unwrap_or_else(|| "UniSync Desktop".to_string())
     }
 }
@@ -127,6 +180,8 @@ struct PasteItemDto {
     primary_type: String,
     preview_text: String,
     html_content: Option<String>,
+    rich_source: Option<String>,
+    source_app_id: Option<String>,
     source_app_name: Option<String>,
     is_code_snippet: bool,
     code_language: Option<String>,
@@ -138,6 +193,9 @@ struct PasteItemDto {
     file_name: Option<String>,
     file_entries: Vec<FileEntryDto>,
     thumbnail_data_url: Option<String>,
+    image_width: Option<u32>,
+    image_height: Option<u32>,
+    mime_type: Option<String>,
     blob_cached_locally: bool,
 }
 
@@ -189,12 +247,27 @@ struct StatusDto {
     relay_url: Option<String>,
     excluded_apps: Vec<String>,
     peers: Vec<PeerDto>,
+    #[serde(flatten)]
+    appearance: Appearance,
+    capture_now_available: bool,
+    native_clipboard: bool,
+    remote_arrivals: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct ItemArrived {
+    item_id: String,
+    origin_device_name: String,
+    primary_type: String,
+    preview: String,
 }
 
 struct AppState {
     engine: Arc<UniSyncEngine>,
     data_dir: PathBuf,
     prefs: RwLock<DesktopPrefs>,
+    prefs_writer: Mutex<()>,
+    paste_lock: tokio::sync::Mutex<()>,
     connected_tiers: RwLock<HashMap<DeviceId, TransportTier>>,
     discovered: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
     #[cfg(windows)]
@@ -205,10 +278,28 @@ struct AppState {
 
 impl AppState {
     fn save_prefs(&self) {
-        let prefs = self.prefs.read().expect("prefs lock").clone();
-        if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-            let _ = std::fs::write(self.data_dir.join("desktop_prefs.json"), json);
+        if let Err(error) = self.persist_prefs() {
+            warn!("failed saving desktop preferences: {error}");
         }
+    }
+
+    fn persist_prefs(&self) -> Result<(), String> {
+        let _writer = self.prefs_writer.lock().expect("prefs writer");
+        let prefs = self.prefs.read().expect("prefs lock");
+        let json = serde_json::to_vec_pretty(&*prefs).map_err(|e| e.to_string())?;
+        let temp = self.data_dir.join("desktop_prefs.json.tmp");
+        std::fs::write(&temp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(temp, self.data_dir.join("desktop_prefs.json")).map_err(|e| e.to_string())
+    }
+
+    fn record(&self, item_id: &str) -> Result<PasteRecord, String> {
+        let id = Uuid::parse_str(item_id).map_err(|e| e.to_string())?;
+        self.engine
+            .storage()
+            .get_item(id)
+            .map_err(|e| e.to_string())?
+            .filter(|record| !record.is_deleted)
+            .ok_or_else(|| "Clipboard item is no longer available".to_string())
     }
 
     fn peer_name_for(&self, id: DeviceId) -> String {
@@ -229,10 +320,14 @@ impl AppState {
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(|s| s.to_string());
 
-        let blob_ref = rec
-            .representations
-            .iter()
-            .find_map(|r| r.blob_ref.as_ref());
+        let blob_ref = rec.representations.iter().find_map(|r| r.blob_ref.as_ref());
+        let rich_source = html_content.clone().or_else(|| {
+            rec.representations
+                .iter()
+                .find(|r| r.rep_type == PasteType::Rtf)
+                .and_then(|r| r.inline_data.as_ref())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        });
 
         let (file_name, file_entries, thumbnail_data_url, blob_cached_locally) = match blob_ref {
             Some(b) => {
@@ -271,6 +366,8 @@ impl AppState {
             primary_type: format!("{:?}", rec.primary_type),
             preview_text: rec.plain_text_preview().unwrap_or_default(),
             html_content,
+            rich_source,
+            source_app_id: rec.source_app_id.clone(),
             source_app_name: rec.source_app_name.clone(),
             is_code_snippet: rec.is_code_snippet,
             code_language: rec.code_language.clone(),
@@ -282,69 +379,135 @@ impl AppState {
             file_name,
             file_entries,
             thumbnail_data_url,
+            image_width: blob_ref.and_then(|blob| blob.image_width),
+            image_height: blob_ref.and_then(|blob| blob.image_height),
+            mime_type: rec
+                .representations
+                .iter()
+                .find(|r| r.rep_type == rec.primary_type)
+                .map(|r| r.mime_type.clone()),
             blob_cached_locally,
         }
     }
 
-    fn write_to_os_clipboard(&self, rec: PasteRecord, plain_text_only: bool) {
+    async fn write_to_os_clipboard(
+        &self,
+        rec: PasteRecord,
+        plain_text_only: bool,
+    ) -> Result<(), String> {
         #[cfg(windows)]
         {
             if let Some(svc) = self.clipboard.lock().expect("clip lock").as_ref() {
                 svc.write_record(rec, plain_text_only);
+                return Ok(());
             }
+            Err("The Windows clipboard service is unavailable".into())
         }
         #[cfg(target_os = "macos")]
         {
-            let eng = self.engine.clone();
             if plain_text_only {
-                if let Some(plain) = rec.plain_text_preview() {
-                    let tag = rec.id.to_string();
-                    let _ = mac_write_text_plain(&tag, Some(&plain), None, None);
-                }
+                let plain = rec
+                    .plain_text_preview()
+                    .ok_or("No plain text is available")?;
+                mac_write_text_plain(&rec.id.to_string(), Some(&plain), None, None)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             } else {
-                let _ = tauri::async_runtime::block_on(async move {
-                    mac_write_record(&eng, &rec).await
-                });
+                mac_write_record(&self.engine, &rec)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let _ = (rec, plain_text_only);
+            let _ = plain_text_only;
+            let text = rec
+                .plain_text_preview()
+                .ok_or("No plain text is available")?;
+            manual_capture::write_linux_text(text).await
         }
     }
 }
 
-fn position_and_show_picker(app: &AppHandle, layout: &PickerLayout, reset_geometry: bool) {
+fn apply_theme(app: &AppHandle, theme: Theme) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_theme(match theme {
+            Theme::System => None,
+            Theme::Dark => Some(WindowTheme::Dark),
+            Theme::Light => Some(WindowTheme::Light),
+        });
+    }
+}
+
+#[tauri::command]
+fn open_standard(app: AppHandle, page: Option<String>) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = win.set_decorations(true);
+    let _ = win.set_always_on_top(false);
+    let _ = win.set_skip_taskbar(false);
+    let _ = win.set_resizable(true);
+    let _ = win.set_min_size(Some(LogicalSize::new(760.0, 540.0)));
+    let _ = win.set_size(LogicalSize::new(1040.0, 720.0));
+    let _ = win.center();
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    let surface = match page.as_deref() {
+        Some("circle") => "circle",
+        Some("settings") => "settings",
+        _ => "standard",
+    };
+    let _ = app.emit("unisync://picker-shown", surface);
+}
+
+fn position_and_show_picker(app: &AppHandle, layout: &PickerLayout) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
 
-    match layout {
-        PickerLayout::CompactPopover => {
-            if reset_geometry {
-                let _ = win.set_size(LogicalSize::new(900.0, 680.0));
-                let _ = win.center();
-            }
-        }
-        PickerLayout::BottomStrip => {
-            if let Ok(Some(monitor)) = win.current_monitor() {
-                let scale = monitor.scale_factor();
-                let size = monitor.size().to_logical::<f64>(scale);
-                let pos = monitor.position().to_logical::<f64>(scale);
-                let strip_h = 360.0_f64;
-                let strip_w = (size.width - 32.0).max(640.0);
-                let x = pos.x + 16.0;
-                let y = (pos.y + size.height - strip_h - 64.0).max(pos.y + 32.0);
-                let _ = win.set_size(LogicalSize::new(strip_w, strip_h));
-                let _ = win.set_position(LogicalPosition::new(x, y));
-            }
-        }
+    let _ = win.set_min_size(None::<LogicalSize<f64>>);
+    let _ = win.set_decorations(false);
+    let _ = win.set_skip_taskbar(true);
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_resizable(false);
+    let cursor = win.cursor_position().ok();
+    let monitor = cursor
+        .and_then(|pos| win.monitor_from_point(pos.x, pos.y).ok().flatten())
+        .or_else(|| win.current_monitor().ok().flatten());
+    let strip = matches!(layout, PickerLayout::BottomStrip);
+    if let Some(monitor) = monitor {
+        let scale = monitor.scale_factor();
+        let work = monitor.work_area();
+        let size = work.size.to_logical::<f64>(scale);
+        let pos = work.position.to_logical::<f64>(scale);
+        let (width, height, x, y) = if strip {
+            (
+                (size.width - 48.0).max(400.0),
+                236.0,
+                pos.x + 24.0,
+                pos.y + size.height - 236.0,
+            )
+        } else {
+            let point = cursor.map(|p| p.to_logical::<f64>(scale)).unwrap_or(pos);
+            let height = size.height.min(560.0);
+            let x = point.x.clamp(pos.x, pos.x + (size.width - 400.0).max(0.0));
+            let y = point.y.clamp(pos.y, pos.y + size.height - height);
+            (400.0, height, x, y)
+        };
+        let _ = win.set_size(LogicalSize::new(width, height));
+        let _ = win.set_position(LogicalPosition::new(x, y));
     }
 
     let _ = win.unminimize();
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = app.emit("unisync://picker-shown", ());
+    let _ = app.emit(
+        "unisync://picker-shown",
+        if strip { "strip" } else { "popover" },
+    );
 }
 
 fn toggle_picker(app: &AppHandle) {
@@ -357,8 +520,12 @@ fn toggle_picker(app: &AppHandle) {
         let _ = win.hide();
     } else {
         let state = app.state::<Arc<AppState>>();
-        let layout = state.prefs.read().expect("prefs lock").picker_layout.clone();
-        position_and_show_picker(app, &layout, false);
+        let prefs = state.prefs.read().expect("prefs lock");
+        if prefs.setup_completed {
+            position_and_show_picker(app, &prefs.picker_layout);
+        } else {
+            open_standard(app.clone(), None);
+        }
     }
 }
 
@@ -415,7 +582,7 @@ fn get_status(state: State<'_, Arc<AppState>>) -> StatusDto {
         circle_epoch,
         quic_addr: state.engine.local_quic_addr().to_string(),
         iroh_node_id: state.engine.iroh_node_id(),
-        capture_enabled: prefs.capture_enabled,
+        capture_enabled: prefs.setup_completed && prefs.capture_enabled,
         setup_completed: prefs.setup_completed,
         picker_layout: prefs.picker_layout,
         hotkey: prefs.hotkey,
@@ -424,15 +591,88 @@ fn get_status(state: State<'_, Arc<AppState>>) -> StatusDto {
         relay_url: prefs.relay_url,
         excluded_apps: prefs.excluded_apps,
         peers,
+        appearance: prefs.appearance,
+        capture_now_available: true,
+        native_clipboard: cfg!(any(windows, target_os = "macos")),
+        remote_arrivals: prefs.remote_arrivals,
     }
 }
 
 #[tauri::command]
-fn search_items(
+fn get_appearance(state: State<'_, Arc<AppState>>) -> Appearance {
+    state.prefs.read().expect("prefs").appearance
+}
+
+#[tauri::command]
+fn set_appearance(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    theme: Theme,
+    accent: Accent,
+    density: Density,
+) -> Result<(), String> {
+    state.prefs.write().expect("prefs").appearance = Appearance {
+        theme,
+        accent,
+        density,
+    };
+    state.persist_prefs()?;
+    apply_theme(&app, theme);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_remote_arrivals(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<(), String> {
+    state.prefs.write().expect("prefs").remote_arrivals = enabled;
+    state.persist_prefs()
+}
+
+async fn capture_clipboard(state: &Arc<AppState>) -> Result<bool, String> {
+    let prefs = state.prefs.read().expect("prefs").clone();
+    if !prefs.setup_completed || !prefs.capture_enabled {
+        return Err("Resume clipboard capture to add the current clipboard".into());
+    }
+    let policy = PrivacyPolicyConfig {
+        capture_enabled: true,
+        excluded_app_ids: Vec::new(),
+        excluded_app_substrings: prefs.excluded_apps,
+    };
+    let snapshot = tokio::task::spawn_blocking(move || manual_capture::read(&policy))
+        .await
+        .map_err(|e| e.to_string())??;
+    let engine = &state.engine;
+    let result = if !snapshot.files.is_empty() {
+        engine
+            .capture_local_files(snapshot.files, &snapshot.probe)
+            .await
+    } else if let Some((data, mime, width, height)) = snapshot.image {
+        engine
+            .capture_local_image(data, mime, width, height, None, &snapshot.probe)
+            .await
+    } else if let Some(text) = snapshot.text {
+        engine
+            .capture_local_text(text, snapshot.html, snapshot.rtf, &snapshot.probe)
+            .await
+    } else {
+        return Ok(false);
+    };
+    result
+        .map(|record| record.is_some())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn capture_now(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    capture_clipboard(&state).await
+}
+
+#[tauri::command]
+async fn search_items(
     state: State<'_, Arc<AppState>>,
     query: Option<String>,
     tag: Option<String>,
     paste_type: Option<String>,
+    kind: Option<String>,
     pinned_only: bool,
     limit: u32,
     offset: u32,
@@ -447,18 +687,237 @@ fn search_items(
         "Color" => Some(PasteType::Color),
         _ => None,
     });
-    let recs = state
+    let mut filter = SearchFilter {
+        query,
+        tag,
+        paste_type: pt,
+        pinned_only,
+        limit,
+        offset,
+    };
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(kind) = kind else {
+            let records = state.engine.search(&filter).map_err(|e| e.to_string())?;
+            return Ok(records
+                .iter()
+                .map(|record| state.record_to_dto(record))
+                .collect());
+        };
+        filter.paste_type = match kind.as_str() {
+            "Text" | "Code" => Some(PasteType::Text),
+            "Url" => Some(PasteType::Url),
+            "Image" => Some(PasteType::Image),
+            "File" => Some(PasteType::File),
+            "Color" => Some(PasteType::Color),
+            _ => None,
+        };
+        if !matches!(kind.as_str(), "Text" | "Code" | "Rich") {
+            let records = state.engine.search(&filter).map_err(|e| e.to_string())?;
+            return Ok(records
+                .iter()
+                .map(|record| state.record_to_dto(record))
+                .collect());
+        }
+        let mut skip = offset as usize;
+        let take = if limit == 0 { 50 } else { limit.min(500) } as usize;
+        let mut records = Vec::with_capacity(take);
+        filter.limit = 100;
+        filter.offset = 0;
+        loop {
+            let batch = state.engine.search(&filter).map_err(|e| e.to_string())?;
+            let finished = batch.len() < filter.limit as usize;
+            for record in batch.iter().filter(|record| clip_kind(record) == kind) {
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    records.push(state.record_to_dto(record));
+                    if records.len() == take {
+                        return Ok(records);
+                    }
+                }
+            }
+            if finished {
+                return Ok(records);
+            }
+            filter.offset += filter.limit;
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn clip_kind(record: &PasteRecord) -> &'static str {
+    match record.primary_type {
+        PasteType::Text if record.is_code_snippet => "Code",
+        PasteType::Text => "Text",
+        PasteType::Html | PasteType::Rtf => "Rich",
+        PasteType::Url => "Url",
+        PasteType::Image => "Image",
+        PasteType::File => "File",
+        PasteType::Color => "Color",
+    }
+}
+
+#[derive(Serialize)]
+struct HistorySummary {
+    counts: BTreeMap<&'static str, usize>,
+    tags: Vec<(String, usize)>,
+    pinned: usize,
+}
+
+#[tauri::command]
+async fn history_summary(state: State<'_, Arc<AppState>>) -> Result<HistorySummary, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut summary = HistorySummary {
+            counts: BTreeMap::new(),
+            tags: Vec::new(),
+            pinned: 0,
+        };
+        let mut tags = HashMap::new();
+        let mut filter = SearchFilter {
+            limit: 100,
+            ..Default::default()
+        };
+        loop {
+            let batch = engine.search(&filter).map_err(|e| e.to_string())?;
+            let count = batch.len();
+            for record in batch {
+                *summary.counts.entry(clip_kind(&record)).or_default() += 1;
+                summary.pinned += usize::from(record.is_pinned);
+                for tag in record.tags {
+                    *tags.entry(tag).or_default() += 1;
+                }
+            }
+            if count < filter.limit as usize {
+                break;
+            }
+            filter.offset += filter.limit;
+        }
+        summary.tags = tags.into_iter().collect();
+        summary
+            .tags
+            .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<PasteItemDto, String> {
+    Ok(state.record_to_dto(&state.record(&item_id)?))
+}
+
+#[tauri::command]
+async fn get_image(
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    cached_only: Option<bool>,
+) -> Result<String, String> {
+    let record = state.record(&item_id)?;
+    let image = record
+        .representations
+        .iter()
+        .find(|rep| rep.rep_type == PasteType::Image)
+        .ok_or("No image is available")?;
+    let blob = image
+        .blob_ref
+        .as_ref()
+        .ok_or("No image data is available")?;
+    let mime = match image.mime_type.as_str() {
+        mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
+        | "image/tiff") => mime,
+        _ => return Err("This image format cannot be previewed".into()),
+    };
+    let preview_only = cached_only.unwrap_or(false);
+    let limit = if preview_only { 4 } else { 32 };
+    if blob.total_size_bytes > limit * 1024 * 1024 {
+        return Err("This image exceeds the full-size preview limit".into());
+    }
+    let bytes = if preview_only {
+        state
+            .engine
+            .blob_store()
+            .get_bytes(&blob.blob_hash)
+            .map_err(|e| e.to_string())?
+    } else {
+        state
+            .engine
+            .pull_remote_blob(
+                record.id,
+                blob.blob_hash,
+                blob.total_size_bytes,
+                Some(record.origin_device_id),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
+}
+
+#[tauri::command]
+async fn fetch_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<bool, String> {
+    let record = state.record(&item_id)?;
+    let blob = record
+        .representations
+        .iter()
+        .find(|rep| rep.rep_type == PasteType::File)
+        .and_then(|rep| rep.blob_ref.as_ref())
+        .ok_or("No file data is available")?;
+    let bytes = state
         .engine
-        .search(&SearchFilter {
-            query,
-            tag,
-            paste_type: pt,
-            pinned_only,
-            limit,
-            offset,
-        })
+        .pull_remote_blob(
+            record.id,
+            blob.blob_hash,
+            blob.total_size_bytes,
+            Some(record.origin_device_id),
+        )
+        .await
         .map_err(|e| e.to_string())?;
-    Ok(recs.iter().map(|r| state.record_to_dto(r)).collect())
+    if !state.engine.blob_store().has_blob(&blob.blob_hash) {
+        state
+            .engine
+            .blob_store()
+            .put_bytes(&bytes)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn open_link(state: State<'_, Arc<AppState>>, item_id: String) -> Result<(), String> {
+    let record = state.record(&item_id)?;
+    if record.primary_type != PasteType::Url {
+        return Err("This item is not a web link".into());
+    }
+    let text = record.plain_text_preview().ok_or("No URL is available")?;
+    let url = tauri::Url::parse(text.trim()).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Only HTTP and HTTPS links can be opened".into());
+    }
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(url.as_str())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn send_paste_keystroke() -> Result<(), String> {
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    #[cfg(windows)]
+    return simulate_paste_ctrl_v().map_err(|e| e.to_string());
+    #[cfg(target_os = "macos")]
+    return simulate_paste_cmd_v().map_err(|e| e.to_string());
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("Automatic paste is unavailable on this desktop. Use the system paste shortcut.".into())
 }
 
 #[tauri::command]
@@ -469,31 +928,55 @@ async fn paste_item(
     plain_text_only: bool,
     auto_paste: bool,
 ) -> Result<(), String> {
-    let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
-    let rec = state
-        .engine
-        .storage()
-        .get_item(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "item not found".to_string())?;
-
-    state.write_to_os_clipboard(rec, plain_text_only);
+    let _paste = state.paste_lock.lock().await;
+    let rec = state.record(&item_id)?;
+    state.write_to_os_clipboard(rec, plain_text_only).await?;
 
     if auto_paste {
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.hide();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(65)).await;
-        #[cfg(windows)]
-        {
-            let _ = simulate_paste_ctrl_v();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = simulate_paste_cmd_v();
-        }
+        send_paste_keystroke().await?;
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn copy_value(state: State<'_, Arc<AppState>>, value: String) -> Result<(), String> {
+    let _paste = state.paste_lock.lock().await;
+    let device = state.engine.device_id();
+    let stamp = HlcTimestamp::zero(device);
+    let size = value.len() as u64;
+    // Use the platform bridge so clipboard writes carry UniSync's origin marker.
+    let record = PasteRecord {
+        id: Uuid::now_v7(),
+        origin_device_id: device,
+        created_hlc: stamp,
+        updated_hlc: stamp,
+        primary_type: PasteType::Text,
+        content_hash: [0; 32],
+        representations: vec![PasteRepresentation {
+            rep_type: PasteType::Text,
+            mime_type: "text/plain; charset=utf-8".into(),
+            inline_data: Some(value.into_bytes()),
+            blob_ref: None,
+            size_bytes: size,
+        }],
+        source_app_id: None,
+        source_app_name: None,
+        is_code_snippet: false,
+        code_language: None,
+        color_info: None,
+        is_pinned: false,
+        is_deleted: false,
+        tags: Vec::new(),
+        ocr_text: None,
+        url_title: None,
+        total_size_bytes: size,
+        expires_at_ms: None,
+        relay_seen: Vec::new(),
+    };
+    state.write_to_os_clipboard(record, true).await
 }
 
 #[tauri::command]
@@ -503,24 +986,25 @@ async fn paste_sequential(
     item_ids: Vec<String>,
     plain_text_only: bool,
 ) -> Result<(), String> {
+    let _paste = state.paste_lock.lock().await;
+    let records = item_ids
+        .iter()
+        .map(|id| state.record(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let count = records.len();
+    if count == 0 {
+        return Ok(());
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
-    for (idx, id_str) in item_ids.iter().enumerate() {
-        if let Ok(id) = Uuid::parse_str(id_str) {
-            if let Ok(Some(rec)) = state.engine.storage().get_item(id) {
-                state.write_to_os_clipboard(rec, plain_text_only);
-                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                #[cfg(windows)]
-                {
-                    let _ = simulate_paste_ctrl_v();
-                }
-                if idx + 1 < item_ids.len() {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
-            }
+    for (index, record) in records.into_iter().enumerate() {
+        state.write_to_os_clipboard(record, plain_text_only).await?;
+        send_paste_keystroke().await?;
+        if index + 1 < count {
+            tokio::time::sleep(std::time::Duration::from_millis(920)).await;
         }
     }
     Ok(())
@@ -585,6 +1069,7 @@ async fn edit_text(
 }
 
 #[tauri::command]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<String, String> {
     let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
     let rec = state
@@ -596,11 +1081,17 @@ async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<Str
     let bref = rec
         .representations
         .iter()
-        .find_map(|r| r.blob_ref.as_ref())
+        .find(|r| r.rep_type == PasteType::Image)
+        .and_then(|r| r.blob_ref.as_ref())
         .ok_or_else(|| "no image blob on item".to_string())?;
     let bytes = state
         .engine
-        .pull_remote_blob(id, bref.blob_hash, bref.total_size_bytes, Some(rec.origin_device_id))
+        .pull_remote_blob(
+            id,
+            bref.blob_hash,
+            bref.total_size_bytes,
+            Some(rec.origin_device_id),
+        )
         .await
         .map_err(|e| e.to_string())?;
 
@@ -614,14 +1105,58 @@ async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<Str
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let text = {
-        let _ = bytes;
-        return Err("OCR adapter not wired for this OS yet".into());
-    };
-
     if !text.is_empty() {
         let _ = state.engine.set_ocr_text(id, text.clone()).await;
+    }
+    Ok(text)
+}
+
+#[tauri::command]
+#[cfg(not(any(windows, target_os = "macos")))]
+async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    let rec = state.record(&item_id)?;
+    let blob = rec
+        .representations
+        .iter()
+        .find(|rep| rep.rep_type == PasteType::Image)
+        .and_then(|rep| rep.blob_ref.as_ref())
+        .ok_or("No image is available")?;
+    let mut child = tokio::process::Command::new("tesseract")
+        .args(["stdin", "stdout"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Install Tesseract to extract text on this desktop".to_string())?;
+    let bytes = state
+        .engine
+        .pull_remote_blob(
+            rec.id,
+            blob.blob_hash,
+            blob.total_size_bytes,
+            Some(rec.origin_device_id),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut input = child.stdin.take().ok_or("OCR input is unavailable")?;
+    let (write, output) = tokio::join!(
+        async move { input.write_all(&bytes).await },
+        child.wait_with_output()
+    );
+    write.map_err(|e| e.to_string())?;
+    let output = output.map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("Tesseract could not read this image".into());
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !text.is_empty() {
+        state
+            .engine
+            .set_ocr_text(rec.id, text.clone())
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(text)
 }
@@ -787,7 +1322,7 @@ fn complete_setup(
 fn set_capture_enabled(app: AppHandle, state: State<'_, Arc<AppState>>, enabled: bool) {
     {
         let mut prefs = state.prefs.write().expect("prefs");
-        prefs.capture_enabled = enabled;
+        prefs.capture_enabled = enabled && prefs.setup_completed;
         state.engine.update_privacy_config(PrivacyPolicyConfig {
             capture_enabled: prefs.capture_enabled,
             excluded_app_ids: Vec::new(),
@@ -800,10 +1335,14 @@ fn set_capture_enabled(app: AppHandle, state: State<'_, Arc<AppState>>, enabled:
 
 #[tauri::command]
 fn set_picker_layout(app: AppHandle, state: State<'_, Arc<AppState>>, layout: PickerLayout) {
-    state.prefs.write().expect("prefs").picker_layout = layout.clone();
+    state.prefs.write().expect("prefs").picker_layout = layout;
     state.save_prefs();
-    position_and_show_picker(&app, &layout, true);
     let _ = app.emit("unisync://changed", ());
+}
+
+#[tauri::command]
+fn show_strip(app: AppHandle) {
+    position_and_show_picker(&app, &PickerLayout::BottomStrip);
 }
 
 #[tauri::command]
@@ -818,7 +1357,7 @@ fn set_excluded_apps(state: State<'_, Arc<AppState>>, apps: Vec<String>) {
         let mut prefs = state.prefs.write().expect("prefs");
         prefs.excluded_apps = apps.clone();
         state.engine.update_privacy_config(PrivacyPolicyConfig {
-            capture_enabled: prefs.capture_enabled,
+            capture_enabled: prefs.setup_completed && prefs.capture_enabled,
             excluded_app_ids: Vec::new(),
             excluded_app_substrings: apps,
         });
@@ -844,11 +1383,7 @@ fn set_autostart(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<(), S
 }
 
 #[tauri::command]
-fn configure_relay(
-    state: State<'_, Arc<AppState>>,
-    url: Option<String>,
-    token: Option<String>,
-) {
+fn configure_relay(state: State<'_, Arc<AppState>>, url: Option<String>, token: Option<String>) {
     {
         let mut prefs = state.prefs.write().expect("prefs");
         prefs.relay_url = url.clone();
@@ -901,7 +1436,7 @@ pub fn run() {
         .unwrap_or_else(|| PathBuf::from(".unisync-data"));
     let _ = std::fs::create_dir_all(&data_dir);
 
-    let mut prefs: DesktopPrefs = std::fs::read_to_string(data_dir.join("desktop_prefs.json"))
+    let prefs: DesktopPrefs = std::fs::read_to_string(data_dir.join("desktop_prefs.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -955,16 +1490,6 @@ pub fn run() {
                     .unwrap_or_else(detect_os_device_name);
                 engine.update_device_name(real_name);
             }
-            // If this device is already paired in a multi-device circle, auto-mark setup complete
-            if !prefs.setup_completed && engine.active_members().len() > 1 {
-                prefs.setup_completed = true;
-                engine.update_privacy_config(PrivacyPolicyConfig {
-                    capture_enabled: prefs.capture_enabled,
-                    excluded_app_ids: Vec::new(),
-                    excluded_app_substrings: prefs.excluded_apps.clone(),
-                });
-            }
-
             #[cfg(windows)]
             let clipboard_service = {
                 let staging = data_dir.join("staging");
@@ -998,6 +1523,8 @@ pub fn run() {
                 engine: engine.clone(),
                 data_dir: data_dir.clone(),
                 prefs: RwLock::new(prefs.clone()),
+                prefs_writer: Mutex::new(()),
+                paste_lock: tokio::sync::Mutex::new(()),
                 connected_tiers: RwLock::new(HashMap::new()),
                 discovered: RwLock::new(HashMap::new()),
                 #[cfg(windows)]
@@ -1014,6 +1541,30 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     loop {
                         match rx.recv().await {
+                            Ok(EngineEvent::RemotePasteReceived(record)) => {
+                                let name = st.peer_name_for(record.origin_device_id);
+                                let preview = match record.primary_type {
+                                    PasteType::Image => "Image".into(),
+                                    PasteType::File => {
+                                        record.plain_text_preview().unwrap_or_else(|| "File".into())
+                                    }
+                                    _ => record.plain_text_preview().unwrap_or_default(),
+                                };
+                                let arrival = ItemArrived {
+                                    item_id: record.id.to_string(),
+                                    origin_device_name: name,
+                                    primary_type: format!("{:?}", record.primary_type),
+                                    preview: preview
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                        .chars()
+                                        .take(80)
+                                        .collect(),
+                                };
+                                let _ = ev_handle.emit("unisync://item-arrived", arrival);
+                                let _ = ev_handle.emit("unisync://changed", ());
+                            }
                             Ok(EngineEvent::PeerConnected {
                                 device_id, tier, ..
                             }) => {
@@ -1057,16 +1608,52 @@ pub fn run() {
             }
 
             // Build system tray / menu bar icon
-            let show_item = MenuItem::with_id(app, "show", "Show UniSync Picker", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "Open UniSync", true, None::<&str>)?;
+            let picker_item = MenuItem::with_id(app, "picker", "Quick picker", true, None::<&str>)?;
+            let capture_item =
+                MenuItem::with_id(app, "capture", "Capture now", true, None::<&str>)?;
+            let circle_item =
+                MenuItem::with_id(app, "circle", "Add a device…", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit UniSync", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &picker_item,
+                    &capture_item,
+                    &circle_item,
+                    &settings_item,
+                    &quit_item,
+                ],
+            )?;
 
-            let _tray = TrayIconBuilder::new()
-                .icon(app.default_window_icon().cloned().expect("default icon"))
-                .tooltip("UniSync — Universal E2EE Clipboard")
+            let tray = TrayIconBuilder::new();
+            let tray = if cfg!(target_os = "macos") {
+                tray.icon_templated(tauri::image::Image::from_bytes(include_bytes!(
+                    "../icons/tray.png"
+                ))?)
+            } else {
+                tray.icon(app.default_window_icon().cloned().expect("default icon"))
+            };
+            let _tray = tray
+                .tooltip("UniSync")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => toggle_picker(app),
+                    "show" => open_standard(app.clone(), None),
+                    "picker" => toggle_picker(app),
+                    "circle" | "settings" => {
+                        open_standard(app.clone(), Some(event.id.as_ref().to_string()))
+                    }
+                    "capture" => {
+                        let state = app.state::<Arc<AppState>>().inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = capture_clipboard(&state).await {
+                                warn!("{error}");
+                            }
+                        });
+                    }
                     "quit" => {
                         let st = app.state::<Arc<AppState>>();
                         st.engine.shutdown();
@@ -1087,13 +1674,14 @@ pub fn run() {
                 .build(app)?;
 
             // Show centered native app window on interactive launch unless `--minimized` was passed
+            apply_theme(&handle, prefs.appearance.theme);
             let start_minimized = std::env::args().any(|a| a == "--minimized");
             if start_minimized {
                 if let Some(win) = handle.get_webview_window("main") {
                     let _ = win.hide();
                 }
             } else {
-                position_and_show_picker(&handle, &prefs.picker_layout, true);
+                open_standard(handle.clone(), None);
             }
 
             info!("UniSync Desktop ready");
@@ -1108,8 +1696,18 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_appearance,
+            set_appearance,
+            set_remote_arrivals,
+            capture_now,
+            history_summary,
             search_items,
+            get_item,
+            get_image,
+            fetch_item,
+            open_link,
             paste_item,
+            copy_value,
             paste_sequential,
             delete_item,
             set_pinned,
@@ -1131,6 +1729,8 @@ pub fn run() {
             export_backup,
             import_backup,
             hide_picker,
+            open_standard,
+            show_strip,
         ])
         .build(tauri::generate_context!())
         .expect("error building UniSync desktop")
