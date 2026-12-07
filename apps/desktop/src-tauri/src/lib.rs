@@ -883,9 +883,14 @@ async fn capture_clipboard(state: &Arc<AppState>) -> Result<bool, String> {
         engine
             .capture_local_image(data, mime, width, height, None, &snapshot.probe)
             .await
-    } else if let Some(text) = snapshot.text {
+    } else if snapshot.text.is_some() || snapshot.html.is_some() || snapshot.rtf.is_some() {
         engine
-            .capture_local_text(text, snapshot.html, snapshot.rtf, &snapshot.probe)
+            .capture_local_text(
+                snapshot.text.unwrap_or_default(),
+                snapshot.html,
+                snapshot.rtf,
+                &snapshot.probe,
+            )
             .await
     } else {
         return Ok(false);
@@ -2310,8 +2315,10 @@ pub fn run() {
                         match rx.recv().await {
                             Ok(EngineEvent::RemotePasteReceived(record)) => {
                                 #[cfg(target_os = "linux")]
-                                if let Some(plain) = record.plain_text_preview() {
-                                    let _ = write_clipboard_text(&plain);
+                                if !record.primary_type.is_media_or_file() {
+                                    if let Some(plain) = record.plain_text_preview() {
+                                        let _ = write_clipboard_text(&plain);
+                                    }
                                 }
                                 let name = st.peer_name_for(record.origin_device_id);
                                 let preview = match record.primary_type {

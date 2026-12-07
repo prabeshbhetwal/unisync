@@ -12,18 +12,27 @@
 //! 5. Native Apple Vision OCR (`VNRecognizeTextRequest`).
 //! 6. `LaunchAgent` login autostart (`~/Library/LaunchAgents/com.unisync.desktop.plist`).
 
-#![cfg(target_os = "macos")]
+pub mod clipboard_logic;
 
+#[cfg(target_os = "macos")]
 pub mod autostart;
+#[cfg(target_os = "macos")]
 pub mod clipboard;
+#[cfg(target_os = "macos")]
 mod ffi;
+#[cfg(target_os = "macos")]
 pub mod keychain;
+#[cfg(target_os = "macos")]
 pub mod ocr;
+#[cfg(target_os = "macos")]
 pub mod updater;
+#[cfg(target_os = "macos")]
 pub mod window;
 
+#[cfg(target_os = "macos")]
 use thiserror::Error;
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Error)]
 pub enum PlatformError {
     #[error("invalid argument: {0}")]
@@ -50,10 +59,12 @@ pub enum PlatformError {
     Serialization(String),
 }
 
+#[cfg(target_os = "macos")]
 pub use autostart::{
     is_autostart_enabled, launch_agent_plist_path, set_autostart, set_autostart_in_dir,
     LAUNCH_AGENT_LABEL,
 };
+#[cfg(target_os = "macos")]
 pub use clipboard::{
     clean_staging_item, current_change_count, default_staging_root, fulfill_lazy_file_token,
     probe_pasteboard, read_pasteboard_snapshot, register_lazy_remote_files,
@@ -61,11 +72,15 @@ pub use clipboard::{
     write_text_with_origin, CapturedImage, LazyFileRegistration, MacosClipboardService,
     PasteboardBackupGuard, PasteboardProbeResult, PasteboardSnapshot,
 };
+#[cfg(target_os = "macos")]
 pub use keychain::KeychainSecretVault;
+#[cfg(target_os = "macos")]
 pub use ocr::{recognize_text_from_image_bytes, render_text_png};
+#[cfg(target_os = "macos")]
 pub use updater::{
     check_native_sparkle_updates, is_native_sparkle_available, start_native_sparkle,
 };
+#[cfg(target_os = "macos")]
 pub use window::{
     get_cursor_screen_pos, is_accessibility_trusted, make_window_non_activating,
     simulate_paste_cmd_v,

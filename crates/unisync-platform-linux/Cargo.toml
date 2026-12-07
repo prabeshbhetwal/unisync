@@ -6,10 +6,12 @@ license.workspace = true
 repository.workspace = true
 description = "Native Linux platform bridge for UniSync (Wayland wl-clipboard / X11 xclip capture, Secret Service vault, XDG autostart)"
 
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 unisync-core = { path = "../unisync-core" }
 unisync-protocol.workspace = true
-blake3.workspace = true
 tokio.workspace = true
-thiserror.workspace = true
 tracing.workspace = true

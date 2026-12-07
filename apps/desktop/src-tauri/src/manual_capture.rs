@@ -21,6 +21,7 @@ fn permitted(probe: &ClipboardProbe, policy: &PrivacyPolicyConfig) -> bool {
 #[cfg(target_os = "macos")]
 pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
     use unisync_platform_macos::clipboard::{probe_pasteboard, read_pasteboard_snapshot};
+    use unisync_platform_macos::clipboard_logic::{select_macos_capture_kind, MacosCaptureSelection};
     let before = probe_pasteboard().map_err(|e| e.to_string())?;
     if before.torn_read || !permitted(&before.probe, policy) {
         return Ok(Snapshot::default());
@@ -29,16 +30,43 @@ pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
     if data.torn_read || before.after_change_count != data.before_change_count {
         return Err("The clipboard changed. Try capturing again.".into());
     }
-    Ok(Snapshot {
-        probe: data.probe,
-        text: data.plain_text,
-        html: data.html,
-        rtf: data.rtf,
-        image: data
-            .image
-            .map(|image| (image.bytes, image.mime_type, image.width, image.height)),
-        files: data.file_paths,
-    })
+    let existing_files: Vec<PathBuf> = data
+        .file_paths
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect();
+    let selection = select_macos_capture_kind(
+        !existing_files.is_empty(),
+        data.image.as_ref().map(|i| i.mime_type.as_str()),
+        data.plain_text.as_deref(),
+        data.html.as_deref(),
+        data.rtf.is_some(),
+    );
+    match selection {
+        MacosCaptureSelection::Files => Ok(Snapshot {
+            probe: data.probe,
+            files: existing_files,
+            ..Default::default()
+        }),
+        MacosCaptureSelection::Image => Ok(Snapshot {
+            probe: data.probe,
+            image: data
+                .image
+                .map(|image| (image.bytes, image.mime_type, image.width, image.height)),
+            ..Default::default()
+        }),
+        MacosCaptureSelection::RichText => Ok(Snapshot {
+            probe: data.probe,
+            text: data.plain_text,
+            html: data.html,
+            rtf: data.rtf,
+            ..Default::default()
+        }),
+        MacosCaptureSelection::Empty => Ok(Snapshot {
+            probe: data.probe,
+            ..Default::default()
+        }),
+    }
 }
 
 #[cfg(windows)]
@@ -50,8 +78,11 @@ mod win {
     use unisync_protocol::PlatformKind;
 
     type Handle = *mut c_void;
+    const CF_TIFF: u32 = 6;
+    const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
+    const CF_DIBV5: u32 = 17;
     const MAX_BYTES: usize = 64 * 1024 * 1024;
 
     #[link(name = "user32")]
@@ -59,6 +90,7 @@ mod win {
         fn OpenClipboard(window: Handle) -> i32;
         fn CloseClipboard() -> i32;
         fn GetClipboardOwner() -> Handle;
+        fn GetClipboardSequenceNumber() -> u32;
         fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
         fn EnumClipboardFormats(format: u32) -> u32;
         fn GetClipboardFormatNameW(format: u32, name: *mut u16, max: i32) -> i32;
@@ -145,8 +177,27 @@ mod win {
             .collect()
     }
 
+    fn open_clipboard_with_short_retry() -> bool {
+        for wait_ms in [0u64, 15, 30, 60] {
+            if wait_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            }
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
-        if unsafe { OpenClipboard(null_mut()) } == 0 {
+        use unisync_platform_windows::cf_html::parse_cf_html;
+        use unisync_platform_windows::media::{
+            decode_and_normalize_captured_image, parse_dib_to_bmp, select_capture_kind,
+            trim_rtf_nul_padding, CaptureSelection,
+        };
+
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
+        if !open_clipboard_with_short_retry() {
             return Err("Another app is using the clipboard. Try again.".into());
         }
         let _clipboard = Clipboard;
@@ -192,6 +243,9 @@ mod win {
         }
         let files = paths();
         if !files.is_empty() {
+            if unsafe { GetClipboardSequenceNumber() } != seq_before {
+                return Err("The clipboard changed. Try capturing again.".into());
+            }
             return Ok(Snapshot {
                 probe,
                 files,
@@ -199,51 +253,69 @@ mod win {
             });
         }
         let registered = |name: &str| formats.get(name).and_then(|format| bytes(*format));
-        if let Some(png) = registered("PNG") {
-            let dimension = |start| {
-                png.get(start..start + 4)?
-                    .try_into()
-                    .ok()
-                    .map(u32::from_be_bytes)
-            };
-            let (width, height) = (dimension(16), dimension(20));
-            return Ok(Snapshot {
-                probe,
-                image: Some((png, "image/png".into(), width, height)),
-                ..Default::default()
+
+        // MIME-correct image capture (PNG -> JPEG -> TIFF -> CF_DIBV5 -> CF_DIB)
+        let image = ["PNG", "JFIF", "JPEG", "image/jpeg", "TIFF", "image/tiff"]
+            .into_iter()
+            .find_map(|name| {
+                let raw = registered(name)?;
+                decode_and_normalize_captured_image(&raw)
+            })
+            .or_else(|| {
+                bytes(CF_TIFF).and_then(|raw| decode_and_normalize_captured_image(&raw))
+            })
+            .or_else(|| {
+                [CF_DIBV5, CF_DIB].into_iter().find_map(|dib_fmt| {
+                    let dib = bytes(dib_fmt)?;
+                    let bmp = parse_dib_to_bmp(&dib)?;
+                    decode_and_normalize_captured_image(&bmp)
+                })
             });
-        }
-        let text = bytes(CF_UNICODETEXT).map(|data| {
+
+        let text = bytes(CF_UNICODETEXT).and_then(|data| {
             let units: Vec<_> = data
                 .chunks_exact(2)
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .take_while(|n| *n != 0)
                 .collect();
-            String::from_utf16_lossy(&units)
-        });
-        let html = registered("HTML Format").and_then(|data| {
-            let header = String::from_utf8_lossy(&data);
-            let offset = |key| {
-                header
-                    .lines()
-                    .find_map(|line| line.strip_prefix(key)?.trim().parse::<usize>().ok())
-            };
-            let fragment = data.get(offset("StartFragment:")?..offset("EndFragment:")?)?;
-            std::str::from_utf8(fragment).ok().map(str::to_owned)
-        });
-        let rtf = registered("Rich Text Format").map(|mut rtf| {
-            if let Some(end) = rtf.iter().position(|byte| *byte == 0) {
-                rtf.truncate(end);
+            if units.is_empty() {
+                None
+            } else {
+                Some(String::from_utf16_lossy(&units))
             }
-            rtf
         });
-        Ok(Snapshot {
-            probe,
-            text,
-            html,
-            rtf,
-            ..Default::default()
-        })
+        let html = registered("HTML Format").and_then(|data| parse_cf_html(&data));
+        let rtf = registered("Rich Text Format").and_then(trim_rtf_nul_padding);
+
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            return Err("The clipboard changed. Try capturing again.".into());
+        }
+
+        let selection = select_capture_kind(
+            false,
+            image.as_ref().map(|i| i.mime_type.as_str()),
+            text.as_deref(),
+            html.as_deref(),
+            rtf.is_some(),
+        );
+        match selection {
+            CaptureSelection::Image => Ok(Snapshot {
+                probe,
+                image: image.map(|img| (img.bytes, img.mime_type, img.width, img.height)),
+                ..Default::default()
+            }),
+            CaptureSelection::RichText => Ok(Snapshot {
+                probe,
+                text,
+                html,
+                rtf,
+                ..Default::default()
+            }),
+            _ => Ok(Snapshot {
+                probe,
+                ..Default::default()
+            }),
+        }
     }
 }
 #[cfg(windows)]
@@ -300,33 +372,11 @@ pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub async fn write_linux_text(text: String) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-    let mut command = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        tokio::process::Command::new("wl-copy")
-    } else {
-        let mut command = tokio::process::Command::new("xclip");
-        command.args(["-i", "-selection", "clipboard"]);
-        command
-    };
-    let mut child = command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Clipboard utility unavailable: {e}"))?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or("Clipboard utility input is unavailable")?;
-    input
-        .write_all(text.as_bytes())
+    tokio::task::spawn_blocking(move || unisync_platform_linux::write_clipboard_text(&text))
         .await
-        .map_err(|e| e.to_string())?;
-    drop(input);
-    if child.wait().await.map_err(|e| e.to_string())?.success() {
-        Ok(())
-    } else {
-        Err("The clipboard utility could not copy this item".into())
-    }
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }

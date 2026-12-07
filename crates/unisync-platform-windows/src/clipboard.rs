@@ -1,4 +1,13 @@
 use crate::cf_html::{build_cf_html, parse_cf_html};
+use crate::media::{
+    decode_and_normalize_captured_image, encode_win32_rtf, parse_dib_to_bmp, prepare_text_write,
+    prepare_windows_image_write, select_capture_kind, trim_rtf_nul_padding, CaptureSelection,
+    CapturedImagePayload, PreparedTextWrite, PreparedWindowsImageWrite,
+};
+use crate::retry::{
+    AttemptOutcome, NextRetryStep, WindowsRevisionTracker, DEFAULT_INITIAL_COALESCE,
+    DEFAULT_MAX_SAME_REV_RETRIES,
+};
 use crate::PlatformError;
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -6,7 +15,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -27,7 +36,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
-use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TIFF, CF_UNICODETEXT};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -50,6 +59,11 @@ struct RegisteredFormats {
     html: u32,
     rtf: u32,
     png: u32,
+    jfif: u32,
+    jpeg: u32,
+    image_jpeg: u32,
+    tiff_named: u32,
+    image_tiff: u32,
     exclude_monitor: u32,
     viewer_ignore: u32,
     can_include_history: u32,
@@ -63,6 +77,11 @@ fn formats() -> &'static RegisteredFormats {
         html: register_format("HTML Format"),
         rtf: register_format("Rich Text Format"),
         png: register_format("PNG"),
+        jfif: register_format("JFIF"),
+        jpeg: register_format("JPEG"),
+        image_jpeg: register_format("image/jpeg"),
+        tiff_named: register_format("TIFF"),
+        image_tiff: register_format("image/tiff"),
         exclude_monitor: register_format("ExcludeClipboardContentFromMonitorProcessing"),
         viewer_ignore: register_format("Clipboard Viewer Ignore"),
         can_include_history: register_format("CanIncludeInClipboardHistory"),
@@ -97,7 +116,7 @@ struct SharedHookState {
     runtime: Handle,
     write_queue: Mutex<VecDeque<ClipboardWriteRequest>>,
     delayed_offer: Mutex<Option<DelayedFileOffer>>,
-    last_seen_seq: AtomicU32,
+    revision_tracker: Mutex<WindowsRevisionTracker>,
     stop_flag: AtomicBool,
     staging_root: PathBuf,
 }
@@ -129,7 +148,10 @@ impl WindowsClipboardService {
             runtime: runtime.clone(),
             write_queue: Mutex::new(VecDeque::new()),
             delayed_offer: Mutex::new(None),
-            last_seen_seq: AtomicU32::new(initial_seq),
+            revision_tracker: Mutex::new(WindowsRevisionTracker::new(
+                initial_seq,
+                DEFAULT_MAX_SAME_REV_RETRIES,
+            )),
             stop_flag: AtomicBool::new(false),
             staging_root,
         });
@@ -348,77 +370,210 @@ unsafe extern "system" fn clipboard_wndproc(
     }
 }
 
-/// Opens the Win32 clipboard with exponential backoff (20 ms -> 200 ms, 1,000 ms total budget)
-/// to survive contention with Office/Chrome/Electron apps locking the clipboard.
+/// Opens the Win32 clipboard with bounded exponential backoff to survive contention
+/// with Office/Chrome/Electron apps locking the clipboard.
 fn open_clipboard_with_retry(hwnd: HWND) -> Result<(), PlatformError> {
-    let deadline = Instant::now() + Duration::from_millis(1000);
-    let mut wait_ms = 20u64;
+    open_clipboard_with_retry_budget(hwnd, Duration::from_millis(1000))
+}
+
+fn open_clipboard_with_retry_budget(hwnd: HWND, budget: Duration) -> Result<(), PlatformError> {
+    let deadline = Instant::now() + budget;
+    let mut wait_ms = 15u64;
     loop {
         if unsafe { OpenClipboard(hwnd) } != 0 {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(PlatformError::ClipboardContention);
         }
-        std::thread::sleep(Duration::from_millis(wait_ms));
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(Duration::from_millis(wait_ms).min(remaining));
         wait_ms = (wait_ms * 2).min(200);
     }
 }
 
 fn handle_clipboard_update(hwnd: HWND, state: Arc<SharedHookState>) {
     let seq_before = unsafe { GetClipboardSequenceNumber() };
-    let prev = state.last_seen_seq.swap(seq_before, Ordering::SeqCst);
-    if seq_before == prev {
-        return;
-    }
-
     let fmts = formats();
+
     // Fast pre-open origin marker check (avoids opening clipboard on our own writes!)
     if unsafe { IsClipboardFormatAvailable(fmts.origin) } != 0 {
+        state
+            .revision_tracker
+            .lock()
+            .expect("revision tracker lock")
+            .mark_self_write(seq_before);
         debug!("ignored clipboard update carrying UniSyncOrigin marker");
         return;
     }
 
-    let source_app_name = resolve_source_app_name();
+    let should_spawn = state
+        .revision_tracker
+        .lock()
+        .expect("revision tracker lock")
+        .begin_update(seq_before);
+    if !should_spawn {
+        return;
+    }
+
+    let initial_source_app = resolve_source_app_name();
     let hwnd_raw = hwnd as isize;
     let runtime = state.runtime.clone();
 
-    // Coalesce burst updates (60 ms) then read full multi-representation snapshot
+    // Coalesce burst updates and retry the SAME revision on transient contention without
+    // losing the update or spinning forever.
     runtime.spawn(async move {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let current_seq = unsafe { GetClipboardSequenceNumber() };
-        if current_seq != seq_before {
-            // A newer update superseded this one; let its handler capture the latest state.
-            return;
+        let mut target_seq = seq_before;
+        let mut attempt = 0u32;
+        let mut delay = DEFAULT_INITIAL_COALESCE;
+        let mut source_app_name = initial_source_app;
+
+        loop {
+            tokio::time::sleep(delay).await;
+            if state.stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let current_seq = unsafe { GetClipboardSequenceNumber() };
+            if current_seq != target_seq {
+                let next = state
+                    .revision_tracker
+                    .lock()
+                    .expect("revision tracker lock")
+                    .finish_attempt(
+                        target_seq,
+                        attempt,
+                        AttemptOutcome::Superseded {
+                            observed_seq: current_seq,
+                        },
+                    );
+                match next {
+                    NextRetryStep::FollowRevision { seq, delay: d } => {
+                        target_seq = seq;
+                        attempt = 0;
+                        delay = d;
+                        source_app_name = resolve_source_app_name();
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+
+            if unsafe { IsClipboardFormatAvailable(fmts.origin) } != 0 {
+                state
+                    .revision_tracker
+                    .lock()
+                    .expect("revision tracker lock")
+                    .mark_self_write(target_seq);
+                debug!("ignored coalesced clipboard update carrying UniSyncOrigin marker");
+                break;
+            }
+
+            let app_clone = source_app_name.clone();
+            let read_result = tokio::task::spawn_blocking(move || {
+                read_clipboard_snapshot(hwnd_raw as HWND, target_seq, app_clone)
+            })
+            .await;
+
+            let outcome = match read_result {
+                Ok(SnapshotReadResult::Captured(snap)) => {
+                    dispatch_captured_snapshot(&state.engine, snap).await;
+                    AttemptOutcome::Completed
+                }
+                Ok(SnapshotReadResult::IgnoredOrEmpty) => AttemptOutcome::Completed,
+                Ok(SnapshotReadResult::TransientContention) | Err(_) => {
+                    AttemptOutcome::TransientContention
+                }
+                Ok(SnapshotReadResult::TornRead { observed_seq }) => {
+                    AttemptOutcome::Superseded { observed_seq }
+                }
+            };
+
+            let next = state
+                .revision_tracker
+                .lock()
+                .expect("revision tracker lock")
+                .finish_attempt(target_seq, attempt, outcome);
+
+            match next {
+                NextRetryStep::Done => break,
+                NextRetryStep::Exhausted => {
+                    warn!(
+                        seq = target_seq,
+                        attempts = attempt + 1,
+                        "exhausted same-revision clipboard contention retries"
+                    );
+                    break;
+                }
+                NextRetryStep::RetrySameRevision {
+                    seq,
+                    next_attempt,
+                    delay: d,
+                } => {
+                    debug!(
+                        seq,
+                        attempt = next_attempt,
+                        delay_ms = d.as_millis() as u64,
+                        "retrying same Windows clipboard revision after transient contention"
+                    );
+                    target_seq = seq;
+                    attempt = next_attempt;
+                    delay = d;
+                }
+                NextRetryStep::FollowRevision { seq, delay: d } => {
+                    target_seq = seq;
+                    attempt = 0;
+                    delay = d;
+                    source_app_name = resolve_source_app_name();
+                }
+            }
         }
+    });
+}
 
-        let snap = tokio::task::spawn_blocking(move || {
-            read_clipboard_snapshot(hwnd_raw as HWND, seq_before, source_app_name)
-        })
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .flatten();
+async fn dispatch_captured_snapshot(engine: &Arc<UniSyncEngine>, snap: CapturedSnapshot) {
+    let selection = select_capture_kind(
+        !snap.files.is_empty(),
+        snap.image.as_ref().map(|i| i.mime_type.as_str()),
+        snap.text.as_deref(),
+        snap.html.as_deref(),
+        snap.rtf.is_some(),
+    );
 
-        let Some(snap) = snap else {
-            return;
-        };
-
-        // Dispatch captured payload to UniSyncEngine
-        if !snap.files.is_empty() {
-            let _ = state.engine.capture_local_files(snap.files, &snap.probe).await;
-        } else if let Some((img_bytes, mime)) = snap.image {
-            let _ = state
-                .engine
-                .capture_local_image(img_bytes, mime, None, None, None, &snap.probe)
-                .await;
-        } else if let Some(text) = snap.text {
-            let _ = state
-                .engine
+    match selection {
+        CaptureSelection::Files => {
+            let _ = engine.capture_local_files(snap.files, &snap.probe).await;
+        }
+        CaptureSelection::Image => {
+            if let Some(img) = snap.image {
+                let _ = engine
+                    .capture_local_image(
+                        img.bytes,
+                        img.mime_type,
+                        img.width,
+                        img.height,
+                        None,
+                        &snap.probe,
+                    )
+                    .await;
+            }
+        }
+        CaptureSelection::RichText => {
+            let text = snap.text.unwrap_or_default();
+            let _ = engine
                 .capture_local_text(text, snap.html, snap.rtf, &snap.probe)
                 .await;
         }
-    });
+        CaptureSelection::Empty => {}
+    }
+}
+
+enum SnapshotReadResult {
+    Captured(CapturedSnapshot),
+    IgnoredOrEmpty,
+    TransientContention,
+    TornRead { observed_seq: u32 },
 }
 
 struct CapturedSnapshot {
@@ -426,7 +581,7 @@ struct CapturedSnapshot {
     text: Option<String>,
     html: Option<String>,
     rtf: Option<Vec<u8>>,
-    image: Option<(Vec<u8>, String)>,
+    image: Option<CapturedImagePayload>,
     files: Vec<PathBuf>,
 }
 
@@ -434,13 +589,18 @@ fn read_clipboard_snapshot(
     hwnd: HWND,
     expected_seq: u32,
     source_app_name: Option<String>,
-) -> Result<Option<CapturedSnapshot>, PlatformError> {
-    open_clipboard_with_retry(hwnd)?;
+) -> SnapshotReadResult {
+    // Keep inner OpenClipboard budget short so the blocking pool thread isn't pinned;
+    // outer same-revision retry handles longer contention cleanly.
+    if open_clipboard_with_retry_budget(hwnd, Duration::from_millis(120)).is_err() {
+        return SnapshotReadResult::TransientContention;
+    }
     let _guard = ClipboardCloseGuard;
 
     let fmts = formats();
     let mut advertised = Vec::new();
     let mut win_can_include = None;
+    let mut had_capturable_format = false;
 
     let mut fmt = 0u32;
     loop {
@@ -448,6 +608,23 @@ fn read_clipboard_snapshot(
         if fmt == 0 {
             break;
         }
+        if fmt == CF_HDROP as u32
+            || fmt == CF_UNICODETEXT as u32
+            || fmt == CF_DIB as u32
+            || fmt == CF_DIBV5 as u32
+            || fmt == CF_TIFF as u32
+            || fmt == fmts.png
+            || fmt == fmts.html
+            || fmt == fmts.rtf
+            || fmt == fmts.jfif
+            || fmt == fmts.jpeg
+            || fmt == fmts.image_jpeg
+            || fmt == fmts.tiff_named
+            || fmt == fmts.image_tiff
+        {
+            had_capturable_format = true;
+        }
+
         if fmt == fmts.origin {
             advertised.push(ORIGIN_MARKER_WINDOWS.to_string());
         } else if fmt == fmts.exclude_monitor {
@@ -471,25 +648,21 @@ fn read_clipboard_snapshot(
     };
 
     // Fast bail-out if privacy/origin marker already excludes this item
-    if probe
-        .advertised_formats
-        .iter()
-        .any(|f| f == ORIGIN_MARKER_WINDOWS || f == "ExcludeClipboardContentFromMonitorProcessing" || f == "Clipboard Viewer Ignore")
-        || probe.win_can_include_in_history == Some(0)
+    if probe.advertised_formats.iter().any(|f| {
+        f == ORIGIN_MARKER_WINDOWS
+            || f == "ExcludeClipboardContentFromMonitorProcessing"
+            || f == "Clipboard Viewer Ignore"
+    }) || probe.win_can_include_in_history == Some(0)
     {
-        return Ok(None);
+        return SnapshotReadResult::IgnoredOrEmpty;
     }
 
     // 1. Files (CF_HDROP)
     let files = read_hdrop_files();
 
-    // 2. Image (PNG preferred, then CF_DIB wrapped as BMP)
+    // 2. MIME-correct image capture (PNG -> JPEG -> TIFF -> CF_DIBV5 -> CF_DIB)
     let image = if files.is_empty() {
-        if let Some(png) = read_raw_format(fmts.png) {
-            Some((png, "image/png".to_string()))
-        } else {
-            read_dib_as_bmp().map(|bmp| (bmp, "image/bmp".to_string()))
-        }
+        read_best_image(fmts)
     } else {
         None
     };
@@ -497,23 +670,65 @@ fn read_clipboard_snapshot(
     // 3. Multi-representation text (CF_UNICODETEXT + HTML Format + Rich Text Format)
     let text = read_unicode_text();
     let html = read_raw_format(fmts.html).and_then(|b| parse_cf_html(&b));
-    let rtf = read_raw_format(fmts.rtf);
+    let rtf = read_raw_format(fmts.rtf).and_then(trim_rtf_nul_padding);
 
     // Torn-read guard: verify clipboard sequence did not change mid-read
     let seq_after = unsafe { GetClipboardSequenceNumber() };
     if seq_after != expected_seq {
         debug!("discarded torn clipboard snapshot ({expected_seq} -> {seq_after})");
-        return Ok(None);
+        return SnapshotReadResult::TornRead {
+            observed_seq: seq_after,
+        };
     }
 
-    Ok(Some(CapturedSnapshot {
+    if files.is_empty() && image.is_none() && text.is_none() && html.is_none() && rtf.is_none() {
+        return if had_capturable_format {
+            SnapshotReadResult::TransientContention
+        } else {
+            SnapshotReadResult::IgnoredOrEmpty
+        };
+    }
+
+    SnapshotReadResult::Captured(CapturedSnapshot {
         probe,
         text,
         html,
         rtf,
         image,
         files,
-    }))
+    })
+}
+
+fn read_best_image(fmts: &RegisteredFormats) -> Option<CapturedImagePayload> {
+    let direct_candidates = [
+        fmts.png,
+        fmts.jfif,
+        fmts.jpeg,
+        fmts.image_jpeg,
+        CF_TIFF as u32,
+        fmts.tiff_named,
+        fmts.image_tiff,
+    ];
+    for fmt in direct_candidates {
+        if fmt == 0 {
+            continue;
+        }
+        if let Some(raw) = read_raw_format(fmt) {
+            if let Some(img) = decode_and_normalize_captured_image(&raw) {
+                return Some(img);
+            }
+        }
+    }
+    for dib_fmt in [CF_DIBV5 as u32, CF_DIB as u32] {
+        if let Some(dib) = read_raw_format(dib_fmt) {
+            if let Some(bmp) = parse_dib_to_bmp(&dib) {
+                if let Some(img) = decode_and_normalize_captured_image(&bmp) {
+                    return Some(img);
+                }
+            }
+        }
+    }
+    None
 }
 
 struct ClipboardCloseGuard;
@@ -607,32 +822,7 @@ fn read_hdrop_files() -> Vec<PathBuf> {
     paths
 }
 
-fn read_dib_as_bmp() -> Option<Vec<u8>> {
-    let dib = read_raw_format(CF_DIB as u32)?;
-    if dib.len() < 40 {
-        return None;
-    }
-    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
-    let bpp = u16::from_le_bytes([dib[14], dib[15]]);
-    let colors_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
-    let palette_entries = if colors_used > 0 {
-        colors_used
-    } else if bpp <= 8 {
-        1u32 << bpp
-    } else {
-        0
-    };
-    let pixel_offset = 14 + header_size + palette_entries * 4;
-    let file_size = 14u32.saturating_add(dib.len() as u32);
-
-    let mut bmp = Vec::with_capacity(14 + dib.len());
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&file_size.to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
-    bmp.extend_from_slice(&dib);
-    Some(bmp)
-}
+// `read_dib_as_bmp` replaced by `crate::media::parse_dib_to_bmp` (handles BI_BITFIELDS & V4/V5).
 
 fn resolve_source_app_name() -> Option<String> {
     let owner = unsafe {
@@ -684,11 +874,94 @@ fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
     }
 }
 
+enum PreparedClipboardWrite {
+    DelayedFile(DelayedFileOffer),
+    Image(PreparedWindowsImageWrite),
+    Text(PreparedTextWrite),
+}
+
+/// Fetches any remote blob and validates/decodes image or rich-text payloads BEFORE
+/// acquiring `OpenClipboard` or calling `EmptyClipboard()`, guaranteeing zero destructive
+/// replacement on fetch or decode failure.
+fn prepare_clipboard_write(
+    state: &SharedHookState,
+    req: &ClipboardWriteRequest,
+) -> Result<PreparedClipboardWrite, PlatformError> {
+    let rec = &req.record;
+
+    // File record: keep existing delayed CF_HDROP manifest logic intact.
+    if !req.plain_text_only && rec.primary_type == PasteType::File {
+        if let Some(bref) = rec.representations.iter().find_map(|r| r.blob_ref.as_ref()) {
+            let file_name = bref
+                .file_name
+                .clone()
+                .or_else(|| bref.file_manifest.first().map(|e| e.relative_path.clone()))
+                .unwrap_or_else(|| format!("unisync-{}.bin", rec.id));
+            return Ok(PreparedClipboardWrite::DelayedFile(DelayedFileOffer {
+                item_id: rec.id,
+                origin_device_id: rec.origin_device_id,
+                blob_hash: bref.blob_hash,
+                total_size_bytes: bref.total_size_bytes,
+                file_name,
+                staging_dir: state.staging_root.join(rec.id.to_string()),
+            }));
+        }
+        return Err(PlatformError::Other(format!(
+            "file record {} has no BlobRef",
+            rec.id
+        )));
+    }
+
+    // Image record: fetch bytes and decode/transcode to MIME-correct formats BEFORE touching clipboard.
+    if !req.plain_text_only && rec.primary_type == PasteType::Image {
+        let img_rep = rec
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::Image)
+            .ok_or_else(|| {
+                PlatformError::Other(format!(
+                    "image record {} missing image representation",
+                    rec.id
+                ))
+            })?;
+
+        let raw_bytes = if let Some(inline) = &img_rep.inline_data {
+            inline.clone()
+        } else if let Some(bref) = &img_rep.blob_ref {
+            let eng = state.engine.clone();
+            let id = rec.id;
+            let hash = bref.blob_hash;
+            let size = bref.total_size_bytes;
+            let origin = rec.origin_device_id;
+            state
+                .runtime
+                .block_on(async move { eng.pull_remote_blob(id, hash, size, Some(origin)).await })?
+        } else {
+            return Err(PlatformError::Other(format!(
+                "image record {} has neither inline_data nor blob_ref",
+                rec.id
+            )));
+        };
+
+        let prepared = prepare_windows_image_write(&raw_bytes, &img_rep.mime_type)
+            .map_err(PlatformError::Other)?;
+        return Ok(PreparedClipboardWrite::Image(prepared));
+    }
+
+    // Plain text / HTML / RTF multi-representation write
+    let text_write = prepare_text_write(rec, req.plain_text_only).map_err(PlatformError::Other)?;
+    Ok(PreparedClipboardWrite::Text(text_write))
+}
+
 fn write_record_now(
     hwnd: HWND,
     state: &SharedHookState,
     req: &ClipboardWriteRequest,
 ) -> Result<(), PlatformError> {
+    // Prepare & verify all data BEFORE touching the OS clipboard so fetch/decode failures
+    // never call EmptyClipboard() or clobber existing clipboard contents.
+    let prepared = prepare_clipboard_write(state, req)?;
+
     open_clipboard_with_retry(hwnd)?;
     let _guard = ClipboardCloseGuard;
 
@@ -700,82 +973,53 @@ fn write_record_now(
     // Always tag UniSync's write with `UniSyncOrigin` so WM_CLIPBOARDUPDATE ignores our own write!
     set_global_bytes(fmts.origin, b"unisync")?;
 
-    let rec = &req.record;
-
-    // File record: register DELAYED `CF_HDROP` (`SetClipboardData(CF_HDROP, NULL)`) so zero bytes
-    // download over LAN/Tailscale/iroh until the user actually presses Ctrl+V!
-    if !req.plain_text_only && rec.primary_type == PasteType::File {
-        if let Some(bref) = rec.representations.iter().find_map(|r| r.blob_ref.as_ref()) {
-            let file_name = bref
-                .file_name
-                .clone()
-                .or_else(|| bref.file_manifest.first().map(|e| e.relative_path.clone()))
-                .unwrap_or_else(|| format!("unisync-{}.bin", rec.id));
-            *state.delayed_offer.lock().expect("delayed offer lock") = Some(DelayedFileOffer {
-                item_id: rec.id,
-                origin_device_id: rec.origin_device_id,
-                blob_hash: bref.blob_hash,
-                total_size_bytes: bref.total_size_bytes,
-                file_name,
-                staging_dir: state.staging_root.join(rec.id.to_string()),
-            });
+    match prepared {
+        PreparedClipboardWrite::DelayedFile(offer) => {
+            *state.delayed_offer.lock().expect("delayed offer lock") = Some(offer);
             // Passing NULL activates Win32 delayed rendering -> Windows sends WM_RENDERFORMAT on paste!
             unsafe {
                 SetClipboardData(CF_HDROP as u32, ptr::null_mut());
             }
-            state
-                .last_seen_seq
-                .store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
-            return Ok(());
         }
-    }
-
-    // Clear any stale delayed offer
-    *state.delayed_offer.lock().expect("delayed offer lock") = None;
-
-    // Image record
-    if !req.plain_text_only && rec.primary_type == PasteType::Image {
-        if let Some(bref) = rec.representations.iter().find_map(|r| r.blob_ref.as_ref()) {
-            let eng = state.engine.clone();
-            let id = rec.id;
-            let hash = bref.blob_hash;
-            let size = bref.total_size_bytes;
-            let origin = rec.origin_device_id;
-            if let Ok(bytes) = state
-                .runtime
-                .block_on(async move { eng.pull_remote_blob(id, hash, size, Some(origin)).await })
-            {
-                let _ = set_global_bytes(fmts.png, &bytes);
+        PreparedClipboardWrite::Image(img) => {
+            *state.delayed_offer.lock().expect("delayed offer lock") = None;
+            set_global_bytes(fmts.png, &img.png_bytes)?;
+            set_global_bytes(CF_DIB as u32, &img.dib_bytes)?;
+            if let Some(jpeg) = &img.jpeg_bytes {
+                if fmts.jfif != 0 {
+                    let _ = set_global_bytes(fmts.jfif, jpeg);
+                }
+                if fmts.image_jpeg != 0 {
+                    let _ = set_global_bytes(fmts.image_jpeg, jpeg);
+                }
+            }
+            if let Some(tiff) = &img.tiff_bytes {
+                let _ = set_global_bytes(CF_TIFF as u32, tiff);
             }
         }
-    }
-
-    // Plain text / HTML / RTF multi-representation write
-    if let Some(plain) = rec.plain_text_preview() {
-        let wide: Vec<u16> = plain.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
-        set_global_bytes(CF_UNICODETEXT as u32, &bytes)?;
-    }
-    if !req.plain_text_only {
-        for rep in &rec.representations {
-            if rep.rep_type == PasteType::Html {
-                if let Some(html_bytes) = &rep.inline_data {
-                    if let Ok(s) = std::str::from_utf8(html_bytes) {
-                        let cf = build_cf_html(s);
-                        let _ = set_global_bytes(fmts.html, &cf);
-                    }
-                }
-            } else if rep.rep_type == PasteType::Rtf {
-                if let Some(rtf_bytes) = &rep.inline_data {
-                    let _ = set_global_bytes(fmts.rtf, rtf_bytes);
-                }
+        PreparedClipboardWrite::Text(txt) => {
+            *state.delayed_offer.lock().expect("delayed offer lock") = None;
+            if let Some(plain) = &txt.plain {
+                let wide: Vec<u16> = plain.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+                set_global_bytes(CF_UNICODETEXT as u32, &bytes)?;
+            }
+            if let Some(html) = &txt.html {
+                let cf = build_cf_html(html);
+                let _ = set_global_bytes(fmts.html, &cf);
+            }
+            if let Some(rtf) = &txt.rtf {
+                let encoded = encode_win32_rtf(rtf);
+                let _ = set_global_bytes(fmts.rtf, &encoded);
             }
         }
     }
 
     state
-        .last_seen_seq
-        .store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+        .revision_tracker
+        .lock()
+        .expect("revision tracker lock")
+        .mark_self_write(unsafe { GetClipboardSequenceNumber() });
     Ok(())
 }
 
@@ -879,6 +1123,49 @@ fn set_hdrop_paths(paths: &[PathBuf]) -> Result<(), PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
+    use std::io::Cursor;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tempfile::tempdir;
+    use unisync_core::EngineConfig;
+    use unisync_protocol::{BlobRef, HlcTimestamp, PasteRepresentation};
+
+    fn make_test_state(engine: Arc<UniSyncEngine>, staging_root: PathBuf) -> SharedHookState {
+        SharedHookState {
+            engine,
+            runtime: Handle::current(),
+            write_queue: Mutex::new(VecDeque::new()),
+            delayed_offer: Mutex::new(None),
+            revision_tracker: Mutex::new(WindowsRevisionTracker::new(
+                1,
+                DEFAULT_MAX_SAME_REV_RETRIES,
+            )),
+            stop_flag: AtomicBool::new(false),
+            staging_root,
+        }
+    }
+
+    async fn start_isolated_engine(dir: &Path) -> Arc<UniSyncEngine> {
+        let mut cfg = EngineConfig::default_for(
+            dir.to_path_buf(),
+            "WinClipboardUnitTest".to_string(),
+            PlatformKind::Windows,
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        UniSyncEngine::start(cfg).await.expect("start engine")
+    }
+
+    fn encode_rgb(fmt: ImageFormat) -> Vec<u8> {
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(4, 3, |x, y| Rgb([(x * 55) as u8, (y * 75) as u8, 90]));
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut out, fmt)
+            .expect("encode");
+        out.into_inner()
+    }
 
     #[test]
     fn win32_formats_register_cleanly() {
@@ -887,7 +1174,165 @@ mod tests {
         assert_ne!(f.html, 0);
         assert_ne!(f.rtf, 0);
         assert_ne!(f.png, 0);
+        assert_ne!(f.jfif, 0);
+        assert_ne!(f.jpeg, 0);
+        assert_ne!(f.image_jpeg, 0);
+        assert_ne!(f.tiff_named, 0);
+        assert_ne!(f.image_tiff, 0);
         assert_ne!(f.exclude_monitor, 0);
         assert_ne!(f.can_include_history, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepare_clipboard_write_rejects_fetch_and_decode_failures_before_touching_clipboard() {
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        let state = make_test_state(engine.clone(), dir.path().join("staging"));
+
+        let dev = DeviceId::from_ed25519_pub(&[7u8; 32]);
+        let hlc = HlcTimestamp::new(2000, 0, dev);
+
+        // 1. Missing remote blob (fetch failure) -> Err before OpenClipboard / EmptyClipboard
+        let missing_blob_rec = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Image,
+            content_hash: [0xAB; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Image,
+                mime_type: "image/tiff".into(),
+                inline_data: None,
+                blob_ref: Some(BlobRef {
+                    blob_hash: [0xAB; 32],
+                    total_size_bytes: 512,
+                    file_name: Some("missing.tiff".into()),
+                    image_width: Some(4),
+                    image_height: Some(3),
+                    thumbnail_bytes: None,
+                    file_manifest: Vec::new(),
+                }),
+                size_bytes: 512,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 512,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+        let state_ref = &state;
+        let missing_req = ClipboardWriteRequest {
+            record: missing_blob_rec,
+            plain_text_only: false,
+        };
+        let fetch_res = tokio::task::block_in_place(|| prepare_clipboard_write(state_ref, &missing_req));
+        assert!(
+            fetch_res.is_err(),
+            "missing remote blob must fail before EmptyClipboard"
+        );
+
+        // 2. Corrupt inline image bytes (decode failure) -> Err before OpenClipboard / EmptyClipboard
+        let corrupt_rec = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Image,
+            content_hash: [0xCD; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Image,
+                mime_type: "image/png".into(),
+                inline_data: Some(b"\x89PNG\r\n\x1a\ncorrupt-payload".to_vec()),
+                blob_ref: None,
+                size_bytes: 23,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 23,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+        let corrupt_req = ClipboardWriteRequest {
+            record: corrupt_rec,
+            plain_text_only: false,
+        };
+        let decode_res = tokio::task::block_in_place(|| prepare_clipboard_write(state_ref, &corrupt_req));
+        assert!(
+            decode_res.is_err(),
+            "corrupt image must fail decode before EmptyClipboard"
+        );
+
+        // 3. Valid cached TIFF blob from macOS -> MIME-correct TIFF + PNG + CF_DIB prepared cleanly
+        let tiff_bytes = encode_rgb(ImageFormat::Tiff);
+        let tiff_hash = engine.blob_store().put_bytes(&tiff_bytes).unwrap();
+        let valid_tiff_rec = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Image,
+            content_hash: tiff_hash,
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Image,
+                mime_type: "image/tiff".into(),
+                inline_data: None,
+                blob_ref: Some(BlobRef {
+                    blob_hash: tiff_hash,
+                    total_size_bytes: tiff_bytes.len() as u64,
+                    file_name: Some("screenshot.tiff".into()),
+                    image_width: Some(4),
+                    image_height: Some(3),
+                    thumbnail_bytes: None,
+                    file_manifest: Vec::new(),
+                }),
+                size_bytes: tiff_bytes.len() as u64,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: tiff_bytes.len() as u64,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+        let valid_req = ClipboardWriteRequest {
+            record: valid_tiff_rec,
+            plain_text_only: false,
+        };
+        let prepared = tokio::task::block_in_place(|| prepare_clipboard_write(state_ref, &valid_req))
+            .expect("valid TIFF blob should prepare cleanly");
+        match prepared {
+            PreparedClipboardWrite::Image(img) => {
+                assert_eq!(img.tiff_bytes.as_deref(), Some(tiff_bytes.as_slice()));
+                assert!(img.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+                assert!(parse_dib_to_bmp(&img.dib_bytes).is_some());
+            }
+            _ => panic!("expected PreparedClipboardWrite::Image"),
+        }
+
+        engine.shutdown();
     }
 }

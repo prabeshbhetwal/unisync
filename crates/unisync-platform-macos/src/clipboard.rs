@@ -1,3 +1,8 @@
+use crate::clipboard_logic::{
+    advertised_has_capturable_payload, parse_raw_snapshot_frame, select_macos_capture_kind,
+    validate_and_resolve_image_write, MacosCaptureSelection, MacosPollerState,
+    MacosRetryDisposition, DEFAULT_MAX_SAME_REV_RETRIES,
+};
 use crate::ffi;
 use crate::PlatformError;
 use serde::Deserialize;
@@ -129,54 +134,14 @@ pub fn read_pasteboard_snapshot() -> Result<PasteboardSnapshot, PlatformError> {
 }
 
 fn parse_snapshot_binary(data: &[u8]) -> Result<PasteboardSnapshot, PlatformError> {
-    let mut cursor = 0usize;
+    let raw = parse_raw_snapshot_frame(data)
+        .map_err(|e| PlatformError::Serialization(e.to_string()))?;
 
-    let read_exact = |cur: &mut usize, n: usize| -> Result<&[u8], PlatformError> {
-        if *cur + n > data.len() {
-            return Err(PlatformError::Serialization(
-                "truncated pasteboard snapshot frame".into(),
-            ));
-        }
-        let slice = &data[*cur..*cur + n];
-        *cur += n;
-        Ok(slice)
-    };
-
-    let before_change_count = i64::from_le_bytes(read_exact(&mut cursor, 8)?.try_into().unwrap());
-    let after_change_count = i64::from_le_bytes(read_exact(&mut cursor, 8)?.try_into().unwrap());
-    let torn_read = read_exact(&mut cursor, 1)?[0] != 0;
-    let _flags = read_exact(&mut cursor, 1)?[0];
-    let image_width = u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap());
-    let image_height = u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap());
-
-    let read_opt_field = |cur: &mut usize| -> Result<Option<Vec<u8>>, PlatformError> {
-        let len = u32::from_le_bytes(read_exact(cur, 4)?.try_into().unwrap());
-        if len == u32::MAX {
-            Ok(None)
-        } else {
-            Ok(Some(read_exact(cur, len as usize)?.to_vec()))
-        }
-    };
-
-    let types_json = read_opt_field(&mut cursor)?;
-    let source_app_id = read_opt_field(&mut cursor)?
-        .and_then(|b| String::from_utf8(b).ok())
-        .filter(|s| !s.is_empty());
-    let source_app_name = read_opt_field(&mut cursor)?
-        .and_then(|b| String::from_utf8(b).ok())
-        .filter(|s| !s.is_empty());
-    let plain_text = read_opt_field(&mut cursor)?.and_then(|b| String::from_utf8(b).ok());
-    let html = read_opt_field(&mut cursor)?.and_then(|b| String::from_utf8(b).ok());
-    let rtf = read_opt_field(&mut cursor)?;
-    let image_bytes = read_opt_field(&mut cursor)?;
-    let image_mime = read_opt_field(&mut cursor)?.and_then(|b| String::from_utf8(b).ok());
-    let files_json = read_opt_field(&mut cursor)?;
-
-    let advertised_formats: Vec<String> = match types_json {
+    let advertised_formats: Vec<String> = match raw.types_json {
         Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
         None => Vec::new(),
     };
-    let file_paths: Vec<PathBuf> = match files_json {
+    let file_paths: Vec<PathBuf> = match raw.files_json {
         Some(b) => serde_json::from_slice::<Vec<String>>(&b)
             .unwrap_or_default()
             .into_iter()
@@ -185,31 +150,31 @@ fn parse_snapshot_binary(data: &[u8]) -> Result<PasteboardSnapshot, PlatformErro
         None => Vec::new(),
     };
 
-    let image = match (image_bytes, image_mime) {
+    let image = match (raw.image_bytes, raw.image_mime) {
         (Some(bytes), Some(mime_type)) if !bytes.is_empty() => Some(CapturedImage {
             bytes,
             mime_type,
-            width: (image_width > 0).then_some(image_width),
-            height: (image_height > 0).then_some(image_height),
+            width: raw.image_width,
+            height: raw.image_height,
         }),
         _ => None,
     };
 
     Ok(PasteboardSnapshot {
-        before_change_count,
-        after_change_count,
-        torn_read,
+        before_change_count: raw.before_change_count,
+        after_change_count: raw.after_change_count,
+        torn_read: raw.torn_read,
         probe: ClipboardProbe {
             platform: Some(PlatformKind::MacOs),
             advertised_formats,
             win_can_include_in_history: None,
             android_is_sensitive: false,
-            source_app_id,
-            source_app_name,
+            source_app_id: raw.source_app_id,
+            source_app_name: raw.source_app_name,
         },
-        plain_text,
-        html,
-        rtf,
+        plain_text: raw.plain_text,
+        html: raw.html,
+        rtf: raw.rtf,
         image,
         file_paths,
     })
@@ -223,18 +188,27 @@ pub fn write_text_with_origin(
     html: Option<&str>,
     rtf: Option<&[u8]>,
 ) -> Result<i64, PlatformError> {
+    let has_any = plain.is_some_and(|s| !s.is_empty())
+        || html.is_some_and(|s| !s.is_empty())
+        || rtf.is_some_and(|b| !b.is_empty());
+    if !has_any {
+        return Err(PlatformError::InvalidArgument(
+            "text pasteboard write requires at least one non-empty representation".into(),
+        ));
+    }
+
     let origin = origin_tag.as_bytes();
     let (plain_ptr, plain_len) = match plain {
-        Some(s) => (s.as_ptr(), s.len()),
-        None => (std::ptr::null(), 0),
+        Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
+        _ => (std::ptr::null(), 0),
     };
     let (html_ptr, html_len) = match html {
-        Some(s) => (s.as_ptr(), s.len()),
-        None => (std::ptr::null(), 0),
+        Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
+        _ => (std::ptr::null(), 0),
     };
     let (rtf_ptr, rtf_len) = match rtf {
-        Some(b) => (b.as_ptr(), b.len()),
-        None => (std::ptr::null(), 0),
+        Some(b) if !b.is_empty() => (b.as_ptr(), b.len()),
+        _ => (std::ptr::null(), 0),
     };
 
     let change_count = unsafe {
@@ -257,19 +231,19 @@ pub fn write_text_with_origin(
     Ok(change_count)
 }
 
-/// Atomically writes raw image bytes (PNG/JPEG/TIFF) to `NSPasteboard.general`
+/// Atomically writes raw image bytes (BMP/PNG/TIFF/JPEG) to `NSPasteboard.general`
 /// tagged with the `com.unisync.origin` self-write marker.
+///
+/// Validates bytes & resolves the MIME-correct UTI BEFORE crossing FFI or clearing
+/// the pasteboard, ensuring decode failures never destructively replace clipboard contents.
 pub fn write_image_with_origin(
     origin_tag: &str,
     bytes: &[u8],
     mime_or_uti: &str,
 ) -> Result<i64, PlatformError> {
-    if bytes.is_empty() {
-        return Err(PlatformError::InvalidArgument(
-            "image bytes must not be empty".into(),
-        ));
-    }
-    let uti = mime_to_uti(mime_or_uti);
+    let resolved = validate_and_resolve_image_write(bytes, mime_or_uti)
+        .map_err(|msg| PlatformError::InvalidArgument(msg.into()))?;
+    let uti = resolved.uti();
     let origin = origin_tag.as_bytes();
     let change_count = unsafe {
         ffi::unisync_macos_pb_write_image(
@@ -283,19 +257,10 @@ pub fn write_image_with_origin(
     };
     if change_count < 0 {
         return Err(PlatformError::Pasteboard(
-            "failed to write image item to NSPasteboard".into(),
+            "failed to decode or write image item to NSPasteboard".into(),
         ));
     }
     Ok(change_count)
-}
-
-fn mime_to_uti(mime_or_uti: &str) -> &'static str {
-    match mime_or_uti {
-        "image/png" | "public.png" => "public.png",
-        "image/jpeg" | "image/jpg" | "public.jpeg" => "public.jpeg",
-        "image/tiff" | "public.tiff" => "public.tiff",
-        _ => "public.png",
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -650,7 +615,10 @@ pub async fn write_record_to_pasteboard_with_staging(
                         html = String::from_utf8(bytes.clone()).ok();
                     }
                     PasteType::Rtf if rtf.is_none() => {
-                        rtf = Some(bytes.clone());
+                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                        if end > 0 {
+                            rtf = Some(bytes[..end].to_vec());
+                        }
                     }
                     _ => {}
                 }
@@ -748,9 +716,10 @@ impl Drop for MacosClipboardService {
 
 async fn run_pasteboard_poller(
     engine: Arc<UniSyncEngine>,
-    mut last_change_count: i64,
+    initial_change_count: i64,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut poller_state = MacosPollerState::new(initial_change_count, DEFAULT_MAX_SAME_REV_RETRIES);
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -763,15 +732,30 @@ async fn run_pasteboard_poller(
             }
             _ = interval.tick() => {
                 let count = current_change_count();
-                if count == last_change_count {
+                if !poller_state.should_poll(count) {
                     continue;
                 }
 
-                // Step 1: Probe metadata ONLY with torn-read verification before touching payload bytes
+                // Step 1: Probe metadata ONLY with torn-read verification before touching payload bytes.
+                // Do NOT advance committed_change_count until Step 2 finishes or policy ignores!
                 let Some(probe_res) = probe_with_torn_read_retry().await else {
+                    match poller_state.record_transient_failure(count) {
+                        MacosRetryDisposition::RetrySameRevision { change_count, attempt } => {
+                            debug!(
+                                change_count,
+                                attempt,
+                                "pasteboard probe failed transiently; will retry same revision"
+                            );
+                        }
+                        MacosRetryDisposition::GiveUpRevision { change_count } => {
+                            warn!(
+                                change_count,
+                                "exhausted macOS same-revision probe retries"
+                            );
+                        }
+                    }
                     continue;
                 };
-                last_change_count = probe_res.after_change_count;
 
                 // Block self-origin and password-manager/concealed pasteboards BEFORE reading bytes!
                 let pre_decision = evaluate_capture_policy(
@@ -779,15 +763,35 @@ async fn run_pasteboard_poller(
                     &PrivacyPolicyConfig::default_enabled(),
                 );
                 if let CaptureDecision::Ignore { reason } = pre_decision {
-                    debug!(reason, change_count = last_change_count, "ignoring pasteboard change");
+                    poller_state.record_ignored(probe_res.after_change_count);
+                    debug!(reason, change_count = probe_res.after_change_count, "ignoring pasteboard change");
                     continue;
                 }
 
-                // Step 2: Read full multi-representation snapshot with torn-read verification
+                if !advertised_has_capturable_payload(&probe_res.probe.advertised_formats) {
+                    poller_state.record_ignored(probe_res.after_change_count);
+                    continue;
+                }
+
+                // Step 2: Read full multi-representation snapshot with torn-read verification.
                 let Some(snapshot) = read_snapshot_with_torn_read_retry().await else {
+                    match poller_state.record_transient_failure(probe_res.after_change_count) {
+                        MacosRetryDisposition::RetrySameRevision { change_count, attempt } => {
+                            debug!(
+                                change_count,
+                                attempt,
+                                "pasteboard snapshot read failed transiently; will retry same revision"
+                            );
+                        }
+                        MacosRetryDisposition::GiveUpRevision { change_count } => {
+                            warn!(
+                                change_count,
+                                "exhausted macOS same-revision snapshot retries"
+                            );
+                        }
+                    }
                     continue;
                 };
-                last_change_count = snapshot.after_change_count;
 
                 // Re-verify policy in case changeCount moved between probe and snapshot
                 let post_decision = evaluate_capture_policy(
@@ -795,11 +799,34 @@ async fn run_pasteboard_poller(
                     &PrivacyPolicyConfig::default_enabled(),
                 );
                 if let CaptureDecision::Ignore { reason } = post_decision {
-                    debug!(reason, change_count = last_change_count, "ignoring pasteboard snapshot");
+                    poller_state.record_ignored(snapshot.after_change_count);
+                    debug!(reason, change_count = snapshot.after_change_count, "ignoring pasteboard snapshot");
                     continue;
                 }
 
-                dispatch_snapshot_to_engine(&engine, snapshot).await;
+                let snap_cc = snapshot.after_change_count;
+                let advertised_capturable =
+                    advertised_has_capturable_payload(&snapshot.probe.advertised_formats);
+                let dispatched = dispatch_snapshot_to_engine(&engine, snapshot).await;
+                if dispatched || !advertised_capturable {
+                    poller_state.record_captured(snap_cc);
+                } else {
+                    match poller_state.record_transient_failure(snap_cc) {
+                        MacosRetryDisposition::RetrySameRevision { change_count, attempt } => {
+                            debug!(
+                                change_count,
+                                attempt,
+                                "pasteboard advertised capturable formats but returned empty payload; retrying same revision"
+                            );
+                        }
+                        MacosRetryDisposition::GiveUpRevision { change_count } => {
+                            warn!(
+                                change_count,
+                                "exhausted macOS same-revision retries on empty promised payload"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -819,8 +846,8 @@ async fn probe_with_torn_read_retry() -> Option<PasteboardProbeResult> {
                 tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
             Err(err) => {
-                warn!(error = %err, "pasteboard probe error");
-                return None;
+                debug!(attempt, error = %err, "pasteboard probe error; retrying");
+                tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
         }
     }
@@ -841,98 +868,70 @@ async fn read_snapshot_with_torn_read_retry() -> Option<PasteboardSnapshot> {
                 tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
             Err(err) => {
-                warn!(error = %err, "pasteboard snapshot read error");
-                return None;
+                debug!(attempt, error = %err, "pasteboard snapshot read error; retrying");
+                tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
         }
     }
     None
 }
 
-async fn dispatch_snapshot_to_engine(engine: &Arc<UniSyncEngine>, snapshot: PasteboardSnapshot) {
-    // 1. Local file or folder URLs copied in Finder
-    if !snapshot.file_paths.is_empty() {
-        let existing_paths: Vec<PathBuf> = snapshot
-            .file_paths
-            .into_iter()
-            .filter(|p| p.exists())
-            .collect();
-        if !existing_paths.is_empty() {
+async fn dispatch_snapshot_to_engine(engine: &Arc<UniSyncEngine>, snapshot: PasteboardSnapshot) -> bool {
+    let existing_paths: Vec<PathBuf> = snapshot
+        .file_paths
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect();
+
+    let selection = select_macos_capture_kind(
+        !existing_paths.is_empty(),
+        snapshot.image.as_ref().map(|i| i.mime_type.as_str()),
+        snapshot.plain_text.as_deref(),
+        snapshot.html.as_deref(),
+        snapshot.rtf.is_some(),
+    );
+
+    match selection {
+        MacosCaptureSelection::Files => {
             if let Err(err) = engine
                 .capture_local_files(existing_paths, &snapshot.probe)
                 .await
             {
                 warn!(error = %err, "failed to capture local files/folders");
             }
-            return;
+            true
         }
-    }
-
-    // 2. Raw image capture (screenshots / Copy Image, preserving 144 DPI HiDPI pixels)
-    let has_text_like = snapshot
-        .plain_text
-        .as_deref()
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
-        || snapshot.html.is_some()
-        || snapshot.rtf.is_some();
-
-    let prefer_image = match &snapshot.image {
-        Some(img) => {
-            !has_text_like
-                || (snapshot.html.is_none()
-                    && snapshot.rtf.is_none()
-                    && img.mime_type != "image/tiff")
+        MacosCaptureSelection::Image => {
+            if let Some(img) = snapshot.image {
+                if let Err(err) = engine
+                    .capture_local_image(
+                        img.bytes,
+                        img.mime_type,
+                        img.width,
+                        img.height,
+                        None,
+                        &snapshot.probe,
+                    )
+                    .await
+                {
+                    warn!(error = %err, "failed to capture local image");
+                }
+                true
+            } else {
+                false
+            }
         }
-        None => false,
-    };
-
-    if prefer_image {
-        if let Some(img) = snapshot.image {
+        MacosCaptureSelection::RichText => {
+            let plain = snapshot.plain_text.unwrap_or_default();
             if let Err(err) = engine
-                .capture_local_image(
-                    img.bytes,
-                    img.mime_type,
-                    img.width,
-                    img.height,
-                    None,
-                    &snapshot.probe,
-                )
+                .capture_local_text(plain, snapshot.html, snapshot.rtf, &snapshot.probe)
                 .await
             {
-                warn!(error = %err, "failed to capture local image");
+                warn!(error = %err, "failed to capture local text");
             }
-            return;
+            true
         }
-    }
-
-    // 3. Multi-representation text / URL / HTML / RTF / Color
-    if has_text_like {
-        let plain = snapshot.plain_text.unwrap_or_default();
-        if let Err(err) = engine
-            .capture_local_text(plain, snapshot.html, snapshot.rtf, &snapshot.probe)
-            .await
-        {
-            warn!(error = %err, "failed to capture local text");
-        }
-        return;
-    }
-
-    // 4. Fallback to TIFF image if no text was present
-    if let Some(img) = snapshot.image {
-        if let Err(err) = engine
-            .capture_local_image(
-                img.bytes,
-                img.mime_type,
-                img.width,
-                img.height,
-                None,
-                &snapshot.probe,
-            )
-            .await
-        {
-            warn!(error = %err, "failed to capture fallback image");
-        }
+        MacosCaptureSelection::Empty => false,
     }
 }
 
