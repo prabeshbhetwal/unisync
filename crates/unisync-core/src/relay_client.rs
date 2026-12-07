@@ -68,8 +68,13 @@ impl RelayClient {
             now_unix_ms(),
             ttl_secs,
         )?;
+        self.upload_envelope(&env).await?;
+        Ok(env)
+    }
+
+    pub(crate) async fn upload_envelope(&self, envelope: &RelayEnvelope) -> Result<(), RelayError> {
         let url = format!("{}/v1/envelopes", self.base_url);
-        let mut req = self.http.post(&url).json(&env);
+        let mut req = self.http.post(&url).json(envelope);
         if let Some(tok) = &self.bearer_token {
             req = req.bearer_auth(tok);
         }
@@ -77,7 +82,7 @@ impl RelayClient {
         if !resp.status().is_success() {
             return Err(RelayError::Status(resp.status().as_u16()));
         }
-        Ok(env)
+        Ok(())
     }
 
     pub(crate) fn checkpoint_key(&self, tag: &str) -> String {
