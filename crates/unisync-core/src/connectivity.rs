@@ -186,9 +186,12 @@ impl UniSyncEngine {
                 let changed = requested || interfaces != routes || resumed;
                 last_tick = now;
                 if changed {
-                    if resumed {
+                    let interfaces_changed = !interfaces.is_empty() && interfaces != routes;
+                    if resumed || interfaces_changed {
                         for link in self.peer_links.read().await.values() {
-                            link.close(b"resuming network");
+                            if resumed || link.quic.is_some() {
+                                link.close(b"network interfaces changed");
+                            }
                         }
                     }
                     interfaces = routes;
@@ -403,6 +406,22 @@ fn socket_for(endpoint: &EndpointAddr) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, endpoint.port))
 }
 
+#[derive(Default)]
+struct SessionSelection {
+    local: Option<Uuid>,
+    remote: Option<Uuid>,
+}
+
+impl SessionSelection {
+    fn retain(&self, incumbent: &ActivePeerLink, candidate: &ActivePeerLink) -> bool {
+        // A restarted peer cannot serve a previously selected connection, even
+        // while our UDP endpoint still considers that connection open.
+        let abandoned = self.local == Some(incumbent.session)
+            && self.remote.is_some_and(|id| id != incumbent.session);
+        !abandoned && !incumbent.is_closed() && incumbent.rank() <= candidate.rank()
+    }
+}
+
 impl ActivePeerLink {
     // Rank on information identical at both endpoints, even on asymmetric VPN routes.
     fn rank(&self) -> (TransportTier, DeviceId, Uuid) {
@@ -531,6 +550,7 @@ impl UniSyncEngine {
         &self,
         session: Option<Uuid>,
         tier: TransportTier,
+        incumbent: Option<Uuid>,
     ) -> Result<WireMessage, EngineError> {
         let (circle_id, circle_epoch, hash) = self.circle_head()?;
         #[cfg(feature = "iroh-transport")]
@@ -548,6 +568,7 @@ impl UniSyncEngine {
             protocol_version: PROTOCOL_VERSION,
             device: self.local_profile(),
             session,
+            incumbent: Some(incumbent.unwrap_or_else(Uuid::nil)),
             route: Some(tier),
             head_hash: Some(hash),
             iroh_contact,
@@ -618,14 +639,22 @@ impl UniSyncEngine {
     async fn handshake(
         self: &Arc<Self>,
         link: &mut ActivePeerLink,
-    ) -> Result<(CircleId, DeviceProfile, Option<String>), EngineError> {
+        selection: &mut SessionSelection,
+    ) -> Result<Option<(CircleId, DeviceProfile, Option<String>)>, EngineError> {
         let outbound = link.initiator == self.device_id();
         let (mut send, mut recv) = if outbound {
             self.open_bi_on_link(link).await?
         } else {
             link.accept().await?
         };
-        let mut sent_hello = self.hello(Some(link.session), link.tier)?;
+        selection.local = self
+            .peer_links
+            .read()
+            .await
+            .get(&link.device_id)
+            .filter(|current| !current.is_closed())
+            .map(|current| current.session);
+        let mut sent_hello = self.hello(Some(link.session), link.tier, selection.local)?;
         if outbound {
             send.write_wire(&sent_hello).await?;
         }
@@ -655,6 +684,7 @@ impl UniSyncEngine {
             session,
             route,
             iroh_contact,
+            incumbent,
             ..
         }) = first
         else {
@@ -695,7 +725,7 @@ impl UniSyncEngine {
             // A v0.2.0 initiator already authenticates to us and sends its circle in Hello.
             link.session = session.unwrap_or_else(Uuid::new_v4);
             if session.is_some() {
-                sent_hello = self.hello(session, link.tier)?;
+                sent_hello = self.hello(session, link.tier, selection.local)?;
                 send.write_wire(&sent_hello).await?;
             }
         }
@@ -724,8 +754,30 @@ impl UniSyncEngine {
                 "older peer has a different circle epoch; update the peer to reconcile".into(),
             ));
         }
+        selection.remote = incumbent;
+        if incumbent.is_some() {
+            if self
+                .peer_links
+                .read()
+                .await
+                .get(&link.device_id)
+                .is_some_and(|old| selection.retain(old, link))
+            {
+                link.close(b"duplicate connection");
+                return Ok(None);
+            }
+            let ready = WireMessage::SessionReady {
+                session: link.session,
+            };
+            let (_, reply) = tokio::try_join!(send.write_wire(&ready), recv.read_wire())?;
+            if reply.as_ref() != Some(&ready) {
+                return Err(EngineError::State(
+                    "peer did not select this sync session".into(),
+                ));
+            }
+        }
         send.finish().await;
-        Ok((circle_id, device, iroh_contact))
+        Ok(Some((circle_id, device, iroh_contact)))
     }
 
     fn circle_head(&self) -> Result<(CircleId, u64, [u8; 32]), EngineError> {
@@ -832,12 +884,14 @@ impl UniSyncEngine {
         mut link: ActivePeerLink,
         address: Option<SocketAddr>,
     ) -> Result<(), EngineError> {
-        let exchange = timeout(HELLO_TIMEOUT, self.handshake(&mut link))
+        let mut selection = SessionSelection::default();
+        let exchange = timeout(HELLO_TIMEOUT, self.handshake(&mut link, &mut selection))
             .await
             .map_err(|_| EngineError::State("peer Hello timed out".into()))
             .and_then(|result| result);
         let (circle, profile, hint) = match exchange {
-            Ok(value) => value,
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(()),
             Err(_)
                 if link.peer_selected_existing_session() && self.online(link.device_id).await =>
             {
@@ -862,7 +916,7 @@ impl UniSyncEngine {
             }
             self.member_profile(id)?;
             if let Some(current) = links.get(&id) {
-                if !current.is_closed() && current.rank() <= link.rank() {
+                if selection.retain(current, &link) {
                     link.close(b"duplicate connection");
                     return Ok(());
                 }

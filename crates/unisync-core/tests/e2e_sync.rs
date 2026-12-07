@@ -46,6 +46,50 @@ async fn direct_session_survives_duplicate_dials_and_idle_then_recovers_after_re
     restarted.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abrupt_peer_restart_replaces_a_still_open_session() {
+    const CHILD_DIR: &str = "UNISYNC_CRASH_REGRESSION_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let dir = std::path::Path::new(&dir);
+        let remote = UniSyncEngine::start(test_config(dir, "remote", PlatformKind::Windows)).await.unwrap();
+        let addr = std::fs::read_to_string(dir.join("acceptor")).unwrap().parse().unwrap();
+        let pin = std::fs::read_to_string(dir.join("pin")).unwrap();
+        remote.pair_with_pin(addr, &pin).await.unwrap();
+        std::fs::write(dir.join("paired"), remote.device_id().to_hex()).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    let host_dir = tempdir().unwrap();
+    let peer_dir = tempdir().unwrap();
+    let host = UniSyncEngine::start(test_config(host_dir.path(), "host", PlatformKind::MacOs)).await.unwrap();
+    let offer = host.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
+    std::fs::write(peer_dir.path().join("pin"), offer.pin6.unwrap()).unwrap();
+    std::fs::write(peer_dir.path().join("acceptor"), host.local_quic_addr().to_string()).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "abrupt_peer_restart_replaces_a_still_open_session"])
+        .env(CHILD_DIR, peer_dir.path()).spawn().unwrap();
+    let paired = timeout(Duration::from_secs(15), async {
+        while !peer_dir.path().join("paired").exists() || host.connected_peers().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    paired.expect("subprocess established a real session");
+    let peer = host.connected_peers().await[0].0;
+    let before = host.peer_diagnostics(peer).last_connected_ms;
+    let restarted = UniSyncEngine::start(test_config(peer_dir.path(), "remote", PlatformKind::Windows)).await.unwrap();
+    assert_eq!(peer, restarted.device_id());
+    timeout(Duration::from_secs(15), async {
+        while host.peer_diagnostics(peer).last_connected_ms == before || restarted.connected_peers().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("new process ready on both sides before the old transport times out");
+    restarted.shutdown();
+    host.shutdown();
+}
+
 fn test_config(dir: &std::path::Path, name: &str, platform: PlatformKind) -> EngineConfig {
     let mut cfg = EngineConfig::default_for(dir.to_path_buf(), name.to_string(), platform);
     cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);

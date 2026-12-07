@@ -80,6 +80,9 @@ pub enum WireMessage {
         /// Authenticated iroh endpoint and relay hints, independent of the direct QUIC port.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         iroh_contact: Option<String>,
+        /// Session this peer currently serves. Nil means none; absent means legacy negotiation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incumbent: Option<Uuid>,
         circle_id: CircleId,
         circle_epoch: u64,
     },
@@ -223,6 +226,8 @@ pub enum WireMessage {
     },
     /// Live delivery of a rotated circle key bound to its rotation epoch hash.
     CircleKeyGrant(CircleKeyGrant),
+    /// Both peers selected this authenticated link for application traffic.
+    SessionReady { session: Uuid },
 }
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.
