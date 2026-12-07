@@ -136,6 +136,7 @@ impl UniSyncEngine {
             conn.local_ip(),
             self.local_quic_addr(),
         ) {
+            tracing::debug!(remote = %conn.remote_address(), local = ?conn.local_ip(), "Rejected nearby pairing from outside the LAN");
             return;
         }
         let Ok(Ok((send, recv))) = timeout(EXCHANGE_TIMEOUT, conn.accept_bi()).await else {
@@ -200,18 +201,22 @@ impl UniSyncEngine {
             (self.dialable(&addr) && on_lan(addr.ip(), None, bound)).then_some(addr)
         });
         for address in endpoints.take(4) {
-            if let Ok(Ok(conn)) = timeout(
+            match timeout(
                 Duration::from_secs(2),
                 self.quic.connect_for_nearby_pairing(address),
             )
             .await
             {
-                if QuicTransport::peer_identity_from_connection(&conn)
-                    .is_some_and(|(_, id)| id == peer.device_id)
-                {
-                    return Ok((address, conn));
+                Ok(Ok(conn)) => {
+                    if QuicTransport::peer_identity_from_connection(&conn)
+                        .is_some_and(|(_, id)| id == peer.device_id)
+                    {
+                        return Ok((address, conn));
+                    }
+                    conn.close(1u32.into(), b"nearby pairing identity mismatch");
                 }
-                conn.close(1u32.into(), b"nearby pairing identity mismatch");
+                Ok(Err(error)) => tracing::debug!(%address, %error, "Nearby pairing dial failed"),
+                Err(_) => tracing::debug!(%address, "Nearby pairing dial timed out"),
             }
         }
         Err(pairing_error(
