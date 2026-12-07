@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "UniSync — Free E2EE Universal Clipboard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-cost, open-source universal clipboard history for Chrome/Chromium/Chromebook with automatic UniSync Desktop arbitration.",
   "permissions": [
     "clipboardRead",
