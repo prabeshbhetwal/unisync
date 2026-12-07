@@ -5,9 +5,9 @@ use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus,
 use crate::clock::{now_unix_ms, HlcClock};
 use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault};
 #[cfg(feature = "iroh-transport")]
-use crate::iroh_transport::{read_iroh_message, write_iroh_message, IrohTransport};
+use crate::iroh_transport::{write_iroh_message, IrohTransport};
 use crate::network::{
-    enumerate_ranked_endpoints, read_wire_message, write_wire_message, DiscoveredPeer,
+    enumerate_ranked_endpoints, write_wire_message, DiscoveredPeer,
     MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT, UNISYNC_PAIR_ALPN,
 };
 use crate::pairing::{
@@ -3938,9 +3938,8 @@ mod transfer_recovery_tests {
             recv.read_wire().await.unwrap(),
             Some(WireMessage::FileTransferAck { ok: false, .. })
         ));
-        a.connect_peer_quic(peer, b.local_quic_addr())
-            .await
-            .unwrap();
+        link.quic.as_ref().unwrap().close(0u32.into(), b"interrupted transfer");
+        a.ensure_connected(peer).await.unwrap();
         assert!(matches!(
             a.query_transfer(peer, id, Some(0)).await.unwrap(),
             WireMessage::FileTransferCheckpoint {

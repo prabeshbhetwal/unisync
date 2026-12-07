@@ -11,8 +11,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(8);
 const CONTACT_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 impl UniSyncEngine {
-
-    pub(super) fn remember_pairing_address(&self, circle: CircleId, peer: DeviceId, address: SocketAddr) {
+    pub(super) fn remember_pairing_address(
+        &self,
+        circle: CircleId,
+        peer: DeviceId,
+        address: SocketAddr,
+    ) {
         let mut contact = self.saved_contact(peer);
         contact.observed = now_unix_ms();
         contact.addresses.retain(|addr| addr != &address);
@@ -416,6 +420,21 @@ impl ActivePeerLink {
         unreachable!("active connection has a transport")
     }
 
+    fn peer_selected_existing_session(&self) -> bool {
+        if let Some(quinn::ConnectionError::ApplicationClosed(close)) =
+            self.quic.as_ref().and_then(|conn| conn.close_reason())
+        {
+            return close.reason.as_ref() == b"duplicate connection";
+        }
+        #[cfg(feature = "iroh-transport")]
+        if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
+            self.iroh.as_ref().and_then(|conn| conn.close_reason())
+        {
+            return close.reason.as_ref() == b"duplicate connection";
+        }
+        false
+    }
+
     fn close(&self, reason: &[u8]) {
         if let Some(conn) = &self.quic {
             conn.close(0u32.into(), reason);
@@ -613,6 +632,11 @@ impl UniSyncEngine {
             .and_then(|result| result);
         let (circle, profile, hint) = match exchange {
             Ok(value) => value,
+            Err(_)
+                if link.peer_selected_existing_session() && self.online(link.device_id).await =>
+            {
+                return Ok(())
+            }
             Err(error) => {
                 link.close(b"sync handshake rejected");
                 return Err(error);
@@ -677,7 +701,9 @@ impl UniSyncEngine {
             if let Err(error) = engine.reconcile_circle_with_peer(id).await {
                 debug!(peer = %id, %error, "circle reconciliation deferred");
             }
-            if engine.member_profile(id).is_ok() { engine.on_peer_ready(id).await; }
+            if engine.member_profile(id).is_ok() {
+                engine.on_peer_ready(id).await;
+            }
         });
         Ok(())
     }

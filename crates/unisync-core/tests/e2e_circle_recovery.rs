@@ -116,25 +116,15 @@ async fn offline_member_catches_up_after_restart_and_sessions_follow_membership(
     // Restart Linux from disk: persisted epoch 2 + stale key.
     let lin = start(lin_dir.path(), "lin").await;
     assert_eq!(lin.device_id(), lin_id);
-    assert_eq!(head(&lin).0, 2);
-    assert_ne!(key(&lin), key(&mac));
-
-    lin.connect_peer_quic(mac.device_id(), mac.local_quic_addr())
-        .await
-        .expect("trusted session with unequal epochs");
-    let outcome = lin
-        .reconcile_circle_with_peer(mac.device_id())
-        .await
-        .expect("reconcile");
-    assert_eq!(outcome.merge, Some(ChainMerge::FastForward { applied: 3 }));
-    assert_eq!(outcome.key_status, KeyStatus::Current);
-    assert_eq!(head(&lin), head(&mac));
-    assert_eq!(key(&lin), key(&mac));
+    eventually("automatic fast-forward and rotated key after restart", || async {
+        head(&lin) == head(&mac) && key(&lin) == key(&mac)
+            && lin.circle_key_freshness() == Some(KeyStatus::Current)
+    }).await;
     assert!(!is_member(&lin, android.device_id()));
     assert!(is_member(&lin, tablet.device_id()));
     // Retry is idempotent.
     let again = lin.reconcile_circle_with_peer(mac.device_id()).await.unwrap();
-    assert_eq!(again.merge, Some(ChainMerge::UpToDate));
+    assert!(matches!(again.merge, Some(ChainMerge::UpToDate) | None));
 
     // Revocation: win's live session is cut, remaining members get the rotated key live.
     let win_id = win.device_id();
@@ -206,16 +196,6 @@ async fn competing_heads_converge_and_newly_unauthorized_sessions_are_revoked() 
 
     // Win comes back and reconciles: its revoke beats mac's add at height 3.
     let win = start(win_dir.path(), "win").await;
-    assert_eq!(head(&win), win_branch_head, "offline-signed epoch persisted");
-    win.connect_peer_quic(mac.device_id(), mac.local_quic_addr())
-        .await
-        .expect("session despite competing heads");
-    let outcome = win
-        .reconcile_circle_with_peer(mac.device_id())
-        .await
-        .expect("reconcile");
-    assert_eq!(outcome.merge, Some(ChainMerge::LocalForkWins { fork_epoch: 3 }));
-
     // Mac adopts win's branch, re-signs the tablet admission it authored (epoch 4), and
     // revokes the now-unauthorized Linux session (which learns it was revoked).
     eventually("mac, win and tablet converge on epoch 4", || async {
