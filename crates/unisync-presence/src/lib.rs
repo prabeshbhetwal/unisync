@@ -13,10 +13,9 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Mutex;
 
 /// A circle member as reported by the engine, without a connection judgement.
@@ -309,7 +308,8 @@ fn nonempty(value: Option<String>) -> Option<String> {
 #[derive(Debug)]
 pub struct DataDirGuard {
     file: Mutex<File>,
-    _path: PathBuf,
+    owner_path: PathBuf,
+    role: String,
 }
 
 #[derive(Debug)]
@@ -345,24 +345,28 @@ pub struct LiveOwner {
 }
 
 const LOCK_FILE: &str = "instance.lock";
+const OWNER_FILE: &str = "instance.owner";
 
 /// Takes the exclusive owner lock for `data_dir`.
 ///
-/// Creates the directory when needed and writes `instance.lock`. It does not
-/// open, migrate, or delete `unisync.db`.
+/// The lock itself is `instance.lock`. Role and pid are written to
+/// `instance.owner`, which stays readable while the lock is held. Windows
+/// `LockFileEx` rejects reads of the locked file, so the metadata cannot live
+/// there. This does not open, migrate, or delete `unisync.db`.
 pub fn try_acquire_data_dir(data_dir: &Path, role: &str) -> Result<DataDirGuard, AcquireError> {
     std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join(LOCK_FILE);
-    let mut file = OpenOptions::new()
+    let lock_path = data_dir.join(LOCK_FILE);
+    let owner_path = data_dir.join(OWNER_FILE);
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&path)?;
+        .open(&lock_path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            let (busy_role, pid) = read_role_pid(&mut file);
+            let (busy_role, pid) = read_owner_metadata(&owner_path);
             return Err(AcquireError::Busy {
                 role: busy_role,
                 pid,
@@ -370,14 +374,14 @@ pub fn try_acquire_data_dir(data_dir: &Path, role: &str) -> Result<DataDirGuard,
         }
         Err(std::fs::TryLockError::Error(error)) => return Err(AcquireError::Io(error)),
     }
-    file.seek(SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    writeln!(file, "role={role}")?;
-    writeln!(file, "pid={}", std::process::id())?;
-    file.sync_all()?;
+    if let Err(error) = write_owner_file(&owner_path, role) {
+        let _ = file.unlock();
+        return Err(error.into());
+    }
     Ok(DataDirGuard {
         file: Mutex::new(file),
-        _path: path,
+        owner_path,
+        role: role.to_string(),
     })
 }
 
@@ -386,27 +390,76 @@ impl Drop for DataDirGuard {
         if let Ok(file) = self.file.get_mut() {
             let _ = file.unlock();
         }
+        if owner_file_matches(&self.owner_path, &self.role) {
+            let _ = std::fs::remove_file(&self.owner_path);
+        }
     }
 }
 
-/// Reads `instance.lock` and returns the owner when that pid is still alive.
-/// A stale file left by a process that already exited is ignored.
+/// Returns the process that currently holds `instance.lock`.
+///
+/// A leftover `instance.owner` whose pid is still alive is ignored once the
+/// lock itself is free. That is what distinguishes a crashed owner from the
+/// live one.
 pub fn read_live_owner(data_dir: &Path) -> Option<LiveOwner> {
-    let text = std::fs::read_to_string(data_dir.join(LOCK_FILE)).ok()?;
-    let (role, pid) = parse_owner(&text)?;
+    if !lock_is_held(&data_dir.join(LOCK_FILE)) {
+        return None;
+    }
+    let (role, pid) = read_owner_metadata(&data_dir.join(OWNER_FILE));
     let pid = pid?;
-    if pid_alive(pid) {
-        Some(LiveOwner { role, pid })
-    } else {
-        None
+    Some(LiveOwner { role, pid })
+}
+
+fn lock_is_held(lock_path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
     }
 }
 
-fn read_role_pid(file: &mut File) -> (String, Option<u32>) {
-    let mut buf = String::new();
-    let _ = file.seek(SeekFrom::Start(0));
-    let _ = file.read_to_string(&mut buf);
-    parse_owner(&buf).unwrap_or_else(|| ("another process".into(), None))
+fn read_owner_metadata(path: &Path) -> (String, Option<u32>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return ("another process".into(), None);
+    };
+    parse_owner(&text).unwrap_or_else(|| ("another process".into(), None))
+}
+
+fn write_owner_file(path: &Path, role: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        writeln!(file, "role={role}")?;
+        writeln!(file, "pid={}", std::process::id())?;
+        file.sync_all()?;
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path).map_err(|_| error)
+        }
+    }
+}
+
+fn owner_file_matches(path: &Path, role: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    matches!(
+        parse_owner(&text),
+        Some((found, Some(pid))) if found == role && pid == std::process::id()
+    )
 }
 
 fn parse_owner(text: &str) -> Option<(String, Option<u32>)> {
@@ -423,43 +476,6 @@ fn parse_owner(text: &str) -> Option<(String, Option<u32>)> {
         }
     }
     Some((role?, pid))
-}
-
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .split_whitespace()
-                    .any(|token| token == pid.to_string())
-            })
-            .unwrap_or(false)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        false
-    }
 }
 
 #[cfg(test)]
@@ -644,12 +660,23 @@ mod tests {
         let owner = read_live_owner(&dir).unwrap();
         assert_eq!(owner.role, "desktop");
         assert_eq!(owner.pid, std::process::id());
+        let still_busy = try_acquire_data_dir(&dir, "daemon").unwrap_err();
+        assert!(matches!(
+            still_busy,
+            AcquireError::Busy { role, .. } if role == "desktop"
+        ));
         drop(first);
 
         let second = try_acquire_data_dir(&dir, "daemon").unwrap();
         assert_eq!(std::fs::read(&db).unwrap(), b"v0.2.0-keep");
         drop(second);
         assert_eq!(std::fs::read(&db).unwrap(), b"v0.2.0-keep");
+        std::fs::write(
+            dir.join("instance.owner"),
+            format!("role=desktop\npid={}\n", std::process::id()),
+        )
+        .unwrap();
+        assert!(read_live_owner(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
