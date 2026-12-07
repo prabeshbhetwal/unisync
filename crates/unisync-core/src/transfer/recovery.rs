@@ -1,0 +1,404 @@
+use super::*;
+
+// A restored path is usable only while the selected directory and each existing
+// component still resolve inside the original destination.
+pub(crate) fn checked_destination(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    validate_relative_path(relative)?;
+    if root.canonicalize().map_err(|e| e.to_string())? != root {
+        return Err("download directory changed".into());
+    }
+    let mut path = root.to_owned();
+    for segment in relative.split('/') {
+        if !matches!(
+            Path::new(segment).components().next(),
+            Some(std::path::Component::Normal(_))
+        ) {
+            return Err("invalid destination component".into());
+        }
+        path.push(segment);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_)
+                if !path
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?
+                    .starts_with(root) =>
+            {
+                return Err("download path left selected directory".into())
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    Ok(path)
+}
+
+impl TransferRecord {
+    fn part_path(&self, index: u32) -> Option<PathBuf> {
+        let entry = self
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| !e.is_dir && e.file_index == index)?;
+        self.part_for(entry)
+    }
+
+    fn part_for(&self, entry: &TransferFileEntry) -> Option<PathBuf> {
+        let key = self.partial_key?;
+        let root = self.snapshot.save_dir.as_deref()?;
+        let path = checked_destination(root, &entry.relative_path).ok()?;
+        Some(path.with_file_name(format!(".unisync-part-{key}-{}.tmp", entry.file_index)))
+    }
+
+    pub(super) fn discard_parts(&self) {
+        if self.partial_key.is_none() {
+            return;
+        }
+        for entry in self
+            .snapshot
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !self.finished_indices.contains(&e.file_index))
+        {
+            if let Some(path) = self.part_for(entry) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+impl FileTransferStore {
+    pub(crate) fn open(
+        dir: PathBuf,
+        auto: bool,
+        journal: TransferJournal,
+    ) -> Result<Self, StorageError> {
+        let mut store = Self::new(dir, auto);
+        for mut record in journal.load()? {
+            let id = record.snapshot.transfer_id;
+            if record.scope.is_none()
+                || journal.scope(record.snapshot.peer_device_id) != record.scope
+            {
+                journal.forget(id)?;
+                continue;
+            }
+            record.snapshot.bytes_per_sec = 0;
+            record.snapshot.eta_secs = None;
+            record.snapshot.transferred_bytes = record.completed_file_bytes;
+            if let Some(current) = &record.snapshot.current_file {
+                if let Some(entry) = record.snapshot.entries.iter().find(|e| {
+                    &e.relative_path == current && !record.finished_indices.contains(&e.file_index)
+                }) {
+                    if let Some(size) = record
+                        .part_for(entry)
+                        .and_then(|p| std::fs::symlink_metadata(p).ok())
+                        .filter(|m| m.is_file() && m.len() <= entry.size_bytes)
+                        .map(|m| m.len())
+                    {
+                        record.snapshot.transferred_bytes += size;
+                    }
+                }
+            }
+            let mut state = TransferEntryState::from_record(record);
+            state.restart_worker = state.snapshot.direction == TransferDirection::Outgoing
+                && (!state.snapshot.is_terminal()
+                    || (state.snapshot.status == TransferStatus::Failed && state.sender_accepted));
+            store
+                .transfers
+                .get_mut()
+                .expect("transfers")
+                .insert(id, state);
+        }
+        store.journal = Some(journal);
+        let installing: Vec<_> = store
+            .transfers
+            .get_mut()
+            .expect("transfers")
+            .iter()
+            .filter_map(|(id, s)| s.installing.is_some().then_some(*id))
+            .collect();
+        for id in installing {
+            if let Err(e) = store.reconcile_install(id) {
+                tracing::warn!("could not reconcile transfer {id}: {e}");
+            }
+        }
+        Ok(store)
+    }
+
+    pub(super) fn save(&self, record: &TransferRecord) -> Result<(), StorageError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(StorageError::Corrupt("transfer store stopped".into()));
+        }
+        if let Some(journal) = &self.journal {
+            if record.scope.is_none()
+                || journal.scope(record.snapshot.peer_device_id) != record.scope
+            {
+                return Err(StorageError::Corrupt(
+                    "transfer outside active circle".into(),
+                ));
+            }
+            journal.save(record)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop(&self) {
+        let map = self.transfers.write().expect("transfers");
+        self.stopped.store(true, Ordering::Release);
+        for state in map.values() {
+            state.cancel_flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn remove_unauthorized(&self) {
+        let mut map = self.transfers.write().expect("transfers");
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        map.retain(|id, state| {
+            if self.authorized(state) {
+                return true;
+            }
+            state.cancel_flag.store(true, Ordering::Release);
+            if let Some(journal) = &self.journal {
+                if let Err(e) = journal.forget(*id) {
+                    tracing::warn!("forget revoked transfer receipt: {e}");
+                }
+            }
+            false
+        });
+    }
+
+    pub(crate) fn recovered_workers(
+        &self,
+        peer: DeviceId,
+    ) -> Vec<(
+        TransferSnapshot,
+        Arc<AtomicBool>,
+        oneshot::Receiver<OfferDecision>,
+    )> {
+        let mut map = self.transfers.write().expect("transfers");
+        map.values_mut()
+            .filter(|s| s.restart_worker && s.snapshot.peer_device_id == peer && self.authorized(s))
+            .map(|state| {
+                state.restart_worker = false;
+                let (tx, rx) = oneshot::channel();
+                state.response_tx = Some(tx);
+                (state.snapshot.clone(), state.cancel_flag.clone(), rx)
+            })
+            .collect()
+    }
+
+    pub(super) fn authorized(&self, state: &TransferEntryState) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+            && self.journal.as_ref().is_none_or(|j| {
+                state.scope.is_some() && j.scope(state.snapshot.peer_device_id) == state.scope
+            })
+    }
+
+    pub(crate) fn authorize_source(
+        &self,
+        id: Uuid,
+        index: u32,
+        metadata: &std::fs::Metadata,
+    ) -> Result<(), String> {
+        let stamp = SourceStamp::read(metadata).map_err(|e| e.to_string())?;
+        let map = self.transfers.read().expect("transfers");
+        let state = map.get(&id).ok_or("missing transfer")?;
+        if !self.authorized(state)
+            || state.cancel_flag.load(Ordering::Acquire)
+            || !state.sender_accepted
+        {
+            return Err("transfer is no longer authorized".into());
+        }
+        if state.source_stamps.get(&index) != Some(&stamp) {
+            return Err("source file changed since the offer".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decide_incoming(
+        &self,
+        id: Uuid,
+        destination: Option<PathBuf>,
+        reason: Option<String>,
+    ) -> Result<TransferSnapshot, String> {
+        let mut map = self.transfers.write().expect("transfers");
+        let state = map.get_mut(&id).ok_or("transfer not found")?;
+        if state.snapshot.direction != TransferDirection::Incoming
+            || state.snapshot.status != TransferStatus::Offered
+            || state.cancel_flag.load(Ordering::Acquire)
+        {
+            return Err("offer already decided".into());
+        }
+        let mut next = state.record.clone();
+        next.snapshot.updated_at_ms = now_unix_ms();
+        next.snapshot.error = reason;
+        if let Some(dir) = destination {
+            next.partial_key = Some(Uuid::new_v4());
+            next.snapshot.save_dir = Some(dir);
+            next.snapshot.status = if next.snapshot.total_files == 0 {
+                next.snapshot.eta_secs = Some(0);
+                TransferStatus::Completed
+            } else {
+                TransferStatus::Transferring
+            };
+        } else {
+            next.snapshot.status = TransferStatus::Declined;
+        }
+        self.save(&next).map_err(|e| e.to_string())?;
+        state.record = next;
+        state.started_at = Instant::now();
+        state.cancel_flag.store(
+            state.snapshot.status == TransferStatus::Declined,
+            Ordering::Release,
+        );
+        Ok(state.snapshot.clone())
+    }
+
+    pub(crate) fn partial_path(&self, id: Uuid, index: u32) -> Option<PathBuf> {
+        let map = self.transfers.read().expect("transfers");
+        let s = map.get(&id)?;
+        if !self.authorized(s) {
+            return None;
+        }
+        let path = s.record.part_path(index)?;
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
+            return None;
+        }
+        Some(path)
+    }
+
+    /// Record the verified digest and collision-safe destination before publishing
+    /// the file. A crash after the rename can then be distinguished from a lost part.
+    pub(crate) fn install_file(
+        &self,
+        id: Uuid,
+        index: u32,
+        part: &Path,
+        digest: [u8; 32],
+    ) -> Result<TransferSnapshot, String> {
+        let mut map = self.transfers.write().expect("transfers");
+        let state = map.get_mut(&id).ok_or("missing transfer")?;
+        if !self.authorized(state) || state.cancel_flag.load(Ordering::Acquire) {
+            return Err("inactive transfer".into());
+        }
+        let entry = state
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| e.file_index == index)
+            .ok_or("missing file")?;
+        let dir = state
+            .snapshot
+            .save_dir
+            .as_deref()
+            .ok_or("offer not accepted")?;
+        checked_destination(dir, &entry.relative_path)?;
+        let path = resolve_collision_safe_path(dir, &entry.relative_path)?;
+        let receipt = InstallReceipt {
+            index,
+            path: path.clone(),
+            digest,
+        };
+        let mut next = state.record.clone();
+        next.installing = Some(receipt.clone());
+        self.save(&next).map_err(|e| e.to_string())?;
+        state.record = next;
+        let mut temp = tempfile::TempPath::try_from_path(part).map_err(|e| e.to_string())?;
+        temp.disable_cleanup(true);
+        temp.persist_noclobber(&path)
+            .map_err(|e| e.error.to_string())?;
+        self.record_install(state, receipt)
+    }
+
+    fn record_install(
+        &self,
+        state: &mut TransferEntryState,
+        receipt: InstallReceipt,
+    ) -> Result<TransferSnapshot, String> {
+        let mut next = state.record.clone();
+        let size = next
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| e.file_index == receipt.index)
+            .ok_or("missing file")?
+            .size_bytes;
+        if next.finished_indices.insert(receipt.index) {
+            next.completed_file_bytes += size;
+            next.snapshot.saved_paths.push(receipt.path);
+        }
+        next.snapshot.completed_files = next.finished_indices.len() as u32;
+        next.snapshot.transferred_bytes = next.completed_file_bytes;
+        next.snapshot.error = None;
+        next.snapshot.current_file = None;
+        next.snapshot.status = if next.snapshot.completed_files == next.snapshot.total_files {
+            TransferStatus::Completed
+        } else {
+            TransferStatus::Transferring
+        };
+        next.snapshot.updated_at_ms = now_unix_ms();
+        next.installing = None;
+        self.save(&next).map_err(|e| e.to_string())?;
+        state.record = next;
+        state.active_file_bytes = 0;
+        Ok(state.snapshot.clone())
+    }
+
+    pub(crate) fn reconcile_install(&self, id: Uuid) -> Result<(), String> {
+        let receipt = {
+            let map = self.transfers.read().expect("transfers");
+            let state = map.get(&id).ok_or("unknown offer")?;
+            if !self.authorized(state) || state.cancel_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            state.installing.clone()
+        };
+        let Some(receipt) = receipt else {
+            return Ok(());
+        };
+        let part = self
+            .partial_path(id, receipt.index)
+            .ok_or("missing partial mapping")?;
+        let final_file = std::fs::symlink_metadata(&receipt.path)
+            .ok()
+            .filter(|m| m.is_file());
+        let part_file = std::fs::symlink_metadata(&part)
+            .ok()
+            .filter(|m| m.is_file());
+
+        // On some Unix filesystems persist_noclobber installs by link + unlink.
+        // A process death between those operations can leave both names live.
+        #[cfg(unix)]
+        if let (Some(src), Some(dst)) = (&part_file, &final_file) {
+            use std::os::unix::fs::MetadataExt;
+            if (src.dev(), src.ino()) == (dst.dev(), dst.ino()) {
+                std::fs::remove_file(&part).map_err(|e| e.to_string())?;
+            }
+        }
+
+        if part_file.is_some() && part.try_exists().map_err(|e| e.to_string())? {
+            let (hash, _) =
+                crate::blob_store::BlobStore::hash_local_file(&part).map_err(|e| e.to_string())?;
+            if hash == receipt.digest {
+                // Verified bytes were synced and the intent committed before the
+                // process stopped. Finish locally even if the sender remains offline.
+                self.install_file(id, receipt.index, &part, hash)?;
+            }
+        } else if final_file.is_some() {
+            let (hash, _) = crate::blob_store::BlobStore::hash_local_file(&receipt.path)
+                .map_err(|e| e.to_string())?;
+            if hash == receipt.digest {
+                let mut map = self.transfers.write().expect("transfers");
+                let state = map.get_mut(&id).ok_or("unknown offer")?;
+                if self.authorized(state)
+                    && !state.cancel_flag.load(Ordering::Acquire)
+                    && state.installing.is_some()
+                {
+                    self.record_install(state, receipt)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
