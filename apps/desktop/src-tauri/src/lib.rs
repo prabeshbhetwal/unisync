@@ -19,9 +19,12 @@ use unisync_core::{
 };
 use unisync_mcp::{load_or_create_mcp_token, spawn_http_mcp_server, McpHandler, RunningMcpHttp};
 use unisync_plugins::{PluginAction, PluginError, PluginHost, PluginInput};
+use unisync_presence::{
+    assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView, PeerPresence,
+};
 use unisync_protocol::{
-    ColorInfo, DeviceId, HlcTimestamp, PairingMode, PasteRecord, PasteRepresentation, PasteType,
-    PlatformKind, TransportTier,
+    ColorInfo, DeviceId, DeviceProfile, HlcTimestamp, PairingMode, PasteRecord,
+    PasteRepresentation, PasteType, PlatformKind,
 };
 use uuid::Uuid;
 
@@ -35,9 +38,9 @@ use unisync_platform_windows::{
 
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
-    check_native_sparkle_updates, is_native_sparkle_available, recognize_text_from_image_bytes as mac_vision_ocr,
-    set_autostart as mac_set_autostart, simulate_paste_cmd_v, start_native_sparkle,
-    write_record_to_pasteboard as mac_write_record,
+    check_native_sparkle_updates, is_native_sparkle_available,
+    recognize_text_from_image_bytes as mac_vision_ocr, set_autostart as mac_set_autostart,
+    simulate_paste_cmd_v, start_native_sparkle, write_record_to_pasteboard as mac_write_record,
     write_text_with_origin as mac_write_text_plain, MacosClipboardService,
 };
 
@@ -286,6 +289,15 @@ struct PeerDto {
     transport_tier: Option<String>,
     iroh_node_id: Option<String>,
     endpoints: Vec<String>,
+    seen_on_lan: bool,
+    last_seen_ms: Option<u64>,
+    last_connected_ms: Option<u64>,
+    last_error: Option<String>,
+    next_retry_ms: Option<u64>,
+    direct_lookup_ready: bool,
+    direct_close_reason: Option<String>,
+    iroh_lookup_ready: bool,
+    iroh_close_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -459,11 +471,12 @@ struct ItemArrived {
 struct AppState {
     engine: Arc<UniSyncEngine>,
     data_dir: PathBuf,
+    /// Held until process exit so the headless daemon cannot open the same database.
+    #[allow(dead_code)]
+    data_owner: unisync_presence::DataDirGuard,
     prefs: RwLock<DesktopPrefs>,
     prefs_writer: Mutex<()>,
     paste_lock: tokio::sync::Mutex<()>,
-    connected_tiers: RwLock<HashMap<DeviceId, TransportTier>>,
-    discovered: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
     #[cfg(windows)]
@@ -517,9 +530,8 @@ impl AppState {
             .unwrap_or_else(|| id.to_hex()[..8].to_string())
     }
 
-    fn build_status_dto(&self) -> StatusDto {
+    async fn build_status_dto(&self) -> StatusDto {
         let prefs = self.prefs.read().expect("prefs lock").clone();
-        let tiers = self.connected_tiers.read().expect("tiers lock").clone();
         let self_id = self.engine.device_id();
         let snap = self.engine.circle_snapshot();
         let (circle_id, circle_epoch) = snap
@@ -532,28 +544,11 @@ impl AppState {
             })
             .unwrap_or_else(|| (String::new(), 0));
 
-        let peers = self
-            .engine
-            .active_members()
+        let peers = live_presence(&self.engine)
+            .await
+            .peers
             .into_iter()
-            .map(|m| {
-                let is_self = m.device_id == self_id;
-                let tier = tiers.get(&m.device_id).copied();
-                PeerDto {
-                    device_id: m.device_id.to_hex(),
-                    device_name: m.device_name,
-                    platform: m.platform.display_name().to_string(),
-                    is_self,
-                    connected: is_self || tier.is_some(),
-                    transport_tier: tier.map(|t| format!("{t:?}")),
-                    iroh_node_id: m.iroh_node_id,
-                    endpoints: m
-                        .endpoints
-                        .into_iter()
-                        .map(|e| format!("{}:{}", e.ip, e.port))
-                        .collect(),
-                }
-            })
+            .map(peer_dto)
             .collect();
 
         let (mcp_running, mcp_addr, mcp_token) = {
@@ -820,9 +815,100 @@ fn open_in_os(path: &Path, reveal_parent: bool) -> Result<(), String> {
 // Tauri Commands — Clipboard & History
 // -----------------------------------------------------------------------------
 
+fn member_view(member: &DeviceProfile) -> MemberView {
+    MemberView {
+        device_id: member.device_id.to_hex(),
+        device_name: member.device_name.clone(),
+        platform: member.platform.display_name().to_string(),
+        iroh_node_id: member.iroh_node_id.clone(),
+        endpoints: member
+            .endpoints
+            .iter()
+            .filter_map(|endpoint| format_socket(&endpoint.ip, endpoint.port))
+            .collect(),
+    }
+}
+
+fn discovered_view(peer: &DiscoveredPeer) -> DiscoveredView {
+    let endpoints: Vec<String> = peer
+        .endpoints
+        .iter()
+        .filter_map(|endpoint| format_socket(&endpoint.ip, endpoint.port))
+        .collect();
+    DiscoveredView {
+        device_id: peer.device_id.to_hex(),
+        device_name: peer.device_name.clone(),
+        platform: peer.platform.display_name().to_string(),
+        addr: endpoints.first().cloned(),
+        iroh_node_id: peer.iroh_node_id.clone(),
+        has_direct_endpoint: !endpoints.is_empty(),
+    }
+}
+
+fn diagnostics_view(diag: &unisync_core::PeerDiagnostics) -> DiagnosticsView {
+    DiagnosticsView {
+        last_seen_ms: diag.last_seen_ms,
+        last_connected_ms: diag.last_connected_ms,
+        last_error: diag.last_error.clone(),
+        next_retry_ms: diag.next_retry_ms,
+    }
+}
+
+async fn live_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::PresenceSnapshot {
+    let connected = engine
+        .connected_peers()
+        .await
+        .into_iter()
+        .map(|(id, tier)| (id.to_hex(), format!("{tier:?}")))
+        .collect::<Vec<_>>();
+    let discovered = engine
+        .discovered_peers()
+        .iter()
+        .map(discovered_view)
+        .collect::<Vec<_>>();
+    let members = engine.active_members();
+    let mut diagnostics = HashMap::new();
+    for member in &members {
+        diagnostics.insert(
+            member.device_id.to_hex(),
+            diagnostics_view(&engine.peer_diagnostics(member.device_id)),
+        );
+    }
+    let member_views = members.iter().map(member_view).collect::<Vec<_>>();
+    assemble_presence(
+        &engine.device_id().to_hex(),
+        &member_views,
+        &connected,
+        &discovered,
+        &diagnostics,
+    )
+}
+
+fn peer_dto(peer: PeerPresence) -> PeerDto {
+    PeerDto {
+        device_id: peer.device_id,
+        device_name: peer.device_name,
+        platform: peer.platform,
+        is_self: peer.is_self,
+        connected: peer.connected,
+        transport_tier: peer.transport_tier,
+        iroh_node_id: peer.iroh_node_id,
+        endpoints: peer.endpoints,
+        seen_on_lan: peer.seen_on_lan,
+        last_seen_ms: peer.last_seen_ms,
+        last_connected_ms: peer.last_connected_ms,
+        last_error: peer.last_error,
+        next_retry_ms: peer.next_retry_ms,
+        direct_lookup_ready: peer.direct_lookup_ready,
+        direct_close_reason: peer.direct_close_reason,
+        iroh_lookup_ready: peer.iroh_lookup_ready,
+        iroh_close_reason: peer.iroh_close_reason,
+    }
+}
+
 #[tauri::command]
-fn get_status(state: State<'_, Arc<AppState>>) -> StatusDto {
-    state.build_status_dto()
+async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusDto, String> {
+    Ok(state.build_status_dto().await)
 }
 
 #[tauri::command]
@@ -1442,21 +1528,17 @@ async fn pair_with_pin(
     pin: String,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
-    let fallback_iroh = {
-        let map = state.discovered.read().expect("discovered lock");
-        map.values()
-            .find(|p| {
-                p.iroh_node_id.as_deref() == Some(trimmed)
-                    || p.endpoints.iter().any(|ep| {
-                        ep.ip
-                            .parse::<IpAddr>()
-                            .ok()
-                            .map(|ip| SocketAddr::new(ip, ep.port).to_string() == trimmed)
-                            .unwrap_or(false)
-                    })
-            })
-            .and_then(|p| p.iroh_node_id.clone())
-    };
+    let fallback_iroh = state
+        .engine
+        .discovered_peers()
+        .into_iter()
+        .find(|peer| {
+            peer.iroh_node_id.as_deref() == Some(trimmed)
+                || peer.endpoints.iter().any(|endpoint| {
+                    format_socket(&endpoint.ip, endpoint.port).as_deref() == Some(trimmed)
+                })
+        })
+        .and_then(|peer| peer.iroh_node_id);
     let peer = state
         .engine
         .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
@@ -1476,32 +1558,21 @@ async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Resul
 }
 
 #[tauri::command]
-fn get_discovered_peers(state: State<'_, Arc<AppState>>) -> Vec<DiscoveredPeerDto> {
-    state
-        .discovered
-        .read()
-        .expect("discovered lock")
-        .values()
-        .filter_map(|p| {
-            let formatted_addr = p
-                .endpoints
-                .iter()
-                .find_map(|ep| {
-                    ep.ip
-                        .parse::<IpAddr>()
-                        .ok()
-                        .map(|ip| SocketAddr::new(ip, ep.port).to_string())
-                })
-                .or_else(|| p.iroh_node_id.clone())?;
-            Some(DiscoveredPeerDto {
-                device_id: p.device_id.to_hex(),
-                device_name: p.device_name.clone(),
-                platform: p.platform.display_name().to_string(),
-                addr: formatted_addr,
-                iroh_node_id: p.iroh_node_id.clone(),
-            })
+async fn get_discovered_peers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<DiscoveredPeerDto>, String> {
+    Ok(live_presence(&state.engine)
+        .await
+        .nearby_unpaired
+        .into_iter()
+        .map(|peer| DiscoveredPeerDto {
+            device_id: peer.device_id,
+            device_name: peer.device_name,
+            platform: peer.platform,
+            addr: peer.addr,
+            iroh_node_id: peer.iroh_node_id,
         })
-        .collect()
+        .collect())
 }
 
 #[tauri::command]
@@ -1550,6 +1621,13 @@ async fn send_files(
         .map(|s| DeviceId::from_hex(&s))
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
+    for id in &ids {
+        state
+            .engine
+            .ensure_connected(*id)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     Ok(state
         .engine
@@ -1570,9 +1648,7 @@ async fn accept_transfer(
     save_dir: Option<String>,
 ) -> Result<(), String> {
     let id = Uuid::parse_str(&transfer_id).map_err(|e| e.to_string())?;
-    let override_dir = save_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    let override_dir = save_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
     state
         .engine
         .accept_transfer(id, override_dir)
@@ -1633,9 +1709,7 @@ fn set_transfer_prefs(
         prefs.auto_accept_files = auto_accept_files;
         prefs.download_dir = if clean.is_empty() { None } else { Some(clean) };
     }
-    state
-        .engine
-        .set_transfer_config(auto_accept_files, dir_opt);
+    state.engine.set_transfer_config(auto_accept_files, dir_opt);
     state.save_prefs();
     let _ = app.emit("unisync://changed", ());
 }
@@ -1726,18 +1800,19 @@ async fn download_and_install_update(
 
     let updates_dir = state.data_dir.join("updates");
     let emit_app = app.clone();
-    let downloaded = download_and_verify_update(&check, pub_key, &updates_dir, move |done, total| {
-        let _ = emit_app.emit(
-            "unisync://update-progress",
-            UpdateProgressDto {
-                downloaded_bytes: done,
-                total_bytes: total,
-                stage: "downloading".into(),
-            },
-        );
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let downloaded =
+        download_and_verify_update(&check, pub_key, &updates_dir, move |done, total| {
+            let _ = emit_app.emit(
+                "unisync://update-progress",
+                UpdateProgressDto {
+                    downloaded_bytes: done,
+                    total_bytes: total,
+                    stage: "downloading".into(),
+                },
+            );
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
     let _ = app.emit(
         "unisync://update-progress",
@@ -1888,13 +1963,12 @@ async fn set_mcp_enabled(
         state.prefs.write().expect("prefs").mcp_enabled = false;
         state.save_prefs();
         let _ = app.emit("unisync://changed", ());
-        return Ok(state.build_status_dto());
+        return Ok(state.build_status_dto().await);
     }
 
     let already_running = state.mcp_server.lock().expect("mcp lock").is_some();
     if !already_running {
-        let handler =
-            Arc::new(McpHandler::open(&state.data_dir).map_err(|e| e.to_string())?);
+        let handler = Arc::new(McpHandler::open(&state.data_dir).map_err(|e| e.to_string())?);
         let (_, token) = load_or_create_mcp_token(&state.data_dir).map_err(|e| e.to_string())?;
         let preferred = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 14130);
         let srv = match spawn_http_mcp_server(preferred, token.clone(), handler.clone()).await {
@@ -1912,7 +1986,7 @@ async fn set_mcp_enabled(
     state.prefs.write().expect("prefs").mcp_enabled = true;
     state.save_prefs();
     let _ = app.emit("unisync://changed", ());
-    Ok(state.build_status_dto())
+    Ok(state.build_status_dto().await)
 }
 
 // -----------------------------------------------------------------------------
@@ -2024,11 +2098,7 @@ fn set_incoming_sync_toasts(state: State<'_, Arc<AppState>>, enabled: bool) {
 }
 
 #[tauri::command]
-fn set_retention_policy(
-    state: State<'_, Arc<AppState>>,
-    media_ttl_days: u32,
-    max_storage_mb: u32,
-) {
+fn set_retention_policy(state: State<'_, Arc<AppState>>, media_ttl_days: u32, max_storage_mb: u32) {
     let days = media_ttl_days.clamp(1, 365);
     let mb = max_storage_mb.clamp(128, 102_400);
     {
@@ -2189,6 +2259,8 @@ pub fn run() {
         )
         .setup(move |app| {
             let handle = app.handle().clone();
+            let data_owner = unisync_presence::try_acquire_data_dir(&data_dir, "desktop")
+                .map_err(|error| format!("UniSync data directory is unavailable: {error}"))?;
             let engine = tauri::async_runtime::block_on(UniSyncEngine::start(cfg))
                 .map_err(|e| format!("failed to start UniSyncEngine: {e}"))?;
 
@@ -2254,11 +2326,10 @@ pub fn run() {
             let app_state = Arc::new(AppState {
                 engine: engine.clone(),
                 data_dir: data_dir.clone(),
+                data_owner,
                 prefs: RwLock::new(prefs.clone()),
                 prefs_writer: Mutex::new(()),
                 paste_lock: tokio::sync::Mutex::new(()),
-                connected_tiers: RwLock::new(HashMap::new()),
-                discovered: RwLock::new(HashMap::new()),
                 plugin_host,
                 mcp_server: Mutex::new(None),
                 #[cfg(windows)]
@@ -2328,28 +2399,13 @@ pub fn run() {
                                 }
                                 let _ = ev_handle.emit("unisync://changed", ());
                             }
-                            Ok(EngineEvent::PeerConnected {
-                                device_id, tier, ..
-                            }) => {
-                                st.connected_tiers
-                                    .write()
-                                    .expect("tiers")
-                                    .insert(device_id, tier);
+                            Ok(EngineEvent::PeerConnected { .. })
+                            | Ok(EngineEvent::PeerDisconnected { .. })
+                            | Ok(EngineEvent::PeerDiscovered(_)) => {
                                 let _ = ev_handle.emit("unisync://changed", ());
                             }
-                            Ok(EngineEvent::PeerDisconnected { device_id }) => {
-                                st.connected_tiers
-                                    .write()
-                                    .expect("tiers")
-                                    .remove(&device_id);
-                                let _ = ev_handle.emit("unisync://changed", ());
-                            }
-                            Ok(EngineEvent::PeerDiscovered(peer)) => {
-                                st.discovered
-                                    .write()
-                                    .expect("disc")
-                                    .insert(peer.device_id, peer);
-                                let _ = ev_handle.emit("unisync://changed", ());
+                            Ok(EngineEvent::PeerDiscoveryChanged) => {
+                                let _ = ev_handle.emit("unisync://presence-lag", 0u64);
                             }
                             Ok(EngineEvent::FileTransferUpdated(snap)) => {
                                 let dto = FileTransferDto::from(&snap);
@@ -2359,7 +2415,11 @@ pub fn run() {
                                 let _ = ev_handle.emit("unisync://changed", ());
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(
+                                    "engine event stream lagged by {skipped}; refreshing presence from the live snapshot"
+                                );
+                                let _ = ev_handle.emit("unisync://presence-lag", skipped);
                                 let _ = ev_handle.emit("unisync://changed", ());
                             }
                         }

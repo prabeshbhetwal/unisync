@@ -25,8 +25,10 @@ const hotkey = /Mac/i.test(navigator.platform) ? "⌘K" : "Ctrl+K";
 function encryption(status: StatusDto, syncing: boolean) {
   const others = status.peers.filter(peer => !peer.is_self);
   const connected = others.filter(peer => peer.connected);
+  const seen = others.filter(peer => !peer.connected && peer.seen_on_lan).length;
   const detail = others.length
     ? "End-to-end encrypted. " + connected.length + " of " + others.length + " peers online" +
+      (seen ? " · " + seen + " seen on LAN" : "") +
       (connected.length ? " · " + connected.map(peer => peer.device_name).join(", ") : "")
     : "Clipboard history stays on this device";
   if (!others.length) return { label: "Local only", style: "local-only", Icon: Lock, detail };
@@ -182,6 +184,10 @@ export default function App() {
       api.onEngineChanged(() => {
         window.clearTimeout(refreshTimer);
         refreshTimer = window.setTimeout(refresh, 80);
+      }),
+      api.onPresenceLag(() => {
+        window.clearTimeout(refreshTimer);
+        refresh();
       }),
       api.onPickerShown(next => {
         if (next === "send" || next === "circle" || next === "settings") setView(next);

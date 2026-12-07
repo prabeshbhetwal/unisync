@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 unisync-core = { path = "../../../crates/unisync-core" }
 unisync-protocol = { path = "../../../crates/unisync-protocol" }
 unisync-plugins = { path = "../../../crates/unisync-plugins" }
+unisync-presence = { path = "../../../crates/unisync-presence" }
 unisync-mcp = { path = "../../../crates/unisync-mcp" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2"

@@ -10,8 +10,8 @@ struct CirclePairingView: View {
             Section("Signed Device Circle") {
                 E2EEStatusChip(status: store.circle)
                 if let epoch = store.circle.epoch { Text("Epoch \(epoch)").font(.caption.monospacedDigit()) }
-                if store.circle.peers.isEmpty { Text("No devices paired on this session.").foregroundStyle(.secondary) }
-                ForEach(store.circle.peers) { peer in HStack { Image(systemName: peer.platform.lowercased().contains("ios") ? "iphone" : "laptopcomputer"); VStack(alignment: .leading) { Text(peer.name); Text(peer.platform).font(.caption).foregroundStyle(.secondary) }; Spacer(); TransportTierBadge(tier: peer.online ? peer.transportTier : .offline) } }
+                if store.circle.peers.isEmpty { Text("No devices are paired. This list stays empty until you pair one.").foregroundStyle(.secondary) }
+                ForEach(store.circle.peers) { peer in HStack { Image(systemName: peer.platform.lowercased().contains("ios") ? "iphone" : "laptopcomputer"); VStack(alignment: .leading) { Text(peer.name); Text(peer.platform).font(.caption).foregroundStyle(.secondary); Text(peer.diagnosticsLine).font(.caption2).foregroundStyle(.secondary) }; Spacer(); TransportTierBadge(tier: peer.badgeTier) } }
             }
             Section("Add a device") {
                 Label("Pairing code unavailable", systemImage: "qrcode")

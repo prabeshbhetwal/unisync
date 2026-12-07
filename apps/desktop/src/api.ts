@@ -216,6 +216,9 @@ export const api = {
   onEngineChanged: (handler: () => void): Promise<UnlistenFn> =>
     listen("unisync://changed", () => handler()),
 
+  onPresenceLag: (handler: () => void): Promise<UnlistenFn> =>
+    listen("unisync://presence-lag", () => handler()),
+
   onPickerShown: (handler: (surface: "standard" | "send" | "circle" | "settings") => void): Promise<UnlistenFn> =>
     listen<"standard" | "send" | "circle" | "settings">("unisync://picker-shown", ({ payload }) => handler(payload)),
 

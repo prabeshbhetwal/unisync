@@ -6114,6 +6114,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unisync-core",
+ "unisync-presence",
  "unisync-protocol",
  "uuid",
 ]
@@ -6181,6 +6182,7 @@ dependencies = [
  "unisync-platform-macos",
  "unisync-platform-windows",
  "unisync-plugins",
+ "unisync-presence",
  "unisync-protocol",
  "uuid",
 ]
@@ -6198,6 +6200,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unisync-core",
+ "unisync-presence",
  "unisync-protocol",
  "uuid",
 ]
@@ -6279,6 +6282,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unisync-protocol",
+]
+
+[[package]]
+name = "unisync-presence"
+version = "0.2.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
