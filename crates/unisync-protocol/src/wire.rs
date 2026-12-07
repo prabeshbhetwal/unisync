@@ -121,6 +121,17 @@ pub enum WireMessage {
         reason: Option<String>,
         resume_offsets: Vec<TransferResumeOffset>,
     },
+    /// Query a retained decision or the durable prefix of an interrupted file.
+    FileTransferQuery {
+        transfer_id: Uuid,
+        file_index: Option<u32>,
+    },
+    FileTransferCheckpoint {
+        transfer_id: Uuid,
+        file_index: u32,
+        offset: u64,
+        completed: bool,
+    },
     /// Header on a dedicated long-lived QUIC/iroh bidirectional stream carrying a single file
     /// of unlimited size in constant RAM (`[u32_be chunk_len][bytes]...` terminated by `0u32`,
     /// followed by `FileTransferFileComplete`).
@@ -154,18 +165,41 @@ pub enum WireMessage {
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.
 pub fn encode_frame(msg: &WireMessage) -> Result<Vec<u8>, ProtocolError> {
-    let mut payload = Vec::new();
-    ciborium::into_writer(msg, &mut payload).map_err(|e| ProtocolError::Encode(e.to_string()))?;
-    if payload.len() > MAX_FRAME_SIZE {
-        return Err(ProtocolError::FrameTooLarge {
-            size: payload.len(),
-            max: MAX_FRAME_SIZE,
-        });
+    // Encode into the final frame. Large directory manifests must not allocate
+    // a second payload buffer or grow without limit before the size check.
+    struct FrameWriter {
+        bytes: Vec<u8>,
+        payload_size: usize,
     }
-    let len = payload.len() as u32;
-    let mut framed = Vec::with_capacity(4 + payload.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(&payload);
+    impl std::io::Write for FrameWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.payload_size = self.payload_size.saturating_add(data.len());
+            if self.payload_size > MAX_FRAME_SIZE {
+                return Err(std::io::Error::other("wire frame size exceeded"));
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = FrameWriter {
+        bytes: vec![0; 4],
+        payload_size: 0,
+    };
+    if let Err(e) = ciborium::into_writer(msg, &mut writer) {
+        if writer.payload_size > MAX_FRAME_SIZE {
+            return Err(ProtocolError::FrameTooLarge {
+                size: writer.payload_size,
+                max: MAX_FRAME_SIZE,
+            });
+        }
+        return Err(ProtocolError::Encode(e.to_string()));
+    }
+    let mut framed = writer.bytes;
+    framed[..4].copy_from_slice(&(writer.payload_size as u32).to_be_bytes());
     Ok(framed)
 }
 

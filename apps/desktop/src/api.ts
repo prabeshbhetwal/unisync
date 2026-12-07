@@ -148,7 +148,7 @@ export const api = {
   listTransfers: () => invoke<FileTransferDto[]>("list_transfers"),
 
   sendFiles: (peerIds: string[], paths: string[], note?: string | null) =>
-    invoke<FileTransferDto[]>("send_files", {
+    invoke<{ peer_device_id: string; error: string | null }[]>("send_files", {
       peerIds,
       paths,
       note: note ?? null,

@@ -96,7 +96,7 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "total_size_bytes": rec.total_size_bytes,
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
-        "blob_cached": blob_ref.map(|b| engine.blob_store().has_blob(&b.blob_hash)).unwrap_or(true),
+        "blob_cached": blob_ref.map(|b| engine.bundle_available(b)).unwrap_or(true),
     })
 }
 
@@ -373,6 +373,14 @@ pub mod core_bridge {
         let size = bref.total_size_bytes;
         let origin = rec.origin_device_id;
         let out_pb = PathBuf::from(&out_path);
+        if bref.file_manifest.len() > 1 || bref.file_manifest.first().is_some_and(|e| e.is_dir) {
+            return match mr.rt.block_on(eng.stage_file_bundle(&rec, &out_pb)) {
+                Ok(paths) => ok_str(
+                    serde_json::json!({"path": paths.first().and_then(|p| p.parent()), "paths": paths, "bytes": size}),
+                ),
+                Err(e) => err_str(e.to_string()),
+            };
+        }
         match mr.rt.block_on(async move {
             eng.pull_remote_blob_to_path(id, hash, size, Some(origin), out_pb)
                 .await
