@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use unisync_protocol::{
     validate_relative_path, DeviceId, TransferFileEntry, TransferResumeOffset, WireMessage,
@@ -94,25 +94,33 @@ pub enum PeerSendStream {
 
 impl PeerSendStream {
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), NetworkError> {
-        match self {
-            Self::Quic(s) => s
-                .write_all(buf)
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string())),
-            #[cfg(feature = "iroh-transport")]
-            Self::Iroh(s) => s
-                .write_all(buf)
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string())),
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            match self {
+                Self::Quic(s) => s
+                    .write_all(buf)
+                    .await
+                    .map_err(|e| NetworkError::Quic(e.to_string())),
+                #[cfg(feature = "iroh-transport")]
+                Self::Iroh(s) => s
+                    .write_all(buf)
+                    .await
+                    .map_err(|e| NetworkError::Quic(e.to_string())),
+            }
+        })
+        .await
+        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
     }
 
     pub async fn write_wire(&mut self, msg: &WireMessage) -> Result<(), NetworkError> {
-        match self {
-            Self::Quic(s) => write_wire_message(s, msg).await,
-            #[cfg(feature = "iroh-transport")]
-            Self::Iroh(s) => write_iroh_message(s, msg).await,
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            match self {
+                Self::Quic(s) => write_wire_message(s, msg).await,
+                #[cfg(feature = "iroh-transport")]
+                Self::Iroh(s) => write_iroh_message(s, msg).await,
+            }
+        })
+        .await
+        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
     }
 
     pub async fn finish(&mut self) {
@@ -138,25 +146,33 @@ pub enum PeerRecvStream {
 
 impl PeerRecvStream {
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), NetworkError> {
-        match self {
-            Self::Quic(r) => r
-                .read_exact(buf)
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string())),
-            #[cfg(feature = "iroh-transport")]
-            Self::Iroh(r) => r
-                .read_exact(buf)
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string())),
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            match self {
+                Self::Quic(r) => r
+                    .read_exact(buf)
+                    .await
+                    .map_err(|e| NetworkError::Quic(e.to_string())),
+                #[cfg(feature = "iroh-transport")]
+                Self::Iroh(r) => r
+                    .read_exact(buf)
+                    .await
+                    .map_err(|e| NetworkError::Quic(e.to_string())),
+            }
+        })
+        .await
+        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
     }
 
     pub async fn read_wire(&mut self) -> Result<Option<WireMessage>, NetworkError> {
-        match self {
-            Self::Quic(r) => read_wire_message(r).await,
-            #[cfg(feature = "iroh-transport")]
-            Self::Iroh(r) => read_iroh_message(r).await,
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            match self {
+                Self::Quic(r) => read_wire_message(r).await,
+                #[cfg(feature = "iroh-transport")]
+                Self::Iroh(r) => read_iroh_message(r).await,
+            }
+        })
+        .await
+        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
     }
 }
 
@@ -172,6 +188,8 @@ pub(crate) struct TransferEntryState {
     pub snapshot: TransferSnapshot,
     pub cancel_flag: Arc<AtomicBool>,
     pub started_at: Instant,
+    pub receive_lock: Arc<tokio::sync::Mutex<()>>,
+    pub finished_indices: std::collections::HashSet<u32>,
     pub local_sources: HashMap<u32, PathBuf>,
     pub response_tx: Option<oneshot::Sender<OfferDecision>>,
     /// Per-file byte progress accumulated for completed + active files.
@@ -249,6 +267,8 @@ impl FileTransferStore {
         self.transfers.write().expect("transfers lock").insert(
             id,
             TransferEntryState {
+                receive_lock: Default::default(),
+                finished_indices: Default::default(),
                 snapshot,
                 cancel_flag: cancel_flag.clone(),
                 started_at: Instant::now(),
@@ -261,22 +281,25 @@ impl FileTransferStore {
         cancel_flag
     }
 
-    pub(crate) fn insert_incoming(&self, snapshot: TransferSnapshot) -> Arc<AtomicBool> {
+    pub(crate) fn insert_incoming(&self, snapshot: TransferSnapshot) -> bool {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let id = snapshot.transfer_id;
-        self.transfers.write().expect("transfers lock").insert(
-            id,
-            TransferEntryState {
-                snapshot,
-                cancel_flag: cancel_flag.clone(),
-                started_at: Instant::now(),
-                local_sources: HashMap::new(),
-                response_tx: None,
-                completed_file_bytes: 0,
-                active_file_bytes: 0,
-            },
-        );
-        cancel_flag
+        let mut map = self.transfers.write().expect("transfers lock");
+        let std::collections::hash_map::Entry::Vacant(slot) = map.entry(id) else {
+            return false;
+        };
+        slot.insert(TransferEntryState {
+            receive_lock: Default::default(),
+            finished_indices: Default::default(),
+            snapshot,
+            cancel_flag: cancel_flag.clone(),
+            started_at: Instant::now(),
+            local_sources: HashMap::new(),
+            response_tx: None,
+            completed_file_bytes: 0,
+            active_file_bytes: 0,
+        });
+        true
     }
 
     pub(crate) fn deliver_offer_response(&self, id: Uuid, decision: OfferDecision) -> bool {
@@ -288,6 +311,26 @@ impl FileTransferStore {
             }
         }
         false
+    }
+
+    pub(crate) fn receive_lock(
+        &self,
+        id: Uuid,
+        peer: DeviceId,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let map = self.transfers.read().expect("transfers lock");
+        let entry = map.get(&id)?;
+        (entry.snapshot.peer_device_id == peer
+            && entry.snapshot.direction == TransferDirection::Incoming)
+            .then(|| entry.receive_lock.clone())
+    }
+
+    pub(crate) fn file_finished(&self, id: Uuid, index: u32) -> bool {
+        self.transfers
+            .read()
+            .expect("transfers lock")
+            .get(&id)
+            .is_some_and(|e| e.finished_indices.contains(&index))
     }
 
     pub(crate) fn cancel_flag(&self, id: Uuid) -> Option<Arc<AtomicBool>> {
@@ -526,14 +569,9 @@ where
     .await
     .map_err(|e| e.to_string())?;
 
-    if offset > 0 {
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    hash_prefix(&mut file, offset, &mut hasher, &mut buf).await?;
     let mut sent_for_file = offset;
 
     loop {
@@ -562,7 +600,7 @@ where
         transfer_id,
         file_index,
         blake3_hash,
-        full_file_hash: offset == 0,
+        full_file_hash: true,
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -570,12 +608,34 @@ where
 
     // Wait for receiver's verified BLAKE3 ACK on the same bidirectional stream
     match recv.read_wire().await.map_err(|e| e.to_string())? {
-        Some(WireMessage::FileTransferAck { ok: true, .. }) => Ok(()),
+        Some(WireMessage::FileTransferAck {
+            transfer_id: id,
+            file_index: Some(index),
+            ok: true,
+            ..
+        }) if id == transfer_id && index == file_index => Ok(()),
         Some(WireMessage::FileTransferAck {
             ok: false, error, ..
         }) => Err(error.unwrap_or_else(|| "receiver rejected streamed file".into())),
         _ => Err("missing FileTransferAck from receiver".into()),
     }
+}
+
+async fn hash_prefix(
+    file: &mut File,
+    mut length: u64,
+    hash: &mut blake3::Hasher,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    while length > 0 {
+        let n = length.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])
+            .await
+            .map_err(|e| e.to_string())?;
+        hash.update(&buf[..n]);
+        length -= n as u64;
+    }
+    Ok(())
 }
 
 /// Receives a single file of ANY size from a dedicated QUIC/iroh bidirectional stream directly
@@ -609,25 +669,24 @@ where
         transfer_id, file_index
     ));
 
-    let mut file = if start_offset > 0 && part_path.exists() {
-        let mut f = OpenOptions::new()
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let mut file = if start_offset > 0 {
+        let mut file = OpenOptions::new()
+            .read(true)
             .write(true)
             .open(&part_path)
             .await
             .map_err(|e| e.to_string())?;
-        f.seek(std::io::SeekFrom::Start(start_offset))
-            .await
-            .map_err(|e| e.to_string())?;
-        f
+        if file.metadata().await.map_err(|e| e.to_string())?.len() != start_offset {
+            return Err("resume prefix length changed".into());
+        }
+        hash_prefix(&mut file, start_offset, &mut hasher, &mut buf).await?;
+        file
     } else {
-        File::create(&part_path)
-            .await
-            .map_err(|e| format!("failed creating part file: {e}"))?
+        File::create(&part_path).await.map_err(|e| e.to_string())?
     };
-
-    let mut hasher = blake3::Hasher::new();
     let mut received_in_stream = 0u64;
-    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
 
     let recv_res: Result<[u8; 32], String> = async {
         loop {
@@ -642,7 +701,7 @@ where
             if chunk_len == 0 {
                 break;
             }
-            if chunk_len > STREAM_CHUNK_SIZE * 4 {
+            if chunk_len > STREAM_CHUNK_SIZE || chunk_len as u64 > expected_remaining_bytes - received_in_stream {
                 return Err(format!("chunk too large: {chunk_len}"));
             }
             if buf.len() < chunk_len {
@@ -673,7 +732,7 @@ where
                 transfer_id: tid,
                 file_index: fidx,
                 blake3_hash,
-                ..
+                full_file_hash: true,
             }) if tid == transfer_id && fidx == file_index => Ok(blake3_hash),
             _ => Err("missing or mismatched FileTransferFileComplete".into()),
         }
@@ -685,7 +744,9 @@ where
     let expected_hash = match recv_res {
         Ok(h) => h,
         Err(err) => {
-            let _ = fs::remove_file(&part_path).await;
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&part_path).await;
+            }
             let _ = send
                 .write_wire(&WireMessage::FileTransferAck {
                     transfer_id,

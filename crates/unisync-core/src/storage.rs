@@ -143,6 +143,24 @@ impl Storage {
 
             CREATE INDEX IF NOT EXISTS idx_rep_blob_hash ON paste_representations(blob_hash);
 
+            CREATE TABLE IF NOT EXISTS component_sources (
+                item_id TEXT NOT NULL REFERENCES paste_items(id) ON DELETE CASCADE,
+                hash BLOB NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (item_id, hash, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_component_hash ON component_sources(hash);
+
+            CREATE TABLE IF NOT EXISTS manifest_hashes (
+                item_id TEXT NOT NULL REFERENCES paste_items(id) ON DELETE CASCADE,
+                blob_hash BLOB NOT NULL,
+                PRIMARY KEY (item_id, blob_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_manifest_hash ON manifest_hashes(blob_hash);
+            CREATE VIEW IF NOT EXISTS item_blob_hashes AS
+                SELECT item_id, blob_hash FROM paste_representations WHERE blob_hash IS NOT NULL
+                UNION ALL SELECT item_id, blob_hash FROM manifest_hashes;
+
             CREATE TABLE IF NOT EXISTS item_tags (
                 item_id TEXT NOT NULL REFERENCES paste_items(id) ON DELETE CASCADE,
                 tag TEXT NOT NULL,
@@ -195,8 +213,107 @@ impl Storage {
         let storage = Self {
             conn: Mutex::new(conn),
         };
+        storage.migrate_component_sources()?;
         storage.reconcile_tasks_on_startup()?;
         Ok(storage)
+    }
+
+    fn migrate_component_sources(&self) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let done: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key='component_sources_v1')",
+            [],
+            |row| row.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        {
+            let mut stmt = tx.prepare("SELECT p.record_cbor, r.rep_index, r.local_ref_path
+                FROM paste_representations r JOIN paste_items p ON p.id=r.item_id WHERE r.rep_type=3")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, u32>(1)? as usize,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (bytes, index, path) = row?;
+                let record: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                let Some(blob) = record
+                    .representations
+                    .get(index)
+                    .and_then(|r| r.blob_ref.as_ref())
+                else {
+                    continue;
+                };
+                index_manifest(&tx, &record.id.to_string(), blob)?;
+                let Some(path) = path else {
+                    continue;
+                };
+                // v0.2.0 retained one path per representation. A matching relative
+                // suffix anchors the original directory tree. Candidates are size
+                // checked here and content verified when opened by the blob store.
+                if blob.file_manifest.len() <= 1 {
+                    continue;
+                }
+                let anchor = Path::new(&path);
+                if let Some(entry) = blob
+                    .file_manifest
+                    .iter()
+                    .find(|entry| !entry.is_dir && anchor.ends_with(&entry.relative_path))
+                {
+                    let suffix = Path::new(&entry.relative_path);
+                    let Some(base) = anchor.ancestors().nth(suffix.components().count()) else {
+                        continue;
+                    };
+                    for candidate in &blob.file_manifest {
+                        if candidate.is_dir
+                            || unisync_protocol::validate_relative_path(&candidate.relative_path)
+                                .is_err()
+                        {
+                            continue;
+                        }
+                        let path = base.join(&candidate.relative_path);
+                        if path
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() == candidate.size_bytes)
+                        {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO component_sources VALUES (?1, ?2, ?3)",
+                                params![
+                                    record.id.to_string(),
+                                    candidate.blake3.as_slice(),
+                                    path.to_string_lossy()
+                                ],
+                            )?;
+                        }
+                    }
+                } else if let Ok((hash, size)) =
+                    crate::blob_store::BlobStore::hash_local_file(anchor)
+                {
+                    if blob
+                        .file_manifest
+                        .iter()
+                        .any(|e| !e.is_dir && e.blake3 == hash && e.size_bytes == size)
+                    {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO component_sources VALUES (?1, ?2, ?3)",
+                            params![record.id.to_string(), hash.as_slice(), path],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO kv_config VALUES ('component_sources_v1', '1')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Resets any `IN_PROGRESS` tasks interrupted by a previous crash back to `PENDING`
@@ -481,16 +598,44 @@ impl Storage {
     }
 
     /// Finds any stored local in-place reference path for a given blob hash.
-    pub fn find_local_ref_path(&self, blob_hash: &[u8; 32]) -> Result<Option<PathBuf>, StorageError> {
+    pub fn find_local_ref_path(
+        &self,
+        blob_hash: &[u8; 32],
+    ) -> Result<Option<PathBuf>, StorageError> {
+        Ok(self
+            .local_ref_paths(blob_hash)?
+            .into_iter()
+            .find(|p| p.is_file()))
+    }
+
+    pub fn local_ref_paths(&self, hash: &[u8; 32]) -> Result<Vec<PathBuf>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
-        let path: Option<String> = conn
-            .query_row(
-                "SELECT local_ref_path FROM paste_representations WHERE blob_hash = ?1 AND local_ref_path IS NOT NULL LIMIT 1",
-                params![blob_hash.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(path.map(PathBuf::from))
+        let mut stmt = conn.prepare("SELECT path FROM component_sources WHERE hash=?1 UNION SELECT local_ref_path FROM paste_representations WHERE blob_hash=?1 AND local_ref_path IS NOT NULL")?;
+        let paths = stmt
+            .query_map([hash.as_slice()], |r| {
+                r.get::<_, String>(0).map(PathBuf::from)
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(paths)
+    }
+
+    pub fn remember_components(
+        &self,
+        item: Uuid,
+        files: &[([u8; 32], PathBuf)],
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let id = item.to_string();
+        {
+            let mut stmt =
+                tx.prepare("INSERT OR IGNORE INTO component_sources VALUES (?1, ?2, ?3)")?;
+            for (hash, path) in files {
+                stmt.execute(params![id, hash.as_slice(), path.to_string_lossy()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Queries visible (non-deleted) clipboard history with FTS5 prefix search, tag, type, and pin filters.
@@ -714,7 +859,7 @@ impl Storage {
         let mut candidate_hashes: Vec<[u8; 32]> = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT DISTINCT r.blob_hash FROM paste_representations r
+                "SELECT DISTINCT r.blob_hash FROM item_blob_hashes r
                  JOIN paste_items p ON p.id = r.item_id
                  WHERE r.blob_hash IS NOT NULL
                    AND p.is_pinned = 0
@@ -797,7 +942,7 @@ impl Storage {
             for id in victims {
                 {
                     let mut stmt = tx.prepare(
-                        "SELECT blob_hash FROM paste_representations WHERE item_id = ?1 AND blob_hash IS NOT NULL",
+                        "SELECT blob_hash FROM item_blob_hashes WHERE item_id = ?1 AND blob_hash IS NOT NULL",
                     )?;
                     let rows = stmt.query_map(params![&id], |r| r.get::<_, Vec<u8>>(0))?;
                     for row in rows {
@@ -818,7 +963,7 @@ impl Storage {
         let mut orphaned = Vec::new();
         for hash in candidate_hashes {
             let still_used: i64 = tx.query_row(
-                "SELECT count(*) FROM paste_representations WHERE blob_hash = ?1",
+                "SELECT EXISTS(SELECT 1 FROM item_blob_hashes WHERE blob_hash = ?1)",
                 params![hash.as_slice()],
                 |r| r.get(0),
             )?;
@@ -882,6 +1027,18 @@ impl Storage {
     }
 }
 
+fn index_manifest(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    blob: &unisync_protocol::BlobRef,
+) -> Result<(), StorageError> {
+    let mut stmt = tx.prepare("INSERT OR IGNORE INTO manifest_hashes VALUES (?1, ?2)")?;
+    for entry in blob.file_manifest.iter().filter(|e| !e.is_dir) {
+        stmt.execute(params![id, entry.blake3.as_slice()])?;
+    }
+    Ok(())
+}
+
 fn write_paste_row(
     tx: &rusqlite::Transaction<'_>,
     rec: &PasteRecord,
@@ -932,6 +1089,24 @@ fn write_paste_row(
         ],
     )?;
 
+    if rec.primary_type == PasteType::File {
+        if let Some(blob) = rec
+            .representations
+            .first()
+            .and_then(|rep| rep.blob_ref.as_ref())
+        {
+            index_manifest(tx, &id_str, blob)?;
+            for (index, path) in local_ref_paths {
+                if let Some(entry) = blob.file_manifest.get(*index) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO component_sources VALUES (?1, ?2, ?3)",
+                        params![&id_str, entry.blake3.as_slice(), path.to_string_lossy()],
+                    )?;
+                }
+            }
+        }
+    }
+
     // Preserve existing local_ref_paths if not passed during a metadata-only update
     let existing_refs: Vec<(usize, String)> = {
         let mut stmt = tx.prepare(
@@ -953,7 +1128,13 @@ fn write_paste_row(
         let blob_hash: Option<&[u8]> = rep.blob_ref.as_ref().map(|b| b.blob_hash.as_slice());
         let ref_path: Option<String> = local_ref_paths
             .iter()
-            .find(|(i, _)| *i == idx)
+            .find(|(i, _)| {
+                *i == idx
+                    && rep
+                        .blob_ref
+                        .as_ref()
+                        .is_none_or(|b| b.file_manifest.len() <= 1)
+            })
             .map(|(_, p)| p.to_string_lossy().to_string())
             .or_else(|| {
                 existing_refs
@@ -1131,6 +1312,67 @@ mod tests {
             expires_at_ms: None,
             relay_seen: vec![dev],
         }
+    }
+
+    #[test]
+    fn legacy_bundle_reference_migrates_without_changing_record() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("original");
+        std::fs::write(&path, b"source").unwrap();
+        let hash = *blake3::hash(b"source").as_bytes();
+        let db = dir.path().join("legacy.db");
+        let key = [42; 32];
+        let storage = Storage::open(&db, &key).unwrap();
+        let mut rec = make_text_record(DeviceId::from_ed25519_pub(&[4; 32]), "bundle", 1, 0);
+        rec.primary_type = PasteType::File;
+        rec.representations[0].rep_type = PasteType::File;
+        rec.representations[0].inline_data = None;
+        let mut manifest = Vec::new();
+        for index in 0..2048 {
+            manifest.push(unisync_protocol::FileEntry {
+                relative_path: format!("root/{index}"),
+                size_bytes: 6,
+                blake3: hash,
+                is_dir: false,
+                unix_mode: None,
+            });
+        }
+        rec.representations[0].blob_ref = Some(unisync_protocol::BlobRef {
+            blob_hash: rec.content_hash,
+            total_size_bytes: 6 * 2048,
+            file_name: None,
+            image_width: None,
+            image_height: None,
+            thumbnail_bytes: None,
+            file_manifest: manifest,
+        });
+        storage.insert_or_merge_paste(&rec, &[], true).unwrap();
+        {
+            let conn = storage.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE paste_representations SET local_ref_path=?1",
+                [path.to_str().unwrap()],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TABLE component_sources; DELETE FROM kv_config WHERE key='component_sources_v1';").unwrap();
+        }
+        drop(storage);
+        for _ in 0..2 {
+            let storage = Storage::open(&db, &key).unwrap();
+            assert_eq!(
+                storage.find_local_ref_path(&hash).unwrap().as_ref(),
+                Some(&path)
+            );
+            assert_eq!(storage.get_item(rec.id).unwrap().unwrap(), rec);
+        }
+        let frame =
+            unisync_protocol::encode_frame(&unisync_protocol::WireMessage::PushPaste(rec.clone()))
+                .unwrap();
+        assert!(frame.len() > 64 * 1024);
+        assert_eq!(
+            unisync_protocol::decode_payload(&frame[4..]).unwrap(),
+            unisync_protocol::WireMessage::PushPaste(rec)
+        );
     }
 
     #[test]

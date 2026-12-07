@@ -312,13 +312,21 @@ export function SendFilesPage({
       return;
     }
     setSending(true);
-    const ok = await run(
-      () => api.sendFiles(selectedPeers, stagedPaths, note.trim() || null),
-      "Streaming " + stagedPaths.length + (stagedPaths.length === 1 ? " item" : " items")
-    );
-    if (ok) {
-      setStagedPaths([]);
-      setNote("");
+    try {
+      const results = await api.sendFiles(selectedPeers, stagedPaths, note.trim() || null);
+      const failed = results.filter(result => result.error);
+      notify("File transfer offers", results.map(result => {
+        const name = onlinePeers.find(p => p.device_id === result.peer_device_id)?.device_name ?? result.peer_device_id;
+        return name + " — " + (result.error ?? "offered");
+      }).join("\n"));
+      if (failed.length) {
+        setSelectedPeers(failed.map(result => result.peer_device_id));
+      } else {
+        setStagedPaths([]);
+        setNote("");
+      }
+    } catch (error) {
+      notify("Couldn’t send files", String(error));
     }
     setSending(false);
   }

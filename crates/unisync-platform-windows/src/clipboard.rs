@@ -11,11 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tracing::{debug, info, warn};
-use unisync_core::{
-    ClipboardProbe, EngineEvent, UniSyncEngine, ORIGIN_MARKER_WINDOWS,
-};
-use unisync_protocol::{DeviceId, PasteRecord, PasteType, PlatformKind};
-use uuid::Uuid;
+use unisync_core::{ClipboardProbe, EngineEvent, UniSyncEngine, ORIGIN_MARKER_WINDOWS};
+use unisync_protocol::{PasteRecord, PasteType, PlatformKind};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
@@ -84,11 +81,7 @@ pub struct ClipboardWriteRequest {
 /// Pending delayed `CF_HDROP` descriptor fulfilled only when the user presses `Ctrl+V` (`WM_RENDERFORMAT`).
 #[derive(Debug, Clone)]
 struct DelayedFileOffer {
-    item_id: Uuid,
-    origin_device_id: DeviceId,
-    blob_hash: [u8; 32],
-    total_size_bytes: u64,
-    file_name: String,
+    record: PasteRecord,
     staging_dir: PathBuf,
 }
 
@@ -705,18 +698,9 @@ fn write_record_now(
     // File record: register DELAYED `CF_HDROP` (`SetClipboardData(CF_HDROP, NULL)`) so zero bytes
     // download over LAN/Tailscale/iroh until the user actually presses Ctrl+V!
     if !req.plain_text_only && rec.primary_type == PasteType::File {
-        if let Some(bref) = rec.representations.iter().find_map(|r| r.blob_ref.as_ref()) {
-            let file_name = bref
-                .file_name
-                .clone()
-                .or_else(|| bref.file_manifest.first().map(|e| e.relative_path.clone()))
-                .unwrap_or_else(|| format!("unisync-{}.bin", rec.id));
+        if rec.representations.iter().any(|r| r.blob_ref.is_some()) {
             *state.delayed_offer.lock().expect("delayed offer lock") = Some(DelayedFileOffer {
-                item_id: rec.id,
-                origin_device_id: rec.origin_device_id,
-                blob_hash: bref.blob_hash,
-                total_size_bytes: bref.total_size_bytes,
-                file_name,
+                record: rec.clone(),
                 staging_dir: state.staging_root.join(rec.id.to_string()),
             });
             // Passing NULL activates Win32 delayed rendering -> Windows sends WM_RENDERFORMAT on paste!
@@ -788,30 +772,18 @@ fn fulfill_delayed_hdrop(state: &SharedHookState) {
         return;
     };
 
-    if std::fs::create_dir_all(&offer.staging_dir).is_err() {
-        return;
-    }
-    let staged_file = offer.staging_dir.join(&offer.file_name);
-    let dest_clone = staged_file.clone();
-
-    let eng = state.engine.clone();
-    let pull_res = state.runtime.block_on(async move {
-        eng.pull_remote_blob_to_path(
-            offer.item_id,
-            offer.blob_hash,
-            offer.total_size_bytes,
-            Some(offer.origin_device_id),
-            dest_clone,
-        )
-        .await
-    });
-
-    if let Err(e) = pull_res {
-        warn!("delayed CF_HDROP lazy pull failed for {}: {e}", offer.item_id);
-        return;
-    }
-
-    if let Err(e) = set_hdrop_paths(&[staged_file]) {
+    let paths = match state.runtime.block_on(
+        state
+            .engine
+            .stage_file_bundle(&offer.record, &offer.staging_dir),
+    ) {
+        Ok(paths) => paths,
+        Err(e) => {
+            warn!("delayed CF_HDROP pull failed for {}: {e}", offer.record.id);
+            return;
+        }
+    };
+    if let Err(e) = set_hdrop_paths(&paths) {
         warn!("failed setting CF_HDROP global memory: {e}");
     }
 }

@@ -1,9 +1,14 @@
 use crate::crypto::{hkdf_sha256_32, xchacha_open, xchacha_seal, CryptoError};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use thiserror::Error;
 use unisync_protocol::{DEFAULT_LOCAL_REF_THRESHOLD_BYTES, FILE_CHUNK_SIZE};
+
+pub(crate) const MAX_MEMORY_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BlobError {
@@ -19,6 +24,13 @@ pub enum BlobError {
     OutOfRange,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedSource {
+    hash: [u8; 32],
+    size: u64,
+    modified: SystemTime,
+}
+
 /// Encrypted-at-rest local blob store with 1 MiB chunked streaming and BLAKE3 verification.
 ///
 /// Local files larger than 32 MiB (`DEFAULT_LOCAL_REF_THRESHOLD_BYTES`) can be referenced
@@ -29,6 +41,7 @@ pub struct BlobStore {
     root: PathBuf,
     master_key: [u8; 32],
     ref_threshold: u64,
+    verified_refs: Arc<Mutex<HashMap<PathBuf, VerifiedSource>>>,
 }
 
 impl BlobStore {
@@ -36,6 +49,7 @@ impl BlobStore {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         Ok(Self {
+            verified_refs: Default::default(),
             root,
             master_key,
             ref_threshold: DEFAULT_LOCAL_REF_THRESHOLD_BYTES,
@@ -73,7 +87,7 @@ impl BlobStore {
         let key = self.derive_blob_key(&hash)?;
         let (nonce, ct) = xchacha_seal(&key, &hash, plaintext)?;
 
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
         let mut f = File::create(&tmp)?;
         // Format: 24-byte nonce || ciphertext
         f.write_all(&nonce)?;
@@ -85,11 +99,20 @@ impl BlobStore {
 
     /// Reads and decrypts a stored blob, verifying its BLAKE3 digest.
     pub fn get_bytes(&self, hash: &[u8; 32]) -> Result<Vec<u8>, BlobError> {
+        self.get_bytes_bounded(hash, u64::MAX)
+    }
+
+    pub(crate) fn get_bytes_bounded(&self, hash: &[u8;32], max_plain: u64) -> Result<Vec<u8>, BlobError> {
         let path = self.blob_path(hash);
         if !path.exists() {
             return Err(BlobError::NotFound(hex::encode(hash)));
         }
-        let raw = fs::read(&path)?;
+        let mut raw = Vec::new();
+        let limit = max_plain.saturating_add(40);
+        File::open(&path)?.take(limit.saturating_add(1)).read_to_end(&mut raw)?;
+        if raw.len() as u64 > limit {
+            return Err(BlobError::OutOfRange);
+        }
         if raw.len() < 24 + 16 {
             return Err(BlobError::Crypto(CryptoError::DecryptFailed));
         }
@@ -146,15 +169,34 @@ impl BlobStore {
         path: impl AsRef<Path>,
     ) -> Result<([u8; 32], u64, Option<PathBuf>), BlobError> {
         let path = path.as_ref();
+        let before = fs::metadata(path)?;
         let (hash, size) = Self::hash_local_file(path)?;
         if size > self.ref_threshold {
             let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if let Ok(modified) = before.modified() {
+                let after = fs::metadata(&canonical)?;
+                if after.modified()? == modified && before.len() == size && after.len() == size {
+                    self.verified_refs.lock().expect("verified refs").insert(
+                        canonical.clone(),
+                        VerifiedSource {
+                            hash,
+                            size,
+                            modified,
+                        },
+                    );
+                }
+            }
             Ok((hash, size, Some(canonical)))
         } else {
-            let bytes = fs::read(path)?;
+            let mut bytes = Vec::new();
+            File::open(path)?
+                .take(self.ref_threshold.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > self.ref_threshold {
+                return Err(BlobError::OutOfRange);
+            }
             let stored_hash = self.put_bytes(&bytes)?;
-            debug_assert_eq!(stored_hash, hash);
-            Ok((hash, size, None))
+            Ok((stored_hash, bytes.len() as u64, None))
         }
     }
 
@@ -171,13 +213,39 @@ impl BlobStore {
         if let Some(ref_path) = local_ref_path {
             if ref_path.exists() {
                 let mut f = File::open(ref_path)?;
-                let total_size = f.metadata()?.len();
+                let meta = f.metadata()?;
+                let total_size = meta.len();
+                let stamp = VerifiedSource {
+                    hash: *hash,
+                    size: total_size,
+                    modified: meta.modified()?,
+                };
+                if self
+                    .verified_refs
+                    .lock()
+                    .expect("verified refs")
+                    .get(ref_path)
+                    != Some(&stamp)
+                {
+                    let mut hasher = blake3::Hasher::new();
+                    std::io::copy(&mut f, &mut hasher)?;
+                    let actual = hasher.finalize();
+                    if actual.as_bytes() != hash {
+                        return Err(BlobError::HashMismatch {
+                            expected: hex::encode(hash),
+                            actual: actual.to_hex().to_string(),
+                        });
+                    }
+                    self.verified_refs
+                        .lock()
+                        .expect("verified refs")
+                        .insert(ref_path.to_owned(), stamp);
+                }
                 if offset > total_size {
                     return Err(BlobError::OutOfRange);
                 }
                 f.seek(SeekFrom::Start(offset))?;
-                let remaining = (total_size - offset) as usize;
-                let to_read = remaining.min(req_len);
+                let to_read = (total_size - offset).min(req_len as u64) as usize;
                 let mut buf = vec![0u8; to_read];
                 f.read_exact(&mut buf)?;
                 let eof = offset + (to_read as u64) >= total_size;
@@ -185,7 +253,7 @@ impl BlobStore {
             }
         }
 
-        let plain = self.get_bytes(hash)?;
+        let plain = self.get_bytes_bounded(hash, MAX_MEMORY_BLOB_BYTES)?;
         let total_size = plain.len() as u64;
         if offset > total_size {
             return Err(BlobError::OutOfRange);
@@ -203,12 +271,32 @@ impl BlobStore {
         hash: &[u8; 32],
         dest_path: impl AsRef<Path>,
     ) -> Result<PathBuf, BlobError> {
-        let plain = self.get_bytes(hash)?;
-        let dest = dest_path.as_ref();
+        self.materialize_checked(hash, None, dest_path.as_ref())
+    }
+
+    pub fn materialize_sized(
+        &self,
+        hash: &[u8; 32],
+        size: u64,
+        dest: &Path,
+    ) -> Result<PathBuf, BlobError> {
+        self.materialize_checked(hash, Some(size), dest)
+    }
+
+    fn materialize_checked(
+        &self,
+        hash: &[u8; 32],
+        size: Option<u64>,
+        dest: &Path,
+    ) -> Result<PathBuf, BlobError> {
+        let plain = self.get_bytes_bounded(hash, size.unwrap_or(u64::MAX))?;
+        if size.is_some_and(|n| n != plain.len() as u64) {
+            return Err(BlobError::OutOfRange);
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = dest.with_extension("unisync_stage");
+        let tmp = dest.with_extension(uuid::Uuid::new_v4().to_string());
         fs::write(&tmp, &plain)?;
         fs::rename(&tmp, dest)?;
         Ok(dest.to_path_buf())
@@ -237,7 +325,7 @@ impl ChunkAssembler {
     }
 
     pub fn push_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), BlobError> {
-        if offset != self.written {
+        if offset != self.written || data.len() as u64 > self.expected_size - self.written {
             return Err(BlobError::OutOfRange);
         }
         self.hasher.update(data);
@@ -284,13 +372,7 @@ impl FileChunkAssembler {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp_name = format!(
-            ".{}.unisync_part",
-            dest.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "blob".to_string())
-        );
-        let tmp_path = dest.with_file_name(tmp_name);
+        let tmp_path = dest.with_file_name(format!(".{}.unisync_part", uuid::Uuid::new_v4()));
         let file = File::create(&tmp_path)?;
         Ok(Self {
             expected_hash,
@@ -304,7 +386,7 @@ impl FileChunkAssembler {
     }
 
     pub fn push_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), BlobError> {
-        if offset != self.written {
+        if offset != self.written || data.len() as u64 > self.expected_size - self.written {
             return Err(BlobError::OutOfRange);
         }
         self.hasher.update(data);
@@ -331,9 +413,6 @@ impl FileChunkAssembler {
                 actual: hex::encode(actual),
             });
         }
-        if self.dest_path.exists() {
-            let _ = fs::remove_file(&self.dest_path);
-        }
         fs::rename(&self.tmp_path, &self.dest_path)?;
         Ok(self.dest_path.clone())
     }
@@ -341,10 +420,8 @@ impl FileChunkAssembler {
 
 impl Drop for FileChunkAssembler {
     fn drop(&mut self) {
-        if self.file.is_some() {
-            self.file = None;
-            let _ = fs::remove_file(&self.tmp_path);
-        }
+        self.file = None;
+        let _ = fs::remove_file(&self.tmp_path);
     }
 }
 

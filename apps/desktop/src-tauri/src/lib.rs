@@ -631,14 +631,7 @@ impl AppState {
                     .thumbnail_bytes
                     .as_ref()
                     .map(|bytes| format!("data:image/png;base64,{}", B64.encode(bytes)));
-                let cached = self.engine.blob_store().has_blob(&b.blob_hash)
-                    || self
-                        .engine
-                        .storage()
-                        .find_local_ref_path(&b.blob_hash)
-                        .ok()
-                        .flatten()
-                        .is_some();
+                let cached = self.engine.bundle_available(b);
                 let entries = b
                     .file_manifest
                     .iter()
@@ -1094,29 +1087,11 @@ async fn get_image(
 #[tauri::command]
 async fn fetch_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<bool, String> {
     let record = state.record(&item_id)?;
-    let blob = record
-        .representations
-        .iter()
-        .find(|rep| rep.rep_type == PasteType::File)
-        .and_then(|rep| rep.blob_ref.as_ref())
-        .ok_or("No file data is available")?;
-    let bytes = state
+    state
         .engine
-        .pull_remote_blob(
-            record.id,
-            blob.blob_hash,
-            blob.total_size_bytes,
-            Some(record.origin_device_id),
-        )
+        .stage_file_bundle(&record, &state.data_dir.join("staging"))
         .await
         .map_err(|e| e.to_string())?;
-    if !state.engine.blob_store().has_blob(&blob.blob_hash) {
-        state
-            .engine
-            .blob_store()
-            .put_bytes(&bytes)
-            .map_err(|e| e.to_string())?;
-    }
     Ok(true)
 }
 
@@ -1557,25 +1532,35 @@ fn list_transfers(state: State<'_, Arc<AppState>>) -> Vec<FileTransferDto> {
         .collect()
 }
 
+#[derive(Serialize)]
+struct RecipientOffer {
+    peer_device_id: String,
+    error: Option<String>,
+}
+
 #[tauri::command]
 async fn send_files(
     state: State<'_, Arc<AppState>>,
     peer_ids: Vec<String>,
     paths: Vec<String>,
     note: Option<String>,
-) -> Result<Vec<FileTransferDto>, String> {
+) -> Result<Vec<RecipientOffer>, String> {
     let ids: Vec<DeviceId> = peer_ids
         .into_iter()
         .map(|s| DeviceId::from_hex(&s))
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
     let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let snaps = state
+    Ok(state
         .engine
-        .send_files_to_peers(ids, pbs, note)
+        .send_files_with_results(ids, pbs, note)
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(snaps.iter().map(FileTransferDto::from).collect())
+        .into_iter()
+        .map(|(id, result)| RecipientOffer {
+            peer_device_id: id.to_hex(),
+            error: result.err().map(|error| error.to_string()),
+        })
+        .collect())
 }
 
 #[tauri::command]
