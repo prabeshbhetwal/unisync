@@ -8,9 +8,9 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use unisync_protocol::{
-    DeviceId, DeviceProfile, EncryptedAcceptorBundle, EncryptedCommitBundle,
-    EncryptedInitiatorBundle, PairingCommit, PairingIntent, PairingMode, PairingOffer,
-    PairingProof, PAIRING_CIPHERSUITE, PROTOCOL_VERSION,
+    CircleId, DeviceId, DeviceProfile, EncryptedAcceptorBundle, EncryptedCommitBundle,
+    EncryptedInitiatorBundle, PairingCommit, PairingIntent, PairingMessage, PairingMode,
+    PairingOffer, PairingProof, PAIRING_CIPHERSUITE, PROTOCOL_VERSION,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -127,6 +127,7 @@ impl PairingGuard {
     }
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize, zeroize::ZeroizeOnDrop)]
 struct PairingSessionKeys {
     transcript_hash: [u8; 32],
     k_confirm_init: [u8; 32],
@@ -320,6 +321,7 @@ impl PairingInitiator {
         init_sign_msg.extend_from_slice(&keys.transcript_hash);
         let init_bundle = EncryptedInitiatorBundle {
             profile: self.profile.clone(),
+            confirms_commit: true,
             identity_signature: self.identity.sign(&init_sign_msg).to_vec(),
         };
         let mut plain_init = Vec::new();
@@ -497,7 +499,7 @@ impl PairingAcceptor {
         circle: &mut CircleManager,
         guard: &mut PairingGuard,
     ) -> Result<(PairingCommit, DeviceProfile), PairingError> {
-        let profile = self.verify_proof(proof, guard)?;
+        let profile = self.verify_proof(proof, guard)?.profile;
         circle.add_member(&self.identity, profile.clone())?;
         guard.record_success();
         let commit = self.build_commit(circle)?;
@@ -510,7 +512,7 @@ impl PairingAcceptor {
         &self,
         proof: &PairingProof,
         guard: &mut PairingGuard,
-    ) -> Result<DeviceProfile, PairingError> {
+    ) -> Result<EncryptedInitiatorBundle, PairingError> {
         if proof.session_id != self.session_id {
             guard.record_failure();
             return Err(PairingError::SessionMismatch);
@@ -559,7 +561,7 @@ impl PairingAcceptor {
             guard.record_failure();
             return Err(e.into());
         }
-        Ok(bundle.profile)
+        Ok(bundle)
     }
 
     /// Step 4b: seals the (already durably persisted) circle snapshot for the initiator.
@@ -600,174 +602,232 @@ fn frame_digest<T: serde::Serialize>(value: &T) -> Result<[u8; 32], PairingError
     Ok(out)
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 enum AcceptorSessionState {
-    Offered,
+    Offered(PairingSessionKeys),
     Committed {
         proof_digest: [u8; 32],
         commit: PairingCommit,
+        admission_epoch: u64,
+        admission_hash: [u8; 32],
+        join_tag: Option<[u8; 32]>,
+        confirmed: bool,
+        commit_keys: PairingSessionKeys,
     },
     Failed,
 }
 
-struct AcceptorSessionEntry {
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct AcceptorSessionEntry {
+    pub(crate) circle_id: CircleId,
+    pub(crate) initiator: DeviceId,
     intent_digest: [u8; 32],
-    expires_at_ms: u64,
-    acceptor: PairingAcceptor,
+    pub(crate) expires_at_ms: u64,
     offer: PairingOffer,
     state: AcceptorSessionState,
 }
 
-/// Per-`session_id` acceptor state making pairing idempotent across transports and retries
-/// WITHOUT weakening the single-attempt credential limit:
-///
-/// * the guard's single attempt is consumed only the first time a `session_id` is seen;
-/// * a byte-identical `Intent` replay (e.g. direct QUIC timed out, initiator falls back to
-///   iroh) gets the SAME cached `Offer` (no new SPAKE2 run, so no extra password guess);
-/// * a byte-identical `Proof` replay after commit gets the SAME cached `Commit` (no second
-///   epoch is signed);
-/// * a different Intent/Proof under a known `session_id`, or any frame for a failed session,
-///   is rejected.
-#[derive(Default)]
-pub struct AcceptorSessionTable {
-    sessions: std::collections::HashMap<[u8; 16], AcceptorSessionEntry>,
-}
-
-/// Result of [`AcceptorSessionTable::handle_proof`].
-pub struct ProofOutcome {
-    pub commit: PairingCommit,
-    /// `Some` only on the first (fresh) commit; `None` for a replayed proof.
-    pub newly_joined: Option<DeviceProfile>,
-}
-
-impl AcceptorSessionTable {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn prune(&mut self, now_ms: u64) {
-        self.sessions
-            .retain(|_, e| now_ms <= e.expires_at_ms.saturating_add(PAIRING_REPLAY_GRACE_MS));
-    }
-
-    /// Whether `session_id` is already tracked (replays bypass the "pairing armed" check).
-    pub fn knows(&self, session_id: &[u8; 16]) -> bool {
-        self.sessions.contains_key(session_id)
-    }
-
-    /// Serves a replayed Intent for a known session from cache (`None` if the session is new).
-    /// Never touches the guard, so it cannot consume or reset a credential.
-    pub fn lookup_intent(
-        &mut self,
-        now_ms: u64,
-        intent: &PairingIntent,
-    ) -> Option<Result<PairingOffer, PairingError>> {
-        self.prune(now_ms);
-        let entry = self.sessions.get(&intent.session_id)?;
-        let digest = match frame_digest(intent) {
-            Ok(d) => d,
-            Err(e) => return Some(Err(e)),
-        };
-        if entry.intent_digest != digest {
-            return Some(Err(PairingError::SessionMismatch));
-        }
-        if matches!(entry.state, AcceptorSessionState::Failed) {
-            return Some(Err(PairingError::CredentialConsumed));
-        }
-        Some(Ok(entry.offer.clone()))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn handle_intent(
-        &mut self,
-        now_ms: u64,
+impl AcceptorSessionEntry {
+    pub(crate) fn create(
+        circle_id: CircleId,
+        expires_at_ms: u64,
         identity: &DeviceIdentity,
         profile: DeviceProfile,
-        expected_mode: PairingMode,
-        secret_bytes: &[u8],
-        expires_at_ms: u64,
+        mode: PairingMode,
+        secret: &[u8],
         guard: &mut PairingGuard,
         intent: &PairingIntent,
-    ) -> Result<PairingOffer, PairingError> {
-        if let Some(replayed) = self.lookup_intent(now_ms, intent) {
-            return replayed;
-        }
-        let digest = frame_digest(intent)?;
-        if now_ms > expires_at_ms {
-            return Err(PairingError::CredentialConsumed);
-        }
-        let (acceptor, offer) = PairingAcceptor::accept_intent(
-            identity.clone(),
-            profile,
-            expected_mode,
-            secret_bytes,
-            guard,
-            intent,
-        )?;
-        self.sessions.insert(
-            intent.session_id,
-            AcceptorSessionEntry {
-                intent_digest: digest,
-                expires_at_ms,
-                acceptor,
-                offer: offer.clone(),
-                state: AcceptorSessionState::Offered,
-            },
-        );
-        Ok(offer)
+    ) -> Result<Self, PairingError> {
+        let (acceptor, offer) =
+            PairingAcceptor::accept_intent(identity.clone(), profile, mode, secret, guard, intent)?;
+        Ok(Self {
+            circle_id,
+            initiator: intent.initiator_device_id,
+            intent_digest: frame_digest(intent)?,
+            expires_at_ms,
+            offer,
+            state: AcceptorSessionState::Offered(acceptor.keys),
+        })
     }
 
-    /// Verifies a proof; on first success runs `commit_fn` (which must add the member to a
-    /// copy of the circle, durably persist it, and only then install it) and seals the result.
-    /// If `commit_fn` fails the session stays `Offered`, so an identical proof can retry.
-    pub fn handle_proof<F>(
+    pub(crate) fn deadline(&self) -> u64 {
+        match self.state {
+            AcceptorSessionState::Offered(_) | AcceptorSessionState::Failed => self.expires_at_ms,
+            AcceptorSessionState::Committed { .. } => {
+                self.expires_at_ms.saturating_add(PAIRING_REPLAY_GRACE_MS)
+            }
+        }
+    }
+
+    pub(crate) fn is_current(&self, circle: &CircleManager) -> bool {
+        if self.circle_id != circle.circle_id() {
+            return false;
+        }
+        match &self.state {
+            AcceptorSessionState::Committed {
+                admission_epoch,
+                admission_hash,
+                ..
+            } => {
+                circle.contains_epoch(*admission_epoch, admission_hash)
+                    && circle.is_active_member(&self.initiator)
+                    && circle
+                        .latest_admission(&self.initiator)
+                        .is_some_and(|e| e.body.epoch == *admission_epoch)
+            }
+            AcceptorSessionState::Offered(_) => true,
+            AcceptorSessionState::Failed => false,
+        }
+    }
+
+    pub(crate) fn offer(
+        &self,
+        now: u64,
+        circle: &CircleManager,
+        intent: &PairingIntent,
+    ) -> Result<PairingOffer, PairingError> {
+        self.check_live(now, circle)?;
+        if self.intent_digest != frame_digest(intent)? {
+            return Err(PairingError::SessionMismatch);
+        }
+        Ok(self.offer.clone())
+    }
+
+    fn check_live(&self, now: u64, circle: &CircleManager) -> Result<(), PairingError> {
+        if now >= self.deadline() || !self.is_current(circle) {
+            return Err(PairingError::CredentialConsumed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn proof(
         &mut self,
+        now: u64,
+        identity: &DeviceIdentity,
+        circle: &CircleManager,
         proof: &PairingProof,
         guard: &mut PairingGuard,
-        commit_fn: F,
-    ) -> Result<ProofOutcome, PairingError>
-    where
-        F: FnOnce(&DeviceIdentity, &DeviceProfile) -> Result<CircleManager, PairingError>,
-    {
+    ) -> Result<(PairingCommit, Option<(CircleManager, DeviceProfile)>), PairingError> {
+        self.check_live(now, circle)?;
         let digest = frame_digest(proof)?;
-        let entry = self
-            .sessions
-            .get_mut(&proof.session_id)
-            .ok_or(PairingError::SessionMismatch)?;
-        match &entry.state {
+        let keys = match &self.state {
             AcceptorSessionState::Committed {
                 proof_digest,
                 commit,
+                ..
             } => {
-                if *proof_digest == digest {
-                    return Ok(ProofOutcome {
-                        commit: commit.clone(),
-                        newly_joined: None,
-                    });
+                if *proof_digest != digest {
+                    return Err(PairingError::SessionMismatch);
                 }
-                return Err(PairingError::SessionMismatch);
+                return Ok((commit.clone(), None));
             }
             AcceptorSessionState::Failed => return Err(PairingError::CredentialConsumed),
-            AcceptorSessionState::Offered => {}
-        }
-        let profile = match entry.acceptor.verify_proof(proof, guard) {
-            Ok(p) => p,
+            AcceptorSessionState::Offered(keys) => keys.clone(),
+        };
+        let acceptor = PairingAcceptor {
+            identity: identity.clone(),
+            session_id: self.offer.session_id,
+            initiator_device_id: self.initiator,
+            keys,
+        };
+        let bundle = match acceptor.verify_proof(proof, guard) {
+            Ok(bundle) => bundle,
             Err(e) => {
-                entry.state = AcceptorSessionState::Failed;
+                self.state = AcceptorSessionState::Failed;
                 return Err(e);
             }
         };
-        let committed = commit_fn(&entry.acceptor.identity, &profile)?;
-        guard.record_success();
-        let commit = entry.acceptor.build_commit(&committed)?;
-        entry.state = AcceptorSessionState::Committed {
+        let profile = bundle.profile;
+        let previously_active = circle.is_active_member(&profile.device_id);
+        let mut next = circle.clone();
+        let admission = next.add_member(identity, profile.clone())?;
+        let commit = acceptor.build_commit(&next)?;
+        self.state = AcceptorSessionState::Committed {
             proof_digest: digest,
             commit: commit.clone(),
+            admission_epoch: admission.body.epoch,
+            admission_hash: admission
+                .epoch_hash()
+                .map_err(crate::circle::CircleError::from)?,
+            join_tag: bundle.confirms_commit.then(|| joined_tag(&acceptor.keys)),
+            confirmed: previously_active || !bundle.confirms_commit,
+            commit_keys: acceptor.keys,
         };
-        Ok(ProofOutcome {
-            commit,
-            newly_joined: Some(profile),
-        })
+        Ok((commit, Some((next, profile))))
     }
+
+    pub(crate) fn rebind(
+        &mut self,
+        identity: &DeviceIdentity,
+        circle: &CircleManager,
+        epoch: &unisync_protocol::CircleEpoch,
+    ) -> Result<(), PairingError> {
+        if let AcceptorSessionState::Committed {
+            commit,
+            admission_epoch,
+            admission_hash,
+            commit_keys,
+            ..
+        } = &mut self.state
+        {
+            let acceptor = PairingAcceptor {
+                identity: identity.clone(),
+                session_id: self.offer.session_id,
+                initiator_device_id: self.initiator,
+                keys: commit_keys.clone(),
+            };
+            *commit = acceptor.build_commit(circle)?;
+            *admission_epoch = epoch.body.epoch;
+            *admission_hash = epoch
+                .epoch_hash()
+                .map_err(crate::circle::CircleError::from)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_committed(&self) -> bool {
+        matches!(self.state, AcceptorSessionState::Committed { .. })
+    }
+
+    pub(crate) fn awaiting_join(&self) -> bool {
+        matches!(
+            &self.state,
+            AcceptorSessionState::Committed {
+                confirmed: false,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.state, AcceptorSessionState::Failed)
+    }
+
+    pub(crate) fn confirm(&mut self, now: u64, circle: &CircleManager, tag: &[u8; 32]) -> bool {
+        if self.check_live(now, circle).is_err() {
+            return false;
+        }
+        if let AcceptorSessionState::Committed {
+            join_tag,
+            confirmed,
+            ..
+        } = &mut self.state
+        {
+            if join_tag.is_some_and(|expected| bool::from(expected.ct_eq(tag))) {
+                *confirmed = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn joined_tag(keys: &PairingSessionKeys) -> [u8; 32] {
+    hmac_tag(
+        &keys.k_receipt,
+        b"joined-durable-circle",
+        &keys.transcript_hash,
+    )
 }
 
 /// Initiator-side session that survives transport changes: the same `Intent` / `Proof`
@@ -825,6 +885,18 @@ impl PairingInitiatorSession {
         self.offer = Some(offer.clone());
         self.proof = Some(proof.clone());
         Ok(proof)
+    }
+
+    pub(crate) fn joined_message(&self) -> Result<PairingMessage, PairingError> {
+        let keys = self
+            .initiator
+            .keys
+            .as_ref()
+            .ok_or(PairingError::SessionMismatch)?;
+        Ok(PairingMessage::Joined {
+            session_id: self.session_id(),
+            tag: joined_tag(keys),
+        })
     }
 
     pub fn handle_commit(
@@ -964,7 +1036,7 @@ mod tests {
         prof: DeviceProfile,
         circle: CircleManager,
         guard: PairingGuard,
-        table: AcceptorSessionTable,
+        entry: Option<AcceptorSessionEntry>,
         commits_signed: u32,
     }
 
@@ -980,38 +1052,69 @@ mod tests {
                 prof,
                 circle,
                 guard,
-                table: AcceptorSessionTable::new(),
+                entry: None,
                 commits_signed: 0,
             }
         }
 
-        fn intent(&mut self, intent: &PairingIntent, pin: &[u8]) -> Result<PairingOffer, PairingError> {
-            self.table.handle_intent(
-                NOW,
+        fn intent(
+            &mut self,
+            intent: &PairingIntent,
+            pin: &[u8],
+        ) -> Result<PairingOffer, PairingError> {
+            if let Some(entry) = &self.entry {
+                if entry.offer.session_id == intent.session_id {
+                    return entry.offer(NOW, &self.circle, intent);
+                }
+            }
+            let entry = AcceptorSessionEntry::create(
+                self.circle.circle_id(),
+                EXPIRES,
                 &self.id,
                 self.prof.clone(),
                 PairingMode::Pin6,
                 pin,
-                EXPIRES,
                 &mut self.guard,
                 intent,
-            )
+            )?;
+            let offer = entry.offer(NOW, &self.circle, intent)?;
+            self.entry = Some(entry);
+            Ok(offer)
         }
 
-        fn proof(&mut self, proof: &PairingProof, fail_persist: bool) -> Result<ProofOutcome, PairingError> {
-            let circle = &mut self.circle;
-            let signed = &mut self.commits_signed;
-            self.table.handle_proof(proof, &mut self.guard, |identity, joined| {
-                if fail_persist {
-                    return Err(PairingError::Serialization("disk full".into()));
-                }
-                let mut next = circle.clone();
-                next.add_member(identity, joined.clone())?;
-                *circle = next.clone();
-                *signed += 1;
-                Ok(next)
+        fn proof(
+            &mut self,
+            proof: &PairingProof,
+            fail_persist: bool,
+        ) -> Result<ProofOutcome, PairingError> {
+            let mut entry = self.entry.clone().ok_or(PairingError::SessionMismatch)?;
+            let (commit, next) =
+                match entry.proof(NOW, &self.id, &self.circle, proof, &mut self.guard) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        self.entry = Some(entry);
+                        return Err(e);
+                    }
+                };
+            if fail_persist {
+                return Err(PairingError::Serialization("disk full".into()));
+            }
+            self.entry = Some(entry);
+            let newly_joined = next.map(|(circle, profile)| {
+                self.circle = circle;
+                self.commits_signed += 1;
+                profile
+            });
+            Ok(ProofOutcome {
+                commit,
+                newly_joined,
             })
         }
+    }
+
+    struct ProofOutcome {
+        commit: PairingCommit,
+        newly_joined: Option<DeviceProfile>,
     }
 
     #[test]
@@ -1109,9 +1212,7 @@ mod tests {
         ));
         assert_eq!(acc.commits_signed, 0);
 
-        // Expired sessions are pruned after the grace window.
-        acc.table.prune(EXPIRES + PAIRING_REPLAY_GRACE_MS + 1);
-        assert!(!acc.table.knows(&session.session_id()));
+        assert_eq!(acc.entry.as_ref().unwrap().deadline(), EXPIRES);
     }
 
     #[test]

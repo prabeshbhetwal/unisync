@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 use unisync_protocol::{
-    CircleSnapshot, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteType, ReplicaState,
-    SharingScope,
+    CircleId, CircleSnapshot, DeviceId, HlcTimestamp, PairingMessage, PasteMutation, PasteRecord,
+    PasteType, ReplicaState, SharingScope,
 };
 use uuid::Uuid;
 
@@ -62,6 +62,14 @@ pub enum InsertOutcome {
     IgnoredOlderThanExisting,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PairingReceipt {
+    pub(crate) peer: DeviceId,
+    pub(crate) circle: CircleId,
+    pub(crate) expires_at_ms: u64,
+    pub(crate) message: PairingMessage,
+}
+
 /// Thread-safe, SQLCipher-encrypted SQLite storage engine with FTS5 search,
 /// CRDT mutation reconciliation, durable task queue, and automatic retention GC.
 pub struct Storage {
@@ -100,7 +108,7 @@ impl Storage {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 10000;
 
@@ -239,6 +247,28 @@ impl Storage {
                 sequence INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS pairing_acceptor_sessions (
+                session_id BLOB PRIMARY KEY,
+                initiator TEXT NOT NULL,
+                deadline_ms INTEGER NOT NULL,
+                state BLOB NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_pairing_initiator ON pairing_acceptor_sessions (initiator);
+            CREATE INDEX IF NOT EXISTS idx_pairing_deadline ON pairing_acceptor_sessions (deadline_ms);
+
+            CREATE TABLE IF NOT EXISTS circle_admission_recovery (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                circle_id TEXT NOT NULL,
+                sponsor BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pairing_join_receipts (
+                peer TEXT PRIMARY KEY,
+                expires_at_ms INTEGER NOT NULL,
+                receipt BLOB NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS kv_config (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -366,13 +396,22 @@ impl Storage {
 
     /// Persists the verified Signed Device Circle snapshot atomically.
     pub fn save_circle_snapshot(&self, snapshot: &CircleSnapshot) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let tx = conn.unchecked_transaction()?;
+        Self::write_circle_snapshot(&tx, snapshot)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_circle_snapshot(
+        conn: &Connection,
+        snapshot: &CircleSnapshot,
+    ) -> Result<(), StorageError> {
         let mut bytes = Vec::new();
         ciborium::into_writer(snapshot, &mut bytes)
             .map_err(|e| StorageError::Cbor(e.to_string()))?;
-        let mut conn = self.conn.lock().expect("db lock");
-        let tx = conn.transaction()?;
         let circle_id = snapshot.latest_epoch.body.circle_id.to_hex();
-        tx.execute(
+        conn.execute(
             "INSERT INTO circle_state (id, circle_id, epoch, snapshot_cbor)
              VALUES (1, ?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET circle_id = excluded.circle_id, epoch = excluded.epoch, snapshot_cbor = excluded.snapshot_cbor",
@@ -383,11 +422,175 @@ impl Storage {
             ],
         )?;
         // MCP can explicitly queue a share before the native engine creates its first circle.
-        tx.execute(
+        conn.execute(
             "UPDATE replica_state SET circle_id = ?1 WHERE circle_id = '' AND scope > 0",
             [&circle_id],
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn save_acceptor_session(
+        &self,
+        id: &[u8; 16],
+        initiator: &DeviceId,
+        deadline: u64,
+        state: &[u8],
+        circle: Option<&CircleSnapshot>,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.lock().expect("db lock");
+        let tx = tx.unchecked_transaction()?;
+        if let Some(circle) = circle {
+            Self::write_circle_snapshot(&tx, circle)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO pairing_acceptor_sessions VALUES (?1, ?2, ?3, ?4)",
+            params![id.as_slice(), initiator.to_hex(), deadline as i64, state],
+        )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_circle_after_reconciliation(
+        &self,
+        circle: &CircleSnapshot,
+        sessions: &[([u8; 16], u64, Vec<u8>)],
+        sponsor: Option<DeviceId>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let tx = conn.unchecked_transaction()?;
+        Self::write_circle_snapshot(&tx, circle)?;
+        for (id, deadline, state) in sessions {
+            tx.execute(
+                "UPDATE pairing_acceptor_sessions SET deadline_ms = ?1, state = ?2 WHERE session_id = ?3",
+                params![*deadline as i64, state, id.as_slice()],
+            )?;
+        }
+        if let Some(sponsor) = sponsor {
+            tx.execute(
+                "INSERT OR REPLACE INTO circle_admission_recovery VALUES (1, ?1, ?2)",
+                params![
+                    circle.latest_epoch.body.circle_id.to_hex(),
+                    sponsor.0.as_slice()
+                ],
+            )?;
+        } else {
+            tx.execute("DELETE FROM circle_admission_recovery", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn circle_recovery_sponsor(
+        &self,
+        circle: &CircleId,
+    ) -> Result<Option<DeviceId>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn
+            .query_row(
+                "SELECT sponsor FROM circle_admission_recovery WHERE circle_id = ?1",
+                params![circle.to_hex()],
+                |row| row.get::<_, [u8; 16]>(0).map(DeviceId),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn acceptor_sessions_for(
+        &self,
+        initiator: &DeviceId,
+    ) -> Result<Vec<([u8; 16], Vec<u8>)>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT session_id, state FROM pairing_acceptor_sessions WHERE initiator = ?1",
+        )?;
+        let rows = stmt.query_map(params![initiator.to_hex()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub(crate) fn acceptor_session(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn
+            .query_row(
+                "SELECT state FROM pairing_acceptor_sessions WHERE session_id = ?1",
+                params![id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn expired_acceptor_session_ids(
+        &self,
+        now: u64,
+    ) -> Result<Vec<[u8; 16]>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn
+            .prepare("SELECT session_id FROM pairing_acceptor_sessions WHERE deadline_ms <= ?1")?;
+        let rows = stmt.query_map(params![now as i64], |row| row.get(0))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub(crate) fn delete_acceptor_session(
+        &self,
+        id: &[u8; 16],
+        circle: Option<&CircleSnapshot>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let tx = conn.unchecked_transaction()?;
+        if let Some(circle) = circle {
+            Self::write_circle_snapshot(&tx, circle)?;
+        }
+        tx.execute(
+            "DELETE FROM pairing_acceptor_sessions WHERE session_id = ?1",
+            params![id.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_join_with_receipt(
+        &self,
+        circle: &CircleSnapshot,
+        receipt: &PairingReceipt,
+    ) -> Result<(), StorageError> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(receipt, &mut bytes)
+            .map_err(|e| StorageError::Cbor(e.to_string()))?;
+        let conn = self.conn.lock().expect("db lock");
+        let tx = conn.unchecked_transaction()?;
+        Self::write_circle_snapshot(&tx, circle)?;
+        tx.execute("DELETE FROM circle_admission_recovery", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pairing_join_receipts VALUES (?1, ?2, ?3)",
+            params![receipt.peer.to_hex(), receipt.expires_at_ms as i64, bytes],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn join_receipts(&self, now: u64) -> Result<Vec<PairingReceipt>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "DELETE FROM pairing_join_receipts WHERE expires_at_ms <= ?1",
+            params![now as i64],
+        )?;
+        let mut stmt = conn.prepare("SELECT receipt FROM pairing_join_receipts")?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| {
+            ciborium::from_reader(row?.as_slice()).map_err(|e| StorageError::Cbor(e.to_string()))
+        })
+        .collect()
+    }
+
+    pub(crate) fn delete_join_receipt(&self, receipt: &PairingReceipt) -> Result<(), StorageError> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(receipt, &mut bytes)
+            .map_err(|e| StorageError::Cbor(e.to_string()))?;
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "DELETE FROM pairing_join_receipts WHERE peer = ?1 AND receipt = ?2",
+            params![receipt.peer.to_hex(), bytes],
+        )?;
         Ok(())
     }
 

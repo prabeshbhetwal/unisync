@@ -681,6 +681,12 @@ impl CircleManager {
         ops
     }
 
+    pub(crate) fn latest_admission(&self, id: &DeviceId) -> Option<&CircleEpoch> {
+        self.snapshot.epoch_chain.iter().rev().find(|epoch| {
+            matches!(&epoch.body.action, CircleAction::AddMember { member } if member.device_id == *id)
+        })
+    }
+
     /// True when the head explicitly revokes `device_id` (as opposed to merely not listing it,
     /// e.g. because its admission was orphaned by a competing branch).
     pub fn is_revoked(&self, device_id: &DeviceId) -> bool {

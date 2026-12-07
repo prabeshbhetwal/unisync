@@ -822,7 +822,7 @@ impl UniSyncEngine {
             if let Err(error) = engine.reconcile_circle_with_peer(id).await {
                 debug!(peer = %id, %error, "circle reconciliation deferred");
             }
-            if engine.member_profile(id).is_ok() {
+            if engine.local_circle_membership_is_active() && engine.member_profile(id).is_ok() {
                 engine.on_peer_ready(id).await;
             }
         });

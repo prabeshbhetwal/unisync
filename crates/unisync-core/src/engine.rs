@@ -3,7 +3,9 @@ use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArch
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
 use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
 use crate::clock::{now_unix_ms, HlcClock};
-use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault};
+use crate::crypto::{
+    chacha_open, chacha_seal, hkdf_sha256_32, CryptoError, DeviceIdentity, PlatformSecretVault,
+};
 #[cfg(feature = "iroh-transport")]
 use crate::iroh_transport::{write_iroh_message, IrohTransport};
 use crate::network::{
@@ -11,14 +13,16 @@ use crate::network::{
     MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT, UNISYNC_PAIR_ALPN,
 };
 use crate::pairing::{
-    generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
-    PairingInitiatorSession,
+    generate_pin6, generate_qr_secret, AcceptorSessionEntry, PairingError, PairingGuard,
+    PairingInitiatorSession, PAIRING_REPLAY_GRACE_MS,
 };
 use crate::policy::{
     classify_text, evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
 };
 use crate::relay_client::RelayClient;
-use crate::storage::{InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
+use crate::storage::{
+    InsertOutcome, PairingReceipt, SearchFilter, Storage, StorageError, TaskKind,
+};
 use crate::transfer::{
     collect_transfer_entries, compute_speed_and_eta, stream_recv_file, stream_send_file,
     FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream, TransferDirection,
@@ -37,9 +41,9 @@ use tokio::sync::{broadcast, oneshot, Notify, RwLock as AsyncRwLock};
 use tracing::{debug, info, warn};
 use unisync_protocol::{
     validate_relative_path, BlobRef, CircleEpoch, CircleId, CircleKeyGrant, DeviceId,
-    DeviceProfile, EndpointAddr, FileEntry, PairingCancel, PairingMessage, PairingMode,
-    PairingOffer, PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind,
-    QrPairingPayload, SharingScope, TransportTier, WireMessage,
+    DeviceProfile, EndpointAddr, FileEntry, PairingCancel, PairingIntent, PairingMessage,
+    PairingMode, PairingOffer, PairingProof, PasteMutation, PasteRecord, PasteRepresentation,
+    PasteType, PlatformKind, QrPairingPayload, SharingScope, TransportTier, WireMessage,
     DEFAULT_LOCAL_REF_THRESHOLD_BYTES, DEFAULT_WAN_MAX_FILE_BYTES, FILE_CHUNK_SIZE,
     PROTOCOL_VERSION, UNISYNC_ALPN,
 };
@@ -213,6 +217,15 @@ impl Drop for ReconcileInflight<'_> {
     }
 }
 
+struct PairingJoin {
+    circle: CircleManager,
+    peer: DeviceProfile,
+    message: PairingMessage,
+    send: PeerSendStream,
+    recv: PeerRecvStream,
+    _connection: Box<dyn std::any::Any + Send>,
+}
+
 #[derive(Clone)]
 struct ActivePeerLink {
     session: Uuid,
@@ -239,7 +252,7 @@ pub struct UniSyncEngine {
     relay: RwLock<Option<RelayClient>>,
     pairing_guard: Mutex<PairingGuard>,
     pending_pairing: Mutex<Option<PendingAcceptorSecret>>,
-    pairing_sessions: Mutex<AcceptorSessionTable>,
+    pairing_sessions: Mutex<()>,
     reconcile_inflight: Mutex<HashSet<DeviceId>>,
     peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
     connectivity: Connectivity,
@@ -346,7 +359,7 @@ impl UniSyncEngine {
             relay: RwLock::new(relay),
             pairing_guard: Mutex::new(PairingGuard::new()),
             pending_pairing: Mutex::new(None),
-            pairing_sessions: Mutex::new(AcceptorSessionTable::new()),
+            pairing_sessions: Mutex::new(()),
             reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: AsyncRwLock::new(HashMap::new()),
             connectivity: Connectivity::default(),
@@ -358,6 +371,7 @@ impl UniSyncEngine {
             shutdown_tx,
         });
 
+        engine.expire_pairing_sessions(now_unix_ms()).await?;
         engine.start_connectivity();
 
         // Spawn direct QUIC incoming accept loop
@@ -398,6 +412,27 @@ impl UniSyncEngine {
                         }
                         _ = gc_tick.tick() => {
                             let _ = eng.run_gc();
+                        }
+                    }
+                }
+            });
+        }
+
+        {
+            let eng = engine.clone();
+            let mut stop = eng.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = stop.recv() => break,
+                        _ = tick.tick() => {
+                            if let Err(e) = eng.expire_pairing_sessions(now_unix_ms()).await {
+                                warn!("could not expire pairing sessions: {e}");
+                            }
+                            eng.retry_pairing_receipts().await;
+                            eng.retry_orphaned_admission().await;
                         }
                     }
                 }
@@ -602,12 +637,15 @@ impl UniSyncEngine {
         mode: PairingMode,
         ttl_secs: u64,
     ) -> Result<ActivePairingOffer, EngineError> {
+        let _sessions = self.pairing_sessions.lock().expect("pairing sessions lock");
         self.pairing_guard
             .lock()
             .expect("guard lock")
             .issue_new_credential()?;
 
-        let expires_at_ms = now_unix_ms() + ttl_secs * 1000;
+        let expires_at_ms = now_unix_ms()
+            .saturating_add(ttl_secs.saturating_mul(1000))
+            .min(i64::MAX as u64 - PAIRING_REPLAY_GRACE_MS);
         let (secret_bytes, pin6, qr_uri) = match mode {
             PairingMode::Pin6 => {
                 let pin = generate_pin6();
@@ -851,8 +889,8 @@ impl UniSyncEngine {
                 };
                 match tokio::time::timeout(limit, self.attempt_pairing_candidate(&session, cand)).await
                 {
-                    Ok(Ok((joined, peer))) => {
-                        return self.finalize_pairing_join(joined, peer, cand).await;
+                    Ok(Ok(joined)) => {
+                        return self.finalize_pairing_join(joined, cand).await;
                     }
                     Ok(Err(e)) if is_retryable_pairing_error(&e) => {
                         debug!("pairing via {cand:?} failed, trying next route: {e}");
@@ -874,9 +912,9 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         session: &Mutex<PairingInitiatorSession>,
         cand: &PairCandidate,
-    ) -> Result<(CircleManager, DeviceProfile), EngineError> {
+    ) -> Result<PairingJoin, EngineError> {
         // Keep the connection alive for the lifetime of the attempt.
-        let (mut send, mut recv, _conn): (PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>) =
+        let (mut send, mut recv, connection): (PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>) =
             match cand {
                 PairCandidate::Direct(addr) => {
                     let conn = self.quic.connect_for_pairing(*addr).await?;
@@ -929,32 +967,65 @@ impl UniSyncEngine {
             Some(_) => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
             None => return Err(NetworkError::Quic("pairing stream closed before Commit".into()).into()),
         };
-        send.finish().await;
-        let joined = session
-            .lock()
-            .expect("pairing session lock")
-            .handle_commit(&commit)?;
-        Ok(joined)
+        let (joined, peer, joined_message) = {
+            let guard = session.lock().expect("pairing session lock");
+            let (joined, peer) = guard.handle_commit(&commit)?;
+            (joined, peer, guard.joined_message()?)
+        };
+        Ok(PairingJoin {
+            circle: joined,
+            peer,
+            message: joined_message,
+            send,
+            recv,
+            _connection: connection,
+        })
     }
 
-    /// Durably persists the joined circle BEFORE installing it, revokes every live session the
-    /// new circle does not authorize (prior-circle peers), then opens the trusted session.
+    /// Installs the joined circle before acknowledging the commit, then reconnects as a member.
     async fn finalize_pairing_join(
         self: &Arc<Self>,
-        joined: CircleManager,
-        peer_profile: DeviceProfile,
+        join: PairingJoin,
         via: &PairCandidate,
     ) -> Result<DeviceProfile, EngineError> {
+        let PairingJoin {
+            circle: joined,
+            peer: peer_profile,
+            message: joined_message,
+            mut send,
+            mut recv,
+            _connection,
+        } = join;
         let circle_id = joined.circle_id();
         let epoch = joined.current_epoch();
         let member_count = joined.active_members().len();
+        let receipt = PairingReceipt {
+            peer: peer_profile.device_id,
+            circle: circle_id,
+            expires_at_ms: now_unix_ms().saturating_add(PAIRING_REPLAY_GRACE_MS),
+            message: joined_message,
+        };
         {
+            let _sessions = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut guard = self.circle.write().expect("circle lock");
-            self.storage.save_circle_snapshot(joined.snapshot())?;
+            self.storage
+                .save_join_with_receipt(joined.snapshot(), &receipt)?;
             *guard = Some(joined);
+            *self.pending_pairing.lock().expect("pairing lock") = None;
         }
-        // Credentials armed for the previous circle must not admit devices into the new one.
-        *self.pending_pairing.lock().expect("pairing lock") = None;
+        let message = WireMessage::Pairing(receipt.message.clone());
+        // Confirmation is retried on trusted links if this pairing stream closes.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(750), async {
+            send.write_wire(&message).await?;
+            if let Some(WireMessage::Pairing(reply)) = recv.read_wire().await? {
+                if reply == receipt.message {
+                    let _ = self.storage.delete_join_receipt(&receipt);
+                }
+            }
+            Ok::<_, NetworkError>(())
+        })
+        .await;
+        send.finish().await;
         self.enforce_live_membership().await;
 
         let _ = self.events.send(EngineEvent::CircleUpdated {
@@ -1483,6 +1554,18 @@ impl UniSyncEngine {
             info
         };
 
+        self.notify_revocation(target, signed_epoch, circle_id, member_count)
+            .await;
+        Ok(())
+    }
+
+    async fn notify_revocation(
+        self: &Arc<Self>,
+        target: DeviceId,
+        signed_epoch: CircleEpoch,
+        circle_id: CircleId,
+        member_count: usize,
+    ) {
         // Notify the revoked peer of the signed revocation epoch (WITHOUT the new epoch secret!)
         // so it cleanly resets its UI to solo mode, then immediately sever every session the
         // new head no longer authorizes.
@@ -1507,7 +1590,6 @@ impl UniSyncEngine {
             epoch: epoch_num,
             member_count,
         });
-        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -2367,6 +2449,10 @@ impl UniSyncEngine {
         mut send: PeerSendStream,
         mut recv: PeerRecvStream,
     ) {
+        if !self.local_circle_membership_is_active() {
+            send.finish().await;
+            return;
+        }
         let Some(lock) = self.transfers.receive_lock(transfer_id, from_peer) else {
             return;
         };
@@ -2736,13 +2822,288 @@ impl UniSyncEngine {
             .await;
     }
 
-    /// Acceptor side of SPAKE2 pairing, identical for direct QUIC and iroh.
-    ///
-    /// Replay safety: a byte-identical Intent for a known `session_id` is answered from the
-    /// session cache (even after the PIN/QR was consumed or cleared) without touching the guard;
-    /// a byte-identical Proof after commit re-sends the cached Commit without signing another
-    /// epoch. Any other session needs the armed credential and consumes its single attempt.
-    /// Atomicity: the new epoch is durably persisted BEFORE the Commit is sent.
+    fn decode_pairing_entry(
+        &self,
+        id: &[u8; 16],
+        bytes: &[u8],
+    ) -> Result<AcceptorSessionEntry, EngineError> {
+        let key = hkdf_sha256_32(
+            id,
+            self.identity.db_master_key(),
+            b"unisync-pairing-journal-v1",
+        )?;
+        let plaintext = zeroize::Zeroizing::new(chacha_open(&key, id, bytes)?);
+        ciborium::from_reader(plaintext.as_slice())
+            .map_err(|e| StorageError::Cbor(e.to_string()).into())
+    }
+
+    fn persist_pairing_entry(
+        &self,
+        id: &[u8; 16],
+        entry: &AcceptorSessionEntry,
+        next: Option<&CircleManager>,
+    ) -> Result<(), EngineError> {
+        let sealed = self.seal_pairing_entry(id, entry)?;
+        self.storage.save_acceptor_session(
+            id,
+            &entry.initiator,
+            entry.deadline(),
+            &sealed,
+            next.map(CircleManager::snapshot),
+        )?;
+        Ok(())
+    }
+
+    fn seal_pairing_entry(
+        &self,
+        id: &[u8; 16],
+        entry: &AcceptorSessionEntry,
+    ) -> Result<Vec<u8>, EngineError> {
+        let key = hkdf_sha256_32(
+            id,
+            self.identity.db_master_key(),
+            b"unisync-pairing-journal-v1",
+        )?;
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        ciborium::into_writer(entry, &mut *bytes).map_err(|e| StorageError::Cbor(e.to_string()))?;
+        Ok(chacha_seal(&key, id, bytes.as_slice())?)
+    }
+
+    fn pairing_offer(&self, intent: &PairingIntent) -> Result<PairingOffer, EngineError> {
+        let _sessions = self.pairing_sessions.lock().expect("pairing sessions lock");
+        let circle = self.circle.read().expect("circle lock");
+        let circle = circle
+            .as_ref()
+            .ok_or_else(|| EngineError::State("missing local circle".into()))?;
+        let now = now_unix_ms();
+        if let Some(bytes) = self.storage.acceptor_session(&intent.session_id)? {
+            return Ok(self
+                .decode_pairing_entry(&intent.session_id, &bytes)?
+                .offer(now, circle, intent)?);
+        }
+        let mut pending = self.pending_pairing.lock().expect("pairing lock");
+        let secret = pending
+            .as_ref()
+            .filter(|p| now < p.expires_at_ms)
+            .ok_or(PairingError::CredentialConsumed)?;
+        let mut guard = self.pairing_guard.lock().expect("guard lock");
+        let entry = AcceptorSessionEntry::create(
+            circle.circle_id(),
+            secret.expires_at_ms,
+            &self.identity,
+            self.local_profile(),
+            secret.mode,
+            &secret.secret_bytes,
+            &mut guard,
+            intent,
+        )?;
+        let offer = entry.offer(now, circle, intent)?;
+        self.persist_pairing_entry(&intent.session_id, &entry, None)?;
+        *pending = None;
+        Ok(offer)
+    }
+
+    fn pairing_commit(
+        &self,
+        proof: &PairingProof,
+    ) -> Result<
+        (
+            unisync_protocol::PairingCommit,
+            Option<(CircleEpoch, DeviceProfile, usize)>,
+        ),
+        EngineError,
+    > {
+        let _sessions = self.pairing_sessions.lock().expect("pairing sessions lock");
+        let bytes = self
+            .storage
+            .acceptor_session(&proof.session_id)?
+            .ok_or(PairingError::SessionMismatch)?;
+        let mut entry = self.decode_pairing_entry(&proof.session_id, &bytes)?;
+        let mut guard = self.circle.write().expect("circle lock");
+        let circle = guard
+            .as_ref()
+            .ok_or_else(|| EngineError::State("missing local circle".into()))?;
+        let mut credential = self.pairing_guard.lock().expect("guard lock");
+        let (commit, next) = match entry.proof(
+            now_unix_ms(),
+            &self.identity,
+            circle,
+            proof,
+            &mut credential,
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if entry.failed() {
+                    self.persist_pairing_entry(&proof.session_id, &entry, None)?;
+                }
+                return Err(e.into());
+            }
+        };
+        let info = if let Some((next, peer)) = next {
+            // A second credential must not replace an admission that still awaits confirmation.
+            if self
+                .admission_sessions(circle, &peer.device_id)?
+                .iter()
+                .any(|(_, entry)| entry.awaiting_join())
+            {
+                return Err(PairingError::CredentialConsumed.into());
+            }
+            let info = (
+                next.snapshot().latest_epoch.clone(),
+                peer,
+                next.active_members().len(),
+            );
+            self.persist_pairing_entry(&proof.session_id, &entry, Some(&next))?;
+            *guard = Some(next);
+            credential.record_success();
+            Some(info)
+        } else {
+            None
+        };
+        Ok((commit, info))
+    }
+
+    fn admission_sessions(
+        &self,
+        circle: &CircleManager,
+        target: &DeviceId,
+    ) -> Result<Vec<([u8; 16], AcceptorSessionEntry)>, EngineError> {
+        let mut sessions = Vec::new();
+        for (id, bytes) in self.storage.acceptor_sessions_for(target)? {
+            let entry = self.decode_pairing_entry(&id, &bytes)?;
+            if entry.is_committed() && entry.is_current(circle) {
+                sessions.push((id, entry));
+            }
+        }
+        Ok(sessions)
+    }
+
+    fn confirm_pairing_join(
+        &self,
+        session_id: &[u8; 16],
+        tag: &[u8; 32],
+    ) -> Result<bool, EngineError> {
+        let _sessions = self.pairing_sessions.lock().expect("pairing sessions lock");
+        let Some(bytes) = self.storage.acceptor_session(session_id)? else {
+            return Ok(false);
+        };
+        let mut entry = self.decode_pairing_entry(session_id, &bytes)?;
+        let circle = self.circle.read().expect("circle lock");
+        let Some(circle) = circle.as_ref() else {
+            return Ok(false);
+        };
+        if !entry.confirm(now_unix_ms(), circle, tag) {
+            return Ok(false);
+        }
+        self.persist_pairing_entry(session_id, &entry, None)?;
+        Ok(true)
+    }
+
+    async fn expire_pairing_sessions(self: &Arc<Self>, now: u64) -> Result<(), EngineError> {
+        for id in self.storage.expired_acceptor_session_ids(now)? {
+            let revoked = {
+                let _sessions = self.pairing_sessions.lock().expect("pairing sessions lock");
+                let Some(bytes) = self.storage.acceptor_session(&id)? else {
+                    continue;
+                };
+                let entry = self.decode_pairing_entry(&id, &bytes)?;
+                if entry.deadline() > now {
+                    continue;
+                }
+                let mut guard = self.circle.write().expect("circle lock");
+                let circle = guard
+                    .as_ref()
+                    .ok_or_else(|| EngineError::State("missing local circle".into()))?;
+                if entry.awaiting_join()
+                    && entry.is_current(circle)
+                    && circle.is_active_member(&self.device_id())
+                {
+                    let mut next = circle.clone();
+                    let (epoch, _) = next.revoke_member(
+                        &self.identity,
+                        entry.initiator,
+                        "pairing confirmation expired",
+                    )?;
+                    self.storage
+                        .delete_acceptor_session(&id, Some(next.snapshot()))?;
+                    let info = (
+                        entry.initiator,
+                        epoch,
+                        next.circle_id(),
+                        next.active_members().len(),
+                    );
+                    *guard = Some(next);
+                    Some(info)
+                } else {
+                    self.storage.delete_acceptor_session(&id, None)?;
+                    None
+                }
+            };
+            if let Some((target, epoch, circle_id, member_count)) = revoked {
+                self.notify_revocation(target, epoch, circle_id, member_count)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn retry_orphaned_admission(self: &Arc<Self>) {
+        let Ok((circle_id, _)) = self.circle_id_and_epoch() else {
+            return;
+        };
+        if let Ok(Some(sponsor)) = self.storage.circle_recovery_sponsor(&circle_id) {
+            self.retry_circle_peer(sponsor).await;
+        }
+    }
+
+    fn spawn_circle_peer_retry(self: &Arc<Self>, peer: DeviceId) {
+        let engine = self.clone();
+        let retry: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            engine.retry_circle_peer(peer).await;
+        });
+        tokio::spawn(retry);
+    }
+
+    async fn retry_circle_peer(self: &Arc<Self>, peer: DeviceId) {
+        if !self.peer_links.read().await.contains_key(&peer) {
+            let _ = self.ensure_connected(peer).await;
+        }
+        if self.peer_links.read().await.contains_key(&peer) {
+            let _ = self.reconcile_circle_with_peer(peer).await;
+        }
+    }
+
+    async fn retry_pairing_receipts(&self) {
+        let Ok(receipts) = self.storage.join_receipts(now_unix_ms()) else {
+            return;
+        };
+        for receipt in receipts {
+            if !self
+                .circle_id_and_epoch()
+                .is_ok_and(|(id, _)| id == receipt.circle)
+            {
+                continue;
+            }
+            let Some(link) = self.peer_links.read().await.get(&receipt.peer).cloned() else {
+                continue;
+            };
+            let message = WireMessage::Pairing(receipt.message.clone());
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let (mut send, mut recv) = self.open_bi_on_link(&link).await?;
+                send.write_wire(&message).await?;
+                send.finish().await;
+                recv.read_wire().await
+            })
+            .await;
+            if let Ok(Ok(Some(WireMessage::Pairing(reply)))) = result {
+                if reply == receipt.message {
+                    let _ = self.storage.delete_join_receipt(&receipt);
+                }
+            }
+        }
+    }
+
+    /// Acceptor side of SPAKE2 pairing, shared by direct QUIC and iroh.
     async fn serve_pairing_stream(
         self: &Arc<Self>,
         mut send: PeerSendStream,
@@ -2753,47 +3114,10 @@ impl UniSyncEngine {
             return;
         };
         let session_id = intent.session_id;
-
-        let offer_res: Result<PairingOffer, String> = {
-            let now = now_unix_ms();
-            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
-            match table.lookup_intent(now, &intent) {
-                Some(replayed) => replayed.map_err(|e| e.to_string()),
-                None => {
-                    let pending = self
-                        .pending_pairing
-                        .lock()
-                        .expect("pairing lock")
-                        .as_ref()
-                        .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
-                    match pending {
-                        None => Err("pairing not active on acceptor".to_string()),
-                        Some((_, _, expires_at_ms)) if now > expires_at_ms => {
-                            Err("pairing code expired".to_string())
-                        }
-                        Some((mode, secret, expires_at_ms)) => {
-                            let mut guard = self.pairing_guard.lock().expect("guard lock");
-                            table
-                                .handle_intent(
-                                    now,
-                                    &self.identity,
-                                    self.local_profile(),
-                                    mode,
-                                    &secret,
-                                    expires_at_ms,
-                                    &mut guard,
-                                    &intent,
-                                )
-                                .map_err(|e| e.to_string())
-                        }
-                    }
-                }
-            }
-        };
-        let offer = match offer_res {
-            Ok(o) => o,
-            Err(reason) => {
-                send_pairing_cancel(&mut send, session_id, reason).await;
+        let offer = match self.pairing_offer(&intent) {
+            Ok(offer) => offer,
+            Err(e) => {
+                send_pairing_cancel(&mut send, session_id, e.to_string()).await;
                 return;
             }
         };
@@ -2804,76 +3128,60 @@ impl UniSyncEngine {
         {
             return;
         }
-
         let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) = recv.read_wire().await
         else {
             return;
         };
-
-        let outcome = {
-            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
-            let mut pguard = self.pairing_guard.lock().expect("guard lock");
-            let mut circle_guard = self.circle.write().expect("circle lock");
-            let res = table.handle_proof(&proof, &mut pguard, |identity, profile| {
-                let current = circle_guard
-                    .as_ref()
-                    .ok_or_else(|| PairingError::Spake2("missing local circle".into()))?;
-                let mut next = current.clone();
-                next.add_member(identity, profile.clone())?;
-                self.storage
-                    .save_circle_snapshot(next.snapshot())
-                    .map_err(|e| {
-                        PairingError::Serialization(format!(
-                            "failed to persist circle before commit: {e}"
-                        ))
-                    })?;
-                *circle_guard = Some(next.clone());
-                Ok(next)
-            });
-            res.map(|o| {
-                let info = circle_guard.as_ref().map(|c| {
-                    (
-                        c.snapshot().latest_epoch.clone(),
-                        c.circle_id(),
-                        c.current_epoch(),
-                        c.active_members().len(),
-                    )
-                });
-                (o, info)
-            })
-        };
-
-        match outcome {
-            Ok((o, info)) => {
-                if o.newly_joined.is_some() {
-                    *self.pending_pairing.lock().expect("pairing lock") = None;
-                }
-                let _ = send
-                    .write_wire(&WireMessage::Pairing(PairingMessage::Commit(o.commit)))
-                    .await;
-                finish_and_drain(&mut send, std::time::Duration::from_secs(3)).await;
-
-                if let (Some(joined_profile), Some((new_epoch, circle_id, epoch_num, member_count))) =
-                    (o.newly_joined, info)
-                {
-                    // Propagate the newly signed epoch to all OTHER already-connected circle devices!
-                    self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
-                        .await;
-                    let _ = self.events.send(EngineEvent::CircleUpdated {
-                        circle_id,
-                        epoch: epoch_num,
-                        member_count,
-                    });
-                    let _ = self.events.send(EngineEvent::PairingCompleted {
-                        peer: joined_profile,
-                        circle_id,
-                        epoch: epoch_num,
-                    });
-                }
-            }
+        if proof.session_id != session_id {
+            return;
+        }
+        let (commit, info) = match self.pairing_commit(&proof) {
+            Ok(outcome) => outcome,
             Err(e) => {
                 send_pairing_cancel(&mut send, session_id, e.to_string()).await;
+                return;
             }
+        };
+        if send
+            .write_wire(&WireMessage::Pairing(PairingMessage::Commit(commit)))
+            .await
+            .is_ok()
+        {
+            let receipt =
+                tokio::time::timeout(std::time::Duration::from_secs(2), recv.read_wire()).await;
+            if let Ok(Ok(Some(WireMessage::Pairing(
+                joined @ PairingMessage::Joined {
+                    session_id: receipt_id,
+                    tag,
+                },
+            )))) = receipt
+            {
+                if receipt_id == session_id
+                    && self
+                        .confirm_pairing_join(&session_id, &tag)
+                        .unwrap_or(false)
+                {
+                    let _ = send.write_wire(&WireMessage::Pairing(joined)).await;
+                }
+            }
+        }
+        finish_and_drain(&mut send, std::time::Duration::from_secs(3)).await;
+
+        if let Some((epoch, peer, member_count)) = info {
+            let circle_id = epoch.body.circle_id;
+            let epoch_num = epoch.body.epoch;
+            self.broadcast_wire_message(&WireMessage::CircleUpdate(epoch), false)
+                .await;
+            let _ = self.events.send(EngineEvent::CircleUpdated {
+                circle_id,
+                epoch: epoch_num,
+                member_count,
+            });
+            let _ = self.events.send(EngineEvent::PairingCompleted {
+                peer,
+                circle_id,
+                epoch: epoch_num,
+            });
         }
     }
 
@@ -2937,6 +3245,14 @@ impl UniSyncEngine {
             .await;
     }
 
+    fn local_circle_membership_is_active(&self) -> bool {
+        self.circle
+            .read()
+            .expect("circle lock")
+            .as_ref()
+            .is_some_and(|circle| circle.is_active_member(&self.device_id()))
+    }
+
     async fn handle_trusted_message(
         self: &Arc<Self>,
         from_peer: DeviceId,
@@ -2945,7 +3261,23 @@ impl UniSyncEngine {
         if self.member_profile(from_peer).is_err() {
             return None;
         }
+        // An orphaned device may exchange signed recovery state while its admission is
+        // absent. Application traffic resumes only once it is a member of the verified head.
+        if !matches!(
+            &msg,
+            WireMessage::CircleSyncRequest { .. }
+                | WireMessage::CircleSyncResponse { .. }
+                | WireMessage::CircleUpdate(_)
+        ) && !self.local_circle_membership_is_active()
+        {
+            return None;
+        }
         match msg {
+            WireMessage::Pairing(joined @ PairingMessage::Joined { session_id, tag }) => self
+                .confirm_pairing_join(&session_id, &tag)
+                .ok()
+                .filter(|confirmed| *confirmed)
+                .map(|_| WireMessage::Pairing(joined)),
             WireMessage::Hello { .. } | WireMessage::Heartbeat { .. } => None,
             WireMessage::ReplicaHello => self.replica_peer(from_peer).map(|_| WireMessage::ReplicaHello),
             WireMessage::ReplicaPush { state, live } => {
@@ -3414,6 +3746,7 @@ impl UniSyncEngine {
     ) -> Result<CircleReconcileOutcome, EngineError> {
         let self_id = self.device_id();
         let (merge, replayed, self_revoked, changed, peer_push, info) = {
+            let _sessions = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut guard = self.circle.write().expect("circle lock");
             let current = guard
                 .as_ref()
@@ -3426,9 +3759,11 @@ impl UniSyncEngine {
             // Key grants are judged against the merged chain (hash-bound to its rotation epoch).
             let key_res = key_grant
                 .as_ref()
+                .filter(|_| next.is_active_member(&self_id))
                 .map(|g| next.apply_key_grant(g, from_peer));
 
             let mut replayed: Vec<(CircleEpoch, bool)> = Vec::new();
+            let mut rebound_sessions = Vec::new();
             if let ChainMerge::SwitchedFork { orphaned, .. } = &merge {
                 if next.is_active_member(&self_id) {
                     for op in next.replay_plan(orphaned, self_id) {
@@ -3440,17 +3775,53 @@ impl UniSyncEngine {
                                 }
                             }
                             ReplayOp::Add(member) => {
+                                let sessions =
+                                    self.admission_sessions(current, &member.device_id)?;
+                                let target = member.device_id;
                                 let ep = next.add_member(&self.identity, member)?;
-                                replayed.push((ep, false));
+                                let expired = sessions.iter().any(|(_, entry)| {
+                                    entry.awaiting_join() && entry.deadline() <= now_unix_ms()
+                                });
+                                if expired {
+                                    // The old admission already exposed the prior key. A signed
+                                    // revocation on the winning branch also tells the joiner to reset.
+                                    let (revoke, _) = next.revoke_member(
+                                        &self.identity,
+                                        target,
+                                        "pairing confirmation expired",
+                                    )?;
+                                    replayed.push((ep, false));
+                                    replayed.push((revoke, true));
+                                } else {
+                                    for (id, mut entry) in sessions {
+                                        entry.rebind(&self.identity, &next, &ep)?;
+                                        rebound_sessions.push((
+                                            id,
+                                            entry.deadline(),
+                                            self.seal_pairing_entry(&id, &entry)?,
+                                        ));
+                                    }
+                                    replayed.push((ep, false));
+                                }
                             }
                         }
                     }
                 }
             }
 
-            let self_revoked = next.is_revoked(&self_id) && !next.is_active_member(&self_id);
+            let mut sponsor = if next.is_active_member(&self_id) {
+                None
+            } else if let Some(admission) = current.latest_admission(&self_id) {
+                Some(admission.body.author_device_id)
+            } else {
+                self.storage.circle_recovery_sponsor(&circle_id)?
+            };
+            let self_revoked = !next.is_active_member(&self_id)
+                && (next.is_revoked(&self_id)
+                    || sponsor.is_some_and(|author| next.is_revoked(&author)));
             if self_revoked {
                 next = CircleManager::create(&self.identity, self.local_profile())?;
+                sponsor = None;
             }
             let changed = merge.changed_local()
                 || matches!(key_res, Some(KeyApply::Installed))
@@ -3468,7 +3839,11 @@ impl UniSyncEngine {
             };
             if changed {
                 // Atomic persistence: nothing is installed (or acknowledged) unless durable.
-                self.storage.save_circle_snapshot(next.snapshot())?;
+                self.storage.save_circle_after_reconciliation(
+                    next.snapshot(),
+                    &rebound_sessions,
+                    sponsor,
+                )?;
             }
             let info = (
                 next.circle_id(),
@@ -3513,6 +3888,17 @@ impl UniSyncEngine {
                 epoch,
                 member_count,
             });
+        }
+        for (ep, _) in &replayed {
+            if let unisync_protocol::CircleAction::AddMember { member } = &ep.body.action {
+                if self
+                    .active_members()
+                    .iter()
+                    .any(|active| active.device_id == member.device_id)
+                {
+                    self.spawn_circle_peer_retry(member.device_id);
+                }
+            }
         }
         // 5. Delivery recovery: still missing the current key -> ask this peer explicitly.
         if request_missing_key && key_status == KeyStatus::Stale && !self_revoked {
@@ -4134,5 +4520,291 @@ mod transfer_recovery_tests {
             .pull_remote_blob(record.id, hash, u64::MAX, None)
             .await
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod pairing_recovery_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    async fn start(path: &Path, name: &str) -> Arc<UniSyncEngine> {
+        let mut config =
+            EngineConfig::default_for(path.to_owned(), name.into(), PlatformKind::Linux);
+        config.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        config.enable_mdns = false;
+        config.enable_iroh = false;
+        UniSyncEngine::start(config).await.unwrap()
+    }
+
+    fn pin(acceptor: &UniSyncEngine) -> String {
+        acceptor
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap()
+    }
+
+    fn session(joiner: &UniSyncEngine, pin: &str) -> PairingInitiatorSession {
+        PairingInitiatorSession::start(
+            joiner.identity.clone(),
+            joiner.local_profile(),
+            PairingMode::Pin6,
+            pin.as_bytes(),
+        )
+    }
+
+    #[tokio::test]
+    async fn pairing_offer_and_commit_survive_acceptor_restarts() {
+        let acceptor_dir = tempdir().unwrap();
+        let joiner_dir = tempdir().unwrap();
+        let acceptor = start(acceptor_dir.path(), "acceptor").await;
+        let joiner = start(joiner_dir.path(), "joiner").await;
+        let pin = pin(&acceptor);
+        let mut attempt = session(&joiner, &pin);
+        let offer = acceptor.pairing_offer(attempt.intent()).unwrap();
+        let id = acceptor.device_id();
+
+        acceptor.shutdown();
+        let acceptor = start(acceptor_dir.path(), "acceptor").await;
+        assert_eq!(acceptor.device_id(), id);
+        assert_eq!(acceptor.pairing_offer(attempt.intent()).unwrap(), offer);
+        assert!(acceptor
+            .pairing_offer(session(&joiner, &pin).intent())
+            .is_err());
+        let proof = attempt.handle_offer(&offer).unwrap();
+        let (commit, _) = acceptor.pairing_commit(&proof).unwrap();
+
+        acceptor.shutdown();
+        let acceptor = start(acceptor_dir.path(), "acceptor").await;
+        assert_eq!(acceptor.pairing_offer(attempt.intent()).unwrap(), offer);
+        let (replayed, info) = acceptor.pairing_commit(&proof).unwrap();
+        assert_eq!(replayed, commit);
+        assert!(info.is_none());
+        assert_eq!(acceptor.circle_id_and_epoch().unwrap().1, 1);
+        let (joined, _) = attempt.handle_commit(&commit).unwrap();
+
+        let PairingMessage::Joined { session_id, tag } = attempt.joined_message().unwrap() else {
+            unreachable!();
+        };
+        assert!(!acceptor
+            .confirm_pairing_join(&session_id, &[0; 32])
+            .unwrap());
+        joiner
+            .storage
+            .save_circle_snapshot(joined.snapshot())
+            .unwrap();
+        assert!(acceptor.confirm_pairing_join(&session_id, &tag).unwrap());
+        assert!(
+            acceptor.confirm_pairing_join(&session_id, &tag).unwrap(),
+            "lost receipt reply"
+        );
+        acceptor
+            .expire_pairing_sessions(now_unix_ms() + 241_000)
+            .await
+            .unwrap();
+        assert_eq!(acceptor.circle_id_and_epoch().unwrap().1, 1);
+        assert!(acceptor.pairing_commit(&proof).is_err());
+        acceptor.shutdown();
+        joiner.shutdown();
+    }
+
+    #[tokio::test]
+    async fn unclaimed_commit_expires_after_restart_and_rotates_the_key() {
+        let acceptor_dir = tempdir().unwrap();
+        let joiner_dir = tempdir().unwrap();
+        let acceptor = start(acceptor_dir.path(), "acceptor").await;
+        let joiner = start(joiner_dir.path(), "joiner").await;
+        let mut attempt = session(&joiner, &pin(&acceptor));
+        let offer = acceptor.pairing_offer(attempt.intent()).unwrap();
+        let proof = attempt.handle_offer(&offer).unwrap();
+        acceptor.pairing_commit(&proof).unwrap();
+        let key = acceptor.circle_snapshot().unwrap().circle_secret_epoch_key;
+
+        acceptor.shutdown();
+        let acceptor = start(acceptor_dir.path(), "acceptor").await;
+        let after_deadline = now_unix_ms() + 241_000;
+        acceptor
+            .expire_pairing_sessions(after_deadline)
+            .await
+            .unwrap();
+        let snapshot = acceptor.storage.load_circle_snapshot().unwrap().unwrap();
+        assert!(snapshot
+            .latest_epoch
+            .body
+            .revoked_ids
+            .contains(&joiner.device_id()));
+        assert_ne!(snapshot.circle_secret_epoch_key, key);
+        assert!(acceptor.pairing_commit(&proof).is_err());
+        acceptor
+            .expire_pairing_sessions(after_deadline)
+            .await
+            .unwrap();
+        assert_eq!(acceptor.circle_id_and_epoch().unwrap().1, 2);
+        acceptor.shutdown();
+        joiner.shutdown();
+    }
+
+    #[tokio::test]
+    async fn replayed_admission_keeps_its_confirmation_deadline() {
+        let sponsor_dir = tempdir().unwrap();
+        let joiner_dir = tempdir().unwrap();
+        let founder = DeviceIdentity::generate();
+        let sponsor = start(sponsor_dir.path(), "sponsor").await;
+        let joiner = start(joiner_dir.path(), "joiner").await;
+        let founder_profile = build_local_profile(
+            &founder,
+            &sponsor.config.read().unwrap(),
+            sponsor.local_quic_addr(),
+            None,
+        );
+        let mut winning = CircleManager::create(&founder, founder_profile).unwrap();
+        winning
+            .add_member(&founder, sponsor.local_profile())
+            .unwrap();
+        sponsor
+            .storage
+            .save_circle_snapshot(winning.snapshot())
+            .unwrap();
+        *sponsor.circle.write().unwrap() = Some(winning.clone());
+
+        let mut attempt = session(&joiner, &pin(&sponsor));
+        let proof = attempt
+            .handle_offer(&sponsor.pairing_offer(attempt.intent()).unwrap())
+            .unwrap();
+        let (first_commit, _) = sponsor.pairing_commit(&proof).unwrap();
+
+        let alternative = DeviceIdentity::generate();
+        let alternate_profile = build_local_profile(
+            &alternative,
+            &sponsor.config.read().unwrap(),
+            sponsor.local_quic_addr(),
+            None,
+        );
+        winning.add_member(&founder, alternate_profile).unwrap();
+        sponsor
+            .apply_circle_sync(
+                founder.device_id(),
+                winning.circle_id(),
+                true,
+                winning.snapshot().epoch_chain.clone(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+        sponsor.shutdown();
+        let sponsor = start(sponsor_dir.path(), "sponsor").await;
+        let (replayed, info) = sponsor.pairing_commit(&proof).unwrap();
+        assert!(info.is_none());
+        assert_ne!(replayed, first_commit);
+        assert_eq!(
+            attempt.handle_commit(&replayed).unwrap().0.current_epoch(),
+            3
+        );
+        sponsor
+            .expire_pairing_sessions(now_unix_ms() + 241_000)
+            .await
+            .unwrap();
+        assert!(sponsor
+            .circle_snapshot()
+            .unwrap()
+            .latest_epoch
+            .body
+            .revoked_ids
+            .contains(&joiner.device_id()));
+        assert_eq!(sponsor.circle_id_and_epoch().unwrap().1, 4);
+        sponsor.shutdown();
+        joiner.shutdown();
+    }
+
+    #[tokio::test]
+    async fn orphan_recovers_after_restart_when_sponsor_replays_admission() {
+        let sponsor_dir = tempdir().unwrap();
+        let joiner_dir = tempdir().unwrap();
+        let founder = DeviceIdentity::generate();
+        let sponsor = start(sponsor_dir.path(), "sponsor").await;
+        let joiner = start(joiner_dir.path(), "joiner").await;
+        let founder_profile = build_local_profile(
+            &founder,
+            &sponsor.config.read().unwrap(),
+            sponsor.local_quic_addr(),
+            None,
+        );
+        let mut base = CircleManager::create(&founder, founder_profile).unwrap();
+        base.add_member(&founder, sponsor.local_profile()).unwrap();
+        sponsor
+            .storage
+            .save_circle_snapshot(base.snapshot())
+            .unwrap();
+        *sponsor.circle.write().unwrap() = Some(base.clone());
+
+        joiner
+            .pair_with_pin(sponsor.local_quic_addr(), &pin(&sponsor))
+            .await
+            .unwrap();
+        let sponsor_id = sponsor.device_id();
+        let joiner_id = joiner.device_id();
+        let circle_id = base.circle_id();
+        let alternative = DeviceIdentity::generate();
+        let alternate_profile = build_local_profile(
+            &alternative,
+            &sponsor.config.read().unwrap(),
+            sponsor.local_quic_addr(),
+            None,
+        );
+        base.add_member(&founder, alternate_profile).unwrap();
+        let winning = base.snapshot().epoch_chain.clone();
+
+        joiner
+            .apply_circle_sync(
+                founder.device_id(),
+                circle_id,
+                true,
+                winning.clone(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            joiner.storage.circle_recovery_sponsor(&circle_id).unwrap(),
+            Some(sponsor_id)
+        );
+        assert!(!joiner
+            .active_members()
+            .iter()
+            .any(|m| m.device_id == joiner_id));
+
+        joiner.shutdown();
+        let joiner = start(joiner_dir.path(), "joiner").await;
+        sponsor
+            .apply_circle_sync(founder.device_id(), circle_id, true, winning, None, false)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if joiner
+                    .active_members()
+                    .iter()
+                    .any(|m| m.device_id == joiner_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(joiner.circle_id_and_epoch().unwrap().1, 3);
+        assert!(joiner
+            .storage
+            .circle_recovery_sponsor(&circle_id)
+            .unwrap()
+            .is_none());
+        sponsor.shutdown();
+        joiner.shutdown();
     }
 }
