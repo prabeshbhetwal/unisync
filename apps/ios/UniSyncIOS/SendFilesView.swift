@@ -11,8 +11,10 @@ struct SendFilesView: View {
         store.circle.peers
     }
 
-    private var selectedNeedsReconnect: Bool {
-        recipients.first { $0.deviceId == selectedPeerId }?.online == false
+    private var selectedRecipient: CirclePeer? {
+        recipients.first { $0.deviceId == selectedPeerId }
+            ?? recipients.first { $0.online }
+            ?? recipients.first
     }
 
     var body: some View {
@@ -27,7 +29,7 @@ struct SendFilesView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         Picker("Recipient", selection: Binding(
-                            get: { selectedPeerId ?? recipients.first { $0.online }?.deviceId ?? recipients.first?.deviceId ?? "" },
+                            get: { selectedRecipient?.deviceId ?? "" },
                             set: { selectedPeerId = $0 }
                         )) {
                             ForEach(recipients) { peer in
@@ -43,7 +45,7 @@ struct SendFilesView: View {
                         Button {
                             pickingFiles = true
                         } label: {
-                            Label(selectedNeedsReconnect ? "Reconnect and send" : "Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
+                            Label(selectedRecipient?.online == false ? "Reconnect and send" : "Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
                         }
                         .disabled(!store.nativeReady)
                     }
@@ -97,7 +99,7 @@ struct SendFilesView: View {
                 allowsMultipleSelection: true
             ) { result in
                 if case .success(let urls) = result,
-                   let peerId = selectedPeerId ?? onlinePeers.first?.deviceId {
+                   let peerId = selectedRecipient?.deviceId {
                     store.sendFiles(toPeerId: peerId, urls: urls, note: note.isEmpty ? nil : note)
                     note = ""
                 }
