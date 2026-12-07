@@ -66,6 +66,9 @@ pub struct EncryptedInitiatorBundle {
     pub profile: DeviceProfile,
     /// Ed25519 signature over `b"unisync-pair-initiator-v1" || transcript_hash`.
     pub identity_signature: Vec<u8>,
+    /// The initiator will acknowledge after persisting the joined circle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirms_commit: bool,
 }
 
 /// Encrypted commit payload (Acceptor -> Initiator) delivering the newly signed circle epoch + epoch key.
@@ -129,4 +132,9 @@ pub enum PairingMessage {
     Proof(PairingProof),
     Commit(PairingCommit),
     Cancel(PairingCancel),
+    /// Authenticated confirmation that the initiator persisted the commit.
+    Joined {
+        session_id: [u8; 16],
+        tag: [u8; 32],
+    },
 }
