@@ -1,4 +1,4 @@
-use crate::circle::{CircleEpoch, DeviceProfile};
+use crate::circle::{CircleEpoch, CircleKeyGrant, DeviceProfile};
 use crate::pairing::PairingMessage;
 use crate::types::{
     CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, TransferFileEntry,
@@ -142,6 +142,32 @@ pub enum WireMessage {
         transfer_id: Uuid,
         reason: Option<String>,
     },
+    // ---------------------------------------------------------------------------------
+    // v0.2.1+ circle reconciliation (appended; never reorder variants above this line).
+    // ---------------------------------------------------------------------------------
+    /// Authenticated circle catch-up request sent on its own bidirectional stream right after
+    /// a trusted session becomes ready (or when a gap / competing head is detected).
+    CircleSyncRequest {
+        circle_id: CircleId,
+        /// Requester's head epoch number.
+        head_epoch: u64,
+        /// `epoch_hash()` of the requester's head epoch.
+        head_hash: [u8; 32],
+        /// Rotation-epoch hash the requester's current key is bound to (`None` = legacy key).
+        key_epoch_hash: Option<[u8; 32]>,
+    },
+    /// Reply to `CircleSyncRequest` (also pushed unsolicited to a peer on a losing branch).
+    CircleSyncResponse {
+        circle_id: CircleId,
+        /// `true` when `epochs` is the full chain from epoch 0 (requester head not on our
+        /// chain), `false` when it is the suffix after the requester's head.
+        full_chain: bool,
+        epochs: Vec<CircleEpoch>,
+        /// Present only when the requester is an active member of the responder's head.
+        key_grant: Option<CircleKeyGrant>,
+    },
+    /// Live delivery of a rotated circle key bound to its rotation epoch hash.
+    CircleKeyGrant(CircleKeyGrant),
 }
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.
@@ -249,6 +275,41 @@ mod tests {
         let parsed = crate::pairing::QrPairingPayload::from_uri(&uri).expect("qr decode");
         assert_eq!(parsed, qr);
         assert_eq!(PlatformKind::MacOs.display_name(), "macOS");
+    }
+
+    #[test]
+    fn circle_reconciliation_frames_roundtrip_and_legacy_variants_unchanged() {
+        let cid = CircleId([3u8; 16]);
+        let grant = CircleKeyGrant {
+            circle_id: cid,
+            key_epoch: 4,
+            rotation_epoch_hash: [5u8; 32],
+            circle_secret_epoch_key: [6u8; 32],
+            verified: true,
+        };
+        for msg in [
+            WireMessage::CircleSyncRequest {
+                circle_id: cid,
+                head_epoch: 2,
+                head_hash: [1u8; 32],
+                key_epoch_hash: None,
+            },
+            WireMessage::CircleSyncResponse {
+                circle_id: cid,
+                full_chain: false,
+                epochs: vec![],
+                key_grant: Some(grant.clone()),
+            },
+            WireMessage::CircleKeyGrant(grant),
+            WireMessage::CircleKeyRotation {
+                circle_id: cid,
+                epoch: 4,
+                circle_secret_epoch_key: [6u8; 32],
+            },
+        ] {
+            let framed = encode_frame(&msg).unwrap();
+            assert_eq!(decode_payload(&framed[4..]).unwrap(), msg);
+        }
     }
 
     #[test]

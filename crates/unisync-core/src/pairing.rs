@@ -8,7 +8,7 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use unisync_protocol::{
-    CircleSnapshot, DeviceId, DeviceProfile, EncryptedAcceptorBundle, EncryptedCommitBundle,
+    DeviceId, DeviceProfile, EncryptedAcceptorBundle, EncryptedCommitBundle,
     EncryptedInitiatorBundle, PairingCommit, PairingIntent, PairingMode, PairingOffer,
     PairingProof, PAIRING_CIPHERSUITE, PROTOCOL_VERSION,
 };
@@ -350,14 +350,25 @@ impl PairingInitiator {
         self,
         commit: &PairingCommit,
     ) -> Result<(CircleManager, DeviceProfile), PairingError> {
+        self.verify_commit(commit)
+    }
+
+    /// Non-consuming variant of [`finish_commit`] so a commit re-delivered over a different
+    /// transport (direct QUIC vs iroh) can be verified idempotently.
+    pub fn verify_commit(
+        &self,
+        commit: &PairingCommit,
+    ) -> Result<(CircleManager, DeviceProfile), PairingError> {
         if commit.session_id != self.session_id {
             return Err(PairingError::SessionMismatch);
         }
         let keys = self
             .keys
+            .as_ref()
             .ok_or_else(|| PairingError::Spake2("missing session keys".into()))?;
         let acceptor_profile = self
             .acceptor_profile
+            .clone()
             .ok_or_else(|| PairingError::IdentityMismatch("missing acceptor profile".into()))?;
 
         let expected_receipt = hmac_tag(&keys.k_receipt, b"commit-receipt", &keys.transcript_hash);
@@ -486,6 +497,20 @@ impl PairingAcceptor {
         circle: &mut CircleManager,
         guard: &mut PairingGuard,
     ) -> Result<(PairingCommit, DeviceProfile), PairingError> {
+        let profile = self.verify_proof(proof, guard)?;
+        circle.add_member(&self.identity, profile.clone())?;
+        guard.record_success();
+        let commit = self.build_commit(circle)?;
+        Ok((commit, profile))
+    }
+
+    /// Step 4a: verifies the initiator's key confirmation and encrypted identity proof.
+    /// Records a guard failure on any mismatch.
+    pub fn verify_proof(
+        &self,
+        proof: &PairingProof,
+        guard: &mut PairingGuard,
+    ) -> Result<DeviceProfile, PairingError> {
         if proof.session_id != self.session_id {
             guard.record_failure();
             return Err(PairingError::SessionMismatch);
@@ -534,17 +559,13 @@ impl PairingAcceptor {
             guard.record_failure();
             return Err(e.into());
         }
+        Ok(bundle.profile)
+    }
 
-        // Proof verified! Add new member to our Signed Device Circle.
-        circle.add_member(&self.identity, bundle.profile.clone())?;
-        guard.record_success();
-
+    /// Step 4b: seals the (already durably persisted) circle snapshot for the initiator.
+    pub fn build_commit(&self, circle: &CircleManager) -> Result<PairingCommit, PairingError> {
         let commit_bundle = EncryptedCommitBundle {
-            circle_snapshot: CircleSnapshot {
-                latest_epoch: circle.snapshot().latest_epoch.clone(),
-                epoch_chain: circle.snapshot().epoch_chain.clone(),
-                circle_secret_epoch_key: *circle.epoch_secret_key(),
-            },
+            circle_snapshot: circle.snapshot().clone(),
         };
         let mut plain_commit = Vec::new();
         ciborium::into_writer(&commit_bundle, &mut plain_commit)
@@ -560,14 +581,260 @@ impl PairingAcceptor {
             &self.keys.transcript_hash,
         );
 
-        Ok((
-            PairingCommit {
-                session_id: self.session_id,
-                commit_receipt,
-                encrypted_commit_bundle,
+        Ok(PairingCommit {
+            session_id: self.session_id,
+            commit_receipt,
+            encrypted_commit_bundle,
+        })
+    }
+}
+
+/// How long after credential expiry a committed session can still be replayed (commit lost).
+pub const PAIRING_REPLAY_GRACE_MS: u64 = 120_000;
+
+fn frame_digest<T: serde::Serialize>(value: &T) -> Result<[u8; 32], PairingError> {
+    let mut buf = Vec::new();
+    ciborium::into_writer(value, &mut buf).map_err(|e| PairingError::Serialization(e.to_string()))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&Sha256::digest(&buf));
+    Ok(out)
+}
+
+enum AcceptorSessionState {
+    Offered,
+    Committed {
+        proof_digest: [u8; 32],
+        commit: PairingCommit,
+    },
+    Failed,
+}
+
+struct AcceptorSessionEntry {
+    intent_digest: [u8; 32],
+    expires_at_ms: u64,
+    acceptor: PairingAcceptor,
+    offer: PairingOffer,
+    state: AcceptorSessionState,
+}
+
+/// Per-`session_id` acceptor state making pairing idempotent across transports and retries
+/// WITHOUT weakening the single-attempt credential limit:
+///
+/// * the guard's single attempt is consumed only the first time a `session_id` is seen;
+/// * a byte-identical `Intent` replay (e.g. direct QUIC timed out, initiator falls back to
+///   iroh) gets the SAME cached `Offer` (no new SPAKE2 run, so no extra password guess);
+/// * a byte-identical `Proof` replay after commit gets the SAME cached `Commit` (no second
+///   epoch is signed);
+/// * a different Intent/Proof under a known `session_id`, or any frame for a failed session,
+///   is rejected.
+#[derive(Default)]
+pub struct AcceptorSessionTable {
+    sessions: std::collections::HashMap<[u8; 16], AcceptorSessionEntry>,
+}
+
+/// Result of [`AcceptorSessionTable::handle_proof`].
+pub struct ProofOutcome {
+    pub commit: PairingCommit,
+    /// `Some` only on the first (fresh) commit; `None` for a replayed proof.
+    pub newly_joined: Option<DeviceProfile>,
+}
+
+impl AcceptorSessionTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn prune(&mut self, now_ms: u64) {
+        self.sessions
+            .retain(|_, e| now_ms <= e.expires_at_ms.saturating_add(PAIRING_REPLAY_GRACE_MS));
+    }
+
+    /// Whether `session_id` is already tracked (replays bypass the "pairing armed" check).
+    pub fn knows(&self, session_id: &[u8; 16]) -> bool {
+        self.sessions.contains_key(session_id)
+    }
+
+    /// Serves a replayed Intent for a known session from cache (`None` if the session is new).
+    /// Never touches the guard, so it cannot consume or reset a credential.
+    pub fn lookup_intent(
+        &mut self,
+        now_ms: u64,
+        intent: &PairingIntent,
+    ) -> Option<Result<PairingOffer, PairingError>> {
+        self.prune(now_ms);
+        let entry = self.sessions.get(&intent.session_id)?;
+        let digest = match frame_digest(intent) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        if entry.intent_digest != digest {
+            return Some(Err(PairingError::SessionMismatch));
+        }
+        if matches!(entry.state, AcceptorSessionState::Failed) {
+            return Some(Err(PairingError::CredentialConsumed));
+        }
+        Some(Ok(entry.offer.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_intent(
+        &mut self,
+        now_ms: u64,
+        identity: &DeviceIdentity,
+        profile: DeviceProfile,
+        expected_mode: PairingMode,
+        secret_bytes: &[u8],
+        expires_at_ms: u64,
+        guard: &mut PairingGuard,
+        intent: &PairingIntent,
+    ) -> Result<PairingOffer, PairingError> {
+        if let Some(replayed) = self.lookup_intent(now_ms, intent) {
+            return replayed;
+        }
+        let digest = frame_digest(intent)?;
+        if now_ms > expires_at_ms {
+            return Err(PairingError::CredentialConsumed);
+        }
+        let (acceptor, offer) = PairingAcceptor::accept_intent(
+            identity.clone(),
+            profile,
+            expected_mode,
+            secret_bytes,
+            guard,
+            intent,
+        )?;
+        self.sessions.insert(
+            intent.session_id,
+            AcceptorSessionEntry {
+                intent_digest: digest,
+                expires_at_ms,
+                acceptor,
+                offer: offer.clone(),
+                state: AcceptorSessionState::Offered,
             },
-            bundle.profile,
-        ))
+        );
+        Ok(offer)
+    }
+
+    /// Verifies a proof; on first success runs `commit_fn` (which must add the member to a
+    /// copy of the circle, durably persist it, and only then install it) and seals the result.
+    /// If `commit_fn` fails the session stays `Offered`, so an identical proof can retry.
+    pub fn handle_proof<F>(
+        &mut self,
+        proof: &PairingProof,
+        guard: &mut PairingGuard,
+        commit_fn: F,
+    ) -> Result<ProofOutcome, PairingError>
+    where
+        F: FnOnce(&DeviceIdentity, &DeviceProfile) -> Result<CircleManager, PairingError>,
+    {
+        let digest = frame_digest(proof)?;
+        let entry = self
+            .sessions
+            .get_mut(&proof.session_id)
+            .ok_or(PairingError::SessionMismatch)?;
+        match &entry.state {
+            AcceptorSessionState::Committed {
+                proof_digest,
+                commit,
+            } => {
+                if *proof_digest == digest {
+                    return Ok(ProofOutcome {
+                        commit: commit.clone(),
+                        newly_joined: None,
+                    });
+                }
+                return Err(PairingError::SessionMismatch);
+            }
+            AcceptorSessionState::Failed => return Err(PairingError::CredentialConsumed),
+            AcceptorSessionState::Offered => {}
+        }
+        let profile = match entry.acceptor.verify_proof(proof, guard) {
+            Ok(p) => p,
+            Err(e) => {
+                entry.state = AcceptorSessionState::Failed;
+                return Err(e);
+            }
+        };
+        let committed = commit_fn(&entry.acceptor.identity, &profile)?;
+        guard.record_success();
+        let commit = entry.acceptor.build_commit(&committed)?;
+        entry.state = AcceptorSessionState::Committed {
+            proof_digest: digest,
+            commit: commit.clone(),
+        };
+        Ok(ProofOutcome {
+            commit,
+            newly_joined: Some(profile),
+        })
+    }
+}
+
+/// Initiator-side session that survives transport changes: the same `Intent` / `Proof`
+/// frames are re-sent over every candidate (direct addresses, hostnames, iroh), so a lost
+/// `Commit` is recovered from the acceptor's cache instead of burning a new credential.
+pub struct PairingInitiatorSession {
+    initiator: PairingInitiator,
+    intent: PairingIntent,
+    offer: Option<PairingOffer>,
+    proof: Option<PairingProof>,
+}
+
+impl PairingInitiatorSession {
+    pub fn start(
+        identity: DeviceIdentity,
+        profile: DeviceProfile,
+        mode: PairingMode,
+        secret_bytes: &[u8],
+    ) -> Self {
+        let (initiator, intent) = PairingInitiator::start(identity, profile, mode, secret_bytes);
+        Self {
+            initiator,
+            intent,
+            offer: None,
+            proof: None,
+        }
+    }
+
+    pub fn intent(&self) -> &PairingIntent {
+        &self.intent
+    }
+
+    pub fn session_id(&self) -> [u8; 16] {
+        self.intent.session_id
+    }
+
+    /// True once the acceptor has answered (its single credential attempt is consumed).
+    pub fn credential_engaged(&self) -> bool {
+        self.offer.is_some()
+    }
+
+    pub fn handle_offer(&mut self, offer: &PairingOffer) -> Result<PairingProof, PairingError> {
+        if let Some(prev) = &self.offer {
+            if prev == offer {
+                return self
+                    .proof
+                    .clone()
+                    .ok_or_else(|| PairingError::Spake2("missing cached proof".into()));
+            }
+            return Err(PairingError::IdentityMismatch(
+                "acceptor answered the same session with a different offer".into(),
+            ));
+        }
+        let proof = self.initiator.process_offer(offer)?;
+        self.offer = Some(offer.clone());
+        self.proof = Some(proof.clone());
+        Ok(proof)
+    }
+
+    pub fn handle_commit(
+        &self,
+        commit: &PairingCommit,
+    ) -> Result<(CircleManager, DeviceProfile), PairingError> {
+        if self.proof.is_none() {
+            return Err(PairingError::Spake2("commit before proof".into()));
+        }
+        self.initiator.verify_commit(commit)
     }
 }
 
@@ -687,5 +954,191 @@ mod tests {
             guard.issue_new_credential(),
             Err(PairingError::LockedOut)
         ));
+    }
+
+    const NOW: u64 = 1_000_000;
+    const EXPIRES: u64 = NOW + 60_000;
+
+    struct AcceptorSide {
+        id: DeviceIdentity,
+        prof: DeviceProfile,
+        circle: CircleManager,
+        guard: PairingGuard,
+        table: AcceptorSessionTable,
+        commits_signed: u32,
+    }
+
+    impl AcceptorSide {
+        fn new() -> Self {
+            let id = DeviceIdentity::generate();
+            let prof = profile(&id, "PraBookPro", PlatformKind::MacOs);
+            let circle = CircleManager::create(&id, prof.clone()).unwrap();
+            let mut guard = PairingGuard::new();
+            guard.issue_new_credential().unwrap();
+            Self {
+                id,
+                prof,
+                circle,
+                guard,
+                table: AcceptorSessionTable::new(),
+                commits_signed: 0,
+            }
+        }
+
+        fn intent(&mut self, intent: &PairingIntent, pin: &[u8]) -> Result<PairingOffer, PairingError> {
+            self.table.handle_intent(
+                NOW,
+                &self.id,
+                self.prof.clone(),
+                PairingMode::Pin6,
+                pin,
+                EXPIRES,
+                &mut self.guard,
+                intent,
+            )
+        }
+
+        fn proof(&mut self, proof: &PairingProof, fail_persist: bool) -> Result<ProofOutcome, PairingError> {
+            let circle = &mut self.circle;
+            let signed = &mut self.commits_signed;
+            self.table.handle_proof(proof, &mut self.guard, |identity, joined| {
+                if fail_persist {
+                    return Err(PairingError::Serialization("disk full".into()));
+                }
+                let mut next = circle.clone();
+                next.add_member(identity, joined.clone())?;
+                *circle = next.clone();
+                *signed += 1;
+                Ok(next)
+            })
+        }
+    }
+
+    #[test]
+    fn lost_commit_is_recovered_over_another_transport_without_a_second_credential() {
+        let mut acc = AcceptorSide::new();
+        let win_id = DeviceIdentity::generate();
+        let win_prof = profile(&win_id, "PrabeshPC", PlatformKind::Windows);
+        let mut session =
+            PairingInitiatorSession::start(win_id.clone(), win_prof, PairingMode::Pin6, b"123456");
+
+        // Attempt 1 (direct QUIC): full handshake, but the Commit frame is lost.
+        let offer = acc.intent(session.intent(), b"123456").unwrap();
+        assert!(!session.credential_engaged());
+        let proof = session.handle_offer(&offer).unwrap();
+        assert!(session.credential_engaged());
+        let first = acc.proof(&proof, false).unwrap();
+        assert!(first.newly_joined.is_some());
+        assert_eq!(acc.circle.current_epoch(), 1);
+
+        // Attempt 2 (iroh): identical Intent -> cached Offer, credential NOT consumed again.
+        let replay_offer = acc.intent(session.intent(), b"123456").unwrap();
+        assert_eq!(replay_offer, offer);
+        let replay_proof = session.handle_offer(&replay_offer).unwrap();
+        assert_eq!(replay_proof, proof);
+        let second = acc.proof(&replay_proof, false).unwrap();
+        assert!(second.newly_joined.is_none(), "replay must not re-join");
+        assert_eq!(second.commit, first.commit, "same commit bytes re-sent");
+        assert_eq!(acc.commits_signed, 1, "no second epoch signed");
+        assert_eq!(acc.circle.current_epoch(), 1);
+        assert_eq!(acc.guard.failures(), 0);
+
+        // Initiator verifies the recovered commit (idempotently, any number of times).
+        let (joined, peer) = session.handle_commit(&second.commit).unwrap();
+        let (joined_again, _) = session.handle_commit(&first.commit).unwrap();
+        assert_eq!(peer.device_id, acc.id.device_id());
+        assert_eq!(joined.circle_id(), acc.circle.circle_id());
+        assert_eq!(joined.snapshot(), joined_again.snapshot());
+        assert_eq!(joined.key_status(), crate::circle::KeyStatus::Current);
+
+        // Single credential limit intact: a NEW session with the right PIN is refused.
+        let fresh = PairingInitiatorSession::start(
+            win_id.clone(),
+            profile(&win_id, "PrabeshPC", PlatformKind::Windows),
+            PairingMode::Pin6,
+            b"123456",
+        );
+        assert!(matches!(
+            acc.intent(fresh.intent(), b"123456"),
+            Err(PairingError::CredentialConsumed)
+        ));
+        assert!(fresh.handle_commit(&first.commit).is_err());
+    }
+
+    #[test]
+    fn tampered_replays_and_failed_sessions_are_rejected() {
+        let mut acc = AcceptorSide::new();
+        let win_id = DeviceIdentity::generate();
+        let win_prof = profile(&win_id, "PrabeshPC", PlatformKind::Windows);
+        let mut session =
+            PairingInitiatorSession::start(win_id.clone(), win_prof, PairingMode::Pin6, b"000000");
+
+        // Wrong PIN: acceptor's single attempt consumed, initiator fails confirmation.
+        let offer = acc.intent(session.intent(), b"999999").unwrap();
+        assert!(matches!(
+            session.handle_offer(&offer),
+            Err(PairingError::ConfirmMismatch)
+        ));
+
+        // Same session_id with altered content is a mismatch (no credential effect).
+        let mut altered = session.intent().clone();
+        altered.initiator_nonce[0] ^= 1;
+        assert!(matches!(
+            acc.intent(&altered, b"999999"),
+            Err(PairingError::SessionMismatch)
+        ));
+
+        // A forged proof for the session marks it failed; later replays stay rejected.
+        let forged = PairingProof {
+            session_id: session.session_id(),
+            confirm_initiator: [0u8; 32],
+            encrypted_initiator_bundle: vec![1, 2, 3],
+        };
+        assert!(matches!(
+            acc.proof(&forged, false),
+            Err(PairingError::ConfirmMismatch)
+        ));
+        assert_eq!(acc.guard.failures(), 1);
+        assert!(matches!(
+            acc.intent(session.intent(), b"999999"),
+            Err(PairingError::CredentialConsumed)
+        ));
+        assert!(matches!(
+            acc.proof(&forged, false),
+            Err(PairingError::CredentialConsumed)
+        ));
+        assert_eq!(acc.commits_signed, 0);
+
+        // Expired sessions are pruned after the grace window.
+        acc.table.prune(EXPIRES + PAIRING_REPLAY_GRACE_MS + 1);
+        assert!(!acc.table.knows(&session.session_id()));
+    }
+
+    #[test]
+    fn persistence_failure_before_commit_allows_identical_retry_once() {
+        let mut acc = AcceptorSide::new();
+        let win_id = DeviceIdentity::generate();
+        let mut session = PairingInitiatorSession::start(
+            win_id.clone(),
+            profile(&win_id, "PrabeshPC", PlatformKind::Windows),
+            PairingMode::Pin6,
+            b"424242",
+        );
+        let offer = acc.intent(session.intent(), b"424242").unwrap();
+        let proof = session.handle_offer(&offer).unwrap();
+
+        // Durable write fails: no commit is produced or acknowledged, nothing installed.
+        assert!(acc.proof(&proof, true).is_err());
+        assert_eq!(acc.circle.current_epoch(), 0);
+        assert_eq!(acc.commits_signed, 0);
+
+        // Identical retry succeeds exactly once; a further replay returns the cached commit.
+        let ok = acc.proof(&proof, false).unwrap();
+        assert!(ok.newly_joined.is_some());
+        let again = acc.proof(&proof, false).unwrap();
+        assert!(again.newly_joined.is_none());
+        assert_eq!(acc.commits_signed, 1);
+        assert_eq!(acc.circle.current_epoch(), 1);
+        assert!(session.handle_commit(&ok.commit).is_ok());
     }
 }

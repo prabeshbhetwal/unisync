@@ -4,8 +4,12 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use thiserror::Error;
 use unisync_protocol::{
-    CircleAction, CircleEpoch, CircleEpochBody, CircleId, CircleSnapshot, DeviceId, DeviceProfile,
+    CircleAction, CircleEpoch, CircleEpochBody, CircleId, CircleKeyGrant, CircleSnapshot, DeviceId,
+    DeviceProfile,
 };
+
+/// Maximum number of out-of-order key grants buffered while waiting for their rotation epoch.
+const MAX_PENDING_KEY_GRANTS: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum CircleError {
@@ -29,6 +33,79 @@ pub enum CircleError {
     InvalidState(String),
 }
 
+/// Freshness of the locally held `circle_secret_epoch_key` relative to the verified chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStatus {
+    /// Key is bound (by hash) to the chain's current rotation epoch.
+    Current,
+    /// Key came from a v0.2.0 snapshot / legacy rotation frame; usable but replaceable.
+    Legacy,
+    /// A newer rotation (or a competing branch) superseded the key; a grant is required.
+    Stale,
+}
+
+/// Result of offering a key grant to the circle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyApply {
+    Installed,
+    Unchanged,
+    /// Grant is for a rotation epoch we have not verified yet; kept until the chain catches up.
+    Buffered,
+    Rejected(&'static str),
+}
+
+/// Outcome of merging a remote (suffix or full) epoch chain into the local chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainMerge {
+    /// Both heads identical.
+    UpToDate,
+    /// Remote chain is a strict prefix of ours (peer is behind).
+    RemoteBehind,
+    /// Remote extended our head; `applied` epochs appended.
+    FastForward { applied: usize },
+    /// Competing heads: the remote branch won the deterministic fork choice at `fork_epoch`.
+    /// `orphaned` are our former epochs from `fork_epoch` onward (candidates for replay).
+    SwitchedFork {
+        fork_epoch: u64,
+        orphaned: Vec<CircleEpoch>,
+    },
+    /// Competing heads: our branch won at `fork_epoch`; the peer must adopt ours.
+    LocalForkWins { fork_epoch: u64 },
+}
+
+impl ChainMerge {
+    pub fn changed_local(&self) -> bool {
+        matches!(
+            self,
+            ChainMerge::FastForward { .. } | ChainMerge::SwitchedFork { .. }
+        )
+    }
+    pub fn peer_needs_ours(&self) -> bool {
+        matches!(
+            self,
+            ChainMerge::RemoteBehind | ChainMerge::LocalForkWins { .. }
+        )
+    }
+}
+
+/// An orphaned-branch operation this device should re-sign on top of the adopted head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayOp {
+    /// Sticky revocation: a valid revoke seen on a losing branch is never silently undone.
+    Revoke { target: DeviceId, reason: String },
+    /// Re-admit a device this node itself paired on the losing branch.
+    Add(DeviceProfile),
+}
+
+#[derive(Debug, Clone)]
+struct PendingKey {
+    key_epoch: u64,
+    rotation_hash: Option<[u8; 32]>,
+    key: [u8; 32],
+    verified: bool,
+    granter: DeviceId,
+}
+
 /// Manages a cryptographically signed, hash-chained Device Circle.
 ///
 /// Pairing any new device with ONE existing member signs `epoch + 1`, introducing
@@ -37,6 +114,7 @@ pub enum CircleError {
 #[derive(Debug, Clone)]
 pub struct CircleManager {
     snapshot: CircleSnapshot,
+    pending_keys: Vec<PendingKey>,
 }
 
 impl CircleManager {
@@ -71,12 +149,17 @@ impl CircleManager {
             revoked_ids: vec![],
         };
         let epoch = sign_epoch(body, founder_identity)?;
+        let key_hash = epoch.epoch_hash()?;
         let snapshot = CircleSnapshot {
             latest_epoch: epoch.clone(),
             epoch_chain: vec![epoch],
             circle_secret_epoch_key: epoch_secret,
+            key_epoch_hash: Some(key_hash),
         };
-        Ok(Self { snapshot })
+        Ok(Self {
+            snapshot,
+            pending_keys: Vec::new(),
+        })
     }
 
     /// Reconstructs and strictly verifies a `CircleManager` from a received or stored snapshot.
@@ -91,7 +174,10 @@ impl CircleManager {
                 "latest_epoch does not match end of epoch_chain".into(),
             ));
         }
-        Ok(Self { snapshot })
+        Ok(Self {
+            snapshot,
+            pending_keys: Vec::new(),
+        })
     }
 
     pub fn snapshot(&self) -> &CircleSnapshot {
@@ -220,34 +306,424 @@ impl CircleManager {
             revoked_ids: revoked,
         };
         let signed = sign_epoch(body, author_identity)?;
+        let signed_hash = signed.epoch_hash()?;
         let mut new_secret = [0u8; 32];
         OsRng.fill_bytes(&mut new_secret);
 
         self.snapshot.epoch_chain.push(signed.clone());
         self.snapshot.latest_epoch = signed.clone();
         self.snapshot.circle_secret_epoch_key = new_secret;
+        self.snapshot.key_epoch_hash = Some(signed_hash);
         Ok((signed, new_secret))
     }
 
     /// Verifies and applies a single incoming next epoch from a trusted peer.
     pub fn apply_remote_epoch(&mut self, next: CircleEpoch) -> Result<(), CircleError> {
         verify_next_epoch(&self.snapshot.latest_epoch, &next)?;
+        let old_rotation = self.rotation_epoch_hash()?;
         self.snapshot.epoch_chain.push(next.clone());
         self.snapshot.latest_epoch = next;
+        self.after_chain_change(old_rotation);
         Ok(())
     }
 
-    /// Updates the epoch secret key received over an authenticated mTLS stream after revocation.
-    pub fn apply_rotated_secret(&mut self, epoch: u64, new_secret: [u8; 32]) -> Result<(), CircleError> {
-        if epoch != self.current_epoch() {
-            return Err(CircleError::NonMonotonicEpoch {
-                expected: self.current_epoch(),
-                got: epoch,
+    // ---------------------------------------------------------------------
+    // Key freshness, authenticated key grants and out-of-order rotation
+    // ---------------------------------------------------------------------
+
+    /// The latest epoch that minted the current circle key (`Create` or `RevokeMember`).
+    pub fn rotation_epoch(&self) -> &CircleEpoch {
+        self.snapshot
+            .epoch_chain
+            .iter()
+            .rev()
+            .find(|e| is_rotation(e))
+            .unwrap_or(&self.snapshot.epoch_chain[0])
+    }
+
+    pub fn rotation_epoch_hash(&self) -> Result<[u8; 32], CircleError> {
+        Ok(self.rotation_epoch().epoch_hash()?)
+    }
+
+    pub fn head_hash(&self) -> Result<[u8; 32], CircleError> {
+        Ok(self.snapshot.latest_epoch.epoch_hash()?)
+    }
+
+    pub fn key_epoch_hash(&self) -> Option<[u8; 32]> {
+        self.snapshot.key_epoch_hash
+    }
+
+    pub fn key_status(&self) -> KeyStatus {
+        match self.snapshot.key_epoch_hash {
+            None => KeyStatus::Legacy,
+            Some(h) if self.rotation_epoch_hash().map(|r| r == h).unwrap_or(false) => {
+                KeyStatus::Current
+            }
+            Some(_) => KeyStatus::Stale,
+        }
+    }
+
+    /// Number of out-of-order grants waiting for their rotation epoch.
+    pub fn pending_key_grants(&self) -> usize {
+        self.pending_keys.len()
+    }
+
+    /// Builds a grant of our key for an authenticated active member (never hands out stale keys).
+    pub fn key_grant(&self) -> Option<CircleKeyGrant> {
+        let status = self.key_status();
+        if status == KeyStatus::Stale {
+            return None;
+        }
+        let rotation = self.rotation_epoch();
+        Some(CircleKeyGrant {
+            circle_id: self.circle_id(),
+            key_epoch: rotation.body.epoch,
+            rotation_epoch_hash: rotation.epoch_hash().ok()?,
+            circle_secret_epoch_key: self.snapshot.circle_secret_epoch_key,
+            verified: status == KeyStatus::Current,
+        })
+    }
+
+    /// Offers a hash-bound key grant received from authenticated peer `granter`.
+    pub fn apply_key_grant(&mut self, grant: &CircleKeyGrant, granter: DeviceId) -> KeyApply {
+        if grant.circle_id != self.circle_id() {
+            return KeyApply::Rejected("grant for a different circle");
+        }
+        self.offer_key(PendingKey {
+            key_epoch: grant.key_epoch,
+            rotation_hash: Some(grant.rotation_epoch_hash),
+            key: grant.circle_secret_epoch_key,
+            verified: grant.verified,
+            granter,
+        })
+    }
+
+    /// Offers a v0.2.0 `CircleKeyRotation { epoch, key }` frame from authenticated peer `granter`.
+    /// Bound only by epoch number, so it is treated as verified solely when `granter` authored
+    /// that rotation epoch on our chain.
+    pub fn apply_legacy_rotation(
+        &mut self,
+        circle_id: CircleId,
+        key_epoch: u64,
+        key: [u8; 32],
+        granter: DeviceId,
+    ) -> KeyApply {
+        if circle_id != self.circle_id() {
+            return KeyApply::Rejected("rotation for a different circle");
+        }
+        self.offer_key(PendingKey {
+            key_epoch,
+            rotation_hash: None,
+            key,
+            verified: false,
+            granter,
+        })
+    }
+
+    fn offer_key(&mut self, pk: PendingKey) -> KeyApply {
+        if pk.key_epoch > self.current_epoch() {
+            // Out-of-order: the key arrived before its signed rotation epoch. Keep it (bounded)
+            // and validate once the chain reaches that epoch. Retries are de-duplicated,
+            // keeping the hash-bound variant over a legacy frame for the same key.
+            if let Some(existing) = self.pending_keys.iter_mut().find(|p| {
+                p.key_epoch == pk.key_epoch && p.granter == pk.granter && p.key == pk.key
+            }) {
+                if existing.rotation_hash.is_none() && pk.rotation_hash.is_some() {
+                    *existing = pk;
+                }
+                return KeyApply::Buffered;
+            }
+            if self.pending_keys.len() >= MAX_PENDING_KEY_GRANTS {
+                self.pending_keys.remove(0);
+            }
+            self.pending_keys.push(pk);
+            return KeyApply::Buffered;
+        }
+        self.evaluate_key(&pk)
+    }
+
+    fn evaluate_key(&mut self, pk: &PendingKey) -> KeyApply {
+        let rotation = self.rotation_epoch().clone();
+        if rotation.body.epoch != pk.key_epoch {
+            return match self.snapshot.epoch_chain.get(pk.key_epoch as usize) {
+                Some(e) if is_rotation(e) => KeyApply::Rejected("superseded rotation"),
+                _ => KeyApply::Rejected("epoch did not rotate the key"),
+            };
+        }
+        let Ok(rot_hash) = rotation.epoch_hash() else {
+            return KeyApply::Rejected("rotation hash unavailable");
+        };
+        if let Some(h) = pk.rotation_hash {
+            if h != rot_hash {
+                return KeyApply::Rejected("rotation hash mismatch (competing branch)");
+            }
+        }
+        // Granter must have been entitled to the key at the rotation epoch AND still be active.
+        let entitled = rotation.body.members.iter().any(|m| m.device_id == pk.granter)
+            && self.is_active_member(&pk.granter);
+        if !entitled {
+            return KeyApply::Rejected("granter not entitled to this key");
+        }
+        let is_author = rotation.body.author_device_id == pk.granter;
+        let verified = (pk.rotation_hash.is_some() && pk.verified) || is_author;
+        let same_key = pk.key == self.snapshot.circle_secret_epoch_key;
+        match self.key_status() {
+            KeyStatus::Current => {
+                if same_key {
+                    KeyApply::Unchanged
+                } else if verified && is_author {
+                    self.install_key(pk.key, Some(rot_hash))
+                } else {
+                    KeyApply::Rejected("conflicting key for the current rotation")
+                }
+            }
+            KeyStatus::Stale => self.install_key(pk.key, verified.then_some(rot_hash)),
+            KeyStatus::Legacy => {
+                if verified {
+                    self.install_key(pk.key, Some(rot_hash))
+                } else if same_key {
+                    KeyApply::Unchanged
+                } else {
+                    KeyApply::Rejected("unverified key cannot replace a legacy key")
+                }
+            }
+        }
+    }
+
+    fn install_key(&mut self, key: [u8; 32], bound: Option<[u8; 32]>) -> KeyApply {
+        self.snapshot.circle_secret_epoch_key = key;
+        self.snapshot.key_epoch_hash = bound;
+        KeyApply::Installed
+    }
+
+    fn after_chain_change(&mut self, old_rotation_hash: [u8; 32]) {
+        if let Ok(new_rotation) = self.rotation_epoch_hash() {
+            if self.snapshot.key_epoch_hash.is_none() && new_rotation != old_rotation_hash {
+                // A legacy key predates this rotation, so it is definitely stale now.
+                self.snapshot.key_epoch_hash = Some(old_rotation_hash);
+            }
+        }
+        let current = self.current_epoch();
+        let (ready, waiting): (Vec<PendingKey>, Vec<PendingKey>) = std::mem::take(&mut self.pending_keys)
+            .into_iter()
+            .partition(|p| p.key_epoch <= current);
+        self.pending_keys = waiting;
+        for pk in ready {
+            let _ = self.evaluate_key(&pk);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Missed-epoch catch-up and competing-head reconciliation
+    // ---------------------------------------------------------------------
+
+    /// Returns what a peer at (`head_epoch`, `head_hash`) needs: the suffix after its head when
+    /// that head is on our chain, otherwise our full chain (gap below a fork, or peer ahead).
+    pub fn sync_payload_for(&self, head_epoch: u64, head_hash: &[u8; 32]) -> (bool, Vec<CircleEpoch>) {
+        let chain = &self.snapshot.epoch_chain;
+        if let Some(ep) = chain.get(head_epoch as usize) {
+            if ep.epoch_hash().ok().as_ref() == Some(head_hash) {
+                return (false, chain[head_epoch as usize + 1..].to_vec());
+            }
+        }
+        (true, chain.clone())
+    }
+
+    /// Whether `(epoch, hash)` is an epoch on our verified chain.
+    pub fn contains_epoch(&self, epoch: u64, hash: &[u8; 32]) -> bool {
+        self.snapshot
+            .epoch_chain
+            .get(epoch as usize)
+            .and_then(|e| e.epoch_hash().ok())
+            .as_ref()
+            == Some(hash)
+    }
+
+    /// Strictly verifies a remote chain (a suffix linking to our chain, or a full chain from
+    /// genesis) and merges it, resolving competing heads with a deterministic fork choice.
+    ///
+    /// Fork choice at the first divergent height `d` (both candidates are validly signed by
+    /// members of the shared epoch `d-1`): a `RevokeMember` epoch beats any non-revocation, then
+    /// the more senior author (added earliest on the shared prefix) wins, then the lower
+    /// `epoch_hash`. Branch length is deliberately ignored so a device being revoked cannot
+    /// outvote its revocation by signing many epochs on a competing branch.
+    pub fn merge_remote_chain(
+        &mut self,
+        epochs: &[CircleEpoch],
+        full_chain: bool,
+    ) -> Result<ChainMerge, CircleError> {
+        let local = self.snapshot.epoch_chain.clone();
+        let remote: Vec<CircleEpoch> = if full_chain {
+            verify_epoch_chain(epochs)?;
+            if epochs[0] != local[0] {
+                if epochs[0].body.circle_id != local[0].body.circle_id {
+                    return Err(CircleError::CircleIdMismatch);
+                }
+                return Err(CircleError::InvalidState(
+                    "competing genesis for the same circle_id".into(),
+                ));
+            }
+            epochs.to_vec()
+        } else {
+            let Some(first) = epochs.first() else {
+                return Ok(ChainMerge::UpToDate);
+            };
+            if first.body.circle_id != self.circle_id() {
+                return Err(CircleError::CircleIdMismatch);
+            }
+            let start = first.body.epoch as usize;
+            if start == 0 || start > local.len() {
+                return Err(CircleError::NonMonotonicEpoch {
+                    expected: local.len() as u64,
+                    got: first.body.epoch,
+                });
+            }
+            verify_next_epoch(&local[start - 1], first)?;
+            for w in epochs.windows(2) {
+                verify_next_epoch(&w[0], &w[1])?;
+            }
+            let mut full = local[..start].to_vec();
+            full.extend_from_slice(epochs);
+            full
+        };
+
+        let n = local.len().min(remote.len());
+        let d = (0..n).find(|&i| local[i] != remote[i]).unwrap_or(n);
+        if d == remote.len() {
+            return Ok(if remote.len() == local.len() {
+                ChainMerge::UpToDate
+            } else {
+                ChainMerge::RemoteBehind
             });
         }
-        self.snapshot.circle_secret_epoch_key = new_secret;
+        if d == local.len() {
+            let applied = remote.len() - local.len();
+            self.replace_chain(remote)?;
+            return Ok(ChainMerge::FastForward { applied });
+        }
+        let prefix = &local[..d];
+        let local_rank = fork_rank(prefix, &local[d])?;
+        let remote_rank = fork_rank(prefix, &remote[d])?;
+        if remote_rank < local_rank {
+            let orphaned = local[d..].to_vec();
+            self.replace_chain(remote)?;
+            Ok(ChainMerge::SwitchedFork {
+                fork_epoch: d as u64,
+                orphaned,
+            })
+        } else {
+            Ok(ChainMerge::LocalForkWins {
+                fork_epoch: d as u64,
+            })
+        }
+    }
+
+    fn replace_chain(&mut self, chain: Vec<CircleEpoch>) -> Result<(), CircleError> {
+        let old_rotation = self.rotation_epoch_hash()?;
+        let last = chain.last().cloned().ok_or(CircleError::EmptyChain)?;
+        self.snapshot.epoch_chain = chain;
+        self.snapshot.latest_epoch = last;
+        self.after_chain_change(old_rotation);
         Ok(())
     }
+
+    /// Operations from an orphaned branch that `self_id` must re-sign on the adopted head:
+    /// sticky revocations (by authors still active, of targets still active, never self) and
+    /// re-admission of devices `self_id` itself paired (unless revoked anywhere).
+    pub fn replay_plan(&self, orphaned: &[CircleEpoch], self_id: DeviceId) -> Vec<ReplayOp> {
+        let head = &self.snapshot.latest_epoch.body;
+        let revoked_on_orphan: Vec<DeviceId> = orphaned
+            .iter()
+            .filter_map(|e| match &e.body.action {
+                CircleAction::RevokeMember {
+                    revoked_device_id, ..
+                } => Some(*revoked_device_id),
+                _ => None,
+            })
+            .collect();
+        let mut ops: Vec<ReplayOp> = Vec::new();
+        for ep in orphaned {
+            match &ep.body.action {
+                CircleAction::RevokeMember {
+                    revoked_device_id,
+                    reason,
+                } => {
+                    let dup = ops.iter().any(
+                        |o| matches!(o, ReplayOp::Revoke { target, .. } if target == revoked_device_id),
+                    );
+                    if !dup
+                        && *revoked_device_id != self_id
+                        && self.is_active_member(revoked_device_id)
+                        && self.is_active_member(&ep.body.author_device_id)
+                    {
+                        ops.push(ReplayOp::Revoke {
+                            target: *revoked_device_id,
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                CircleAction::AddMember { member } => {
+                    let dup = ops
+                        .iter()
+                        .any(|o| matches!(o, ReplayOp::Add(m) if m.device_id == member.device_id));
+                    if !dup
+                        && ep.body.author_device_id == self_id
+                        && !self.is_active_member(&member.device_id)
+                        && !head.revoked_ids.contains(&member.device_id)
+                        && !revoked_on_orphan.contains(&member.device_id)
+                    {
+                        ops.push(ReplayOp::Add(member.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ops
+    }
+
+    /// True when the head explicitly revokes `device_id` (as opposed to merely not listing it,
+    /// e.g. because its admission was orphaned by a competing branch).
+    pub fn is_revoked(&self, device_id: &DeviceId) -> bool {
+        self.snapshot
+            .latest_epoch
+            .body
+            .revoked_ids
+            .contains(device_id)
+    }
+}
+
+fn is_rotation(e: &CircleEpoch) -> bool {
+    matches!(
+        e.body.action,
+        CircleAction::Create { .. } | CircleAction::RevokeMember { .. }
+    )
+}
+
+/// Epoch at which `author` was (most recently) admitted on `prefix` (`u64::MAX` if never).
+fn author_seniority(prefix: &[CircleEpoch], author: &DeviceId) -> u64 {
+    prefix
+        .iter()
+        .rev()
+        .find(|e| match &e.body.action {
+            CircleAction::Create { founder } => &founder.device_id == author,
+            CircleAction::AddMember { member } => &member.device_id == author,
+            _ => false,
+        })
+        .map(|e| e.body.epoch)
+        .unwrap_or(u64::MAX)
+}
+
+/// Total order over competing epochs at the same height (lower wins).
+fn fork_rank(prefix: &[CircleEpoch], e: &CircleEpoch) -> Result<(u8, u64, [u8; 32]), CircleError> {
+    let class = match e.body.action {
+        CircleAction::RevokeMember { .. } => 0u8,
+        _ => 1u8,
+    };
+    Ok((
+        class,
+        author_seniority(prefix, &e.body.author_device_id),
+        e.epoch_hash()?,
+    ))
 }
 
 fn sign_epoch(
@@ -429,7 +905,14 @@ mod tests {
             .unwrap();
         assert_ne!(old_key, new_key);
         mac_circle.apply_remote_epoch(ep3).unwrap();
-        mac_circle.apply_rotated_secret(3, new_key).unwrap();
+        assert_eq!(mac_circle.key_status(), KeyStatus::Stale);
+        let grant = win_circle.key_grant().unwrap();
+        assert_eq!(
+            mac_circle.apply_key_grant(&grant, win_id.device_id()),
+            KeyApply::Installed
+        );
+        assert_eq!(mac_circle.key_status(), KeyStatus::Current);
+        assert_eq!(mac_circle.epoch_secret_key(), &new_key);
         assert!(!mac_circle.is_active_member(&android_id.device_id()));
 
         // Forged epoch signed by revoked Android must be rejected!
@@ -448,5 +931,327 @@ mod tests {
             .body
             .revoked_ids
             .contains(&android_id.device_id()));
+    }
+
+    struct Dev {
+        id: DeviceIdentity,
+        prof: DeviceProfile,
+    }
+
+    fn dev(name: &str) -> Dev {
+        let id = DeviceIdentity::generate();
+        let prof = make_profile(&id, name, PlatformKind::Linux);
+        Dev { id, prof }
+    }
+
+    fn did(d: &Dev) -> DeviceId {
+        d.id.device_id()
+    }
+
+    /// Simulates the wire round trip: `local` asks `remote` and merges the answer.
+    fn pull(local: &mut CircleManager, remote: &CircleManager, remote_id: DeviceId) -> ChainMerge {
+        let (full, epochs) =
+            remote.sync_payload_for(local.current_epoch(), &local.head_hash().unwrap());
+        let merge = local.merge_remote_chain(&epochs, full).unwrap();
+        if let Some(grant) = remote.key_grant() {
+            let _ = local.apply_key_grant(&grant, remote_id);
+        }
+        merge
+    }
+
+    #[test]
+    fn offline_member_catches_up_across_multiple_epochs_and_rotations() {
+        let (mac, win, lin, android, tablet) =
+            (dev("mac"), dev("win"), dev("lin"), dev("android"), dev("tablet"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, lin.prof.clone()).unwrap();
+        // Linux goes offline at epoch 2.
+        let mut lin_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+        let superseded = mac_c.key_grant().unwrap();
+
+        mac_c.add_member(&mac.id, android.prof.clone()).unwrap(); // 3
+        mac_c.revoke_member(&mac.id, did(&android), "lost").unwrap(); // 4 (rotate)
+        let stale_rotation_grant = mac_c.key_grant().unwrap();
+        mac_c.add_member(&mac.id, tablet.prof.clone()).unwrap(); // 5
+        mac_c.revoke_member(&mac.id, did(&win), "sold").unwrap(); // 6 (rotate)
+
+        let merge = pull(&mut lin_c, &mac_c, did(&mac));
+        assert_eq!(merge, ChainMerge::FastForward { applied: 4 });
+        assert_eq!(lin_c.current_epoch(), 6);
+        assert_eq!(lin_c.head_hash().unwrap(), mac_c.head_hash().unwrap());
+        assert_eq!(lin_c.key_status(), KeyStatus::Current);
+        assert_eq!(lin_c.epoch_secret_key(), mac_c.epoch_secret_key());
+        assert!(lin_c.is_active_member(&did(&tablet)));
+        assert!(!lin_c.is_active_member(&did(&win)));
+
+        // Superseded rotations and grants from revoked devices can never be installed.
+        assert_eq!(
+            lin_c.apply_key_grant(&stale_rotation_grant, did(&mac)),
+            KeyApply::Rejected("superseded rotation")
+        );
+        assert!(matches!(
+            lin_c.apply_key_grant(&superseded, did(&mac)),
+            KeyApply::Rejected(_)
+        ));
+        let mut forged = mac_c.key_grant().unwrap();
+        forged.circle_secret_epoch_key = [9u8; 32];
+        assert_eq!(
+            lin_c.apply_key_grant(&forged, did(&win)),
+            KeyApply::Rejected("granter not entitled to this key")
+        );
+        // Retry of the same grant is idempotent.
+        assert_eq!(
+            lin_c.apply_key_grant(&mac_c.key_grant().unwrap(), did(&mac)),
+            KeyApply::Unchanged
+        );
+        // Second pull is a no-op.
+        assert_eq!(pull(&mut lin_c, &mac_c, did(&mac)), ChainMerge::UpToDate);
+        // Peer that is behind is detected from our side.
+        let mut old = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        assert_eq!(pull(&mut mac_c, &old, did(&lin)), ChainMerge::RemoteBehind);
+        assert_eq!(
+            pull(&mut old, &mac_c, did(&mac)),
+            ChainMerge::FastForward { applied: 1 }
+        );
+    }
+
+    #[test]
+    fn out_of_order_rotation_is_buffered_until_epoch_arrives_and_retries_are_idempotent() {
+        let (mac, win, lin) = (dev("mac"), dev("win"), dev("lin"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, lin.prof.clone()).unwrap();
+        let mut win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+
+        let (ep3, new_key) = mac_c.revoke_member(&mac.id, did(&lin), "gone").unwrap();
+        let grant = mac_c.key_grant().unwrap();
+
+        // Key arrives BEFORE the signed rotation epoch: buffered, nothing installed yet.
+        assert_eq!(win_c.apply_key_grant(&grant, did(&mac)), KeyApply::Buffered);
+        // Revoked device tries to slip in its own key for the same rotation: buffered too...
+        let mut rogue = grant.clone();
+        rogue.circle_secret_epoch_key = [7u8; 32];
+        assert_eq!(win_c.apply_key_grant(&rogue, did(&lin)), KeyApply::Buffered);
+        // Legacy v0.2.0 retry of the same key from the rotation author.
+        assert_eq!(
+            win_c.apply_legacy_rotation(win_c.circle_id(), 3, new_key, did(&mac)),
+            KeyApply::Buffered
+        );
+        assert_eq!(win_c.pending_key_grants(), 2, "identical retry de-duplicated");
+        assert_ne!(win_c.epoch_secret_key(), &new_key);
+
+        win_c.apply_remote_epoch(ep3).unwrap();
+        // ...but only the entitled granter's key is installed once the epoch is verified.
+        assert_eq!(win_c.pending_key_grants(), 0);
+        assert_eq!(win_c.epoch_secret_key(), &new_key);
+        assert_eq!(win_c.key_status(), KeyStatus::Current);
+        assert_eq!(win_c.apply_key_grant(&grant, did(&mac)), KeyApply::Unchanged);
+        assert_eq!(
+            win_c.apply_legacy_rotation(win_c.circle_id(), 3, new_key, did(&mac)),
+            KeyApply::Unchanged
+        );
+
+        // Without any grant, applying a rotation epoch marks the key stale (delivery pending).
+        let mut lagging = CircleManager::from_verified_snapshot(win_c.snapshot().clone()).unwrap();
+        let (ep4, _) = mac_c.revoke_member(&mac.id, did(&win), "sold").unwrap();
+        lagging.apply_remote_epoch(ep4).unwrap();
+        assert_eq!(lagging.key_status(), KeyStatus::Stale);
+        assert!(lagging.key_grant().is_none(), "stale keys are never handed out");
+    }
+
+    #[test]
+    fn competing_heads_revoke_beats_add_and_author_replays_orphaned_add() {
+        let (mac, win, lin, android) = (dev("mac"), dev("win"), dev("lin"), dev("android"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, lin.prof.clone()).unwrap();
+        let mut win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+
+        // Concurrent epoch 3 on both sides.
+        mac_c.add_member(&mac.id, android.prof.clone()).unwrap();
+        win_c.revoke_member(&win.id, did(&lin), "stolen").unwrap();
+        assert_eq!(mac_c.current_epoch(), win_c.current_epoch());
+        assert_ne!(mac_c.head_hash().unwrap(), win_c.head_hash().unwrap());
+
+        // Win pulls mac's head: its own revoke wins, mac must adopt win's branch.
+        let win_view = pull(&mut win_c, &mac_c, did(&mac));
+        assert_eq!(win_view, ChainMerge::LocalForkWins { fork_epoch: 3 });
+        // Mac pulls win's head: switches, orphaning its add.
+        let mac_view = pull(&mut mac_c, &win_c, did(&win));
+        let ChainMerge::SwitchedFork { fork_epoch, orphaned } = mac_view else {
+            panic!("expected fork switch, got {mac_view:?}");
+        };
+        assert_eq!(fork_epoch, 3);
+        assert!(!mac_c.is_active_member(&did(&lin)));
+        assert!(!mac_c.is_active_member(&did(&android)));
+        assert_eq!(mac_c.key_status(), KeyStatus::Current, "grant from win installed");
+
+        // Only the original author re-admits the device it paired.
+        assert!(win_c.replay_plan(&orphaned, did(&win)).is_empty());
+        let plan = mac_c.replay_plan(&orphaned, did(&mac));
+        assert_eq!(plan, vec![ReplayOp::Add(android.prof.clone())]);
+        mac_c.add_member(&mac.id, android.prof.clone()).unwrap();
+
+        assert_eq!(
+            pull(&mut win_c, &mac_c, did(&mac)),
+            ChainMerge::FastForward { applied: 1 }
+        );
+        assert_eq!(win_c.head_hash().unwrap(), mac_c.head_hash().unwrap());
+        assert!(win_c.is_active_member(&did(&android)));
+        assert!(win_c.is_revoked(&did(&lin)));
+        assert_eq!(win_c.epoch_secret_key(), mac_c.epoch_secret_key());
+    }
+
+    #[test]
+    fn junior_device_cannot_outvote_its_revocation_with_a_longer_branch() {
+        let (mac, win, lin, rogue) = (dev("mac"), dev("win"), dev("lin"), dev("rogue"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, lin.prof.clone()).unwrap();
+        let mut lin_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+        let mut win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+
+        // Mutual revocation at epoch 3; compromised Linux also piles on extra epochs.
+        mac_c.revoke_member(&mac.id, did(&lin), "compromised").unwrap();
+        lin_c.revoke_member(&lin.id, did(&mac), "takeover").unwrap();
+        lin_c.add_member(&lin.id, rogue.prof.clone()).unwrap();
+        lin_c.revoke_member(&lin.id, did(&win), "takeover").unwrap();
+        assert!(lin_c.current_epoch() > mac_c.current_epoch());
+
+        // Win hears Linux first, then the founder: converges on the founder's branch.
+        assert!(matches!(
+            pull(&mut win_c, &lin_c, did(&lin)),
+            ChainMerge::FastForward { .. }
+        ));
+        assert!(matches!(
+            pull(&mut win_c, &mac_c, did(&mac)),
+            ChainMerge::SwitchedFork { fork_epoch: 3, .. }
+        ));
+        assert_eq!(win_c.head_hash().unwrap(), mac_c.head_hash().unwrap());
+        assert!(win_c.is_revoked(&did(&lin)));
+        assert!(!win_c.is_active_member(&did(&rogue)));
+        // The founder never adopts the junior's branch.
+        assert!(matches!(
+            pull(&mut mac_c, &lin_c, did(&lin)),
+            ChainMerge::LocalForkWins { fork_epoch: 3 }
+        ));
+        // A revoked device's orphaned operations are never replayed.
+        let ChainMerge::SwitchedFork { orphaned, .. } = pull(&mut lin_c, &mac_c, did(&mac)) else {
+            panic!("linux must switch");
+        };
+        assert!(lin_c.is_revoked(&did(&lin)));
+        assert!(mac_c.replay_plan(&orphaned, did(&mac)).is_empty());
+        assert!(win_c.replay_plan(&orphaned, did(&win)).is_empty());
+    }
+
+    #[test]
+    fn sticky_revocation_from_losing_branch_is_re_signed() {
+        let (mac, win, lin, android) = (dev("mac"), dev("win"), dev("lin"), dev("android"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, lin.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, android.prof.clone()).unwrap();
+        let mut win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+
+        // Epoch 4: win revokes android while the (more senior) founder revokes linux.
+        win_c.revoke_member(&win.id, did(&android), "lost").unwrap();
+        mac_c.revoke_member(&mac.id, did(&lin), "sold").unwrap();
+
+        let ChainMerge::SwitchedFork { orphaned, .. } = pull(&mut win_c, &mac_c, did(&mac)) else {
+            panic!("founder's revoke wins on seniority");
+        };
+        assert!(win_c.is_active_member(&did(&android)), "losing revoke undone by switch");
+        let plan = win_c.replay_plan(&orphaned, did(&win));
+        assert_eq!(
+            plan,
+            vec![ReplayOp::Revoke {
+                target: did(&android),
+                reason: "lost".into()
+            }]
+        );
+        win_c.revoke_member(&win.id, did(&android), "lost").unwrap();
+        assert!(matches!(
+            pull(&mut mac_c, &win_c, did(&win)),
+            ChainMerge::FastForward { applied: 1 }
+        ));
+        assert!(mac_c.is_revoked(&did(&android)) && mac_c.is_revoked(&did(&lin)));
+        assert_eq!(mac_c.key_status(), KeyStatus::Current);
+        assert_eq!(mac_c.epoch_secret_key(), win_c.epoch_secret_key());
+    }
+
+    #[test]
+    fn rejects_tampered_gapped_and_foreign_chains() {
+        let (mac, win, other) = (dev("mac"), dev("win"), dev("other"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        let mut win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+        let ep2 = mac_c.add_member(&mac.id, other.prof.clone()).unwrap();
+        let ep3 = mac_c.revoke_member(&mac.id, did(&other), "x").unwrap().0;
+
+        let mut tampered = ep2.clone();
+        tampered.body.timestamp_ms += 1;
+        assert!(win_c.merge_remote_chain(&[tampered], false).is_err());
+        assert!(matches!(
+            win_c.merge_remote_chain(std::slice::from_ref(&ep3), false),
+            Err(CircleError::NonMonotonicEpoch { .. })
+        ));
+        let foreign = CircleManager::create(&other.id, other.prof.clone()).unwrap();
+        assert!(matches!(
+            win_c.merge_remote_chain(&foreign.snapshot().epoch_chain, true),
+            Err(CircleError::CircleIdMismatch)
+        ));
+        assert_eq!(win_c.current_epoch(), 1, "failed merges leave state untouched");
+        assert_eq!(
+            win_c.merge_remote_chain(&[ep2, ep3], false).unwrap(),
+            ChainMerge::FastForward { applied: 2 }
+        );
+    }
+
+    #[test]
+    fn v0_2_0_snapshot_without_key_binding_still_loads_and_recovers() {
+        #[derive(serde::Serialize)]
+        struct LegacySnapshot {
+            latest_epoch: CircleEpoch,
+            epoch_chain: Vec<CircleEpoch>,
+            circle_secret_epoch_key: [u8; 32],
+        }
+        let (mac, win) = (dev("mac"), dev("win"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        let snap = mac_c.snapshot();
+        let mut bytes = Vec::new();
+        ciborium::into_writer(
+            &LegacySnapshot {
+                latest_epoch: snap.latest_epoch.clone(),
+                epoch_chain: snap.epoch_chain.clone(),
+                circle_secret_epoch_key: snap.circle_secret_epoch_key,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        let decoded: CircleSnapshot = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.key_epoch_hash, None);
+        let mut legacy = CircleManager::from_verified_snapshot(decoded).unwrap();
+        assert_eq!(legacy.key_status(), KeyStatus::Legacy);
+        assert_eq!(legacy.epoch_secret_key(), mac_c.epoch_secret_key());
+        // Legacy grants are handed out but flagged unverified.
+        assert!(!legacy.key_grant().unwrap().verified);
+        // A verified grant upgrades the binding without changing the key.
+        assert_eq!(
+            legacy.apply_key_grant(&mac_c.key_grant().unwrap(), did(&mac)),
+            KeyApply::Installed
+        );
+        assert_eq!(legacy.key_status(), KeyStatus::Current);
+
+        // A legacy key followed by a missed rotation becomes stale, then recovers.
+        let mut legacy2 = CircleManager::from_verified_snapshot(
+            ciborium::from_reader(bytes.as_slice()).unwrap(),
+        )
+        .unwrap();
+        let (ep, _) = mac_c.revoke_member(&mac.id, did(&win), "x").unwrap();
+        legacy2.apply_remote_epoch(ep).unwrap();
+        assert_eq!(legacy2.key_status(), KeyStatus::Stale);
     }
 }

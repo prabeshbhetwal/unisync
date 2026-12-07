@@ -89,4 +89,26 @@ pub struct CircleSnapshot {
     /// Current 256-bit circle epoch secret (rotated on every device revocation).
     /// Used to derive offline relay AEAD keys and circle routing tags.
     pub circle_secret_epoch_key: [u8; 32],
+    /// `epoch_hash()` of the rotation epoch (the latest `Create` / `RevokeMember` epoch) that
+    /// `circle_secret_epoch_key` belongs to. `None` for snapshots written by v0.2.0 and older
+    /// (legacy key: still used, but replaceable by a verified grant). A value that does not match
+    /// the current chain's rotation epoch marks the key as stale (a rotation was missed).
+    #[serde(default)]
+    pub key_epoch_hash: Option<[u8; 32]>,
+}
+
+/// Authenticated delivery of the circle epoch secret over an mTLS session to an active member.
+///
+/// Bound to a specific rotation epoch by both number and hash so a grant minted on a competing
+/// branch, or for a superseded rotation, can never be installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircleKeyGrant {
+    pub circle_id: CircleId,
+    /// Epoch number of the `Create` / `RevokeMember` epoch that minted this key.
+    pub key_epoch: u64,
+    /// `epoch_hash()` of that rotation epoch.
+    pub rotation_epoch_hash: [u8; 32],
+    pub circle_secret_epoch_key: [u8; 32],
+    /// `false` when the granter itself only holds a legacy (unverified) key.
+    pub verified: bool,
 }

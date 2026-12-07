@@ -1,6 +1,6 @@
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
-use crate::circle::{CircleError, CircleManager};
+use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
 use crate::clock::{now_unix_ms, HlcClock};
 use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault};
 #[cfg(feature = "iroh-transport")]
@@ -10,8 +10,8 @@ use crate::network::{
     MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT, UNISYNC_PAIR_ALPN,
 };
 use crate::pairing::{
-    generate_pin6, generate_qr_secret, PairingAcceptor, PairingError, PairingGuard,
-    PairingInitiator,
+    generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
+    PairingInitiatorSession,
 };
 use crate::policy::{
     classify_text, evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
@@ -23,9 +23,11 @@ use crate::transfer::{
     FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream, TransferDirection,
     TransferSnapshot, TransferStatus,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -33,9 +35,10 @@ use thiserror::Error;
 use tokio::sync::{broadcast, oneshot, RwLock as AsyncRwLock};
 use tracing::{debug, info, warn};
 use unisync_protocol::{
-    validate_relative_path, BlobRef, CircleId, DeviceId, DeviceProfile, EndpointAddr, FileEntry,
-    PairingCancel, PairingMessage, PairingMode, PasteMutation, PasteRecord, PasteRepresentation,
-    PasteType, PlatformKind, QrPairingPayload, TransportTier, WireMessage,
+    validate_relative_path, BlobRef, CircleEpoch, CircleId, CircleKeyGrant, DeviceId,
+    DeviceProfile, EndpointAddr, FileEntry, PairingCancel, PairingMessage, PairingMode,
+    PairingOffer, PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind,
+    QrPairingPayload, TransportTier, WireMessage,
     DEFAULT_LOCAL_REF_THRESHOLD_BYTES, DEFAULT_WAN_MAX_FILE_BYTES, FILE_CHUNK_SIZE,
     PROTOCOL_VERSION, UNISYNC_ALPN,
 };
@@ -155,6 +158,53 @@ struct PendingAcceptorSecret {
     expires_at_ms: u64,
 }
 
+/// Result of [`UniSyncEngine::reconcile_circle_with_peer`].
+#[derive(Debug, Clone)]
+pub struct CircleReconcileOutcome {
+    /// `None` when a reconcile with this peer was already in flight (skipped).
+    pub merge: Option<ChainMerge>,
+    pub key_status: KeyStatus,
+    pub circle_id: CircleId,
+    pub epoch: u64,
+    /// Epochs this device re-signed from an orphaned branch (sticky revokes / own re-adds).
+    pub replayed_epochs: usize,
+    /// The adopted head explicitly revoked this device (it reset to a fresh solo circle).
+    pub self_revoked: bool,
+    /// Live sessions closed because the new head no longer authorizes them.
+    pub sessions_closed: usize,
+}
+
+/// One dialable pairing route; every route of an attempt shares one replay-safe session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PairCandidate {
+    Direct(SocketAddr),
+    #[cfg_attr(not(feature = "iroh-transport"), allow(dead_code))]
+    Iroh(String),
+}
+
+struct ReconcileInflight<'a> {
+    set: &'a Mutex<HashSet<DeviceId>>,
+    peer: DeviceId,
+}
+
+impl<'a> ReconcileInflight<'a> {
+    fn acquire(set: &'a Mutex<HashSet<DeviceId>>, peer: DeviceId) -> Option<Self> {
+        if set.lock().expect("reconcile lock").insert(peer) {
+            Some(Self { set, peer })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ReconcileInflight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.set.lock() {
+            s.remove(&self.peer);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActivePeerLink {
     device_id: DeviceId,
@@ -179,6 +229,8 @@ pub struct UniSyncEngine {
     relay: RwLock<Option<RelayClient>>,
     pairing_guard: Mutex<PairingGuard>,
     pending_pairing: Mutex<Option<PendingAcceptorSecret>>,
+    pairing_sessions: Mutex<AcceptorSessionTable>,
+    reconcile_inflight: Mutex<HashSet<DeviceId>>,
     peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
     peer_endpoints: RwLock<HashMap<DeviceId, Vec<EndpointAddr>>>,
     transfers: Arc<FileTransferStore>,
@@ -281,6 +333,8 @@ impl UniSyncEngine {
             relay: RwLock::new(relay),
             pairing_guard: Mutex::new(PairingGuard::new()),
             pending_pairing: Mutex::new(None),
+            pairing_sessions: Mutex::new(AcceptorSessionTable::new()),
+            reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: AsyncRwLock::new(HashMap::new()),
             peer_endpoints: RwLock::new(HashMap::new()),
             transfers,
@@ -643,12 +697,20 @@ impl UniSyncEngine {
         addr: SocketAddr,
         pin: &str,
     ) -> Result<DeviceProfile, EngineError> {
-        self.run_initiator_pairing_quic(addr, PairingMode::Pin6, pin.as_bytes())
-            .await
+        self.run_pairing_candidates(
+            PairingMode::Pin6,
+            pin.as_bytes(),
+            vec![PairCandidate::Direct(addr)],
+            std::time::Duration::from_secs(15),
+        )
+        .await
     }
 
-    /// Pairs using either a direct `host:port` (with crisp 3 s timeout and automatic fallback to
-    /// `fallback_iroh_node_id` if firewalled) OR a direct `iroh` NodeId.
+    /// Pairs using a direct `ip:port`, a `hostname:port` (every resolved address is tried),
+    /// or a bare `iroh` NodeId. All dialable alternatives (resolved addresses, mDNS-discovered
+    /// endpoints of the same device, then `fallback_iroh_node_id`) share ONE SPAKE2 session, so
+    /// falling back after a partial handshake replays the same frames instead of burning the
+    /// single-use PIN.
     pub async fn pair_with_pin_auto(
         self: &Arc<Self>,
         target: &str,
@@ -656,34 +718,43 @@ impl UniSyncEngine {
         fallback_iroh_node_id: Option<&str>,
     ) -> Result<DeviceProfile, EngineError> {
         let trimmed = target.trim();
+        let mut seeds: Vec<SocketAddr> = Vec::new();
+        let mut iroh_target = fallback_iroh_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-            match tokio::time::timeout(
+            seeds.push(sock);
+        } else if let Some((host, port)) = split_host_port(trimmed) {
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                self.pair_with_pin(sock, pin),
+                tokio::net::lookup_host((host, port)),
             )
             .await
             {
-                Ok(Ok(peer)) => return Ok(peer),
-                Ok(Err(e)) => {
-                    if let Some(node_id) = fallback_iroh_node_id {
-                        if let Ok(peer) = self.pair_with_iroh_pin(node_id, pin).await {
-                            return Ok(peer);
-                        }
-                    }
-                    return Err(e);
-                }
-                Err(_) => {
-                    if let Some(node_id) = fallback_iroh_node_id {
-                        return self.pair_with_iroh_pin(node_id, pin).await;
-                    }
-                    return Err(NetworkError::Quic(format!(
-                        "direct connect to {sock} timed out (tip: use QR or iroh NodeId if blocked by firewall)"
-                    ))
-                    .into());
-                }
+                seeds.extend(addrs);
             }
+            if seeds.is_empty() && iroh_target.is_none() {
+                return Err(NetworkError::Quic(format!("could not resolve {trimmed}")).into());
+            }
+        } else {
+            // Bare iroh NodeId is the primary target.
+            iroh_target = Some(trimmed.to_string());
         }
-        self.pair_with_iroh_pin(trimmed, pin).await
+        let candidates = self.build_pair_candidates(&seeds, None, iroh_target);
+        if candidates.is_empty() {
+            return Err(NetworkError::Quic(format!(
+                "no dialable address for {trimmed} (address family not supported by local socket)"
+            ))
+            .into());
+        }
+        self.run_pairing_candidates(
+            PairingMode::Pin6,
+            pin.as_bytes(),
+            candidates,
+            std::time::Duration::from_secs(3),
+        )
+        .await
     }
 
     /// Connects to a peer over Tier 3 `iroh` P2P QUIC `/unisync/pair/1` using its `EndpointId`
@@ -695,8 +766,13 @@ impl UniSyncEngine {
     ) -> Result<DeviceProfile, EngineError> {
         #[cfg(feature = "iroh-transport")]
         {
-            self.run_initiator_pairing_iroh(node_id, PairingMode::Pin6, pin.as_bytes())
-                .await
+            self.run_pairing_candidates(
+                PairingMode::Pin6,
+                pin.as_bytes(),
+                vec![PairCandidate::Iroh(node_id.trim().to_string())],
+                std::time::Duration::from_secs(3),
+            )
+            .await
         }
         #[cfg(not(feature = "iroh-transport"))]
         {
@@ -705,9 +781,9 @@ impl UniSyncEngine {
         }
     }
 
-    /// Parses a `unisync://pair/v1/...` QR URI, dials the best endpoint (LAN/Tailscale first,
-    /// falling back automatically to Tier 3 `iroh` P2P QUIC), runs the full encrypted SPAKE2
-    /// handshake, and joins the Signed Device Circle.
+    /// Parses a `unisync://pair/v1/...` QR URI, dials every dialable endpoint (filtered to
+    /// address families the local socket supports, plus mDNS-discovered alternatives of the
+    /// same device), falling back to Tier 3 `iroh`, all within one replay-safe SPAKE2 session.
     pub async fn pair_with_qr_uri(
         self: &Arc<Self>,
         uri: &str,
@@ -716,88 +792,211 @@ impl UniSyncEngine {
         if now_unix_ms() > payload.expires_at_ms {
             return Err(PairingError::CredentialConsumed.into());
         }
-        // Try ranked LAN/VPN endpoints first with a crisp 3s timeout so firewalled NICs fall back quickly.
-        let mut last_err = None;
-        for ep in &payload.endpoints {
-            if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, ep.port);
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    self.run_initiator_pairing_quic(addr, PairingMode::QrSecret, &payload.pake_secret),
-                )
-                .await
-                {
-                    Ok(Ok(peer)) => return Ok(peer),
-                    Ok(Err(e)) => last_err = Some(e),
-                    Err(_) => {
-                        last_err = Some(NetworkError::Quic(format!("direct connect to {addr} timed out")).into());
+        let seeds: Vec<SocketAddr> = payload
+            .endpoints
+            .iter()
+            .filter_map(|ep| ep.ip.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, ep.port)))
+            .collect();
+        let candidates =
+            self.build_pair_candidates(&seeds, Some(payload.device_id), payload.iroh_node_id.clone());
+        if candidates.is_empty() {
+            return Err(EngineError::State("no reachable endpoint in QR code".into()));
+        }
+        self.run_pairing_candidates(
+            PairingMode::QrSecret,
+            &payload.pake_secret,
+            candidates,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+    }
+
+    fn dialable(&self, addr: &SocketAddr) -> bool {
+        self.quic.local_addr().is_ipv6() || addr.is_ipv4()
+    }
+
+    /// Ordered, de-duplicated, family-filtered candidate list: seeds first, then every other
+    /// discovered endpoint of a device that owns a seed (or of `device`), then iroh.
+    fn build_pair_candidates(
+        &self,
+        seeds: &[SocketAddr],
+        device: Option<DeviceId>,
+        iroh_node_id: Option<String>,
+    ) -> Vec<PairCandidate> {
+        let mut direct: Vec<SocketAddr> = seeds.to_vec();
+        {
+            let map = self.peer_endpoints.read().expect("endpoints lock");
+            for (id, eps) in map.iter() {
+                let owns_seed = eps.iter().any(|e| {
+                    seeds
+                        .iter()
+                        .any(|s| e.port == s.port() && e.ip.parse::<IpAddr>().ok() == Some(s.ip()))
+                });
+                if device == Some(*id) || owns_seed {
+                    for e in eps {
+                        if let Ok(ip) = e.ip.parse::<IpAddr>() {
+                            direct.push(SocketAddr::new(ip, e.port));
+                        }
                     }
                 }
             }
         }
-        // Fallback to Tier 3 iroh P2P QUIC (traverses NATs, 5G, and OS firewalls with zero port forwarding)
-        #[cfg(feature = "iroh-transport")]
-        if let Some(node_id) = payload.iroh_node_id.as_deref() {
-            match self
-                .run_initiator_pairing_iroh(node_id, PairingMode::QrSecret, &payload.pake_secret)
-                .await
-            {
-                Ok(peer) => return Ok(peer),
-                Err(e) => last_err = Some(e),
+        let mut out: Vec<PairCandidate> = Vec::new();
+        for addr in direct {
+            let cand = PairCandidate::Direct(addr);
+            if self.dialable(&addr) && !out.contains(&cand) {
+                out.push(cand);
             }
         }
-        Err(last_err.unwrap_or_else(|| EngineError::State("no reachable endpoint in QR code".into())))
+        #[cfg(feature = "iroh-transport")]
+        if self.iroh.is_some() {
+            if let Some(node) = iroh_node_id.filter(|n| !n.is_empty()) {
+                out.push(PairCandidate::Iroh(node));
+            }
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        let _ = iroh_node_id;
+        out
     }
 
-    #[cfg(feature = "iroh-transport")]
-    async fn run_initiator_pairing_iroh(
+    /// Runs one SPAKE2 session across `candidates`. A candidate failing on a network error moves
+    /// on to the next one, replaying the identical Intent/Proof (the acceptor serves its cached
+    /// Offer/Commit), so a commit lost on direct QUIC is recovered over iroh or another address
+    /// without a second credential attempt. If the acceptor already engaged the credential, a
+    /// second, more patient pass is made before giving up.
+    async fn run_pairing_candidates(
         self: &Arc<Self>,
-        node_id: &str,
         mode: PairingMode,
         secret: &[u8],
+        candidates: Vec<PairCandidate>,
+        direct_timeout: std::time::Duration,
     ) -> Result<DeviceProfile, EngineError> {
-        let iroh = self
-            .iroh
-            .as_ref()
-            .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
-        let conn = iroh.connect_for_pairing(node_id).await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        let session = Mutex::new(PairingInitiatorSession::start(
+            self.identity.clone(),
+            self.local_profile(),
+            mode,
+            secret,
+        ));
+        let mut last_err: Option<EngineError> = None;
+        for pass in 0..2u32 {
+            if pass == 1 && !session.lock().expect("pairing session lock").credential_engaged() {
+                break;
+            }
+            for cand in &candidates {
+                let limit = match cand {
+                    PairCandidate::Direct(_) if pass == 0 => direct_timeout,
+                    PairCandidate::Direct(_) => direct_timeout.max(std::time::Duration::from_secs(10)),
+                    PairCandidate::Iroh(_) if pass == 0 => std::time::Duration::from_secs(20),
+                    PairCandidate::Iroh(_) => std::time::Duration::from_secs(30),
+                };
+                match tokio::time::timeout(limit, self.attempt_pairing_candidate(&session, cand)).await
+                {
+                    Ok(Ok((joined, peer))) => {
+                        return self.finalize_pairing_join(joined, peer, cand).await;
+                    }
+                    Ok(Err(e)) if is_retryable_pairing_error(&e) => {
+                        debug!("pairing via {cand:?} failed, trying next route: {e}");
+                        last_err = Some(e);
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        last_err = Some(
+                            NetworkError::Quic(format!("pairing via {cand:?} timed out")).into(),
+                        );
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| EngineError::State("no pairing route available".into())))
+    }
 
-        let (mut initiator, intent) =
-            PairingInitiator::start(self.identity.clone(), self.local_profile(), mode, secret);
+    async fn attempt_pairing_candidate(
+        self: &Arc<Self>,
+        session: &Mutex<PairingInitiatorSession>,
+        cand: &PairCandidate,
+    ) -> Result<(CircleManager, DeviceProfile), EngineError> {
+        // Keep the connection alive for the lifetime of the attempt.
+        let (mut send, mut recv, _conn): (PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>) =
+            match cand {
+                PairCandidate::Direct(addr) => {
+                    let conn = self.quic.connect_for_pairing(*addr).await?;
+                    let (s, r) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+                    (PeerSendStream::Quic(s), PeerRecvStream::Quic(r), Box::new(conn))
+                }
+                #[cfg(feature = "iroh-transport")]
+                PairCandidate::Iroh(node_id) => {
+                    let iroh = self
+                        .iroh
+                        .as_ref()
+                        .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
+                    let conn = iroh.connect_for_pairing(node_id).await?;
+                    let (s, r) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+                    (PeerSendStream::Iroh(s), PeerRecvStream::Iroh(r), Box::new(conn))
+                }
+                #[cfg(not(feature = "iroh-transport"))]
+                PairCandidate::Iroh(_) => {
+                    return Err(EngineError::State("iroh transport feature is disabled".into()))
+                }
+            };
 
-        write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Intent(intent))).await?;
-
-        let offer = match read_iroh_message(&mut recv).await? {
+        let intent = session.lock().expect("pairing session lock").intent().clone();
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Intent(intent)))
+            .await?;
+        let offer = match recv.read_wire().await? {
             Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
             Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
                 return Err(PairingError::Spake2(c.reason).into());
             }
-            _ => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
+            Some(_) => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
+            None => return Err(NetworkError::Quic("pairing stream closed before Offer".into()).into()),
         };
-
-        let proof = initiator.process_offer(&offer)?;
-        write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Proof(proof))).await?;
-
-        let commit = match read_iroh_message(&mut recv).await? {
+        let proof = session
+            .lock()
+            .expect("pairing session lock")
+            .handle_offer(&offer)?;
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Proof(proof)))
+            .await?;
+        let commit = match recv.read_wire().await? {
             Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
             Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
                 return Err(PairingError::Spake2(c.reason).into());
             }
-            _ => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
+            Some(_) => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
+            None => return Err(NetworkError::Quic("pairing stream closed before Commit".into()).into()),
         };
-        let _ = send.finish();
+        send.finish().await;
+        let joined = session
+            .lock()
+            .expect("pairing session lock")
+            .handle_commit(&commit)?;
+        Ok(joined)
+    }
 
-        let (joined_circle, peer_profile) = initiator.finish_commit(&commit)?;
-        let circle_id = joined_circle.circle_id();
-        let epoch = joined_circle.current_epoch();
-        let member_count = joined_circle.active_members().len();
-
-        self.storage.save_circle_snapshot(joined_circle.snapshot())?;
-        *self.circle.write().expect("circle lock") = Some(joined_circle);
+    /// Durably persists the joined circle BEFORE installing it, revokes every live session the
+    /// new circle does not authorize (prior-circle peers), then opens the trusted session.
+    async fn finalize_pairing_join(
+        self: &Arc<Self>,
+        joined: CircleManager,
+        peer_profile: DeviceProfile,
+        via: &PairCandidate,
+    ) -> Result<DeviceProfile, EngineError> {
+        let circle_id = joined.circle_id();
+        let epoch = joined.current_epoch();
+        let member_count = joined.active_members().len();
+        {
+            let mut guard = self.circle.write().expect("circle lock");
+            self.storage.save_circle_snapshot(joined.snapshot())?;
+            *guard = Some(joined);
+        }
+        // Credentials armed for the previous circle must not admit devices into the new one.
+        *self.pending_pairing.lock().expect("pairing lock") = None;
+        self.enforce_live_membership().await;
 
         let _ = self.events.send(EngineEvent::CircleUpdated {
             circle_id,
@@ -810,84 +1009,32 @@ impl UniSyncEngine {
             epoch,
         });
 
-        let target_node = peer_profile
-            .iroh_node_id
-            .as_deref()
-            .unwrap_or(node_id);
-        let _ = self.connect_peer_iroh(peer_profile.device_id, target_node).await;
-        Ok(peer_profile)
-    }
-
-    async fn run_initiator_pairing_quic(
-        self: &Arc<Self>,
-        addr: SocketAddr,
-        mode: PairingMode,
-        secret: &[u8],
-    ) -> Result<DeviceProfile, EngineError> {
-        let conn = self.quic.connect_for_pairing(addr).await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
-
-        let (mut initiator, intent) =
-            PairingInitiator::start(self.identity.clone(), self.local_profile(), mode, secret);
-
-        write_wire_message(&mut send, &WireMessage::Pairing(PairingMessage::Intent(intent))).await?;
-
-        let offer = match read_wire_message(&mut recv).await? {
-            Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
-            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
-                return Err(PairingError::Spake2(c.reason).into());
+        match via {
+            PairCandidate::Direct(addr) => {
+                self.record_peer_endpoint(
+                    peer_profile.device_id,
+                    EndpointAddr {
+                        ip: addr.ip().to_string(),
+                        port: addr.port(),
+                        prefix_len: if addr.is_ipv4() { 24 } else { 64 },
+                        tier: TransportTier::Lan,
+                        interface_name: None,
+                        last_seen_ms: now_unix_ms(),
+                    },
+                );
+                let _ = self.connect_peer_quic(peer_profile.device_id, *addr).await;
             }
-            _ => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
-        };
-
-        let proof = initiator.process_offer(&offer)?;
-        write_wire_message(&mut send, &WireMessage::Pairing(PairingMessage::Proof(proof))).await?;
-
-        let commit = match read_wire_message(&mut recv).await? {
-            Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
-            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
-                return Err(PairingError::Spake2(c.reason).into());
+            #[cfg(feature = "iroh-transport")]
+            PairCandidate::Iroh(node_id) => {
+                let target = peer_profile
+                    .iroh_node_id
+                    .clone()
+                    .unwrap_or_else(|| node_id.clone());
+                let _ = self.connect_peer_iroh(peer_profile.device_id, &target).await;
             }
-            _ => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
-        };
-        let _ = send.finish();
-
-        let (joined_circle, peer_profile) = initiator.finish_commit(&commit)?;
-        let circle_id = joined_circle.circle_id();
-        let epoch = joined_circle.current_epoch();
-        let member_count = joined_circle.active_members().len();
-
-        self.storage.save_circle_snapshot(joined_circle.snapshot())?;
-        *self.circle.write().expect("circle lock") = Some(joined_circle);
-
-        // Remember the endpoint we just paired over and immediately open a trusted mTLS sync session!
-        self.record_peer_endpoint(
-            peer_profile.device_id,
-            EndpointAddr {
-                ip: addr.ip().to_string(),
-                port: addr.port(),
-                prefix_len: if addr.is_ipv4() { 24 } else { 64 },
-                tier: TransportTier::Lan,
-                interface_name: None,
-                last_seen_ms: now_unix_ms(),
-            },
-        );
-
-        let _ = self.events.send(EngineEvent::CircleUpdated {
-            circle_id,
-            epoch,
-            member_count,
-        });
-        let _ = self.events.send(EngineEvent::PairingCompleted {
-            peer: peer_profile.clone(),
-            circle_id,
-            epoch,
-        });
-
-        let _ = self.connect_peer_quic(peer_profile.device_id, addr).await;
+            #[cfg(not(feature = "iroh-transport"))]
+            PairCandidate::Iroh(_) => {}
+        }
         Ok(peer_profile)
     }
 
@@ -1380,45 +1527,38 @@ impl UniSyncEngine {
         target: DeviceId,
         reason: impl Into<String>,
     ) -> Result<(), EngineError> {
-        let (signed_epoch, new_secret, circle_id, member_count) = {
+        // Sign on a copy; install only after the new epoch + rotated key are durably persisted.
+        let (signed_epoch, circle_id, member_count) = {
             let mut guard = self.circle.write().expect("circle lock");
-            let circle = guard
-                .as_mut()
+            let current = guard
+                .as_ref()
                 .ok_or_else(|| EngineError::State("no active circle".into()))?;
-            let (ep, secret) = circle.revoke_member(&self.identity, target, reason)?;
-            self.storage.save_circle_snapshot(circle.snapshot())?;
-            (ep, secret, circle.circle_id(), circle.active_members().len())
+            let mut next = current.clone();
+            let (ep, _secret) = next.revoke_member(&self.identity, target, reason)?;
+            self.storage.save_circle_snapshot(next.snapshot())?;
+            let info = (ep, next.circle_id(), next.active_members().len());
+            *guard = Some(next);
+            info
         };
 
         // Notify the revoked peer of the signed revocation epoch (WITHOUT the new epoch secret!)
-        // so it cleanly resets its UI to solo mode, then immediately sever its connection.
-        if let Some(link) = self.peer_links.write().await.remove(&target) {
-            let _ = tokio::time::timeout(
+        // so it cleanly resets its UI to solo mode, then immediately sever every session the
+        // new head no longer authorizes.
+        let target_link = self.peer_links.read().await.get(&target).cloned();
+        if let Some(link) = target_link {
+            self.send_and_await_delivery(
+                &link,
+                &WireMessage::CircleUpdate(signed_epoch.clone()),
                 std::time::Duration::from_secs(2),
-                self.send_via_link(&link, &WireMessage::CircleUpdate(signed_epoch.clone())),
             )
             .await;
-            if let Some(q) = link.quic {
-                q.close(1u32.into(), b"revoked");
-            }
-            #[cfg(feature = "iroh-transport")]
-            if let Some(i) = link.iroh {
-                i.close(1u32.into(), b"revoked");
-            }
         }
+        self.enforce_live_membership().await;
 
         let epoch_num = signed_epoch.body.epoch;
         self.broadcast_wire_message(&WireMessage::CircleUpdate(signed_epoch), false)
             .await;
-        self.broadcast_wire_message(
-            &WireMessage::CircleKeyRotation {
-                circle_id,
-                epoch: epoch_num,
-                circle_secret_epoch_key: new_secret,
-            },
-            false,
-        )
-        .await;
+        self.send_current_key_to_live_members().await;
 
         let _ = self.events.send(EngineEvent::CircleUpdated {
             circle_id,
@@ -2569,141 +2709,150 @@ impl UniSyncEngine {
     }
 
     async fn handle_incoming_pairing_quic(self: &Arc<Self>, conn: quinn::Connection) {
-        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        let Ok((send, recv)) = conn.accept_bi().await else {
             return;
         };
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) =
-            read_wire_message(&mut recv).await
+        self.serve_pairing_stream(PeerSendStream::Quic(send), PeerRecvStream::Quic(recv))
+            .await;
+    }
+
+    /// Acceptor side of SPAKE2 pairing, identical for direct QUIC and iroh.
+    ///
+    /// Replay safety: a byte-identical Intent for a known `session_id` is answered from the
+    /// session cache (even after the PIN/QR was consumed or cleared) without touching the guard;
+    /// a byte-identical Proof after commit re-sends the cached Commit without signing another
+    /// epoch. Any other session needs the armed credential and consumes its single attempt.
+    /// Atomicity: the new epoch is durably persisted BEFORE the Commit is sent.
+    async fn serve_pairing_stream(
+        self: &Arc<Self>,
+        mut send: PeerSendStream,
+        mut recv: PeerRecvStream,
+    ) {
+        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) = recv.read_wire().await
         else {
             return;
         };
+        let session_id = intent.session_id;
 
-        let pending = {
-            let guard = self.pending_pairing.lock().expect("pairing lock");
-            guard.as_ref().map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms))
+        let offer_res: Result<PairingOffer, String> = {
+            let now = now_unix_ms();
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            match table.lookup_intent(now, &intent) {
+                Some(replayed) => replayed.map_err(|e| e.to_string()),
+                None => {
+                    let pending = self
+                        .pending_pairing
+                        .lock()
+                        .expect("pairing lock")
+                        .as_ref()
+                        .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
+                    match pending {
+                        None => Err("pairing not active on acceptor".to_string()),
+                        Some((_, _, expires_at_ms)) if now > expires_at_ms => {
+                            Err("pairing code expired".to_string())
+                        }
+                        Some((mode, secret, expires_at_ms)) => {
+                            let mut guard = self.pairing_guard.lock().expect("guard lock");
+                            table
+                                .handle_intent(
+                                    now,
+                                    &self.identity,
+                                    self.local_profile(),
+                                    mode,
+                                    &secret,
+                                    expires_at_ms,
+                                    &mut guard,
+                                    &intent,
+                                )
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                }
+            }
         };
-        let Some((expected_mode, secret_bytes, expires_at_ms)) = pending else {
-            let _ = write_wire_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing not active on acceptor".into(),
-                })),
-            )
-            .await;
-            return;
-        };
-        if now_unix_ms() > expires_at_ms {
-            let _ = write_wire_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing code expired".into(),
-                })),
-            )
-            .await;
-            return;
-        }
-
-        let accept_res = {
-            let mut guard = self.pairing_guard.lock().expect("guard lock");
-            PairingAcceptor::accept_intent(
-                self.identity.clone(),
-                self.local_profile(),
-                expected_mode,
-                &secret_bytes,
-                &mut guard,
-                &intent,
-            )
-        };
-        let (acceptor, offer) = match accept_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = write_wire_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
+        let offer = match offer_res {
+            Ok(o) => o,
+            Err(reason) => {
+                send_pairing_cancel(&mut send, session_id, reason).await;
                 return;
             }
         };
-
-        if write_wire_message(&mut send, &WireMessage::Pairing(PairingMessage::Offer(offer)))
+        if send
+            .write_wire(&WireMessage::Pairing(PairingMessage::Offer(offer)))
             .await
             .is_err()
         {
             return;
         }
 
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) =
-            read_wire_message(&mut recv).await
+        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) = recv.read_wire().await
         else {
             return;
         };
 
-        let commit_res = {
-            let mut circle_guard = self.circle.write().expect("circle lock");
+        let outcome = {
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut pguard = self.pairing_guard.lock().expect("guard lock");
-            match circle_guard.as_mut() {
-                Some(circle) => {
-                    let res = acceptor.verify_and_commit(&proof, circle, &mut pguard);
-                    if res.is_ok() {
-                        let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                    }
-                    res.map(|(c, p)| {
-                        (
-                            c,
-                            p,
-                            circle.snapshot().latest_epoch.clone(),
-                            circle.circle_id(),
-                            circle.current_epoch(),
-                            circle.active_members().len(),
-                        )
-                    })
-                }
-                None => Err(PairingError::Spake2("missing local circle".into())),
-            }
+            let mut circle_guard = self.circle.write().expect("circle lock");
+            let res = table.handle_proof(&proof, &mut pguard, |identity, profile| {
+                let current = circle_guard
+                    .as_ref()
+                    .ok_or_else(|| PairingError::Spake2("missing local circle".into()))?;
+                let mut next = current.clone();
+                next.add_member(identity, profile.clone())?;
+                self.storage
+                    .save_circle_snapshot(next.snapshot())
+                    .map_err(|e| {
+                        PairingError::Serialization(format!(
+                            "failed to persist circle before commit: {e}"
+                        ))
+                    })?;
+                *circle_guard = Some(next.clone());
+                Ok(next)
+            });
+            res.map(|o| {
+                let info = circle_guard.as_ref().map(|c| {
+                    (
+                        c.snapshot().latest_epoch.clone(),
+                        c.circle_id(),
+                        c.current_epoch(),
+                        c.active_members().len(),
+                    )
+                });
+                (o, info)
+            })
         };
 
-        match commit_res {
-            Ok((commit, joined_profile, new_epoch, circle_id, epoch_num, member_count)) => {
-                *self.pending_pairing.lock().expect("pairing lock") = None;
-                let _ = write_wire_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Commit(commit)),
-                )
-                .await;
-                let _ = send.finish();
-                // Wait briefly for the initiator to drain `Commit` before dropping this stream/connection
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), send.stopped()).await;
-
-                // Propagate the newly signed epoch to all OTHER already-connected circle devices!
-                self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
+        match outcome {
+            Ok((o, info)) => {
+                if o.newly_joined.is_some() {
+                    *self.pending_pairing.lock().expect("pairing lock") = None;
+                }
+                let _ = send
+                    .write_wire(&WireMessage::Pairing(PairingMessage::Commit(o.commit)))
                     .await;
+                finish_and_drain(&mut send, std::time::Duration::from_secs(3)).await;
 
-                let _ = self.events.send(EngineEvent::CircleUpdated {
-                    circle_id,
-                    epoch: epoch_num,
-                    member_count,
-                });
-                let _ = self.events.send(EngineEvent::PairingCompleted {
-                    peer: joined_profile,
-                    circle_id,
-                    epoch: epoch_num,
-                });
+                if let (Some(joined_profile), Some((new_epoch, circle_id, epoch_num, member_count))) =
+                    (o.newly_joined, info)
+                {
+                    // Propagate the newly signed epoch to all OTHER already-connected circle devices!
+                    self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
+                        .await;
+                    let _ = self.events.send(EngineEvent::CircleUpdated {
+                        circle_id,
+                        epoch: epoch_num,
+                        member_count,
+                    });
+                    let _ = self.events.send(EngineEvent::PairingCompleted {
+                        peer: joined_profile,
+                        circle_id,
+                        epoch: epoch_num,
+                    });
+                }
             }
             Err(e) => {
-                let _ = write_wire_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
+                send_pairing_cancel(&mut send, session_id, e.to_string()).await;
             }
         }
     }
@@ -2864,149 +3013,11 @@ impl UniSyncEngine {
 
     #[cfg(feature = "iroh-transport")]
     async fn handle_incoming_pairing_iroh(self: &Arc<Self>, conn: iroh::endpoint::Connection) {
-        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        let Ok((send, recv)) = conn.accept_bi().await else {
             return;
         };
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) =
-            read_iroh_message(&mut recv).await
-        else {
-            return;
-        };
-
-        let pending = {
-            let guard = self.pending_pairing.lock().expect("pairing lock");
-            guard.as_ref().map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms))
-        };
-        let Some((expected_mode, secret_bytes, expires_at_ms)) = pending else {
-            let _ = write_iroh_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing not active on acceptor".into(),
-                })),
-            )
+        self.serve_pairing_stream(PeerSendStream::Iroh(send), PeerRecvStream::Iroh(recv))
             .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            return;
-        };
-        if now_unix_ms() > expires_at_ms {
-            let _ = write_iroh_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing code expired".into(),
-                })),
-            )
-            .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            return;
-        }
-
-        let accept_res = {
-            let mut guard = self.pairing_guard.lock().expect("guard lock");
-            PairingAcceptor::accept_intent(
-                self.identity.clone(),
-                self.local_profile(),
-                expected_mode,
-                &secret_bytes,
-                &mut guard,
-                &intent,
-            )
-        };
-        let (acceptor, offer) = match accept_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = write_iroh_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-                return;
-            }
-        };
-
-        if write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Offer(offer)))
-            .await
-            .is_err()
-        {
-            return;
-        }
-
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) =
-            read_iroh_message(&mut recv).await
-        else {
-            return;
-        };
-
-        let commit_res = {
-            let mut circle_guard = self.circle.write().expect("circle lock");
-            let mut pguard = self.pairing_guard.lock().expect("guard lock");
-            match circle_guard.as_mut() {
-                Some(circle) => {
-                    let res = acceptor.verify_and_commit(&proof, circle, &mut pguard);
-                    if res.is_ok() {
-                        let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                    }
-                    res.map(|(c, p)| {
-                        (
-                            c,
-                            p,
-                            circle.snapshot().latest_epoch.clone(),
-                            circle.circle_id(),
-                            circle.current_epoch(),
-                            circle.active_members().len(),
-                        )
-                    })
-                }
-                None => Err(PairingError::Spake2("missing local circle".into())),
-            }
-        };
-
-        match commit_res {
-            Ok((commit, joined_profile, new_epoch, circle_id, epoch_num, member_count)) => {
-                *self.pending_pairing.lock().expect("pairing lock") = None;
-                let _ = write_iroh_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Commit(commit)),
-                )
-                .await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), send.stopped()).await;
-
-                self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
-                    .await;
-
-                let _ = self.events.send(EngineEvent::CircleUpdated {
-                    circle_id,
-                    epoch: epoch_num,
-                    member_count,
-                });
-                let _ = self.events.send(EngineEvent::PairingCompleted {
-                    peer: joined_profile,
-                    circle_id,
-                    epoch: epoch_num,
-                });
-            }
-            Err(e) => {
-                let _ = write_iroh_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            }
-        }
     }
 
     async fn handle_trusted_message(
@@ -3064,68 +3075,17 @@ impl UniSyncEngine {
                 None
             }
             WireMessage::CircleUpdate(epoch) => {
-                let mut self_was_revoked = false;
-                let updated = {
-                    let mut guard = self.circle.write().expect("circle lock");
-                    if let Some(circle) = guard.as_mut() {
-                        if circle.apply_remote_epoch(epoch).is_ok() {
-                            if !circle.is_active_member(&self.device_id()) {
-                                self_was_revoked = true;
-                                let prof = self.local_profile();
-                                if let Ok(fresh) = CircleManager::create(&self.identity, prof) {
-                                    let _ = self.storage.save_circle_snapshot(fresh.snapshot());
-                                    let info = (
-                                        fresh.circle_id(),
-                                        fresh.current_epoch(),
-                                        fresh.active_members().len(),
-                                    );
-                                    *guard = Some(fresh);
-                                    Some(info)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                                Some((
-                                    circle.circle_id(),
-                                    circle.current_epoch(),
-                                    circle.active_members().len(),
-                                ))
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+                // Next epoch: verified + persisted before install. Anything else (gap, competing
+                // head, older epoch) goes through authenticated chain reconciliation.
+                let circle_id = epoch.body.circle_id;
+                if let Err(e) = self
+                    .apply_circle_sync(from_peer, circle_id, false, vec![epoch], None, true)
+                    .await
+                {
+                    debug!("CircleUpdate from {from_peer} needs reconciliation: {e}");
+                    if !matches!(e, EngineError::Circle(CircleError::CircleIdMismatch)) {
+                        self.spawn_reconcile(from_peer, true);
                     }
-                };
-                if self_was_revoked {
-                    let drained: Vec<ActivePeerLink> = self
-                        .peer_links
-                        .write()
-                        .await
-                        .drain()
-                        .map(|(_, l)| l)
-                        .collect();
-                    for link in drained {
-                        if let Some(q) = link.quic {
-                            q.close(1u32.into(), b"revoked");
-                        }
-                        #[cfg(feature = "iroh-transport")]
-                        if let Some(i) = link.iroh {
-                            i.close(1u32.into(), b"revoked");
-                        }
-                        let _ = self.events.send(EngineEvent::PeerDisconnected {
-                            device_id: link.device_id,
-                        });
-                    }
-                }
-                if let Some((circle_id, epoch, member_count)) = updated {
-                    let _ = self.events.send(EngineEvent::CircleUpdated {
-                        circle_id,
-                        epoch,
-                        member_count,
-                    });
                 }
                 None
             }
@@ -3134,16 +3094,54 @@ impl UniSyncEngine {
                 epoch,
                 circle_secret_epoch_key,
             } => {
-                let mut guard = self.circle.write().expect("circle lock");
-                if let Some(circle) = guard.as_mut() {
-                    if circle.circle_id() == circle_id {
-                        if circle
-                            .apply_rotated_secret(epoch, circle_secret_epoch_key)
-                            .is_ok()
-                        {
-                            let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                        }
-                    }
+                // Legacy (v0.2.0) frame: bound by epoch number only.
+                self.apply_key_offer(from_peer, |c| {
+                    c.apply_legacy_rotation(circle_id, epoch, circle_secret_epoch_key, from_peer)
+                });
+                None
+            }
+            WireMessage::CircleKeyGrant(grant) => {
+                self.apply_key_offer(from_peer, |c| c.apply_key_grant(&grant, from_peer));
+                None
+            }
+            WireMessage::CircleSyncRequest {
+                circle_id,
+                head_epoch,
+                head_hash,
+                key_epoch_hash: _,
+            } => {
+                let self_id = self.device_id();
+                let guard = self.circle.read().expect("circle lock");
+                let c = guard.as_ref()?;
+                if c.circle_id() != circle_id {
+                    return None;
+                }
+                let (full_chain, epochs) = c.sync_payload_for(head_epoch, &head_hash);
+                // Signed epochs are public; the key only goes to an active member of our head.
+                let key_grant = if c.is_active_member(&from_peer) && c.is_active_member(&self_id) {
+                    c.key_grant()
+                } else {
+                    None
+                };
+                Some(WireMessage::CircleSyncResponse {
+                    circle_id,
+                    full_chain,
+                    epochs,
+                    key_grant,
+                })
+            }
+            WireMessage::CircleSyncResponse {
+                circle_id,
+                full_chain,
+                epochs,
+                key_grant,
+            } => {
+                // Unsolicited push from a peer whose branch is ahead of / beats ours.
+                if let Err(e) = self
+                    .apply_circle_sync(from_peer, circle_id, full_chain, epochs, key_grant, true)
+                    .await
+                {
+                    debug!("ignored circle sync push from {from_peer}: {e}");
                 }
                 None
             }
@@ -3269,6 +3267,393 @@ impl UniSyncEngine {
             }
             _ => None,
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Circle chain reconciliation (missed epochs, competing heads, key recovery)
+    // -------------------------------------------------------------------------
+
+    /// Transport registration hook: authenticated circle catch-up with `peer_id` over its live
+    /// session (call after the link is in `peer_links` and the remote can serve streams).
+    ///
+    /// Sends `CircleSyncRequest` on a fresh bidirectional stream, verifies the returned suffix /
+    /// full chain signature-by-signature, resolves competing heads deterministically, re-signs
+    /// sticky revocations from an orphaned branch, installs a hash-bound key grant, persists the
+    /// result BEFORE installing it, then revokes every live session the new head no longer
+    /// authorizes. If the peer is behind or on the losing branch, our chain is pushed to it.
+    /// If the current key is still missing afterwards, the other live members are asked.
+    pub async fn reconcile_circle_with_peer(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+    ) -> Result<CircleReconcileOutcome, EngineError> {
+        self.reconcile_with_peer_inner(peer_id, true).await
+    }
+
+    async fn reconcile_with_peer_inner(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        recover_key_from_others: bool,
+    ) -> Result<CircleReconcileOutcome, EngineError> {
+        let Some(_inflight) = ReconcileInflight::acquire(&self.reconcile_inflight, peer_id) else {
+            let (circle_id, epoch) = self.circle_id_and_epoch()?;
+            return Ok(CircleReconcileOutcome {
+                merge: None,
+                key_status: self.circle_key_status().unwrap_or(KeyStatus::Stale),
+                circle_id,
+                epoch,
+                replayed_epochs: 0,
+                self_revoked: false,
+                sessions_closed: 0,
+            });
+        };
+        let link = self
+            .peer_links
+            .read()
+            .await
+            .get(&peer_id)
+            .cloned()
+            .ok_or_else(|| EngineError::State(format!("peer {peer_id} has no live session")))?;
+        let request = {
+            let guard = self.circle.read().expect("circle lock");
+            let c = guard
+                .as_ref()
+                .ok_or_else(|| EngineError::State("no active circle".into()))?;
+            WireMessage::CircleSyncRequest {
+                circle_id: c.circle_id(),
+                head_epoch: c.current_epoch(),
+                head_hash: c.head_hash()?,
+                key_epoch_hash: c.key_epoch_hash(),
+            }
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let (mut send, mut recv) = self.open_bi_on_link(&link).await?;
+            send.write_wire(&request).await?;
+            let resp = recv.read_wire().await?;
+            send.finish().await;
+            Ok::<_, EngineError>(resp)
+        })
+        .await
+        .map_err(|_| EngineError::State("circle reconcile timed out".into()))??;
+
+        match response {
+            Some(WireMessage::CircleSyncResponse {
+                circle_id,
+                full_chain,
+                epochs,
+                key_grant,
+            }) => {
+                let outcome = self
+                    .apply_circle_sync(peer_id, circle_id, full_chain, epochs, key_grant, false)
+                    .await?;
+                if recover_key_from_others
+                    && outcome.key_status == KeyStatus::Stale
+                    && !outcome.self_revoked
+                {
+                    let others: Vec<DeviceId> = self
+                        .peer_links
+                        .read()
+                        .await
+                        .keys()
+                        .filter(|id| **id != peer_id)
+                        .cloned()
+                        .collect();
+                    for other in others {
+                        self.spawn_reconcile(other, false);
+                    }
+                }
+                Ok(outcome)
+            }
+            Some(_) => Err(EngineError::State(
+                "unexpected reply to CircleSyncRequest".into(),
+            )),
+            None => Err(EngineError::State(
+                "peer closed the circle reconcile stream (peer may predate circle sync)".into(),
+            )),
+        }
+    }
+
+    /// Spawns a reconcile without making the calling future recursive.
+    fn spawn_reconcile(self: &Arc<Self>, peer_id: DeviceId, recover_key_from_others: bool) {
+        let eng = self.clone();
+        let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            if let Err(e) = eng
+                .reconcile_with_peer_inner(peer_id, recover_key_from_others)
+                .await
+            {
+                debug!("circle reconcile with {peer_id} failed: {e}");
+            }
+        });
+        tokio::spawn(fut);
+    }
+
+    fn circle_key_status(&self) -> Option<KeyStatus> {
+        self.circle
+            .read()
+            .expect("circle lock")
+            .as_ref()
+            .map(|c| c.key_status())
+    }
+
+    /// Freshness of the local circle key (`Stale` = a rotation was missed and not yet recovered).
+    pub fn circle_key_freshness(&self) -> Option<KeyStatus> {
+        self.circle_key_status()
+    }
+
+    /// Verifies + merges a remote chain (and optional key grant) from authenticated `from_peer`.
+    async fn apply_circle_sync(
+        self: &Arc<Self>,
+        from_peer: DeviceId,
+        circle_id: CircleId,
+        full_chain: bool,
+        epochs: Vec<CircleEpoch>,
+        key_grant: Option<CircleKeyGrant>,
+        request_missing_key: bool,
+    ) -> Result<CircleReconcileOutcome, EngineError> {
+        let self_id = self.device_id();
+        let (merge, replayed, self_revoked, changed, peer_push, info) = {
+            let mut guard = self.circle.write().expect("circle lock");
+            let current = guard
+                .as_ref()
+                .ok_or_else(|| EngineError::State("no active circle".into()))?;
+            if current.circle_id() != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            let mut next = current.clone();
+            let merge = next.merge_remote_chain(&epochs, full_chain)?;
+            // Key grants are judged against the merged chain (hash-bound to its rotation epoch).
+            let key_res = key_grant
+                .as_ref()
+                .map(|g| next.apply_key_grant(g, from_peer));
+
+            let mut replayed: Vec<(CircleEpoch, bool)> = Vec::new();
+            if let ChainMerge::SwitchedFork { orphaned, .. } = &merge {
+                if next.is_active_member(&self_id) {
+                    for op in next.replay_plan(orphaned, self_id) {
+                        match op {
+                            ReplayOp::Revoke { target, reason } => {
+                                if next.is_active_member(&target) {
+                                    let (ep, _) = next.revoke_member(&self.identity, target, reason)?;
+                                    replayed.push((ep, true));
+                                }
+                            }
+                            ReplayOp::Add(member) => {
+                                let ep = next.add_member(&self.identity, member)?;
+                                replayed.push((ep, false));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let self_revoked = next.is_revoked(&self_id) && !next.is_active_member(&self_id);
+            if self_revoked {
+                next = CircleManager::create(&self.identity, self.local_profile())?;
+            }
+            let changed = merge.changed_local()
+                || matches!(key_res, Some(KeyApply::Installed))
+                || !replayed.is_empty()
+                || self_revoked;
+            let peer_push = if merge.peer_needs_ours() && !self_revoked {
+                let grant = if next.is_active_member(&from_peer) {
+                    next.key_grant()
+                } else {
+                    None
+                };
+                Some((next.snapshot().epoch_chain.clone(), grant))
+            } else {
+                None
+            };
+            if changed {
+                // Atomic persistence: nothing is installed (or acknowledged) unless durable.
+                self.storage.save_circle_snapshot(next.snapshot())?;
+            }
+            let info = (
+                next.circle_id(),
+                next.current_epoch(),
+                next.active_members().len(),
+                next.key_status(),
+            );
+            // Install even when unchanged so buffered out-of-order key grants are retained.
+            *guard = Some(next);
+            (merge, replayed, self_revoked, changed, peer_push, info)
+        };
+        let (new_circle_id, epoch, member_count, key_status) = info;
+
+        // 1. Re-signed epochs reach every live session (a soon-to-be-cut device learns its
+        //    revocation) BEFORE unauthorized sessions are dropped.
+        for (ep, _) in &replayed {
+            self.broadcast_wire_message(&WireMessage::CircleUpdate(ep.clone()), false)
+                .await;
+        }
+        // 2. Revoke every live session not authorized by the adopted head.
+        let sessions_closed = self.enforce_live_membership().await;
+        // 3. A rotated key only goes to the remaining authorized sessions.
+        if replayed.iter().any(|(_, rotated)| *rotated) {
+            self.send_current_key_to_live_members().await;
+        }
+        // 4. Peer behind / on the losing branch: push our chain (+ key when entitled).
+        if let Some((chain, grant)) = peer_push {
+            self.send_to_peer(
+                from_peer,
+                &WireMessage::CircleSyncResponse {
+                    circle_id: new_circle_id,
+                    full_chain: true,
+                    epochs: chain,
+                    key_grant: grant,
+                },
+            )
+            .await;
+        }
+        if changed {
+            let _ = self.events.send(EngineEvent::CircleUpdated {
+                circle_id: new_circle_id,
+                epoch,
+                member_count,
+            });
+        }
+        // 5. Delivery recovery: still missing the current key -> ask this peer explicitly.
+        if request_missing_key && key_status == KeyStatus::Stale && !self_revoked {
+            self.spawn_reconcile(from_peer, true);
+        }
+        Ok(CircleReconcileOutcome {
+            merge: Some(merge),
+            key_status,
+            circle_id: new_circle_id,
+            epoch,
+            replayed_epochs: replayed.len(),
+            self_revoked,
+            sessions_closed,
+        })
+    }
+
+    /// Applies a key offer on a copy; persists before install when a key is installed.
+    fn apply_key_offer<F>(self: &Arc<Self>, from_peer: DeviceId, offer: F) -> KeyApply
+    where
+        F: FnOnce(&mut CircleManager) -> KeyApply,
+    {
+        let res = {
+            let mut guard = self.circle.write().expect("circle lock");
+            let Some(current) = guard.as_ref() else {
+                return KeyApply::Rejected("no active circle");
+            };
+            let mut next = current.clone();
+            let res = offer(&mut next);
+            if res == KeyApply::Installed && self.storage.save_circle_snapshot(next.snapshot()).is_err()
+            {
+                return KeyApply::Rejected("failed to persist rotated key");
+            }
+            if matches!(res, KeyApply::Installed | KeyApply::Buffered) {
+                *guard = Some(next);
+            }
+            res
+        };
+        match &res {
+            // Key for a rotation epoch we have not seen: we missed epochs, catch up.
+            KeyApply::Buffered => self.spawn_reconcile(from_peer, true),
+            KeyApply::Rejected(reason) => debug!("rejected circle key from {from_peer}: {reason}"),
+            _ => {}
+        }
+        res
+    }
+
+    /// Sends the current key (hash-bound grant + legacy frame for v0.2.0 peers) directly to
+    /// every live session authorized by the current head. Never uploaded to the relay.
+    async fn send_current_key_to_live_members(&self) {
+        let grant = {
+            let guard = self.circle.read().expect("circle lock");
+            guard.as_ref().and_then(|c| c.key_grant().map(|g| (g, c.clone())))
+        };
+        let Some((grant, circle)) = grant else {
+            return;
+        };
+        let legacy = WireMessage::CircleKeyRotation {
+            circle_id: grant.circle_id,
+            epoch: grant.key_epoch,
+            circle_secret_epoch_key: grant.circle_secret_epoch_key,
+        };
+        let msg = WireMessage::CircleKeyGrant(grant);
+        let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
+        for link in links {
+            if !circle.is_active_member(&link.device_id) {
+                continue;
+            }
+            let _ = self.send_via_link(&link, &msg).await;
+            let _ = self.send_via_link(&link, &legacy).await;
+        }
+    }
+
+    /// Closes every live session whose device is not an active member of the current head
+    /// (all of them when this device itself is no longer a member). Returns the count.
+    ///
+    /// While this device is still a member, each cut-off session first receives the adopted
+    /// signed chain (never the key) so the peer learns its revocation instead of retrying.
+    pub async fn enforce_live_membership(&self) -> usize {
+        let self_id = self.device_id();
+        let (allowed, self_active, notice): (HashSet<DeviceId>, bool, Option<WireMessage>) = {
+            let guard = self.circle.read().expect("circle lock");
+            match guard.as_ref() {
+                Some(c) => {
+                    let active = c.is_active_member(&self_id);
+                    (
+                        c.active_members().iter().map(|m| m.device_id).collect(),
+                        active,
+                        active.then(|| WireMessage::CircleSyncResponse {
+                            circle_id: c.circle_id(),
+                            full_chain: true,
+                            epochs: c.snapshot().epoch_chain.clone(),
+                            key_grant: None,
+                        }),
+                    )
+                }
+                None => (HashSet::new(), false, None),
+            }
+        };
+        let removed: Vec<ActivePeerLink> = {
+            let mut links = self.peer_links.write().await;
+            let ids: Vec<DeviceId> = links
+                .keys()
+                .filter(|id| !self_active || !allowed.contains(id))
+                .cloned()
+                .collect();
+            ids.iter().filter_map(|id| links.remove(id)).collect()
+        };
+        if let Some(notice) = &notice {
+            for link in &removed {
+                self.send_and_await_delivery(link, notice, std::time::Duration::from_secs(2))
+                    .await;
+            }
+        }
+        for link in &removed {
+            if let Some(q) = &link.quic {
+                q.close(1u32.into(), b"revoked");
+            }
+            #[cfg(feature = "iroh-transport")]
+            if let Some(i) = &link.iroh {
+                i.close(1u32.into(), b"revoked");
+            }
+            let _ = self.events.send(EngineEvent::PeerDisconnected {
+                device_id: link.device_id,
+            });
+        }
+        removed.len()
+    }
+
+    /// Writes one frame on a fresh stream and waits (bounded) until the peer has consumed it,
+    /// so a connection close right after cannot discard it in flight.
+    async fn send_and_await_delivery(
+        &self,
+        link: &ActivePeerLink,
+        msg: &WireMessage,
+        wait: std::time::Duration,
+    ) {
+        let _ = tokio::time::timeout(wait, async {
+            if let Ok((mut send, _recv)) = self.open_bi_on_link(link).await {
+                if send.write_wire(msg).await.is_ok() {
+                    finish_and_drain(&mut send, wait).await;
+                }
+            }
+        })
+        .await;
     }
 
     async fn handle_discovered_peer(self: &Arc<Self>, peer: DiscoveredPeer) {
@@ -3485,6 +3870,47 @@ impl UniSyncEngine {
         }
         Ok(())
     }
+}
+
+/// Splits `hostname:port` (not an IP literal; those parse as `SocketAddr`).
+fn split_host_port(target: &str) -> Option<(&str, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || (host.contains(':') && host.parse::<IpAddr>().is_err()) {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// Network-level failures move on to the next pairing route; protocol / credential / crypto
+/// failures (wrong PIN, consumed credential, lockout, cancel) are terminal.
+fn is_retryable_pairing_error(e: &EngineError) -> bool {
+    matches!(e, EngineError::Network(_) | EngineError::Io(_))
+}
+
+async fn finish_and_drain(send: &mut PeerSendStream, wait: std::time::Duration) {
+    match send {
+        PeerSendStream::Quic(s) => {
+            let _ = s.finish();
+            let _ = tokio::time::timeout(wait, s.stopped()).await;
+        }
+        #[cfg(feature = "iroh-transport")]
+        PeerSendStream::Iroh(s) => {
+            let _ = s.finish();
+            let _ = tokio::time::timeout(wait, s.stopped()).await;
+        }
+    }
+}
+
+async fn send_pairing_cancel(send: &mut PeerSendStream, session_id: [u8; 16], reason: String) {
+    let _ = send
+        .write_wire(&WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
+            session_id,
+            reason,
+        })))
+        .await;
+    finish_and_drain(send, std::time::Duration::from_secs(2)).await;
 }
 
 fn build_local_profile(
