@@ -74,6 +74,8 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_hash: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<crate::types::TransportTier>,
         /// Authenticated iroh endpoint and relay hints, independent of the direct QUIC port.
         #[serde(default, skip_serializing_if = "Option::is_none")]

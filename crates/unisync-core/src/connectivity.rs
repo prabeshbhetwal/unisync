@@ -532,7 +532,7 @@ impl UniSyncEngine {
         session: Option<Uuid>,
         tier: TransportTier,
     ) -> Result<WireMessage, EngineError> {
-        let (circle_id, circle_epoch) = self.circle_id_and_epoch()?;
+        let (circle_id, circle_epoch, hash) = self.circle_head()?;
         #[cfg(feature = "iroh-transport")]
         let iroh_contact = self
             .iroh
@@ -549,12 +549,13 @@ impl UniSyncEngine {
             device: self.local_profile(),
             session,
             route: Some(tier),
+            head_hash: Some(hash),
             iroh_contact,
         })
     }
 
     async fn handshake(
-        &self,
+        self: &Arc<Self>,
         link: &mut ActivePeerLink,
     ) -> Result<(CircleId, DeviceProfile, Option<String>), EngineError> {
         let outbound = link.initiator == self.device_id();
@@ -563,12 +564,14 @@ impl UniSyncEngine {
         } else {
             link.accept().await?
         };
+        let mut sent_hello = self.hello(Some(link.session), link.tier)?;
         if outbound {
-            send.write_wire(&self.hello(Some(link.session), link.tier)?)
-                .await?;
+            send.write_wire(&sent_hello).await?;
         }
         let Some(WireMessage::Hello {
             circle_id,
+            circle_epoch,
+            head_hash,
             device,
             protocol_version,
             session,
@@ -614,11 +617,129 @@ impl UniSyncEngine {
             // A v0.2.0 initiator already authenticates to us and sends its circle in Hello.
             link.session = session.unwrap_or_else(Uuid::new_v4);
             if session.is_some() {
-                send.write_wire(&self.hello(session, link.tier)?).await?;
+                sent_hello = self.hello(session, link.tier)?;
+                send.write_wire(&sent_hello).await?;
             }
+        }
+        let WireMessage::Hello {
+            circle_epoch: local_epoch,
+            head_hash: Some(local_hash),
+            ..
+        } = sent_hello
+        else {
+            unreachable!()
+        };
+        if let Some(remote_hash) = head_hash {
+            if remote_hash != local_hash {
+                self.align_circle_heads(
+                    link.device_id,
+                    circle_id,
+                    circle_epoch,
+                    remote_hash,
+                    &mut send,
+                    &mut recv,
+                )
+                .await?;
+            }
+        } else if local_epoch != circle_epoch {
+            return Err(EngineError::State(
+                "older peer has a different circle epoch; update the peer to reconcile".into(),
+            ));
         }
         send.finish().await;
         Ok((circle_id, device, iroh_contact))
+    }
+
+    fn circle_head(&self) -> Result<(CircleId, u64, [u8; 32]), EngineError> {
+        let guard = self.circle.read().expect("circle lock");
+        let circle = guard
+            .as_ref()
+            .ok_or_else(|| EngineError::State("missing circle".into()))?;
+        Ok((
+            circle.circle_id(),
+            circle.current_epoch(),
+            circle.head_hash()?,
+        ))
+    }
+
+    // Exchange signed membership history before making any data streams available.
+    // Replaying a valid admission from the losing branch may create another epoch.
+    async fn align_circle_heads(
+        self: &Arc<Self>,
+        peer: DeviceId,
+        circle_id: CircleId,
+        mut remote_epoch: u64,
+        mut remote_hash: [u8; 32],
+        send: &mut PeerSendStream,
+        recv: &mut PeerRecvStream,
+    ) -> Result<(), EngineError> {
+        for _ in 0..4 {
+            let response = {
+                let guard = self.circle.read().expect("circle lock");
+                let c = guard
+                    .as_ref()
+                    .ok_or_else(|| EngineError::State("missing circle".into()))?;
+                if c.circle_id() != circle_id {
+                    return Err(CircleError::CircleIdMismatch.into());
+                }
+                let (full_chain, epochs) = c.sync_payload_for(remote_epoch, &remote_hash);
+                WireMessage::CircleSyncResponse {
+                    circle_id,
+                    full_chain,
+                    epochs,
+                    key_grant: None,
+                }
+            };
+            let (_, received) = tokio::try_join!(send.write_wire(&response), recv.read_wire())?;
+            let Some(WireMessage::CircleSyncResponse {
+                circle_id: offered,
+                full_chain,
+                epochs,
+                ..
+            }) = received
+            else {
+                return Err(EngineError::State("expected signed circle history".into()));
+            };
+            if offered != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            self.apply_circle_sync(peer, circle_id, full_chain, epochs, None, false)
+                .await?;
+            self.member_profile(peer)?;
+            let (current, epoch, hash) = self.circle_head()?;
+            if current != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            let ack = WireMessage::CircleSyncRequest {
+                circle_id,
+                head_epoch: epoch,
+                head_hash: hash,
+                key_epoch_hash: None,
+            };
+            let (_, confirmed) = tokio::try_join!(send.write_wire(&ack), recv.read_wire())?;
+            let Some(WireMessage::CircleSyncRequest {
+                circle_id: other,
+                head_epoch,
+                head_hash,
+                ..
+            }) = confirmed
+            else {
+                return Err(EngineError::State(
+                    "expected circle head confirmation".into(),
+                ));
+            };
+            if other != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            if hash == head_hash && epoch == head_epoch {
+                return Ok(());
+            }
+            remote_epoch = head_epoch;
+            remote_hash = head_hash;
+        }
+        Err(EngineError::State(
+            "circle head changed during reconciliation".into(),
+        ))
     }
 
     pub(super) async fn establish_session(
