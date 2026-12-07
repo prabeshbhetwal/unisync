@@ -11,7 +11,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
+import java.io.File
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +55,11 @@ class UniSyncForegroundService : Service() {
 
         scope.launch {
             UniSyncBridge.start(dataDir, deviceName, 14129)
+            val dlDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "UniSync"
+            ).apply { runCatching { mkdirs() } }
+            UniSyncBridge.configureTransfers(true, dlDir.absolutePath)
             // Start opt-in Shizuku silent background listener if user enabled & granted Shizuku
             ShizukuClipboardBridge.startIfPermitted(applicationContext)
         }

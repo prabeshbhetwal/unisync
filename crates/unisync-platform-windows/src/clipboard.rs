@@ -780,36 +780,34 @@ fn write_record_now(
 }
 
 /// Triggered lazily by Windows (`WM_RENDERFORMAT` for `CF_HDROP`) ONLY when the user presses Ctrl+V!
+/// Streams the file directly to disk in constant RAM via `pull_remote_blob_to_path` so arbitrarily
+/// large files never exhaust memory.
 fn fulfill_delayed_hdrop(state: &SharedHookState) {
     let offer = state.delayed_offer.lock().expect("delayed offer lock").clone();
     let Some(offer) = offer else {
         return;
     };
 
-    let eng = state.engine.clone();
-    let pull_res = state.runtime.block_on(async move {
-        eng.pull_remote_blob(
-            offer.item_id,
-            offer.blob_hash,
-            offer.total_size_bytes,
-            Some(offer.origin_device_id),
-        )
-        .await
-    });
-
-    let bytes = match pull_res {
-        Ok(b) => b,
-        Err(e) => {
-            warn!("delayed CF_HDROP lazy pull failed for {}: {e}", offer.item_id);
-            return;
-        }
-    };
-
     if std::fs::create_dir_all(&offer.staging_dir).is_err() {
         return;
     }
     let staged_file = offer.staging_dir.join(&offer.file_name);
-    if std::fs::write(&staged_file, &bytes).is_err() {
+    let dest_clone = staged_file.clone();
+
+    let eng = state.engine.clone();
+    let pull_res = state.runtime.block_on(async move {
+        eng.pull_remote_blob_to_path(
+            offer.item_id,
+            offer.blob_hash,
+            offer.total_size_bytes,
+            Some(offer.origin_device_id),
+            dest_clone,
+        )
+        .await
+    });
+
+    if let Err(e) = pull_res {
+        warn!("delayed CF_HDROP lazy pull failed for {}: {e}", offer.item_id);
         return;
     }
 

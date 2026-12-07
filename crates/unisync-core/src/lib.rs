@@ -14,6 +14,9 @@ pub mod pairing;
 pub mod policy;
 pub mod relay_client;
 pub mod storage;
+pub mod transfer;
+pub mod updater;
+pub mod url_preview;
 
 pub use backup::*;
 pub use blob_store::*;
@@ -27,4 +30,7 @@ pub use pairing::*;
 pub use policy::*;
 pub use relay_client::*;
 pub use storage::*;
+pub use transfer::*;
+pub use updater::*;
+pub use url_preview::*;
 pub use unisync_protocol as protocol;

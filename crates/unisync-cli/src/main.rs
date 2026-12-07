@@ -11,7 +11,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::info;
 use unisync_core::{
-    ClipboardProbe, EngineConfig, EngineEvent, SearchFilter, UniSyncEngine, DEFAULT_QUIC_PORT,
+    apply_verified_update, check_sparkle_appcast, derive_sparkle_public_key,
+    download_and_verify_update, generate_sparkle_appcast_xml, generate_sparkle_keypair,
+    pinned_sparkle_public_key, sign_update_file, ClipboardProbe, EngineConfig, EngineEvent,
+    SearchFilter, SparkleEnclosure, SparkleItem, UniSyncEngine, UpdateTarget, DEFAULT_QUIC_PORT,
+    DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_protocol::{DeviceId, PairingMode, PasteType, PlatformKind};
 use uuid::Uuid;
@@ -114,6 +118,95 @@ enum Commands {
     Backup {
         #[command(subcommand)]
         action: BackupCmd,
+    },
+    /// Send any-size file(s) or folder(s) directly to a connected Circle device (SendAnywhere / LocalSend style)
+    Send {
+        /// Recipient device name or hex DeviceId
+        peer: String,
+        /// One or more files or folders to stream directly over E2EE QUIC / Tailscale / iroh
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Optional short note shown to recipient
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List active and recent direct file transfers
+    Transfers,
+    /// Accept, decline, or cancel a direct file transfer
+    Transfer {
+        #[command(subcommand)]
+        action: TransferCmd,
+    },
+    /// Sparkle 2.0 self-update checks, verified installs, and Ed25519 appcast signing tools
+    Update {
+        #[command(subcommand)]
+        action: UpdateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TransferCmd {
+    Accept {
+        transfer_id: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    Decline {
+        transfer_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Cancel {
+        transfer_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// Check the Sparkle 2.0 Appcast for a newer signed UniSync release
+    Check {
+        #[arg(long, default_value = DEFAULT_SPARKLE_FEED_URL)]
+        feed_url: String,
+    },
+    /// Download, verify Sparkle Ed25519 signature, and apply/launch the update
+    Install {
+        #[arg(long, default_value = DEFAULT_SPARKLE_FEED_URL)]
+        feed_url: String,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Generate a Sparkle 2-compatible Ed25519 keypair (private seed + SUPublicEDKey)
+    Keygen,
+    /// Derive Base64 SUPublicEDKey from a Base64 Sparkle private seed (or $SPARKLE_ED_PRIVATE_KEY)
+    Pubkey {
+        #[arg(long)]
+        private_key: Option<String>,
+    },
+    /// Sign a release file with pure Ed25519 (100% Sparkle 2 `sign_update` compatible)
+    Sign {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        private_key: Option<String>,
+    },
+    /// Scan a release directory, sign every platform artifact with Sparkle Ed25519, and generate `appcast.xml`
+    GenerateAppcast {
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        build: String,
+        #[arg(long)]
+        base_url: String,
+        #[arg(long)]
+        dist_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        private_key: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
     },
 }
 
@@ -221,6 +314,24 @@ enum IpcRequest {
         path: PathBuf,
         passphrase: String,
     },
+    SendFiles {
+        peer: String,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+    },
+    ListTransfers,
+    AcceptTransfer {
+        transfer_id: String,
+        dir: Option<PathBuf>,
+    },
+    DeclineTransfer {
+        transfer_id: String,
+        reason: Option<String>,
+    },
+    CancelTransfer {
+        transfer_id: String,
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -255,6 +366,12 @@ async fn main() {
         } => {
             if let Err(e) = run_daemon(data_dir, name, port, !no_mdns, !no_iroh, relay_url).await {
                 eprintln!("daemon error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Update { action } => {
+            if let Err(e) = run_update_command(&data_dir, action).await {
+                eprintln!("update error: {e}");
                 std::process::exit(1);
             }
         }
@@ -584,17 +701,20 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                 return err_resp("item has no binary blob");
             };
             match engine
-                .pull_remote_blob(id, bref.blob_hash, bref.total_size_bytes, Some(rec.origin_device_id))
+                .pull_remote_blob_to_path(
+                    id,
+                    bref.blob_hash,
+                    bref.total_size_bytes,
+                    Some(rec.origin_device_id),
+                    &out_path,
+                )
                 .await
             {
-                Ok(bytes) => match std::fs::write(&out_path, &bytes) {
-                    Ok(()) => ok_json(serde_json::json!({
-                        "saved_to": out_path.to_string_lossy(),
-                        "bytes": bytes.len(),
-                        "blake3": hex::encode(bref.blob_hash),
-                    })),
-                    Err(e) => err_resp(e.to_string()),
-                },
+                Ok(saved) => ok_json(serde_json::json!({
+                    "saved_to": saved.to_string_lossy(),
+                    "bytes": bref.total_size_bytes,
+                    "blake3": hex::encode(bref.blob_hash),
+                })),
                 Err(e) => err_resp(e.to_string()),
             }
         }
@@ -680,6 +800,59 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
         IpcRequest::ImportBackup { path, passphrase } => match std::fs::read(&path) {
             Ok(bytes) => match engine.import_backup(&bytes, &passphrase) {
                 Ok(count) => ok_json(serde_json::json!({ "imported": count })),
+                Err(e) => err_resp(e.to_string()),
+            },
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::SendFiles { peer, paths, note } => {
+            let target_id = DeviceId::from_hex(peer.trim()).ok().or_else(|| {
+                let want = peer.trim().to_ascii_lowercase();
+                engine
+                    .active_members()
+                    .into_iter()
+                    .find(|m| {
+                        m.device_id != engine.device_id()
+                            && (m.device_name.to_ascii_lowercase() == want
+                                || m.device_name.to_ascii_lowercase().contains(&want)
+                                || m.device_id.to_hex().starts_with(&want))
+                    })
+                    .map(|m| m.device_id)
+            });
+            let Some(peer_id) = target_id else {
+                return err_resp(format!("no circle peer matching '{peer}'"));
+            };
+            match engine.send_files_to_peer(peer_id, paths, note).await {
+                Ok(snap) => ok_json(serde_json::to_value(&snap).unwrap_or_default()),
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
+        IpcRequest::ListTransfers => {
+            let list = engine.list_transfers();
+            ok_json(serde_json::to_value(&list).unwrap_or_default())
+        }
+        IpcRequest::AcceptTransfer { transfer_id, dir } => match Uuid::parse_str(&transfer_id) {
+            Ok(id) => match engine.accept_transfer(id, dir).await {
+                Ok(snap) => ok_json(serde_json::to_value(&snap).unwrap_or_default()),
+                Err(e) => err_resp(e.to_string()),
+            },
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::DeclineTransfer {
+            transfer_id,
+            reason,
+        } => match Uuid::parse_str(&transfer_id) {
+            Ok(id) => match engine.decline_transfer(id, reason).await {
+                Ok(()) => ok_json(serde_json::json!({ "declined": transfer_id })),
+                Err(e) => err_resp(e.to_string()),
+            },
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::CancelTransfer {
+            transfer_id,
+            reason,
+        } => match Uuid::parse_str(&transfer_id) {
+            Ok(id) => match engine.cancel_transfer(id, reason).await {
+                Ok(()) => ok_json(serde_json::json!({ "cancelled": transfer_id })),
                 Err(e) => err_resp(e.to_string()),
             },
             Err(e) => err_resp(e.to_string()),
@@ -777,7 +950,28 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
             BackupCmd::Export { path, passphrase } => IpcRequest::ExportBackup { path, passphrase },
             BackupCmd::Import { path, passphrase } => IpcRequest::ImportBackup { path, passphrase },
         },
-        Commands::Daemon { .. } => unreachable!(),
+        Commands::Send { peer, paths, note } => IpcRequest::SendFiles { peer, paths, note },
+        Commands::Transfers => IpcRequest::ListTransfers,
+        Commands::Transfer { action } => match action {
+            TransferCmd::Accept { transfer_id, dir } => {
+                IpcRequest::AcceptTransfer { transfer_id, dir }
+            }
+            TransferCmd::Decline {
+                transfer_id,
+                reason,
+            } => IpcRequest::DeclineTransfer {
+                transfer_id,
+                reason,
+            },
+            TransferCmd::Cancel {
+                transfer_id,
+                reason,
+            } => IpcRequest::CancelTransfer {
+                transfer_id,
+                reason,
+            },
+        },
+        Commands::Daemon { .. } | Commands::Update { .. } => unreachable!(),
     };
 
     let mut stream = TcpStream::connect(&ep.addr).await.map_err(|e| {
@@ -817,4 +1011,230 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         serde_json::to_string_pretty(&resp.data).unwrap_or_default()
     );
     Ok(())
+}
+
+async fn run_update_command(
+    data_dir: &Path,
+    action: UpdateCmd,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        UpdateCmd::Check { feed_url } => {
+            let current = env!("CARGO_PKG_VERSION");
+            let target = UpdateTarget::current();
+            let res = check_sparkle_appcast(&feed_url, current, &target, pinned_sparkle_public_key())
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        UpdateCmd::Install { feed_url, out_dir } => {
+            let pub_key = pinned_sparkle_public_key()
+                .ok_or("No pinned Sparkle Ed25519 key (SUPublicEDKey) in this local dev build")?;
+            let current = env!("CARGO_PKG_VERSION");
+            let target = UpdateTarget::current();
+            let check = check_sparkle_appcast(&feed_url, current, &target, Some(pub_key)).await?;
+            if !check.update_available {
+                println!("UniSync v{current} is already up to date.");
+                return Ok(());
+            }
+            let dir = out_dir.unwrap_or_else(|| data_dir.join("updates"));
+            let dl = download_and_verify_update(&check, pub_key, &dir, |done, total| {
+                if total > 0 {
+                    eprint!("\rDownloading v{}: {} / {} bytes", check.latest_version, done, total);
+                }
+            })
+            .await?;
+            eprintln!();
+            let msg = apply_verified_update(&dl)?;
+            println!("{msg}");
+        }
+        UpdateCmd::Keygen => {
+            let kp = generate_sparkle_keypair();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "SPARKLE_ED_PRIVATE_KEY": kp.private_seed_b64,
+                    "SUPublicEDKey": kp.public_key_b64,
+                    "note": "Store SPARKLE_ED_PRIVATE_KEY in GitHub Actions Secrets (never commit it!). CI automatically derives SUPublicEDKey and injects it into Info.plist and all platforms."
+                }))?
+            );
+        }
+        UpdateCmd::Pubkey { private_key } => {
+            let priv_b64 = private_key
+                .or_else(|| std::env::var("SPARKLE_ED_PRIVATE_KEY").ok())
+                .ok_or("provide --private-key or set SPARKLE_ED_PRIVATE_KEY")?;
+            let pub_b64 = derive_sparkle_public_key(&priv_b64)?;
+            println!("{pub_b64}");
+        }
+        UpdateCmd::Sign { file, private_key } => {
+            let priv_b64 = private_key
+                .or_else(|| std::env::var("SPARKLE_ED_PRIVATE_KEY").ok())
+                .ok_or("provide --private-key or set SPARKLE_ED_PRIVATE_KEY")?;
+            let (sig, len, sha) = sign_update_file(&priv_b64, &file)?;
+            println!(
+                "sparkle:edSignature=\"{sig}\" length=\"{len}\" unisync:sha256=\"{sha}\""
+            );
+        }
+        UpdateCmd::GenerateAppcast {
+            version,
+            build,
+            base_url,
+            dist_dir,
+            out,
+            private_key,
+            notes,
+        } => {
+            let priv_b64 = private_key
+                .or_else(|| std::env::var("SPARKLE_ED_PRIVATE_KEY").ok())
+                .filter(|s| !s.trim().is_empty());
+
+            let clean_base = base_url.trim_end_matches('/');
+            let mut files = Vec::new();
+            collect_release_files(&dist_dir, &mut files);
+            files.sort();
+
+            let mut best_by_target: std::collections::BTreeMap<(&'static str, &'static str), (u8, PathBuf, &'static str, Option<&'static str>)> =
+                std::collections::BTreeMap::new();
+            for path in files {
+                let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some((os, arch, mime, min_sys, priority)) = classify_release_asset(file_name)
+                else {
+                    continue;
+                };
+                let replace = best_by_target
+                    .get(&(os, arch))
+                    .map(|(cur_p, _, _, _)| priority > *cur_p)
+                    .unwrap_or(true);
+                if replace {
+                    best_by_target.insert((os, arch), (priority, path, mime, min_sys));
+                }
+            }
+
+            let mut items = Vec::new();
+            for ((os, arch), (_, path, mime, min_sys)) in best_by_target {
+                let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let (ed_signature, length, sha256) = if let Some(ref key) = priv_b64 {
+                    let (s, l, h) = sign_update_file(key, &path)?;
+                    (Some(s), l, Some(h))
+                } else {
+                    let meta = std::fs::metadata(&path)?;
+                    (None, meta.len(), None)
+                };
+                items.push(SparkleItem {
+                    title: format!("UniSync {version} ({os} {arch})"),
+                    version: build.clone(),
+                    short_version: version.clone(),
+                    channel: None,
+                    minimum_system_version: min_sys.map(String::from),
+                    pub_date: None,
+                    release_notes: notes.clone(),
+                    enclosure: SparkleEnclosure {
+                        url: format!("{clean_base}/{file_name}"),
+                        length,
+                        mime_type: mime.to_string(),
+                        os: Some(os.to_string()),
+                        arch: Some(arch.to_string()),
+                        ed_signature,
+                        sha256,
+                    },
+                });
+            }
+
+            let xml = generate_sparkle_appcast_xml(
+                "UniSync Updates",
+                DEFAULT_SPARKLE_FEED_URL,
+                &items,
+            );
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&out, xml)?;
+            println!(
+                "Generated Sparkle 2.0 appcast with {} platform entries at {}",
+                items.len(),
+                out.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn collect_release_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_release_files(&p, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn classify_release_asset(
+    name: &str,
+) -> Option<(&'static str, &'static str, &'static str, Option<&'static str>, u8)> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".app.tar.gz")
+        || (lower.contains("mac") && lower.ends_with(".zip"))
+        || lower.ends_with(".dmg")
+    {
+        let arch = if lower.contains("x86_64") || lower.contains("x64") {
+            "x86_64"
+        } else if lower.contains("universal") {
+            "universal"
+        } else {
+            "aarch64"
+        };
+        let priority = if lower.ends_with(".app.tar.gz") {
+            30
+        } else if lower.ends_with(".zip") {
+            20
+        } else {
+            10
+        };
+        return Some(("macos", arch, "application/octet-stream", Some("13.0"), priority));
+    }
+    if lower.ends_with(".exe") || lower.ends_with(".msi") {
+        let arch = if lower.contains("arm64") || lower.contains("aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        // Skip raw unbundled CLI binaries (`unisync*.exe`, `unisync-mcp*.exe`, `unisync-relay*.exe`)
+        if lower == "unisync.exe"
+            || lower.starts_with("unisync-mcp")
+            || lower.starts_with("unisync-relay")
+            || lower.starts_with("unisync-windows-")
+        {
+            return None;
+        }
+        let priority = if lower.ends_with(".exe") { 20 } else { 10 };
+        return Some(("windows", arch, "application/octet-stream", None, priority));
+    }
+    if lower.ends_with(".appimage") || lower.ends_with(".deb") {
+        let arch = if lower.contains("arm64") || lower.contains("aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let priority = if lower.ends_with(".appimage") { 20 } else { 10 };
+        return Some(("linux", arch, "application/octet-stream", None, priority));
+    }
+    if lower.ends_with(".apk") {
+        return Some(("android", "arm64-v8a", "application/vnd.android.package-archive", None, 20));
+    }
+    if lower.contains("extension") && lower.ends_with(".zip") {
+        return Some(("browser", "universal", "application/zip", None, 20));
+    }
+    if lower.ends_with(".ipa") {
+        return Some(("ios", "aarch64", "application/octet-stream", None, 20));
+    }
+    None
 }

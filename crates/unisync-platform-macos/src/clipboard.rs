@@ -474,60 +474,49 @@ fn pull_and_stage_lazy_entry(entry: &LazyFileEntry) -> Result<PathBuf, PlatformE
     let preferred_peer = Some(entry.origin_device_id);
     let runtime = entry.runtime.clone();
 
-    // Safely bridge sync NSPasteboardItemDataProvider callback into Tokio without panicking
-    // even if invoked from a Tokio worker thread (e.g. during in-process reads/tests).
-    let bytes = if tokio::runtime::Handle::try_current().is_ok() {
-        let eng = engine.clone();
-        std::thread::spawn(move || {
-            runtime.block_on(async move {
-                eng.pull_remote_blob(item_id, blob_hash, expected_size, preferred_peer)
-                    .await
-            })
-        })
-        .join()
-        .map_err(|_| PlatformError::Pasteboard("lazy blob pull thread panicked".into()))??
-    } else {
-        runtime.block_on(async move {
-            engine
-                .pull_remote_blob(item_id, blob_hash, expected_size, preferred_peer)
-                .await
-        })?
-    };
-
-    // Belt-and-suspenders BLAKE3 verification before staging
-    let actual_hash = *blake3::hash(&bytes).as_bytes();
-    if actual_hash != entry.blob_hash {
-        return Err(PlatformError::Pasteboard(format!(
-            "BLAKE3 mismatch while staging {}: expected {}, got {}",
-            entry.relative_path,
-            hex::encode(entry.blob_hash),
-            hex::encode(actual_hash)
-        )));
-    }
-
     let dest = entry
         .staging_root
         .join(entry.item_id.to_string())
         .join(&entry.relative_path);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let dest_clone = dest.clone();
 
-    let tmp_name = format!(
-        ".{}.unisync_stage",
-        dest.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".to_string())
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-    fs::write(&tmp_path, &bytes)?;
-    fs::rename(&tmp_path, &dest)?;
+    // Safely bridge sync NSPasteboardItemDataProvider callback into Tokio without panicking,
+    // streaming directly to disk in constant RAM so arbitrarily large files never OOM.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let eng = engine.clone();
+        std::thread::spawn(move || {
+            runtime.block_on(async move {
+                eng.pull_remote_blob_to_path(
+                    item_id,
+                    blob_hash,
+                    expected_size,
+                    preferred_peer,
+                    dest_clone,
+                )
+                .await
+            })
+        })
+        .join()
+        .map_err(|_| PlatformError::Pasteboard("lazy blob pull thread panicked".into()))??;
+    } else {
+        runtime.block_on(async move {
+            engine
+                .pull_remote_blob_to_path(
+                    item_id,
+                    blob_hash,
+                    expected_size,
+                    preferred_peer,
+                    dest_clone,
+                )
+                .await
+        })?;
+    }
 
     *entry.staged_path.lock().expect("staged lock") = Some(dest.clone());
     info!(
         item_id = %entry.item_id,
         path = %dest.display(),
-        bytes = bytes.len(),
+        bytes = expected_size,
         "lazily pulled and staged verified remote file"
     );
     Ok(dest)
@@ -861,19 +850,19 @@ async fn read_snapshot_with_torn_read_retry() -> Option<PasteboardSnapshot> {
 }
 
 async fn dispatch_snapshot_to_engine(engine: &Arc<UniSyncEngine>, snapshot: PasteboardSnapshot) {
-    // 1. Local file URLs copied in Finder
+    // 1. Local file or folder URLs copied in Finder
     if !snapshot.file_paths.is_empty() {
-        let existing_files: Vec<PathBuf> = snapshot
+        let existing_paths: Vec<PathBuf> = snapshot
             .file_paths
             .into_iter()
-            .filter(|p| p.is_file())
+            .filter(|p| p.exists())
             .collect();
-        if !existing_files.is_empty() {
+        if !existing_paths.is_empty() {
             if let Err(err) = engine
-                .capture_local_files(existing_files, &snapshot.probe)
+                .capture_local_files(existing_paths, &snapshot.probe)
                 .await
             {
-                warn!(error = %err, "failed to capture local files");
+                warn!(error = %err, "failed to capture local files/folders");
             }
             return;
         }

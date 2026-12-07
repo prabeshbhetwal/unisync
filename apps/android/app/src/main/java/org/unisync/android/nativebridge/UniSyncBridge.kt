@@ -36,11 +36,37 @@ data class PeerInfo(
 data class EngineStatus(
     val deviceId: String,
     val deviceName: String,
+    val appVersion: String,
     val circleId: String,
     val circleEpoch: Long,
     val quicAddr: String,
     val irohNodeId: String?,
     val peers: List<PeerInfo>
+)
+
+data class FileTransfer(
+    val transferId: String,
+    val direction: String,
+    val peerDeviceId: String,
+    val peerDeviceName: String,
+    val totalFiles: Int,
+    val completedFiles: Int,
+    val totalBytes: Long,
+    val transferredBytes: Long,
+    val bytesPerSec: Long,
+    val status: String,
+    val currentFile: String?,
+    val note: String?,
+    val error: String?
+)
+
+data class UpdateCheckInfo(
+    val currentVersion: String,
+    val latestVersion: String,
+    val updateAvailable: Boolean,
+    val signatureVerificationReady: Boolean,
+    val releaseNotes: String?,
+    val downloadUrl: String?
 )
 
 interface NativeCallback {
@@ -98,6 +124,14 @@ object UniSyncBridge {
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
     private external fun nativeCaptureFile(path: String, sourceApp: String): String
     private external fun nativePullBlob(itemId: String, outPath: String): String
+    private external fun nativeSendFiles(peerId: String, pathsJson: String, note: String): String
+    private external fun nativeListTransfers(): String
+    private external fun nativeAcceptTransfer(transferId: String, saveDir: String): String
+    private external fun nativeDeclineTransfer(transferId: String, reason: String): String
+    private external fun nativeCancelTransfer(transferId: String, reason: String): String
+    private external fun nativeConfigureTransfers(autoAccept: Boolean, downloadDir: String): String
+    private external fun nativeCheckForUpdates(feedUrl: String): String
+    private external fun nativeDownloadVerifiedUpdate(feedUrl: String, destDir: String): String
     private external fun nativeStartPairing(qrMode: Boolean): String
     private external fun nativePairWithPin(addr: String, pin: String): String
     private external fun nativePairWithQr(uri: String): String
@@ -149,6 +183,7 @@ object UniSyncBridge {
         return EngineStatus(
             deviceId = d.optString("device_id"),
             deviceName = d.optString("device_name"),
+            appVersion = d.optString("app_version", "0.1.0"),
             circleId = d.optString("circle_id"),
             circleEpoch = d.optLong("circle_epoch"),
             quicAddr = d.optString("quic_addr"),
@@ -172,7 +207,6 @@ object UniSyncBridge {
         isSensitive: Boolean = false
     ): JSONObject {
         ensureLoaded()
-        // Suppress immediate echo of a remote item UniSync just placed on Android's clipboard
         val now = System.currentTimeMillis()
         if (text.hashCode() == lastAppliedRemoteHash && (now - lastAppliedRemoteAtMs) < 3_000L) {
             return JSONObject().put("ok", true).put("suppressed", true)
@@ -199,6 +233,91 @@ object UniSyncBridge {
     fun pullBlob(itemId: String, outPath: String): JSONObject {
         ensureLoaded()
         return JSONObject(nativePullBlob(itemId, outPath))
+    }
+
+    // Direct Any-Size File Transfers
+    fun sendFiles(peerId: String, paths: List<String>, note: String? = null): JSONObject {
+        ensureLoaded()
+        val jsonArr = JSONArray(paths).toString()
+        val res = JSONObject(nativeSendFiles(peerId, jsonArr, note ?: ""))
+        _stateVersion.value = _stateVersion.value + 1
+        return res
+    }
+
+    fun listTransfers(): List<FileTransfer> {
+        if (!libraryLoaded) return emptyList()
+        val resp = JSONObject(nativeListTransfers())
+        if (!resp.optBoolean("ok", false)) return emptyList()
+        val arr = resp.optJSONArray("data") ?: return emptyList()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            FileTransfer(
+                transferId = o.optString("transfer_id"),
+                direction = o.optString("direction"),
+                peerDeviceId = o.optString("peer_device_id"),
+                peerDeviceName = o.optString("peer_device_name"),
+                totalFiles = o.optInt("total_files"),
+                completedFiles = o.optInt("completed_files"),
+                totalBytes = o.optLong("total_bytes"),
+                transferredBytes = o.optLong("transferred_bytes"),
+                bytesPerSec = o.optLong("bytes_per_sec"),
+                status = o.optString("status"),
+                currentFile = o.optString("current_file").takeIf { it.isNotEmpty() && it != "null" },
+                note = o.optString("note").takeIf { it.isNotEmpty() && it != "null" },
+                error = o.optString("error").takeIf { it.isNotEmpty() && it != "null" }
+            )
+        }
+    }
+
+    fun acceptTransfer(transferId: String, saveDir: String? = null): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeAcceptTransfer(transferId, saveDir ?: ""))
+        _stateVersion.value = _stateVersion.value + 1
+        return res
+    }
+
+    fun declineTransfer(transferId: String, reason: String = "Declined"): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeDeclineTransfer(transferId, reason))
+        _stateVersion.value = _stateVersion.value + 1
+        return res
+    }
+
+    fun cancelTransfer(transferId: String, reason: String = "Cancelled"): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeCancelTransfer(transferId, reason))
+        _stateVersion.value = _stateVersion.value + 1
+        return res
+    }
+
+    fun configureTransfers(autoAccept: Boolean, downloadDir: String?): JSONObject {
+        ensureLoaded()
+        return JSONObject(nativeConfigureTransfers(autoAccept, downloadDir ?: ""))
+    }
+
+    // Sparkle 2.0 Appcast Ed25519 Updates
+    fun checkForUpdates(feedUrl: String? = null): Result<UpdateCheckInfo> {
+        ensureLoaded()
+        val resp = JSONObject(nativeCheckForUpdates(feedUrl ?: ""))
+        if (!resp.optBoolean("ok", false)) {
+            return Result.failure(RuntimeException(resp.optString("error", "update check failed")))
+        }
+        val d = resp.getJSONObject("data")
+        return Result.success(
+            UpdateCheckInfo(
+                currentVersion = d.optString("current_version"),
+                latestVersion = d.optString("latest_version"),
+                updateAvailable = d.optBoolean("update_available"),
+                signatureVerificationReady = d.optBoolean("signature_verification_ready"),
+                releaseNotes = d.optString("release_notes").takeIf { it.isNotEmpty() && it != "null" },
+                downloadUrl = d.optString("download_url").takeIf { it.isNotEmpty() && it != "null" }
+            )
+        )
+    }
+
+    fun downloadVerifiedUpdate(destDir: String, feedUrl: String? = null): JSONObject {
+        ensureLoaded()
+        return JSONObject(nativeDownloadVerifiedUpdate(feedUrl ?: "", destDir))
     }
 
     fun startPairing(qrMode: Boolean): JSONObject {

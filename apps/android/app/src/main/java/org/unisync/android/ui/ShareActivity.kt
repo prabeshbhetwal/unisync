@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,9 +15,8 @@ import org.unisync.android.service.UniSyncForegroundService
 import java.io.File
 
 /**
- * Layer 1a: Android Share Sheet ingress.
- * Share any text, URL, screenshot, or file to UniSync from any Android app to E2EE-sync
- * it immediately to your paired Mac, Windows, and Linux devices.
+ * Layer 1a: Android Share Sheet ingress (supports text, links, images, and ANY-SIZE files via streaming).
+ * Uses constant-RAM buffered streaming instead of `readBytes()` so multi-GB videos never OOM.
  */
 class ShareActivity : Activity() {
 
@@ -48,18 +48,58 @@ class ShareActivity : Activity() {
                     finish()
                 }
             }
+        } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+            CoroutineScope(Dispatchers.IO).launch {
+                val uris: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                uris?.forEach { uri -> handleSharedUri(uri, mime) }
+                runOnUiThread {
+                    Toast.makeText(
+                        this@ShareActivity,
+                        "Synced ${uris?.size ?: 0} file(s) via UniSync E2EE",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    finish()
+                }
+            }
         } else {
             finish()
         }
     }
 
+    private fun resolveDisplayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = c.getString(idx)
+                    if (!name.isNullOrBlank()) {
+                        return name.replace('/', '_').replace('\\', '_')
+                    }
+                }
+            }
+        }
+        return "shared-${System.currentTimeMillis()}.bin"
+    }
+
     private fun handleSharedUri(uri: Uri, mime: String) {
-        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
-        if (mime.startsWith("image/")) {
-            UniSyncBridge.captureImage(bytes, mime, "Android Share")
+        val fileName = resolveDisplayName(uri)
+        val outDir = File(cacheDir, "shared-stream").apply { mkdirs() }
+        val cacheFile = File(outDir, fileName)
+        contentResolver.openInputStream(uri)?.use { input ->
+            cacheFile.outputStream().use { output ->
+                input.copyTo(output, bufferSize = 256 * 1024)
+            }
+        } ?: return
+
+        if (mime.startsWith("image/") && cacheFile.length() <= 16L * 1024L * 1024L) {
+            UniSyncBridge.captureImage(cacheFile.readBytes(), mime, "Android Share")
+            cacheFile.delete()
         } else {
-            val cacheFile = File(cacheDir, "shared-${System.currentTimeMillis()}.bin")
-            cacheFile.writeBytes(bytes)
             UniSyncBridge.captureFile(cacheFile.absolutePath, "Android Share")
         }
     }

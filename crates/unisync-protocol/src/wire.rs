@@ -1,6 +1,9 @@
 use crate::circle::{CircleEpoch, DeviceProfile};
 use crate::pairing::PairingMessage;
-use crate::types::{CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord};
+use crate::types::{
+    CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, TransferFileEntry,
+    TransferResumeOffset,
+};
 use crate::MAX_FRAME_SIZE;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -92,6 +95,52 @@ pub enum WireMessage {
     BlobNotFound {
         item_id: Uuid,
         blob_hash: [u8; 32],
+    },
+    /// Direct any-size file/folder transfer offer sent to a connected circle peer.
+    FileTransferOffer {
+        transfer_id: Uuid,
+        sender_device_id: DeviceId,
+        sender_device_name: String,
+        entries: Vec<TransferFileEntry>,
+        total_bytes: u64,
+        note: Option<String>,
+        created_at_ms: u64,
+    },
+    /// Recipient accepts (with optional per-file resume offsets) or declines a direct transfer.
+    FileTransferResponse {
+        transfer_id: Uuid,
+        accepted: bool,
+        reason: Option<String>,
+        resume_offsets: Vec<TransferResumeOffset>,
+    },
+    /// Header on a dedicated long-lived QUIC/iroh bidirectional stream carrying a single file
+    /// of unlimited size in constant RAM (`[u32_be chunk_len][bytes]...` terminated by `0u32`,
+    /// followed by `FileTransferFileComplete`).
+    FileTransferStreamOpen {
+        transfer_id: Uuid,
+        file_index: u32,
+        start_offset: u64,
+        expected_remaining_bytes: u64,
+    },
+    /// Sent immediately after the `0u32` stream terminator with the BLAKE3-256 digest computed
+    /// incrementally during streaming (zero pre-send hashing delay!).
+    FileTransferFileComplete {
+        transfer_id: Uuid,
+        file_index: u32,
+        blake3_hash: [u8; 32],
+        full_file_hash: bool,
+    },
+    /// Receiver verification acknowledgment for a streamed file or completed transfer.
+    FileTransferAck {
+        transfer_id: Uuid,
+        file_index: Option<u32>,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Instant transfer cancellation from either sender or receiver.
+    FileTransferCancel {
+        transfer_id: Uuid,
+        reason: Option<String>,
     },
 }
 

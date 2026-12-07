@@ -2,7 +2,9 @@
 //!
 //! Exposes the full `UniSyncEngine` (SQLCipher 4, RFC 9382 SPAKE2 pairing, Signed Device Circle,
 //! 4-tier E2EE transport with mDNS + Tailscale + iroh QUIC + optional offline relay,
-//! lazy 1 MiB chunked file pull, and encrypted Argon2id backups) to Android Kotlin and iOS Swift.
+//! lazy 1 MiB chunked file pull, unlimited-size direct file/folder transfers, Sparkle 2.0
+//! Appcast Ed25519 update checking/verification, and encrypted Argon2id backups) to Android
+//! Kotlin and iOS Swift.
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -15,7 +17,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::runtime::Runtime;
 use unisync_core::{
-    ClipboardProbe, EngineConfig, EngineEvent, SearchFilter, UniSyncEngine, DEFAULT_QUIC_PORT,
+    check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key, ClipboardProbe,
+    EngineConfig, EngineEvent, SearchFilter, TransferSnapshot, UniSyncEngine, UpdateTarget,
+    DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_protocol::{
     DeviceId, PairingMode, PasteRecord, PasteType, PlatformKind, TransportTier,
@@ -88,10 +92,34 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "is_pinned": rec.is_pinned,
         "tags": rec.tags,
         "ocr_text": rec.ocr_text,
+        "url_title": rec.url_title,
         "total_size_bytes": rec.total_size_bytes,
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
         "blob_cached": blob_ref.map(|b| engine.blob_store().has_blob(&b.blob_hash)).unwrap_or(true),
+    })
+}
+
+fn transfer_to_json(t: &TransferSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "transfer_id": t.transfer_id.to_string(),
+        "direction": t.direction,
+        "peer_device_id": t.peer_device_id.to_hex(),
+        "peer_device_name": t.peer_device_name,
+        "total_files": t.total_files,
+        "completed_files": t.completed_files,
+        "total_bytes": t.total_bytes,
+        "transferred_bytes": t.transferred_bytes,
+        "bytes_per_sec": t.bytes_per_sec,
+        "eta_secs": t.eta_secs,
+        "current_file": t.current_file,
+        "status": t.status,
+        "note": t.note,
+        "save_dir": t.save_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+        "saved_paths": t.saved_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+        "error": t.error,
+        "created_at_ms": t.created_at_ms,
+        "updated_at_ms": t.updated_at_ms,
     })
 }
 
@@ -173,6 +201,7 @@ pub mod core_bridge {
             "device_id": engine.device_id().to_hex(),
             "quic_addr": engine.local_quic_addr().to_string(),
             "iroh_node_id": engine.iroh_node_id(),
+            "app_version": env!("CARGO_PKG_VERSION"),
         });
 
         *guard = Some(MobileRuntime {
@@ -224,6 +253,7 @@ pub mod core_bridge {
             "device_id": self_id.to_hex(),
             "device_name": prof.device_name,
             "platform": prof.platform.display_name(),
+            "app_version": env!("CARGO_PKG_VERSION"),
             "circle_id": snap.as_ref().map(|s| s.latest_epoch.body.circle_id.to_hex()),
             "circle_epoch": snap.as_ref().map(|s| s.latest_epoch.body.epoch).unwrap_or(0),
             "quic_addr": mr.engine.local_quic_addr().to_string(),
@@ -266,7 +296,7 @@ pub mod core_bridge {
         };
         let eng = mr.engine.clone();
         let probe = ClipboardProbe {
-            platform: Some(PlatformKind::Android),
+            platform: Some(mr.engine.local_profile().platform),
             android_is_sensitive: is_sensitive,
             source_app_name: source_app,
             ..Default::default()
@@ -288,7 +318,7 @@ pub mod core_bridge {
         };
         let eng = mr.engine.clone();
         let probe = ClipboardProbe {
-            platform: Some(PlatformKind::Android),
+            platform: Some(mr.engine.local_profile().platform),
             source_app_name: source_app,
             ..Default::default()
         };
@@ -309,7 +339,7 @@ pub mod core_bridge {
         };
         let eng = mr.engine.clone();
         let probe = ClipboardProbe {
-            platform: Some(PlatformKind::Android),
+            platform: Some(mr.engine.local_profile().platform),
             source_app_name: source_app,
             ..Default::default()
         };
@@ -323,6 +353,7 @@ pub mod core_bridge {
         }
     }
 
+    /// Constant-RAM streaming blob pull directly to `out_path` (safe for multi-GB files on mobile).
     pub fn pull_blob_to_file(item_id: String, out_path: String) -> String {
         let guard = slot().lock().expect("runtime slot");
         let Some(mr) = guard.as_ref() else {
@@ -341,17 +372,199 @@ pub mod core_bridge {
         let hash = bref.blob_hash;
         let size = bref.total_size_bytes;
         let origin = rec.origin_device_id;
-        match mr
-            .rt
-            .block_on(async move { eng.pull_remote_blob(id, hash, size, Some(origin)).await })
-        {
-            Ok(bytes) => match std::fs::write(&out_path, &bytes) {
-                Ok(()) => ok_str(serde_json::json!({ "path": out_path, "bytes": bytes.len() })),
-                Err(e) => err_str(e.to_string()),
-            },
+        let out_pb = PathBuf::from(&out_path);
+        match mr.rt.block_on(async move {
+            eng.pull_remote_blob_to_path(id, hash, size, Some(origin), out_pb)
+                .await
+        }) {
+            Ok(saved) => ok_str(serde_json::json!({
+                "path": saved.to_string_lossy(),
+                "bytes": size,
+            })),
             Err(e) => err_str(e.to_string()),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Unlimited-Size Direct File Transfer (SendAnywhere / LocalSend)
+    // -------------------------------------------------------------------------
+
+    pub fn send_files(peer_id_hex: String, paths_json: String, note: Option<String>) -> String {
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        let Ok(peer_id) = DeviceId::from_hex(peer_id_hex.trim()) else {
+            return err_str("invalid peer device_id");
+        };
+        let paths: Vec<String> = match serde_json::from_str(&paths_json) {
+            Ok(v) => v,
+            Err(e) => return err_str(format!("invalid paths json: {e}")),
+        };
+        let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let eng = mr.engine.clone();
+        match mr
+            .rt
+            .block_on(async move { eng.send_files_to_peer(peer_id, pbs, note).await })
+        {
+            Ok(snap) => ok_str(transfer_to_json(&snap)),
+            Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    pub fn list_transfers() -> String {
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        let list: Vec<serde_json::Value> = mr
+            .engine
+            .list_transfers()
+            .iter()
+            .map(transfer_to_json)
+            .collect();
+        ok_str(list)
+    }
+
+    pub fn accept_transfer(transfer_id: String, save_dir: Option<String>) -> String {
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        let Ok(id) = Uuid::parse_str(transfer_id.trim()) else {
+            return err_str("invalid transfer_id");
+        };
+        let dir = save_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        let eng = mr.engine.clone();
+        match mr
+            .rt
+            .block_on(async move { eng.accept_transfer(id, dir).await })
+        {
+            Ok(snap) => ok_str(transfer_to_json(&snap)),
+            Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    pub fn decline_transfer(transfer_id: String, reason: Option<String>) -> String {
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        let Ok(id) = Uuid::parse_str(transfer_id.trim()) else {
+            return err_str("invalid transfer_id");
+        };
+        let eng = mr.engine.clone();
+        match mr
+            .rt
+            .block_on(async move { eng.decline_transfer(id, reason).await })
+        {
+            Ok(()) => ok_str(serde_json::json!({ "declined": true })),
+            Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    pub fn cancel_transfer(transfer_id: String, reason: Option<String>) -> String {
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        let Ok(id) = Uuid::parse_str(transfer_id.trim()) else {
+            return err_str("invalid transfer_id");
+        };
+        let eng = mr.engine.clone();
+        match mr
+            .rt
+            .block_on(async move { eng.cancel_transfer(id, reason).await })
+        {
+            Ok(()) => ok_str(serde_json::json!({ "cancelled": true })),
+            Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    pub fn configure_transfers(auto_accept: bool, download_dir: Option<String>) -> String {
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        let dir = download_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        mr.engine.set_transfer_config(auto_accept, dir);
+        ok_str(serde_json::json!({ "updated": true }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Sparkle 2.0 Appcast Ed25519 Self-Update Check & Verified Download
+    // -------------------------------------------------------------------------
+
+    pub fn check_for_updates(os: String, arch: String, feed_url: Option<String>) -> String {
+        let url = feed_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SPARKLE_FEED_URL.to_string());
+        let target = UpdateTarget::for_platform(os, arch);
+        let current = env!("CARGO_PKG_VERSION");
+        let pub_key = pinned_sparkle_public_key();
+
+        let fut = async move { check_sparkle_appcast(&url, current, &target, pub_key).await };
+        let res = {
+            let guard = slot().lock().expect("runtime slot");
+            if let Some(mr) = guard.as_ref() {
+                mr.rt.block_on(fut)
+            } else {
+                match Runtime::new() {
+                    Ok(rt) => rt.block_on(fut),
+                    Err(e) => return err_str(e.to_string()),
+                }
+            }
+        };
+        match res {
+            Ok(info) => ok_str(info),
+            Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    pub fn download_verified_update(
+        os: String,
+        arch: String,
+        feed_url: Option<String>,
+        dest_dir: String,
+    ) -> String {
+        let Some(pub_key) = pinned_sparkle_public_key() else {
+            return err_str(
+                "This dev build has no pinned Sparkle Ed25519 key (SUPublicEDKey); download from GitHub Releases",
+            );
+        };
+        let url = feed_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SPARKLE_FEED_URL.to_string());
+        let target = UpdateTarget::for_platform(os, arch);
+        let current = env!("CARGO_PKG_VERSION");
+        let dest = PathBuf::from(dest_dir);
+
+        let fut = async move {
+            let check = check_sparkle_appcast(&url, current, &target, Some(pub_key)).await?;
+            download_and_verify_update(&check, pub_key, &dest, |_, _| {}).await
+        };
+        let res = {
+            let guard = slot().lock().expect("runtime slot");
+            if let Some(mr) = guard.as_ref() {
+                mr.rt.block_on(fut)
+            } else {
+                match Runtime::new() {
+                    Ok(rt) => rt.block_on(fut),
+                    Err(e) => return err_str(e.to_string()),
+                }
+            }
+        };
+        match res {
+            Ok(dl) => ok_str(dl),
+            Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pairing, Mutations & Relay
+    // -------------------------------------------------------------------------
 
     pub fn start_pairing(qr_mode: bool) -> String {
         let guard = slot().lock().expect("runtime slot");
@@ -514,6 +727,14 @@ pub unsafe extern "C" fn unisync_ffi_free_string(ptr: *mut c_char) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_start_engine(
+    data_dir: *const c_char,
+    device_name: *const c_char,
+) -> *mut c_char {
+    unisync_ffi_start_ios(data_dir, device_name, 0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_start_ios(
     data_dir: *const c_char,
     device_name: *const c_char,
@@ -532,8 +753,22 @@ pub unsafe extern "C" fn unisync_ffi_start_ios(
 }
 
 #[no_mangle]
+pub extern "C" fn unisync_ffi_stop_engine() -> *mut c_char {
+    into_c_string(core_bridge::stop_engine())
+}
+
+#[no_mangle]
 pub extern "C" fn unisync_ffi_get_status() -> *mut c_char {
     into_c_string(core_bridge::get_status())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_search_items(
+    query: *const c_char,
+    pinned_only: bool,
+    limit: u32,
+) -> *mut c_char {
+    into_c_string(core_bridge::search_items(from_c_str(query), pinned_only, limit))
 }
 
 #[no_mangle]
@@ -542,7 +777,7 @@ pub unsafe extern "C" fn unisync_ffi_search(
     pinned_only: bool,
     limit: u32,
 ) -> *mut c_char {
-    into_c_string(core_bridge::search_items(from_c_str(query), pinned_only, limit))
+    unisync_ffi_search_items(query, pinned_only, limit)
 }
 
 #[no_mangle]
@@ -563,6 +798,77 @@ pub unsafe extern "C" fn unisync_ffi_capture_text(
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_pair_with_qr(uri: *const c_char) -> *mut c_char {
     into_c_string(core_bridge::pair_with_qr(from_c_str(uri).unwrap_or_default()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_send_files(
+    peer_id: *const c_char,
+    paths_json: *const c_char,
+    note: *const c_char,
+) -> *mut c_char {
+    into_c_string(core_bridge::send_files(
+        from_c_str(peer_id).unwrap_or_default(),
+        from_c_str(paths_json).unwrap_or_else(|| "[]".into()),
+        from_c_str(note),
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn unisync_ffi_list_transfers() -> *mut c_char {
+    into_c_string(core_bridge::list_transfers())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_accept_transfer(
+    transfer_id: *const c_char,
+    save_dir: *const c_char,
+) -> *mut c_char {
+    into_c_string(core_bridge::accept_transfer(
+        from_c_str(transfer_id).unwrap_or_default(),
+        from_c_str(save_dir),
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_decline_transfer(
+    transfer_id: *const c_char,
+    reason: *const c_char,
+) -> *mut c_char {
+    into_c_string(core_bridge::decline_transfer(
+        from_c_str(transfer_id).unwrap_or_default(),
+        from_c_str(reason),
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_cancel_transfer(
+    transfer_id: *const c_char,
+    reason: *const c_char,
+) -> *mut c_char {
+    into_c_string(core_bridge::cancel_transfer(
+        from_c_str(transfer_id).unwrap_or_default(),
+        from_c_str(reason),
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_configure_transfers(
+    auto_accept: bool,
+    download_dir: *const c_char,
+) -> *mut c_char {
+    into_c_string(core_bridge::configure_transfers(
+        auto_accept,
+        from_c_str(download_dir),
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_check_for_updates(feed_url: *const c_char) -> *mut c_char {
+    into_c_string(core_bridge::check_for_updates(
+        "ios".into(),
+        "aarch64".into(),
+        from_c_str(feed_url),
+    ))
 }
 
 // -----------------------------------------------------------------------------
@@ -750,6 +1056,106 @@ mod android_jni {
         let id = get_str(&mut env, item_id);
         let out = get_str(&mut env, out_path);
         ret_str(&env, core_bridge::pull_blob_to_file(id, out))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSendFiles(
+        mut env: JNIEnv,
+        _class: JClass,
+        peer_id: JString,
+        paths_json: JString,
+        note: JString,
+    ) -> jstring {
+        let pid = get_str(&mut env, peer_id);
+        let pj = get_str(&mut env, paths_json);
+        let n = get_opt_str(&mut env, note);
+        ret_str(&env, core_bridge::send_files(pid, pj, n))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeListTransfers(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        ret_str(&env, core_bridge::list_transfers())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeAcceptTransfer(
+        mut env: JNIEnv,
+        _class: JClass,
+        transfer_id: JString,
+        save_dir: JString,
+    ) -> jstring {
+        let id = get_str(&mut env, transfer_id);
+        let dir = get_opt_str(&mut env, save_dir);
+        ret_str(&env, core_bridge::accept_transfer(id, dir))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeDeclineTransfer(
+        mut env: JNIEnv,
+        _class: JClass,
+        transfer_id: JString,
+        reason: JString,
+    ) -> jstring {
+        let id = get_str(&mut env, transfer_id);
+        let r = get_opt_str(&mut env, reason);
+        ret_str(&env, core_bridge::decline_transfer(id, r))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCancelTransfer(
+        mut env: JNIEnv,
+        _class: JClass,
+        transfer_id: JString,
+        reason: JString,
+    ) -> jstring {
+        let id = get_str(&mut env, transfer_id);
+        let r = get_opt_str(&mut env, reason);
+        ret_str(&env, core_bridge::cancel_transfer(id, r))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeConfigureTransfers(
+        mut env: JNIEnv,
+        _class: JClass,
+        auto_accept: jboolean,
+        download_dir: JString,
+    ) -> jstring {
+        let dir = get_opt_str(&mut env, download_dir);
+        ret_str(
+            &env,
+            core_bridge::configure_transfers(auto_accept != 0, dir),
+        )
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCheckForUpdates(
+        mut env: JNIEnv,
+        _class: JClass,
+        feed_url: JString,
+    ) -> jstring {
+        let url = get_opt_str(&mut env, feed_url);
+        ret_str(
+            &env,
+            core_bridge::check_for_updates("android".into(), "arm64-v8a".into(), url),
+        )
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeDownloadVerifiedUpdate(
+        mut env: JNIEnv,
+        _class: JClass,
+        feed_url: JString,
+        dest_dir: JString,
+    ) -> jstring {
+        let url = get_opt_str(&mut env, feed_url);
+        let dir = get_str(&mut env, dest_dir);
+        ret_str(
+            &env,
+            core_bridge::download_verified_update("android".into(), "arm64-v8a".into(), url, dir),
+        )
     }
 
     #[no_mangle]

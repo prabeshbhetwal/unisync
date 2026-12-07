@@ -4,11 +4,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -26,22 +31,33 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.service.ShizukuClipboardBridge
 import org.unisync.android.service.UniSyncForegroundService
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         UniSyncForegroundService.start(this)
 
+        // Default incoming direct file transfer folder: Downloads/UniSync
+        val dlDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "UniSync"
+        )
+        runCatching { dlDir.mkdirs() }
+
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                UniSyncAndroidApp()
+                UniSyncAndroidApp(defaultDownloadDir = dlDir.absolutePath)
             }
         }
     }
@@ -49,7 +65,6 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            // Automatic foreground clipboard capture whenever user opens UniSync
             runCatching {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = cm.primaryClip
@@ -66,16 +81,57 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    if (bytes < 1024L * 1024L) return "%.1f KB".format(bytes / 1024.0)
+    if (bytes < 1024L * 1024L * 1024L) return "%.1f MB".format(bytes / (1024.0 * 1024.0))
+    return "%.2f GB".format(bytes / (1024.0 * 1024.0 * 1024.0))
+}
+
+private fun stageUriStreaming(ctx: Context, uri: Uri): String? {
+    var displayName = "file-${System.currentTimeMillis()}"
+    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) {
+                val n = c.getString(idx)
+                if (!n.isNullOrBlank()) displayName = n.replace('/', '_').replace('\\', '_')
+            }
+        }
+    }
+    val stageDir = File(ctx.cacheDir, "send-stage").apply { mkdirs() }
+    val outFile = File(stageDir, displayName)
+    ctx.contentResolver.openInputStream(uri)?.use { input ->
+        outFile.outputStream().use { output ->
+            input.copyTo(output, bufferSize = 256 * 1024)
+        }
+    } ?: return null
+    return outFile.absolutePath
+}
+
+private fun installVerifiedApk(ctx: Context, apkFile: File) {
+    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    ctx.startActivity(intent)
+}
+
 @Composable
-fun UniSyncAndroidApp() {
+fun UniSyncAndroidApp(defaultDownloadDir: String) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val stateVersion by UniSyncBridge.stateVersion.collectAsState()
 
-    var tab by remember { mutableStateOf(0) } // 0 = History, 1 = Circle & Pair, 2 = Capture Modes
+    var tab by remember { mutableStateOf(0) } // 0 = Clipboard, 1 = Send Files, 2 = Circle, 3 = Settings
     var query by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<EngineStatus?>(null) }
     var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
+    var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
+    var selectedPeerId by remember { mutableStateOf<String?>(null) }
+    var autoAcceptFiles by remember { mutableStateOf(true) }
 
     // Pairing fields
     var pinOffer by remember { mutableStateOf<String?>(null) }
@@ -84,9 +140,45 @@ fun UniSyncAndroidApp() {
     var joinPin by remember { mutableStateOf("") }
     var joinQrUri by remember { mutableStateOf("") }
 
+    // Sparkle Update state
+    var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updatingApk by remember { mutableStateOf(false) }
+
     LaunchedEffect(stateVersion, query) {
         status = UniSyncBridge.getStatus()
         items = UniSyncBridge.searchItems(query, false, 80)
+        transfers = UniSyncBridge.listTransfers()
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { UniSyncBridge.configureTransfers(true, defaultDownloadDir) }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val online = status?.peers?.filter { !it.isSelf && it.connected } ?: emptyList()
+        val target = selectedPeerId ?: online.firstOrNull()?.deviceId
+        if (target == null) {
+            Toast.makeText(ctx, "Connect a Circle device first", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch(Dispatchers.IO) {
+            val staged = uris.mapNotNull { stageUriStreaming(ctx, it) }
+            if (staged.isNotEmpty()) {
+                val res = UniSyncBridge.sendFiles(target, staged, null)
+                val ok = res.optBoolean("ok", false)
+                launch(Dispatchers.Main) {
+                    Toast.makeText(
+                        ctx,
+                        if (ok) "Streaming ${staged.size} file(s) via E2EE…" else res.optString("error"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -102,13 +194,19 @@ fun UniSyncAndroidApp() {
                 NavigationBarItem(
                     selected = tab == 1,
                     onClick = { tab = 1 },
-                    label = { Text("Circle") },
-                    icon = { Text("🔐") }
+                    label = { Text("Send") },
+                    icon = { Text("📤") }
                 )
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
-                    label = { Text("Capture") },
+                    label = { Text("Circle") },
+                    icon = { Text("🔐") }
+                )
+                NavigationBarItem(
+                    selected = tab == 3,
+                    onClick = { tab = 3 },
+                    label = { Text("Settings") },
                     icon = { Text("⚙️") }
                 )
             }
@@ -134,7 +232,7 @@ fun UniSyncAndroidApp() {
                         color = Color.White
                     )
                     Text(
-                        "E2EE · Epoch #${status?.circleEpoch ?: 0} · ${status?.peers?.size ?: 1} devices",
+                        "v${status?.appVersion ?: "0.1.0"} · E2EE · Epoch #${status?.circleEpoch ?: 0} · ${status?.peers?.size ?: 1} devices",
                         fontSize = 11.sp,
                         color = Color(0xFF94A3B8)
                     )
@@ -232,7 +330,141 @@ fun UniSyncAndroidApp() {
                     }
                 }
 
+                // TAB 1: Unlimited-Size Direct File Transfer (SendAnywhere / LocalSend style)
                 1 -> {
+                    val onlinePeers = status?.peers?.filter { !it.isSelf && it.connected } ?: emptyList()
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        item {
+                            Text("Send Any-Size Files (E2EE)", fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text(
+                                "Stream files of any size directly to connected Circle devices over LAN, Tailscale, or iroh P2P.",
+                                fontSize = 12.sp,
+                                color = Color(0xFF94A3B8)
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            if (onlinePeers.isEmpty()) {
+                                Text(
+                                    "No Circle devices online. Open UniSync on your Mac, PC, or Linux device.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFFBBF24)
+                                )
+                            } else {
+                                onlinePeers.forEach { peer ->
+                                    val chosen = (selectedPeerId ?: onlinePeers.first().deviceId) == peer.deviceId
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp)
+                                            .background(
+                                                if (chosen) Color(0xFF312E81) else Color(0xFF18181F),
+                                                RoundedCornerShape(12.dp)
+                                            )
+                                            .clickable { selectedPeerId = peer.deviceId }
+                                            .padding(12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column {
+                                            Text(peer.deviceName, color = Color.White, fontWeight = FontWeight.Medium)
+                                            Text(
+                                                "${peer.platform} · ${peer.transportTier ?: "Online"}",
+                                                fontSize = 11.sp,
+                                                color = Color(0xFF34D399)
+                                            )
+                                        }
+                                        if (chosen) Text("Selected ✓", color = Color(0xFFA5B4FC), fontSize = 12.sp)
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Button(
+                                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Choose File(s) to Send (Any Size)")
+                                }
+                            }
+                        }
+
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Auto-accept files from Circle", color = Color(0xFFE2E8F0), fontSize = 13.sp)
+                                Switch(
+                                    checked = autoAcceptFiles,
+                                    onCheckedChange = { enabled ->
+                                        autoAcceptFiles = enabled
+                                        scope.launch(Dispatchers.IO) {
+                                            UniSyncBridge.configureTransfers(enabled, defaultDownloadDir)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
+                        items(transfers, key = { it.transferId }) { tx ->
+                            val pct = if (tx.totalBytes > 0) {
+                                ((tx.transferredBytes * 100L) / tx.totalBytes).toInt().coerceIn(0, 100)
+                            } else if (tx.status == "completed") 100 else 0
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF18181F)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(12.dp)) {
+                                    Text(
+                                        "${if (tx.direction == "outgoing") "Sending to" else "Receiving from"} ${tx.peerDeviceName} · ${tx.status.uppercase()}",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
+                                    )
+                                    Text(
+                                        "${tx.completedFiles}/${tx.totalFiles} files · ${formatBytes(tx.transferredBytes)} / ${formatBytes(tx.totalBytes)} ($pct%)",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp
+                                    )
+                                    if (tx.status == "transferring" || tx.status == "completed") {
+                                        Spacer(Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            progress = { pct / 100f },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    if (tx.direction == "incoming" && tx.status == "offered") {
+                                        Spacer(Modifier.height(6.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Button(onClick = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    UniSyncBridge.acceptTransfer(tx.transferId, defaultDownloadDir)
+                                                }
+                                            }) { Text("Accept") }
+                                            OutlinedButton(onClick = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    UniSyncBridge.declineTransfer(tx.transferId)
+                                                }
+                                            }) { Text("Decline") }
+                                        }
+                                    } else if (tx.status == "offered" || tx.status == "transferring") {
+                                        Spacer(Modifier.height(6.dp))
+                                        OutlinedButton(onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                UniSyncBridge.cancelTransfer(tx.transferId)
+                                            }
+                                        }) { Text("Cancel") }
+                                    }
+                                    tx.error?.let {
+                                        Text(it, color = Color(0xFFFB7185), fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // TAB 2: Circle & SPAKE2 Pairing
+                2 -> {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         item {
                             Text("Signed Device Circle", fontWeight = FontWeight.SemiBold, color = Color.White)
@@ -281,7 +513,7 @@ fun UniSyncAndroidApp() {
                             OutlinedTextField(
                                 value = joinAddr,
                                 onValueChange = { joinAddr = it },
-                                label = { Text("Desktop Host:Port (LAN or Tailscale)") },
+                                label = { Text("Desktop Host:Port or iroh NodeId") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -369,8 +601,90 @@ fun UniSyncAndroidApp() {
                     }
                 }
 
-                2 -> {
+                // TAB 3: Sparkle Updates & Capture Settings
+                3 -> {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF18181F)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(14.dp)) {
+                                    Text(
+                                        "Software Updates (Sparkle Appcast Ed25519)",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "Installed: v${status?.appVersion ?: "0.1.0"}\nVerifies Sparkle 2.0 Ed25519 cryptographic signatures before installing any APK update.",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 12.sp
+                                    )
+                                    updateInfo?.let { info ->
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            if (info.updateAvailable) "Update ready: v${info.latestVersion}" else "Up to date (v${info.currentVersion})",
+                                            color = if (info.updateAvailable) Color(0xFF34D399) else Color(0xFF94A3B8),
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            enabled = !checkingUpdate,
+                                            onClick = {
+                                                checkingUpdate = true
+                                                scope.launch(Dispatchers.IO) {
+                                                    val res = UniSyncBridge.checkForUpdates()
+                                                    launch(Dispatchers.Main) {
+                                                        checkingUpdate = false
+                                                        res.onSuccess { info ->
+                                                            updateInfo = info
+                                                            Toast.makeText(
+                                                                ctx,
+                                                                if (info.updateAvailable) "v${info.latestVersion} available!" else "Up to date!",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        }.onFailure { err ->
+                                                            Toast.makeText(ctx, err.message, Toast.LENGTH_LONG).show()
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ) {
+                                            Text(if (checkingUpdate) "Checking…" else "Check for Updates")
+                                        }
+                                        if (updateInfo?.updateAvailable == true) {
+                                            OutlinedButton(
+                                                enabled = !updatingApk,
+                                                onClick = {
+                                                    updatingApk = true
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val updDir = File(ctx.cacheDir, "updates").apply { mkdirs() }
+                                                        val res = UniSyncBridge.downloadVerifiedUpdate(updDir.absolutePath)
+                                                        launch(Dispatchers.Main) {
+                                                            updatingApk = false
+                                                            if (res.optBoolean("ok", false)) {
+                                                                val savedPath = res.getJSONObject("data").getString("saved_path")
+                                                                installVerifiedApk(ctx, File(savedPath))
+                                                            } else {
+                                                                Toast.makeText(ctx, res.optString("error"), Toast.LENGTH_LONG).show()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Text(if (updatingApk) "Verifying…" else "Install Verified APK")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item {
                             CaptureModeCard(
                                 title = "1. Automatic Incoming Sync (Active)",
@@ -380,7 +694,7 @@ fun UniSyncAndroidApp() {
                         item {
                             CaptureModeCard(
                                 title = "2. Share Sheet & Quick Settings Tile (Ready)",
-                                desc = "Share any text, link, image, or file to UniSync, or add the 'Sync Clipboard' Quick Tile in your notification shade."
+                                desc = "Share any text, link, image, or multi-GB file to UniSync, or add the 'Sync Clipboard' Quick Tile."
                             )
                         }
                         item {
@@ -394,7 +708,7 @@ fun UniSyncAndroidApp() {
                         item {
                             CaptureModeCard(
                                 title = "4. AccessibilityService Automatic Capture",
-                                desc = "Detects copy taps across apps (same method as CrossPaste Android) with zero PC setup.",
+                                desc = "Detects copy taps across apps with zero PC setup.",
                                 buttonLabel = "Open Accessibility Settings",
                                 onClick = { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                             )
@@ -403,7 +717,7 @@ fun UniSyncAndroidApp() {
                             val shizukuReady = ShizukuClipboardBridge.hasShizukuPermission()
                             CaptureModeCard(
                                 title = "5. Sideloaded Power Mode (Shizuku / One-Time ADB)",
-                                desc = "100% silent background Android -> Desktop clipboard sync with zero popups.\n\nStatus: ${if (shizukuReady) "Shizuku Granted" else "Optional"}\n\nOne-time ADB commands:\n${ShizukuClipboardBridge.ADB_SETUP_COMMANDS}",
+                                desc = "100% silent background Android -> Desktop clipboard sync.\n\nStatus: ${if (shizukuReady) "Shizuku Granted" else "Optional"}\n\nOne-time ADB commands:\n${ShizukuClipboardBridge.ADB_SETUP_COMMANDS}",
                                 buttonLabel = "Request Shizuku Permission",
                                 onClick = {
                                     if (ShizukuClipboardBridge.isShizukuAvailable()) {

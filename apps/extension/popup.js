@@ -2,8 +2,24 @@ const searchEl = document.getElementById("search");
 const listEl = document.getElementById("list");
 const badgeEl = document.getElementById("status-badge");
 const captureBtn = document.getElementById("capture-btn");
+const updateBtn = document.getElementById("update-btn");
+const versionLabel = document.getElementById("version-label");
+const updateBanner = document.getElementById("update-banner");
+const updateBannerText = document.getElementById("update-banner-text");
+const updateDownloadLink = document.getElementById("update-download-link");
 
 let allItems = [];
+
+function showUpdateState(res) {
+  if (!res) return;
+  if (res.ok && res.updateAvailable && res.downloadUrl) {
+    updateBanner.style.display = "flex";
+    updateBannerText.textContent = `UniSync v${res.latestVersion} available (Sparkle)`;
+    updateDownloadLink.href = res.downloadUrl;
+  } else {
+    updateBanner.style.display = "none";
+  }
+}
 
 function render() {
   const q = (searchEl.value || "").trim().toLowerCase();
@@ -85,10 +101,34 @@ captureBtn.onclick = async () => {
   }
 };
 
+updateBtn.onclick = () => {
+  updateBtn.textContent = "Checking…";
+  chrome.runtime.sendMessage({ type: "CHECK_UPDATES" }, (resp) => {
+    if (resp?.ok && resp.updateAvailable) {
+      updateBtn.textContent = `v${resp.latestVersion} ready`;
+      showUpdateState(resp);
+    } else if (resp?.ok) {
+      updateBtn.textContent = "Up to date ✓";
+      setTimeout(() => {
+        updateBtn.textContent = "Check Updates";
+      }, 2500);
+    } else {
+      updateBtn.textContent = "Check failed";
+      setTimeout(() => {
+        updateBtn.textContent = "Check Updates";
+      }, 2500);
+    }
+  });
+};
+
 searchEl.oninput = render;
 
 chrome.runtime.sendMessage({ type: "GET_STATE" }, (resp) => {
   allItems = resp?.items || [];
   badgeEl.textContent = resp?.desktopActive ? "Desktop Linked" : "Browser Mode";
+  if (resp?.version) {
+    versionLabel.textContent = `v${resp.version} · Sparkle Appcast`;
+  }
+  showUpdateState(resp?.lastUpdateCheck);
   render();
 });

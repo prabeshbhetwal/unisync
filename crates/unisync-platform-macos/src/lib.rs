@@ -19,6 +19,7 @@ pub mod clipboard;
 mod ffi;
 pub mod keychain;
 pub mod ocr;
+pub mod updater;
 pub mod window;
 
 use thiserror::Error;
@@ -62,6 +63,9 @@ pub use clipboard::{
 };
 pub use keychain::KeychainSecretVault;
 pub use ocr::{recognize_text_from_image_bytes, render_text_png};
+pub use updater::{
+    check_native_sparkle_updates, is_native_sparkle_available, start_native_sparkle,
+};
 pub use window::{
     get_cursor_screen_pos, is_accessibility_trusted, make_window_non_activating,
     simulate_paste_cmd_v,

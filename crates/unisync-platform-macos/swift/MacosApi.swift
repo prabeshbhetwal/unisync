@@ -5,6 +5,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import ImageIO
+import ObjectiveC
 import Security
 import UniformTypeIdentifiers
 import Vision
@@ -887,4 +888,97 @@ public func unisync_macos_render_text_png(
 
     let pngData = mutableData as Data
     return allocateCBytes(from: pngData, outPtr: outPtr, outLen: outLen) ? 0 : -6
+}
+
+// MARK: - Native Sparkle 2 (Sparkle.framework) Dynamic Runtime Bridge
+
+private final class SparkleBridgeHolder {
+    static let shared = SparkleBridgeHolder()
+    private var frameworkLoaded = false
+    private var updaterController: AnyObject? = nil
+
+    private func loadFrameworkIfPresent() -> Bool {
+        if frameworkLoaded { return true }
+        let candidateURLs: [URL] = [
+            Bundle.main.privateFrameworksURL?.appendingPathComponent("Sparkle.framework"),
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/Sparkle.framework"),
+        ].compactMap { $0 }
+
+        for url in candidateURLs {
+            if FileManager.default.fileExists(atPath: url.path) {
+                if let bundle = Bundle(url: url), bundle.load() {
+                    frameworkLoaded = true
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func isAvailable() -> Bool {
+        guard loadFrameworkIfPresent() else { return false }
+        return NSClassFromString("SPUStandardUpdaterController") != nil
+    }
+
+    func ensureStarted() -> Bool {
+        if updaterController != nil { return true }
+        guard loadFrameworkIfPresent(),
+              let cls = NSClassFromString("SPUStandardUpdaterController") as? NSObject.Type else {
+            return false
+        }
+
+        let initBlock = { [weak self] in
+            guard let self = self, self.updaterController == nil else { return }
+            let allocSel = NSSelectorFromString("alloc")
+            let initSel = NSSelectorFromString("initWithStartingUpdater:updaterDelegate:userDriverDelegate:")
+            guard let allocMethod = class_getClassMethod(cls, allocSel),
+                  let initMethod = class_getInstanceMethod(cls, initSel) else {
+                return
+            }
+            typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
+            typealias InitFn = @convention(c) (Unmanaged<AnyObject>, Selector, ObjCBool, AnyObject?, AnyObject?) -> Unmanaged<AnyObject>?
+            let allocImp = unsafeBitCast(method_getImplementation(allocMethod), to: AllocFn.self)
+            let initImp = unsafeBitCast(method_getImplementation(initMethod), to: InitFn.self)
+            if let allocated = allocImp(cls, allocSel),
+               let initialized = initImp(allocated, initSel, ObjCBool(true), nil, nil) {
+                self.updaterController = initialized.takeRetainedValue()
+            }
+        }
+
+        if Thread.isMainThread {
+            initBlock()
+        } else {
+            DispatchQueue.main.sync(execute: initBlock)
+        }
+        return updaterController != nil
+    }
+
+    func checkForUpdatesInteractive() -> Bool {
+        guard ensureStarted(), let controller = updaterController else { return false }
+        let sel = NSSelectorFromString("checkForUpdates:")
+        guard controller.responds(to: sel) else { return false }
+        if Thread.isMainThread {
+            _ = controller.perform(sel, with: nil)
+        } else {
+            DispatchQueue.main.async {
+                _ = controller.perform(sel, with: nil)
+            }
+        }
+        return true
+    }
+}
+
+@_cdecl("unisync_macos_sparkle_is_available")
+public func unisync_macos_sparkle_is_available() -> Bool {
+    return SparkleBridgeHolder.shared.isAvailable()
+}
+
+@_cdecl("unisync_macos_sparkle_start")
+public func unisync_macos_sparkle_start() -> Int32 {
+    return SparkleBridgeHolder.shared.ensureStarted() ? 0 : -1
+}
+
+@_cdecl("unisync_macos_sparkle_check_updates")
+public func unisync_macos_sparkle_check_updates() -> Int32 {
+    return SparkleBridgeHolder.shared.checkForUpdatesInteractive() ? 0 : -1
 }

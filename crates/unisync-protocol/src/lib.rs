@@ -27,6 +27,9 @@ pub const MDNS_SERVICE_TYPE: &str = "_unisync._tcp.local.";
 /// Default chunk size for lazy on-demand remote file streaming (1 MiB).
 pub const FILE_CHUNK_SIZE: usize = 1024 * 1024;
 
+/// Streaming chunk size for unlimited-size direct file transfers (256 KiB).
+pub const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+
 /// Maximum single wire frame size (16 MiB).
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
@@ -36,5 +39,5 @@ pub const DEFAULT_MAX_INLINE_BYTES: usize = 8 * 1024 * 1024;
 /// Default local file threshold above which files are referenced in place (32 MiB).
 pub const DEFAULT_LOCAL_REF_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Default WAN lazy file transfer cap (512 MiB; LAN is unlimited).
-pub const DEFAULT_WAN_MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Default WAN file transfer cap (`u64::MAX` — unlimited size whenever peers are connected).
+pub const DEFAULT_WAN_MAX_FILE_BYTES: u64 = u64::MAX;

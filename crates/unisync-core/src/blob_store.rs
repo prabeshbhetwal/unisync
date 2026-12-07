@@ -261,6 +261,93 @@ impl ChunkAssembler {
     }
 }
 
+/// Constant-RAM streaming chunk assembler that writes chunks directly to a temporary file on disk
+/// and atomically commits to `dest_path` ONLY after verifying the full BLAKE3-256 digest.
+/// Supports unlimited file sizes (multi-GB+) without holding the payload in memory.
+pub struct FileChunkAssembler {
+    expected_hash: [u8; 32],
+    expected_size: u64,
+    written: u64,
+    hasher: blake3::Hasher,
+    tmp_path: PathBuf,
+    dest_path: PathBuf,
+    file: Option<File>,
+}
+
+impl FileChunkAssembler {
+    pub fn new(
+        expected_hash: [u8; 32],
+        expected_size: u64,
+        dest_path: impl AsRef<Path>,
+    ) -> Result<Self, BlobError> {
+        let dest = dest_path.as_ref().to_path_buf();
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            ".{}.unisync_part",
+            dest.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "blob".to_string())
+        );
+        let tmp_path = dest.with_file_name(tmp_name);
+        let file = File::create(&tmp_path)?;
+        Ok(Self {
+            expected_hash,
+            expected_size,
+            written: 0,
+            hasher: blake3::Hasher::new(),
+            tmp_path,
+            dest_path: dest,
+            file: Some(file),
+        })
+    }
+
+    pub fn push_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), BlobError> {
+        if offset != self.written {
+            return Err(BlobError::OutOfRange);
+        }
+        self.hasher.update(data);
+        if let Some(f) = self.file.as_mut() {
+            f.write_all(data)?;
+        }
+        self.written += data.len() as u64;
+        Ok(())
+    }
+
+    pub fn finalize_and_verify(mut self) -> Result<PathBuf, BlobError> {
+        if let Some(f) = self.file.take() {
+            f.sync_all()?;
+        }
+        if self.written != self.expected_size {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(BlobError::OutOfRange);
+        }
+        let actual = *self.hasher.finalize().as_bytes();
+        if actual != self.expected_hash {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(BlobError::HashMismatch {
+                expected: hex::encode(self.expected_hash),
+                actual: hex::encode(actual),
+            });
+        }
+        if self.dest_path.exists() {
+            let _ = fs::remove_file(&self.dest_path);
+        }
+        fs::rename(&self.tmp_path, &self.dest_path)?;
+        Ok(self.dest_path.clone())
+    }
+}
+
+impl Drop for FileChunkAssembler {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            self.file = None;
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

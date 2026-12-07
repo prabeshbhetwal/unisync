@@ -1,13 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  Ban,
+  Bot,
   Check,
   Clipboard,
   Code2,
   Copy,
   Download,
   Edit3,
+  ExternalLink,
   File as FileIcon,
+  Folder,
+  FolderOpen,
   Globe,
   HardDrive,
   Image as ImageIcon,
@@ -18,10 +27,14 @@ import {
   Pause,
   Pin,
   Play,
+  Plug,
   Plus,
   QrCode,
+  RefreshCw,
+  RotateCcw,
   ScanText,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Smartphone,
@@ -35,21 +48,40 @@ import {
 import { api } from "./api";
 import type {
   DiscoveredPeerDto,
+  FileTransferDto,
   PairingOfferDto,
   PasteItemDto,
   PasteType,
-  PickerLayout,
+  PluginDto,
   StatusDto,
   TransportTier,
+  UpdateCheckDto,
+  UpdateProgressDto,
 } from "./types";
 
-type Tab = "history" | "devices" | "settings";
+type Tab = "history" | "send" | "devices" | "settings";
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatSpeed(bps: number): string {
+  if (bps <= 0) return "—";
+  return `${formatSize(bps)}/s`;
+}
+
+function formatEta(secs: number | null): string {
+  if (secs === null) return "";
+  if (secs <= 0) return "done";
+  if (secs < 60) return `${secs}s left`;
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  if (m < 60) return `${m}m ${s}s left`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m left`;
 }
 
 function formatRelative(ms: number): string {
@@ -100,12 +132,22 @@ export default function App() {
   const [status, setStatus] = useState<StatusDto | null>(null);
   const [items, setItems] = useState<PasteItemDto[]>([]);
   const [discovered, setDiscovered] = useState<DiscoveredPeerDto[]>([]);
+  const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
+  const [plugins, setPlugins] = useState<PluginDto[]>([]);
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState<PasteType | null>(null);
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [multiSelected, setMultiSelected] = useState<string[]>([]);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ msg: string; undoItemId?: string } | null>(null);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  // Direct File Send state (SendAnywhere / LocalSend style)
+  const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
+  const [queuedSendPaths, setQueuedSendPaths] = useState<string[]>([]);
+  const [sendNote, setSendNote] = useState("");
+  const [sendingFiles, setSendingFiles] = useState(false);
 
   // Pairing UI state
   const [offer, setOffer] = useState<PairingOfferDto | null>(null);
@@ -114,9 +156,10 @@ export default function App() {
   const [joinPin, setJoinPin] = useState("");
   const [joinQrUri, setJoinQrUri] = useState("");
 
-  // Inline editor & Tag modal
+  // Inline editor & Tag modal (works on ALL item types)
   const [editingItem, setEditingItem] = useState<PasteItemDto | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [editHtmlDraft, setEditHtmlDraft] = useState("");
   const [tagDraft, setTagDraft] = useState("");
 
   // First-Run Setup drafts
@@ -125,67 +168,147 @@ export default function App() {
   const [setupAutostart, setSetupAutostart] = useState(false);
 
   // Settings drafts
+  const [deviceNameDraft, setDeviceNameDraft] = useState("");
+  const [hotkeyDraft, setHotkeyDraft] = useState("");
+  const [downloadDirDraft, setDownloadDirDraft] = useState("");
+  const [mediaTtlDraft, setMediaTtlDraft] = useState("7");
+  const [maxStorageDraft, setMaxStorageDraft] = useState("2048");
   const [relayUrlDraft, setRelayUrlDraft] = useState("");
   const [relayTokenDraft, setRelayTokenDraft] = useState("");
   const [excludedAppInput, setExcludedAppInput] = useState("");
   const [backupPass, setBackupPass] = useState("");
   const [backupPath, setBackupPath] = useState("");
 
-  const searchRef = useRef<HTMLInputElement>(null);
+  // Sparkle Update state
+  const [updateFeedDraft, setUpdateFeedDraft] = useState("");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const tabRef = useRef<Tab>(tab);
+  tabRef.current = tab;
+
+  const showToast = useCallback((msg: string, undoItemId?: string) => {
+    setToast({ msg, undoItemId });
+    const ms = undoItemId ? 8000 : 3000;
+    setTimeout(() => {
+      setToast((cur) => (cur?.msg === msg ? null : cur));
+    }, ms);
   }, []);
 
   const refresh = useCallback(async () => {
     try {
-      const [st, list, disc] = await Promise.all([
+      const [st, list, disc, txList, plugList] = await Promise.all([
         api.getStatus(),
         api.searchItems({
           query: query.trim() || undefined,
+          tag: tagFilter,
           pasteType: typeFilter,
           pinnedOnly,
           limit: 80,
         }),
         api.getDiscoveredPeers(),
+        api.listTransfers(),
+        api.listPlugins().catch(() => [] as PluginDto[]),
       ]);
       setStatus(st);
       setItems(list);
       setDiscovered(disc);
+      setTransfers(txList);
+      setPlugins(plugList);
       setRelayUrlDraft((prev) => (prev ? prev : st.relay_url ?? ""));
       setSetupDeviceName((prev) => (prev ? prev : st.device_name));
+      setDeviceNameDraft((prev) => (prev ? prev : st.device_name));
+      setHotkeyDraft((prev) => (prev ? prev : st.hotkey));
+      setDownloadDirDraft((prev) => (prev ? prev : st.download_dir));
+      setUpdateFeedDraft((prev) => (prev ? prev : st.sparkle_feed_url));
+      setMediaTtlDraft(String(st.media_ttl_days));
+      setMaxStorageDraft(String(st.max_storage_mb));
       setSelectedIndex((idx) => Math.min(idx, Math.max(0, list.length - 1)));
     } catch (err) {
       console.error("refresh error:", err);
     }
-  }, [query, typeFilter, pinnedOnly]);
+  }, [query, tagFilter, typeFilter, pinnedOnly]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
+  // Listen to backend engine, transfer, Sparkle progress, remote toasts, and Tauri native Drag-Drop
   useEffect(() => {
-    let unlisten1: (() => void) | undefined;
-    let unlisten2: (() => void) | undefined;
-    api.onEngineChanged(() => {
-      refresh();
-    }).then((u) => {
-      unlisten1 = u;
-    });
+    const unsubs: (() => void)[] = [];
+    api.onEngineChanged(() => refresh()).then((u) => unsubs.push(u));
     api.onPickerShown(() => {
-      setTab("history");
-      setSelectedIndex(0);
       refresh();
       setTimeout(() => searchRef.current?.focus(), 30);
-    }).then((u) => {
-      unlisten2 = u;
-    });
+    }).then((u) => unsubs.push(u));
+    api.onTransferUpdated((tx) => {
+      setTransfers((prev) => {
+        const idx = prev.findIndex((p) => p.transfer_id === tx.transfer_id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = tx;
+          return next;
+        }
+        return [tx, ...prev];
+      });
+    }).then((u) => unsubs.push(u));
+    api.onUpdateProgress((p) => setUpdateProgress(p)).then((u) => unsubs.push(u));
+    api.onRemoteSyncToast((msg) => showToast(msg)).then((u) => unsubs.push(u));
+    api.onShowUpdateTab(() => setTab("settings")).then((u) => unsubs.push(u));
+
+    // Native OS file/folder Drag & Drop into UniSync window
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (event.payload.type === "over") {
+          setIsDraggingOver(true);
+        } else if (event.payload.type === "leave") {
+          setIsDraggingOver(false);
+        } else if (event.payload.type === "drop") {
+          setIsDraggingOver(false);
+          const dropped = event.payload.paths;
+          if (!dropped || dropped.length === 0) return;
+          if (tabRef.current === "send") {
+            setQueuedSendPaths((prev) => Array.from(new Set([...prev, ...dropped])));
+            showToast(`Added ${dropped.length} item(s) ready to send`);
+          } else {
+            try {
+              const n = await api.captureDroppedFiles(dropped);
+              showToast(`Copied ${n} file/folder item(s) to Circle clipboard`);
+              refresh();
+            } catch (e) {
+              showToast(`Drop failed: ${String(e)}`);
+            }
+          }
+        }
+      })
+      .then((u) => unsubs.push(u))
+      .catch(() => {});
+
     return () => {
-      unlisten1?.();
-      unlisten2?.();
+      for (const u of unsubs) u();
     };
-  }, [refresh]);
+  }, [refresh, showToast]);
+
+  // Background silent Sparkle Appcast check on boot (if auto-check is enabled)
+  useEffect(() => {
+    if (!status?.auto_check_updates || !status.setup_completed) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.checkForUpdates(null, false);
+        if (!cancelled) setUpdateInfo(res);
+      } catch {
+        // Silent ignore when offline or before first release tag is published
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [status?.auto_check_updates, status?.setup_completed]);
 
   // Render scannable QR code when QR offer is active
   useEffect(() => {
@@ -201,9 +324,6 @@ export default function App() {
       setQrDataUrl(null);
     }
   }, [offer]);
-
-  const layout: PickerLayout = status?.picker_layout ?? "compact_popover";
-  const isStrip = layout === "bottom_strip" && tab === "history";
 
   const handleCopyOnly = useCallback(
     async (item: PasteItemDto, plainTextOnly = false) => {
@@ -228,7 +348,7 @@ export default function App() {
     [showToast],
   );
 
-  // Keyboard navigation in history view (↑/↓ or ←/→, Enter, Shift+Enter, Cmd/Ctrl+1..9)
+  // Keyboard navigation in Clipboard view (↑/↓, Enter, Shift+Enter, Cmd/Ctrl+1..9)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (editingItem) {
@@ -236,28 +356,20 @@ export default function App() {
         return;
       }
       if (e.key === "Escape") {
-        if (query) {
-          setQuery("");
-        } else if (multiSelected.length > 0) {
-          setMultiSelected([]);
-        }
+        if (query) setQuery("");
+        else if (multiSelected.length > 0) setMultiSelected([]);
         return;
       }
       if (tab !== "history") return;
       const targetTag = (e.target as HTMLElement | null)?.tagName;
       if (targetTag === "INPUT" || targetTag === "TEXTAREA") {
-        if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Enter") {
-          return;
-        }
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Enter") return;
       }
 
-      const nextKey = isStrip ? "ArrowRight" : "ArrowDown";
-      const prevKey = isStrip ? "ArrowLeft" : "ArrowUp";
-
-      if (e.key === nextKey) {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((i) => Math.min(i + 1, Math.max(0, items.length - 1)));
-      } else if (e.key === prevKey) {
+      } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIndex((i) => Math.max(0, i - 1));
       } else if (e.key === "Enter" && items[selectedIndex]) {
@@ -278,11 +390,32 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tab, isStrip, items, selectedIndex, multiSelected, editingItem, handlePaste, query]);
+  }, [tab, items, selectedIndex, multiSelected, editingItem, handlePaste, query]);
 
-  const connectedPeersCount = useMemo(
-    () => (status?.peers ?? []).filter((p) => !p.is_self && p.connected).length,
+  const onlinePeers = useMemo(
+    () => (status?.peers ?? []).filter((p) => !p.is_self && p.connected),
     [status],
+  );
+
+  const pendingIncomingOffers = useMemo(
+    () =>
+      transfers.filter(
+        (t) => t.direction === "incoming" && t.status === "offered",
+      ),
+    [transfers],
+  );
+
+  const activeTransferCount = useMemo(
+    () =>
+      transfers.filter(
+        (t) => t.status === "offered" || t.status === "transferring",
+      ).length,
+    [transfers],
+  );
+
+  const approvedPlugins = useMemo(
+    () => plugins.filter((p) => p.approved),
+    [plugins],
   );
 
   const toggleMultiSelect = (id: string) => {
@@ -291,7 +424,92 @@ export default function App() {
     );
   };
 
-  // First-Run Onboarding Screen (pauses clipboard capture until user explicitly finishes setup)
+  const toggleSendRecipient = (deviceId: string) => {
+    setSelectedPeerIds((prev) =>
+      prev.includes(deviceId) ? prev.filter((x) => x !== deviceId) : [...prev, deviceId],
+    );
+  };
+
+  const pickFilesToSend = async (directory: boolean) => {
+    try {
+      const selected = await openDialog({
+        multiple: true,
+        directory,
+        title: directory ? "Select Folder(s) to Send" : "Select File(s) to Send (Any Size)",
+      });
+      if (!selected) return;
+      const list = Array.isArray(selected) ? selected : [selected];
+      setQueuedSendPaths((prev) => Array.from(new Set([...prev, ...list])));
+    } catch (e) {
+      showToast(`Picker failed: ${String(e)}`);
+    }
+  };
+
+  const handleSendQueuedFiles = async () => {
+    const targets =
+      selectedPeerIds.length > 0
+        ? selectedPeerIds
+        : onlinePeers.length === 1
+          ? [onlinePeers[0].device_id]
+          : [];
+    if (targets.length === 0) {
+      showToast("Select at least one online Circle device");
+      return;
+    }
+    if (queuedSendPaths.length === 0) {
+      showToast("Choose or drop files/folders to send");
+      return;
+    }
+    setSendingFiles(true);
+    try {
+      const started = await api.sendFiles(
+        targets,
+        queuedSendPaths,
+        sendNote.trim() || null,
+      );
+      setTransfers((prev) => [...started, ...prev]);
+      setQueuedSendPaths([]);
+      setSendNote("");
+      showToast(`Sending to ${started.length} device(s) over E2EE stream…`);
+    } catch (e) {
+      showToast(`Send failed: ${String(e)}`);
+    } finally {
+      setSendingFiles(false);
+    }
+  };
+
+  const handleCheckUpdates = async (interactiveNative = false) => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkForUpdates(updateFeedDraft.trim() || null, interactiveNative);
+      setUpdateInfo(res);
+      if (res.update_available) {
+        showToast(`UniSync v${res.latest_version} is available!`);
+      } else {
+        showToast(`You're up to date (v${res.current_version})`);
+      }
+    } catch (e) {
+      showToast(`Update check failed: ${String(e)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateProgress({ downloaded_bytes: 0, total_bytes: 0, stage: "starting" });
+    try {
+      const msg = await api.downloadAndInstallUpdate(updateFeedDraft.trim() || null);
+      showToast(msg);
+    } catch (e) {
+      showToast(`Update install: ${String(e)}`);
+    } finally {
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+    }
+  };
+
+  // First-Run Onboarding Screen
   if (status && !status.setup_completed) {
     const finishSetup = async (openPairing: boolean) => {
       try {
@@ -300,9 +518,7 @@ export default function App() {
           setupCapture,
           setupAutostart,
         );
-        if (openPairing) {
-          setTab("devices");
-        }
+        if (openPairing) setTab("devices");
         await refresh();
         showToast(
           openPairing
@@ -324,7 +540,7 @@ export default function App() {
             <div>
               <h1 className="text-lg font-semibold tracking-tight">Welcome to UniSync</h1>
               <p className="text-xs text-zinc-400">
-                100% free, open-source, end-to-end encrypted universal clipboard
+                100% free, open-source E2EE universal clipboard &amp; unlimited direct file sharing
               </p>
             </div>
           </div>
@@ -336,8 +552,8 @@ export default function App() {
             </div>
             <ul className="space-y-1 text-[11px] text-zinc-400 list-disc pl-4">
               <li>Local history is encrypted at rest with SQLCipher + OS Keychain/DPAPI.</li>
-              <li>Password managers & sensitive clipboard entries are automatically skipped.</li>
-              <li>Unpaired devices on your network can never read or connect to your clipboard.</li>
+              <li>Send files &amp; folders of any size directly between connected Circle devices.</li>
+              <li>Password managers &amp; sensitive clipboard entries are skipped automatically.</li>
             </ul>
           </div>
 
@@ -408,6 +624,18 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-zinc-950 overflow-hidden text-zinc-100 relative">
+      {/* Drag-and-drop overlay */}
+      {isDraggingOver && (
+        <div className="absolute inset-0 z-50 bg-indigo-950/75 backdrop-blur-sm border-2 border-dashed border-indigo-400 flex flex-col items-center justify-center pointer-events-none">
+          <Upload className="w-10 h-10 text-indigo-300 mb-2" />
+          <p className="text-sm font-semibold text-white">
+            {tab === "send"
+              ? "Drop files or folders to queue for direct Circle transfer"
+              : "Drop files or folders to copy to your Circle clipboard"}
+          </p>
+        </div>
+      )}
+
       {/* Header / Top Bar */}
       <header className="flex items-center justify-between gap-3 px-5 py-3 border-b border-zinc-800/80 bg-zinc-900/75 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -431,15 +659,24 @@ export default function App() {
               </span>
               <span
                 className={`text-[11px] px-2 py-0.5 rounded-full border flex items-center gap-1 shrink-0 ${
-                  connectedPeersCount > 0
+                  onlinePeers.length > 0
                     ? "bg-sky-500/15 text-sky-300 border-sky-500/25"
                     : "bg-zinc-800/80 text-zinc-400 border-zinc-700"
                 }`}
               >
                 <Wifi className="w-2.5 h-2.5" />
-                {connectedPeersCount} online
+                {onlinePeers.length} online
               </span>
             </>
+          )}
+          {updateInfo?.update_available && (
+            <button
+              onClick={() => setTab("settings")}
+              className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/40 hover:bg-indigo-500/30 flex items-center gap-1 shrink-0"
+            >
+              <RefreshCw className="w-2.5 h-2.5" />
+              v{updateInfo.latest_version} available
+            </button>
           )}
         </div>
 
@@ -453,6 +690,22 @@ export default function App() {
             }`}
           >
             Clipboard
+          </button>
+          <button
+            onClick={() => setTab("send")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition flex items-center gap-1.5 ${
+              tab === "send"
+                ? "bg-zinc-800 text-white"
+                : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
+            }`}
+          >
+            <Send className="w-3 h-3" />
+            Send Files
+            {activeTransferCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-indigo-500 text-white text-[10px]">
+                {activeTransferCount}
+              </span>
+            )}
           </button>
           <button
             onClick={() => setTab("devices")}
@@ -502,58 +755,144 @@ export default function App() {
         </div>
       </header>
 
-      {/* TAB 1: CLIPBOARD HISTORY (Compact Vertical Popover Default OR Horizontal Bottom Strip) */}
+      {/* Global Incoming File Transfer Prompt Banner (when Auto-Accept is off) */}
+      {pendingIncomingOffers.length > 0 && (
+        <div className="px-5 py-2.5 bg-indigo-950/90 border-b border-indigo-500/40 space-y-2 shrink-0">
+          {pendingIncomingOffers.map((tx) => (
+            <div
+              key={tx.transfer_id}
+              className="flex items-center justify-between gap-3 text-xs"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <ArrowDownToLine className="w-4 h-4 text-indigo-300 shrink-0" />
+                <div className="min-w-0">
+                  <span className="font-semibold text-white">{tx.peer_device_name}</span>{" "}
+                  wants to send{" "}
+                  <span className="font-medium text-indigo-200">
+                    {tx.total_files} file(s) ({formatSize(tx.total_bytes)})
+                  </span>
+                  {tx.note && <span className="text-zinc-300"> — &ldquo;{tx.note}&rdquo;</span>}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={async () => {
+                    await api.acceptTransfer(tx.transfer_id);
+                    setTab("send");
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold"
+                >
+                  Accept
+                </button>
+                <button
+                  onClick={async () => {
+                    const dir = await openDialog({
+                      directory: true,
+                      title: "Choose Folder to Save Received Files",
+                    });
+                    if (typeof dir === "string" && dir) {
+                      await api.acceptTransfer(tx.transfer_id, dir);
+                      setTab("send");
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
+                >
+                  Save to…
+                </button>
+                <button
+                  onClick={() => api.declineTransfer(tx.transfer_id, "Declined by user")}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200"
+                >
+                  Decline
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* TAB 1: CLIPBOARD HISTORY (Standard App Window) */}
       {tab === "history" && (
         <div className="flex-1 flex flex-col min-h-0">
           {/* Search + Type Filter Strip */}
-          <div className="px-5 py-3 border-b border-zinc-800/70 flex flex-wrap items-center gap-2.5 shrink-0 bg-zinc-950">
-            <div className="flex-1 min-w-[220px] flex items-center gap-2 bg-zinc-900/90 border border-zinc-800 rounded-lg px-3 py-2 focus-within:border-indigo-500/60">
-              <Search className="w-4 h-4 text-zinc-500 shrink-0" />
-              <input
-                ref={searchRef}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search encrypted clipboard (FTS5)…"
-                className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 outline-none"
-              />
-              {query && (
-                <button onClick={() => setQuery("")} className="text-zinc-500 hover:text-zinc-300">
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
+          <div className="px-5 py-3 border-b border-zinc-800/70 space-y-2 shrink-0 bg-zinc-950">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex-1 min-w-[220px] flex items-center gap-2 bg-zinc-900/90 border border-zinc-800 rounded-lg px-3 py-2 focus-within:border-indigo-500/60">
+                <Search className="w-4 h-4 text-zinc-500 shrink-0" />
+                <input
+                  ref={searchRef}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search encrypted clipboard (FTS5, OCR, tags, URL titles)…"
+                  className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 outline-none"
+                />
+                {query && (
+                  <button onClick={() => setQuery("")} className="text-zinc-500 hover:text-zinc-300">
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
 
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {(["Text", "Url", "Image", "File", "Color"] as PasteType[]).map((t) => (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(["Text", "Url", "Image", "File", "Color"] as PasteType[]).map((t) => (
+                  <button
+                    key={t}
+                    onClick={() => setTypeFilter((cur) => (cur === t ? null : t))}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs transition ${
+                      typeFilter === t
+                        ? "bg-indigo-500/25 text-indigo-200 border border-indigo-400/40"
+                        : "bg-zinc-900/70 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
                 <button
-                  key={t}
-                  onClick={() => setTypeFilter((cur) => (cur === t ? null : t))}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs transition ${
-                    typeFilter === t
-                      ? "bg-indigo-500/25 text-indigo-200 border border-indigo-400/40"
+                  onClick={() => setPinnedOnly((p) => !p)}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs transition flex items-center gap-1 ${
+                    pinnedOnly
+                      ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
                       : "bg-zinc-900/70 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
                   }`}
+                  title="Pinned only"
                 >
-                  {t}
+                  <Pin className="w-3 h-3" />
+                  Pinned
                 </button>
-              ))}
-              <button
-                onClick={() => setPinnedOnly((p) => !p)}
-                className={`px-2.5 py-1.5 rounded-lg border text-xs transition flex items-center gap-1 ${
-                  pinnedOnly
-                    ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
-                    : "bg-zinc-900/70 text-zinc-400 border-zinc-800 hover:text-zinc-200"
-                }`}
-                title="Pinned only"
-              >
-                <Pin className="w-3 h-3" />
-                Pinned
-              </button>
+              </div>
             </div>
+
+            {/* Tag Collections Filter Row */}
+            {(status?.all_tags.length ?? 0) > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <Tag className="w-3 h-3 text-zinc-500 shrink-0" />
+                {status!.all_tags.map((tg) => (
+                  <button
+                    key={tg}
+                    onClick={() => setTagFilter((cur) => (cur === tg ? null : tg))}
+                    className={`px-2 py-0.5 rounded-full text-[11px] border transition ${
+                      tagFilter === tg
+                        ? "bg-indigo-500/25 text-indigo-200 border-indigo-400/50"
+                        : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200"
+                    }`}
+                  >
+                    #{tg}
+                  </button>
+                ))}
+                {tagFilter && (
+                  <button
+                    onClick={() => setTagFilter(null)}
+                    className="text-[11px] text-zinc-500 hover:text-zinc-300 ml-1"
+                  >
+                    Clear tag
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {multiSelected.length > 0 && (
-            <div className="px-3 py-1.5 bg-indigo-500/15 border-b border-indigo-500/30 flex items-center justify-between text-xs">
+            <div className="px-5 py-1.5 bg-indigo-500/15 border-b border-indigo-500/30 flex items-center justify-between text-xs">
               <span className="text-indigo-200">
                 {multiSelected.length} selected — press Enter for sequential paste (1s gap)
               </span>
@@ -577,20 +916,14 @@ export default function App() {
             </div>
           )}
 
-          {/* Items list (standard desktop list OR horizontal bottom strip) */}
-          <div
-            className={`flex-1 min-h-0 px-5 py-3.5 gap-2.5 ${
-              isStrip
-                ? "flex flex-row overflow-x-auto overflow-y-hidden items-stretch"
-                : "flex flex-col overflow-y-auto overflow-x-hidden"
-            }`}
-          >
+          {/* Items list (Standard App Window vertical list with Drag-Out) */}
+          <div className="flex-1 min-h-0 px-5 py-3.5 gap-2.5 flex flex-col overflow-y-auto overflow-x-hidden">
             {items.length === 0 ? (
               <div className="flex-1 flex flex-col items-center justify-center text-center text-zinc-500 py-10">
                 <Clipboard className="w-8 h-8 mb-2 opacity-40" />
                 <p className="text-xs font-medium text-zinc-400">No clipboard items yet</p>
                 <p className="text-[11px] mt-1">
-                  Copy anything on Mac, Windows, or Android — it syncs here automatically.
+                  Copy anything on Mac, Windows, Linux, or Android — or drop files right here.
                 </p>
               </div>
             ) : (
@@ -600,6 +933,19 @@ export default function App() {
                 return (
                   <div
                     key={item.id}
+                    draggable
+                    onDragStart={(e) => {
+                      if (item.preview_text) {
+                        e.dataTransfer.setData("text/plain", item.preview_text);
+                      }
+                      if (item.html_content) {
+                        e.dataTransfer.setData("text/html", item.html_content);
+                      }
+                      if (item.primary_type === "Url" && item.preview_text) {
+                        e.dataTransfer.setData("text/uri-list", item.preview_text);
+                      }
+                      e.dataTransfer.effectAllowed = "copy";
+                    }}
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={(e) => {
                       if (e.ctrlKey || e.metaKey) {
@@ -610,9 +956,7 @@ export default function App() {
                       }
                     }}
                     onDoubleClick={(e) => handlePaste(item, e.shiftKey)}
-                    className={`group rounded-xl border transition cursor-pointer flex flex-col justify-between ${
-                      isStrip ? "w-72 shrink-0 p-3.5" : "w-full px-4 py-3"
-                    } ${
+                    className={`group rounded-xl border transition cursor-pointer flex flex-col justify-between w-full px-4 py-3 ${
                       isMulti
                         ? "bg-indigo-500/18 border-indigo-400/60"
                         : isSelected
@@ -627,6 +971,11 @@ export default function App() {
                         <span className="text-[11px] font-medium text-zinc-300 truncate">
                           {item.source_app_name || item.origin_device_name}
                         </span>
+                        {item.source_app_name && (
+                          <span className="text-[10px] text-zinc-500 truncate">
+                            · {item.origin_device_name}
+                          </span>
+                        )}
                         {item.code_language && (
                           <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-500/15 text-cyan-300 uppercase">
                             {item.code_language}
@@ -636,6 +985,9 @@ export default function App() {
                           <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300">
                             {item.blob_cached_locally ? "Cached" : "Lazy"} ·{" "}
                             {formatSize(item.total_size_bytes)}
+                            {item.file_entries.length > 1
+                              ? ` · ${item.file_entries.filter((f) => !f.is_dir).length} files`
+                              : ""}
                           </span>
                         )}
                       </div>
@@ -663,6 +1015,9 @@ export default function App() {
                           <span className="font-mono text-xs text-zinc-100">
                             {item.color_info.hex}
                           </span>
+                          <span className="text-[11px] text-zinc-500 font-mono">
+                            rgb({item.color_info.r}, {item.color_info.g}, {item.color_info.b})
+                          </span>
                         </div>
                       ) : item.thumbnail_data_url ? (
                         <div className="flex items-center gap-2.5 py-1">
@@ -681,11 +1036,22 @@ export default function App() {
                             )}
                           </div>
                         </div>
+                      ) : item.primary_type === "Url" ? (
+                        <div className="space-y-0.5">
+                          {item.url_title && (
+                            <div className="text-xs font-medium text-sky-200 truncate">
+                              {item.url_title}
+                            </div>
+                          )}
+                          <p className="text-[11px] text-zinc-400 truncate font-mono">
+                            {item.preview_text}
+                          </p>
+                        </div>
                       ) : (
                         <p
-                          className={`text-xs text-zinc-200 break-words whitespace-pre-wrap ${
-                            isStrip ? "line-clamp-5" : "line-clamp-2"
-                          } ${item.is_code_snippet ? "font-mono text-[11px] text-cyan-100" : ""}`}
+                          className={`text-xs text-zinc-200 break-words whitespace-pre-wrap line-clamp-2 ${
+                            item.is_code_snippet ? "font-mono text-[11px] text-cyan-100" : ""
+                          }`}
                         >
                           {item.preview_text || item.file_name || "(binary item)"}
                         </p>
@@ -704,12 +1070,13 @@ export default function App() {
                           </span>
                         )}
                         {item.tags.map((tag) => (
-                          <span
+                          <button
                             key={tag}
-                            className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300"
+                            onClick={() => setTagFilter(tag)}
+                            className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300"
                           >
                             #{tag}
-                          </span>
+                          </button>
                         ))}
                       </div>
 
@@ -739,19 +1106,51 @@ export default function App() {
                             <ScanText className="w-3 h-3" />
                           </button>
                         )}
-                        {(item.primary_type === "Text" ||
-                          item.primary_type === "Html" ||
-                          item.primary_type === "Url") && (
+                        {approvedPlugins.map((pl) => (
                           <button
-                            onClick={() => {
-                              setEditingItem(item);
-                              setEditDraft(item.preview_text);
-                              setTagDraft(item.tags.join(", "));
+                            key={pl.id}
+                            onClick={async () => {
+                              try {
+                                const msg = await api.runPluginOnItem(pl.id, item.id);
+                                showToast(msg);
+                                refresh();
+                              } catch (e) {
+                                showToast(`Plugin ${pl.name}: ${String(e)}`);
+                              }
                             }}
-                            className="p-1 rounded hover:bg-zinc-700 text-zinc-400 hover:text-indigo-300"
-                            title="Edit text / tags"
+                            className="p-1 rounded hover:bg-zinc-700 text-zinc-400 hover:text-violet-300"
+                            title={`Run plugin: ${pl.name}`}
                           >
-                            <Edit3 className="w-3 h-3" />
+                            <Plug className="w-3 h-3" />
+                          </button>
+                        ))}
+                        <button
+                          onClick={() => {
+                            setEditingItem(item);
+                            setEditDraft(item.preview_text);
+                            setEditHtmlDraft(item.html_content ?? "");
+                            setTagDraft(item.tags.join(", "));
+                          }}
+                          className="p-1 rounded hover:bg-zinc-700 text-zinc-400 hover:text-indigo-300"
+                          title="Edit content / manage synced tags"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                        </button>
+                        {item.source_app_name && (
+                          <button
+                            onClick={async () => {
+                              if (!status) return;
+                              const appName = item.source_app_name!;
+                              if (!status.excluded_apps.includes(appName)) {
+                                await api.setExcludedApps([...status.excluded_apps, appName]);
+                                showToast(`Excluded "${appName}" from future captures`);
+                                refresh();
+                              }
+                            }}
+                            className="p-1 rounded hover:bg-zinc-700 text-zinc-500 hover:text-amber-300"
+                            title={`Exclude "${item.source_app_name}" from capture`}
+                          >
+                            <Ban className="w-3 h-3" />
                           </button>
                         )}
                         <button
@@ -772,12 +1171,13 @@ export default function App() {
                           onClick={async () => {
                             await api.deleteItem(item.id);
                             refresh();
+                            showToast("Deleted item", item.id);
                           }}
                           className="p-1 rounded hover:bg-zinc-700 text-zinc-400 hover:text-rose-400"
                           title={
                             status?.local_only_delete
-                              ? "Delete locally only"
-                              : "Delete across all circle devices"
+                              ? "Delete locally only (Undo available)"
+                              : "Delete across all Circle devices (Undo available)"
                           }
                         >
                           <Trash2 className="w-3 h-3" />
@@ -790,18 +1190,338 @@ export default function App() {
             )}
           </div>
 
-          {/* Bottom hint footer */}
           <footer className="px-5 py-2 border-t border-zinc-800/70 bg-zinc-900/60 flex items-center justify-between text-[11px] text-zinc-500 shrink-0">
-            <span>Click: Copy · Double-Click / Enter: Auto-Paste · Shift: Plain Text · Ctrl/Cmd+Click: Multi-Select</span>
+            <span>
+              Click: Copy · Double-Click / Enter: Auto-Paste · Drag Card Out · Shift: Plain Text · Ctrl/Cmd+Click: Multi-Select
+            </span>
             <span className="font-mono text-zinc-400">{status?.hotkey ?? "Ctrl+Shift+V"}</span>
           </footer>
         </div>
       )}
 
-      {/* TAB 2: SIGNED DEVICE CIRCLE & SPAKE2 PAIRING */}
+      {/* TAB 2: DIRECT UNLIMITED-SIZE FILE TRANSFER (SendAnywhere / LocalSend Style) */}
+      {tab === "send" && (
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Step 1: Pick Online Circle Device(s) */}
+          <div className="p-4 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-xs font-semibold text-zinc-100">
+                  Direct File &amp; Folder Transfer (Unlimited Size · E2EE)
+                </h2>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Stream any file or folder (from KB to 100+ GB) directly between connected Circle devices over LAN, Tailscale, or P2P iroh with BLAKE3 integrity verification.
+                </p>
+              </div>
+              {onlinePeers.length > 1 && (
+                <button
+                  onClick={() =>
+                    setSelectedPeerIds(
+                      selectedPeerIds.length === onlinePeers.length
+                        ? []
+                        : onlinePeers.map((p) => p.device_id),
+                    )
+                  }
+                  className="text-[11px] px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 shrink-0"
+                >
+                  {selectedPeerIds.length === onlinePeers.length ? "Clear Selection" : "Select All Online"}
+                </button>
+              )}
+            </div>
+
+            {onlinePeers.length === 0 ? (
+              <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 text-center space-y-2">
+                <Wifi className="w-5 h-5 text-zinc-500 mx-auto" />
+                <div className="text-xs text-zinc-300 font-medium">
+                  No Circle devices online right now
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  Open UniSync on your other paired device (or pair one in the Circle tab) to send files directly.
+                </p>
+                <button
+                  onClick={() => setTab("devices")}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-medium"
+                >
+                  Open Circle &amp; Pairing
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                {onlinePeers.map((peer) => {
+                  const badge = tierBadge(peer.transport_tier);
+                  const chosen =
+                    selectedPeerIds.includes(peer.device_id) ||
+                    (selectedPeerIds.length === 0 && onlinePeers.length === 1);
+                  return (
+                    <button
+                      key={peer.device_id}
+                      onClick={() => toggleSendRecipient(peer.device_id)}
+                      className={`p-3 rounded-xl border text-left transition flex items-center justify-between gap-2 ${
+                        chosen
+                          ? "bg-indigo-500/20 border-indigo-400 text-white"
+                          : "bg-zinc-950/70 border-zinc-800 text-zinc-300 hover:bg-zinc-800/70"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {peer.platform === "Android" || peer.platform === "iOS" ? (
+                          <Smartphone className="w-4 h-4 text-indigo-300 shrink-0" />
+                        ) : (
+                          <Laptop className="w-4 h-4 text-indigo-300 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold truncate">{peer.device_name}</div>
+                          <div className="text-[10px] text-zinc-400">{peer.platform}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded border ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                        {chosen && <Check className="w-3.5 h-3.5 text-indigo-300" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Step 2: Drop Zone + Native OS Pickers */}
+            <div className="p-4 rounded-xl bg-zinc-950/80 border border-dashed border-zinc-700 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-zinc-300">
+                  Drag &amp; drop any files or folders into this window, or choose below:
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => pickFilesToSend(false)}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-medium flex items-center gap-1.5"
+                  >
+                    <FileIcon className="w-3.5 h-3.5 text-amber-400" />
+                    Choose Files…
+                  </button>
+                  <button
+                    onClick={() => pickFilesToSend(true)}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-medium flex items-center gap-1.5"
+                  >
+                    <Folder className="w-3.5 h-3.5 text-sky-400" />
+                    Choose Folder…
+                  </button>
+                </div>
+              </div>
+
+              {queuedSendPaths.length > 0 && (
+                <div className="space-y-1 max-h-36 overflow-y-auto">
+                  {queuedSendPaths.map((p) => {
+                    const name = p.split(/[\\/]/).pop() || p;
+                    return (
+                      <div
+                        key={p}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs"
+                      >
+                        <span className="truncate font-mono text-[11px] text-zinc-200" title={p}>
+                          {name}
+                        </span>
+                        <button
+                          onClick={() =>
+                            setQueuedSendPaths((prev) => prev.filter((x) => x !== p))
+                          }
+                          className="text-zinc-500 hover:text-rose-400"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <input
+                  value={sendNote}
+                  onChange={(e) => setSendNote(e.target.value)}
+                  placeholder="Optional note (e.g. Raw 4K footage)"
+                  className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs outline-none focus:border-indigo-500"
+                />
+                <button
+                  disabled={sendingFiles || onlinePeers.length === 0 || queuedSendPaths.length === 0}
+                  onClick={handleSendQueuedFiles}
+                  className="px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {sendingFiles ? "Starting…" : `Send (${queuedSendPaths.length})`}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Active & Recent Transfers Queue */}
+          <div className="p-4 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold text-zinc-100">
+                Transfers ({transfers.length})
+              </h3>
+              <div className="flex items-center gap-2">
+                {status?.download_dir && (
+                  <button
+                    onClick={() => api.openPath(status.download_dir)}
+                    className="text-[11px] text-zinc-400 hover:text-zinc-200 flex items-center gap-1"
+                    title={status.download_dir}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Open Downloads Folder
+                  </button>
+                )}
+                {transfers.some(
+                  (t) =>
+                    t.status === "completed" ||
+                    t.status === "cancelled" ||
+                    t.status === "declined" ||
+                    t.status === "failed",
+                ) && (
+                  <button
+                    onClick={async () => {
+                      await api.clearFinishedTransfers();
+                      refresh();
+                    }}
+                    className="text-[11px] px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300"
+                  >
+                    Clear Finished
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {transfers.length === 0 ? (
+              <p className="text-xs text-zinc-500 py-4 text-center">
+                No transfers yet. Select a device and pick or drop any file/folder above.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {transfers.map((tx) => {
+                  const pct =
+                    tx.total_bytes > 0
+                      ? Math.min(100, Math.round((tx.transferred_bytes / tx.total_bytes) * 100))
+                      : tx.status === "completed"
+                        ? 100
+                        : 0;
+                  return (
+                    <div
+                      key={tx.transfer_id}
+                      className="p-3 rounded-xl bg-zinc-950/80 border border-zinc-800 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {tx.direction === "outgoing" ? (
+                            <ArrowUpFromLine className="w-4 h-4 text-indigo-400 shrink-0" />
+                          ) : (
+                            <ArrowDownToLine className="w-4 h-4 text-emerald-400 shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-zinc-100 truncate">
+                              {tx.direction === "outgoing" ? "Sending to" : "Receiving from"}{" "}
+                              <span className="text-indigo-300">{tx.peer_device_name}</span>
+                              {" · "}
+                              {tx.total_files} file(s) · {formatSize(tx.total_bytes)}
+                            </div>
+                            <div className="text-[11px] text-zinc-400 truncate">
+                              {tx.current_file
+                                ? `Streaming: ${tx.current_file}`
+                                : tx.note ||
+                                  tx.entries
+                                    .filter((e) => !e.is_dir)
+                                    .slice(0, 3)
+                                    .map((e) => e.relative_path)
+                                    .join(", ")}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full uppercase font-semibold ${
+                              tx.status === "completed"
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : tx.status === "transferring"
+                                  ? "bg-indigo-500/20 text-indigo-200"
+                                  : tx.status === "offered"
+                                    ? "bg-amber-500/20 text-amber-200"
+                                    : "bg-rose-500/20 text-rose-300"
+                            }`}
+                          >
+                            {tx.status}
+                          </span>
+                          {(tx.status === "offered" || tx.status === "transferring") && (
+                            <button
+                              onClick={() => api.cancelTransfer(tx.transfer_id, "Cancelled by user")}
+                              className="text-[11px] px-2 py-0.5 rounded bg-zinc-800 hover:bg-rose-500/30 text-zinc-300 hover:text-rose-200"
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Progress Bar */}
+                      {(tx.status === "transferring" || tx.status === "completed") && (
+                        <div className="space-y-1">
+                          <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                            <div
+                              className={`h-full transition-all duration-150 ${
+                                tx.status === "completed" ? "bg-emerald-400" : "bg-indigo-500"
+                              }`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-zinc-400 font-mono">
+                            <span>
+                              {formatSize(tx.transferred_bytes)} / {formatSize(tx.total_bytes)} ({pct}%)
+                              {" · "}
+                              {tx.completed_files}/{tx.total_files} files
+                            </span>
+                            <span>
+                              {tx.status === "transferring"
+                                ? `${formatSpeed(tx.bytes_per_sec)} ${formatEta(tx.eta_secs)}`
+                                : "BLAKE3 verified ✓"}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {tx.error && (
+                        <div className="text-[11px] text-rose-300">{tx.error}</div>
+                      )}
+
+                      {tx.status === "completed" &&
+                        tx.direction === "incoming" &&
+                        tx.saved_paths.length > 0 && (
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              onClick={() => api.openPath(tx.saved_paths[0])}
+                              className="text-[11px] px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3" /> Open File
+                            </button>
+                            <button
+                              onClick={() => api.revealPath(tx.saved_paths[0])}
+                              className="text-[11px] px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 flex items-center gap-1"
+                            >
+                              <FolderOpen className="w-3 h-3" /> Show in Folder
+                            </button>
+                          </div>
+                        )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: SIGNED DEVICE CIRCLE & SPAKE2 PAIRING */}
       {tab === "devices" && (
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800">
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800">
             <div className="flex items-center justify-between mb-2">
               <div>
                 <h2 className="text-xs font-semibold text-zinc-100">Signed Device Circle</h2>
@@ -849,6 +1569,17 @@ export default function App() {
                           <span className={`text-[10px] px-1.5 py-0.5 rounded border ${badge.cls}`}>
                             {badge.label}
                           </span>
+                          {peer.connected && (
+                            <button
+                              onClick={() => {
+                                setSelectedPeerIds([peer.device_id]);
+                                setTab("send");
+                              }}
+                              className="text-[10px] px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 border border-indigo-500/30 flex items-center gap-1"
+                            >
+                              <Send className="w-2.5 h-2.5" /> Send File
+                            </button>
+                          )}
                           <button
                             onClick={async () => {
                               await api.revokeDevice(peer.device_id, "user revoked");
@@ -869,7 +1600,7 @@ export default function App() {
           </div>
 
           {/* Add a Device: Display PIN or QR Code */}
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold text-zinc-100">Add a New Device (Acceptor)</h3>
               <div className="flex items-center gap-1.5">
@@ -911,7 +1642,6 @@ export default function App() {
                           showToast("Copied iroh NodeId");
                         }}
                         className="text-[11px] text-indigo-300 hover:underline font-mono max-w-full truncate"
-                        title="Click to copy iroh NodeId (works across firewalls & NAT)"
                       >
                         Copy iroh P2P ID: {status.iroh_node_id.slice(0, 20)}…
                       </button>
@@ -946,8 +1676,8 @@ export default function App() {
           </div>
 
           {/* Join an Existing Circle (Initiator) */}
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
-            <h3 className="text-xs font-semibold text-zinc-100">Join Another Device's Circle</h3>
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
+            <h3 className="text-xs font-semibold text-zinc-100">Join Another Device&apos;s Circle</h3>
 
             {discovered.length > 0 && (
               <div className="space-y-1">
@@ -1033,55 +1763,248 @@ export default function App() {
         </div>
       )}
 
-      {/* TAB 3: SETTINGS (Layout Toggle, Privacy, Offline Relay, Encrypted Backup) */}
+      {/* TAB 4: SETTINGS (Sparkle Updates, File Transfer, General, Plugins, MCP, Privacy, Relay, Backup) */}
       {tab === "settings" && status && (
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs">
-          {/* Window Layout Toggle */}
+          {/* Software Updates (Sparkle 2 / Sparkle Appcast Ed25519) */}
           <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
-            <div className="font-semibold text-zinc-100">Desktop Window Mode</div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                onClick={async () => {
-                  await api.setPickerLayout("compact_popover");
-                  refresh();
-                }}
-                className={`p-3 rounded-lg border text-left transition ${
-                  status.picker_layout === "compact_popover"
-                    ? "bg-indigo-500/20 border-indigo-400 text-indigo-100"
-                    : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                <div className="font-medium">Standard App Window</div>
-                <div className="text-[11px] opacity-80 mt-0.5">
-                  Default · Centered, movable, resizable native desktop window
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-zinc-100 flex items-center gap-1.5">
+                  <RefreshCw className="w-3.5 h-3.5 text-indigo-400" />
+                  Software Updates (Sparkle)
                 </div>
+                <div className="text-[11px] text-zinc-400 mt-0.5">
+                  Current version <span className="font-mono text-zinc-200">v{status.app_version}</span> ·{" "}
+                  {status.sparkle_backend}
+                </div>
+              </div>
+              <button
+                disabled={checkingUpdate}
+                onClick={() => handleCheckUpdates(true)}
+                className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white font-medium flex items-center gap-1.5 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+                {checkingUpdate ? "Checking…" : "Check for Updates"}
               </button>
-              <button
-                onClick={async () => {
-                  await api.setPickerLayout("bottom_strip");
+            </div>
+
+            {updateInfo && (
+              <div className="p-3 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-zinc-100">
+                    {updateInfo.update_available
+                      ? `Update Ready: v${updateInfo.latest_version}`
+                      : `Up to date (v${updateInfo.current_version})`}
+                  </span>
+                  <span className="text-[10px] font-mono text-emerald-300">
+                    {updateInfo.signature_verification_ready
+                      ? "Ed25519 Key Pinned ✓"
+                      : "Dev Build (Unsigned)"}
+                  </span>
+                </div>
+                {updateInfo.release_notes && (
+                  <p className="text-[11px] text-zinc-400 whitespace-pre-wrap">
+                    {updateInfo.release_notes.replace(/<[^>]+>/g, " ").trim()}
+                  </p>
+                )}
+                {updateInfo.update_available && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      disabled={installingUpdate}
+                      onClick={handleInstallUpdate}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {installingUpdate
+                        ? "Downloading & Verifying…"
+                        : `Download & Install v${updateInfo.latest_version}`}
+                    </button>
+                    {updateInfo.download_size_bytes ? (
+                      <span className="text-[10px] text-zinc-500 font-mono">
+                        {formatSize(updateInfo.download_size_bytes)}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+                {updateProgress && (
+                  <div className="space-y-1">
+                    <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-400 transition-all"
+                        style={{
+                          width: `${
+                            updateProgress.total_bytes > 0
+                              ? Math.min(
+                                  100,
+                                  Math.round(
+                                    (updateProgress.downloaded_bytes / updateProgress.total_bytes) *
+                                      100,
+                                  ),
+                                )
+                              : 50
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    <div className="text-[10px] text-zinc-400 font-mono">
+                      {updateProgress.stage} · {formatSize(updateProgress.downloaded_bytes)}
+                      {updateProgress.total_bytes > 0
+                        ? ` / ${formatSize(updateProgress.total_bytes)}`
+                        : ""}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <label className="flex items-center justify-between cursor-pointer pt-1">
+              <div>
+                <div className="font-medium text-zinc-200">Check for updates automatically</div>
+                <div className="text-[10px] text-zinc-400">
+                  Verifies Sparkle 2.0 Appcast Ed25519 signatures before installing anything
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={status.auto_check_updates}
+                onChange={async (e) => {
+                  await api.setUpdatePrefs(e.target.checked, updateFeedDraft);
                   refresh();
                 }}
-                className={`p-3 rounded-lg border text-left transition ${
-                  status.picker_layout === "bottom_strip"
-                    ? "bg-indigo-500/20 border-indigo-400 text-indigo-100"
-                    : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                }`}
+                className="accent-indigo-500"
+              />
+            </label>
+
+            <div className="flex gap-2">
+              <input
+                value={updateFeedDraft}
+                onChange={(e) => setUpdateFeedDraft(e.target.value)}
+                placeholder="Sparkle Appcast URL (appcast.xml)"
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 font-mono text-[11px] outline-none"
+              />
+              <button
+                onClick={async () => {
+                  await api.setUpdatePrefs(status.auto_check_updates, updateFeedDraft);
+                  showToast("Sparkle feed URL saved");
+                  refresh();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700"
               >
-                <div className="font-medium">Horizontal Bottom Strip</div>
-                <div className="text-[11px] opacity-80 mt-0.5">
-                  Full-width docked bottom bar (HiDPI logical scaling)
-                </div>
+                Save Feed
               </button>
             </div>
           </div>
 
-          {/* Sync & Behavior toggles */}
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
+          {/* Direct File Transfer Settings */}
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2.5">
+            <div className="font-semibold text-zinc-100 flex items-center gap-1.5">
+              <Send className="w-3.5 h-3.5 text-emerald-400" />
+              Direct File Transfers (Any Size)
+            </div>
+            <label className="flex items-center justify-between cursor-pointer">
+              <div>
+                <div className="font-medium text-zinc-200">
+                  Auto-accept files from trusted Circle devices (Quick Save)
+                </div>
+                <div className="text-[10px] text-zinc-400">
+                  When on, files sent from your paired Circle devices save seamlessly to your folder below
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={status.auto_accept_files}
+                onChange={async (e) => {
+                  await api.setTransferPrefs(e.target.checked, downloadDirDraft);
+                  refresh();
+                }}
+                className="accent-indigo-500"
+              />
+            </label>
+            <div className="flex gap-2">
+              <input
+                value={downloadDirDraft}
+                onChange={(e) => setDownloadDirDraft(e.target.value)}
+                placeholder="Download folder"
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 font-mono text-[11px] outline-none"
+              />
+              <button
+                onClick={async () => {
+                  const chosen = await openDialog({
+                    directory: true,
+                    title: "Choose Default Received Files Folder",
+                  });
+                  if (typeof chosen === "string" && chosen) {
+                    setDownloadDirDraft(chosen);
+                    await api.setTransferPrefs(status.auto_accept_files, chosen);
+                    showToast("Download folder updated");
+                    refresh();
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 shrink-0"
+              >
+                Browse…
+              </button>
+            </div>
+          </div>
+
+          {/* Device Identity, Hotkey, Sync & Retention */}
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-3">
+            <div className="font-semibold text-zinc-100">General, Shortcuts &amp; Retention</div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">Device Name</label>
+                <div className="flex gap-1.5">
+                  <input
+                    value={deviceNameDraft}
+                    onChange={(e) => setDeviceNameDraft(e.target.value)}
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs outline-none"
+                  />
+                  <button
+                    onClick={async () => {
+                      await api.setDeviceName(deviceNameDraft);
+                      showToast("Device name updated");
+                      refresh();
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">Global Window Hotkey</label>
+                <div className="flex gap-1.5">
+                  <input
+                    value={hotkeyDraft}
+                    onChange={(e) => setHotkeyDraft(e.target.value)}
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 font-mono text-[11px] outline-none"
+                  />
+                  <button
+                    onClick={async () => {
+                      try {
+                        await api.setHotkey(hotkeyDraft);
+                        showToast(`Hotkey set to ${hotkeyDraft}`);
+                        refresh();
+                      } catch (e) {
+                        showToast(String(e));
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700"
+                  >
+                    Apply
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <label className="flex items-center justify-between cursor-pointer">
               <div>
                 <div className="font-medium text-zinc-200">Local-only delete mode</div>
                 <div className="text-[10px] text-zinc-400">
-                  Off (default): deleting an item removes it across all paired devices
+                  Off (default): deleting an item removes it across all paired devices (with 60s Undo)
                 </div>
               </div>
               <input
@@ -1089,6 +2012,42 @@ export default function App() {
                 checked={status.local_only_delete}
                 onChange={async (e) => {
                   await api.setLocalOnlyDelete(e.target.checked);
+                  refresh();
+                }}
+                className="accent-indigo-500"
+              />
+            </label>
+
+            <label className="flex items-center justify-between cursor-pointer">
+              <div>
+                <div className="font-medium text-zinc-200">Fetch URL page title previews</div>
+                <div className="text-[10px] text-zinc-400">
+                  Fetches page &lt;title&gt; for copied links (capped at 64 KB, 3s timeout)
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={status.url_previews_enabled}
+                onChange={async (e) => {
+                  await api.setUrlPreviewsEnabled(e.target.checked);
+                  refresh();
+                }}
+                className="accent-indigo-500"
+              />
+            </label>
+
+            <label className="flex items-center justify-between cursor-pointer">
+              <div>
+                <div className="font-medium text-zinc-200">Incoming clipboard sync alerts</div>
+                <div className="text-[10px] text-zinc-400">
+                  Shows a subtle toast when another Circle device syncs a new item
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={status.incoming_sync_toasts}
+                onChange={async (e) => {
+                  await api.setIncomingSyncToasts(e.target.checked);
                   refresh();
                 }}
                 className="accent-indigo-500"
@@ -1112,10 +2071,172 @@ export default function App() {
                 className="accent-indigo-500"
               />
             </label>
+
+            <div className="grid grid-cols-3 gap-2 items-end pt-1">
+              <div>
+                <label className="text-[10px] text-zinc-400">Media Retention (days)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={mediaTtlDraft}
+                  onChange={(e) => setMediaTtlDraft(e.target.value)}
+                  className="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] text-zinc-400">Untagged Cache Cap (MB)</label>
+                <input
+                  type="number"
+                  min={128}
+                  max={102400}
+                  value={maxStorageDraft}
+                  onChange={(e) => setMaxStorageDraft(e.target.value)}
+                  className="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs outline-none"
+                />
+              </div>
+              <button
+                onClick={async () => {
+                  await api.setRetentionPolicy(
+                    parseInt(mediaTtlDraft, 10) || 7,
+                    parseInt(maxStorageDraft, 10) || 2048,
+                  );
+                  showToast("Retention policy saved (pinned & tagged items are never evicted)");
+                  refresh();
+                }}
+                className="py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 font-medium"
+              >
+                Save Policy
+              </button>
+            </div>
+          </div>
+
+          {/* Authenticated MCP Server (AI Agent Integration) */}
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-zinc-100 flex items-center gap-1.5">
+                <Bot className="w-3.5 h-3.5 text-cyan-400" />
+                Built-in Authenticated MCP Server
+              </div>
+              <button
+                onClick={async () => {
+                  try {
+                    const updated = await api.setMcpEnabled(!status.mcp_running);
+                    setStatus(updated);
+                    showToast(
+                      updated.mcp_running
+                        ? `MCP listening on ${updated.mcp_addr}`
+                        : "MCP server stopped",
+                    );
+                  } catch (e) {
+                    showToast(`MCP error: ${String(e)}`);
+                  }
+                }}
+                className={`px-3 py-1 rounded-lg font-medium ${
+                  status.mcp_running
+                    ? "bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                    : "bg-indigo-500 hover:bg-indigo-400 text-white"
+                }`}
+              >
+                {status.mcp_running ? "Stop MCP" : "Start MCP"}
+              </button>
+            </div>
+            <p className="text-[10px] text-zinc-400">
+              Loopback-only Streamable HTTP with mandatory 256-bit Bearer authentication (strictly more secure than CrossPaste&apos;s unauthenticated MCP).
+            </p>
+            {status.mcp_running && status.mcp_addr && status.mcp_token && (
+              <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-1.5 font-mono text-[11px]">
+                <div className="text-emerald-300 truncate">Endpoint: {status.mcp_addr}</div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(status.mcp_token!);
+                      showToast("Copied MCP Bearer Token");
+                    }}
+                    className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                  >
+                    Copy Bearer Token
+                  </button>
+                  <button
+                    onClick={() => {
+                      const snippet = JSON.stringify(
+                        {
+                          mcpServers: {
+                            unisync: {
+                              url: status.mcp_addr,
+                              headers: { Authorization: `Bearer ${status.mcp_token}` },
+                            },
+                          },
+                        },
+                        null,
+                        2,
+                      );
+                      navigator.clipboard.writeText(snippet);
+                      showToast("Copied MCP JSON config");
+                    }}
+                    className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                  >
+                    Copy Client JSON
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* External Script Plugins (Version-Pinned Approval Gate) */}
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
+            <div className="font-semibold text-zinc-100 flex items-center gap-1.5">
+              <Plug className="w-3.5 h-3.5 text-violet-400" />
+              External Script Plugins ({plugins.length})
+            </div>
+            <p className="text-[10px] text-zinc-400">
+              Drop manifest.json plugins into your UniSync plugins folder. Plugins require explicit approval and auto-revoke on version changes.
+            </p>
+            {plugins.length === 0 ? (
+              <div className="text-[11px] text-zinc-500">No external plugins discovered yet.</div>
+            ) : (
+              <div className="space-y-1.5">
+                {plugins.map((pl) => (
+                  <div
+                    key={pl.id}
+                    className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-zinc-950 border border-zinc-800"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium text-zinc-200">
+                        {pl.name} <span className="text-[10px] text-zinc-500">v{pl.version}</span>
+                      </div>
+                      <div className="text-[10px] text-zinc-400 truncate">{pl.description}</div>
+                    </div>
+                    {pl.approved ? (
+                      <button
+                        onClick={async () => {
+                          await api.revokePlugin(pl.id);
+                          refresh();
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 shrink-0"
+                      >
+                        Disable
+                      </button>
+                    ) : (
+                      <button
+                        onClick={async () => {
+                          await api.approvePlugin(pl.id, pl.version);
+                          showToast(`Approved ${pl.name} v${pl.version}`);
+                          refresh();
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 shrink-0"
+                      >
+                        {pl.needs_reapproval ? "Re-Approve" : "Approve"}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Per-App Exclusion Blocklist */}
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
             <div className="font-semibold text-zinc-100">Excluded Apps (Privacy Blocklist)</div>
             <p className="text-[10px] text-zinc-400">
               Password managers advertising concealed/sensitive formats are already blocked automatically.
@@ -1161,7 +2282,7 @@ export default function App() {
           </div>
 
           {/* Optional Tier 4 Self-Hosted Offline Relay */}
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
             <div className="font-semibold text-zinc-100 flex items-center gap-1.5">
               <HardDrive className="w-3.5 h-3.5 text-amber-400" />
               Optional Zero-Knowledge Offline Relay (Tier 4)
@@ -1197,17 +2318,11 @@ export default function App() {
             </button>
           </div>
 
-          {/* Encrypted Backup Export / Import */}
-          <div className="p-3 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
+          {/* Encrypted Backup Export / Import (with Native OS File Picker!) */}
+          <div className="p-3.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-2">
             <div className="font-semibold text-zinc-100">
               Encrypted Backup (Argon2id + XChaCha20-Poly1305)
             </div>
-            <input
-              value={backupPath}
-              onChange={(e) => setBackupPath(e.target.value)}
-              placeholder="Backup file path (e.g. C:\Users\...\backup.unisync-backup)"
-              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 font-mono text-[11px] outline-none"
-            />
             <input
               type="password"
               value={backupPass}
@@ -1219,7 +2334,14 @@ export default function App() {
               <button
                 onClick={async () => {
                   try {
-                    await api.exportBackup(backupPath.trim(), backupPass);
+                    const target =
+                      (await saveDialog({
+                        defaultPath: "unisync-backup.unisync-backup",
+                        filters: [{ name: "UniSync Backup", extensions: ["unisync-backup"] }],
+                      })) || backupPath.trim();
+                    if (!target) return;
+                    setBackupPath(target);
+                    await api.exportBackup(target, backupPass);
                     showToast("Encrypted backup exported!");
                   } catch (e) {
                     showToast(`Export error: ${String(e)}`);
@@ -1227,12 +2349,19 @@ export default function App() {
                 }}
                 className="flex-1 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 flex items-center justify-center gap-1.5"
               >
-                <Download className="w-3.5 h-3.5" /> Export
+                <Download className="w-3.5 h-3.5" /> Export Backup…
               </button>
               <button
                 onClick={async () => {
                   try {
-                    const n = await api.importBackup(backupPath.trim(), backupPass);
+                    const chosen = await openDialog({
+                      multiple: false,
+                      filters: [{ name: "UniSync Backup", extensions: ["unisync-backup"] }],
+                    });
+                    const target = typeof chosen === "string" ? chosen : backupPath.trim();
+                    if (!target) return;
+                    setBackupPath(target);
+                    const n = await api.importBackup(target, backupPass);
                     showToast(`Imported ${n} encrypted items!`);
                     refresh();
                   } catch (e) {
@@ -1241,7 +2370,7 @@ export default function App() {
                 }}
                 className="flex-1 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 flex items-center justify-center gap-1.5"
               >
-                <Upload className="w-3.5 h-3.5" /> Import
+                <Upload className="w-3.5 h-3.5" /> Import Backup…
               </button>
             </div>
           </div>
@@ -1253,22 +2382,39 @@ export default function App() {
         </div>
       )}
 
-      {/* Inline Editor + Tags Modal */}
+      {/* Inline Editor (Text + HTML) + Synced Tags Modal (works on ALL item types) */}
       {editingItem && (
         <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-xl p-4 space-y-3 shadow-2xl">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold">Edit Item & Synced Tags</span>
+              <span className="text-xs font-semibold">Edit Item &amp; Synced Tags</span>
               <button onClick={() => setEditingItem(null)} className="text-zinc-400 hover:text-white">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <textarea
-              rows={5}
-              value={editDraft}
-              onChange={(e) => setEditDraft(e.target.value)}
-              className="w-full p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono outline-none focus:border-indigo-500"
-            />
+            {(editingItem.primary_type === "Text" ||
+              editingItem.primary_type === "Html" ||
+              editingItem.primary_type === "Url") && (
+              <>
+                <textarea
+                  rows={4}
+                  value={editDraft}
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  className="w-full p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono outline-none focus:border-indigo-500"
+                />
+                {editingItem.html_content !== null && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] text-zinc-400">HTML Source</div>
+                    <textarea
+                      rows={3}
+                      value={editHtmlDraft}
+                      onChange={(e) => setEditHtmlDraft(e.target.value)}
+                      className="w-full p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-[11px] font-mono outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                )}
+              </>
+            )}
             <div className="flex items-center gap-2">
               <Tag className="w-3.5 h-3.5 text-zinc-400" />
               <input
@@ -1291,7 +2437,17 @@ export default function App() {
                     .split(",")
                     .map((s) => s.trim())
                     .filter(Boolean);
-                  await api.editText(editingItem.id, editDraft, null);
+                  if (
+                    editingItem.primary_type === "Text" ||
+                    editingItem.primary_type === "Html" ||
+                    editingItem.primary_type === "Url"
+                  ) {
+                    await api.editText(
+                      editingItem.id,
+                      editDraft,
+                      editingItem.html_content !== null ? editHtmlDraft : null,
+                    );
+                  }
                   await api.setTags(editingItem.id, tags);
                   setEditingItem(null);
                   showToast("Updated & synced across circle");
@@ -1306,10 +2462,24 @@ export default function App() {
         </div>
       )}
 
-      {/* Subtle Toast */}
+      {/* Subtle Toast (with optional 60s Undo action on delete!) */}
       {toast && (
-        <div className="absolute bottom-8 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-zinc-800 border border-zinc-700 text-xs text-zinc-100 shadow-lg z-50">
-          {toast}
+        <div className="absolute bottom-8 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-zinc-800 border border-zinc-700 text-xs text-zinc-100 shadow-lg z-50 flex items-center gap-2.5">
+          <span>{toast.msg}</span>
+          {toast.undoItemId && (
+            <button
+              onClick={async () => {
+                const id = toast.undoItemId!;
+                setToast(null);
+                await api.restoreItem(id);
+                showToast("Restored item across Circle");
+                refresh();
+              }}
+              className="px-2 py-0.5 rounded-full bg-indigo-500 hover:bg-indigo-400 text-white font-semibold flex items-center gap-1"
+            >
+              <RotateCcw className="w-3 h-3" /> Undo
+            </button>
+          )}
         </div>
       )}
     </div>

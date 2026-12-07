@@ -2,7 +2,15 @@ export type PasteType = "Text" | "Url" | "Html" | "File" | "Image" | "Rtf" | "Co
 
 export type TransportTier = "Lan" | "MeshVpn" | "P2pIroh" | "OfflineRelay";
 
-export type PickerLayout = "compact_popover" | "bottom_strip";
+export type TransferDirection = "outgoing" | "incoming";
+
+export type TransferStatus =
+  | "offered"
+  | "transferring"
+  | "completed"
+  | "declined"
+  | "cancelled"
+  | "failed";
 
 export interface ColorInfoDto {
   r: number;
@@ -34,6 +42,7 @@ export interface PasteItemDto {
   is_pinned: boolean;
   tags: string[];
   ocr_text: string | null;
+  url_title: string | null;
   total_size_bytes: number;
   file_name: string | null;
   file_entries: FileEntryDto[];
@@ -68,21 +77,94 @@ export interface PairingOfferDto {
   listen_addr: string;
 }
 
+export interface TransferFileEntryDto {
+  file_index: number;
+  relative_path: string;
+  size_bytes: number;
+  is_dir: boolean;
+}
+
+export interface FileTransferDto {
+  transfer_id: string;
+  direction: TransferDirection;
+  peer_device_id: string;
+  peer_device_name: string;
+  entries: TransferFileEntryDto[];
+  total_files: number;
+  completed_files: number;
+  total_bytes: number;
+  transferred_bytes: number;
+  bytes_per_sec: number;
+  eta_secs: number | null;
+  current_file: string | null;
+  status: TransferStatus;
+  note: string | null;
+  save_dir: string | null;
+  saved_paths: string[];
+  error: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UpdateCheckDto {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  feed_url: string;
+  backend: string;
+  native_sparkle_active: boolean;
+  signature_verification_ready: boolean;
+  release_notes: string | null;
+  pub_date: string | null;
+  download_url: string | null;
+  download_size_bytes: number | null;
+  ed_signature: string | null;
+}
+
+export interface UpdateProgressDto {
+  downloaded_bytes: number;
+  total_bytes: number;
+  stage: string;
+}
+
+export interface PluginDto {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  supported_types: string[];
+  approved: boolean;
+  needs_reapproval: boolean;
+}
+
 export interface StatusDto {
   device_id: string;
   device_name: string;
   platform: string;
+  app_version: string;
   circle_id: string;
   circle_epoch: number;
   quic_addr: string;
   iroh_node_id: string | null;
   capture_enabled: boolean;
   setup_completed: boolean;
-  picker_layout: PickerLayout;
   hotkey: string;
   local_only_delete: boolean;
   autostart: boolean;
+  url_previews_enabled: boolean;
+  incoming_sync_toasts: boolean;
+  auto_accept_files: boolean;
+  download_dir: string;
+  media_ttl_days: number;
+  max_storage_mb: number;
+  sparkle_backend: string;
+  sparkle_feed_url: string;
+  auto_check_updates: boolean;
+  mcp_running: boolean;
+  mcp_addr: string | null;
+  mcp_token: string | null;
   relay_url: string | null;
   excluded_apps: string[];
+  all_tags: string[];
   peers: PeerDto[];
 }

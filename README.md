@@ -7,7 +7,9 @@
 - **100% Free & Open Source (`GPL-3.0-or-later`)** — Zero paywalls, zero subscriptions, zero ads, zero telemetry, $0 hosting cost.
 - **Always-On E2EE & Encrypted Local Storage** — RFC 9382 SPAKE2 pairing (6-digit PIN / QR) with `k_handshake_aead`-encrypted identity exchange into a **Signed Device Circle**, mandatory QUIC TLS 1.3 mTLS transport, and SQLCipher 4 encrypted local history protected by OS Keychain / DPAPI / Android Keystore / Secret Service.
 - **4-Tier $0 Connectivity** — Tier 1 mDNS LAN P2P → Tier 2 Tailscale / WireGuard / ZeroTier mesh NICs → Tier 3 built-in `iroh 1.6` QUIC NAT/firewall traversal → Tier 4 optional self-hosted zero-knowledge offline mailbox relay (Docker / free Cloudflare Worker).
-- **Native OS Fidelity** — 7 multi-representation clipboard types (Text, URL, HTML, RTF, Image, File/Folder, Color), lazy on-demand 1 MiB BLAKE3-verified remote file streaming, non-activating quick-picker (compact vertical popover default + optional horizontal bottom strip), direct auto-paste, native OS OCR (Apple Vision / WinRT), and CRDT cross-device deletes/pins/tags/edits.
+- **Native OS Fidelity** — 7 multi-representation clipboard types (Text, URL with title previews, HTML, RTF, Image, File/Folder, Color), lazy on-demand 1 MiB BLAKE3-verified remote file streaming, Standard App Window with drag-and-drop in/out, direct auto-paste, native OS OCR (Apple Vision / WinRT), 60-second delete undo, and CRDT cross-device deletes/pins/tags/edits.
+- **Unlimited-Size Direct File & Folder Sharing** — SendAnywhere / LocalSend-style streaming transfer directly between any connected Circle devices over LAN, Tailscale, or Tier 3 `iroh` P2P in constant < 1 MiB RAM with live MB/s speed, ETA, auto-accept Quick Save, and streaming BLAKE3-256 verification.
+- **Sparkle 2.0 Self-Update Across All Platforms** — Native `Sparkle.framework` (`SPUStandardUpdaterController`) on packaged macOS builds + unified pure Ed25519 Sparkle Appcast (`appcast.xml`) verification & update checks across Windows, Linux, Android, iOS, CLI, and Browser Extension.
 
 ---
 
@@ -21,8 +23,8 @@ bun run build
 cd ../..
 cargo run -p unisync-desktop
 ```
-- Global quick-picker hotkey: `Ctrl+Shift+V` (Windows/Linux) / `Cmd+Shift+V` (macOS)
-- Toggle between **Compact Vertical Popover** (default) and **Full-Width Bottom Strip** in Settings.
+- Global show/hide hotkey: `Ctrl+Shift+V` (Windows/Linux) / `Cmd+Shift+V` (macOS, customizable in Settings)
+- Runs as a clean, centered **Standard App Window** with close-to-tray background sync, built-in **Send Files** tab for unlimited-size transfers, and **Sparkle** self-update checking in Settings & Tray menu.
 
 ### 2. Native CLI & Headless Daemon
 ```bash
@@ -37,11 +39,13 @@ cargo run -p unisync-cli -- pair show-qr
 cargo run -p unisync-cli -- pair qr "unisync://pair/v1/..."
 cargo run -p unisync-cli -- pair pin <host:port-or-iroh-node-id> <6-DIGIT-PIN>
 
-# Copy text or lazy-synced files, search FTS5 history, pull remote files
-cargo run -p unisync-cli -- copy "Hello circle!"
-cargo run -p unisync-cli -- copy --file ./archive.zip
-cargo run -p unisync-cli -- search "hello"
-cargo run -p unisync-cli -- pull <item-uuid> ./downloaded.zip
+# Send any-size file or folder directly to a connected Circle device
+cargo run -p unisync-cli -- send "PraBookPro" ./4k-video.mkv --note "Raw export"
+cargo run -p unisync-cli -- transfers
+
+# Sparkle 2.0 self-update & Ed25519 signing tools
+cargo run -p unisync-cli -- update check
+cargo run -p unisync-cli -- update keygen
 ```
 
 ### 3. Android App (Kotlin + Jetpack Compose + Rust JNI)

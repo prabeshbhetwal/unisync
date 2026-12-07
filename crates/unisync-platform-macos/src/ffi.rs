@@ -97,6 +97,10 @@ extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+
+    pub fn unisync_macos_sparkle_is_available() -> bool;
+    pub fn unisync_macos_sparkle_start() -> i32;
+    pub fn unisync_macos_sparkle_check_updates() -> i32;
 }
 
 /// RAII owner for a byte buffer allocated in Swift via `Darwin.malloc`.

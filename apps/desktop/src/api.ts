@@ -2,11 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   DiscoveredPeerDto,
+  FileTransferDto,
   PairingOfferDto,
   PasteItemDto,
   PasteType,
-  PickerLayout,
+  PluginDto,
   StatusDto,
+  UpdateCheckDto,
+  UpdateProgressDto,
 } from "./types";
 
 export const api = {
@@ -14,7 +17,7 @@ export const api = {
 
   searchItems: (params: {
     query?: string;
-    tag?: string;
+    tag?: string | null;
     pasteType?: PasteType | null;
     pinnedOnly?: boolean;
     limit?: number;
@@ -42,11 +45,17 @@ export const api = {
       plainTextOnly,
     }),
 
+  captureDroppedFiles: (paths: string[]) =>
+    invoke<number>("capture_dropped_files", { paths }),
+
   deleteItem: (itemId: string, localOnly?: boolean) =>
     invoke<boolean>("delete_item", {
       itemId,
       localOnly: localOnly ?? null,
     }),
+
+  restoreItem: (itemId: string) =>
+    invoke<boolean>("restore_item", { itemId }),
 
   setPinned: (itemId: string, pinned: boolean) =>
     invoke<boolean>("set_pinned", { itemId, pinned }),
@@ -63,6 +72,7 @@ export const api = {
 
   runOcr: (itemId: string) => invoke<string>("run_ocr", { itemId }),
 
+  // Pairing & Circle
   startPairingAcceptor: (mode: "Pin6" | "QrSecret") =>
     invoke<PairingOfferDto>("start_pairing_acceptor", { mode }),
 
@@ -76,17 +86,29 @@ export const api = {
   revokeDevice: (deviceId: string, reason: string) =>
     invoke<void>("revoke_device", { deviceId, reason }),
 
+  // Setup & Preferences
   completeSetup: (deviceName: string, enableCapture: boolean, autostart: boolean) =>
     invoke<void>("complete_setup", { deviceName, enableCapture, autostart }),
+
+  setDeviceName: (deviceName: string) =>
+    invoke<void>("set_device_name", { deviceName }),
 
   setCaptureEnabled: (enabled: boolean) =>
     invoke<void>("set_capture_enabled", { enabled }),
 
-  setPickerLayout: (layout: PickerLayout) =>
-    invoke<void>("set_picker_layout", { layout }),
+  setHotkey: (hotkey: string) => invoke<void>("set_hotkey", { hotkey }),
 
   setLocalOnlyDelete: (localOnly: boolean) =>
     invoke<void>("set_local_only_delete", { localOnly }),
+
+  setUrlPreviewsEnabled: (enabled: boolean) =>
+    invoke<void>("set_url_previews_enabled", { enabled }),
+
+  setIncomingSyncToasts: (enabled: boolean) =>
+    invoke<void>("set_incoming_sync_toasts", { enabled }),
+
+  setRetentionPolicy: (mediaTtlDays: number, maxStorageMb: number) =>
+    invoke<void>("set_retention_policy", { mediaTtlDays, maxStorageMb }),
 
   setExcludedApps: (apps: string[]) =>
     invoke<void>("set_excluded_apps", { apps }),
@@ -105,9 +127,90 @@ export const api = {
 
   hidePicker: () => invoke<void>("hide_picker"),
 
+  // Direct Any-Size File Transfer (LocalSend / SendAnywhere style)
+  listTransfers: () => invoke<FileTransferDto[]>("list_transfers"),
+
+  sendFiles: (peerIds: string[], paths: string[], note?: string | null) =>
+    invoke<FileTransferDto[]>("send_files", {
+      peerIds,
+      paths,
+      note: note ?? null,
+    }),
+
+  acceptTransfer: (transferId: string, saveDir?: string | null) =>
+    invoke<void>("accept_transfer", {
+      transferId,
+      saveDir: saveDir ?? null,
+    }),
+
+  declineTransfer: (transferId: string, reason?: string | null) =>
+    invoke<void>("decline_transfer", {
+      transferId,
+      reason: reason ?? null,
+    }),
+
+  cancelTransfer: (transferId: string, reason?: string | null) =>
+    invoke<void>("cancel_transfer", {
+      transferId,
+      reason: reason ?? null,
+    }),
+
+  clearFinishedTransfers: () => invoke<void>("clear_finished_transfers"),
+
+  setTransferPrefs: (autoAcceptFiles: boolean, downloadDir: string) =>
+    invoke<void>("set_transfer_prefs", { autoAcceptFiles, downloadDir }),
+
+  revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+
+  openPath: (path: string) => invoke<void>("open_path", { path }),
+
+  // Sparkle Self-Update
+  checkForUpdates: (feedUrlOverride?: string | null, interactiveNative?: boolean) =>
+    invoke<UpdateCheckDto>("check_for_updates", {
+      feedUrlOverride: feedUrlOverride ?? null,
+      interactiveNative: interactiveNative ?? false,
+    }),
+
+  downloadAndInstallUpdate: (feedUrlOverride?: string | null) =>
+    invoke<string>("download_and_install_update", {
+      feedUrlOverride: feedUrlOverride ?? null,
+    }),
+
+  setUpdatePrefs: (autoCheckUpdates: boolean, feedUrl: string) =>
+    invoke<void>("set_update_prefs", { autoCheckUpdates, feedUrl }),
+
+  // External Plugins
+  listPlugins: () => invoke<PluginDto[]>("list_plugins"),
+
+  approvePlugin: (pluginId: string, version: string) =>
+    invoke<void>("approve_plugin", { pluginId, version }),
+
+  revokePlugin: (pluginId: string) =>
+    invoke<void>("revoke_plugin", { pluginId }),
+
+  runPluginOnItem: (pluginId: string, itemId: string) =>
+    invoke<string>("run_plugin_on_item", { pluginId, itemId }),
+
+  // Authenticated MCP Server
+  setMcpEnabled: (enabled: boolean) =>
+    invoke<StatusDto>("set_mcp_enabled", { enabled }),
+
+  // Events
   onEngineChanged: (handler: () => void): Promise<UnlistenFn> =>
     listen("unisync://changed", () => handler()),
 
   onPickerShown: (handler: () => void): Promise<UnlistenFn> =>
     listen("unisync://picker-shown", () => handler()),
+
+  onTransferUpdated: (handler: (t: FileTransferDto) => void): Promise<UnlistenFn> =>
+    listen<FileTransferDto>("unisync://transfer", (e) => handler(e.payload)),
+
+  onUpdateProgress: (handler: (p: UpdateProgressDto) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressDto>("unisync://update-progress", (e) => handler(e.payload)),
+
+  onRemoteSyncToast: (handler: (msg: string) => void): Promise<UnlistenFn> =>
+    listen<string>("unisync://remote-toast", (e) => handler(e.payload)),
+
+  onShowUpdateTab: (handler: () => void): Promise<UnlistenFn> =>
+    listen("unisync://open-updates", () => handler()),
 };

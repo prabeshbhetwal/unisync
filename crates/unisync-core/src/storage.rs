@@ -397,6 +397,10 @@ impl Storage {
                 rec.is_deleted = true;
                 rec.updated_hlc = *hlc;
             }
+            PasteMutation::Restore { hlc, .. } => {
+                rec.is_deleted = false;
+                rec.updated_hlc = *hlc;
+            }
             PasteMutation::SetPinned { pinned, hlc, .. } => {
                 rec.is_pinned = *pinned;
                 rec.updated_hlc = *hlc;
@@ -438,6 +442,18 @@ impl Storage {
                 rec.ocr_text = Some(ocr_text.clone());
                 rec.updated_hlc = *hlc;
             }
+            PasteMutation::SetUrlTitle { url_title, hlc, .. } => {
+                rec.url_title = Some(url_title.clone());
+                rec.updated_hlc = *hlc;
+            }
+        }
+
+        // If Restore mutation arrives, also clear any local_only_deleted flag so undo works cleanly
+        if matches!(mutation, PasteMutation::Restore { .. }) {
+            tx.execute(
+                "UPDATE paste_items SET local_only_deleted = 0 WHERE id = ?1",
+                params![item_id],
+            )?;
         }
 
         write_paste_row(&tx, &rec, &[])?;
@@ -820,6 +836,49 @@ impl Storage {
             limit: 500,
             ..Default::default()
         })
+    }
+
+    /// Returns all distinct tags currently assigned to visible clipboard items (alphabetically sorted).
+    pub fn list_all_tags(&self) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT t.tag FROM item_tags t
+             JOIN paste_items p ON p.id = t.item_id
+             WHERE p.is_deleted = 0 AND p.local_only_deleted = 0
+             ORDER BY t.tag ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut tags = Vec::new();
+        for row in rows {
+            tags.push(row?);
+        }
+        Ok(tags)
+    }
+
+    /// Restores a locally-only deleted item immediately (used for 60s Undo window).
+    pub fn restore_local_only_deleted(&self, item_id: Uuid) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let id_str = item_id.to_string();
+        let raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT record_cbor FROM paste_items WHERE id = ?1 AND local_only_deleted = 1",
+                params![&id_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let rec: PasteRecord =
+            ciborium::from_reader(raw.as_slice()).map_err(|e| StorageError::Cbor(e.to_string()))?;
+        tx.execute(
+            "UPDATE paste_items SET local_only_deleted = 0 WHERE id = ?1",
+            params![&id_str],
+        )?;
+        write_paste_row(&tx, &rec, &[])?;
+        tx.commit()?;
+        Ok(true)
     }
 }
 

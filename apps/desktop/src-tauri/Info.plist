@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>SUFeedURL</key>
+    <string>https://github.com/prabeshbhetwal/unisync/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string></string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>7200</integer>
+    <key>SUAllowsAutomaticUpdates</key>
+    <true/>
+    <key>SUAutomaticallyUpdate</key>
+    <false/>
+    <key>SUShowReleaseNotes</key>
+    <true/>
+    <key>SUEnableSystemProfiling</key>
+    <false/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>UniSync discovers and syncs encrypted clipboard items and files directly with your paired Circle devices over your local network.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_unisync._tcp</string>
+    </array>
+</dict>
+</plist>

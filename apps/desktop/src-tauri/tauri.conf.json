@@ -15,10 +15,10 @@
       {
         "label": "main",
         "title": "UniSync",
-        "width": 900,
-        "height": 680,
-        "minWidth": 640,
-        "minHeight": 500,
+        "width": 980,
+        "height": 700,
+        "minWidth": 720,
+        "minHeight": 520,
         "center": true,
         "resizable": true,
         "decorations": true,
@@ -26,6 +26,7 @@
         "alwaysOnTop": false,
         "skipTaskbar": false,
         "visible": true,
+        "dragDropEnabled": true,
         "theme": "Dark"
       }
     ],

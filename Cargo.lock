@@ -6174,8 +6174,11 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unisync-core",
+ "unisync-mcp",
+ "unisync-platform-linux",
  "unisync-platform-macos",
  "unisync-platform-windows",
+ "unisync-plugins",
  "unisync-protocol",
  "uuid",
 ]

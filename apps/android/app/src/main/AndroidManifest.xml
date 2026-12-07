@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"
@@ -28,7 +29,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Layer 1: Android Share Sheet Ingress (Text, URL, Image, File) -->
+        <!-- Layer 1: Android Share Sheet Ingress (Text, URL, Image, Single & Multi-File) -->
         <activity
             android:name=".ui.ShareActivity"
             android:exported="true"
@@ -48,6 +49,11 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
 
         <!-- Transparent 1-frame focus grabber for Quick Tile & Accessibility clipboard capture -->
@@ -57,6 +63,17 @@
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- FileProvider for verified Sparkle APK self-updates & received files -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- Persistent Foreground Service: 100% Automatic Silent Incoming Sync -->
         <service

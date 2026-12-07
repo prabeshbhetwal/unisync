@@ -363,6 +363,10 @@ pub enum PasteMutation {
         item_id: Uuid,
         hlc: HlcTimestamp,
     },
+    Restore {
+        item_id: Uuid,
+        hlc: HlcTimestamp,
+    },
     SetPinned {
         item_id: Uuid,
         pinned: bool,
@@ -384,26 +388,54 @@ pub enum PasteMutation {
         ocr_text: String,
         hlc: HlcTimestamp,
     },
+    SetUrlTitle {
+        item_id: Uuid,
+        url_title: String,
+        hlc: HlcTimestamp,
+    },
 }
 
 impl PasteMutation {
     pub fn item_id(&self) -> Uuid {
         match self {
             Self::Delete { item_id, .. }
+            | Self::Restore { item_id, .. }
             | Self::SetPinned { item_id, .. }
             | Self::SetTags { item_id, .. }
             | Self::EditText { item_id, .. }
-            | Self::SetOcrText { item_id, .. } => *item_id,
+            | Self::SetOcrText { item_id, .. }
+            | Self::SetUrlTitle { item_id, .. } => *item_id,
         }
     }
 
     pub fn hlc(&self) -> HlcTimestamp {
         match self {
             Self::Delete { hlc, .. }
+            | Self::Restore { hlc, .. }
             | Self::SetPinned { hlc, .. }
             | Self::SetTags { hlc, .. }
             | Self::EditText { hlc, .. }
-            | Self::SetOcrText { hlc, .. } => *hlc,
+            | Self::SetOcrText { hlc, .. }
+            | Self::SetUrlTitle { hlc, .. } => *hlc,
         }
     }
+}
+
+/// Entry inside a direct any-size file/folder transfer offer (SendAnywhere / LocalSend style).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferFileEntry {
+    pub file_index: u32,
+    /// POSIX-style relative path (strictly validated against traversal attacks).
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub mime_type: Option<String>,
+    pub unix_mode: Option<u32>,
+}
+
+/// Optional per-file byte offset allowing interrupted multi-GB transfers to resume cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferResumeOffset {
+    pub file_index: u32,
+    pub byte_offset: u64,
 }

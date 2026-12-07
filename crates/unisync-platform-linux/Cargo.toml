@@ -9,6 +9,7 @@ description = "Native Linux platform bridge for UniSync (Wayland wl-clipboard / 
 [target.'cfg(target_os = "linux")'.dependencies]
 unisync-core = { path = "../unisync-core" }
 unisync-protocol.workspace = true
+blake3.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
