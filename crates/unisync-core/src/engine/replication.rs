@@ -360,6 +360,9 @@ fn mailbox_key(
 }
 
 #[cfg(test)]
+mod offline_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::seal_relay_envelope;
