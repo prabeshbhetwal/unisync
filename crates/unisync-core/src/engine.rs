@@ -166,6 +166,13 @@ struct PendingAcceptorSecret {
     expires_at_ms: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CircleSyncMode {
+    Push,
+    Exchange,
+    RevocationOnly,
+}
+
 /// Result of [`UniSyncEngine::reconcile_circle_with_peer`].
 #[derive(Debug, Clone)]
 pub struct CircleReconcileOutcome {
@@ -2741,17 +2748,14 @@ impl UniSyncEngine {
             conn.close(3u32.into(), b"missing peer cert");
             return;
         };
-        if self.member_profile(peer_id).map(|m| m.ed25519_pub).ok() != Some(peer_pub) {
-            conn.close(4u32.into(), b"untrusted peer");
-            return;
-        }
+
         let link = ActivePeerLink {
             device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
             tier: connectivity::route_tier(conn.remote_address().ip()), quic: Some(conn),
             #[cfg(feature = "iroh-transport")]
             iroh: None,
         };
-        if let Err(error) = self.establish_session(link, None).await {
+        if let Err(error) = self.accept_authenticated_peer(link, peer_pub).await {
             self.record_connect_error(peer_id, &error);
         }
     }
@@ -2943,15 +2947,12 @@ impl UniSyncEngine {
         let remote_pub = *conn.remote_id().as_bytes();
         let peer_id = DeviceId::from_ed25519_pub(&remote_pub);
 
-        if self.member_profile(peer_id).map(|m| m.ed25519_pub).ok() != Some(remote_pub) {
-            conn.close(4u32.into(), b"untrusted peer");
-            return;
-        }
+
         let link = ActivePeerLink {
             device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
             tier: TransportTier::P2pIroh, quic: None, iroh: Some(conn),
         };
-        if let Err(error) = self.establish_session(link, None).await {
+        if let Err(error) = self.accept_authenticated_peer(link, remote_pub).await {
             self.record_connect_error(peer_id, &error);
         }
     }
@@ -3009,7 +3010,7 @@ impl UniSyncEngine {
                 // head, older epoch) goes through authenticated chain reconciliation.
                 let circle_id = epoch.body.circle_id;
                 if let Err(e) = self
-                    .apply_circle_sync(from_peer, circle_id, false, vec![epoch], None, true)
+                    .apply_circle_sync(from_peer, circle_id, false, vec![epoch], None, CircleSyncMode::Push)
                     .await
                 {
                     debug!("CircleUpdate from {from_peer} needs reconciliation: {e}");
@@ -3068,7 +3069,7 @@ impl UniSyncEngine {
             } => {
                 // Unsolicited push from a peer whose branch is ahead of / beats ours.
                 if let Err(e) = self
-                    .apply_circle_sync(from_peer, circle_id, full_chain, epochs, key_grant, true)
+                    .apply_circle_sync(from_peer, circle_id, full_chain, epochs, key_grant, CircleSyncMode::Push)
                     .await
                 {
                     debug!("ignored circle sync push from {from_peer}: {e}");
@@ -3374,7 +3375,7 @@ impl UniSyncEngine {
                 key_grant,
             }) => {
                 let outcome = self
-                    .apply_circle_sync(peer_id, circle_id, full_chain, epochs, key_grant, false)
+                    .apply_circle_sync(peer_id, circle_id, full_chain, epochs, key_grant, CircleSyncMode::Exchange)
                     .await?;
                 if recover_key_from_others
                     && outcome.key_status == KeyStatus::Stale
@@ -3438,7 +3439,7 @@ impl UniSyncEngine {
         full_chain: bool,
         epochs: Vec<CircleEpoch>,
         key_grant: Option<CircleKeyGrant>,
-        request_missing_key: bool,
+        mode: CircleSyncMode,
     ) -> Result<CircleReconcileOutcome, EngineError> {
         let self_id = self.device_id();
         let (merge, replayed, self_revoked, changed, peer_push, info) = {
@@ -3451,6 +3452,11 @@ impl UniSyncEngine {
             }
             let mut next = current.clone();
             let merge = next.merge_remote_chain(&epochs, full_chain)?;
+            if mode == CircleSyncMode::RevocationOnly
+                && (next.is_active_member(&self_id) || !next.is_revoked(&self_id))
+            {
+                return Err(EngineError::State("peer did not prove local revocation".into()));
+            }
             // Key grants are judged against the merged chain (hash-bound to its rotation epoch).
             let key_res = key_grant
                 .as_ref()
@@ -3543,7 +3549,7 @@ impl UniSyncEngine {
             });
         }
         // 5. Delivery recovery: still missing the current key -> ask this peer explicitly.
-        if request_missing_key && key_status == KeyStatus::Stale && !self_revoked {
+        if mode == CircleSyncMode::Push && key_status == KeyStatus::Stale && !self_revoked {
             self.spawn_reconcile(from_peer, true);
         }
         Ok(CircleReconcileOutcome {
@@ -3620,42 +3626,27 @@ impl UniSyncEngine {
     /// signed chain (never the key) so the peer learns its revocation instead of retrying.
     pub async fn enforce_live_membership(&self) -> usize {
         let self_id = self.device_id();
-        let (allowed, self_active, notice): (HashSet<DeviceId>, bool, Option<WireMessage>) = {
-            let guard = self.circle.read().expect("circle lock");
-            match guard.as_ref() {
-                Some(c) => {
-                    let active = c.is_active_member(&self_id);
-                    (
-                        c.active_members().iter().map(|m| m.device_id).collect(),
-                        active,
-                        active.then(|| WireMessage::CircleSyncResponse {
-                            circle_id: c.circle_id(),
-                            full_chain: true,
-                            epochs: c.snapshot().epoch_chain.clone(),
-                            key_grant: None,
-                        }),
-                    )
-                }
-                None => (HashSet::new(), false, None),
-            }
-        };
         self.transfers.remove_unauthorized();
-        let removed: Vec<ActivePeerLink> = {
+        let removed = {
             let mut links = self.peer_links.write().await;
-            let ids: Vec<DeviceId> = links
-                .keys()
-                .filter(|id| !self_active || !allowed.contains(id))
-                .cloned()
-                .collect();
-            ids.iter().filter_map(|id| links.remove(id)).collect()
+            let guard = self.circle.read().expect("circle lock");
+            let circle = guard.as_ref().filter(|c| c.is_active_member(&self_id));
+            let ids: Vec<_> = links.keys().copied()
+                .filter(|id| !circle.is_some_and(|c| c.is_active_member(id))).collect();
+            ids.into_iter().filter_map(|id| {
+                let link = links.remove(&id)?;
+                let notice = circle.and_then(|c| c.revocation_for(id).map(|(_, epochs)| {
+                    WireMessage::CircleSyncResponse {
+                        circle_id: c.circle_id(), full_chain: true, epochs: epochs.to_vec(), key_grant: None,
+                    }
+                }));
+                Some((link, notice))
+            }).collect::<Vec<_>>()
         };
-        if let Some(notice) = &notice {
-            for link in &removed {
-                self.send_and_await_delivery(link, notice, std::time::Duration::from_secs(2))
-                    .await;
+        for (link, notice) in &removed {
+            if let Some(notice) = notice {
+                self.send_and_await_delivery(link, notice, std::time::Duration::from_secs(2)).await;
             }
-        }
-        for link in &removed {
             if let Some(q) = &link.quic {
                 q.close(1u32.into(), b"revoked");
             }
@@ -3679,9 +3670,12 @@ impl UniSyncEngine {
         wait: std::time::Duration,
     ) {
         let _ = tokio::time::timeout(wait, async {
-            if let Ok((mut send, _recv)) = self.open_bi_on_link(link).await {
+            if let Ok((mut send, mut recv)) = self.open_bi_on_link(link).await {
                 if send.write_wire(msg).await.is_ok() {
-                    finish_and_drain(&mut send, wait).await;
+                    send.finish().await;
+                    // The receiver finishes its reply (or closes the connection on
+                    // self-removal) only after the membership change is persisted.
+                    let _ = recv.read_wire().await;
                 }
             }
         })

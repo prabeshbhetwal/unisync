@@ -554,6 +554,67 @@ impl UniSyncEngine {
         })
     }
 
+    /// The transport already authenticated this public key. Former members may receive
+    /// only their own signed removal on the first stream and never enter peer_links.
+    pub(super) async fn accept_authenticated_peer(
+        self: &Arc<Self>,
+        link: ActivePeerLink,
+        public_key: [u8; 32],
+    ) -> Result<(), EngineError> {
+        let id = link.device_id;
+        if self
+            .member_profile(id)
+            .is_ok_and(|member| member.ed25519_pub == public_key)
+        {
+            return self.establish_session(link, None).await;
+        }
+        let notice = {
+            let guard = self.circle.read().expect("circle lock");
+            let circle = guard.as_ref().ok_or(NetworkError::UntrustedPeer(id))?;
+            let (member, epochs) = circle
+                .revocation_for(id)
+                .ok_or(NetworkError::UntrustedPeer(id))?;
+            if member.ed25519_pub != public_key || !circle.is_active_member(&self.device_id()) {
+                return Err(NetworkError::UntrustedPeer(id).into());
+            }
+            (member.x25519_pub, circle.circle_id(), epochs.to_vec())
+        };
+        let (x25519, circle, epochs) = notice;
+        let result = timeout(HELLO_TIMEOUT, async {
+            let (mut send, mut recv) = link.accept().await?;
+            let Some(WireMessage::Hello {
+                circle_id,
+                device,
+                protocol_version,
+                ..
+            }) = recv.read_wire().await?
+            else {
+                return Err(NetworkError::UntrustedPeer(id).into());
+            };
+            if circle_id != circle
+                || protocol_version != PROTOCOL_VERSION
+                || device.device_id != id
+                || device.ed25519_pub != public_key
+                || device.x25519_pub != x25519
+            {
+                return Err(NetworkError::UntrustedPeer(id).into());
+            }
+            send.write_wire(&WireMessage::CircleSyncResponse {
+                circle_id,
+                full_chain: true,
+                epochs,
+                key_grant: None,
+            })
+            .await?;
+            send.finish().await;
+            let _ = recv.read_wire().await;
+            Ok::<_, EngineError>(())
+        })
+        .await;
+        link.close(b"revoked");
+        result.map_err(|_| EngineError::State("revocation notice timed out".into()))?
+    }
+
     async fn handshake(
         self: &Arc<Self>,
         link: &mut ActivePeerLink,
@@ -568,6 +629,23 @@ impl UniSyncEngine {
         if outbound {
             send.write_wire(&sent_hello).await?;
         }
+        let first = recv.read_wire().await?;
+        if let Some(WireMessage::CircleSyncResponse {
+            circle_id,
+            full_chain: true,
+            epochs,
+            key_grant: None,
+        }) = first
+        {
+            if outbound && epochs.last().is_some_and(|epoch| {
+                matches!(epoch.body.action, unisync_protocol::CircleAction::RevokeMember { revoked_device_id, .. }
+                    if revoked_device_id == self.device_id())
+            }) {
+                self.apply_circle_sync(link.device_id, circle_id, true, epochs, None, CircleSyncMode::RevocationOnly).await?;
+                send.finish().await;
+            }
+            return Err(EngineError::State("peer refused circle membership".into()));
+        }
         let Some(WireMessage::Hello {
             circle_id,
             circle_epoch,
@@ -578,7 +656,7 @@ impl UniSyncEngine {
             route,
             iroh_contact,
             ..
-        }) = recv.read_wire().await?
+        }) = first
         else {
             return Err(EngineError::State(
                 "expected peer Hello; older peers must initiate the connection".into(),
@@ -703,8 +781,15 @@ impl UniSyncEngine {
             if offered != circle_id {
                 return Err(CircleError::CircleIdMismatch.into());
             }
-            self.apply_circle_sync(peer, circle_id, full_chain, epochs, None, false)
-                .await?;
+            self.apply_circle_sync(
+                peer,
+                circle_id,
+                full_chain,
+                epochs,
+                None,
+                CircleSyncMode::Exchange,
+            )
+            .await?;
             self.member_profile(peer)?;
             let (current, epoch, hash) = self.circle_head()?;
             if current != circle_id {

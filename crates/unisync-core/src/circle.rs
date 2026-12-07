@@ -227,6 +227,21 @@ impl CircleManager {
             .find(|m| &m.ed25519_pub == ed25519_pub)
     }
 
+    /// Return the historical identity and signed prefix up to its latest removal.
+    /// Later admissions and key rotations are outside a former member's audience.
+    pub(crate) fn revocation_for(&self, id: DeviceId) -> Option<(&DeviceProfile, &[CircleEpoch])> {
+        if !self.is_revoked(&id) || self.is_active_member(&id) {
+            return None;
+        }
+        let chain = &self.snapshot.epoch_chain;
+        let index = chain.windows(2).rposition(|pair| {
+            matches!(pair[1].body.action, CircleAction::RevokeMember { revoked_device_id, .. } if revoked_device_id == id)
+                && pair[0].body.members.iter().any(|member| member.device_id == id)
+        })?;
+        let member = chain[index].body.members.iter().find(|member| member.device_id == id)?;
+        Some((member, &chain[..=index + 1]))
+    }
+
     /// Signs `epoch + 1` adding `new_member` to the circle.
     pub fn add_member(
         &mut self,
@@ -758,6 +773,8 @@ pub fn verify_epoch_chain(chain: &[CircleEpoch]) -> Result<(), CircleError> {
     };
     if founder.device_id != first.body.author_device_id
         || DeviceId::from_ed25519_pub(&founder.ed25519_pub) != founder.device_id
+        || first.body.members.as_slice() != std::slice::from_ref(founder)
+        || !first.body.revoked_ids.is_empty()
     {
         return Err(CircleError::InvalidState("invalid founder identity".into()));
     }
@@ -799,56 +816,40 @@ pub fn verify_next_epoch(prev: &CircleEpoch, next: &CircleEpoch) -> Result<(), C
     let msg = next.signing_bytes()?;
     verify_ed25519(&author.ed25519_pub, &msg, &next.signature)?;
 
-    // Validate deterministic state transition
+    // Reconstruct the state authorized by the signed action. The summaries in
+    // the epoch must not add or remove any unrelated identity.
+    let mut members = prev.body.members.clone();
+    let mut revoked = prev.body.revoked_ids.clone();
     match &next.body.action {
         CircleAction::AddMember { member } => {
             if DeviceId::from_ed25519_pub(&member.ed25519_pub) != member.device_id {
-                return Err(CircleError::InvalidState(
-                    "added member device_id does not match ed25519_pub".into(),
-                ));
+                return Err(CircleError::InvalidState("invalid admitted identity".into()));
             }
-            if !next.body.members.iter().any(|m| m.device_id == member.device_id) {
-                return Err(CircleError::InvalidState(
-                    "added member missing from members list".into(),
-                ));
-            }
-            if next.body.revoked_ids.contains(&member.device_id) {
-                return Err(CircleError::InvalidState(
-                    "re-admitted member still present in revoked_ids".into(),
-                ));
-            }
+            members.retain(|m| m.device_id != member.device_id);
+            members.push(member.clone());
+            revoked.retain(|id| *id != member.device_id);
         }
-        CircleAction::RevokeMember {
-            revoked_device_id, ..
-        } => {
-            if next
-                .body
-                .members
-                .iter()
-                .any(|m| &m.device_id == revoked_device_id)
-            {
-                return Err(CircleError::InvalidState(
-                    "revoked member still in active members".into(),
-                ));
-            }
-            if !next.body.revoked_ids.contains(revoked_device_id) {
-                return Err(CircleError::InvalidState(
-                    "revoked member missing from revoked_ids".into(),
-                ));
+        CircleAction::RevokeMember { revoked_device_id, .. } => {
+            members.retain(|m| m.device_id != *revoked_device_id);
+            if !revoked.contains(revoked_device_id) {
+                revoked.push(*revoked_device_id);
             }
         }
         CircleAction::UpdateProfile { profile } => {
             if profile.device_id != author.device_id || profile.ed25519_pub != author.ed25519_pub {
-                return Err(CircleError::InvalidState(
-                    "profile update can only modify author's own metadata".into(),
-                ));
+                return Err(CircleError::InvalidState("invalid profile update author".into()));
             }
+            members.retain(|m| m.device_id != author.device_id);
+            members.push(profile.clone());
         }
         CircleAction::Create { .. } => {
-            return Err(CircleError::InvalidState(
-                "Create action only permitted at epoch 0".into(),
-            ));
+            return Err(CircleError::InvalidState("Create action only permitted at epoch 0".into()));
         }
+    }
+    members.sort_by_key(|m| m.device_id);
+    revoked.sort();
+    if members != next.body.members || revoked != next.body.revoked_ids {
+        return Err(CircleError::InvalidState("signed action disagrees with membership state".into()));
     }
 
     Ok(())

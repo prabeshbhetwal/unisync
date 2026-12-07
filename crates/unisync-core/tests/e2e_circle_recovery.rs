@@ -169,6 +169,32 @@ async fn offline_member_catches_up_after_restart_and_sessions_follow_membership(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnected_member_receives_only_its_revocation_before_readiness() {
+    let (host_dir, guest_dir, other_dir) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let host = start(host_dir.path(), "host").await;
+    let guest = start(guest_dir.path(), "guest").await;
+    pair(&host, &guest).await;
+    let guest_id = guest.device_id();
+    guest.shutdown();
+    drop(guest);
+    eventually("host observes disconnect", || async { !connected(&host, guest_id).await }).await;
+    host.revoke_device(guest_id, "removed while offline").await.unwrap();
+    let other = start(other_dir.path(), "later admission").await;
+    pair(&host, &other).await;
+    let guest = start(guest_dir.path(), "guest").await;
+    eventually("persisted solo circle after missed revocation", || async {
+        head(&guest).0 == 0 && guest.active_members().len() == 1
+    }).await;
+    assert!(!connected(&host, guest_id).await);
+    assert!(!connected(&guest, host.device_id()).await);
+    let solo = head(&guest);
+    guest.shutdown();
+    drop(guest);
+    let guest = start(guest_dir.path(), "guest").await;
+    assert_eq!(head(&guest), solo);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn competing_heads_converge_and_newly_unauthorized_sessions_are_revoked() {
     let (mac_dir, win_dir, lin_dir, tablet_dir) =
         (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
@@ -179,6 +205,9 @@ async fn competing_heads_converge_and_newly_unauthorized_sessions_are_revoked() 
     pair(&mac, &lin).await; // 2
     let (win_id, lin_id) = (win.device_id(), lin.device_id());
 
+    eventually("all devices see both admissions before partition", || async {
+        head(&win) == head(&mac) && head(&lin) == head(&mac)
+    }).await;
     // Partition: win offline signs epoch 3 = revoke lin; mac concurrently signs 3' = add tablet.
     win.shutdown();
     eventually("mac notices win offline", || async { !connected(&mac, win_id).await }).await;
