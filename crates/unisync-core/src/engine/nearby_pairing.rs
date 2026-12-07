@@ -10,12 +10,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use unisync_protocol::{NearbyPairingDevice, NearbyPairingMessage};
 use uuid::Uuid;
 
 const APPROVAL_WINDOW: Duration = Duration::from_secs(60);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+const LAN_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+const LAN_DIAL_STAGGER: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct NearbyPairingPrompt {
@@ -192,31 +195,47 @@ impl UniSyncEngine {
     }
 
     async fn dial_nearby(
-        &self,
+        self: &Arc<Self>,
         peer: &super::DiscoveredPeer,
     ) -> Result<(SocketAddr, quinn::Connection), EngineError> {
         let bound = self.local_quic_addr();
+        let expected = peer.device_id;
         let endpoints = peer.endpoints.iter().filter_map(|endpoint| {
             let addr = SocketAddr::new(endpoint.ip.parse().ok()?, endpoint.port);
             (self.dialable(&addr) && on_lan(addr.ip(), None, bound)).then_some(addr)
         });
-        for address in endpoints.take(4) {
-            match timeout(
-                Duration::from_secs(2),
-                self.quic.connect_for_nearby_pairing(address),
-            )
-            .await
-            {
-                Ok(Ok(conn)) => {
-                    if QuicTransport::peer_identity_from_connection(&conn)
-                        .is_some_and(|(_, id)| id == peer.device_id)
-                    {
-                        return Ok((address, conn));
+        // A stale Wi-Fi or Ethernet route should not delay a usable address on the other interface.
+        // Only the winning connection opens the request stream and prompts the receiver.
+        let mut attempts = JoinSet::new();
+        for (index, address) in endpoints.take(12).enumerate() {
+            let engine = self.clone();
+            attempts.spawn(async move {
+                sleep(LAN_DIAL_STAGGER * index as u32).await;
+                match timeout(
+                    LAN_DIAL_TIMEOUT,
+                    engine.quic.connect_for_nearby_pairing(address),
+                )
+                .await
+                {
+                    Ok(Ok(conn)) => {
+                        if QuicTransport::peer_identity_from_connection(&conn)
+                            .is_some_and(|(_, id)| id == expected)
+                        {
+                            return Some((address, conn));
+                        }
+                        conn.close(1u32.into(), b"nearby pairing identity mismatch");
                     }
-                    conn.close(1u32.into(), b"nearby pairing identity mismatch");
+                    Ok(Err(error)) => {
+                        tracing::debug!(%address, %error, "Nearby pairing dial failed")
+                    }
+                    Err(_) => tracing::debug!(%address, "Nearby pairing dial timed out"),
                 }
-                Ok(Err(error)) => tracing::debug!(%address, %error, "Nearby pairing dial failed"),
-                Err(_) => tracing::debug!(%address, "Nearby pairing dial timed out"),
+                None
+            });
+        }
+        while let Some(attempt) = attempts.join_next().await {
+            if let Ok(Some(connection)) = attempt {
+                return Ok(connection);
             }
         }
         Err(pairing_error(
@@ -611,6 +630,32 @@ mod tests {
         })
         .await
         .expect("both devices established a trusted LAN session");
+    }
+
+    #[tokio::test]
+    async fn reachable_address_wins_while_the_first_address_is_silent() {
+        let dirs = tempfile::tempdir().unwrap();
+        let win = start(&dirs.path().join("win"), "Windows", PlatformKind::Windows).await;
+        let mac = start(&dirs.path().join("mac"), "Mac", PlatformKind::MacOs).await;
+        observe(&win, &mac);
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = win.discovered_peers().pop().unwrap();
+        peer.endpoints.insert(
+            0,
+            EndpointAddr {
+                port: silent.local_addr().unwrap().port(),
+                ..peer.endpoints[0].clone()
+            },
+        );
+
+        let (address, _) = timeout(Duration::from_secs(2), win.dial_nearby(&peer))
+            .await
+            .expect("reachable address should not wait for the first dial to time out")
+            .unwrap();
+        assert_eq!(address, mac.local_quic_addr());
+        win.shutdown();
+        mac.shutdown();
     }
 
     #[tokio::test]
