@@ -496,16 +496,33 @@
  * Send Files — Centered drop target, file queue, avatar recipients, compact prefs
  * -------------------------------------------------------------------------- */
 
+.ws-receive-menu {
+  position: relative;
+  align-self: flex-start;
+}
+
+.ws-receive-menu > summary {
+  list-style: none;
+}
+
+.ws-receive-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
 .ws-receive-bar {
+  position: absolute;
+  inset-block-start: calc(100% + var(--us-space-2));
+  inset-inline-end: 0;
+  z-index: 2;
+  width: min(340px, calc(100vw - 48px));
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
   gap: var(--us-space-3);
-  flex-wrap: wrap;
-  padding: var(--us-space-2) var(--us-space-3);
+  padding: var(--us-space-3);
   border-radius: var(--us-radius-lg);
-  background: var(--us-surface-base);
-  border: var(--hairline);
+  background: var(--us-surface-floating);
+  border: var(--control-border);
+  box-shadow: var(--us-elevation-e3);
 }
 
 .ws-receive-toggle {

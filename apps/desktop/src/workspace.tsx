@@ -31,6 +31,7 @@ import {
   QrCode,
   RefreshCw,
   Send,
+  Settings2,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -1473,40 +1474,31 @@ export function SendFilesPage({
       <div className="page-title">
         <div>
           <h1>Send Files</h1>
-          <p>Direct, encrypted, unlimited-size file & folder transfers across your Circle.</p>
+          <p>Send files and folders directly to paired devices.</p>
         </div>
-        <span className="pill accent-pill"><ShieldCheck size={14} />Direct E2EE · BLAKE3</span>
-      </div>
-
-      <div className="ws-receive-bar" role="region" aria-label="Receive preferences">
-        <label className="ws-receive-toggle" title="Auto-accept files from trusted Circle devices">
-          <input
-            className="switch"
-            type="checkbox"
-            role="switch"
-            checked={status.auto_accept_files}
-            onChange={event =>
-              void run(() => api.setTransferPrefs(event.target.checked, status.download_dir))
-            }
-          />
-          <span>Quick Save from Circle</span>
-        </label>
-        <div className="ws-receive-folder">
-          <span className="ws-receive-path" title={status.download_dir}>
-            <FolderOpen size={13} aria-hidden="true" />
-            <span>{downloadSummary.displayName}</span>
-          </span>
-          <button type="button" className="button secondary" onClick={() => void pickDownloadFolder()}>
-            Change…
-          </button>
-          <button
-            type="button"
-            className="button ghost"
-            onClick={() => void run(() => api.openPath(status.download_dir))}
-          >
-            Open
-          </button>
-        </div>
+        <details className="ws-receive-menu" onKeyDown={event => {
+          if (event.key !== "Escape" || !event.currentTarget.open) return;
+          event.preventDefault();
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }}>
+          <summary className="button secondary"><Settings2 size={16} />Receive settings</summary>
+          <div className="ws-receive-bar" role="region" aria-label="Receive preferences">
+            <label className="ws-receive-toggle" title="Auto-accept files from trusted Circle devices">
+              <input className="switch" type="checkbox" role="switch" checked={status.auto_accept_files}
+                onChange={event => void run(() => api.setTransferPrefs(event.target.checked, status.download_dir))} />
+              <span>Quick Save from Circle</span>
+            </label>
+            <div className="ws-receive-folder">
+              <span className="ws-receive-path" title={status.download_dir}>
+                <FolderOpen size={13} aria-hidden="true" />
+                <span>{downloadSummary.displayName}</span>
+              </span>
+              <button type="button" className="button secondary" onClick={() => void pickDownloadFolder()}>Change…</button>
+              <button type="button" className="button ghost" onClick={() => void run(() => api.openPath(status.download_dir))}>Open</button>
+            </div>
+          </div>
+        </details>
       </div>
 
       <section className="ws-send-stage" aria-label="Compose file transfer">
@@ -1524,11 +1516,6 @@ export function SendFilesPage({
           </div>
           <div className="ws-dropzone-copy">
             <h2>{dragActive ? "Release to add to transfer queue" : "Drop files or folders here"}</h2>
-            <p>
-              {dragActive
-                ? "Items will be staged immediately for direct encrypted streaming."
-                : "Streams in 256 KiB chunks with live BLAKE3 integrity verification and zero size limit."}
-            </p>
           </div>
           <div className="ws-dropzone-actions">
             <button type="button" className="button secondary" onClick={() => void pickFiles(false)}>
