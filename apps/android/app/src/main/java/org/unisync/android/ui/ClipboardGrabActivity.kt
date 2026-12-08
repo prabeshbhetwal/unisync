@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.service.UniSyncForegroundService
 
@@ -36,13 +35,12 @@ class ClipboardGrabActivity : ComponentActivity() {
         val source = intent.getStringExtra(EXTRA_SOURCE_APP) ?: "Android"
         lifecycleScope.launch {
             if (source != "Quick Tile") delay(120)
-            var (clip, readResult) = ClipboardCapture.read(this@ClipboardGrabActivity)
-            if (readResult == CaptureResult.EMPTY && clip == null && hasWindowFocus()) {
-                delay(120)
-                val retry = ClipboardCapture.read(this@ClipboardGrabActivity)
-                clip = retry.first
-                readResult = retry.second
+            if (!hasWindowFocus()) {
+                finish()
+                return@launch
             }
+            val initial = ClipboardCapture.read(this@ClipboardGrabActivity)
+            val (clip, readResult) = ClipboardCapture.retryEmptyRead(this@ClipboardGrabActivity, initial, ::hasWindowFocus)
             val result = clip?.let { ClipboardCapture.capture(this@ClipboardGrabActivity, it, source) } ?: readResult
             if (source == "Quick Tile") {
                 Toast.makeText(applicationContext, result.message, Toast.LENGTH_SHORT).show()

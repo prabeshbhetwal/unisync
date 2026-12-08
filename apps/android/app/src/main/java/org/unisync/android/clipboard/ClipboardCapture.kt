@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.OpenableColumns
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -131,6 +132,16 @@ internal object ClipboardCapture {
             if (clip.description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
             capturePayload(clip, timestamp = clip.description.timestamp) to CaptureResult.EMPTY
         }.getOrDefault(null to CaptureResult.EMPTY)
+    }
+
+    suspend fun retryEmptyRead(
+        context: Context,
+        initial: Pair<CapturePayload?, CaptureResult>,
+        canRead: () -> Boolean
+    ): Pair<CapturePayload?, CaptureResult> {
+        if (initial.first != null || initial.second != CaptureResult.EMPTY || !canRead()) return initial
+        delay(120)
+        return if (canRead()) read(context) else initial
     }
 
     suspend fun capture(context: Context, payload: CapturePayload, source: String): CaptureResult =

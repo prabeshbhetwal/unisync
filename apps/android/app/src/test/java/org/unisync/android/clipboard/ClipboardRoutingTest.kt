@@ -214,6 +214,56 @@ class ClipboardRoutingTest {
     }
 
     @Test
+    fun emptyReadRetriesOnceWhileStillFocused() = runBlocking {
+        clipboard.clearPrimaryClip()
+        val empty = ClipboardCapture.read(context)
+        assertEquals(null to CaptureResult.EMPTY, empty)
+        clipboard.setPrimaryClip(ClipData.newPlainText("Other app", "Late fixture"))
+        var focusChecks = 0
+        val (retry, _) = ClipboardCapture.retryEmptyRead(context, empty) {
+            focusChecks += 1
+            true
+        }
+        assertEquals("Late fixture", retry?.text?.single()?.text)
+        assertEquals(2, focusChecks)
+    }
+
+    @Test
+    fun emptyReadDoesNotRetryAfterFocusIsLost() = runBlocking {
+        clipboard.clearPrimaryClip()
+        val empty = ClipboardCapture.read(context)
+        clipboard.setPrimaryClip(ClipData.newPlainText("Other app", "Late fixture"))
+        var hasFocus = true
+        val retry = ClipboardCapture.retryEmptyRead(context, empty) {
+            hasFocus.also { hasFocus = false }
+        }
+        assertEquals(null to CaptureResult.EMPTY, retry)
+    }
+
+    @Test
+    fun validOwnAndSensitiveReadsNeverRetry() = runBlocking {
+        clipboard.setPrimaryClip(ClipData.newPlainText("Other app", "Original fixture"))
+        val valid = ClipboardCapture.read(context)
+        assertEquals("Original fixture", valid.first?.text?.single()?.text)
+
+        context.writeTextClip("UniSync", "Own fixture")
+        val own = ClipboardCapture.read(context)
+        assertEquals(CaptureResult.SKIPPED, own.second)
+
+        clipboard.setPrimaryClip(ClipData.newPlainText("Other app", "Sensitive fixture").apply {
+            description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+        })
+        val sensitive = ClipboardCapture.read(context)
+        assertEquals(CaptureResult.SKIPPED, sensitive.second)
+
+        for (initial in listOf(valid, own, sensitive)) {
+            assertEquals(initial, ClipboardCapture.retryEmptyRead(context, initial) {
+                error("A completed clipboard read must not schedule a retry")
+            })
+        }
+    }
+
+    @Test
     fun incomingFilesAndImagesLeaveUserClipboardIntact() {
         clipboard.setPrimaryClip(ClipData.newPlainText("Other app", "Keep this"))
         context.applyIncomingClipboard(item("File", "README.md"))

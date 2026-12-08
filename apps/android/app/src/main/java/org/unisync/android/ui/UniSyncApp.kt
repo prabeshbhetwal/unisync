@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -48,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -126,9 +129,11 @@ fun UniSyncApp(prefs: UniSyncPrefsState) {
 private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (AppTab) -> Unit) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var toSave by rememberSaveable { mutableStateOf<String?>(null) }
+    var showEncryption by rememberSaveable { mutableStateOf(false) }
     var fileChoices by remember { mutableStateOf<List<LocalAttachment>>(emptyList()) }
     var choiceAction by remember { mutableStateOf(FileAction.OPEN) }
     val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -157,8 +162,8 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
             throw e
         }
     }
-    val actions = remember(context, scope, snackbar, prefs, savePicker) {
-        ClipActions(context, scope, snackbar, prefs) { files, action ->
+    val actions = remember(context, view, scope, snackbar, prefs, savePicker) {
+        ClipActions(context, scope, snackbar, prefs, view::hasWindowFocus) { files, action ->
             if (files.size == 1 && action == FileAction.SAVE) chooseDestination(files.first())
             else {
                 fileChoices = files
@@ -269,6 +274,24 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
     }
 
     val chip = buildE2eeChip(status, syncing, prefs.relayUrl.isNotBlank())
+    if (showEncryption && status?.nearbyPairing?.incoming != true && fileChoices.isEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showEncryption = false },
+            icon = { Icon(UniSyncIcons.E2eeOnline, contentDescription = null) },
+            title = { Text("End-to-end encryption") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("UniSync encrypts clips and file transfers before they leave your device. Only devices in your Circle can read them.")
+                    Text("If UniSync uses a relay, it carries encrypted data and can’t read your clips or files.")
+                    Text(chip.description, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { showEncryption = false }) { Text("Done") } }
+        )
+    }
     val visibleItems = items.filter { it.id !in pending && filter.matches(it) }
     val secondsLeft = pending.values.maxOrNull()?.let { ((it - nowMs) / 1000L).toInt() } ?: 0
 
@@ -277,7 +300,7 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
         topBar = {
             UniSyncTopBar(
                 chip = chip,
-                onChipClick = { onTabChange(AppTab.CIRCLE) },
+                onChipClick = { showEncryption = true },
                 onCaptureNow = actions::captureNow
             )
         },
@@ -338,7 +361,7 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
                     onUndoRemovals = PendingDeletes::undoAll
                 )
                 AppTab.SEND -> SendFilesScreen(status = status, actions = actions)
-                AppTab.CIRCLE -> CircleScreen(status = status, actions = actions)
+                AppTab.CIRCLE -> CircleScreen(status = status, actions = actions, active = tab == AppTab.CIRCLE)
                 AppTab.CAPTURE -> CaptureScreen(prefs = prefs, actions = actions)
                 AppTab.SETTINGS -> SettingsScreen(prefs = prefs, status = status, actions = actions)
             }

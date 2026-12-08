@@ -15,18 +15,22 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(target_os = "android")]
+use std::sync::Weak;
 use tokio::runtime::Runtime;
 use unisync_core::{
     check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key, ClipboardProbe,
     EngineConfig, EngineEvent, SearchFilter, TransferSnapshot, UniSyncEngine, UpdateTarget,
     DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
 };
+#[cfg(target_os = "android")]
+use unisync_core::engine::{DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS};
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
-use unisync_protocol::{
-    DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, PlatformKind,
-};
+#[cfg(target_os = "android")]
+use unisync_protocol::PairingMode;
+use unisync_protocol::{DeviceId, DeviceProfile, PasteRecord, PasteType, PlatformKind};
 use uuid::Uuid;
 
 struct MobileRuntime {
@@ -37,6 +41,11 @@ struct MobileRuntime {
 }
 
 static RUNTIME_SLOT: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
+
+// These synchronous Android controls must stay responsive while the runtime slot
+// is held by unrelated blocking bridge calls (e.g. joining or pulling a file).
+#[cfg(target_os = "android")]
+static ANDROID_PAIRING_ENGINE: Mutex<Option<Weak<UniSyncEngine>>> = Mutex::new(None);
 
 fn slot() -> &'static Mutex<Option<MobileRuntime>> {
     RUNTIME_SLOT.get_or_init(|| Mutex::new(None))
@@ -287,6 +296,11 @@ pub mod core_bridge {
             "app_version": env!("CARGO_PKG_VERSION"),
         });
 
+        #[cfg(target_os = "android")]
+        {
+            *ANDROID_PAIRING_ENGINE.lock().expect("Android pairing engine") =
+                Some(Arc::downgrade(&engine));
+        }
         *guard = Some(MobileRuntime {
             rt,
             engine,
@@ -299,6 +313,10 @@ pub mod core_bridge {
     pub fn stop_engine() -> String {
         let mut guard = slot().lock().expect("runtime slot");
         if let Some(mr) = guard.take() {
+            #[cfg(target_os = "android")]
+            {
+                *ANDROID_PAIRING_ENGINE.lock().expect("Android pairing engine") = None;
+            }
             mr.engine.shutdown();
             drop(mr.rt);
         }
@@ -750,25 +768,46 @@ pub mod core_bridge {
     // Pairing, Mutations & Relay
     // -------------------------------------------------------------------------
 
+    #[cfg(target_os = "android")]
     pub fn start_pairing(qr_mode: bool) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
+        let guard = ANDROID_PAIRING_ENGINE.lock().expect("Android pairing engine");
+        let Some(engine) = guard.as_ref().and_then(Weak::upgrade) else {
             return err_str("engine not started");
         };
-        let mode = if qr_mode {
-            PairingMode::QrSecret
+        let (mode, ttl) = if qr_mode {
+            (PairingMode::QrSecret, DEFAULT_QR_PAIRING_TTL_SECS)
         } else {
-            PairingMode::Pin6
+            (PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
         };
-        match mr.engine.start_pairing_acceptor(mode, 180) {
-            Ok(o) => ok_str(serde_json::json!({
-                "pin6": o.pin6,
-                "qr_uri": o.qr_uri,
-                "expires_at_ms": o.expires_at_ms,
-                "quic_addr": mr.engine.local_quic_addr().to_string(),
-                "iroh_node_id": mr.engine.iroh_node_id(),
-            })),
+        match engine.start_pairing_acceptor(mode, ttl) {
+            Ok(o) => {
+                let profile = engine.local_profile();
+                let listen_addr = profile
+                    .endpoints
+                    .iter()
+                    .min_by_key(|ep| {
+                        // Prefer Wi-Fi/Ethernet when Android also advertises a cellular IP.
+                        let name = ep.interface_name.as_deref().unwrap_or_default();
+                        !(name.starts_with("wlan") || name.starts_with("eth"))
+                    })
+                    .and_then(|ep| format_socket(&ep.ip, ep.port));
+                ok_str(serde_json::json!({
+                    "pin6": o.pin6,
+                    "qr_uri": o.qr_uri,
+                    "expires_at_ms": o.expires_at_ms,
+                    "listen_addr": listen_addr,
+                    "iroh_node_id": profile.iroh_node_id,
+                }))
+            }
             Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn cancel_pin_pairing() {
+        let guard = ANDROID_PAIRING_ENGINE.lock().expect("Android pairing engine");
+        if let Some(engine) = guard.as_ref().and_then(Weak::upgrade) {
+            engine.cancel_pairing_acceptor(Some(PairingMode::Pin6));
         }
     }
 
@@ -1467,6 +1506,14 @@ mod android_jni {
         qr_mode: jboolean,
     ) -> jstring {
         ret_str(&env, core_bridge::start_pairing(qr_mode != 0))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCancelPinPairing(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        core_bridge::cancel_pin_pairing();
     }
 
     #[no_mangle]
