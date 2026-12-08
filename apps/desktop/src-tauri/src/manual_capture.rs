@@ -21,7 +21,10 @@ fn permitted(probe: &ClipboardProbe, policy: &PrivacyPolicyConfig) -> bool {
 #[cfg(target_os = "macos")]
 pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
     use unisync_platform_macos::clipboard::{probe_pasteboard, read_pasteboard_snapshot};
-    use unisync_platform_macos::clipboard_logic::{select_macos_capture_kind, MacosCaptureSelection};
+    use unisync_platform_macos::clipboard_logic::{
+        normalize_existing_macos_paths, resolve_macos_snapshot_disposition, MacosCaptureSelection,
+        MacosSnapshotDisposition,
+    };
     let before = probe_pasteboard().map_err(|e| e.to_string())?;
     if before.torn_read || !permitted(&before.probe, policy) {
         return Ok(Snapshot::default());
@@ -30,39 +33,42 @@ pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
     if data.torn_read || before.after_change_count != data.before_change_count {
         return Err("The clipboard changed. Try capturing again.".into());
     }
-    let existing_files: Vec<PathBuf> = data
-        .file_paths
-        .into_iter()
-        .filter(|p| p.exists())
-        .collect();
-    let selection = select_macos_capture_kind(
+    let has_raw_files = !data.file_paths.is_empty();
+    let existing_files = normalize_existing_macos_paths(data.file_paths);
+    let disposition = resolve_macos_snapshot_disposition(
+        &data.probe.advertised_formats,
+        has_raw_files,
         !existing_files.is_empty(),
         data.image.as_ref().map(|i| i.mime_type.as_str()),
         data.plain_text.as_deref(),
         data.html.as_deref(),
         data.rtf.is_some(),
     );
-    match selection {
-        MacosCaptureSelection::Files => Ok(Snapshot {
+    match disposition {
+        MacosSnapshotDisposition::Capture(MacosCaptureSelection::Files) => Ok(Snapshot {
             probe: data.probe,
             files: existing_files,
             ..Default::default()
         }),
-        MacosCaptureSelection::Image => Ok(Snapshot {
+        MacosSnapshotDisposition::Capture(MacosCaptureSelection::Image) => Ok(Snapshot {
             probe: data.probe,
             image: data
                 .image
                 .map(|image| (image.bytes, image.mime_type, image.width, image.height)),
             ..Default::default()
         }),
-        MacosCaptureSelection::RichText => Ok(Snapshot {
+        MacosSnapshotDisposition::Capture(MacosCaptureSelection::RichText) => Ok(Snapshot {
             probe: data.probe,
             text: data.plain_text,
             html: data.html,
             rtf: data.rtf,
             ..Default::default()
         }),
-        MacosCaptureSelection::Empty => Ok(Snapshot {
+        MacosSnapshotDisposition::RetryPromisedPayload => {
+            Err("The clipboard file is not ready yet. Try capturing again.".into())
+        }
+        MacosSnapshotDisposition::Capture(MacosCaptureSelection::Empty)
+        | MacosSnapshotDisposition::IgnoreEmpty => Ok(Snapshot {
             probe: data.probe,
             ..Default::default()
         }),
@@ -201,6 +207,7 @@ mod win {
             return Err("Another app is using the clipboard. Try again.".into());
         }
         let _clipboard = Clipboard;
+        let owner_before = unsafe { GetClipboardOwner() };
         let source = source_name();
         // When attribution is unavailable, exclusions cannot be checked safely.
         if source.is_none() && !policy.excluded_app_substrings.is_empty() {
@@ -216,11 +223,15 @@ mod win {
             ..Default::default()
         };
         let mut formats = std::collections::HashMap::new();
+        let mut has_hdrop_format = false;
         let mut format = 0;
         loop {
             format = unsafe { EnumClipboardFormats(format) };
             if format == 0 {
                 break;
+            }
+            if format == CF_HDROP {
+                has_hdrop_format = true;
             }
             let mut name = [0u16; 256];
             let len =
@@ -241,11 +252,17 @@ mod win {
         if !permitted(&probe, policy) {
             return Ok(Snapshot::default());
         }
-        let files = paths();
-        if !files.is_empty() {
-            if unsafe { GetClipboardSequenceNumber() } != seq_before {
+        if has_hdrop_format {
+            let raw_files = paths();
+            let seq_after = unsafe { GetClipboardSequenceNumber() };
+            let owner_after = unsafe { GetClipboardOwner() };
+            if seq_after != seq_before && owner_after != owner_before {
                 return Err("The clipboard changed. Try capturing again.".into());
             }
+            if raw_files.is_empty() {
+                return Err("The clipboard file is not ready yet. Try capturing again.".into());
+            }
+            let files = unisync_platform_windows::normalize_hdrop_paths(raw_files);
             return Ok(Snapshot {
                 probe,
                 files,
@@ -287,7 +304,9 @@ mod win {
         let html = registered("HTML Format").and_then(|data| parse_cf_html(&data));
         let rtf = registered("Rich Text Format").and_then(trim_rtf_nul_padding);
 
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+        let seq_after = unsafe { GetClipboardSequenceNumber() };
+        let owner_after = unsafe { GetClipboardOwner() };
+        if seq_after != seq_before && owner_after != owner_before {
             return Err("The clipboard changed. Try capturing again.".into());
         }
 

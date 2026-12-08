@@ -265,6 +265,7 @@ impl UniSyncEngine {
         if let Some((record, applied_live)) = changed {
             self.clock.observe(record.updated_hlc);
             let event = if applied_live {
+                self.note_clipboard_materialized(&record, false);
                 EngineEvent::RemotePasteReceived(record)
             } else {
                 EngineEvent::RemoteHistoryUpdated(record)

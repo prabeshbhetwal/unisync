@@ -239,6 +239,77 @@ pub fn select_macos_capture_kind(
     }
 }
 
+/// Returns true if advertised macOS UTIs indicate a file URL / Finder filename list.
+pub fn advertised_has_file_format(advertised_formats: &[String]) -> bool {
+    advertised_formats.iter().any(|fmt| {
+        matches!(
+            fmt.as_str(),
+            "public.file-url" | "NSFilenamesPboardType"
+        )
+    })
+}
+
+/// Resolution for a macOS pasteboard snapshot after checking advertised UTIs and materialized payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosSnapshotDisposition {
+    /// Capture the selected highest-fidelity representation.
+    Capture(MacosCaptureSelection),
+    /// A promised/delayed payload (such as Finder `public.file-url`) was advertised but not yet
+    /// readable; retry the same `changeCount` rather than falling back to companion text/icon.
+    RetryPromisedPayload,
+    /// Nothing capturable remains (e.g., stale/deleted file paths); commit revision without fallback.
+    IgnoreEmpty,
+}
+
+/// Resolves a macOS pasteboard snapshot while preventing Finder/promised-file copies from
+/// degrading into companion `"README.md"` plain text or TIFF icon captures.
+pub fn resolve_macos_snapshot_disposition(
+    advertised_formats: &[String],
+    has_raw_file_paths: bool,
+    has_existing_files: bool,
+    image_mime: Option<&str>,
+    plain_text: Option<&str>,
+    html: Option<&str>,
+    has_rtf: bool,
+) -> MacosSnapshotDisposition {
+    if advertised_has_file_format(advertised_formats) {
+        if has_existing_files {
+            return MacosSnapshotDisposition::Capture(MacosCaptureSelection::Files);
+        }
+        if !has_raw_file_paths {
+            return MacosSnapshotDisposition::RetryPromisedPayload;
+        }
+        return MacosSnapshotDisposition::IgnoreEmpty;
+    }
+
+    match select_macos_capture_kind(has_existing_files, image_mime, plain_text, html, has_rtf) {
+        MacosCaptureSelection::Empty => {
+            if advertised_has_capturable_payload(advertised_formats) {
+                MacosSnapshotDisposition::RetryPromisedPayload
+            } else {
+                MacosSnapshotDisposition::IgnoreEmpty
+            }
+        }
+        selection => MacosSnapshotDisposition::Capture(selection),
+    }
+}
+
+/// Deduplicates macOS file paths in order while preserving only existing entries.
+pub fn normalize_existing_macos_paths(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Returns true if advertised macOS UTIs indicate a capturable payload (text, HTML, RTF, image, or file).
 pub fn advertised_has_capturable_payload(advertised_formats: &[String]) -> bool {
     advertised_formats.iter().any(|fmt| {
@@ -312,6 +383,13 @@ impl MacosPollerState {
     }
 
     pub fn record_captured(&mut self, change_count: i64) {
+        self.committed_change_count = change_count;
+        self.pending_retry = None;
+    }
+
+    /// Records the `changeCount` produced by UniSync's own pasteboard write so the poller
+    /// never probes or recaptures our materialized remote/history clipboard write.
+    pub fn record_self_write(&mut self, change_count: i64) {
         self.committed_change_count = change_count;
         self.pending_retry = None;
     }
@@ -628,5 +706,83 @@ mod tests {
             select_macos_capture_kind(false, Some("image/bmp"), None, None, false),
             MacosCaptureSelection::Image
         );
+    }
+
+    #[test]
+    fn finder_advertised_file_url_never_degrades_to_companion_text_or_icon() {
+        let finder_formats = vec![
+            "public.file-url".to_string(),
+            "public.utf8-plain-text".to_string(),
+            "public.tiff".to_string(),
+        ];
+
+        // Promised/unready file URL -> RetryPromisedPayload, NEVER fallback to "README.md" text or TIFF icon
+        assert_eq!(
+            resolve_macos_snapshot_disposition(
+                &finder_formats,
+                false,
+                false,
+                Some("image/tiff"),
+                Some("README.md"),
+                None,
+                false,
+            ),
+            MacosSnapshotDisposition::RetryPromisedPayload
+        );
+
+        // Stale/deleted file path -> IgnoreEmpty, NEVER leak filename as plain text
+        assert_eq!(
+            resolve_macos_snapshot_disposition(
+                &finder_formats,
+                true,
+                false,
+                Some("image/tiff"),
+                Some("README.md"),
+                None,
+                false,
+            ),
+            MacosSnapshotDisposition::IgnoreEmpty
+        );
+
+        // Existing file path -> Capture(Files)
+        assert_eq!(
+            resolve_macos_snapshot_disposition(
+                &finder_formats,
+                true,
+                true,
+                Some("image/tiff"),
+                Some("README.md"),
+                None,
+                false,
+            ),
+            MacosSnapshotDisposition::Capture(MacosCaptureSelection::Files)
+        );
+    }
+
+    #[test]
+    fn poller_self_write_advances_change_count_and_deduplicates_existing_paths() {
+        let mut poller = MacosPollerState::new(10, 3);
+        poller.record_self_write(11);
+        assert_eq!(poller.committed_change_count(), 11);
+        assert!(!poller.should_poll(11));
+        assert!(poller.should_poll(12));
+
+        let temp_base = std::env::temp_dir().join(format!(
+            "unisync-macos-path-dedupe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_base);
+        let readme = temp_base.join("README.md");
+        std::fs::write(&readme, b"# synthetic").unwrap();
+        let missing = temp_base.join("does-not-exist.md");
+
+        let normalized = normalize_existing_macos_paths(vec![
+            readme.clone(),
+            missing,
+            readme.clone(),
+        ]);
+        assert_eq!(normalized, vec![readme.clone()]);
+
+        let _ = std::fs::remove_dir_all(&temp_base);
     }
 }

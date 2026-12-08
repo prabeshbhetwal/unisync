@@ -37,7 +37,7 @@ pub enum PlatformError {
 }
 
 #[cfg(windows)]
-pub use clipboard::{WindowsClipboardService, ClipboardWriteRequest};
+pub use clipboard::{normalize_hdrop_paths, ClipboardWriteRequest, WindowsClipboardService};
 #[cfg(windows)]
 pub use input::{get_cursor_screen_pos, make_hwnd_non_activating, simulate_paste_ctrl_v};
 #[cfg(windows)]

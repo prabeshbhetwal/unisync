@@ -61,8 +61,13 @@ pub enum InsertOutcome {
     Inserted(PasteRecord),
     PromotedExisting(PasteRecord),
     SuppressedDuplicateImage,
+    SuppressedDuplicateFile,
+    SuppressedRemoteEcho,
     IgnoredOlderThanExisting,
 }
+
+const FILE_BURST_DUP_WINDOW_MS: u64 = 5_000;
+const CONTENT_DEDUP_WINDOW_MS: u64 = 86_400_000;
 
 /// Thread-safe, SQLCipher-encrypted SQLite storage engine with FTS5 search,
 /// CRDT mutation reconciliation, durable task queue, and automatic retention GC.
@@ -544,9 +549,112 @@ impl Storage {
                 if dup.is_some() {
                     return Ok(InsertOutcome::SuppressedDuplicateImage);
                 }
-            } else if record.primary_type != PasteType::File && record.tags.is_empty() {
+            } else if record.primary_type == PasteType::File {
+                // Local file capture dedup:
+                // 1) Within a short burst window when this exact file bundle is STILL the latest
+                //    visible clipboard item (no intervening local or remote capture), suppress
+                //    redundant triggers (Explorer OLE re-renders, parallel monitor + manual capture).
+                // 2) Otherwise (intentional recopy after another copy or after the burst window,
+                //    within 24h), promote the existing untagged/unpinned row in place so history
+                //    stays deduplicated while peers still receive a fresh live clipboard offer.
+                let cutoff = record
+                    .updated_hlc
+                    .physical_ms
+                    .saturating_sub(CONTENT_DEDUP_WINDOW_MS) as i64;
+                let latest_visible_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM paste_items
+                         WHERE is_deleted = 0 AND local_only_deleted = 0
+                         ORDER BY updated_phys_ms DESC, updated_logical DESC
+                         LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let candidates: Vec<(String, bool, bool, Vec<u8>)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, is_pinned != 0,
+                                EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id),
+                                record_cbor
+                         FROM paste_items
+                         WHERE content_hash = ?1 AND primary_type = ?2
+                           AND is_deleted = 0 AND local_only_deleted = 0
+                           AND updated_phys_ms >= ?3
+                           AND origin_device_id = ?4
+                           AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
+                           AND (?5 = 0 OR EXISTS (
+                               SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
+                                 AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
+                           ))
+                         ORDER BY updated_phys_ms DESC, updated_logical DESC",
+                    )?;
+                    let rows = stmt.query_map(
+                        params![
+                            record.content_hash.as_slice(),
+                            record.primary_type.as_u8() as i64,
+                            cutoff,
+                            record.origin_device_id.to_hex(),
+                            replication::scope_value(scope)
+                        ],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, bool>(1)?,
+                                r.get::<_, bool>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                            ))
+                        },
+                    )?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+
+                let mut promotable: Option<PasteRecord> = None;
+                for (cand_id, is_pinned, has_tags, raw) in candidates {
+                    let existing: PasteRecord = ciborium::from_reader(raw.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    if !file_records_equivalent(&existing, record) {
+                        continue;
+                    }
+                    let is_latest_head = latest_visible_id.as_deref() == Some(cand_id.as_str());
+                    let delta_ms = record
+                        .updated_hlc
+                        .physical_ms
+                        .abs_diff(existing.updated_hlc.physical_ms);
+                    if is_latest_head && delta_ms <= FILE_BURST_DUP_WINDOW_MS {
+                        return Ok(InsertOutcome::SuppressedDuplicateFile);
+                    }
+                    if promotable.is_none() && record.tags.is_empty() && !is_pinned && !has_tags {
+                        promotable = Some(existing);
+                    }
+                }
+
+                if let Some(mut promoted) = promotable {
+                    if promoted.updated_hlc >= record.updated_hlc {
+                        return Ok(InsertOutcome::IgnoredOlderThanExisting);
+                    }
+                    if let Some(mut state) = replica_state(&tx, promoted.id)? {
+                        state.base.updated_hlc = record.updated_hlc;
+                        replication::save_state(&tx, &state)?;
+                        replication::replace_live_offers(
+                            &tx,
+                            promoted.id,
+                            record.id,
+                            live_peers,
+                            browser_relay_key,
+                        )?;
+                    }
+                    promoted.updated_hlc = record.updated_hlc;
+                    write_paste_row(&tx, &promoted, local_ref_paths)?;
+                    update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
+                    tx.commit()?;
+                    return Ok(InsertOutcome::PromotedExisting(promoted));
+                }
+            } else if record.tags.is_empty() {
                 // 24-hour non-file content dedup: promote existing untagged/unpinned row's timestamp
-                let cutoff = record.created_hlc.physical_ms.saturating_sub(86_400_000) as i64;
+                let cutoff = record
+                    .created_hlc
+                    .physical_ms
+                    .saturating_sub(CONTENT_DEDUP_WINDOW_MS) as i64;
                 let dup_raw: Option<Vec<u8>> = tx
                     .query_row(
                         "SELECT record_cbor FROM paste_items
@@ -693,6 +801,31 @@ impl Storage {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Returns true if `path` matches any locally materialized component source belonging
+    /// to an item originated by a remote device (used to prevent recapturing staged remote files).
+    pub(crate) fn is_remote_component_source(
+        &self,
+        local_device: DeviceId,
+        path: &Path,
+    ) -> Result<bool, StorageError> {
+        let target = normalize_path_key(path);
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT cs.path FROM component_sources cs
+             JOIN paste_items p ON p.id = cs.item_id
+             WHERE p.origin_device_id != ?1",
+        )?;
+        let rows = stmt.query_map([local_device.to_hex()], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let stored = row?;
+            let stored_norm = normalize_path_key(Path::new(&stored));
+            if stored_norm == target || stored_norm.starts_with(&target) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Queries visible (non-deleted) clipboard history with FTS5 prefix search, tag, type, and pin filters.
@@ -1121,6 +1254,54 @@ fn index_manifest(
 }
 
 use replication::replica_state;
+
+pub(crate) type FileManifestSignature = Vec<(String, bool, u64, [u8; 32])>;
+
+pub(crate) fn file_manifest_signature(rec: &PasteRecord) -> Option<FileManifestSignature> {
+    let blob = rec
+        .representations
+        .iter()
+        .find(|r| r.rep_type == PasteType::File)
+        .and_then(|r| r.blob_ref.as_ref())?;
+    if !blob.file_manifest.is_empty() {
+        Some(
+            blob.file_manifest
+                .iter()
+                .map(|e| (e.relative_path.clone(), e.is_dir, e.size_bytes, e.blake3))
+                .collect(),
+        )
+    } else {
+        let name = blob.file_name.clone().unwrap_or_default();
+        Some(vec![(name, false, blob.total_size_bytes, blob.blob_hash)])
+    }
+}
+
+pub(crate) fn file_records_equivalent(a: &PasteRecord, b: &PasteRecord) -> bool {
+    a.primary_type == PasteType::File
+        && b.primary_type == PasteType::File
+        && a.content_hash == b.content_hash
+        && file_manifest_signature(a) == file_manifest_signature(b)
+}
+
+pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let raw = resolved.to_string_lossy();
+        let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+            local.to_string()
+        } else {
+            raw.into_owned()
+        };
+        PathBuf::from(stripped.replace('/', "\\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
 
 pub(crate) fn text_content_hash(
     plain: &[u8],
@@ -1954,5 +2135,271 @@ mod tests {
         let recovered = reopened.claim_due_tasks(now_unix_ms() + 1000, 5).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, task_id);
+    }
+
+    fn make_file_record(
+        dev: DeviceId,
+        rel_path: &str,
+        bytes: &[u8],
+        is_dir: bool,
+        phys_ms: u64,
+        logical: u32,
+        source_app: Option<&str>,
+    ) -> PasteRecord {
+        let hash = if is_dir {
+            [0u8; 32]
+        } else {
+            *blake3::hash(bytes).as_bytes()
+        };
+        let size = if is_dir { 0 } else { bytes.len() as u64 };
+        PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: HlcTimestamp::new(phys_ms, logical, dev),
+            updated_hlc: HlcTimestamp::new(phys_ms, logical, dev),
+            primary_type: PasteType::File,
+            content_hash: hash,
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::File,
+                mime_type: "application/octet-stream".into(),
+                inline_data: None,
+                blob_ref: Some(BlobRef {
+                    blob_hash: hash,
+                    total_size_bytes: size,
+                    file_name: Some(rel_path.to_string()),
+                    image_width: None,
+                    image_height: None,
+                    thumbnail_bytes: None,
+                    file_manifest: vec![unisync_protocol::FileEntry {
+                        relative_path: rel_path.to_string(),
+                        size_bytes: size,
+                        blake3: hash,
+                        is_dir,
+                        unix_mode: None,
+                    }],
+                }),
+                size_bytes: size,
+            }],
+            source_app_id: source_app.map(str::to_string),
+            source_app_name: source_app.map(str::to_string),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: vec![],
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: size,
+            expires_at_ms: None,
+            relay_seen: vec![dev],
+        }
+    }
+
+    #[test]
+    fn file_capture_dedup_suppresses_bursts_and_preserves_intentional_recopy_and_distinct_manifests()
+    {
+        let sender = Storage::open_in_memory(&[11; 32]).unwrap();
+        let receiver = Storage::open_in_memory(&[12; 32]).unwrap();
+        let circle = replication_circle(&sender);
+        replication_circle(&receiver);
+        let origin = DeviceId([1; 16]);
+        let peer = DeviceId([2; 16]);
+
+        let readme_v1 = b"# Synthetic README\nline 1\n";
+        let first = make_file_record(
+            origin,
+            "README.md",
+            readme_v1,
+            false,
+            10_000,
+            0,
+            Some("explorer"),
+        );
+        let outcome1 = sender
+            .insert_paste_with_offers(&first, &[], true, SharingScope::Circle, &[peer], None)
+            .unwrap();
+        assert!(matches!(outcome1, InsertOutcome::Inserted(ref r) if r.id == first.id));
+
+        let offer1 = sender
+            .claim_live_offer(
+                circle,
+                peer,
+                PlatformKind::MacOs,
+                first.id,
+                now_unix_ms() as i64,
+            )
+            .unwrap()
+            .expect("initial file live offer");
+        let (rx_ev1, digest1) = receiver
+            .accept_replica(&offer1.state, Some(origin))
+            .unwrap();
+        assert!(matches!(rx_ev1, Some((ref r, true)) if r.id == first.id));
+        sender
+            .finish_live_offer(peer, first.id, &offer1.capture_id, digest1)
+            .unwrap();
+
+        // 1. Immediate duplicate burst (Explorer OLE re-render / parallel manual capture with different source metadata)
+        let burst = make_file_record(origin, "README.md", readme_v1, false, 10_150, 1, None);
+        let burst_outcome = sender
+            .insert_paste_with_offers(&burst, &[], true, SharingScope::Circle, &[peer], None)
+            .unwrap();
+        assert_eq!(burst_outcome, InsertOutcome::SuppressedDuplicateFile);
+        assert_eq!(sender.all_visible_items().unwrap().len(), 1);
+        assert!(
+            sender
+                .due_live_offers(circle, peer, now_unix_ms() as i64, 8)
+                .unwrap()
+                .is_empty(),
+            "suppressed burst must not enqueue a redundant live offer"
+        );
+
+        // 2. Identical bytes under a DIFFERENT filename must NOT collide with README.md
+        let notes = make_file_record(
+            origin,
+            "NOTES.md",
+            readme_v1,
+            false,
+            10_200,
+            2,
+            Some("explorer"),
+        );
+        assert!(matches!(
+            sender
+                .insert_paste_with_offers(&notes, &[], true, SharingScope::Circle, &[peer], None)
+                .unwrap(),
+            InsertOutcome::Inserted(ref r) if r.id == notes.id
+        ));
+        assert_eq!(sender.all_visible_items().unwrap().len(), 2);
+
+        // 3. Two distinct empty directories both have zero hash and must NOT collide
+        let dir_a = make_file_record(origin, "alpha", b"", true, 10_210, 3, Some("Finder"));
+        let dir_b = make_file_record(origin, "beta", b"", true, 10_220, 4, Some("Finder"));
+        assert!(matches!(
+            sender
+                .insert_scoped_paste(&dir_a, &[], true, SharingScope::Circle)
+                .unwrap(),
+            InsertOutcome::Inserted(_)
+        ));
+        assert!(matches!(
+            sender
+                .insert_scoped_paste(&dir_b, &[], true, SharingScope::Circle)
+                .unwrap(),
+            InsertOutcome::Inserted(_)
+        ));
+        assert_eq!(sender.all_visible_items().unwrap().len(), 4);
+
+        // 4. Intentional recopy of README.md after other captures (even within 5s) promotes the single row
+        //    and sends a fresh live offer to peers without creating a duplicate row.
+        let recopy_after_other = make_file_record(
+            origin,
+            "README.md",
+            readme_v1,
+            false,
+            10_300,
+            5,
+            Some("explorer"),
+        );
+        let promoted = sender
+            .insert_paste_with_offers(
+                &recopy_after_other,
+                &[],
+                true,
+                SharingScope::Circle,
+                &[peer],
+                None,
+            )
+            .unwrap();
+        assert!(matches!(promoted, InsertOutcome::PromotedExisting(ref r) if r.id == first.id));
+        assert_eq!(sender.all_visible_items().unwrap().len(), 4);
+        let offer2 = sender
+            .claim_live_offer(
+                circle,
+                peer,
+                PlatformKind::MacOs,
+                first.id,
+                now_unix_ms() as i64,
+            )
+            .unwrap()
+            .expect("intentional recopy must emit a fresh live offer");
+        assert_ne!(offer2.capture_id, offer1.capture_id);
+        let (rx_ev2, digest2) = receiver
+            .accept_replica(&offer2.state, Some(origin))
+            .unwrap();
+        assert!(matches!(rx_ev2, Some((ref r, true)) if r.id == first.id));
+        assert_eq!(receiver.all_visible_items().unwrap().len(), 1);
+        sender
+            .finish_live_offer(peer, first.id, &offer2.capture_id, digest2)
+            .unwrap();
+
+        // 5. Intentional recopy after the 5s burst window (with nothing in between) promotes cleanly
+        let recopy_later = make_file_record(
+            origin,
+            "README.md",
+            readme_v1,
+            false,
+            20_000,
+            6,
+            Some("explorer"),
+        );
+        assert!(matches!(
+            sender
+                .insert_paste_with_offers(
+                    &recopy_later,
+                    &[],
+                    true,
+                    SharingScope::Circle,
+                    &[peer],
+                    None,
+                )
+                .unwrap(),
+            InsertOutcome::PromotedExisting(ref r) if r.id == first.id
+        ));
+        assert_eq!(sender.all_visible_items().unwrap().len(), 4);
+
+        // 6. Edited README.md content (different BLAKE3 hash) inserts a new row immediately
+        let readme_v2 = b"# Synthetic README\nline 1\nline 2 edited\n";
+        let edited = make_file_record(
+            origin,
+            "README.md",
+            readme_v2,
+            false,
+            20_100,
+            7,
+            Some("explorer"),
+        );
+        assert!(matches!(
+            sender
+                .insert_scoped_paste(&edited, &[], true, SharingScope::Circle)
+                .unwrap(),
+            InsertOutcome::Inserted(ref r) if r.id == edited.id
+        ));
+        assert_eq!(sender.all_visible_items().unwrap().len(), 5);
+
+        // 7. Deleting edited README.md then re-copying immediately inserts a fresh row
+        sender
+            .apply_mutation(
+                &PasteMutation::Delete {
+                    item_id: edited.id,
+                    hlc: HlcTimestamp::new(20_150, 8, origin),
+                },
+                false,
+            )
+            .unwrap();
+        let reborn = make_file_record(
+            origin,
+            "README.md",
+            readme_v2,
+            false,
+            20_200,
+            9,
+            Some("explorer"),
+        );
+        assert!(matches!(
+            sender
+                .insert_scoped_paste(&reborn, &[], true, SharingScope::Circle)
+                .unwrap(),
+            InsertOutcome::Inserted(ref r) if r.id == reborn.id
+        ));
     }
 }
