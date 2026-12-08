@@ -50,7 +50,8 @@ for ((attempt = 0; attempt < 30; attempt++)); do
     fi
     sleep 1
 done
-"$cli" --data-dir "$data_dir" pair show-pin --ttl 300 > "$fixture_dir/offer.json"
+# A first simulator boot and the other UI tests can take several minutes.
+"$cli" --data-dir "$data_dir" pair show-pin --ttl 900 > "$fixture_dir/offer.json"
 
 runs=("$derived_data"/Build/Products/*.xctestrun)
 test "${#runs[@]}" -eq 1
@@ -75,7 +76,7 @@ run.write_bytes(plistlib.dumps(settings))
 PY
 
 (
-    for ((attempt = 0; attempt < 150; attempt++)); do
+    for ((attempt = 0; attempt < 450; attempt++)); do
         if "$cli" --data-dir "$data_dir" status 2>/dev/null | jq -e '.connected_peers | length > 0' > /dev/null; then
             "$cli" --data-dir "$data_dir" copy --file "$original"
             exit 0
@@ -89,12 +90,12 @@ sender_pid=$!
 
 xcodebuild test-without-building -xctestrun "$test_run" -destination "$simulator" \
     -parallel-testing-enabled NO -resultBundlePath "$results" -quiet
-wait "$sender_pid"
-sender_pid=
 
 container=$(xcrun simctl get_app_container "$simulator_id" org.unisync.ios data)
 cache="$container/Library/Caches/UniSync/clipboard-materialized"
 downloaded=$(find "$cache" -type f -name "$file_name" -print -quit)
 test -n "$downloaded"
 cmp "$original" "$downloaded"
+wait "$sender_pid"
+sender_pid=
 printf 'The simulator downloaded the exact bytes of %s.\n' "$file_name"

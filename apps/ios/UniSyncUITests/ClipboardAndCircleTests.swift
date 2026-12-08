@@ -66,10 +66,12 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(app.buttons["Fit to Screen"].waitForExistence(timeout: 5))
         app.buttons["Fit to Screen"].tap()
         app.buttons["Actual Size"].tap()
-        app.buttons["Done"].firstMatch.tap()
+        app.buttons["imageViewer.done"].tap()
 
+        XCTAssertTrue(app.navigationBars["Image details"].waitForExistence(timeout: 10))
         let extract = app.buttons["Extract Text"].firstMatch
-        XCTAssertTrue(extract.waitForExistence(timeout: 5))
+        for _ in 0..<3 where !extract.isHittable { app.swipeUp() }
+        XCTAssertTrue(extract.isHittable)
         extract.tap()
         XCTAssertTrue(app.staticTexts[sampleText].firstMatch.waitForExistence(timeout: 10))
     }

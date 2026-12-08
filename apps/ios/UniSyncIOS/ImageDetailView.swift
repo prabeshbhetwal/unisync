@@ -12,7 +12,10 @@ struct ImageDetailView: View {
                 .background(Color(uiColor: .systemBackground))
                 .navigationTitle("Image").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                            .accessibilityIdentifier("imageViewer.done")
+                    }
                     ToolbarItemGroup(placement: .bottomBar) {
                         Button("Fit to Screen") { zoom = ZoomRequest(actual: false) }
                         Spacer()

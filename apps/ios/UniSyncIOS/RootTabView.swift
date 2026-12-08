@@ -5,6 +5,7 @@ struct RootTabView: View {
     @AppStorage("onboarding.complete") private var onboardingComplete = false
     @State private var tab = 0
     @State private var incomingPairing: NativeNearbyPairing?
+    @State private var alertMessage: String?
     var body: some View {
         TabView(selection: $tab) {
             ClipboardFeedView().tabItem { Label("Clipboard", systemImage: "doc.on.clipboard") }.tag(0)
@@ -24,7 +25,16 @@ struct RootTabView: View {
         .fullScreenCover(isPresented: Binding(get: { !onboardingComplete }, set: { if !$0 { onboardingComplete = true } })) {
             OnboardingView { pair in onboardingComplete = true; if pair { tab = 2 } }
         }
-        .alert("UniSync", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) { Button("OK") { store.message = nil } } message: { Text(store.message ?? "") }
+        .onChange(of: store.message, initial: true) { _, message in
+            alertMessage = message
+        }
+        .alert("UniSync", isPresented: Binding(
+            get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("OK") { store.message = nil }
+        } message: {
+            Text(alertMessage ?? "")
+        }
         .alert("Pair with \(incomingPairing?.device_name ?? "nearby device")?", isPresented: Binding(
             get: { incomingPairing != nil }, set: { if !$0 { incomingPairing = nil } }
         ), presenting: incomingPairing) { prompt in
