@@ -702,6 +702,7 @@ where
         local_path,
         file,
         start_offset,
+        false,
         cancel_flag,
         &mut on_chunk_sent,
     )
@@ -716,6 +717,7 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     local_path: &Path,
     mut file: File,
     start_offset: u64,
+    resume_ready: bool,
     cancel_flag: &AtomicBool,
     mut on_chunk_sent: F,
 ) -> Result<(), String> {
@@ -731,17 +733,45 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     // The receiver starts its stream idle timer after it sees the opening frame.
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
-    hash_prefix(&mut file, offset, &mut hasher, &mut buf, cancel_flag).await?;
+    hash_prefix(&mut file, offset, &mut hasher, &mut buf, cancel_flag, None).await?;
 
+    let wait_for_resume_ready = resume_ready && offset > 0;
     send.write_wire(&WireMessage::FileTransferStreamOpen {
         transfer_id,
         file_index,
         start_offset: offset,
         expected_remaining_bytes: remaining,
+        wait_for_resume_ready,
     })
     .await
     .map_err(|e| e.to_string())?;
 
+    if wait_for_resume_ready {
+        let mut previous = 0;
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("transfer cancelled".into());
+            }
+            match recv.read_wire().await.map_err(|e| e.to_string())? {
+                Some(WireMessage::FileTransferResumeReady {
+                    transfer_id: id,
+                    file_index: index,
+                    verified_bytes,
+                    ready,
+                }) if id == transfer_id && index == file_index
+                    && verified_bytes > previous && verified_bytes <= offset
+                    && ready == (verified_bytes == offset) =>
+                {
+                    if ready { break; }
+                    previous = verified_bytes;
+                }
+                Some(WireMessage::FileTransferAck { ok: false, error, .. }) => {
+                    return Err(error.unwrap_or_else(|| "receiver rejected the resume prefix".into()));
+                }
+                _ => return Err("invalid file resume progress".into()),
+            }
+        }
+    }
     let mut sent_for_file = offset;
 
     loop {
@@ -791,13 +821,33 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     }
 }
 
+struct ResumeProgress<'a> {
+    send: &'a mut PeerSendStream,
+    transfer_id: Uuid,
+    file_index: u32,
+}
+
+impl ResumeProgress<'_> {
+    async fn report(&mut self, verified_bytes: u64, ready: bool) -> Result<(), String> {
+        self.send.write_wire(&WireMessage::FileTransferResumeReady {
+            transfer_id: self.transfer_id,
+            file_index: self.file_index,
+            verified_bytes,
+            ready,
+        }).await.map_err(|error| error.to_string())
+    }
+}
+
 async fn hash_prefix(
     file: &mut File,
     mut length: u64,
     hash: &mut blake3::Hasher,
     buf: &mut [u8],
     cancel_flag: &AtomicBool,
+    mut progress: Option<ResumeProgress<'_>>,
 ) -> Result<(), String> {
+    let total = length;
+    let mut last_report = tokio::time::Instant::now();
     while length > 0 {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("transfer cancelled".into());
@@ -808,6 +858,15 @@ async fn hash_prefix(
             .map_err(|e| e.to_string())?;
         hash.update(&buf[..n]);
         length -= n as u64;
+        if length > 0 && last_report.elapsed() >= std::time::Duration::from_secs(10) {
+            if let Some(progress) = progress.as_mut() {
+                progress.report(total - length, false).await?;
+                last_report = tokio::time::Instant::now();
+            }
+        }
+    }
+    if let Some(progress) = progress.as_mut() {
+        progress.report(total, true).await?;
     }
     Ok(())
 }
@@ -854,6 +913,7 @@ where
         expected_remaining_bytes,
         unix_mode,
         cancel_flag,
+        false,
         &mut on_chunk_recv,
     )
     .await {
@@ -892,6 +952,7 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
     expected_remaining_bytes: u64,
     unix_mode: Option<u32>,
     cancel_flag: &AtomicBool,
+    wait_for_resume_ready: bool,
     mut on_chunk_recv: F,
 ) -> Result<[u8; 32], String> {
     if cancel_flag.load(Ordering::Acquire) {
@@ -914,7 +975,8 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
         if file.metadata().await.map_err(|e| e.to_string())?.len() != start_offset {
             return Err("resume prefix length changed".into());
         }
-        hash_prefix(&mut file, start_offset, &mut hasher, &mut buf, cancel_flag).await?;
+        let progress = wait_for_resume_ready.then_some(ResumeProgress { send, transfer_id, file_index });
+        hash_prefix(&mut file, start_offset, &mut hasher, &mut buf, cancel_flag, progress).await?;
         file
     } else {
         let mut options = OpenOptions::new();

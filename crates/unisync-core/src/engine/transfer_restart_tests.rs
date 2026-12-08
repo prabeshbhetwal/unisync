@@ -186,6 +186,7 @@ fn restart_resumes_only_authorized_accepted_files() {
             file_index: 1,
             start_offset: 0,
             expected_remaining_bytes: 6,
+            wait_for_resume_ready: false,
         })
         .await
         .unwrap();

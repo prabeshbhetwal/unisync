@@ -1008,6 +1008,7 @@ impl UniSyncEngine {
                     file_index,
                     start_offset,
                     expected_remaining_bytes,
+                    wait_for_resume_ready,
                 } = msg
                 {
                     engine
@@ -1017,6 +1018,7 @@ impl UniSyncEngine {
                             file_index,
                             start_offset,
                             expected_remaining_bytes,
+                            wait_for_resume_ready,
                             send,
                             recv,
                         )
