@@ -1,6 +1,14 @@
 # UniSync iOS
 
-Open Xcode 15 or later on macOS and create an iOS 17+ SwiftUI app target. Add the Swift files in `UniSyncIOS` to the app target. The app target owns `UniSyncApp.swift`; exclude that file from extension targets.
+Open `UniSync.xcodeproj` in Xcode 16 or later. The UniSync scheme targets iOS 17 and later. The release archive already places the matching `UniSyncFFI.xcframework` next to the project. For a source checkout, build the framework with the iOS XCFramework steps in `.github/workflows/release.yml` and place it next to the project before building.
+
+Use the UniSync scheme with an installed iPhone Simulator runtime. The release workflow also links the arm64 device build and runs the simulator test suite against an isolated CLI peer. To run those tests locally, build the matching release-mode `unisync-cli` and run from the repository root.
+
+```sh
+bash apps/ios/test-simulator.sh apps/ios/UniSync.xcodeproj "$PWD/target/release/unisync"
+```
+
+Running on an iPhone requires a development signing team. The current Rust discovery implementation uses multicast, so signed on-device Nearby discovery also requires Apple's multicast networking capability. Address-and-PIN joining is available when a peer is reachable by unicast. See [Apple's local network privacy notes](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
 
 Without the native framework, or in Xcode Previews, the UI uses a temporary in-memory history. With the native framework, the store starts the engine in Application Support and calls its capture, search, status and QR-join C ABI exports. Search loads up to 200 records and filters those locally. Records provide previews, not guaranteed full content; pinning, editing and deletion are disabled in native mode because the iOS C ABI does not export those operations. Status and history refresh on app activation and after capture or pairing; no native event subscription is wired. Native errors are shown and do not silently switch to memory storage. Pasteboard reads are user initiated. Sequential copy writes each selected preview at one-second intervals; another app must paste each separately.
 

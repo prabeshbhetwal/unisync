@@ -1,0 +1,461 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		3D208E828B010524764F3EB0 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E50B4F20990122510C09AB2C /* SystemConfiguration.framework */; };
+		7635B218FB21C3FC5F643436 /* libresolv.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = C06018AE0A7FE8A3E658011C /* libresolv.tbd */; };
+		9288089CE146C3DDF0D2BD4D /* UniSyncFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F4C612277C35AB9D678B9014 /* UniSyncFFI.xcframework */; };
+		BA705CE55400AAE49AB46D47 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 08F94C829509A09C077957B1 /* Network.framework */; };
+		C23F74C7A620CE8525F73230 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = CE921A5A5733DC568EB355A9 /* Security.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		5FEBE1AA905770EAB70F8649 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 7EED672EC82CA010EC810EF7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C030FC6F6E5B7D6F2EE81AFF;
+			remoteInfo = UniSync;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		08F94C829509A09C077957B1 /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		7B6DD42BFBE4C05B1285BCED /* UniSync.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = UniSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8DB2C25D3DB0453514CB7B19 /* UniSyncUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = UniSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C06018AE0A7FE8A3E658011C /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
+		CE921A5A5733DC568EB355A9 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		E50B4F20990122510C09AB2C /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		F4C612277C35AB9D678B9014 /* UniSyncFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = UniSyncFFI.xcframework; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		5C09B4A6C689ECB771890C05 /* UniSyncUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = UniSyncUITests;
+			sourceTree = "<group>";
+		};
+		BB74284F2F6641D9E4B77E6C /* UniSyncIOS */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = UniSyncIOS;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A75D37253EA35BDB8FFE95AC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9288089CE146C3DDF0D2BD4D /* UniSyncFFI.xcframework in Frameworks */,
+				C23F74C7A620CE8525F73230 /* Security.framework in Frameworks */,
+				BA705CE55400AAE49AB46D47 /* Network.framework in Frameworks */,
+				7635B218FB21C3FC5F643436 /* libresolv.tbd in Frameworks */,
+				3D208E828B010524764F3EB0 /* SystemConfiguration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		5D64FEE0E100EAB011D312A2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				7B6DD42BFBE4C05B1285BCED /* UniSync.app */,
+				8DB2C25D3DB0453514CB7B19 /* UniSyncUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		9C80E1B20DDE6A3315B0251B = {
+			isa = PBXGroup;
+			children = (
+				BB74284F2F6641D9E4B77E6C /* UniSyncIOS */,
+				5C09B4A6C689ECB771890C05 /* UniSyncUITests */,
+				ED391496B58C1826E406F130 /* Frameworks */,
+				5D64FEE0E100EAB011D312A2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		ED391496B58C1826E406F130 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				C06018AE0A7FE8A3E658011C /* libresolv.tbd */,
+				08F94C829509A09C077957B1 /* Network.framework */,
+				CE921A5A5733DC568EB355A9 /* Security.framework */,
+				E50B4F20990122510C09AB2C /* SystemConfiguration.framework */,
+				F4C612277C35AB9D678B9014 /* UniSyncFFI.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		0EA803E181938D93FA51C5C8 /* UniSyncUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A33E201D337EBF39B57DB567 /* Build configuration list for PBXNativeTarget "UniSyncUITests" */;
+			buildPhases = (
+				9164520E3FC919DB2A1BAB63 /* Sources */,
+				DCFF19C745ED94BB05676D20 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C42035D4AD76B448F14FF1D9 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				5C09B4A6C689ECB771890C05 /* UniSyncUITests */,
+			);
+			name = UniSyncUITests;
+			packageProductDependencies = (
+			);
+			productName = UniSyncUITests;
+			productReference = 8DB2C25D3DB0453514CB7B19 /* UniSyncUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		C030FC6F6E5B7D6F2EE81AFF /* UniSync */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 09FCABDF7E188182904FC91E /* Build configuration list for PBXNativeTarget "UniSync" */;
+			buildPhases = (
+				84182DA89D8F74E94BF8FF06 /* Sources */,
+				FCC4F1AE9256F1F4B323C4F1 /* Resources */,
+				A75D37253EA35BDB8FFE95AC /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				BB74284F2F6641D9E4B77E6C /* UniSyncIOS */,
+			);
+			name = UniSync;
+			packageProductDependencies = (
+			);
+			productName = UniSync;
+			productReference = 7B6DD42BFBE4C05B1285BCED /* UniSync.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		7EED672EC82CA010EC810EF7 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					0EA803E181938D93FA51C5C8 = {
+						TestTargetID = C030FC6F6E5B7D6F2EE81AFF;
+					};
+				};
+			};
+			buildConfigurationList = C686BEF414B7E277285E79F5 /* Build configuration list for PBXProject "UniSync" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 9C80E1B20DDE6A3315B0251B;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 5D64FEE0E100EAB011D312A2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C030FC6F6E5B7D6F2EE81AFF /* UniSync */,
+				0EA803E181938D93FA51C5C8 /* UniSyncUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		DCFF19C745ED94BB05676D20 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FCC4F1AE9256F1F4B323C4F1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		84182DA89D8F74E94BF8FF06 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9164520E3FC919DB2A1BAB63 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C42035D4AD76B448F14FF1D9 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C030FC6F6E5B7D6F2EE81AFF /* UniSync */;
+			targetProxy = 5FEBE1AA905770EAB70F8649 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		9024F2751D72F46EB4E0D775 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.UITests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = UniSync;
+			};
+			name = Debug;
+		};
+		90AB3F87AA961723D20860E6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = UniSyncInfo.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) UNISYNC_FFI_LINKED";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A161E36213778F008B26D9BC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.UITests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = UniSync;
+			};
+			name = Release;
+		};
+		CEF1A1D43267892074090F7F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.3.1;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		D3EF6A229559436DD55840C3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.3.1;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		E8848565E359242F7326D7A8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = UniSyncInfo.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) UNISYNC_FFI_LINKED";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		09FCABDF7E188182904FC91E /* Build configuration list for PBXNativeTarget "UniSync" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				90AB3F87AA961723D20860E6 /* Debug */,
+				E8848565E359242F7326D7A8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A33E201D337EBF39B57DB567 /* Build configuration list for PBXNativeTarget "UniSyncUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9024F2751D72F46EB4E0D775 /* Debug */,
+				A161E36213778F008B26D9BC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C686BEF414B7E277285E79F5 /* Build configuration list for PBXProject "UniSync" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D3EF6A229559436DD55840C3 /* Debug */,
+				CEF1A1D43267892074090F7F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 7EED672EC82CA010EC810EF7 /* Project object */;
+}

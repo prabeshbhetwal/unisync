@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$1
+cli=$2
+fixture_dir=$(mktemp -d "${TMPDIR:-/tmp}/unisync-ios-qa.XXXXXX")
+data_dir="$fixture_dir/peer"
+derived_data="$fixture_dir/build"
+file_name="UniSync-iOS-file-fixture.md"
+original="$fixture_dir/$file_name"
+printf '# UniSync simulator QA\nThe synced Markdown file must keep these exact bytes.\n' > "$original"
+
+destinations=$(xcodebuild -project "$project" -scheme UniSync -showdestinations)
+simulator_id=$(printf '%s\n' "$destinations" | awk '
+    /Incompatible destinations/ { unavailable = 1 }
+    /platform:iOS Simulator, arch:arm64, id:.*OS:.*name:iPhone/ && !selected && !unavailable {
+        sub(/^.*id:[[:space:]]*/, "")
+        sub(/,.*/, "")
+        print
+        selected = 1
+    }
+')
+if [[ -z "$simulator_id" ]]; then
+    printf 'An arm64 iPhone simulator is required.\n%s\n' "$destinations" >&2
+    exit 1
+fi
+simulator="platform=iOS Simulator,id=$simulator_id"
+xcodebuild -project "$project" -scheme UniSync -destination "$simulator" \
+    -derivedDataPath "$derived_data" -quiet build-for-testing
+
+"$cli" --data-dir "$data_dir" daemon --name "UniSync iOS Test Peer" --port 0 \
+    --no-mdns --no-iroh > "$fixture_dir/daemon.log" 2>&1 &
+peer_pid=$!
+sender_pid=
+stop_fixture() {
+    if [[ -n "$sender_pid" ]]; then
+        kill "$sender_pid" 2>/dev/null || true
+    fi
+    kill "$peer_pid" 2>/dev/null || true
+}
+trap stop_fixture EXIT
+
+for ((attempt = 0; attempt < 30; attempt++)); do
+    if "$cli" --data-dir "$data_dir" status > /dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+"$cli" --data-dir "$data_dir" pair show-pin --ttl 300 > "$fixture_dir/offer.json"
+
+runs=("$derived_data"/Build/Products/*.xctestrun)
+test "${#runs[@]}" -eq 1
+test_run="${runs[0]}"
+python3 - "$test_run" "$fixture_dir/offer.json" "$file_name" <<'PY'
+import json
+import plistlib
+import sys
+from pathlib import Path
+
+run_path, offer_path, file_name = sys.argv[1:]
+run = Path(run_path)
+settings = plistlib.loads(run.read_bytes())
+offer = json.loads(Path(offer_path).read_text())
+environment = settings["UniSyncUITests"].setdefault("EnvironmentVariables", {})
+environment.update(
+    UNISYNC_QA_PEER_ADDR="127.0.0.1:" + offer["quic_addr"].rsplit(":", 1)[1],
+    UNISYNC_QA_PEER_PIN=offer["pin6"],
+    UNISYNC_QA_FILE_NAME=file_name,
+)
+run.write_bytes(plistlib.dumps(settings))
+PY
+
+(
+    for ((attempt = 0; attempt < 150; attempt++)); do
+        if "$cli" --data-dir "$data_dir" status 2>/dev/null | jq -e '.connected_peers | length > 0' > /dev/null; then
+            "$cli" --data-dir "$data_dir" copy --file "$original"
+            exit 0
+        fi
+        sleep 2
+    done
+    printf 'The iOS simulator never connected to the test peer.\n' >&2
+    exit 1
+) &
+sender_pid=$!
+
+xcodebuild test-without-building -xctestrun "$test_run" -destination "$simulator" \
+    -parallel-testing-enabled NO -resultBundlePath ios-test-results.xcresult -quiet
+wait "$sender_pid"
+sender_pid=
+
+container=$(xcrun simctl get_app_container "$simulator_id" org.unisync.ios data)
+cache="$container/Library/Caches/UniSync/clipboard-materialized"
+downloaded=$(find "$cache" -type f -name "$file_name" -print -quit)
+test -n "$downloaded"
+cmp "$original" "$downloaded"
+printf 'The simulator downloaded the exact bytes of %s.\n' "$file_name"

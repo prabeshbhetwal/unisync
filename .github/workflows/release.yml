@@ -233,7 +233,7 @@ jobs:
         run: |
           cargo rustc --release -p unisync-ffi --target aarch64-apple-ios --lib --crate-type staticlib
           cargo rustc --release -p unisync-ffi --target aarch64-apple-ios-sim --lib --crate-type staticlib
-      - name: Package UniSyncFFI.xcframework + SwiftUI Sources
+      - name: Prepare the native iOS project and XCFramework
         run: |
           mkdir -p ios-stage/headers ios-dist
           cat > ios-stage/headers/unisync_ffi.h <<'EOF'
@@ -267,9 +267,30 @@ jobs:
             -library target/aarch64-apple-ios/release/libunisync_ffi.a -headers ios-stage/headers \
             -library target/aarch64-apple-ios-sim/release/libunisync_ffi.a -headers ios-stage/headers \
             -output ios-stage/UniSyncFFI.xcframework
-          cp -R apps/ios/UniSyncIOS ios-stage/UniSyncIOS
-          cp apps/ios/README.md ios-stage/README.md 2>/dev/null || true
-          (cd ios-stage && zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncIOS README.md)
+          cp -R apps/ios/UniSyncIOS apps/ios/UniSyncUITests apps/ios/UniSync.xcodeproj ios-stage/
+          cp apps/ios/UniSyncInfo.plist apps/ios/README.md ios-stage/
+      - name: Link the native app for iOS and iOS Simulator
+        run: |
+          for destination in 'generic/platform=iOS' 'generic/platform=iOS Simulator'; do
+            xcodebuild -project ios-stage/UniSync.xcodeproj -scheme UniSync \
+              -destination "$destination" -derivedDataPath ios-build \
+              ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet build
+          done
+      - name: Run clipboard and pairing tests on iOS Simulator
+        run: |
+          cargo build --locked --release -p unisync-cli
+          bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$(pwd)/target/release/unisync"
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: unisync-ios-ui-test-results
+          path: ios-test-results.xcresult
+          if-no-files-found: ignore
+      - name: Archive the native iOS project and XCFramework
+        run: |
+          cp apps/ios/test-simulator.sh ios-stage/
+          cd ios-stage
+          zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncIOS UniSyncUITests UniSync.xcodeproj UniSyncInfo.plist README.md test-simulator.sh
       - uses: actions/upload-artifact@v4
         with:
           name: unisync-ios-xcframework

@@ -31,6 +31,8 @@ apps/android/local.properties
 # iOS / Xcode
 apps/ios/build/
 apps/ios/DerivedData/
+apps/ios/UniSyncFFI.xcframework/
+apps/ios/**/xcuserdata/
 *.xcarchive
 *.ipa
 
