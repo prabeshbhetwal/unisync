@@ -104,7 +104,11 @@ struct ClipboardFeedView: View {
                 }
             }
             .sheet(item: $shareItem) { ClipboardShareView(item: $0) }
-            .sheet(item: $detail) { PasteDetailSheet(item: $0).presentationDetents([.medium, .large]).presentationDragIndicator(.visible) }
+            .sheet(item: $detail) { item in
+                PasteDetailSheet(item: item)
+                    .presentationDetents(item.type == .file || item.type == .image ? [.large] : [.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
         }
     }
 

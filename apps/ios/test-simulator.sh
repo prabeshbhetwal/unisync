@@ -91,7 +91,27 @@ sender_pid=$!
 xcodebuild test-without-building -xctestrun "$test_run" -destination "$simulator" \
     -parallel-testing-enabled NO -resultBundlePath "$results" -quiet
 
-container=$(xcrun simctl get_app_container "$simulator_id" org.unisync.ios data)
+if ! container=$(xcrun simctl get_app_container "$simulator_id" org.unisync.ios data 2>/dev/null); then
+    # Xcode can shut down a simulator it booted before the test command returns.
+    container=$(xcrun simctl list devices --json | python3 -c '
+import json
+import plistlib
+import sys
+from pathlib import Path
+
+for devices in json.load(sys.stdin)["devices"].values():
+    for device in devices:
+        if device["udid"] != sys.argv[1]:
+            continue
+        applications = Path(device["dataPath"]) / "Containers/Data/Application"
+        for metadata in applications.glob("*/.com.apple.mobile_container_manager.metadata.plist"):
+            with metadata.open("rb") as stream:
+                if plistlib.load(stream).get("MCMMetadataIdentifier") == "org.unisync.ios":
+                    print(metadata.parent)
+                    raise SystemExit(0)
+raise SystemExit("UniSync simulator data container was not found.")
+' "$simulator_id")
+fi
 cache="$container/Library/Caches/UniSync/clipboard-materialized"
 downloaded=$(find "$cache" -type f -name "$file_name" -print -quit)
 test -n "$downloaded"

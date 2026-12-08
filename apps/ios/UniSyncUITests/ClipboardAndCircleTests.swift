@@ -154,6 +154,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(file.waitForExistence(timeout: 25))
         XCTAssertEqual(matchingFiles.count, 1)
         file.tap()
+        XCTAssertTrue(app.navigationBars["File details"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Open"].firstMatch.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Save to Files"].firstMatch.exists)
         let download = app.buttons["Download"].firstMatch
