@@ -463,6 +463,8 @@ export default function App() {
   const peerCount = status.peers.filter(peer => !peer.is_self).length;
   const historyTitle = history.pinned ? "Pinned" : history.kind ? kinds[history.kind].name : "Clipboard history";
   const hasHistoryFilter = Boolean(history.query || history.tag);
+  const clipCount = history.items.length + (history.hasMore ? "+" : "") +
+    (history.items.length === 1 && !history.hasMore ? " clip" : " clips");
   const nav = [
     { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.kind, click: () => { showView("history"); history.filters({ pinned: false, kind: null, tag: "", query: "" }); } },
     { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, tag: "", query: "" }); } },
@@ -533,7 +535,7 @@ export default function App() {
         <section className="history-feed" aria-label="Clipboard history">
           <div className="feed-heading">
             <div className="feed-title"><h1>{historyTitle}</h1>
-              <span className="caption muted">{history.items.length}{history.hasMore ? "+" : ""} clips</span></div>
+              <span className="caption muted">{clipCount}</span></div>
             <div className="row">
               {undo && <button className="button ghost removal-chip" onClick={history.undo} title="Undo removal"><Clock3 size={14} />Recently removed · {countdown}</button>}
               {activeItem && <button className="icon-button" aria-label="Toggle clip details" title="Toggle clip details (Space)" aria-pressed={inspector}

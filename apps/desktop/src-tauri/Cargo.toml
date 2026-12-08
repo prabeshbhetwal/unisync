@@ -35,7 +35,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 unisync-platform-windows = { path = "../../../crates/unisync-platform-windows" }
-windows = { version = "0.62", features = ["Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unisync-platform-macos = { path = "../../../crates/unisync-platform-macos" }

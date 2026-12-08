@@ -28,8 +28,8 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
-mod manual_capture;
 mod file_actions;
+mod manual_capture;
 
 #[cfg(windows)]
 use unisync_platform_windows::{
@@ -798,10 +798,20 @@ fn open_in_os(path: &Path, reveal_parent: bool) -> Result<(), String> {
 
             let target: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             let result = unsafe {
-                ShellExecuteW(None, w!("open"), PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL)
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(target.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
             };
             if result.0 as isize <= 32 {
-                return Err(format!("Windows couldn’t open this item (ShellExecute error {})", result.0 as isize));
+                return Err(format!(
+                    "Windows couldn’t open this item (ShellExecute error {})",
+                    result.0 as isize
+                ));
             }
         }
         Ok(())
@@ -812,8 +822,17 @@ fn open_in_os(path: &Path, reveal_parent: bool) -> Result<(), String> {
         if reveal_parent {
             cmd.arg("-R");
         }
-        cmd.arg(path).spawn().map_err(|e| e.to_string())?;
-        Ok(())
+        let output = cmd.arg(path).output().map_err(|e| e.to_string())?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let error = String::from_utf8_lossy(&output.stderr);
+            Err(if error.trim().is_empty() {
+                format!("macOS couldn’t open this item ({})", output.status)
+            } else {
+                error.trim().to_owned()
+            })
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -1467,9 +1486,9 @@ async fn run_ocr(
             mac_vision_ocr(&bytes)
         }
     })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     if !text.is_empty() {
         let _ = state.engine.set_ocr_text(id, text.clone()).await;
     }
