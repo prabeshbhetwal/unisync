@@ -33,6 +33,24 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    func testEncryptionHelpAndWorkspaceControlsAreReachable() {
+        let app = launchApp()
+        let help = app.buttons["app.encryptionHelp"].firstMatch
+        XCTAssertTrue(help.waitForExistence(timeout: 10))
+        help.tap()
+        XCTAssertTrue(app.staticTexts["End-to-end encryption"].waitForExistence(timeout: 5))
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Clipboard"].waitForExistence(timeout: 5))
+
+        app.tabBars.buttons["Circle"].tap()
+        XCTAssertTrue(app.staticTexts["Nearby on this network"].firstMatch.waitForExistence(timeout: 5))
+        app.tabBars.buttons["Send"].tap()
+        XCTAssertTrue(app.buttons["send.chooseFiles"].firstMatch.waitForExistence(timeout: 5))
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(app.staticTexts["Appearance"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testImagePasteOpensViewerAndExtractsText() {
         let sampleText = "BLUE OCEAN"
         let format = UIGraphicsImageRendererFormat()
@@ -130,6 +148,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         if dismiss.waitForExistence(timeout: 10) { dismiss.tap() }
 
         app.tabBars.buttons["Clipboard"].tap()
+        XCTAssertTrue(app.navigationBars["Clipboard"].waitForExistence(timeout: 5))
         let matchingFiles = app.staticTexts.matching(identifier: name)
         let file = matchingFiles.firstMatch
         XCTAssertTrue(file.waitForExistence(timeout: 25))

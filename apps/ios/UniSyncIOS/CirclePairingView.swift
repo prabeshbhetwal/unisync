@@ -72,7 +72,10 @@ struct CirclePairingView: View {
 }
 
 private struct JoinCircleView: View {
+    private enum Field { case link, pin, address }
+
     @EnvironmentObject private var store: UniSyncStore
+    @FocusState private var field: Field?
     @State private var useLink = false
     @State private var link = ""
     @State private var pin = ""
@@ -90,15 +93,22 @@ private struct JoinCircleView: View {
                 Section("Pairing link") {
                     TextField("unisync://…", text: $link, axis: .vertical)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Join with Link") { store.pairWithQr(trimmedLink) }.disabled(trimmedLink.isEmpty || store.joiningPairing)
+                        .focused($field, equals: .link)
+                    Button("Join with Link") {
+                        field = nil
+                        store.pairWithQr(trimmedLink)
+                    }.disabled(trimmedLink.isEmpty || store.joiningPairing)
                 }
             } else {
                 Section {
                     TextField("6-digit PIN", text: $pin).keyboardType(.numberPad).textContentType(.oneTimeCode)
+                        .focused($field, equals: .pin)
                         .onChange(of: pin) { _, value in pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6)) }
                     TextField("Host:port or device ID", text: $address, axis: .vertical)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .focused($field, equals: .address)
                     Button(store.joiningPairing ? "Joining…" : "Join with PIN") {
+                        field = nil
                         store.joinPairing(pin: pin, address: trimmedAddress)
                     }.disabled(pin.count != 6 || trimmedAddress.isEmpty || store.joiningPairing)
                 } footer: { Text("Use the PIN and connection address shown on the inviting device.") }

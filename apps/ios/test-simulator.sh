@@ -7,7 +7,7 @@ fixture_dir=$(mktemp -d "${TMPDIR:-/tmp}/unisync-ios-qa.XXXXXX")
 data_dir="$fixture_dir/peer"
 derived_data="$fixture_dir/build"
 results="${UNISYNC_QA_RESULT_PATH:-$fixture_dir/ios-test-results.xcresult}"
-file_name="UniSync-iOS-file-fixture.md"
+file_name="UniSync-iOS-file-fixture-${fixture_dir##*.}.md"
 original="$fixture_dir/$file_name"
 printf '# UniSync simulator QA\nThe synced Markdown file must keep these exact bytes.\n' > "$original"
 
