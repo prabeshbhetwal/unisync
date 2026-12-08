@@ -12,8 +12,8 @@ android {
         applicationId = "org.unisync.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -52,6 +52,10 @@ android {
         jvmTarget = "17"
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     buildFeatures {
         compose = true
     }
@@ -79,7 +83,6 @@ dependencies {
     // Pure-Java QR encoder for the Circle "Add device" QR card (no camera / no Play Services)
     implementation("com.google.zxing:core:3.5.3")
 
-    // Opt-in Shizuku API for silent background Android-to-Desktop clipboard capture
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

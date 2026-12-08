@@ -155,6 +155,11 @@ pub enum EngineEvent {
     FileTransferUpdated(TransferSnapshot),
 }
 
+/// Default rotating lifetime for an active 6-digit pairing PIN (seconds).
+pub const DEFAULT_PIN_PAIRING_TTL_SECS: u64 = 30;
+/// Default lifetime for an explicit QR pairing offer (seconds).
+pub const DEFAULT_QR_PAIRING_TTL_SECS: u64 = 180;
+
 /// Active pairing offer displayed on screen while waiting for a new device to join.
 #[derive(Debug, Clone)]
 pub struct ActivePairingOffer {
@@ -235,6 +240,121 @@ struct ActivePeerLink {
     iroh: Option<iroh::endpoint::Connection>,
 }
 
+const REMOTE_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const APPLE_UNIVERSAL_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCAL_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_TRACKED_STAGED_PATHS: usize = 2048;
+
+struct MaterializedClipboardRecord {
+    origin_device_id: DeviceId,
+    primary_type: PasteType,
+    content_hash: [u8; 32],
+    file_signature: Option<crate::storage::FileManifestSignature>,
+    plain_text_hash: Option<[u8; 32]>,
+    materialized_at: Instant,
+}
+
+#[derive(Default)]
+struct MaterializedClipboardGuard {
+    staging_roots: Vec<PathBuf>,
+    staged_paths: HashSet<PathBuf>,
+    last_materialized: Option<MaterializedClipboardRecord>,
+}
+
+impl MaterializedClipboardGuard {
+    fn register_staging_root(&mut self, root: &Path) {
+        let norm = crate::storage::normalize_path_key(root);
+        if !self.staging_roots.contains(&norm) {
+            self.staging_roots.push(norm);
+        }
+    }
+
+    fn note_staged_path(&mut self, path: &Path) {
+        if self.staged_paths.len() >= MAX_TRACKED_STAGED_PATHS {
+            self.staged_paths.clear();
+        }
+        self.staged_paths
+            .insert(crate::storage::normalize_path_key(path));
+    }
+
+    fn is_staged_path(&self, normalized: &Path) -> bool {
+        if self.staged_paths.contains(normalized) {
+            return true;
+        }
+        self.staging_roots
+            .iter()
+            .any(|root| normalized.starts_with(root))
+    }
+
+    fn note_materialized(&mut self, record: &PasteRecord, plain_text_only: bool) {
+        let plain_text_hash = if plain_text_only || !record.primary_type.is_media_or_file() {
+            record
+                .plain_text_preview()
+                .filter(|s| !s.is_empty())
+                .map(|s| *blake3::hash(s.as_bytes()).as_bytes())
+        } else {
+            None
+        };
+        let file_signature = if !plain_text_only && record.primary_type == PasteType::File {
+            crate::storage::file_manifest_signature(record)
+        } else {
+            None
+        };
+        self.last_materialized = Some(MaterializedClipboardRecord {
+            origin_device_id: record.origin_device_id,
+            primary_type: record.primary_type,
+            content_hash: record.content_hash,
+            file_signature,
+            plain_text_hash,
+            materialized_at: Instant::now(),
+        });
+    }
+
+    fn matches_recent_materialization(
+        &self,
+        local_device: DeviceId,
+        rec: &PasteRecord,
+        decision: &CaptureDecision,
+    ) -> bool {
+        let Some(last) = self.last_materialized.as_ref() else {
+            return false;
+        };
+        let window = if last.origin_device_id != local_device {
+            if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
+                APPLE_UNIVERSAL_ECHO_WINDOW
+            } else {
+                REMOTE_MATERIALIZED_ECHO_WINDOW
+            }
+        } else {
+            LOCAL_MATERIALIZED_ECHO_WINDOW
+        };
+        if last.materialized_at.elapsed() > window {
+            return false;
+        }
+        if rec.primary_type == PasteType::File {
+            return last.primary_type == PasteType::File
+                && last.content_hash == rec.content_hash
+                && last.file_signature == crate::storage::file_manifest_signature(rec);
+        }
+        if rec.primary_type == PasteType::Image {
+            return last.primary_type == PasteType::Image && last.content_hash == rec.content_hash;
+        }
+        if last.primary_type == rec.primary_type && last.content_hash == rec.content_hash {
+            return true;
+        }
+        if let Some(expected_plain) = last.plain_text_hash {
+            if let Some(plain) = rec.plain_text_preview() {
+                return *blake3::hash(plain.as_bytes()).as_bytes() == expected_plain;
+            }
+        }
+        false
+    }
+
+    fn clear_materialized(&mut self) {
+        self.last_materialized = None;
+    }
+}
+
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
     config: RwLock<EngineConfig>,
@@ -259,6 +379,7 @@ pub struct UniSyncEngine {
     replica_wake: Notify,
     legacy_replica_peers: Mutex<HashSet<DeviceId>>,
     transfers: Arc<FileTransferStore>,
+    materialized_clipboard: Mutex<MaterializedClipboardGuard>,
     events: broadcast::Sender<EngineEvent>,
     shutdown_tx: broadcast::Sender<()>,
 }
@@ -354,6 +475,9 @@ impl UniSyncEngine {
             journal,
         )?);
 
+        let mut materialized_guard = MaterializedClipboardGuard::default();
+        materialized_guard.register_staging_root(&config.data_dir.join("staging"));
+
         let engine = Arc::new(Self {
             config: RwLock::new(config.clone()),
             identity,
@@ -377,6 +501,7 @@ impl UniSyncEngine {
             replica_wake: Notify::new(),
             legacy_replica_peers: Mutex::new(HashSet::new()),
             transfers,
+            materialized_clipboard: Mutex::new(materialized_guard),
             events,
             shutdown_tx,
         });
@@ -626,12 +751,16 @@ impl UniSyncEngine {
         mode: PairingMode,
         ttl_secs: u64,
     ) -> Result<ActivePairingOffer, EngineError> {
-        self.pairing_guard
-            .lock()
-            .expect("guard lock")
-            .issue_new_credential()?;
+        let now = now_unix_ms();
+        {
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            let mut guard = self.pairing_guard.lock().expect("guard lock");
+            table.prune_with_guard(now, &mut guard);
+            table.record_uncommitted_attempts(&mut guard);
+            guard.issue_new_credential()?;
+        }
 
-        let expires_at_ms = now_unix_ms() + ttl_secs * 1000;
+        let expires_at_ms = now.saturating_add(ttl_secs.saturating_mul(1000));
         let (secret_bytes, pin6, qr_uri) = match mode {
             PairingMode::Pin6 => {
                 let pin = generate_pin6();
@@ -666,6 +795,17 @@ impl UniSyncEngine {
             qr_uri,
             expires_at_ms,
         })
+    }
+
+    /// Disarms the currently armed pairing credential (optionally only if it matches `mode`)
+    /// so no new pairing intents are accepted while the PIN/QR view is inactive.
+    /// Already-started SPAKE2 handshakes in `pairing_sessions` and active nearby-pairing
+    /// approvals remain intact so outstanding handshakes can finish cleanly.
+    pub fn cancel_pairing_acceptor(&self, mode: Option<PairingMode>) {
+        let mut pending = self.pending_pairing.lock().expect("pairing lock");
+        if mode.is_none() || pending.as_ref().is_some_and(|p| Some(p.mode) == mode) {
+            *pending = None;
+        }
     }
 
     pub fn reset_pairing_lockout(&self) {
@@ -1185,6 +1325,50 @@ impl UniSyncEngine {
         self.commit_and_broadcast_local(rec, &[], decision).await
     }
 
+    /// Registers a directory used to stage materialized remote clipboard files so paths inside
+    /// it are never recaptured as new local clipboard items.
+    pub fn register_staging_root(&self, root: &Path) {
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .register_staging_root(root);
+    }
+
+    /// Records a specific file or directory path materialized from a remote clipboard item so
+    /// re-reading that staged path never recaptures it as a new local paste.
+    pub fn note_staged_remote_path(&self, path: &Path) {
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .note_staged_path(path);
+    }
+
+    /// Records that `record` was materialized onto the local OS clipboard (from a remote arrival
+    /// or explicit history paste) so immediate recaptures lacking an origin marker are suppressed.
+    pub fn note_clipboard_materialized(&self, record: &PasteRecord, plain_text_only: bool) {
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .note_materialized(record, plain_text_only);
+    }
+
+    /// Returns true when `path` points to a staged remote clipboard file/directory materialized
+    /// by UniSync (either under a registered staging root or persisted in `component_sources`).
+    pub fn is_materialized_staged_path(&self, path: &Path) -> bool {
+        let normalized = crate::storage::normalize_path_key(path);
+        if self
+            .materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .is_staged_path(&normalized)
+        {
+            return true;
+        }
+        self.storage
+            .is_remote_component_source(self.device_id(), path)
+            .unwrap_or(false)
+    }
+
     /// Captures local files (referencing files > 32 MiB in place without duplicating bytes on disk!),
     /// broadcasting only the lightweight metadata + BLAKE3 manifest so remote peers pull bytes lazily on paste.
     pub async fn capture_local_files(
@@ -1200,6 +1384,28 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let mut unique_paths = Vec::with_capacity(paths.len());
+        let mut seen_paths = HashSet::new();
+        for path in paths {
+            if !path.exists() {
+                continue;
+            }
+            let key = crate::storage::normalize_path_key(&path);
+            if seen_paths.insert(key) {
+                unique_paths.push(path);
+            }
+        }
+        if unique_paths.is_empty() {
+            return Ok(None);
+        }
+        if unique_paths
+            .iter()
+            .all(|path| self.is_materialized_staged_path(path))
+        {
+            debug!("ignored recapture of materialized staged remote file path(s)");
+            return Ok(None);
+        }
+
         let mut manifest = Vec::new();
         let mut local_refs = Vec::new();
         let mut total_size = 0u64;
@@ -1207,10 +1413,7 @@ impl UniSyncEngine {
         let mut single_name = None;
 
         let mut flat_files: Vec<(String, PathBuf, bool)> = Vec::new();
-        for (idx, path) in paths.iter().enumerate() {
-            if !path.exists() {
-                continue;
-            }
+        for (idx, path) in unique_paths.iter().enumerate() {
             let root_name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -1334,6 +1537,19 @@ impl UniSyncEngine {
         local_refs: &[(usize, PathBuf)],
         decision: CaptureDecision,
     ) -> Result<Option<PasteRecord>, EngineError> {
+        if self
+            .materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .matches_recent_materialization(self.device_id(), &rec, &decision)
+        {
+            debug!(
+                primary_type = ?rec.primary_type,
+                "suppressed recapture of recently materialized clipboard item"
+            );
+            return Ok(None);
+        }
+
         let scope = match decision {
             CaptureDecision::CaptureAll => SharingScope::Circle,
             CaptureDecision::CaptureSkippingApplePeers => SharingScope::NonApple,
@@ -1344,10 +1560,18 @@ impl UniSyncEngine {
         let outcome = self.storage.insert_paste_with_offers(&rec, local_refs, true, scope, &peers, browser_relay_key.as_deref())?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
-            InsertOutcome::SuppressedDuplicateImage | InsertOutcome::IgnoredOlderThanExisting => {
+            InsertOutcome::SuppressedDuplicateImage
+            | InsertOutcome::SuppressedDuplicateFile
+            | InsertOutcome::SuppressedRemoteEcho
+            | InsertOutcome::IgnoredOlderThanExisting => {
                 return Ok(None);
             }
         };
+
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .clear_materialized();
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
 
@@ -1615,6 +1839,7 @@ impl UniSyncEngine {
             .and_then(|r| r.blob_ref.as_ref())
             .ok_or_else(|| EngineError::State("missing file representation".into()))?;
         std::fs::create_dir_all(root)?;
+        self.register_staging_root(root);
         let stage = root.join(Uuid::new_v4().to_string());
         std::fs::create_dir(&stage)?;
         let result = async {
@@ -1661,6 +1886,14 @@ impl UniSyncEngine {
                 }
             }
             self.storage.remember_components(record.id, &files)?;
+            if record.origin_device_id != self.device_id() {
+                for (_, path) in &files {
+                    self.note_staged_remote_path(path);
+                }
+                for top in &roots {
+                    self.note_staged_remote_path(top);
+                }
+            }
             Ok(roots)
         }
         .await;
@@ -2812,37 +3045,34 @@ impl UniSyncEngine {
         let offer_res: Result<PairingOffer, String> = {
             let now = now_unix_ms();
             let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            let pending = self
+                .pending_pairing
+                .lock()
+                .expect("pairing lock")
+                .as_ref()
+                .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
+            let mut guard = self.pairing_guard.lock().expect("guard lock");
+            table.prune_with_guard(now, &mut guard);
             match table.lookup_intent(now, &intent) {
                 Some(replayed) => replayed.map_err(|e| e.to_string()),
-                None => {
-                    let pending = self
-                        .pending_pairing
-                        .lock()
-                        .expect("pairing lock")
-                        .as_ref()
-                        .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
-                    match pending {
-                        None => Err("pairing not active on acceptor".to_string()),
-                        Some((_, _, expires_at_ms)) if now > expires_at_ms => {
-                            Err("pairing code expired".to_string())
-                        }
-                        Some((mode, secret, expires_at_ms)) => {
-                            let mut guard = self.pairing_guard.lock().expect("guard lock");
-                            table
-                                .handle_intent(
-                                    now,
-                                    &self.identity,
-                                    self.local_profile(),
-                                    mode,
-                                    &secret,
-                                    expires_at_ms,
-                                    &mut guard,
-                                    &intent,
-                                )
-                                .map_err(|e| e.to_string())
-                        }
+                None => match pending {
+                    None => Err("pairing not active on acceptor".to_string()),
+                    Some((_, _, expires_at_ms)) if now > expires_at_ms => {
+                        Err("pairing code expired".to_string())
                     }
-                }
+                    Some((mode, secret, expires_at_ms)) => table
+                        .handle_intent(
+                            now,
+                            &self.identity,
+                            self.local_profile(),
+                            mode,
+                            &secret,
+                            expires_at_ms,
+                            &mut guard,
+                            &intent,
+                        )
+                        .map_err(|e| e.to_string()),
+                },
             }
         };
         let offer = match offer_res {
@@ -2868,6 +3098,7 @@ impl UniSyncEngine {
         let outcome = {
             let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut pguard = self.pairing_guard.lock().expect("guard lock");
+            table.prune_with_guard(now_unix_ms(), &mut pguard);
             let mut circle_guard = self.circle.write().expect("circle lock");
             let res = table.handle_proof(&proof, &mut pguard, |identity, profile| {
                 let current = circle_guard
@@ -4184,8 +4415,418 @@ mod transfer_recovery_tests {
             .await
             .is_err());
     }
+
+    #[tokio::test]
+    async fn parallel_monitor_and_manual_file_capture_deduplicate_without_duplicate_transport() {
+        let win_dir = tempdir().unwrap();
+        let mac_dir = tempdir().unwrap();
+        let win = UniSyncEngine::start(config(win_dir.path(), "WinPC"))
+            .await
+            .unwrap();
+        let mac = UniSyncEngine::start(config(mac_dir.path(), "MacBook"))
+            .await
+            .unwrap();
+        let mut mac_events = mac.subscribe();
+        pair(&win, &mac).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while win.connected_peers().await.is_empty() || mac.connected_peers().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("win and mac should establish live peer links");
+
+        let readme = win_dir.path().join("README.md");
+        std::fs::write(&readme, b"# UniSync Synthetic README\n").unwrap();
+
+        let explorer_probe = ClipboardProbe {
+            platform: Some(PlatformKind::Windows),
+            source_app_id: Some("explorer".into()),
+            source_app_name: Some("explorer".into()),
+            ..Default::default()
+        };
+        let manual_probe = ClipboardProbe {
+            platform: Some(PlatformKind::Windows),
+            source_app_id: None,
+            source_app_name: None,
+            ..Default::default()
+        };
+
+        // Simulate concurrent monitor + manual capture + duplicate path list
+        let (r1, r2, r3) = tokio::join!(
+            win.capture_local_files(vec![readme.clone(), readme.clone()], &explorer_probe),
+            win.capture_local_files(vec![readme.clone()], &manual_probe),
+            win.capture_local_files(vec![readme.clone()], &explorer_probe),
+        );
+        let captured: Vec<_> = [r1.unwrap(), r2.unwrap(), r3.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            captured.len(),
+            1,
+            "parallel monitor/manual captures must commit exactly once"
+        );
+        let first_id = captured[0].id;
+
+        // Follow-up Explorer OLE flush burst 50ms later must also be suppressed
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(win
+            .capture_local_files(vec![readme.clone()], &explorer_probe)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(win.storage.all_visible_items().unwrap().len(), 1);
+
+        // Peer receives exactly ONE live RemotePasteReceived for README.md
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match mac_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) if rec.id == first_id => return rec,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("mac should receive README.md live once");
+        assert_eq!(received.primary_type, PasteType::File);
+
+        let second_live = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+            loop {
+                match mac_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) => return rec,
+                    _ => continue,
+                }
+            }
+        })
+        .await;
+        assert!(
+            second_live.is_err(),
+            "peer must not receive a duplicate live file arrival"
+        );
+        assert_eq!(mac.storage.all_visible_items().unwrap().len(), 1);
+
+        win.shutdown();
+        mac.shutdown();
+    }
+
+    #[tokio::test]
+    async fn recapture_of_materialized_remote_file_is_suppressed_while_intentional_recopy_works() {
+        let mac_dir = tempdir().unwrap();
+        let win_dir = tempdir().unwrap();
+        let mac = UniSyncEngine::start(config(mac_dir.path(), "MacBook"))
+            .await
+            .unwrap();
+        let win = UniSyncEngine::start(config(win_dir.path(), "WinPC"))
+            .await
+            .unwrap();
+        let mut mac_events = mac.subscribe();
+        let mut win_events = win.subscribe();
+        pair(&mac, &win).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mac.connected_peers().await.is_empty() || win.connected_peers().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("mac and win should establish live peer links");
+
+        let mac_readme = mac_dir.path().join("README.md");
+        let payload = b"# Synthetic cross-device README\n";
+        std::fs::write(&mac_readme, payload).unwrap();
+
+        let original = mac
+            .capture_local_files(
+                vec![mac_readme.clone()],
+                &ClipboardProbe {
+                    platform: Some(PlatformKind::MacOs),
+                    source_app_name: Some("Finder".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("mac captures README.md");
+
+        let remote_on_win = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match win_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) if rec.id == original.id => {
+                        return rec;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("win receives README.md live");
+
+        // Materialize remote file into Windows staging directory
+        let staged_root = win_dir.path().join("staging").join(remote_on_win.id.to_string());
+        let staged_paths = win
+            .stage_file_bundle(&remote_on_win, &staged_root)
+            .await
+            .expect("stage remote README.md");
+        assert_eq!(staged_paths.len(), 1);
+
+        // 1. Recapture of staged file path (even without UniSyncOrigin marker!) MUST be suppressed
+        let no_marker_probe = ClipboardProbe {
+            platform: Some(PlatformKind::Windows),
+            source_app_name: Some("explorer".into()),
+            ..Default::default()
+        };
+        assert!(win
+            .capture_local_files(staged_paths.clone(), &no_marker_probe)
+            .await
+            .unwrap()
+            .is_none());
+
+        // 2. Immediate recapture of identical materialized content without origin marker MUST be suppressed
+        let pasted_copy_dir = win_dir.path().join("desktop-paste");
+        std::fs::create_dir_all(&pasted_copy_dir).unwrap();
+        let desktop_readme = pasted_copy_dir.join("README.md");
+        std::fs::write(&desktop_readme, payload).unwrap();
+        assert!(win
+            .capture_local_files(vec![desktop_readme.clone()], &no_marker_probe)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(win.storage.all_visible_items().unwrap().len(), 1);
+
+        // Confirm Mac received NO echo back
+        let echo_on_mac = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            loop {
+                match mac_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) => return rec,
+                    _ => continue,
+                }
+            }
+        })
+        .await;
+        assert!(echo_on_mac.is_err(), "remote recapture must never echo back to origin");
+
+        // 3. After an intervening local copy on Windows:
+        //    - Recapturing the staged cache path STILL stays suppressed forever
+        //    - Intentionally copying the user's pasted Desktop/README.md succeeds and syncs
+        win.capture_local_text("intervening note".into(), None, None, &no_marker_probe)
+            .await
+            .unwrap()
+            .expect("intervening text captured");
+        assert!(
+            win.capture_local_files(staged_paths.clone(), &no_marker_probe)
+                .await
+                .unwrap()
+                .is_none(),
+            "staged remote cache paths must never be recaptured even after intervening copies"
+        );
+        let intentional = win
+            .capture_local_files(vec![desktop_readme], &no_marker_probe)
+            .await
+            .unwrap()
+            .expect("intentional recopy of local pasted README.md after intervening copy should succeed");
+        assert_ne!(intentional.id, original.id);
+
+        // 4. On Mac, after an intervening capture, intentionally recopying README.md promotes the
+        //    original single record instead of duplicating it and delivers a live update to Windows.
+        mac.capture_local_text(
+            "mac intervening".into(),
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .expect("mac intervening text");
+        let promoted_mac = mac
+            .capture_local_files(vec![mac_readme], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("intentional recopy on Mac should promote");
+        assert_eq!(promoted_mac.id, original.id);
+        let live_promoted_on_win = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match win_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec))
+                        if rec.id == original.id && rec.updated_hlc == promoted_mac.updated_hlc =>
+                    {
+                        return rec;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("Windows should receive live update for Mac's intentional file recopy");
+        assert_eq!(live_promoted_on_win.id, original.id);
+
+        win.shutdown();
+        mac.shutdown();
+    }
 }
 
 #[cfg(test)]
 #[path = "engine/transfer_restart_tests.rs"]
 mod transfer_restart_tests;
+
+#[cfg(test)]
+mod pairing_rotation_tests {
+    use super::transfer_recovery_tests::config;
+    use super::*;
+    use crate::pairing::{PairingInitiatorSession, MAX_PAIRING_FAILURES};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn default_ttls_and_qr_flow_are_preserved() {
+        assert_eq!(DEFAULT_PIN_PAIRING_TTL_SECS, 30);
+        assert_eq!(DEFAULT_QR_PAIRING_TTL_SECS, 180);
+
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let host = UniSyncEngine::start(config(a_dir.path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(b_dir.path(), "PeerBeta"))
+            .await
+            .unwrap();
+
+        let before = now_unix_ms();
+        let qr_offer = host
+            .start_pairing_acceptor(PairingMode::QrSecret, DEFAULT_QR_PAIRING_TTL_SECS)
+            .unwrap();
+        let qr_uri = qr_offer.qr_uri.expect("qr uri");
+        assert!(qr_offer.pin6.is_none());
+        assert!(qr_offer.expires_at_ms >= before + 175_000);
+
+        // Cancelling Pin6 must not disarm an active QR offer.
+        host.cancel_pairing_acceptor(Some(PairingMode::Pin6));
+        let joined = joiner.pair_with_qr_uri(&qr_uri).await.unwrap();
+        assert_eq!(joined.device_name, "DeskAlpha");
+        assert_eq!(host.active_members().len(), 2);
+        assert_eq!(joiner.active_members().len(), 2);
+
+        host.shutdown();
+        joiner.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancel_and_pin_rotation_preserve_outstanding_handshakes_and_disarm_new_intents() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let c_dir = tempdir().unwrap();
+        let host = UniSyncEngine::start(config(a_dir.path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(b_dir.path(), "PeerBeta"))
+            .await
+            .unwrap();
+        let bystander = UniSyncEngine::start(config(c_dir.path(), "GuestGamma"))
+            .await
+            .unwrap();
+
+        // 1. Arm a 30s PIN and start a real QUIC SPAKE2 handshake up to Offer.
+        let offer1 = host
+            .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+            .unwrap();
+        let pin1 = offer1.pin6.clone().unwrap();
+
+        let conn = joiner
+            .quic
+            .connect_for_pairing(host.local_quic_addr())
+            .await
+            .unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        let mut send = PeerSendStream::Quic(send);
+        let mut recv = PeerRecvStream::Quic(recv);
+
+        let mut session = PairingInitiatorSession::start(
+            joiner.identity.clone(),
+            joiner.local_profile(),
+            PairingMode::Pin6,
+            pin1.as_bytes(),
+        );
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Intent(
+            session.intent().clone(),
+        )))
+        .await
+        .unwrap();
+        let wire_offer = match recv.read_wire().await.unwrap() {
+            Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
+            other => panic!("expected pairing offer, got {other:?}"),
+        };
+        let proof = session.handle_offer(&wire_offer).unwrap();
+
+        // 2. Rotate to PIN #2 and then disarm PIN #2 while joiner's handshake is in flight.
+        let offer2 = host
+            .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+            .unwrap();
+        let pin2 = offer2.pin6.unwrap();
+        host.cancel_pairing_acceptor(Some(PairingMode::Pin6));
+
+        // A brand-new device cannot use the disarmed PIN #2.
+        let rejected = bystander.pair_with_pin(host.local_quic_addr(), &pin2).await;
+        assert!(rejected.is_err());
+
+        // 3. The already-started handshake for PIN #1 still completes Proof -> Commit cleanly!
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Proof(proof)))
+            .await
+            .unwrap();
+        let commit = match recv.read_wire().await.unwrap() {
+            Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
+            other => panic!("expected pairing commit, got {other:?}"),
+        };
+        send.finish().await;
+        let (circle, peer) = session.handle_commit(&commit).unwrap();
+        assert_eq!(peer.device_name, "DeskAlpha");
+        assert_eq!(circle.active_members().len(), 2);
+        assert_eq!(host.active_members().len(), 2);
+
+        // And host's pending_pairing stays disarmed after commit.
+        assert!(host.pending_pairing.lock().expect("pairing lock").is_none());
+
+        host.shutdown();
+        joiner.shutdown();
+        bystander.shutdown();
+    }
+
+    #[tokio::test]
+    async fn repeated_wrong_pin_probes_across_rotations_lock_out_until_local_reset() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let host = UniSyncEngine::start(config(a_dir.path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let attacker = UniSyncEngine::start(config(b_dir.path(), "ProbeNode"))
+            .await
+            .unwrap();
+
+        for _ in 0..MAX_PAIRING_FAILURES {
+            let offer = host
+                .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+                .unwrap();
+            let real_pin = offer.pin6.unwrap();
+            let wrong_pin = if real_pin == "000000" {
+                "999999"
+            } else {
+                "000000"
+            };
+            let res = attacker
+                .pair_with_pin(host.local_quic_addr(), wrong_pin)
+                .await;
+            assert!(res.is_err());
+        }
+
+        // Next rotation must refuse with LockedOut even though wrong-PIN client dropped before Proof.
+        let locked = host.start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS);
+        assert!(matches!(locked, Err(EngineError::Pairing(PairingError::LockedOut))));
+
+        // Local reset restores pairing cleanly.
+        host.reset_pairing_lockout();
+        let recovered = host
+            .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+            .unwrap();
+        assert!(recovered.pin6.is_some());
+
+        host.shutdown();
+        attacker.shutdown();
+    }
+}

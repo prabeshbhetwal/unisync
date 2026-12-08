@@ -174,7 +174,7 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
     }
 }
 
-/** The single persistent E2EE status chip (32 dp tall on mobile, radius full). Tap → Circle. */
+/** The persistent E2EE status chip in the top bar. */
 @Composable
 fun E2eeStatusChip(model: E2eeChipModel, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val c = UniSyncTheme.colors.e2ee

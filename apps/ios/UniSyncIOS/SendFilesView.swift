@@ -3,111 +3,231 @@ import UniformTypeIdentifiers
 
 struct SendFilesView: View {
     @EnvironmentObject private var store: UniSyncStore
-    @State private var selectedPeerId: String?
-    @State private var pickerPeerId: String?
+    @State private var selectedPeerID: String?
+    @State private var files: [TransferDraftFile] = []
     @State private var note = ""
     @State private var pickingFiles = false
+    @State private var showingOptions = false
+    @State private var dropTargeted = false
+    @State private var sending = false
+    @State private var errorMessage: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var recipients: [CirclePeer] {
-        store.circle.peers
-    }
-
-    private var selectedRecipient: CirclePeer? {
-        recipients.first { $0.deviceId == selectedPeerId }
-            ?? recipients.first { $0.online }
-            ?? recipients.first
-    }
+    private var recipient: CirclePeer? { store.circle.peers.first { $0.id == selectedPeerID } }
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Direct E2EE File Transfer") {
-                    Text("Send any size file directly to connected Circle devices with streaming BLAKE3 verification.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if recipients.isEmpty {
-                        Text("No other devices are paired. Pair one in Circle before sending files.")
+                Section("Recipient") {
+                    if store.circle.peers.isEmpty {
+                        Label("Pair a device in Circle to send files.", systemImage: "laptopcomputer.and.iphone")
                             .foregroundStyle(.secondary)
                     } else {
-                        Picker("Recipient", selection: Binding(
-                            get: { selectedRecipient?.deviceId ?? "" },
-                            set: { selectedPeerId = $0 }
-                        )) {
-                            ForEach(recipients) { peer in
-                                Text("\(peer.name) (\(peer.badgeTier.title))").tag(peer.deviceId)
-                            }
-                        }
-                        if recipients.contains(where: { !$0.online }) {
-                            Text("Sending to an offline device reconnects over LAN and iroh first.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        TextField("Optional note", text: $note)
-                        Button {
-                            guard let peerId = selectedRecipient?.deviceId else { return }
-                            pickerPeerId = peerId
-                            pickingFiles = true
-                        } label: {
-                            Label(selectedRecipient?.online == false ? "Reconnect and send" : "Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
-                        }
-                        .disabled(!store.nativeReady)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], alignment: .leading, spacing: 12) {
+                            ForEach(store.circle.peers) { peer in recipientButton(peer) }
+                        }.padding(.vertical, 6)
                     }
                 }
-
-                Section("Receiving") {
-                    Toggle("Auto-accept from trusted Circle", isOn: Binding(
-                        get: { store.autoAcceptTransfers },
-                        set: { store.setAutoAcceptTransfers($0) }
-                    ))
-                }
-
-                if !store.transfers.isEmpty {
-                    Section("Transfers (\(store.transfers.count))") {
-                        ForEach(store.transfers) { t in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text("\(t.direction == "outgoing" ? "To" : "From") \(t.peer_device_name)")
-                                        .font(.headline)
-                                    Spacer()
-                                    Text(t.status.capitalized)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text("\(t.total_files) file(s) · \(ByteCountFormatter.string(fromByteCount: t.transferred_bytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: t.total_bytes, countStyle: .file))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                if t.status == "transferring" || t.status == "completed" {
-                                    let ratio = t.total_bytes > 0 ? Double(t.transferred_bytes) / Double(t.total_bytes) : (t.status == "completed" ? 1.0 : 0.0)
-                                    ProgressView(value: min(max(ratio, 0), 1))
-                                }
-                                HStack {
-                                    if t.direction == "incoming" && t.status == "offered" {
-                                        Button("Accept") { store.acceptTransfer(t.transfer_id) }
-                                            .buttonStyle(.borderedProminent)
-                                        Button("Decline", role: .destructive) { store.declineTransfer(t.transfer_id) }
-                                    } else if t.status == "transferring" || (t.direction == "outgoing" && t.status == "offered") {
-                                        Button("Cancel", role: .destructive) { store.cancelTransfer(t.transfer_id) }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
+                .disabled(sending)
+                Section("Files") {
+                    Button { pickingFiles = true } label: {
+                        VStack(spacing: 8) {
+                            Image(systemName: dropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
+                                .font(.largeTitle)
+                            Text(dropTargeted ? "Drop to add files" : "Choose or drop files").font(.headline)
                         }
+                        .frame(maxWidth: .infinity, minHeight: 96).padding(8)
+                        .background(.tint.opacity(dropTargeted ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 14))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(.tint.opacity(dropTargeted ? 1 : 0.45), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                        }
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.tint)
+                    .accessibilityIdentifier("send.chooseFiles")
+                    .accessibilityHint("Opens the Files picker. You can also drop documents here.")
+                    .dropDestination(for: TransferDraftFile.self) { dropped, _ in
+                        guard !sending, !dropped.isEmpty else { return false }
+                        add(dropped)
+                        return true
+                    } isTargeted: { dropTargeted = $0 }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: dropTargeted)
+                    ForEach(files) { file in
+                        HStack {
+                            Label(file.url.lastPathComponent, systemImage: "doc").lineLimit(2)
+                            Spacer()
+                            Button("Remove \(file.url.lastPathComponent)", systemImage: "minus.circle") {
+                                files.removeAll { $0.id == file.id }
+                            }.labelStyle(.iconOnly).buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
+                        }
+                    }
+                }
+                .disabled(sending)
+                if !files.isEmpty {
+                    Section {
+                        TextField("Optional note", text: $note, axis: .vertical).disabled(sending)
+                        Button {
+                            guard let recipient, !sending else { return }
+                            sending = true
+                            Task { await send(to: recipient) }
+                        } label: {
+                            if sending { ProgressView("Starting transfer…") }
+                            else { Label(sendLabel, systemImage: "paperplane.fill") }
+                        }
+                        .disabled(recipient == nil || !store.nativeReady || sending)
+                    }
+                }
+                if let errorMessage {
+                    Text(errorMessage).foregroundStyle(.red)
+                }
+                if !store.transfers.isEmpty {
+                    Section("Transfers") {
+                        ForEach(store.transfers) { TransferRow(transfer: $0) }
                     }
                 }
             }
             .navigationTitle("Send Files")
-            .fileImporter(
-                isPresented: $pickingFiles,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                defer { pickerPeerId = nil }
-                if case .success(let urls) = result,
-                   let peerId = pickerPeerId {
-                    store.sendFiles(toPeerId: peerId, urls: urls, note: note.isEmpty ? nil : note)
-                    note = ""
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Transfer Settings", systemImage: "slider.horizontal.3") { showingOptions = true }
                 }
             }
+            .onChange(of: store.circle.peers.map(\.id), initial: true) { _, _ in
+                if selectedPeerID == nil {
+                    selectedPeerID = store.circle.peers.first(where: \.online)?.id ?? store.circle.peers.first?.id
+                }
+            }
+            .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls): add(urls.map { TransferDraftFile(url: $0) })
+                case .failure(let error): if (error as NSError).code != NSUserCancelledError { errorMessage = error.localizedDescription }
+                }
+            }
+            .sheet(isPresented: $showingOptions) {
+                NavigationStack {
+                    Form {
+                        Section("Receiving") {
+                            Toggle("Auto-accept from trusted Circle", isOn: Binding(
+                                get: { store.autoAcceptTransfers }, set: { store.setAutoAcceptTransfers($0) }))
+                                .disabled(!store.nativeReady)
+                        }
+                    }
+                    .navigationTitle("Transfer settings").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingOptions = false } } }
+                }
+                .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+            }
         }
+    }
+
+    private var sendLabel: String {
+        guard let recipient else { return "Choose a recipient" }
+        return recipient.online ? "Send to \(recipient.name)" : "Reconnect and send to \(recipient.name)"
+    }
+
+    private func recipientButton(_ peer: CirclePeer) -> some View {
+        let selected = peer.id == selectedPeerID
+        let initials = peer.name.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first).map(String.init).joined()
+        return Button { selectedPeerID = peer.id } label: {
+            VStack(spacing: 5) {
+                ZStack(alignment: .bottomTrailing) {
+                    Text(initials.isEmpty ? "?" : initials.uppercased())
+                        .font(.headline).foregroundStyle(selected ? Color.accentColor : Color.primary)
+                        .frame(width: 50, height: 50)
+                        .background(.tint.opacity(selected ? 0.16 : 0.06), in: Circle())
+                        .overlay { if selected { Circle().strokeBorder(.tint, lineWidth: 2) } }
+                    if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, .tint) }
+                }
+                Text(peer.name).font(.subheadline.weight(selected ? .semibold : .regular)).multilineTextAlignment(.center)
+                Text(peer.badgeTier.title).font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(peer.name), \(peer.badgeTier.title)").accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func add(_ selection: [TransferDraftFile]) {
+        errorMessage = nil
+        for file in selection where !files.contains(where: { $0.url == file.url }) { files.append(file) }
+    }
+
+    @MainActor private func send(to peer: CirclePeer) async {
+        defer { sending = false }
+        do {
+            try await store.startFileTransfer(toPeerId: peer.id, urls: files.map(\.url), note: note.isEmpty ? nil : note)
+            files.removeAll()
+            note = ""
+            errorMessage = nil
+        } catch { errorMessage = error.localizedDescription }
+    }
+}
+
+private struct TransferRow: View {
+    @EnvironmentObject private var store: UniSyncStore
+    let transfer: NativeFileTransfer
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("\(transfer.direction == "outgoing" ? "To" : "From") \(transfer.peer_device_name)").font(.headline)
+            Text("\(transfer.status.capitalized) · \(transfer.total_files) \(transfer.total_files == 1 ? "file" : "files")")
+            Text("\(ByteCountFormatter.string(fromByteCount: transfer.transferred_bytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: transfer.total_bytes, countStyle: .file))")
+                .font(.caption).foregroundStyle(.secondary)
+            if transfer.status == "transferring" || transfer.status == "completed" {
+                let ratio = transfer.total_bytes > 0 ? Double(transfer.transferred_bytes) / Double(transfer.total_bytes) : (transfer.status == "completed" ? 1.0 : 0.0)
+                ProgressView(value: min(max(ratio, 0), 1))
+            }
+            if let error = transfer.error, !error.isEmpty { Text(error).font(.footnote).foregroundStyle(.red) }
+            if transfer.direction == "incoming" && transfer.status == "offered" {
+                Button("Accept") { store.acceptTransfer(transfer.id) }.buttonStyle(.borderedProminent)
+                Button("Decline", role: .destructive) { store.declineTransfer(transfer.id) }.buttonStyle(.bordered)
+            } else if transfer.status == "transferring" || (transfer.direction == "outgoing" && transfer.status == "offered") {
+                Button("Cancel transfer", role: .destructive) { store.cancelTransfer(transfer.id) }.buttonStyle(.bordered)
+            }
+        }.padding(.vertical, 4)
+    }
+}
+
+// A received Transferable file only exists during the import callback.
+// Hold a private copy until the draft is removed or the native transfer finishes staging it.
+private final class DropDirectory: Sendable {
+    let url: URL
+    init() throws {
+        url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    }
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
+private struct TransferDraftFile: Identifiable, Transferable {
+    let id = UUID()
+    let url: URL
+    private var owner: DropDirectory?
+
+    init(url: URL) { self.url = url }
+
+    private init(copying source: URL) throws {
+        guard source.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let scope = source.startAccessingSecurityScopedResource()
+        defer { if scope { source.stopAccessingSecurityScopedResource() } }
+        let directory = try DropDirectory()
+        let target = directory.url.appendingPathComponent(source.lastPathComponent)
+        var coordinationError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { coordinated in
+            do { try FileManager.default.copyItem(at: coordinated, to: target) }
+            catch { copyError = error }
+        }
+        if let error = coordinationError as Error? ?? copyError { throw error }
+        owner = directory
+        url = target
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        // A file URL is a reference; copy its target rather than writing the URL bytes as a document.
+        DataRepresentation(importedContentType: .fileURL) { data in
+            guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else { throw URLError(.badURL) }
+            return try TransferDraftFile(copying: url)
+        }
+        FileRepresentation(importedContentType: .folder) { file in try TransferDraftFile(copying: file.file) }
+        FileRepresentation(importedContentType: .data) { file in try TransferDraftFile(copying: file.file) }
     }
 }

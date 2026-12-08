@@ -3,14 +3,10 @@ package org.unisync.android.ui.state
 import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
-import android.content.pm.PackageManager
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
-import org.unisync.android.service.ShizukuClipboardBridge
 import org.unisync.android.service.UniSyncAccessibilityService
 import org.unisync.android.service.UniSyncForegroundService
-
-const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 
 /** Live status of the capture layers shown on the Capture Hub (DESIGN.md §10.4). */
 data class CaptureLayers(
@@ -18,30 +14,27 @@ data class CaptureLayers(
     val tileAdded: Boolean,
     val imeEnabled: Boolean,
     val imeDefault: Boolean,
-    val accessibilityOn: Boolean,
-    val shizukuInstalled: Boolean,
-    val shizukuRunning: Boolean,
-    val shizukuGranted: Boolean
+    val accessibilityOn: Boolean
 )
 
 enum class CaptureCoverage(val label: String, val explanation: String) {
-    FULL(
-        "Full",
-        "Silent background capture is on. Every copy reaches your circle, end-to-end encrypted."
+    KEYBOARD(
+        "Keyboard active",
+        "Grab while the UniSync keyboard is active. Android 10 and later let the default keyboard and the focused app read the clipboard."
     ),
-    GOOD(
-        "Good",
-        "Copies are detected automatically. Add the keyboard or Shizuku for fully silent capture."
+    SHORTCUTS(
+        "Shortcuts available",
+        "Android 10 and later let the focused app read the clipboard. The tile opens a capture window, and Accessibility detects some Copy actions."
     ),
     BASIC(
-        "Basic",
-        "Incoming sync works. To capture what you copy here, enable a layer below or use Capture now."
+        "App and Share",
+        "Android 10 and later let the focused app or default keyboard read the clipboard. Copy and return to UniSync, use Grab below, or choose Share → UniSync in the source app."
     )
 }
 
 fun CaptureLayers.coverage(): CaptureCoverage = when {
-    shizukuGranted || (accessibilityOn && imeEnabled) -> CaptureCoverage.FULL
-    accessibilityOn || imeEnabled || tileAdded -> CaptureCoverage.GOOD
+    imeDefault -> CaptureCoverage.KEYBOARD
+    accessibilityOn || tileAdded -> CaptureCoverage.SHORTCUTS
     else -> CaptureCoverage.BASIC
 }
 
@@ -77,26 +70,11 @@ private fun isImeDefault(context: Context): Boolean = runCatching {
     current.startsWith(context.packageName + "/")
 }.getOrDefault(false)
 
-@Suppress("DEPRECATION")
-private fun isShizukuInstalled(context: Context): Boolean {
-    return try {
-        context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
-        true
-    } catch (e: PackageManager.NameNotFoundException) {
-        false
-    } catch (e: RuntimeException) {
-        false
-    }
-}
-
 fun readCaptureLayers(context: Context, tileRequested: Boolean): CaptureLayers =
     CaptureLayers(
         serviceRunning = isServiceRunning(context),
         tileAdded = tileRequested,
         imeEnabled = isImeEnabled(context),
         imeDefault = isImeDefault(context),
-        accessibilityOn = isAccessibilityOn(context),
-        shizukuInstalled = isShizukuInstalled(context),
-        shizukuRunning = ShizukuClipboardBridge.isShizukuAvailable(),
-        shizukuGranted = ShizukuClipboardBridge.hasShizukuPermission()
+        accessibilityOn = isAccessibilityOn(context)
     )

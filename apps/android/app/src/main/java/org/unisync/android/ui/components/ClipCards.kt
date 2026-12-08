@@ -280,9 +280,9 @@ private fun CardPills(item: PasteItem, kind: ClipKind) {
             }
             ClipKind.FILE -> {
                 if (item.blobCached) {
-                    UniSyncPill("Cached", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
+                    UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
                 } else {
-                    UniSyncPill("Lazy", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
+                    UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
             }
             ClipKind.IMAGE -> UniSyncPill(imageFormat(item))

@@ -511,8 +511,19 @@ impl PairingAcceptor {
         proof: &PairingProof,
         guard: &mut PairingGuard,
     ) -> Result<DeviceProfile, PairingError> {
+        match self.verify_proof_inner(proof) {
+            Ok(profile) => Ok(profile),
+            Err(err) => {
+                if !matches!(err, PairingError::Serialization(_)) {
+                    guard.record_failure();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn verify_proof_inner(&self, proof: &PairingProof) -> Result<DeviceProfile, PairingError> {
         if proof.session_id != self.session_id {
-            guard.record_failure();
             return Err(PairingError::SessionMismatch);
         }
 
@@ -521,29 +532,19 @@ impl PairingAcceptor {
             b"confirm-initiator",
             &self.keys.transcript_hash,
         );
-        if let Err(e) = verify_hmac_ct(&expected_init_confirm, &proof.confirm_initiator) {
-            guard.record_failure();
-            return Err(e);
-        }
+        verify_hmac_ct(&expected_init_confirm, &proof.confirm_initiator)?;
 
-        let plain_init = match chacha_open(
+        let plain_init = chacha_open(
             &self.keys.k_handshake_aead,
             &self.keys.transcript_hash,
             &proof.encrypted_initiator_bundle,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                guard.record_failure();
-                return Err(e.into());
-            }
-        };
+        )?;
         let bundle: EncryptedInitiatorBundle = ciborium::from_reader(plain_init.as_slice())
             .map_err(|e| PairingError::Serialization(e.to_string()))?;
 
         if bundle.profile.device_id != self.initiator_device_id
             || DeviceId::from_ed25519_pub(&bundle.profile.ed25519_pub) != self.initiator_device_id
         {
-            guard.record_failure();
             return Err(PairingError::IdentityMismatch(
                 "initiator device_id mismatch".into(),
             ));
@@ -551,14 +552,11 @@ impl PairingAcceptor {
 
         let mut init_sign_msg = b"unisync-pair-initiator-v1".to_vec();
         init_sign_msg.extend_from_slice(&self.keys.transcript_hash);
-        if let Err(e) = verify_ed25519(
+        verify_ed25519(
             &bundle.profile.ed25519_pub,
             &init_sign_msg,
             &bundle.identity_signature,
-        ) {
-            guard.record_failure();
-            return Err(e.into());
-        }
+        )?;
         Ok(bundle.profile)
     }
 
@@ -615,6 +613,7 @@ struct AcceptorSessionEntry {
     acceptor: PairingAcceptor,
     offer: PairingOffer,
     state: AcceptorSessionState,
+    failure_recorded: bool,
 }
 
 /// Per-`session_id` acceptor state making pairing idempotent across transports and retries
@@ -647,6 +646,33 @@ impl AcceptorSessionTable {
     pub fn prune(&mut self, now_ms: u64) {
         self.sessions
             .retain(|_, e| now_ms <= e.expires_at_ms.saturating_add(PAIRING_REPLAY_GRACE_MS));
+    }
+
+    /// Prunes expired sessions while accounting for any offered handshakes that were never
+    /// committed so abandoned wrong-PIN probes still count toward lockout.
+    pub fn prune_with_guard(&mut self, now_ms: u64, guard: &mut PairingGuard) {
+        for entry in self.sessions.values_mut() {
+            if now_ms > entry.expires_at_ms.saturating_add(PAIRING_REPLAY_GRACE_MS)
+                && matches!(entry.state, AcceptorSessionState::Offered)
+                && !entry.failure_recorded
+            {
+                entry.failure_recorded = true;
+                guard.record_failure();
+            }
+        }
+        self.prune(now_ms);
+    }
+
+    /// Provisionally counts uncommitted `Offered` handshakes before issuing a rotated PIN/QR
+    /// credential so repeated wrong-PIN probes across auto-rotations still hit lockout.
+    /// Outstanding `Offered` sessions remain intact and still reset failures upon commit.
+    pub fn record_uncommitted_attempts(&mut self, guard: &mut PairingGuard) {
+        for entry in self.sessions.values_mut() {
+            if matches!(entry.state, AcceptorSessionState::Offered) && !entry.failure_recorded {
+                entry.failure_recorded = true;
+                guard.record_failure();
+            }
+        }
     }
 
     /// Whether `session_id` is already tracked (replays bypass the "pairing armed" check).
@@ -711,6 +737,7 @@ impl AcceptorSessionTable {
                 acceptor,
                 offer: offer.clone(),
                 state: AcceptorSessionState::Offered,
+                failure_recorded: false,
             },
         );
         Ok(offer)
@@ -749,9 +776,13 @@ impl AcceptorSessionTable {
             AcceptorSessionState::Failed => return Err(PairingError::CredentialConsumed),
             AcceptorSessionState::Offered => {}
         }
-        let profile = match entry.acceptor.verify_proof(proof, guard) {
+        let profile = match entry.acceptor.verify_proof_inner(proof) {
             Ok(p) => p,
             Err(e) => {
+                if !matches!(e, PairingError::Serialization(_)) && !entry.failure_recorded {
+                    entry.failure_recorded = true;
+                    guard.record_failure();
+                }
                 entry.state = AcceptorSessionState::Failed;
                 return Err(e);
             }
@@ -1140,5 +1171,98 @@ mod tests {
         assert_eq!(acc.commits_signed, 1);
         assert_eq!(acc.circle.current_epoch(), 1);
         assert!(session.handle_commit(&ok.commit).is_ok());
+    }
+
+    #[test]
+    fn uncommitted_abandoned_offers_count_toward_lockout_without_double_counting() {
+        let mut acc = AcceptorSide::new();
+        let peer_id = DeviceIdentity::generate();
+
+        for attempt in 0..MAX_PAIRING_FAILURES {
+            if attempt > 0 {
+                acc.table.record_uncommitted_attempts(&mut acc.guard);
+                acc.guard.issue_new_credential().unwrap();
+            }
+            let mut session = PairingInitiatorSession::start(
+                peer_id.clone(),
+                profile(&peer_id, "GuestDevice", PlatformKind::Linux),
+                PairingMode::Pin6,
+                b"000000",
+            );
+            let offer = acc.intent(session.intent(), b"999999").unwrap();
+            // Wrong PIN fails key confirmation on the initiator, so no Proof is sent.
+            assert!(matches!(
+                session.handle_offer(&offer),
+                Err(PairingError::ConfirmMismatch)
+            ));
+            // On the first round, verify a forged proof after accounting does not double-count.
+            if attempt == 0 {
+                acc.table.record_uncommitted_attempts(&mut acc.guard);
+                assert_eq!(acc.guard.failures(), 1);
+                let forged = PairingProof {
+                    session_id: session.session_id(),
+                    confirm_initiator: [0u8; 32],
+                    encrypted_initiator_bundle: vec![1, 2, 3],
+                };
+                assert!(matches!(
+                    acc.proof(&forged, false),
+                    Err(PairingError::ConfirmMismatch)
+                ));
+                assert_eq!(acc.guard.failures(), 1);
+            }
+        }
+
+        acc.table.record_uncommitted_attempts(&mut acc.guard);
+        assert_eq!(acc.guard.failures(), MAX_PAIRING_FAILURES);
+        assert!(acc.guard.is_locked_out());
+        assert!(matches!(
+            acc.guard.issue_new_credential(),
+            Err(PairingError::LockedOut)
+        ));
+    }
+
+    #[test]
+    fn uncommitted_accounting_preserves_in_flight_handshake_and_resets_failures_on_commit() {
+        let mut acc = AcceptorSide::new();
+        let peer_id = DeviceIdentity::generate();
+        let mut session = PairingInitiatorSession::start(
+            peer_id.clone(),
+            profile(&peer_id, "DeskPeer", PlatformKind::Windows),
+            PairingMode::Pin6,
+            b"314159",
+        );
+
+        let offer = acc.intent(session.intent(), b"314159").unwrap();
+        let proof = session.handle_offer(&offer).unwrap();
+
+        // Simulate a 30s PIN rotation while Proof is still in flight.
+        acc.table.record_uncommitted_attempts(&mut acc.guard);
+        acc.guard.issue_new_credential().unwrap();
+        assert_eq!(acc.guard.failures(), 1);
+
+        // Outstanding handshake still commits and clears the provisional failure count.
+        let outcome = acc.proof(&proof, false).unwrap();
+        assert!(outcome.newly_joined.is_some());
+        assert_eq!(acc.guard.failures(), 0);
+        assert!(session.handle_commit(&outcome.commit).is_ok());
+    }
+
+    #[test]
+    fn prune_with_guard_accounts_for_expired_uncommitted_offers() {
+        let mut acc = AcceptorSide::new();
+        let peer_id = DeviceIdentity::generate();
+        let session = PairingInitiatorSession::start(
+            peer_id.clone(),
+            profile(&peer_id, "ExpiredPeer", PlatformKind::MacOs),
+            PairingMode::Pin6,
+            b"111111",
+        );
+        let _offer = acc.intent(session.intent(), b"222222").unwrap();
+        assert_eq!(acc.guard.failures(), 0);
+
+        acc.table
+            .prune_with_guard(EXPIRES + PAIRING_REPLAY_GRACE_MS + 1, &mut acc.guard);
+        assert!(!acc.table.knows(&session.session_id()));
+        assert_eq!(acc.guard.failures(), 1);
     }
 }

@@ -1,10 +1,21 @@
 //! Native Linux platform bridge for UniSync.
 //!
-//! Supports both Wayland (`wl-paste` / `wl-copy` via `zwlr_data_control` / `ext-data-control`)
-//! and X11 (`xclip` / `xsel`), XDG `.desktop` autostart management, and Freedesktop
-//! `org.freedesktop.secrets` integration hooks.
+//! Supports both X11 (pure-Rust `x11rb` multi-MIME ICCCM selection owner & reader with `INCR`,
+//! `WM_CLASS`/`_NET_WM_PID` owner attribution, and `application/x-unisync-origin`) and Wayland
+//! (`wl-paste` / `wl-copy` via `zwlr_data_control` / `ext-data-control`, with automatic XWayland
+//! fallback when a compositor lacks data-control), native XDG Open/Reveal (`FileManager1` +
+//! `xdg-open`), local Tesseract OCR, `xdotool`/`wtype` paste simulation, and XDG `.desktop`
+//! autostart management.
 
+pub mod media;
 pub mod state;
+
+#[cfg(target_os = "linux")]
+mod desktop;
+#[cfg(target_os = "linux")]
+mod wayland_backend;
+#[cfg(target_os = "linux")]
+mod x11_backend;
 
 use thiserror::Error;
 
@@ -12,10 +23,23 @@ use thiserror::Error;
 pub enum LinuxPlatformError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("no clipboard utility found (install wl-clipboard for Wayland or xclip/xsel for X11)")]
+    #[error("no clipboard utility found (install wl-clipboard for Wayland or ensure X11 DISPLAY is reachable)")]
     NoClipboardBackend,
+    #[error("Wayland compositor does not support data-control: {0}")]
+    CompositorUnsupported(String),
     #[error("clipboard backend temporarily unavailable: {0}")]
     BackendUnavailable(String),
+    #[error("The clipboard source is unknown. Capture was skipped to respect ignored apps.")]
+    AttributionUnavailable,
+    #[error("The clipboard changed while reading. Try capturing again.")]
+    TornRead,
+    #[error("invalid clipboard payload: {0}")]
+    InvalidPayload(String),
+    #[error("{0}")]
+    ActionFailed(String),
+    #[cfg(target_os = "linux")]
+    #[error("engine error: {0}")]
+    Engine(#[from] unisync_core::EngineError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,271 +50,758 @@ pub enum DisplayBackend {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::state::{
-        abort_global_self_write, begin_global_self_write, classify_backend_stderr,
-        global_self_write_tracker, BackendFailureKind, LinuxMonitorState, LinuxPollDecision,
+    use super::desktop;
+    use super::media::{
+        fingerprint_files, fingerprint_image, fingerprint_rich_text, fingerprint_text,
+        format_gnome_copied_files, format_uri_list, prepare_linux_image_write,
+        prepare_linux_text_write, CapturedLinuxImage, LinuxImageFormat, PreparedLinuxImageWrite,
+        PreparedLinuxTextWrite,
     };
+    use super::state::{
+        abort_global_self_write, begin_global_self_write, begin_global_self_write_hashes,
+        detect_display_backend_from_env, global_self_write_tracker, LinuxMonitorState,
+        LinuxSnapshotPollDecision, NORMAL_POLL_INTERVAL,
+    };
+    use super::wayland_backend;
+    use super::x11_backend;
     use super::{DisplayBackend, LinuxPlatformError};
-    use std::io::ErrorKind;
     use std::path::PathBuf;
-    use std::process::{Command, Output, Stdio};
-    use std::sync::Arc;
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
     use tracing::{debug, info, warn};
-    use unisync_core::{ClipboardProbe, UniSyncEngine};
-    use unisync_protocol::PlatformKind;
+    use unisync_core::{
+        ClipboardProbe, EngineEvent, PrivacyPolicyConfig, UniSyncEngine,
+    };
+    use unisync_protocol::{PasteRecord, PasteType};
+
+    const PASSIVE_REMOTE_FILE_STAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_TORN_READ_RETRIES: usize = 3;
+    const TORN_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+    /// Complete multi-format Linux clipboard snapshot returned by X11/Wayland capture.
+    #[derive(Debug, Clone, Default)]
+    pub struct LinuxClipboardSnapshot {
+        pub probe: ClipboardProbe,
+        pub text: Option<String>,
+        pub html: Option<String>,
+        pub rtf: Option<Vec<u8>>,
+        pub image: Option<CapturedLinuxImage>,
+        pub files: Vec<PathBuf>,
+    }
+
+    impl LinuxClipboardSnapshot {
+        pub fn fingerprint(&self) -> Option<[u8; 32]> {
+            if !self.files.is_empty() {
+                Some(fingerprint_files(&self.files))
+            } else if let Some(img) = &self.image {
+                Some(fingerprint_image(&img.bytes))
+            } else if self.text.is_some() || self.html.is_some() || self.rtf.is_some() {
+                Some(fingerprint_rich_text(
+                    self.text.as_deref(),
+                    self.html.as_deref(),
+                    self.rtf.as_deref(),
+                ))
+            } else {
+                None
+            }
+        }
+    }
 
     pub fn detect_display_backend() -> DisplayBackend {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            DisplayBackend::Wayland
-        } else {
-            DisplayBackend::X11
-        }
+        detect_display_backend_from_env(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+        )
+        .unwrap_or(DisplayBackend::X11)
     }
 
-    fn handle_read_output(output: Output) -> Result<Option<String>, LinuxPlatformError> {
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return match classify_backend_stderr(&stderr) {
-                BackendFailureKind::DisplayOrBackendUnavailable => {
-                    Err(LinuxPlatformError::BackendUnavailable(stderr))
+    fn has_x11_display() -> bool {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+
+    /// Reads a multi-format snapshot (Files, Images, HTML/RTF, UTF-8 Plain Text) from the Linux
+    /// clipboard while respecting `policy` BEFORE reading payload bytes.
+    pub fn read_clipboard_snapshot(
+        policy: &PrivacyPolicyConfig,
+    ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
+        match detect_display_backend() {
+            DisplayBackend::Wayland => match wayland_backend::read_wayland_snapshot(policy) {
+                Ok(snap) => Ok(snap),
+                Err(LinuxPlatformError::CompositorUnsupported(_))
+                | Err(LinuxPlatformError::NoClipboardBackend)
+                    if has_x11_display() =>
+                {
+                    x11_backend::read_x11_snapshot(policy)
                 }
-                BackendFailureKind::EmptyOrUnsupportedType => Ok(None),
-            };
-        }
-        let text = String::from_utf8_lossy(&output.stdout).to_string();
-        if text.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(text))
+                Err(err) => Err(err),
+            },
+            DisplayBackend::X11 => x11_backend::read_x11_snapshot(policy),
         }
     }
 
-    /// Reads current UTF-8 clipboard text using Wayland (`wl-paste`) or X11 (`xclip` / `xsel`).
+    /// Reads current UTF-8 clipboard text using the active Wayland or X11 backend.
     pub fn read_clipboard_text() -> Result<Option<String>, LinuxPlatformError> {
-        let backend = detect_display_backend();
-        match backend {
-            DisplayBackend::Wayland => {
-                let output = Command::new("wl-paste")
-                    .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
-                    .output()
-                    .map_err(|e| {
-                        if e.kind() == ErrorKind::NotFound {
-                            LinuxPlatformError::NoClipboardBackend
-                        } else {
-                            LinuxPlatformError::Io(e)
-                        }
-                    })?;
-                handle_read_output(output)
+        let policy = PrivacyPolicyConfig::default_enabled();
+        Ok(read_clipboard_snapshot(&policy)?.and_then(|snap| snap.text))
+    }
+
+    enum PreparedLinuxWrite {
+        Files(Vec<PathBuf>),
+        Image(PreparedLinuxImageWrite),
+        Text(PreparedLinuxTextWrite),
+    }
+
+    fn write_x11_prepared(
+        prepared: &PreparedLinuxWrite,
+        origin_tag: &str,
+    ) -> Result<(), LinuxPlatformError> {
+        let mut targets: Vec<(String, Vec<u8>)> = Vec::new();
+        match prepared {
+            PreparedLinuxWrite::Files(paths) => {
+                targets.push(("text/uri-list".into(), format_uri_list(paths).into_bytes()));
+                targets.push((
+                    "x-special/gnome-copied-files".into(),
+                    format_gnome_copied_files(paths).into_bytes(),
+                ));
             }
-            DisplayBackend::X11 => match Command::new("xclip")
-                .args(["-o", "-selection", "clipboard"])
-                .output()
-            {
-                Ok(output) => handle_read_output(output),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    let output = Command::new("xsel")
-                        .args(["--clipboard", "--output"])
-                        .output()
-                        .map_err(|e2| {
-                            if e2.kind() == ErrorKind::NotFound {
-                                LinuxPlatformError::NoClipboardBackend
-                            } else {
-                                LinuxPlatformError::Io(e2)
-                            }
-                        })?;
-                    handle_read_output(output)
+            PreparedLinuxWrite::Image(img) => {
+                targets.push((img.primary_mime.into(), img.primary_bytes.clone()));
+                if img.source_format != LinuxImageFormat::Png {
+                    targets.push(("image/png".into(), img.png_bytes.clone()));
                 }
-                Err(e) => Err(LinuxPlatformError::Io(e)),
-            },
+            }
+            PreparedLinuxWrite::Text(txt) => {
+                if let Some(plain) = &txt.plain {
+                    let b = plain.as_bytes().to_vec();
+                    targets.push(("UTF8_STRING".into(), b.clone()));
+                    targets.push(("text/plain;charset=utf-8".into(), b.clone()));
+                    targets.push(("text/plain".into(), b.clone()));
+                    targets.push(("STRING".into(), b.clone()));
+                    targets.push(("TEXT".into(), b));
+                }
+                if let Some(html) = &txt.html {
+                    targets.push(("text/html".into(), html.as_bytes().to_vec()));
+                }
+                if let Some(rtf) = &txt.rtf {
+                    targets.push(("text/rtf".into(), rtf.clone()));
+                    targets.push(("application/rtf".into(), rtf.clone()));
+                }
+            }
+        }
+        x11_backend::write_x11_targets(targets, origin_tag.as_bytes().to_vec())
+    }
+
+    fn write_wayland_prepared(prepared: &PreparedLinuxWrite) -> Result<(), LinuxPlatformError> {
+        match prepared {
+            PreparedLinuxWrite::Files(paths) => {
+                let uri_list = format_uri_list(paths);
+                wayland_backend::write_wayland_mime("text/uri-list", uri_list.as_bytes())
+            }
+            PreparedLinuxWrite::Image(img) => {
+                wayland_backend::write_wayland_mime(img.primary_mime, &img.primary_bytes)
+            }
+            PreparedLinuxWrite::Text(txt) => {
+                if let Some(html) = &txt.html {
+                    wayland_backend::write_wayland_mime("text/html", html.as_bytes())
+                } else if let Some(plain) = &txt.plain {
+                    wayland_backend::write_wayland_mime("text/plain;charset=utf-8", plain.as_bytes())
+                } else if let Some(rtf) = &txt.rtf {
+                    wayland_backend::write_wayland_mime("text/rtf", rtf)
+                } else {
+                    Err(LinuxPlatformError::InvalidPayload(
+                        "no text/html/rtf payload available".into(),
+                    ))
+                }
+            }
         }
     }
 
-    fn spawn_write_command(backend: DisplayBackend) -> Result<std::process::Child, LinuxPlatformError> {
-        match backend {
-            DisplayBackend::Wayland => Command::new("wl-copy")
-                .args(["--type", "text/plain;charset=utf-8"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| {
-                    if e.kind() == ErrorKind::NotFound {
-                        LinuxPlatformError::NoClipboardBackend
-                    } else {
-                        LinuxPlatformError::Io(e)
+    fn fingerprints_for_prepared(prepared: &PreparedLinuxWrite) -> Vec<[u8; 32]> {
+        match prepared {
+            PreparedLinuxWrite::Files(paths) => vec![fingerprint_files(paths)],
+            PreparedLinuxWrite::Image(img) => {
+                let mut hashes = vec![fingerprint_image(&img.primary_bytes)];
+                let png_hash = fingerprint_image(&img.png_bytes);
+                if !hashes.contains(&png_hash) {
+                    hashes.push(png_hash);
+                }
+                hashes
+            }
+            PreparedLinuxWrite::Text(txt) => {
+                let mut hashes = vec![fingerprint_rich_text(
+                    txt.plain.as_deref(),
+                    txt.html.as_deref(),
+                    txt.rtf.as_deref(),
+                )];
+                if let Some(plain) = &txt.plain {
+                    let ph = fingerprint_text(plain);
+                    if !hashes.contains(&ph) {
+                        hashes.push(ph);
                     }
-                }),
-            DisplayBackend::X11 => match Command::new("xclip")
-                .args(["-i", "-selection", "clipboard"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => Ok(child),
-                Err(e) if e.kind() == ErrorKind::NotFound => Command::new("xsel")
-                    .args(["--clipboard", "--input"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e2| {
-                        if e2.kind() == ErrorKind::NotFound {
-                            LinuxPlatformError::NoClipboardBackend
-                        } else {
-                            LinuxPlatformError::Io(e2)
+                }
+                if let Some(html) = &txt.html {
+                    for h in [
+                        fingerprint_rich_text(Some(html), Some(html), None),
+                        fingerprint_rich_text(None, Some(html), None),
+                    ] {
+                        if !hashes.contains(&h) {
+                            hashes.push(h);
                         }
-                    }),
-                Err(e) => Err(LinuxPlatformError::Io(e)),
-            },
+                    }
+                }
+                hashes
+            }
         }
     }
 
-    /// Writes UTF-8 text to the Linux clipboard using Wayland (`wl-copy`) or X11 (`xclip` / `xsel`),
-    /// registering the payload hash beforehand so `spawn_linux_clipboard_monitor` never echoes
-    /// UniSync's own write back into the circle.
-    pub fn write_clipboard_text(text: &str) -> Result<(), LinuxPlatformError> {
-        use std::io::Write;
+    fn apply_prepared_write_blocking(
+        prepared: &PreparedLinuxWrite,
+        origin_tag: &str,
+    ) -> Result<(), LinuxPlatformError> {
+        let hashes = fingerprints_for_prepared(prepared);
+        let write_gen = begin_global_self_write_hashes(hashes);
 
-        let backend = detect_display_backend();
-        let write_gen = begin_global_self_write(text);
+        let res = match detect_display_backend() {
+            DisplayBackend::Wayland => match write_wayland_prepared(prepared) {
+                Ok(()) => Ok(()),
+                Err(LinuxPlatformError::CompositorUnsupported(_))
+                | Err(LinuxPlatformError::NoClipboardBackend)
+                    if has_x11_display() =>
+                {
+                    write_x11_prepared(prepared, origin_tag)
+                }
+                Err(err) => Err(err),
+            },
+            DisplayBackend::X11 => write_x11_prepared(prepared, origin_tag),
+        };
 
-        let write_result = (|| -> Result<(), LinuxPlatformError> {
-            let mut child = spawn_write_command(backend)?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(text.as_bytes())?;
-            }
-            let status = child.wait()?;
-            if !status.success() {
-                return Err(LinuxPlatformError::BackendUnavailable(format!(
-                    "clipboard write command exited with status {status}"
-                )));
-            }
-            Ok(())
-        })();
-
-        if write_result.is_err() {
+        if res.is_err() {
             abort_global_self_write(write_gen);
         }
-        write_result
+        res
     }
 
-    /// Spawns a resilient clipboard monitor task feeding changes into `UniSyncEngine`.
-    ///
-    /// - Suppresses self-written text from `write_clipboard_text` to eliminate echo loops.
-    /// - Recovers automatically with bounded exponential backoff if the clipboard utility or
-    ///   display session is temporarily unavailable (never permanently exiting).
-    pub fn spawn_linux_clipboard_monitor(
-        engine: Arc<UniSyncEngine>,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut monitor_state = LinuxMonitorState::new();
-            info!(
-                "Linux clipboard monitor started (backend={:?})",
-                detect_display_backend()
-            );
+    /// Writes UTF-8 text to the Linux clipboard (X11 or Wayland), suppressing self-echoes.
+    pub fn write_clipboard_text(text: &str) -> Result<(), LinuxPlatformError> {
+        let write_gen = begin_global_self_write(text);
+        let prepared = PreparedLinuxWrite::Text(PreparedLinuxTextWrite {
+            plain: Some(text.to_string()),
+            html: None,
+            rtf: None,
+        });
+        let res = match detect_display_backend() {
+            DisplayBackend::Wayland => match write_wayland_prepared(&prepared) {
+                Ok(()) => Ok(()),
+                Err(LinuxPlatformError::CompositorUnsupported(_))
+                | Err(LinuxPlatformError::NoClipboardBackend)
+                    if has_x11_display() =>
+                {
+                    write_x11_prepared(&prepared, "unisync-text")
+                }
+                Err(err) => Err(err),
+            },
+            DisplayBackend::X11 => write_x11_prepared(&prepared, "unisync-text"),
+        };
+        if res.is_err() {
+            abort_global_self_write(write_gen);
+        }
+        res
+    }
 
-            loop {
-                let poll_res = tokio::task::spawn_blocking(read_clipboard_text).await;
-                let normalized: Result<Option<String>, String> = match poll_res {
-                    Ok(Ok(opt)) => Ok(opt),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(join_err) => Err(format!("clipboard read task failed: {join_err}")),
-                };
+    /// Writes raw image bytes (PNG/JPEG/BMP/TIFF) to the Linux clipboard, validating and
+    /// preserving exact bytes BEFORE touching the OS clipboard.
+    pub fn write_clipboard_image(
+        bytes: &[u8],
+        declared_mime: &str,
+        origin_tag: &str,
+    ) -> Result<(), LinuxPlatformError> {
+        let img = prepare_linux_image_write(bytes, declared_mime)
+            .map_err(LinuxPlatformError::InvalidPayload)?;
+        apply_prepared_write_blocking(&PreparedLinuxWrite::Image(img), origin_tag)
+    }
 
-                let decision = {
-                    let mut tracker = global_self_write_tracker()
-                        .lock()
-                        .expect("linux self-write tracker lock");
-                    let poll_input: Result<Option<String>, &str> = match &normalized {
-                        Ok(opt) => Ok(opt.clone()),
-                        Err(msg) => Err(msg.as_str()),
-                    };
-                    monitor_state.on_poll_result(poll_input, &mut tracker)
-                };
+    /// Writes file paths (`text/uri-list` + `x-special/gnome-copied-files`) to the Linux clipboard.
+    pub fn write_clipboard_files(
+        paths: Vec<PathBuf>,
+        origin_tag: &str,
+    ) -> Result<(), LinuxPlatformError> {
+        if paths.is_empty() {
+            return Err(LinuxPlatformError::InvalidPayload(
+                "file list must not be empty".into(),
+            ));
+        }
+        apply_prepared_write_blocking(&PreparedLinuxWrite::Files(paths), origin_tag)
+    }
 
-                let next_delay = match decision {
-                    LinuxPollDecision::Capture {
-                        text,
-                        recovered,
-                        next_delay,
-                    } => {
-                        if recovered {
-                            info!("linux clipboard monitor recovered");
-                        }
-                        let probe = ClipboardProbe {
-                            platform: Some(PlatformKind::Linux),
-                            ..Default::default()
-                        };
-                        if let Err(e) = engine.capture_local_text(text, None, None, &probe).await {
-                            debug!("linux capture skipped: {e}");
-                        }
-                        next_delay
-                    }
-                    LinuxPollDecision::SuppressedSelfWrite {
-                        recovered,
-                        next_delay,
-                    } => {
-                        if recovered {
-                            info!("linux clipboard monitor recovered");
-                        }
-                        debug!("suppressed Linux clipboard self-write echo");
-                        next_delay
-                    }
-                    LinuxPollDecision::Skip {
-                        recovered,
-                        next_delay,
-                    } => {
-                        if recovered {
-                            info!("linux clipboard monitor recovered");
-                        }
-                        next_delay
-                    }
-                    LinuxPollDecision::Unavailable {
-                        newly_unavailable,
-                        next_delay,
-                    } => {
-                        if newly_unavailable {
-                            let reason = normalized.err().unwrap_or_default();
-                            warn!(
-                                retry_ms = next_delay.as_millis() as u64,
-                                "linux clipboard monitor temporarily unavailable ({reason}); will retry"
-                            );
-                        }
-                        next_delay
-                    }
-                };
+    async fn prepare_record_write(
+        engine: &Arc<UniSyncEngine>,
+        staging_root: &PathBuf,
+        record: &PasteRecord,
+        plain_text_only: bool,
+        eager_files: bool,
+    ) -> Result<Option<PreparedLinuxWrite>, LinuxPlatformError> {
+        if !plain_text_only && record.primary_type == PasteType::File {
+            let blob_ref = record
+                .representations
+                .iter()
+                .find(|r| r.rep_type == PasteType::File)
+                .and_then(|r| r.blob_ref.as_ref())
+                .ok_or_else(|| {
+                    LinuxPlatformError::InvalidPayload(format!(
+                        "file record {} has no BlobRef",
+                        record.id
+                    ))
+                })?;
 
-                tokio::time::sleep(next_delay).await;
+            if !eager_files && blob_ref.total_size_bytes > PASSIVE_REMOTE_FILE_STAGE_MAX_BYTES {
+                debug!(
+                    item_id = %record.id,
+                    size_bytes = blob_ref.total_size_bytes,
+                    "skipping passive Linux clipboard staging for large remote file; available on demand"
+                );
+                return Ok(None);
             }
+
+            let staging_dir = staging_root.join(record.id.to_string());
+            let paths = engine.stage_file_bundle(record, &staging_dir).await?;
+            if paths.is_empty() {
+                return Err(LinuxPlatformError::InvalidPayload(format!(
+                    "file record {} produced no staged paths",
+                    record.id
+                )));
+            }
+            for p in &paths {
+                engine.note_staged_remote_path(p);
+            }
+            return Ok(Some(PreparedLinuxWrite::Files(paths)));
+        }
+
+        if !plain_text_only && record.primary_type == PasteType::Image {
+            let img_rep = record
+                .representations
+                .iter()
+                .find(|r| r.rep_type == PasteType::Image)
+                .ok_or_else(|| {
+                    LinuxPlatformError::InvalidPayload(format!(
+                        "image record {} missing image representation",
+                        record.id
+                    ))
+                })?;
+
+            let raw_bytes = if let Some(inline) = &img_rep.inline_data {
+                inline.clone()
+            } else if let Some(bref) = &img_rep.blob_ref {
+                engine
+                    .pull_remote_blob(
+                        record.id,
+                        bref.blob_hash,
+                        bref.total_size_bytes,
+                        Some(record.origin_device_id),
+                    )
+                    .await?
+            } else {
+                return Err(LinuxPlatformError::InvalidPayload(format!(
+                    "image record {} has neither inline_data nor blob_ref",
+                    record.id
+                )));
+            };
+
+            let mime = img_rep.mime_type.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                prepare_linux_image_write(&raw_bytes, &mime)
+            })
+            .await
+            .map_err(|e| LinuxPlatformError::ActionFailed(format!("image decode task failed: {e}")))?
+            .map_err(LinuxPlatformError::InvalidPayload)?;
+            return Ok(Some(PreparedLinuxWrite::Image(prepared)));
+        }
+
+        let text_write = prepare_linux_text_write(record, plain_text_only)
+            .map_err(LinuxPlatformError::InvalidPayload)?;
+        Ok(Some(PreparedLinuxWrite::Text(text_write)))
+    }
+
+    async fn read_snapshot_with_torn_retry(
+        policy: PrivacyPolicyConfig,
+    ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
+        for attempt in 0..=MAX_TORN_READ_RETRIES {
+            let pol = policy.clone();
+            let res = tokio::task::spawn_blocking(move || read_clipboard_snapshot(&pol))
+                .await
+                .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("read task failed: {e}")))?;
+            match res {
+                Err(LinuxPlatformError::TornRead) if attempt < MAX_TORN_READ_RETRIES => {
+                    tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
+                }
+                other => return other,
+            }
+        }
+        Err(LinuxPlatformError::TornRead)
+    }
+
+    async fn dispatch_snapshot_to_engine(
+        engine: &Arc<UniSyncEngine>,
+        snapshot: LinuxClipboardSnapshot,
+    ) {
+        let res = if !snapshot.files.is_empty() {
+            engine
+                .capture_local_files(snapshot.files, &snapshot.probe)
+                .await
+        } else if let Some(img) = snapshot.image {
+            engine
+                .capture_local_image(
+                    img.bytes,
+                    img.mime_type,
+                    img.width,
+                    img.height,
+                    None,
+                    &snapshot.probe,
+                )
+                .await
+        } else if snapshot.text.is_some() || snapshot.html.is_some() || snapshot.rtf.is_some() {
+            engine
+                .capture_local_text(
+                    snapshot.text.unwrap_or_default(),
+                    snapshot.html,
+                    snapshot.rtf,
+                    &snapshot.probe,
+                )
+                .await
+        } else {
+            return;
+        };
+
+        if let Err(e) = res {
+            debug!("linux capture skipped: {e}");
+        }
+    }
+
+    const X11_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+    async fn run_monitor_loop(
+        engine: Arc<UniSyncEngine>,
+        privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mut monitor_state = LinuxMonitorState::new();
+        let mut x11_watcher: Option<x11_backend::X11ChangeWatcher> =
+            if detect_display_backend() == DisplayBackend::X11 {
+                x11_backend::X11ChangeWatcher::try_connect()
+            } else {
+                None
+            };
+        // Dispatch captured snapshots via a FIFO worker so slow network broadcasts to offline
+        // circle peers (e.g. ~2s QUIC dial timeouts) never stall clipboard event monitoring.
+        let (capture_tx, mut capture_rx) =
+            tokio::sync::mpsc::channel::<LinuxClipboardSnapshot>(64);
+        let capture_engine = engine.clone();
+        let capture_worker = tokio::spawn(async move {
+            while let Some(snapshot) = capture_rx.recv().await {
+                dispatch_snapshot_to_engine(&capture_engine, snapshot).await;
+            }
+        });
+        info!(
+            "Linux clipboard monitor started (backend={:?}, xfixes={})",
+            detect_display_backend(),
+            x11_watcher.is_some()
+        );
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let policy = privacy_policy.read().expect("linux privacy lock").clone();
+            if !policy.capture_enabled {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(NORMAL_POLL_INTERVAL) => continue,
+                }
+            }
+
+            // On X11 with XFixes, wait for an actual selection ownership event before reading
+            // targets/payloads — eliminates 4 Hz ConvertSelection polling on unchanged clipboards.
+            if detect_display_backend() == DisplayBackend::X11 {
+                if x11_watcher.is_none() && monitor_state.is_available() {
+                    x11_watcher = x11_backend::X11ChangeWatcher::try_connect();
+                }
+                if let Some(watcher) = x11_watcher.as_mut() {
+                    match watcher.poll_changed() {
+                        Ok(false) => {
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => break,
+                                _ = tokio::time::sleep(X11_EVENT_POLL_INTERVAL) => continue,
+                            }
+                        }
+                        Ok(true) => {}
+                        Err(_) => {
+                            x11_watcher = None;
+                        }
+                    }
+                }
+            } else {
+                x11_watcher = None;
+            }
+
+            let poll_res = read_snapshot_with_torn_retry(policy).await;
+            let (poll_input, err_reason): (
+                Result<Option<(LinuxClipboardSnapshot, [u8; 32])>, String>,
+                Option<String>,
+            ) = match poll_res {
+                Ok(Some(snap)) => match snap.fingerprint() {
+                    Some(hash) => (Ok(Some((snap, hash))), None),
+                    None => (Ok(None), None),
+                },
+                Ok(None) => (Ok(None), None),
+                Err(LinuxPlatformError::AttributionUnavailable)
+                | Err(LinuxPlatformError::TornRead) => (Ok(None), None),
+                Err(e) => {
+                    let msg = e.to_string();
+                    (Err(msg.clone()), Some(msg))
+                }
+            };
+
+            let decision = {
+                let mut tracker = global_self_write_tracker()
+                    .lock()
+                    .expect("linux self-write tracker lock");
+                let input_ref: Result<Option<(LinuxClipboardSnapshot, [u8; 32])>, &str> =
+                    match poll_input {
+                        Ok(opt) => Ok(opt),
+                        Err(ref msg) => Err(msg.as_str()),
+                    };
+                monitor_state.on_snapshot_poll_result(input_ref, &mut tracker)
+            };
+
+            let next_delay = match decision {
+                LinuxSnapshotPollDecision::Capture {
+                    payload,
+                    recovered,
+                    next_delay,
+                } => {
+                    if recovered {
+                        info!("linux clipboard monitor recovered");
+                    }
+                    if capture_tx.try_send(payload).is_err() {
+                        warn!("linux clipboard capture queue full or closed; dropping new snapshot");
+                    }
+                    next_delay
+                }
+                LinuxSnapshotPollDecision::SuppressedSelfWrite {
+                    recovered,
+                    next_delay,
+                } => {
+                    if recovered {
+                        info!("linux clipboard monitor recovered");
+                    }
+                    debug!("suppressed Linux clipboard self-write echo");
+                    next_delay
+                }
+                LinuxSnapshotPollDecision::Skip {
+                    recovered,
+                    next_delay,
+                } => {
+                    if recovered {
+                        info!("linux clipboard monitor recovered");
+                    }
+                    next_delay
+                }
+                LinuxSnapshotPollDecision::Unavailable {
+                    newly_unavailable,
+                    next_delay,
+                } => {
+                    if newly_unavailable {
+                        let reason = err_reason.unwrap_or_default();
+                        warn!(
+                            retry_ms = next_delay.as_millis() as u64,
+                            "linux clipboard monitor temporarily unavailable ({reason}); will retry"
+                        );
+                    }
+                    next_delay
+                }
+            };
+
+            let sleep_for = if x11_watcher.is_some() && monitor_state.is_available() {
+                X11_EVENT_POLL_INTERVAL
+            } else {
+                next_delay
+            };
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+        }
+        drop(capture_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), capture_worker).await;
+    }
+
+    async fn run_remote_paste_applier(
+        engine: Arc<UniSyncEngine>,
+        staging_root: PathBuf,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mut events = engine.subscribe();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                ev = events.recv() => {
+                    match ev {
+                        Ok(EngineEvent::RemotePasteReceived(record)) => {
+                            match prepare_record_write(&engine, &staging_root, &record, false, false).await {
+                                Ok(Some(prepared)) => {
+                                    engine.note_clipboard_materialized(&record, false);
+                                    let origin = record.id.to_string();
+                                    let write_res = tokio::task::spawn_blocking(move || {
+                                        apply_prepared_write_blocking(&prepared, &origin)
+                                    }).await;
+                                    match write_res {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(err)) => {
+                                            warn!(item_id = %record.id, error = %err, "failed applying remote paste to Linux clipboard");
+                                        }
+                                        Err(join_err) => {
+                                            warn!(item_id = %record.id, error = %join_err, "Linux clipboard write task panicked");
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    warn!(item_id = %record.id, error = %err, "failed preparing remote paste for Linux clipboard");
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Native multi-format Linux clipboard monitor and outbound writer service.
+    ///
+    /// Mirrors `WindowsClipboardService` and `MacosClipboardService`:
+    /// - Captures Files (`text/uri-list` / `x-special/gnome-copied-files`), Images
+    ///   (PNG/JPEG/BMP/TIFF), HTML/RTF, and UTF-8 Plain Text/URLs/Code/Colors.
+    /// - Applies incoming remote records asynchronously while preserving exact types and bytes.
+    /// - Eliminates echo loops via `application/x-unisync-origin` (X11), `SelfWriteTracker`
+    ///   content fingerprints (X11 + Wayland), and `UniSyncEngine::note_clipboard_materialized`.
+    pub struct LinuxClipboardService {
+        engine: Arc<UniSyncEngine>,
+        staging_root: PathBuf,
+        privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
+        shutdown_tx: watch::Sender<bool>,
+        _monitor_task: JoinHandle<()>,
+        _applier_task: JoinHandle<()>,
+    }
+
+    impl LinuxClipboardService {
+        pub fn start(
+            engine: Arc<UniSyncEngine>,
+            staging_root: PathBuf,
+        ) -> Result<Self, LinuxPlatformError> {
+            Self::start_with_policy(engine, staging_root, PrivacyPolicyConfig::default_enabled())
+        }
+
+        pub fn start_with_policy(
+            engine: Arc<UniSyncEngine>,
+            staging_root: PathBuf,
+            initial_policy: PrivacyPolicyConfig,
+        ) -> Result<Self, LinuxPlatformError> {
+            std::fs::create_dir_all(&staging_root)?;
+            engine.register_staging_root(&staging_root);
+
+            let privacy_policy = Arc::new(RwLock::new(initial_policy));
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let monitor_task = tokio::spawn(run_monitor_loop(
+                engine.clone(),
+                privacy_policy.clone(),
+                shutdown_rx.clone(),
+            ));
+            let applier_task = tokio::spawn(run_remote_paste_applier(
+                engine.clone(),
+                staging_root.clone(),
+                shutdown_rx,
+            ));
+
+            Ok(Self {
+                engine,
+                staging_root,
+                privacy_policy,
+                shutdown_tx,
+                _monitor_task: monitor_task,
+                _applier_task: applier_task,
+            })
+        }
+
+        /// Updates the monitor's live privacy policy (pause/resume & ignored apps).
+        pub fn set_privacy_policy(&self, policy: PrivacyPolicyConfig) {
+            *self.privacy_policy.write().expect("linux privacy lock") = policy;
+        }
+
+        /// Fetches/stages and validates any payload BEFORE touching the OS clipboard, then
+        /// writes the typed representations to X11/Wayland and awaits completion.
+        pub async fn write_record_and_wait(
+            &self,
+            record: PasteRecord,
+            plain_text_only: bool,
+        ) -> Result<(), LinuxPlatformError> {
+            let prepared = prepare_record_write(
+                &self.engine,
+                &self.staging_root,
+                &record,
+                plain_text_only,
+                true,
+            )
+            .await?
+            .ok_or_else(|| {
+                LinuxPlatformError::InvalidPayload("nothing writable in clipboard record".into())
+            })?;
+
+            self.engine
+                .note_clipboard_materialized(&record, plain_text_only);
+            let origin = record.id.to_string();
+            tokio::task::spawn_blocking(move || apply_prepared_write_blocking(&prepared, &origin))
+                .await
+                .map_err(|e| {
+                    LinuxPlatformError::ActionFailed(format!("clipboard write task failed: {e}"))
+                })?
+        }
+
+        pub fn staging_root(&self) -> &PathBuf {
+            &self.staging_root
+        }
+    }
+
+    impl Drop for LinuxClipboardService {
+        fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
+        }
+    }
+
+    /// Spawns a resilient multi-format clipboard monitor task feeding changes into `UniSyncEngine`.
+    pub fn spawn_linux_clipboard_monitor(engine: Arc<UniSyncEngine>) -> JoinHandle<()> {
+        let (_tx, rx) = watch::channel(false);
+        let policy = Arc::new(RwLock::new(PrivacyPolicyConfig::default_enabled()));
+        tokio::spawn(async move {
+            let _keep_tx = _tx;
+            run_monitor_loop(engine, policy, rx).await;
         })
     }
 
-    /// Enables or disables XDG login autostart (`~/.config/autostart/unisync.desktop`).
-    pub fn set_autostart(enabled: bool, exec_path: &str) -> Result<PathBuf, LinuxPlatformError> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var_os("HOME").unwrap_or_default();
-                PathBuf::from(home).join(".config")
-            });
-        let dir = base.join("autostart");
-        let desktop_file = dir.join("unisync.desktop");
-        if enabled {
-            std::fs::create_dir_all(&dir)?;
-            let content = format!(
-                "[Desktop Entry]\nType=Application\nName=UniSync\nComment=Free E2EE Universal Clipboard\nExec={exec_path}\nX-GNOME-Autostart-enabled=true\n"
-            );
-            std::fs::write(&desktop_file, content)?;
-        } else if desktop_file.exists() {
-            std::fs::remove_file(&desktop_file)?;
-        }
-        Ok(desktop_file)
-    }
+    pub use desktop::{
+        open_path_in_os, open_url_in_os, recognize_text_from_image_bytes, set_autostart,
+        simulate_paste_ctrl_v,
+    };
 }
 
 #[cfg(target_os = "linux")]
 pub use platform::{
-    detect_display_backend, read_clipboard_text, set_autostart, spawn_linux_clipboard_monitor,
-    write_clipboard_text,
+    detect_display_backend, open_path_in_os, open_url_in_os, read_clipboard_snapshot,
+    read_clipboard_text, recognize_text_from_image_bytes, set_autostart, simulate_paste_ctrl_v,
+    spawn_linux_clipboard_monitor, write_clipboard_files, write_clipboard_image,
+    write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
 };

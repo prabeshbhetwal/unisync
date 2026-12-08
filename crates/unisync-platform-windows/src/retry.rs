@@ -42,6 +42,7 @@ pub enum NextRetryStep {
 pub struct WindowsRevisionTracker {
     committed_seq: Option<u32>,
     in_flight_seq: Option<u32>,
+    pending_seq: Option<u32>,
     max_retries: u32,
 }
 
@@ -50,6 +51,7 @@ impl WindowsRevisionTracker {
         Self {
             committed_seq: Some(initial_seq),
             in_flight_seq: None,
+            pending_seq: None,
             max_retries,
         }
     }
@@ -62,12 +64,60 @@ impl WindowsRevisionTracker {
         self.in_flight_seq
     }
 
+    pub fn pending_seq(&self) -> Option<u32> {
+        self.pending_seq
+    }
+
+    /// Returns true if `seq` has already been committed or is currently being processed.
+    pub fn is_handled_or_in_flight(&self, seq: u32) -> bool {
+        self.committed_seq == Some(seq) || self.in_flight_seq == Some(seq)
+    }
+
     /// Records the sequence number produced by UniSync's own clipboard write so the monitor
     /// never recaptures it.
     pub fn mark_self_write(&mut self, seq: u32) {
         self.committed_seq = Some(seq);
         if self.in_flight_seq == Some(seq) {
             self.in_flight_seq = None;
+        }
+        if self.pending_seq == Some(seq) {
+            self.pending_seq = None;
+        }
+    }
+
+    /// Records a newly observed `WM_CLIPBOARDUPDATE` sequence number for a single serialized
+    /// worker without spawning parallel capture tasks. Returns `true` iff the worker should wake.
+    pub fn queue_update(&mut self, seq: u32) -> bool {
+        if self.committed_seq == Some(seq)
+            || self.in_flight_seq == Some(seq)
+            || self.pending_seq == Some(seq)
+        {
+            return false;
+        }
+        self.pending_seq = Some(seq);
+        true
+    }
+
+    /// Claims the latest queued sequence number for the serialized capture worker.
+    pub fn take_pending(&mut self) -> Option<u32> {
+        let seq = self.pending_seq.take()?;
+        if self.committed_seq == Some(seq) {
+            return None;
+        }
+        self.in_flight_seq = Some(seq);
+        Some(seq)
+    }
+
+    /// Marks a capture completed at `final_seq` (which may differ from `expected_seq` if
+    /// delayed OLE rendering incremented the sequence number while we held the clipboard open
+    /// under the same owner).
+    pub fn complete_revision(&mut self, expected_seq: u32, final_seq: u32) {
+        self.committed_seq = Some(final_seq);
+        if self.in_flight_seq == Some(expected_seq) || self.in_flight_seq == Some(final_seq) {
+            self.in_flight_seq = None;
+        }
+        if self.pending_seq == Some(expected_seq) || self.pending_seq == Some(final_seq) {
+            self.pending_seq = None;
         }
     }
 
@@ -78,6 +128,9 @@ impl WindowsRevisionTracker {
             return false;
         }
         self.in_flight_seq = Some(seq);
+        if self.pending_seq == Some(seq) {
+            self.pending_seq = None;
+        }
         true
     }
 
@@ -93,6 +146,9 @@ impl WindowsRevisionTracker {
                 self.committed_seq = Some(seq);
                 if self.in_flight_seq == Some(seq) {
                     self.in_flight_seq = None;
+                }
+                if self.pending_seq == Some(seq) {
+                    self.pending_seq = None;
                 }
                 NextRetryStep::Done
             }
@@ -115,6 +171,9 @@ impl WindowsRevisionTracker {
             AttemptOutcome::Superseded { observed_seq } => {
                 if self.in_flight_seq == Some(seq) {
                     self.in_flight_seq = None;
+                }
+                if self.pending_seq == Some(observed_seq) {
+                    self.pending_seq = None;
                 }
                 if observed_seq != seq
                     && self.committed_seq != Some(observed_seq)
@@ -247,5 +306,30 @@ mod tests {
         assert_eq!(tracker.committed_seq(), Some(21));
         assert!(!tracker.begin_update(21));
         assert!(tracker.begin_update(22));
+    }
+
+    #[test]
+    fn queue_update_coalesces_bursts_and_complete_revision_commits_delayed_render_seq() {
+        let mut tracker = WindowsRevisionTracker::new(50, 3);
+        assert!(!tracker.queue_update(50));
+
+        // Burst of Explorer updates before worker claims -> coalesces to latest seq (52)
+        assert!(tracker.queue_update(51));
+        assert!(tracker.queue_update(52));
+        assert!(!tracker.queue_update(52));
+        assert_eq!(tracker.pending_seq(), Some(52));
+
+        assert_eq!(tracker.take_pending(), Some(52));
+        assert_eq!(tracker.in_flight_seq(), Some(52));
+        assert_eq!(tracker.pending_seq(), None);
+
+        // Delayed OLE render bumped seq from 52 -> 53 while reading under the same owner,
+        // and WM_CLIPBOARDUPDATE(53) arrived while finishing:
+        assert!(tracker.queue_update(53));
+        tracker.complete_revision(52, 53);
+        assert_eq!(tracker.committed_seq(), Some(53));
+        assert_eq!(tracker.in_flight_seq(), None);
+        assert_eq!(tracker.pending_seq(), None);
+        assert_eq!(tracker.take_pending(), None);
     }
 }

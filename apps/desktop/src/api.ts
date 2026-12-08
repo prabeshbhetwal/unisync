@@ -43,7 +43,8 @@ export const api = {
   captureNow: () => invoke<boolean>("capture_now"),
   getItem: (itemId: string) => invoke<PasteItemDto>("get_item", { itemId }),
   getImage: (itemId: string, cachedOnly = false) => invoke<string>("get_image", { itemId, cachedOnly }),
-  fetchItem: (itemId: string) => invoke<boolean>("fetch_item", { itemId }),
+  fileItemAction: (itemId: string, action: "open" | "download") =>
+    invoke<string | null>("file_item_action", { itemId, action }),
   openLink: (itemId: string) => invoke<void>("open_link", { itemId }),
   copyValue: (value: string) => invoke<void>("copy_value", { value }),
   setRemoteArrivals: (enabled: boolean) => invoke<void>("set_remote_arrivals", { enabled }),
@@ -87,11 +88,16 @@ export const api = {
       newHtml: newHtml ?? null,
     }),
 
-  runOcr: (itemId: string) => invoke<string>("run_ocr", { itemId }),
+  runOcr: (itemId: string, thorough = false) => invoke<string>("run_ocr", { itemId, thorough }),
 
   // Pairing & Circle
   startPairingAcceptor: (mode: "Pin6" | "QrSecret") =>
     invoke<PairingOfferDto>("start_pairing_acceptor", { mode }),
+
+  cancelPairingAcceptor: (mode?: "Pin6" | "QrSecret" | null) =>
+    invoke<void>("cancel_pairing_acceptor", { mode: mode ?? null }),
+
+  resetPairingLockout: () => invoke<void>("reset_pairing_lockout"),
 
   pairWithPin: (addr: string, pin: string) =>
     invoke<string>("pair_with_pin", { addr, pin }),

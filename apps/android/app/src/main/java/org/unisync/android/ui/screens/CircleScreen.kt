@@ -1,5 +1,8 @@
 package org.unisync.android.ui.screens
 
+import android.animation.ValueAnimator
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,15 +62,18 @@ import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
-/** Tab 2 — Signed Circle header, device rows, Add device, Join circle (DESIGN.md §8.8/§10.6). */
+/** Nearby discovery, signed Circle members and pairing tools. */
 @Composable
 fun CircleScreen(
     status: EngineStatus?,
     actions: ClipActions,
+    active: Boolean,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
     var requesting by remember { mutableStateOf(false) }
+    val shownNearby = remember { mutableSetOf<String>() }
+    val nearby = status?.nearby.orEmpty()
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
@@ -76,30 +84,49 @@ fun CircleScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
-        item { CircleHeaderCard(status, actions) }
-        item { DevicesSection(status, actions) }
-        if (!status?.nearby.isNullOrEmpty()) {
-            item { Text("Nearby on this network", style = MaterialTheme.typography.titleMedium) }
-            items(status?.nearby.orEmpty(), key = { it.deviceId }) { peer ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(peer.name)
-                        Text(peer.platform, style = MaterialTheme.typography.bodySmall)
-                    }
-                    TextButton(enabled = !requesting && status?.nearbyPairing == null, onClick = {
-                        requesting = true
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.requestNearbyPairing(peer.deviceId) }.getOrNull()
-                            }
-                            requesting = false
-                            actions.message(
-                                if (result?.optBoolean("ok") == true) "Device paired"
-                                else result?.optString("error") ?: "Pairing request failed"
-                            )
-                        }
-                    }) { Text("Pair") }
+        item(key = "nearby-heading") {
+            Text("Nearby on this network", style = MaterialTheme.typography.titleMedium)
+        }
+        if (nearby.isEmpty()) {
+            item {
+                Text(
+                    "No nearby devices found yet.",
+                    color = UniSyncTheme.colors.text.secondary,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+        items(nearby, key = { "nearby-${it.deviceId}" }) { peer ->
+            val arrival = remember { Animatable(1f) }
+            LaunchedEffect(active) {
+                if (active && shownNearby.add(peer.deviceId) && ValueAnimator.areAnimatorsEnabled()) {
+                    arrival.snapTo(0.65f)
+                    arrival.animateTo(1f, tween(180))
+                } else {
+                    arrival.snapTo(1f)
                 }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = arrival.value },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(peer.name)
+                    Text(platformLabel(peer.platform), style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(enabled = !requesting && status?.nearbyPairing == null, onClick = {
+                    requesting = true
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching { UniSyncBridge.requestNearbyPairing(peer.deviceId) }.getOrNull()
+                        }
+                        requesting = false
+                        actions.message(
+                            if (result?.optBoolean("ok") == true) "Device paired"
+                            else result?.optString("error") ?: "Pairing request failed"
+                        )
+                    }
+                }) { Text("Pair") }
             }
         }
         status?.nearbyPairing?.takeUnless { it.incoming }?.let { prompt ->
@@ -107,7 +134,9 @@ fun CircleScreen(
                 Text("Waiting for ${prompt.deviceName}. Match this code on both devices · ${prompt.code}")
             }
         }
-        item { AddDeviceCard(status, actions) }
+        item { CircleHeaderCard(status, actions) }
+        item { DevicesSection(status, actions) }
+        item(key = "add-device") { AddDeviceCard(status, actions, active = active) }
         item { JoinCircleCard(actions) }
     }
 }

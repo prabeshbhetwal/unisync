@@ -25,6 +25,10 @@ struct PasteItem: Identifiable, Codable, Hashable {
     var cached = true
     var byteSize: Int? = nil
     var data: Data? = nil
+    var fileName: String? = nil
+    var mimeType: String? = nil
+    var clipboardHTML: String? = nil
+    var clipboardRTF: Data? = nil
 }
 enum TransportTier: String, Codable { case lan, meshVpn, p2p, relay, offline, seenOnLan
     var title: String {
@@ -77,7 +81,12 @@ struct CircleStatus {
     }
     var style: String { syncing || (onlineCount == 0 && viaRelay) ? "syncing" : onlineCount > 0 ? "online" : "localOnly" }
 }
-struct PairingSession { var pin: String; var uri: String; var expiresAt: Date }
+struct PairingSession {
+    var pin: String
+    var uri: String
+    var expiresAt: Date
+    var address: String? = nil
+}
 struct PendingDeleteToast { var item: PasteItem; var index: Int; var expiresAt: Date }
 struct ArrivalToast { var item: PasteItem }
 enum FeedFilter: String, CaseIterable, Identifiable {

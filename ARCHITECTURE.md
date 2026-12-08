@@ -158,12 +158,11 @@ Each peer maintains a prioritized list of candidate transports and automatically
 
 ### 6.3 Android (`apps/android` — Kotlin + Jetpack Compose + UniFFI)
 - **Shared Core via UniFFI:** `unisync-core` compiles to `arm64-v8a` / `armeabi-v7a` / `x86_64` `.so` libraries with zero-boilerplate Kotlin bindings.
-- **Incoming Sync (100% Automatic & Silent):** Persistent low-priority Foreground Service receives live remote deltas and writes directly to Android `ClipboardManager` (marking `ClipDescription` / internal hash to prevent echo).
-- **4-Layer Outgoing Capture (All Bundled in One Direct GitHub APK):**
+- **Incoming Sync:** The foreground service receives remote clips. A `ClipDescription` marker prevents text written by UniSync from being captured again. Files and images are available as typed attachments through the history and use Android content URIs for clipboard and sharing actions.
+- **Outgoing Capture on Android 10 and later:**
   1. **Standard Always-Available:** Android Share Sheet ingress + Quick Settings Tile ("Sync Clipboard Now") + foreground capture on app open.
   2. **Built-in UniSync Clipboard Keyboard (IME):** Custom `InputMethodService` giving one-tap access to full cross-device clipboard history, search, tags, and instant capture inside any app.
-  3. **`AccessibilityService` Capture:** Detects copy events and captures immediately without switching apps (zero external tools required).
-  4. **Opt-In Shizuku / One-Time ADB Power Mode:** Optional Settings toggle leveraging Shizuku (`IClipboard`) or `adb` (`READ_LOGS` / `SYSTEM_ALERT_WINDOW` / `appops`) for **100% silent background Android-to-Desktop capture** with zero accessibility overhead.
+  3. **Optional accessibility capture:** Runs a focused capture activity when Android exposes a supported Copy control or clipboard notification.
 - **Mobile Polish:** Camera QR scanner + 6-digit SPAKE2 PIN pairing, Android Keystore key wrapping, ML Kit on-demand OCR, metered-cellular download guard, `EXTRA_IS_SENSITIVE` password-manager filtering.
 
 ### 6.4 Desktop UX Specification (`apps/desktop`)
@@ -189,6 +188,6 @@ Each peer maintains a prioritized list of candidate transports and automatically
 | **Phase 0** | Spec (`ARCHITECTURE.md`), `GPL-3.0` `LICENSE`, toolchain provisioning on **PrabeshPC** (Rust + MSVC) & **PraBookPro** (Rust + Xcode + Android SDK). | Both machines compile `cargo test` cleanly. |
 | **Phase 1** | Cargo workspace + `unisync-protocol` + `unisync-core` (identity, SPAKE2 pairing, Signed Device Circle, SQLCipher + FTS5 + durable queue + CRDT sync, mDNS + Tailscale NIC ranking + `iroh` QUIC mTLS, lazy 1 MiB chunked file pull, encrypted export/import). | Automated multi-peer E2E test suite passes on both Windows & macOS. |
 | **Phase 2** | `unisync-platform-windows`, `unisync-platform-macos`, and `apps/desktop` (Tauri 2 UI: compact vertical popover default + horizontal bottom strip toggle, tray, pairing UI, 7-type multi-rep clipboard, lazy file paste, auto-paste, privacy filters). | **Live bidirectional Mac ↔ Windows sync verified between PraBookPro and PrabeshPC** (text, HTML, RTF, images, and lazy large files). |
-| **Phase 3** | UniFFI bindings + `apps/android` (Kotlin + Jetpack Compose, incoming foreground service, Share Sheet, Quick Tile, Clipboard Keyboard IME, `AccessibilityService`, opt-in Shizuku/ADB mode, QR/PIN pairing). | Signed sideloadable APK built & verified syncing with Mac & Windows. |
+| **Phase 3** | UniFFI bindings + `apps/android` (Kotlin + Jetpack Compose, incoming foreground service, Share Sheet, Quick Tile, Clipboard Keyboard IME, optional accessibility capture, QR/PIN pairing). | Signed sideloadable APK built & verified syncing with Mac & Windows. |
 | **Phase 4** | `unisync-relay` (Cloudflare Worker / Docker zero-knowledge offline mailbox), Native OS OCR (Vision/WinRT/ML Kit), drag-drop out, inline editor, URL previews, `unisync-cli` + `--headless`, authenticated `unisync-mcp`, `unisync-plugins`, `apps/extension`. | End-to-end tests across offline relay, CLI, MCP, OCR, and plugins. |
 | **Phase 5** | `unisync-platform-linux` (X11/Wayland + `libsecret`), `apps/ios` (SwiftUI + extensions via UniFFI), and GitHub Actions multi-OS release CI (`DMG`, `EXE/ZIP`, `AppImage/deb`, `APK`). | Tagged v1.0.0 multi-platform GitHub Release built at $0 cost. |

@@ -1,0 +1,1142 @@
+//! Pure-Rust X11 clipboard reader & multi-MIME ICCCM selection owner built on `x11rb`.
+//!
+//! Capabilities:
+//! - Multi-MIME selection ownership (`TARGETS`, `TIMESTAMP`, `MULTIPLE`, `INCR`,
+//!   `application/x-unisync-origin`, UTF-8 text, HTML, RTF, PNG/JPEG/BMP/TIFF images,
+//!   and `text/uri-list` + `x-special/gnome-copied-files`).
+//! - Privacy-first reading: inspects `TARGETS` and owner attribution (`WM_CLASS` / `_NET_WM_PID`)
+//!   and evaluates `evaluate_capture_policy` BEFORE reading any sensitive clipboard bytes.
+//! - Full `INCR` chunked transfer on both read and write so multi-megabyte images paste intact.
+//! - Self-ownership awareness so UniSync never recaptures its own X11 clipboard writes.
+
+use crate::media::{
+    advertised_has_gnome_file_format, advertised_has_uri_list_format,
+    decode_and_normalize_captured_image, decode_html_bytes, normalize_existing_linux_paths,
+    parse_gnome_copied_files, parse_uri_list, resolve_linux_snapshot_disposition,
+    trim_rtf_nul_padding, LinuxCaptureSelection, LinuxSnapshotDisposition,
+};
+use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tracing::{debug, warn};
+use unisync_core::{
+    evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
+    ORIGIN_MARKER_MIME,
+};
+use unisync_protocol::PlatformKind;
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::xfixes::{ConnectionExt as XFixesConnectionExt, SelectionEventMask};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt, CreateWindowAux,
+    EventMask, PropMode, Property, SelectionNotifyEvent, SelectionRequestEvent, Window,
+    WindowClass, SELECTION_NOTIFY_EVENT,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE};
+
+const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+const TARGET_READ_TIMEOUT: Duration = Duration::from_millis(1500);
+const OWNER_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+const INCR_STALE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+struct X11Atoms {
+    clipboard: Atom,
+    targets: Atom,
+    timestamp: Atom,
+    multiple: Atom,
+    incr: Atom,
+    atom_pair: Atom,
+    sel_prop: Atom,
+    wake: Atom,
+    origin_marker: Atom,
+    net_wm_pid: Atom,
+}
+
+impl X11Atoms {
+    fn intern(conn: &RustConnection) -> Result<Self, LinuxPlatformError> {
+        let intern = |name: &str| -> Result<Atom, LinuxPlatformError> {
+            let reply = conn
+                .intern_atom(false, name.as_bytes())
+                .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 intern {name}: {e}")))?
+                .reply()
+                .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 intern reply {name}: {e}")))?;
+            Ok(reply.atom)
+        };
+        Ok(Self {
+            clipboard: intern("CLIPBOARD")?,
+            targets: intern("TARGETS")?,
+            timestamp: intern("TIMESTAMP")?,
+            multiple: intern("MULTIPLE")?,
+            incr: intern("INCR")?,
+            atom_pair: intern("ATOM_PAIR")?,
+            sel_prop: intern("_UNISYNC_SEL_PROP")?,
+            wake: intern("_UNISYNC_WAKE")?,
+            origin_marker: intern(ORIGIN_MARKER_MIME)?,
+            net_wm_pid: intern("_NET_WM_PID")?,
+        })
+    }
+}
+
+struct PendingWriteCommand {
+    targets: Vec<(String, Vec<u8>)>,
+    origin_value: Vec<u8>,
+    ack: mpsc::Sender<Result<(), LinuxPlatformError>>,
+}
+
+struct OwnerThreadShared {
+    pending: Mutex<Option<PendingWriteCommand>>,
+    owner_window: Window,
+}
+
+struct X11OwnerHandle {
+    display_key: String,
+    shared: Arc<OwnerThreadShared>,
+    wake_conn: Mutex<RustConnection>,
+    wake_atom: Atom,
+}
+
+static X11_OWNER: OnceLock<Mutex<Option<Arc<X11OwnerHandle>>>> = OnceLock::new();
+
+fn owner_slot() -> &'static Mutex<Option<Arc<X11OwnerHandle>>> {
+    X11_OWNER.get_or_init(|| Mutex::new(None))
+}
+
+fn current_display_key() -> String {
+    std::env::var("DISPLAY").unwrap_or_default()
+}
+
+/// Returns our active X11 selection owner window ID if we own one on the current `DISPLAY`.
+pub fn our_owner_window_id() -> Option<Window> {
+    let key = current_display_key();
+    let guard = owner_slot().lock().ok()?;
+    guard
+        .as_ref()
+        .filter(|h| h.display_key == key)
+        .map(|h| h.shared.owner_window)
+}
+
+fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
+    let key = current_display_key();
+    if key.is_empty() {
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "DISPLAY environment variable is not set".into(),
+        ));
+    }
+
+    let mut guard = owner_slot().lock().expect("x11 owner slot lock");
+    if let Some(existing) = guard.as_ref() {
+        if existing.display_key == key {
+            return Ok(existing.clone());
+        }
+    }
+
+    let (owner_conn, screen_num) = RustConnection::connect(Some(&key)).map_err(|e| {
+        LinuxPlatformError::BackendUnavailable(format!("cannot open X11 display {key}: {e}"))
+    })?;
+    let atoms = X11Atoms::intern(&owner_conn)?;
+    let screen = &owner_conn.setup().roots[screen_num];
+    let owner_window = owner_conn
+        .generate_id()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 generate_id: {e}")))?;
+    owner_conn
+        .create_window(
+            COPY_DEPTH_FROM_PARENT,
+            owner_window,
+            screen.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 create_window: {e}")))?;
+    owner_conn
+        .flush()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
+
+    let (wake_conn, _) = RustConnection::connect(Some(&key)).map_err(|e| {
+        LinuxPlatformError::BackendUnavailable(format!("cannot open X11 wake conn {key}: {e}"))
+    })?;
+
+    let shared = Arc::new(OwnerThreadShared {
+        pending: Mutex::new(None),
+        owner_window,
+    });
+    let thread_shared = shared.clone();
+    let thread_key = key.clone();
+
+    std::thread::Builder::new()
+        .name("unisync-x11-selection".into())
+        .spawn(move || {
+            run_x11_owner_loop(owner_conn, atoms, thread_shared, &thread_key);
+        })?;
+
+    let handle = Arc::new(X11OwnerHandle {
+        display_key: key,
+        shared,
+        wake_conn: Mutex::new(wake_conn),
+        wake_atom: atoms.wake,
+    });
+    *guard = Some(handle.clone());
+    Ok(handle)
+}
+
+struct ActiveIncrTransfer {
+    target: Atom,
+    data: Arc<Vec<u8>>,
+    offset: usize,
+    started_at: Instant,
+}
+
+struct ServedPayload {
+    /// Atom -> payload bytes (includes `application/x-unisync-origin`)
+    by_atom: HashMap<Atom, Arc<Vec<u8>>>,
+    /// Ordered TARGETS list (`TARGETS`, `TIMESTAMP`, `MULTIPLE`, origin marker, offered MIME atoms)
+    targets_list: Vec<Atom>,
+    ownership_time: u32,
+}
+
+fn run_x11_owner_loop(
+    conn: RustConnection,
+    atoms: X11Atoms,
+    shared: Arc<OwnerThreadShared>,
+    display_key: &str,
+) {
+    let mut atom_cache: HashMap<String, Atom> = HashMap::new();
+    let mut current: Option<ServedPayload> = None;
+    let mut incr_transfers: HashMap<(Window, Atom), ActiveIncrTransfer> = HashMap::new();
+    let max_chunk = (conn.maximum_request_bytes() / 2).clamp(4096, 128 * 1024);
+
+    loop {
+        let event = match conn.wait_for_event() {
+            Ok(ev) => ev,
+            Err(err) => {
+                warn!(display = display_key, "X11 selection owner disconnected: {err}");
+                let mut slot = owner_slot().lock().expect("x11 owner slot lock");
+                if slot
+                    .as_ref()
+                    .is_some_and(|h| h.shared.owner_window == shared.owner_window)
+                {
+                    *slot = None;
+                }
+                break;
+            }
+        };
+
+        // Prune abandoned INCR transfers
+        if !incr_transfers.is_empty() {
+            incr_transfers.retain(|_, tr| tr.started_at.elapsed() < INCR_STALE_TIMEOUT);
+        }
+
+        match event {
+            Event::ClientMessage(msg) if msg.type_ == atoms.wake => {
+                let cmd = shared.pending.lock().expect("x11 pending lock").take();
+                if let Some(cmd) = cmd {
+                    let res = install_served_payload(
+                        &conn,
+                        atoms,
+                        shared.owner_window,
+                        &mut atom_cache,
+                        cmd.targets,
+                        cmd.origin_value,
+                    );
+                    match res {
+                        Ok(served) => {
+                            incr_transfers.clear();
+                            current = Some(served);
+                            let _ = cmd.ack.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let _ = cmd.ack.send(Err(err));
+                        }
+                    }
+                }
+            }
+            Event::SelectionRequest(req) => {
+                handle_selection_request(
+                    &conn,
+                    atoms,
+                    &req,
+                    current.as_ref(),
+                    &mut incr_transfers,
+                    max_chunk,
+                );
+            }
+            Event::PropertyNotify(prop) if prop.state == Property::DELETE => {
+                let key = (prop.window, prop.atom);
+                if let Some(tr) = incr_transfers.get_mut(&key) {
+                    if tr.offset >= tr.data.len() {
+                        let _ = conn.change_property8(
+                            PropMode::REPLACE,
+                            prop.window,
+                            prop.atom,
+                            tr.target,
+                            &[],
+                        );
+                        let _ = conn.flush();
+                        incr_transfers.remove(&key);
+                    } else {
+                        let end = (tr.offset + max_chunk).min(tr.data.len());
+                        let chunk = &tr.data[tr.offset..end];
+                        tr.offset = end;
+                        if conn
+                            .change_property8(
+                                PropMode::REPLACE,
+                                prop.window,
+                                prop.atom,
+                                tr.target,
+                                chunk,
+                            )
+                            .is_err()
+                        {
+                            incr_transfers.remove(&key);
+                        } else {
+                            let _ = conn.flush();
+                        }
+                    }
+                }
+            }
+            Event::SelectionClear(clear) if clear.selection == atoms.clipboard => {
+                current = None;
+                incr_transfers.clear();
+                debug!("UniSync lost X11 CLIPBOARD ownership to another application");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn intern_cached(
+    conn: &RustConnection,
+    cache: &mut HashMap<String, Atom>,
+    name: &str,
+) -> Result<Atom, LinuxPlatformError> {
+    if let Some(&atom) = cache.get(name) {
+        return Ok(atom);
+    }
+    let atom = conn
+        .intern_atom(false, name.as_bytes())
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("intern {name}: {e}")))?
+        .reply()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("intern reply {name}: {e}")))?
+        .atom;
+    cache.insert(name.to_string(), atom);
+    Ok(atom)
+}
+
+fn install_served_payload(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    owner_window: Window,
+    atom_cache: &mut HashMap<String, Atom>,
+    targets: Vec<(String, Vec<u8>)>,
+    origin_value: Vec<u8>,
+) -> Result<ServedPayload, LinuxPlatformError> {
+    let mut by_atom: HashMap<Atom, Arc<Vec<u8>>> = HashMap::new();
+    let mut targets_list = vec![atoms.targets, atoms.timestamp, atoms.multiple, atoms.origin_marker];
+    by_atom.insert(atoms.origin_marker, Arc::new(origin_value));
+
+    for (name, bytes) in targets {
+        let atom = intern_cached(conn, atom_cache, &name)?;
+        if !targets_list.contains(&atom) {
+            targets_list.push(atom);
+        }
+        by_atom.insert(atom, Arc::new(bytes));
+    }
+
+    conn.set_selection_owner(owner_window, atoms.clipboard, CURRENT_TIME)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("set_selection_owner: {e}")))?;
+    conn.flush()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
+
+    let owner = conn
+        .get_selection_owner(atoms.clipboard)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_selection_owner: {e}")))?
+        .reply()
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("get_selection_owner reply: {e}"))
+        })?
+        .owner;
+    if owner != owner_window {
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "failed to acquire X11 CLIPBOARD selection ownership".into(),
+        ));
+    }
+
+    Ok(ServedPayload {
+        by_atom,
+        targets_list,
+        ownership_time: CURRENT_TIME,
+    })
+}
+
+fn send_selection_notify(
+    conn: &RustConnection,
+    req: &SelectionRequestEvent,
+    property: Atom,
+) {
+    let notify = SelectionNotifyEvent {
+        response_type: SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time: req.time,
+        requestor: req.requestor,
+        selection: req.selection,
+        target: req.target,
+        property,
+    };
+    let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
+    let _ = conn.flush();
+}
+
+fn fulfill_single_target(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    requestor: Window,
+    target: Atom,
+    property: Atom,
+    served: &ServedPayload,
+    incr_transfers: &mut HashMap<(Window, Atom), ActiveIncrTransfer>,
+    max_chunk: usize,
+) -> bool {
+    if target == atoms.targets {
+        return conn
+            .change_property32(
+                PropMode::REPLACE,
+                requestor,
+                property,
+                AtomEnum::ATOM,
+                &served.targets_list,
+            )
+            .is_ok();
+    }
+    if target == atoms.timestamp {
+        return conn
+            .change_property32(
+                PropMode::REPLACE,
+                requestor,
+                property,
+                AtomEnum::INTEGER,
+                &[served.ownership_time],
+            )
+            .is_ok();
+    }
+    let Some(data) = served.by_atom.get(&target) else {
+        return false;
+    };
+    if data.len() <= max_chunk {
+        return conn
+            .change_property8(PropMode::REPLACE, requestor, property, target, data)
+            .is_ok();
+    }
+
+    // Large payload -> ICCCM INCR protocol
+    let _ = conn.change_window_attributes(
+        requestor,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    );
+    let total_u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    if conn
+        .change_property32(
+            PropMode::REPLACE,
+            requestor,
+            property,
+            atoms.incr,
+            &[total_u32],
+        )
+        .is_err()
+    {
+        return false;
+    }
+    incr_transfers.insert(
+        (requestor, property),
+        ActiveIncrTransfer {
+            target,
+            data: data.clone(),
+            offset: 0,
+            started_at: Instant::now(),
+        },
+    );
+    true
+}
+
+fn handle_selection_request(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    req: &SelectionRequestEvent,
+    current: Option<&ServedPayload>,
+    incr_transfers: &mut HashMap<(Window, Atom), ActiveIncrTransfer>,
+    max_chunk: usize,
+) {
+    let Some(served) = current else {
+        send_selection_notify(conn, req, NONE);
+        return;
+    };
+    if req.selection != atoms.clipboard {
+        send_selection_notify(conn, req, NONE);
+        return;
+    }
+
+    if req.target == atoms.multiple {
+        if req.property == NONE {
+            send_selection_notify(conn, req, NONE);
+            return;
+        }
+        let pairs_opt = conn
+            .get_property(false, req.requestor, req.property, AtomEnum::ANY, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect::<Vec<u32>>()));
+        let Some(mut pairs) = pairs_opt else {
+            send_selection_notify(conn, req, NONE);
+            return;
+        };
+        for chunk in pairs.chunks_exact_mut(2) {
+            let sub_target = chunk[0];
+            let sub_prop = chunk[1];
+            if sub_prop == NONE
+                || !fulfill_single_target(
+                    conn,
+                    atoms,
+                    req.requestor,
+                    sub_target,
+                    sub_prop,
+                    served,
+                    incr_transfers,
+                    max_chunk,
+                )
+            {
+                chunk[1] = NONE;
+            }
+        }
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            req.requestor,
+            req.property,
+            atoms.atom_pair,
+            &pairs,
+        );
+        send_selection_notify(conn, req, req.property);
+        return;
+    }
+
+    // Per ICCCM 2.2: obsolete clients may pass property=NONE, meaning use target as property.
+    let dest_prop = if req.property == NONE {
+        req.target
+    } else {
+        req.property
+    };
+    if fulfill_single_target(
+        conn,
+        atoms,
+        req.requestor,
+        req.target,
+        dest_prop,
+        served,
+        incr_transfers,
+        max_chunk,
+    ) {
+        send_selection_notify(conn, req, dest_prop);
+    } else {
+        send_selection_notify(conn, req, NONE);
+    }
+}
+
+/// Writes multi-MIME targets to the X11 `CLIPBOARD` selection atomically and awaits ownership ack.
+pub fn write_x11_targets(
+    targets: Vec<(String, Vec<u8>)>,
+    origin_value: Vec<u8>,
+) -> Result<(), LinuxPlatformError> {
+    let handle = get_or_start_owner()?;
+    let (ack_tx, ack_rx) = mpsc::channel();
+    {
+        let mut pending = handle.shared.pending.lock().expect("x11 pending lock");
+        *pending = Some(PendingWriteCommand {
+            targets,
+            origin_value,
+            ack: ack_tx,
+        });
+    }
+
+    let wake_msg = ClientMessageEvent::new(
+        32,
+        handle.shared.owner_window,
+        handle.wake_atom,
+        [1u32, 0, 0, 0, 0],
+    );
+    let wake_res = {
+        let wake_conn = handle.wake_conn.lock().expect("x11 wake conn lock");
+        wake_conn
+            .send_event(false, handle.shared.owner_window, EventMask::NO_EVENT, wake_msg)
+            .and_then(|_| wake_conn.flush())
+    };
+    if let Err(err) = wake_res {
+        // Invalidate stale owner handle so the next attempt reconnects cleanly.
+        let mut slot = owner_slot().lock().expect("x11 owner slot lock");
+        *slot = None;
+        return Err(LinuxPlatformError::BackendUnavailable(format!(
+            "failed waking X11 selection owner: {err}"
+        )));
+    }
+
+    ack_rx
+        .recv_timeout(OWNER_ACK_TIMEOUT)
+        .map_err(|_| LinuxPlatformError::BackendUnavailable("timed out waiting for X11 clipboard ownership".into()))?
+}
+
+// -----------------------------------------------------------------------------
+// X11 Reader (Privacy-First TARGETS Probe + Owner Attribution + INCR Support)
+// -----------------------------------------------------------------------------
+
+fn read_owner_attribution(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    start_win: Window,
+) -> (Option<String>, Option<String>) {
+    let mut win = start_win;
+    for _ in 0..6 {
+        if win == NONE {
+            break;
+        }
+        // Check WM_CLASS (`instance\0Class\0`)
+        if let Ok(cookie) = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256) {
+            if let Ok(reply) = cookie.reply() {
+                if !reply.value.is_empty() {
+                    let parts: Vec<String> = reply
+                        .value
+                        .split(|&b| b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect();
+                    if let Some(instance) = parts.first() {
+                        let class_name = parts.get(1).unwrap_or(instance);
+                        return (Some(instance.clone()), Some(class_name.clone()));
+                    }
+                }
+            }
+        }
+        // Fallback: _NET_WM_PID -> /proc/<pid>/comm
+        if let Ok(cookie) = conn.get_property(false, win, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1) {
+            if let Ok(reply) = cookie.reply() {
+                if let Some(pid) = reply.value32().and_then(|mut it| it.next()) {
+                    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+                        let clean = comm.trim().to_string();
+                        if !clean.is_empty() {
+                            return (Some(clean.clone()), Some(clean));
+                        }
+                    }
+                }
+            }
+        }
+        match conn.query_tree(win).ok().and_then(|c| c.reply().ok()) {
+            Some(tree) if tree.parent != NONE && tree.parent != tree.root => win = tree.parent,
+            _ => break,
+        }
+    }
+    (None, None)
+}
+
+fn read_selection_target_raw(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    req_win: Window,
+    owner_before: Window,
+    target: Atom,
+) -> Result<Option<(Atom, u8, Vec<u8>)>, LinuxPlatformError> {
+    let _ = conn.delete_property(req_win, atoms.sel_prop);
+    conn.convert_selection(req_win, atoms.clipboard, target, atoms.sel_prop, CURRENT_TIME)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("convert_selection: {e}")))?;
+    conn.flush()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
+
+    let deadline = Instant::now() + TARGET_READ_TIMEOUT;
+    let mut sleep_ms = 1u64;
+    let mut checks = 0u32;
+
+    let notified_prop = loop {
+        while let Some(ev) = conn
+            .poll_for_event()
+            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 poll_for_event: {e}")))?
+        {
+            if let Event::SelectionNotify(sn) = ev {
+                if sn.requestor == req_win && sn.selection == atoms.clipboard && sn.target == target {
+                    if sn.property == NONE {
+                        return Ok(None);
+                    }
+                    break;
+                }
+            }
+        }
+        // Re-check if property was already set by SelectionNotify above
+        let check = conn
+            .get_property(false, req_win, atoms.sel_prop, AtomEnum::ANY, 0, 0)
+            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property check: {e}")))?
+            .reply()
+            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property reply: {e}")))?;
+        if check.type_ != NONE {
+            break atoms.sel_prop;
+        }
+        // Fast bail-out if selection owner changed or exited while waiting (prevents 1.5s stall)
+        checks += 1;
+        if checks % 4 == 0 {
+            let cur_owner = conn
+                .get_selection_owner(atoms.clipboard)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.owner);
+            if cur_owner != Some(owner_before) {
+                return Err(LinuxPlatformError::TornRead);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+        sleep_ms = (sleep_ms * 2).min(15);
+    };
+
+    let reply = conn
+        .get_property(true, req_win, notified_prop, AtomEnum::ANY, 0, (MAX_READ_BYTES / 4) as u32)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property: {e}")))?
+        .reply()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property reply: {e}")))?;
+
+    if reply.type_ == NONE {
+        return Ok(None);
+    }
+
+    if reply.type_ != atoms.incr {
+        return Ok(Some((reply.type_, reply.format, reply.value)));
+    }
+
+    // Receive ICCCM INCR chunked payload
+    let mut accumulated = Vec::new();
+    let mut final_type = target;
+    let mut final_format = 8u8;
+    let incr_deadline = Instant::now() + Duration::from_secs(8);
+    let mut incr_sleep = 1u64;
+
+    loop {
+        let mut saw_new_value = false;
+        while let Some(ev) = conn
+            .poll_for_event()
+            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 incr poll: {e}")))?
+        {
+            if let Event::PropertyNotify(pn) = ev {
+                if pn.window == req_win && pn.atom == notified_prop && pn.state == Property::NEW_VALUE {
+                    saw_new_value = true;
+                }
+            }
+        }
+        if saw_new_value {
+            incr_sleep = 1;
+            let chunk_reply = conn
+                .get_property(true, req_win, notified_prop, AtomEnum::ANY, 0, (MAX_READ_BYTES / 4) as u32)
+                .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("incr get_property: {e}")))?
+                .reply()
+                .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("incr get_property reply: {e}")))?;
+            if chunk_reply.value.is_empty() {
+                break;
+            }
+            if accumulated.len().saturating_add(chunk_reply.value.len()) > MAX_READ_BYTES {
+                return Ok(None);
+            }
+            final_type = chunk_reply.type_;
+            final_format = chunk_reply.format;
+            accumulated.extend_from_slice(&chunk_reply.value);
+            let _ = conn.flush();
+        } else {
+            if Instant::now() >= incr_deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(incr_sleep));
+            incr_sleep = (incr_sleep * 2).min(15);
+        }
+    }
+
+    Ok(Some((final_type, final_format, accumulated)))
+}
+
+fn find_advertised_atom(
+    advertised: &[(String, Atom)],
+    candidates: &[&str],
+) -> Option<(String, Atom)> {
+    for &wanted in candidates {
+        if let Some((name, atom)) = advertised
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
+        {
+            return Some((name.clone(), *atom));
+        }
+    }
+    None
+}
+
+/// Event-driven XFixes clipboard change watcher.
+///
+/// Receives `XFixesSelectionNotify` whenever any X11 application claims `CLIPBOARD`,
+/// eliminating redundant `ConvertSelection` polling on unchanged clipboards while detecting
+/// new copies in milliseconds.
+pub struct X11ChangeWatcher {
+    display_key: String,
+    conn: RustConnection,
+    clipboard_atom: Atom,
+    initial_pending: bool,
+}
+
+impl X11ChangeWatcher {
+    pub fn try_connect() -> Option<Self> {
+        let key = current_display_key();
+        if key.is_empty() {
+            return None;
+        }
+        let (conn, screen_num) = RustConnection::connect(Some(&key)).ok()?;
+        let clipboard_atom = conn
+            .intern_atom(false, b"CLIPBOARD")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        // Initialize XFixes extension and subscribe to CLIPBOARD ownership changes
+        conn.xfixes_query_version(5, 0).ok()?.reply().ok()?;
+        let root = conn.setup().roots[screen_num].root;
+        conn.xfixes_select_selection_input(
+            root,
+            clipboard_atom,
+            SelectionEventMask::SET_SELECTION_OWNER,
+        )
+        .ok()?;
+        conn.flush().ok()?;
+        Some(Self {
+            display_key: key,
+            conn,
+            clipboard_atom,
+            initial_pending: true,
+        })
+    }
+
+    /// Returns `Ok(true)` if a non-self X11 clipboard change occurred since the last check.
+    pub fn poll_changed(&mut self) -> Result<bool, LinuxPlatformError> {
+        if self.display_key != current_display_key() {
+            return Err(LinuxPlatformError::BackendUnavailable(
+                "X11 DISPLAY changed".into(),
+            ));
+        }
+        if self.initial_pending {
+            self.initial_pending = false;
+            return Ok(true);
+        }
+        let mut changed = false;
+        let our_win = our_owner_window_id();
+        while let Some(ev) = self.conn.poll_for_event().map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("xfixes poll_for_event: {e}"))
+        })? {
+            if let Event::XfixesSelectionNotify(sn) = ev {
+                if sn.selection == self.clipboard_atom
+                    && sn.owner != NONE
+                    && our_win != Some(sn.owner)
+                {
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Reads a full multi-format snapshot from the X11 `CLIPBOARD` selection using `x11rb`.
+///
+/// Evaluates `evaluate_capture_policy` strictly BEFORE reading any payload target bytes.
+pub fn read_x11_snapshot(
+    policy: &PrivacyPolicyConfig,
+) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
+    let key = current_display_key();
+    if key.is_empty() {
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "DISPLAY environment variable is not set".into(),
+        ));
+    }
+
+    let (conn, screen_num) = RustConnection::connect(Some(&key)).map_err(|e| {
+        LinuxPlatformError::BackendUnavailable(format!("cannot open X11 display {key}: {e}"))
+    })?;
+    let atoms = X11Atoms::intern(&conn)?;
+
+    let owner_before = conn
+        .get_selection_owner(atoms.clipboard)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_selection_owner: {e}")))?
+        .reply()
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("get_selection_owner reply: {e}"))
+        })?
+        .owner;
+    if owner_before == NONE {
+        return Ok(None);
+    }
+    if our_owner_window_id() == Some(owner_before) {
+        return Ok(None);
+    }
+
+    let screen = &conn.setup().roots[screen_num];
+    let req_win = conn
+        .generate_id()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 generate_id: {e}")))?;
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        req_win,
+        screen.root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 create_window: {e}")))?;
+    conn.flush()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
+
+    let result = read_x11_snapshot_with_window(&conn, atoms, req_win, owner_before, policy);
+    let _ = conn.destroy_window(req_win);
+    let _ = conn.flush();
+    result
+}
+
+fn read_x11_snapshot_with_window(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    req_win: Window,
+    owner_before: Window,
+    policy: &PrivacyPolicyConfig,
+) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
+    let (source_app_id, source_app_name) = read_owner_attribution(conn, atoms, owner_before);
+
+    // 1. Read TARGETS first (metadata only — no sensitive payload bytes yet!)
+    let mut advertised: Vec<(String, Atom)> = Vec::new();
+    if let Some((_, format, raw_atoms)) =
+        read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?
+    {
+        if format == 32 {
+            for chunk in raw_atoms.chunks_exact(4) {
+                let atom = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if atom == NONE {
+                    continue;
+                }
+                if let Ok(cookie) = conn.get_atom_name(atom) {
+                    if let Ok(reply) = cookie.reply() {
+                        let name = String::from_utf8_lossy(&reply.name).into_owned();
+                        if !name.is_empty() {
+                            advertised.push((name, atom));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let advertised_formats: Vec<String> = advertised.iter().map(|(n, _)| n.clone()).collect();
+    let probe = ClipboardProbe {
+        platform: Some(PlatformKind::Linux),
+        advertised_formats: advertised_formats.clone(),
+        source_app_id,
+        source_app_name,
+        ..Default::default()
+    };
+
+    // Fail closed if user configured excluded apps and X11 owner attribution is unavailable.
+    if probe.source_app_name.is_none()
+        && probe.source_app_id.is_none()
+        && (!policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty())
+    {
+        return Err(LinuxPlatformError::AttributionUnavailable);
+    }
+
+    if matches!(
+        evaluate_capture_policy(&probe, policy),
+        CaptureDecision::Ignore { .. }
+    ) {
+        return Ok(None);
+    }
+
+    // 2. Check File targets (`x-special/gnome-copied-files`, `text/uri-list`)
+    let mut has_file_uri = false;
+    let mut raw_file_paths = Vec::new();
+    if advertised_has_gnome_file_format(&advertised_formats) {
+        if let Some((_, atom)) = find_advertised_atom(&advertised, &["x-special/gnome-copied-files"]) {
+            if let Some((_, _, bytes)) =
+                read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+            {
+                let parsed = parse_gnome_copied_files(&bytes);
+                has_file_uri |= parsed.has_file_uri;
+                raw_file_paths.extend(parsed.paths);
+            }
+        }
+    }
+    if raw_file_paths.is_empty() && advertised_has_uri_list_format(&advertised_formats) {
+        if let Some((_, atom)) = find_advertised_atom(&advertised, &["text/uri-list"]) {
+            if let Some((_, _, bytes)) =
+                read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+            {
+                let parsed = parse_uri_list(&bytes);
+                has_file_uri |= parsed.has_file_uri;
+                raw_file_paths.extend(parsed.paths);
+            }
+        }
+    }
+    let existing_files = normalize_existing_linux_paths(raw_file_paths);
+
+    // If file formats are advertised (and confirmed file://), do not waste work reading images/text
+    if advertised_has_gnome_file_format(&advertised_formats) || has_file_uri {
+        let owner_after = conn
+            .get_selection_owner(atoms.clipboard)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.owner);
+        if owner_after != Some(owner_before) {
+            return Err(LinuxPlatformError::TornRead);
+        }
+        return match resolve_linux_snapshot_disposition(
+            &advertised_formats,
+            has_file_uri,
+            !existing_files.is_empty(),
+            None,
+            None,
+            None,
+            false,
+        ) {
+            LinuxSnapshotDisposition::Capture(LinuxCaptureSelection::Files) => {
+                Ok(Some(LinuxClipboardSnapshot {
+                    probe,
+                    files: existing_files,
+                    ..Default::default()
+                }))
+            }
+            _ => Ok(None),
+        };
+    }
+
+    // 3. Read Image targets (PNG > JPEG > TIFF > BMP)
+    let mut image = None;
+    for mime in ["image/png", "image/jpeg", "image/tiff", "image/bmp", "image/x-ms-bmp"] {
+        if let Some((_, atom)) = find_advertised_atom(&advertised, &[mime]) {
+            if let Some((_, _, bytes)) =
+                read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+            {
+                if let Some(decoded) = decode_and_normalize_captured_image(&bytes) {
+                    image = Some(decoded);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Read RichText (HTML / RTF) and PlainText (UTF8_STRING > text/plain;charset=utf-8 > text/plain > STRING)
+    let html = if let Some((_, atom)) =
+        find_advertised_atom(&advertised, &["text/html", "text/html;charset=utf-8"])
+    {
+        read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+            .and_then(|(_, _, bytes)| decode_html_bytes(&bytes))
+    } else {
+        None
+    };
+
+    let rtf = if let Some((_, atom)) =
+        find_advertised_atom(&advertised, &["text/rtf", "application/rtf"])
+    {
+        read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+            .and_then(|(_, _, bytes)| trim_rtf_nul_padding(bytes))
+    } else {
+        None
+    };
+
+    let mut plain_text = None;
+    for text_target in [
+        "UTF8_STRING",
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "text/plain",
+        "STRING",
+        "TEXT",
+    ] {
+        if let Some((_, atom)) = find_advertised_atom(&advertised, &[text_target]) {
+            if let Some((_, _, bytes)) =
+                read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+            {
+                let s = String::from_utf8_lossy(&bytes).into_owned();
+                if !s.is_empty() {
+                    plain_text = Some(s);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback when a legacy X11 client does not advertise TARGETS at all: probe UTF8_STRING / STRING
+    if advertised.is_empty() && plain_text.is_none() && image.is_none() {
+        for fallback_name in ["UTF8_STRING", "STRING"] {
+            if let Ok(atom_reply) = conn
+                .intern_atom(false, fallback_name.as_bytes())
+                .and_then(|c| Ok(c.reply()))
+            {
+                if let Ok(atom) = atom_reply.map(|r| r.atom) {
+                    if let Some((_, _, bytes)) =
+                        read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+                    {
+                        let s = String::from_utf8_lossy(&bytes).into_owned();
+                        if !s.is_empty() {
+                            plain_text = Some(s);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Torn-read check
+    let owner_after = conn
+        .get_selection_owner(atoms.clipboard)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.owner);
+    if owner_after != Some(owner_before) {
+        return Err(LinuxPlatformError::TornRead);
+    }
+
+    match resolve_linux_snapshot_disposition(
+        &advertised_formats,
+        false,
+        false,
+        image.as_ref().map(|i| i.mime_type.as_str()),
+        plain_text.as_deref(),
+        html.as_deref(),
+        rtf.is_some(),
+    ) {
+        LinuxSnapshotDisposition::Capture(LinuxCaptureSelection::Image) => {
+            Ok(Some(LinuxClipboardSnapshot {
+                probe,
+                image,
+                ..Default::default()
+            }))
+        }
+        LinuxSnapshotDisposition::Capture(LinuxCaptureSelection::RichText) => {
+            Ok(Some(LinuxClipboardSnapshot {
+                probe,
+                text: plain_text,
+                html,
+                rtf,
+                ..Default::default()
+            }))
+        }
+        _ => Ok(None),
+    }
+}

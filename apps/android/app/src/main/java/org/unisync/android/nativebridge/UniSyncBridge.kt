@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -21,8 +22,12 @@ data class PasteItem(
     val tags: List<String>,
     val totalSizeBytes: Long,
     val fileName: String?,
-    val blobCached: Boolean
-)
+    val blobCached: Boolean,
+    val mimeType: String? = null,
+    val clipboardHtml: String? = null
+) {
+    val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
+}
 
 data class PeerInfo(
     val deviceId: String,
@@ -78,7 +83,8 @@ data class FileTransfer(
     val status: String,
     val currentFile: String?,
     val note: String?,
-    val error: String?
+    val error: String?,
+    val savedPaths: List<String>
 )
 
 data class UpdateCheckInfo(
@@ -107,12 +113,6 @@ object UniSyncBridge {
 
     private val _remotePastes = MutableSharedFlow<PasteItem>(extraBufferCapacity = 64)
     val remotePastes: SharedFlow<PasteItem> = _remotePastes
-
-    /** Hash of the most recent remote write applied to Android ClipboardManager to prevent echo loops. */
-    @Volatile
-    var lastAppliedRemoteHash: Int = 0
-    @Volatile
-    var lastAppliedRemoteAtMs: Long = 0L
 
     private fun ensureLoaded() {
         if (!libraryLoaded) {
@@ -151,7 +151,8 @@ object UniSyncBridge {
     ): String
 
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
-    private external fun nativeCaptureFile(path: String, sourceApp: String): String
+    private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String): String
+    private external fun nativeCleanupClipboardImports(): String
     private external fun nativePullBlob(itemId: String, outPath: String): String
     private external fun nativeSendFiles(peerId: String, pathsJson: String, note: String): String
     private external fun nativeListTransfers(): String
@@ -162,6 +163,7 @@ object UniSyncBridge {
     private external fun nativeCheckForUpdates(feedUrl: String): String
     private external fun nativeDownloadVerifiedUpdate(feedUrl: String, destDir: String): String
     private external fun nativeStartPairing(qrMode: Boolean): String
+    private external fun nativeCancelPinPairing()
     private external fun nativePairWithPin(addr: String, pin: String): String
     private external fun nativePairWithQr(uri: String): String
     private external fun nativeRequestNearbyPairing(deviceId: String): String
@@ -183,10 +185,12 @@ object UniSyncBridge {
             }
 
             override fun onStateChanged() {
-                _stateVersion.value = _stateVersion.value + 1
+                _stateVersion.update { it + 1 }
             }
         }
-        return JSONObject(nativeStart(dataDir, deviceName, port, cb))
+        val result = JSONObject(nativeStart(dataDir, deviceName, port, cb))
+        if (result.optBoolean("ok")) _stateVersion.update { it + 1 }
+        return result
     }
 
     fun stop() {
@@ -275,32 +279,34 @@ object UniSyncBridge {
         isSensitive: Boolean = false
     ): JSONObject {
         ensureLoaded()
-        val now = System.currentTimeMillis()
-        if (text.hashCode() == lastAppliedRemoteHash && (now - lastAppliedRemoteAtMs) < 3_000L) {
-            return JSONObject().put("ok", true).put("suppressed", true)
-        }
         val res = JSONObject(nativeCaptureText(text, html ?: "", sourceApp, isSensitive))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
     fun captureImage(bytes: ByteArray, mimeType: String, sourceApp: String = "Android"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeCaptureImage(bytes, mimeType, sourceApp))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
-    fun captureFile(path: String, sourceApp: String = "Android"): JSONObject {
+    fun captureFiles(paths: List<String>, sourceApp: String = "Android"): JSONObject {
         ensureLoaded()
-        val res = JSONObject(nativeCaptureFile(path, sourceApp))
-        _stateVersion.value = _stateVersion.value + 1
+        val res = JSONObject(nativeCaptureFiles(JSONArray(paths).toString(), sourceApp))
+        _stateVersion.update { it + 1 }
         return res
+    }
+
+    fun cleanupClipboardImports() {
+        if (libraryLoaded) nativeCleanupClipboardImports()
     }
 
     fun pullBlob(itemId: String, outPath: String): JSONObject {
         ensureLoaded()
-        return JSONObject(nativePullBlob(itemId, outPath))
+        val res = JSONObject(nativePullBlob(itemId, outPath))
+        if (res.optBoolean("ok")) _stateVersion.update { it + 1 }
+        return res
     }
 
     // Direct Any-Size File Transfers
@@ -308,7 +314,7 @@ object UniSyncBridge {
         ensureLoaded()
         val jsonArr = JSONArray(paths).toString()
         val res = JSONObject(nativeSendFiles(peerId, jsonArr, note ?: ""))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
@@ -319,6 +325,7 @@ object UniSyncBridge {
         val arr = resp.optJSONArray("data") ?: return emptyList()
         return (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
+            val paths = o.optJSONArray("saved_paths") ?: JSONArray()
             FileTransfer(
                 transferId = o.optString("transfer_id"),
                 direction = o.optString("direction"),
@@ -332,7 +339,8 @@ object UniSyncBridge {
                 status = o.optString("status"),
                 currentFile = o.optString("current_file").takeIf { it.isNotEmpty() && it != "null" },
                 note = o.optString("note").takeIf { it.isNotEmpty() && it != "null" },
-                error = o.optString("error").takeIf { it.isNotEmpty() && it != "null" }
+                error = o.optString("error").takeIf { it.isNotEmpty() && it != "null" },
+                savedPaths = (0 until paths.length()).map { paths.getString(it) }
             )
         }
     }
@@ -340,21 +348,21 @@ object UniSyncBridge {
     fun acceptTransfer(transferId: String, saveDir: String? = null): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeAcceptTransfer(transferId, saveDir ?: ""))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
     fun declineTransfer(transferId: String, reason: String = "Declined"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeDeclineTransfer(transferId, reason))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
     fun cancelTransfer(transferId: String, reason: String = "Cancelled"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeCancelTransfer(transferId, reason))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
@@ -393,38 +401,43 @@ object UniSyncBridge {
         return JSONObject(nativeStartPairing(qrMode))
     }
 
+    fun cancelPinPairing() {
+        ensureLoaded()
+        nativeCancelPinPairing()
+    }
+
     fun pairWithPin(addr: String, pin: String): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativePairWithPin(addr, pin))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
     fun pairWithQr(uri: String): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativePairWithQr(uri))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
     fun deleteItem(itemId: String, localOnly: Boolean = false): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeDeleteItem(itemId, localOnly))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
     fun setPinned(itemId: String, pinned: Boolean): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeSetPinned(itemId, pinned))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
     fun revokeDevice(deviceId: String, reason: String = "revoked from Android"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeRevokeDevice(deviceId, reason))
-        _stateVersion.value = _stateVersion.value + 1
+        _stateVersion.update { it + 1 }
         return res
     }
 
@@ -453,7 +466,9 @@ object UniSyncBridge {
             tags = tags,
             totalSizeBytes = o.optLong("total_size_bytes"),
             fileName = o.optString("file_name").takeIf { it.isNotEmpty() && it != "null" },
-            blobCached = o.optBoolean("blob_cached", true)
+            blobCached = o.optBoolean("blob_cached", true),
+            mimeType = o.optString("mime_type").takeIf { it.isNotEmpty() && it != "null" },
+            clipboardHtml = o.optString("clipboard_html").takeIf { it.isNotEmpty() && it != "null" }
         )
     }
 }

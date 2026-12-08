@@ -1,9 +1,17 @@
 use crate::ffi;
 use crate::PlatformError;
 
-/// Runs native Apple Vision OCR (`VNRecognizeTextRequest` with `.accurate` recognition level
-/// and automatic language detection) directly on raw PNG/JPEG/TIFF/HEIC image bytes.
+/// Runs the fast Apple Vision text-recognition path on encoded image bytes.
 pub fn recognize_text_from_image_bytes(image_bytes: &[u8]) -> Result<String, PlatformError> {
+    recognize_text(image_bytes, false)
+}
+
+/// Runs Apple Vision with language detection and correction for a more thorough scan.
+pub fn recognize_text_thoroughly(image_bytes: &[u8]) -> Result<String, PlatformError> {
+    recognize_text(image_bytes, true)
+}
+
+fn recognize_text(image_bytes: &[u8], thorough: bool) -> Result<String, PlatformError> {
     if image_bytes.is_empty() {
         return Err(PlatformError::InvalidArgument(
             "image_bytes must not be empty".into(),
@@ -11,7 +19,13 @@ pub fn recognize_text_from_image_bytes(image_bytes: &[u8]) -> Result<String, Pla
     }
 
     let (status, buf) = ffi::call_swift_buf(|out_ptr, out_len| unsafe {
-        ffi::unisync_macos_vision_ocr(image_bytes.as_ptr(), image_bytes.len(), out_ptr, out_len)
+        ffi::unisync_macos_vision_ocr(
+            image_bytes.as_ptr(),
+            image_bytes.len(),
+            thorough,
+            out_ptr,
+            out_len,
+        )
     });
 
     if status == 0 {

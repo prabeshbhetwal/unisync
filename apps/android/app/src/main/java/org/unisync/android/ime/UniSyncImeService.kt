@@ -1,5 +1,6 @@
 package org.unisync.android.ime
 
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
@@ -13,6 +14,10 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
+import androidx.core.view.inputmethod.InputContentInfoCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,7 +26,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
-import org.unisync.android.service.ShizukuClipboardBridge
+import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.ClipboardFiles
+import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.clipboard.copyAttachments
+import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.displayText
@@ -38,10 +47,8 @@ import org.unisync.android.ui.theme.UniSyncPrefs
  * Layer 2: Built-in UniSync Clipboard Keyboard (IME), restyled with the Encrypted Precision
  * tokens and the user's Dark/Light + accent choice (`UniSyncPrefs`).
  *
- * Because an active IME always holds input focus on Android 10+, switching to this keyboard lets you:
- *  1. Capture the current Android clipboard with 1 tap (zero OS restrictions) via **Grab**
- *  2. Browse & paste any synced item (1-tap commit into the focused field)
- *  3. Jump back to your regular keyboard with the keyboard-switcher button
+ * Android allows the current default IME to read the clipboard. Attachment insertion also
+ * requires the focused editor to advertise support for that MIME type.
  */
 class UniSyncImeService : InputMethodService() {
 
@@ -52,6 +59,7 @@ class UniSyncImeService : InputMethodService() {
     private var chipRow: LinearLayout? = null
     private var e2eeLabel: TextView? = null
     private var showPinned = false
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureCurrentClipboard() }
 
     private fun systemDark(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -69,11 +77,19 @@ class UniSyncImeService : InputMethodService() {
         if (old != null && (old.isDark != fresh.isDark || old.accentName != fresh.accentName)) {
             setInputView(buildRoot(fresh))
         }
+        clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
+        clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
         captureCurrentClipboard()
         refreshItems()
     }
 
+    override fun onFinishInputView(finishingInput: Boolean) {
+        clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
+        super.onFinishInputView(finishingInput)
+    }
+
     override fun onDestroy() {
+        clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
         scope.cancel()
         super.onDestroy()
     }
@@ -110,7 +126,6 @@ class UniSyncImeService : InputMethodService() {
         header.addView(
             pillButton("⚡ Grab", c.accent.onSolid.argb(), c.accent.solid.argb(), null, ripple) {
                 captureCurrentClipboard(announce = true)
-                refreshItems()
             }
         )
         header.addView(
@@ -189,19 +204,50 @@ class UniSyncImeService : InputMethodService() {
     }
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
-        val captured = runCatching {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = cm.primaryClip ?: return@runCatching false
-            if (clip.itemCount == 0) return@runCatching false
-            val sensitive = ShizukuClipboardBridge.isClipSensitive(clip.description)
-            val item = clip.getItemAt(0)
-            val text = item.coerceToText(this)?.toString() ?: return@runCatching false
-            if (text.isBlank()) return@runCatching false
-            UniSyncBridge.captureText(text, item.htmlText, "UniSync IME", sensitive)
-            true
-        }.getOrDefault(false)
-        if (announce) {
-            Toast.makeText(this, if (captured) "Grabbed clipboard" else "Clipboard is empty", Toast.LENGTH_SHORT).show()
+        val (clip, readResult) = ClipboardCapture.read(this)
+        if (clip == null && !announce) return
+        scope.launch {
+            if (announce && clip != null) UniSyncForegroundService.start(this@UniSyncImeService)
+            val result = clip?.let { ClipboardCapture.capture(this@UniSyncImeService, it, "UniSync keyboard") } ?: readResult
+            if (announce) Toast.makeText(this@UniSyncImeService, result.message, Toast.LENGTH_SHORT).show()
+            refreshItems()
+        }
+    }
+
+    private fun pasteAttachment(item: PasteItem) {
+        val connection = currentInputConnection ?: return
+        val editor = currentInputEditorInfo ?: return
+        scope.launch {
+            try {
+                val files = ClipboardFiles.get(this@UniSyncImeService, item)
+                if (currentInputConnection !== connection || currentInputEditorInfo !== editor) return@launch
+                val file = files.singleOrNull()
+                val accepted = file != null && EditorInfoCompat.getContentMimeTypes(editor).any {
+                    ClipDescription.compareMimeTypes(file.mimeType, it)
+                } && InputConnectionCompat.commitContent(
+                    connection,
+                    editor,
+                    InputContentInfoCompat(
+                        file.uri(this@UniSyncImeService),
+                        ClipDescription(file.file.name, arrayOf(file.mimeType)),
+                        null
+                    ),
+                    InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+                    null
+                )
+                if (!accepted) {
+                    copyAttachments(files)
+                    Toast.makeText(
+                        this@UniSyncImeService,
+                        "Copied. Paste in an app that accepts files.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(this@UniSyncImeService, "Couldn't get this attachment", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -225,7 +271,7 @@ class UniSyncImeService : InputMethodService() {
         if (items.isEmpty()) {
             container.addView(
                 imeLabel(
-                    if (showPinned) "No pinned clips yet." else "Copy anything — it'll appear here, encrypted.",
+                    if (showPinned) "No pinned clips yet." else "Use Grab to add the current clipboard.",
                     13f, c.text.tertiary.argb()
                 ).apply { setPadding(dp(4), dp(24), dp(4), dp(24)) }
             )
@@ -249,8 +295,10 @@ class UniSyncImeService : InputMethodService() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
-            // 1-tap commit into the focused input field
-            setOnClickListener { currentInputConnection?.commitText(text, 1) }
+            setOnClickListener {
+                if (item.isAttachment) pasteAttachment(item)
+                else currentInputConnection?.commitText(item.previewText, 1)
+            }
             // Long-press = pin / unpin
             setOnLongClickListener {
                 scope.launch(Dispatchers.IO) { runCatching { UniSyncBridge.setPinned(item.id, !item.isPinned) } }
@@ -308,8 +356,11 @@ class UniSyncImeService : InputMethodService() {
                 13f, c.text.secondary.argb()
             )
             ClipKind.FILE -> imeLabel(
-                "${middleTruncate(item.fileName ?: text, 32)} · ${formatBytes(item.totalSizeBytes)} · " +
-                    if (item.blobCached) "Cached" else "Lazy",
+                listOfNotNull(
+                    middleTruncate(item.fileName ?: text, 32),
+                    formatBytes(item.totalSizeBytes),
+                    if (item.blobCached) "On device" else "Download needed"
+                ).joinToString(" · "),
                 13f, c.text.primary.argb()
             )
             ClipKind.TEXT, ClipKind.RICH -> imeLabel(text.take(200), 13f, c.text.primary.argb()).apply { maxLines = 2 }

@@ -5,13 +5,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.Build
-import android.os.Environment
 import android.os.IBinder
 import java.io.File
 import androidx.core.app.NotificationCompat
@@ -19,28 +17,38 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.R
-import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.clipboard.applyIncomingClipboard
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.MainActivity
 
 /**
  * Persistent foreground service keeping the Rust E2EE UniSync engine alive on Android.
  *
- * Incoming sync (Mac / Windows / Linux -> Android) is 100% automatic and silent:
- * every incoming remote clipboard item is immediately written to Android's system
- * `ClipboardManager` so the user can paste right away in any app.
+ * Incoming text is applied to the Android clipboard. Incoming attachments stay in the
+ * feed so users can request the original bytes when they copy, open, save or share them.
  */
 class UniSyncForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var multicastLock: WifiManager.MulticastLock? = null
+    private val legacyClipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        val (clip, _) = ClipboardCapture.read(this)
+        if (clip != null) scope.launch { ClipboardCapture.capture(this@UniSyncForegroundService, clip, "Android") }
+    }
 
     override fun onCreate() {
         super.onCreate()
+        engineState.value = EngineState.STARTING
         ensureNotificationChannel()
         startForeground(NOTIFICATION_ID, buildStatusNotification("E2EE Universal Clipboard active"))
 
@@ -56,20 +64,22 @@ class UniSyncForegroundService : Service() {
         val dataDir = profileDirectory(this).absolutePath
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
-        scope.launch {
-            UniSyncBridge.start(dataDir, deviceName, 14129)
-            val dlDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "UniSync"
-            ).apply { runCatching { mkdirs() } }
-            UniSyncBridge.configureTransfers(true, dlDir.absolutePath)
-            // Start opt-in Shizuku silent background listener if user enabled & granted Shizuku
-            ShizukuClipboardBridge.startIfPermitted(applicationContext)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            clipboardManager(this).addPrimaryClipChangedListener(legacyClipboardListener)
         }
 
-        scope.launch(Dispatchers.Main) {
+        scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
-                applyRemotePasteToAndroidClipboard(item)
+                runCatching { applyIncomingClipboard(item) }
+            }
+        }
+        scope.launch {
+            val ready = runCatching { UniSyncBridge.start(dataDir, deviceName, 14129).optBoolean("ok") }
+                .getOrDefault(false)
+            engineState.value = if (ready) EngineState.READY else EngineState.FAILED
+            while (ready) {
+                ClipboardCapture.cleanupImports()
+                delay(5 * 60 * 1_000L)
             }
         }
         scope.launch {
@@ -103,9 +113,16 @@ class UniSyncForegroundService : Service() {
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
-        ShizukuClipboardBridge.stop()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            clipboardManager(this).removePrimaryClipChangedListener(legacyClipboardListener)
+        }
         scope.cancel()
+        engineState.value = EngineState.STOPPED
         runCatching {
             if (multicastLock?.isHeld == true) multicastLock?.release()
         }
@@ -115,16 +132,6 @@ class UniSyncForegroundService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun applyRemotePasteToAndroidClipboard(item: PasteItem) {
-        if (item.previewText.isEmpty()) return
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        // Stamp echo-prevention guard before writing
-        UniSyncBridge.lastAppliedRemoteHash = item.previewText.hashCode()
-        UniSyncBridge.lastAppliedRemoteAtMs = System.currentTimeMillis()
-        val clip = ClipData.newPlainText("UniSync (${item.originDeviceName})", item.previewText)
-        cm.setPrimaryClip(clip)
-    }
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -162,6 +169,14 @@ class UniSyncForegroundService : Service() {
     }
 
     companion object {
+        private enum class EngineState { STOPPED, STARTING, READY, FAILED }
+        private val engineState = MutableStateFlow(EngineState.STOPPED)
+
+        internal suspend fun awaitEngine(): Boolean =
+            withTimeoutOrNull(10_000) {
+                engineState.first { it == EngineState.READY || it == EngineState.FAILED } == EngineState.READY
+            } == true
+
         private const val CHANNEL_ID = "unisync_sync_channel"
         private const val NOTIFICATION_ID = 14129
         private const val PAIRING_CHANNEL_ID = "unisync_pairing_requests"
@@ -171,13 +186,10 @@ class UniSyncForegroundService : Service() {
 
         fun start(context: Context): Boolean {
             if (!profileDirectory(context).isDirectory) return false
-            val intent = Intent(context, UniSyncForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            return true
+            return runCatching {
+                context.startForegroundService(Intent(context, UniSyncForegroundService::class.java))
+                true
+            }.getOrDefault(false)
         }
     }
 }

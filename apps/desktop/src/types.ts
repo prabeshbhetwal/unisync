@@ -106,6 +106,7 @@ export interface NearbyPairingPrompt {
   device_name: string;
   platform: string;
   verification_code: string;
+  expires_at_ms?: number;
   incoming: boolean;
 }
 

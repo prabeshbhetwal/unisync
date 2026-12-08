@@ -32,6 +32,38 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
       - name: Run workspace unit & E2E tests
         run: cargo test --workspace --exclude unisync-desktop
+      - name: Test native Linux clipboard formats on X11 and Wayland
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb xauth sway wl-clipboard xclip tesseract-ocr imagemagick fonts-dejavu-core xdg-utils
+          env -u WAYLAND_DISPLAY xvfb-run -a cargo test --locked -p unisync-platform-linux --test linux_native -- --ignored --test-threads=1
+
+          runtime_dir=$(mktemp -d)
+          chmod 700 "$runtime_dir"
+          printf 'xwayland disable\n' > "$runtime_dir/sway.conf"
+          env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$runtime_dir" \
+            WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+            sway -c "$runtime_dir/sway.conf" > "$runtime_dir/sway.log" 2>&1 &
+          sway_pid=$!
+          trap 'kill "$sway_pid" 2>/dev/null || true' EXIT
+
+          wayland_socket=
+          for attempt in {1..50}; do
+            for socket in "$runtime_dir"/wayland-*; do
+              if [ -S "$socket" ]; then
+                wayland_socket=${socket##*/}
+                break
+              fi
+            done
+            if [ -n "$wayland_socket" ]; then break; fi
+            sleep 0.2
+          done
+          if [ -z "$wayland_socket" ]; then
+            cat "$runtime_dir/sway.log" >&2
+            exit 1
+          fi
+          env -u DISPLAY XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_socket" \
+            cargo test --locked -p unisync-platform-linux --test linux_native -- --ignored --test-threads=1
 
   desktop-release:
     name: Build Signed Tauri Desktop + Sparkle (${{ matrix.platform }})
@@ -213,6 +245,17 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Provision an iPhone simulator for the selected Xcode
+        run: |
+          simulator_version=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          runtime_id="com.apple.CoreSimulator.SimRuntime.iOS-${simulator_version//./-}"
+          if ! xcrun simctl list runtimes available --json | jq -e --arg id "$runtime_id" \
+            'any(.runtimes[]; .identifier == $id and .isAvailable)' > /dev/null; then
+            xcodebuild -downloadPlatform iOS -buildVersion "$simulator_version"
+          fi
+          simulator_id=$(xcrun simctl create 'UniSync CI iPhone' \
+            com.apple.CoreSimulator.SimDeviceType.iPhone-16 "$runtime_id")
+          echo "UNISYNC_QA_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
@@ -233,30 +276,10 @@ jobs:
         run: |
           cargo rustc --release -p unisync-ffi --target aarch64-apple-ios --lib --crate-type staticlib
           cargo rustc --release -p unisync-ffi --target aarch64-apple-ios-sim --lib --crate-type staticlib
-      - name: Package UniSyncFFI.xcframework + SwiftUI Sources
+      - name: Prepare the native iOS project and XCFramework
         run: |
           mkdir -p ios-stage/headers ios-dist
-          cat > ios-stage/headers/unisync_ffi.h <<'EOF'
-          #ifndef UNISYNC_FFI_H
-          #define UNISYNC_FFI_H
-          #include <stdbool.h>
-          #include <stdint.h>
-          char *unisync_ffi_start_engine(const char *data_dir, const char *device_name, uint16_t port);
-          char *unisync_ffi_stop_engine(void);
-          char *unisync_ffi_get_status(void);
-          char *unisync_ffi_search_items(const char *query, bool pinned_only, uint32_t limit);
-          char *unisync_ffi_capture_text(const char *text, const char *html, const char *source_app);
-          char *unisync_ffi_pair_with_qr(const char *uri);
-          char *unisync_ffi_send_files(const char *peer_id, const char *paths_json, const char *note);
-          char *unisync_ffi_list_transfers(void);
-          char *unisync_ffi_accept_transfer(const char *transfer_id, const char *save_dir);
-          char *unisync_ffi_decline_transfer(const char *transfer_id, const char *reason);
-          char *unisync_ffi_cancel_transfer(const char *transfer_id, const char *reason);
-          char *unisync_ffi_configure_transfers(bool auto_accept, const char *download_dir);
-          char *unisync_ffi_check_for_updates(const char *feed_url);
-          void unisync_ffi_free_string(char *ptr);
-          #endif
-          EOF
+          cp crates/unisync-ffi/include/unisync_ffi.h ios-stage/headers/
           cat > ios-stage/headers/module.modulemap <<'EOF'
           module UniSyncFFI {
             header "unisync_ffi.h"
@@ -267,13 +290,34 @@ jobs:
             -library target/aarch64-apple-ios/release/libunisync_ffi.a -headers ios-stage/headers \
             -library target/aarch64-apple-ios-sim/release/libunisync_ffi.a -headers ios-stage/headers \
             -output ios-stage/UniSyncFFI.xcframework
-          cp -R apps/ios/UniSyncIOS ios-stage/UniSyncIOS
-          cp apps/ios/README.md ios-stage/README.md 2>/dev/null || true
-          (cd ios-stage && zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncIOS README.md)
+          cp -R apps/ios/UniSyncIOS apps/ios/UniSyncUITests apps/ios/UniSync.xcodeproj ios-stage/
+          cp apps/ios/UniSyncInfo.plist apps/ios/README.md ios-stage/
+      - name: Link the native app for iOS and iOS Simulator
+        run: |
+          for destination in 'generic/platform=iOS' 'generic/platform=iOS Simulator'; do
+            xcodebuild -project ios-stage/UniSync.xcodeproj -scheme UniSync \
+              -destination "$destination" -derivedDataPath ios-build \
+              ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet build
+          done
+      - name: Archive the native iOS project and XCFramework
+        run: |
+          cp apps/ios/test-simulator.sh ios-stage/
+          cd ios-stage
+          zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncIOS UniSyncUITests UniSync.xcodeproj UniSyncInfo.plist README.md test-simulator.sh
       - uses: actions/upload-artifact@v4
         with:
           name: unisync-ios-xcframework
           path: ios-dist/*.zip
+      - name: Run clipboard and pairing tests on iOS Simulator
+        run: |
+          cargo build --locked --release -p unisync-cli
+          UNISYNC_QA_RESULT_PATH="$PWD/ios-test-results.xcresult" bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$(pwd)/target/release/unisync"
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: unisync-ios-ui-test-results
+          path: ios-test-results.xcresult
+          if-no-files-found: ignore
 
   browser-extension:
     name: Package MV3 Browser Extension
