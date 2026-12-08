@@ -5,8 +5,6 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -81,7 +79,7 @@ internal fun capturePayload(
         if (attachments.isEmpty()) (texts + links).filter { it.text.isNotBlank() }
             .groupBy { it.text }.values.map { variants -> variants.firstOrNull { it.html != null } ?: variants.first() }
         else emptyList(),
-        (clip?.description?.types().orEmpty() + listOfNotNull(declaredType)).distinct(),
+        (listOfNotNull(declaredType) + clip?.description?.types().orEmpty()).distinct(),
         timestamp
     )
 }
@@ -115,6 +113,10 @@ internal fun Intent.sharePayload(): CapturePayload {
 internal object ClipboardCapture {
     private val captureLock = Mutex()
     @Volatile private var capturedTimestamp = 0L
+
+    suspend fun cleanupImports() = withContext(Dispatchers.IO) {
+        captureLock.withLock { UniSyncBridge.cleanupClipboardImports() }
+    }
 
     /** Read on the focus/IME callback. Provider and engine I/O happen off the main thread. */
     fun read(context: Context): Pair<CapturePayload?, CaptureResult> {
@@ -162,6 +164,7 @@ internal object ClipboardCapture {
         val root = File(context.filesDir, "clipboard-imports").apply { mkdirs() }
         val stage = Files.createTempDirectory(root.toPath(), "capture-").toFile()
         val retained = mutableSetOf<String>()
+        var canDiscardStaging = true
         try {
             val staged = try {
                 payload.attachments.map { stageAttachment(context, it, payload.advertisedTypes, stage) }
@@ -172,20 +175,27 @@ internal object ClipboardCapture {
             if (attachment != null &&
                 (attachment.mimeType.startsWith("image/") || attachment.mimeType == "application/octet-stream")
             ) {
-                val image = desktopImageBytes(attachment, stage)
+                val image = desktopImageBytes(attachment.file)
                 if (image != null) {
                     return engineResult(listOf(UniSyncBridge.captureImage(image.first, image.second, source)))
                 }
             }
+            // If JNI fails after committing, let maintenance check the persisted
+            // source paths before it removes anything from this stage.
+            canDiscardStaging = false
             val response = UniSyncBridge.captureFiles(staged.map { it.file.absolutePath }, source)
             val paths = response.optJSONObject("data")?.optJSONArray("retained_paths")
             if (paths != null) {
                 for (i in 0 until paths.length()) retained += paths.getString(i)
             }
+            canDiscardStaging = response.optBoolean("ok") &&
+                (paths != null || response.optJSONObject("data")?.optBoolean("suppressed") == true)
             return engineResult(listOf(response))
         } finally {
-            stage.listFiles()?.filterNot { it.absolutePath in retained }?.forEach { it.delete() }
-            if (retained.isEmpty()) stage.delete()
+            if (canDiscardStaging) {
+                stage.listFiles()?.filterNot { it.absolutePath in retained }?.forEach { it.delete() }
+                if (retained.isEmpty()) stage.delete()
+            }
         }
     }
 
@@ -196,13 +206,19 @@ internal object ClipboardCapture {
         val name = runCatching { resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { if (it.moveToFirst()) it.getString(0) else null } }.getOrNull()
         val providerType = runCatching { resolver.getType(uri) }.getOrNull()
-        val streamTypes = runCatching { resolver.getStreamTypes(uri, "*/*").orEmpty().toList() }.getOrDefault(emptyList())
-        val input = try {
-            resolver.openInputStream(uri)
-        } catch (_: FileNotFoundException) {
-            null
-        }
-        val mime = incomingMime(providerType.takeIf { input != null }, streamTypes, name, advertised)
+        val offered = runCatching { resolver.getStreamTypes(uri, "*/*").orEmpty().mapNotNull(::concreteMime) }
+            .getOrDefault(emptyList())
+        val typed = advertised.firstNotNullOfOrNull { concreteMime(it)?.takeIf(offered::contains) }
+        val raw = if (typed == null) {
+            try {
+                resolver.openInputStream(uri)
+            } catch (_: FileNotFoundException) {
+                null
+            }
+        } else null
+        val mime = typed ?: incomingMime(providerType.takeIf { raw != null }, offered, name, advertised)
+        val stream = raw ?: resolver.openTypedAssetFileDescriptor(uri, mime, null)?.createInputStream()
+            ?: throw FileNotFoundException()
         val fileName = attachmentName(name, "attachment", mime)
         var file = File(stage, fileName)
         var suffix = 2
@@ -211,34 +227,8 @@ internal object ClipboardCapture {
             val base = if (extension.isEmpty()) fileName else fileName.removeSuffix(".$extension")
             file = File(stage, "$base (${suffix++})" + extension.takeIf { it.isNotEmpty() }?.let { ".$it" }.orEmpty())
         }
-        val stream = input ?: resolver.openTypedAssetFileDescriptor(uri, mime, null)?.createInputStream()
-            ?: throw FileNotFoundException()
         stream.use { bytes -> file.outputStream().use { bytes.copyTo(it, bufferSize = 256 * 1024) } }
         return LocalAttachment(file, mime)
-    }
-
-    private fun desktopImageBytes(attachment: LocalAttachment, stage: File): Pair<ByteArray, String>? {
-        val file = attachment.file
-        if (file.length() !in 1..MAX_IMAGE_BYTES) return null
-        val header = ByteArray(16)
-        val count = file.inputStream().use { it.read(header) }
-        desktopImageMime(header.copyOf(count.coerceAtLeast(0)))?.let { return file.readBytes() to it }
-        if (!attachment.mimeType.startsWith("image/")) return null
-        // macOS and Windows accept PNG/JPEG/TIFF/BMP. Convert Android-only decodable formats at a bounded size.
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outWidth.toLong() * bounds.outHeight > 12_000_000) {
-            return null
-        }
-        val bitmap = BitmapFactory.decodeFile(file.path) ?: return null
-        val png = File.createTempFile("normalised-", ".png", stage)
-        try {
-            val compressed = png.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            return if (compressed && png.length() in 1..MAX_IMAGE_BYTES) png.readBytes() to "image/png" else null
-        } finally {
-            bitmap.recycle()
-            png.delete()
-        }
     }
 
     private fun engineResult(results: List<JSONObject>): CaptureResult = when {
@@ -246,6 +236,15 @@ internal object ClipboardCapture {
         results.all { it.optJSONObject("data")?.optBoolean("suppressed") == true } -> CaptureResult.SKIPPED
         else -> CaptureResult.CAPTURED
     }
+}
+
+/** Leave unsupported images on the file path so their original data and animation survive. */
+internal fun desktopImageBytes(file: File): Pair<ByteArray, String>? {
+    if (file.length() !in 1..MAX_IMAGE_BYTES) return null
+    val header = ByteArray(16)
+    val count = file.inputStream().use { it.read(header) }
+    val mime = desktopImageMime(header.copyOf(count.coerceAtLeast(0))) ?: return null
+    return file.readBytes() to mime
 }
 
 internal fun desktopImageMime(header: ByteArray): String? = when {
@@ -257,16 +256,18 @@ internal fun desktopImageMime(header: ByteArray): String? = when {
     else -> null
 }
 
-internal fun incomingMime(provider: String?, streams: List<String>, name: String?, advertised: List<String>): String {
-    fun String?.specific(): String? =
-        this?.substringBefore(';')?.trim()?.lowercase()?.takeIf {
-            '/' in it && '*' !in it && it !in listOf("application/octet-stream", "text/uri-list", "vnd.android.document/directory")
-        }
+private fun concreteMime(mime: String?): String? =
+    mime?.substringBefore(';')?.trim()?.lowercase()?.takeIf {
+        '/' in it && '*' !in it && it !in listOf("application/octet-stream", "text/uri-list", "vnd.android.document/directory")
+    }
 
-    val namedType = mimeForName(name.orEmpty()).specific()
-    return provider.specific()
-        ?: streams.firstNotNullOfOrNull { it.specific() }
-        ?: namedType
-        ?: advertised.mapNotNull { it.specific() }.distinct().singleOrNull()
+internal fun incomingMime(provider: String?, streams: List<String>, name: String?, advertised: List<String>): String {
+    val offered = streams.mapNotNull(::concreteMime)
+    val requested = advertised.mapNotNull(::concreteMime).distinct()
+    return concreteMime(provider)
+        ?: requested.firstOrNull(offered::contains)
+        ?: offered.firstOrNull()
+        ?: concreteMime(mimeForName(name.orEmpty()))
+        ?: requested.singleOrNull()
         ?: "application/octet-stream"
 }

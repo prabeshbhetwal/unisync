@@ -32,6 +32,8 @@ use uuid::Uuid;
 struct MobileRuntime {
     rt: Runtime,
     engine: Arc<UniSyncEngine>,
+    #[cfg(any(target_os = "android", test))]
+    clipboard_imports: Option<PathBuf>,
 }
 
 static RUNTIME_SLOT: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
@@ -226,7 +228,14 @@ pub mod core_bridge {
             Err(e) => return err_str(format!("tokio runtime failed: {e}")),
         };
 
-        let mut cfg = EngineConfig::default_for(PathBuf::from(data_dir), device_name, platform);
+        let data_dir = PathBuf::from(data_dir);
+        #[cfg(any(target_os = "android", test))]
+        let clipboard_imports = if platform == PlatformKind::Android {
+            data_dir.parent().map(|parent| parent.join("clipboard-imports"))
+        } else {
+            None
+        };
+        let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
         cfg.bind_addr = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             if port == 0 { DEFAULT_QUIC_PORT } else { port },
@@ -278,7 +287,12 @@ pub mod core_bridge {
             "app_version": env!("CARGO_PKG_VERSION"),
         });
 
-        *guard = Some(MobileRuntime { rt, engine });
+        *guard = Some(MobileRuntime {
+            rt,
+            engine,
+            #[cfg(any(target_os = "android", test))]
+            clipboard_imports,
+        });
         ok_str(info)
     }
 
@@ -437,6 +451,69 @@ pub mod core_bridge {
             }
             Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
             Err(e) => err_str(e.to_string()),
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn cleanup_android_clipboard_imports() -> String {
+        use std::fs;
+
+        // Serialise with JNI capture and materialisation. Kotlin also holds its capture
+        // lock so no URI is still being staged outside the engine.
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        let Some(path) = &mr.clipboard_imports else {
+            return err_str("no Android clipboard import directory");
+        };
+        let root = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => match path.canonicalize() {
+                Ok(root) => root,
+                Err(error) => return err_str(error.to_string()),
+            },
+            Ok(_) => return err_str("Android clipboard import root is not a directory"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ok_str(0),
+            Err(error) => return err_str(error.to_string()),
+        };
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) => return err_str(error.to_string()),
+        };
+        let stages: Vec<_> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && entry.file_name().to_str().is_some_and(|name| {
+                        name.strip_prefix("capture-").is_some_and(|id| {
+                            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    })
+            })
+            .map(|entry| entry.path())
+            .collect();
+
+        // A GC transaction must commit before its former sources become eligible.
+        // Keep both source tables locked through unlink, including tombstones.
+        match mr.engine.storage().with_local_source_paths(|referenced| {
+            let mut removed = 0;
+            for stage in stages {
+                let Ok(files) = fs::read_dir(&stage) else { continue };
+                for file in files.filter_map(Result::ok) {
+                    let path = file.path();
+                    if file.file_type().is_ok_and(|ty| ty.is_file())
+                        && !referenced.contains(&path)
+                        && fs::remove_file(path).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
+                let _ = fs::remove_dir(&stage);
+            }
+            removed
+        }) {
+            Ok(removed) => ok_str(removed),
+            Err(error) => err_str(error.to_string()),
         }
     }
 
@@ -1264,6 +1341,14 @@ mod android_jni {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCleanupClipboardImports(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        ret_str(&env, core_bridge::cleanup_android_clipboard_imports())
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativePullBlob(
         mut env: JNIEnv,
         _class: JClass,
@@ -1506,7 +1591,12 @@ mod android_clipboard_tests {
         cfg.local_ref_threshold_bytes = 8;
         let rt = Runtime::new().unwrap();
         let engine = rt.block_on(UniSyncEngine::start(cfg)).unwrap();
-        *slot().lock().unwrap() = Some(MobileRuntime { rt, engine });
+        let imports = dir.path().join("clipboard-imports");
+        *slot().lock().unwrap() = Some(MobileRuntime {
+            rt,
+            engine: engine.clone(),
+            clipboard_imports: Some(imports.clone()),
+        });
         let _stop = StopEngine;
 
         let text = data(core_bridge::capture_text(
@@ -1540,7 +1630,9 @@ mod android_clipboard_tests {
         assert_eq!(image_download["path"], image_path.to_str().unwrap());
         assert_eq!(std::fs::read(image_path).unwrap(), png);
 
-        let readme = dir.path().join("README.md");
+        let owned = imports.join("capture-14");
+        std::fs::create_dir_all(&owned).unwrap();
+        let readme = owned.join("README.md");
         let markdown = b"# Synthetic README\n";
         std::fs::write(&readme, markdown).unwrap();
         let file = data(core_bridge::capture_files(vec![readme.clone()], None, true));
@@ -1555,5 +1647,41 @@ mod android_clipboard_tests {
         let staged = PathBuf::from(files["paths"][0].as_str().unwrap());
         assert_eq!(staged.file_name().unwrap(), "README.md");
         assert_eq!(std::fs::read(staged).unwrap(), markdown);
+
+        // The same source may be retained by more than one item's manifest.
+        let pinned = data(core_bridge::capture_files(vec![readme.clone()], None, true));
+        let pinned_id = pinned["id"].as_str().unwrap().to_string();
+        data(core_bridge::set_pinned(pinned_id.clone(), true));
+
+        let abandoned = imports.join("capture-15");
+        std::fs::create_dir(&abandoned).unwrap();
+        std::fs::write(abandoned.join("partial.bin"), b"abandoned fixture").unwrap();
+        let outside = dir.path().join("user");
+        std::fs::create_dir(&outside).unwrap();
+        let user_file = outside.join("README.md");
+        std::fs::write(&user_file, b"user fixture").unwrap();
+        let unrelated = imports.join("capture-user");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("keep.bin"), b"unrelated fixture").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, imports.join("capture-16")).unwrap();
+
+        assert_eq!(data(core_bridge::cleanup_android_clipboard_imports()), 1);
+        assert!(!abandoned.exists());
+        assert_eq!(std::fs::read(&readme).unwrap(), markdown);
+
+        let gc_at = pinned["updated_ms"].as_u64().unwrap() + 60_000;
+        engine.storage().run_gc(gc_at, 0, u64::MAX).unwrap();
+        let first_id = Uuid::parse_str(file["id"].as_str().unwrap()).unwrap();
+        assert!(engine.storage().get_item(first_id).unwrap().is_none());
+        assert_eq!(data(core_bridge::cleanup_android_clipboard_imports()), 0);
+        assert_eq!(std::fs::read(&readme).unwrap(), markdown);
+
+        data(core_bridge::set_pinned(pinned_id, false));
+        engine.storage().run_gc(gc_at, 0, u64::MAX).unwrap();
+        assert_eq!(data(core_bridge::cleanup_android_clipboard_imports()), 1);
+        assert!(!owned.exists());
+        assert_eq!(std::fs::read(user_file).unwrap(), b"user fixture");
+        assert!(unrelated.join("keep.bin").is_file());
     }
 }

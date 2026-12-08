@@ -50,9 +50,10 @@ internal fun mimeForName(name: String): String {
 
 internal fun attachmentName(name: String?, fallback: String, mime: String): String {
     val clean = name?.map { if (it in "/\\:\u0000" || it.isISOControl()) '_' else it }?.joinToString("")?.trim()
-    if (!clean.isNullOrEmpty() && clean != "." && clean != "..") return clean
+    val base = clean?.takeUnless { it.isEmpty() || it == "." || it == ".." } ?: fallback
+    if (File(base).extension.isNotEmpty() || mime == "application/octet-stream" || '*' in mime) return base
     val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
-    return if (extension == null) fallback else "$fallback.$extension"
+    return if (extension == null) base else "${base.trimEnd('.')}.$extension"
 }
 
 internal object ClipboardFiles {

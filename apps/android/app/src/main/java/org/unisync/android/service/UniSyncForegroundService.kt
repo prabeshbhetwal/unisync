@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -76,6 +77,10 @@ class UniSyncForegroundService : Service() {
             val ready = runCatching { UniSyncBridge.start(dataDir, deviceName, 14129).optBoolean("ok") }
                 .getOrDefault(false)
             engineState.value = if (ready) EngineState.READY else EngineState.FAILED
+            while (ready) {
+                ClipboardCapture.cleanupImports()
+                delay(5 * 60 * 1_000L)
+            }
         }
         scope.launch {
             val notifications = getSystemService(NotificationManager::class.java)
