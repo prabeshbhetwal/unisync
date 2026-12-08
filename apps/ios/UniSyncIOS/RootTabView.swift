@@ -4,6 +4,7 @@ struct RootTabView: View {
     @EnvironmentObject private var store: UniSyncStore
     @AppStorage("onboarding.complete") private var onboardingComplete = false
     @State private var tab = 0
+    @State private var incomingPairing: NativeNearbyPairing?
     @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         TabView(selection: $tab) {
@@ -13,6 +14,9 @@ struct RootTabView: View {
             SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
         }
         .onChange(of: scenePhase) { _, phase in if phase == .active { store.refresh() } }
+        .onChange(of: store.nearbyPairing) { _, prompt in
+            incomingPairing = prompt?.incoming == true ? prompt : nil
+        }
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
                 if let arrival = store.arrival { ToastBanner(text: "From \(arrival.item.sourceDevice) · \(arrival.item.type.title)", actionTitle: "Copy") { store.copy(arrival.item); store.arrival = nil } }
@@ -23,5 +27,13 @@ struct RootTabView: View {
             OnboardingView { pair in onboardingComplete = true; if pair { tab = 2 } }
         }
         .alert("UniSync", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) { Button("OK") { store.message = nil } } message: { Text(store.message ?? "") }
+        .alert("Pair with \(incomingPairing?.device_name ?? "nearby device")?", isPresented: Binding(
+            get: { incomingPairing != nil }, set: { if !$0 { incomingPairing = nil } }
+        ), presenting: incomingPairing) { prompt in
+            Button("Approve") { store.respondToNearbyPairing(prompt, approve: true) }
+            Button("Deny", role: .cancel) { store.respondToNearbyPairing(prompt, approve: false) }
+        } message: { prompt in
+            Text("\(prompt.platform) · Confirm the requesting device shows code \(prompt.verification_code).")
+        }
     }
 }

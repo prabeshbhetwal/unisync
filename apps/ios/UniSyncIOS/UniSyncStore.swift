@@ -8,6 +8,9 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
 @MainActor final class UniSyncStore: ObservableObject {
     @Published var items: [PasteItem] = []
     @Published var circle = CircleStatus()
+    @Published private(set) var nearbyDevices: [NativeNearbyDevice] = []
+    @Published private(set) var nearbyPairing: NativeNearbyPairing?
+    @Published private(set) var requestingPairing = false
     @Published var query = ""
     @Published var filter: FeedFilter = .all
     @Published var selected: [UUID] = []
@@ -101,6 +104,35 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
 
     private func apply(_ status: NativeStatus) {
         circle = CircleStatus(peers: status.peers.filter { !$0.is_self }.map(\.peer), epoch: status.circle_id == nil ? nil : status.circle_epoch)
+        nearbyDevices = (status.nearby_unpaired ?? []).filter(\.supports_nearby_pairing)
+        nearbyPairing = status.nearby_pairing
+    }
+
+    func requestNearbyPairing(_ peer: NativeNearbyDevice) {
+        guard nativeReady, !requestingPairing else { return }
+        requestingPairing = true
+        Task { [weak self] in
+            let response = await Task.detached { UniSyncIOSBridge.shared.requestNearbyPairing(peer.id) }.value
+            guard let self else { return }
+            self.requestingPairing = false
+            do {
+                let result: NativeNearbyPairingResult = try self.decode(response)
+                self.message = "Paired with \(result.peer_name)."
+            } catch { self.message = error.localizedDescription }
+            self.refreshPresence()
+        }
+    }
+
+    func respondToNearbyPairing(_ prompt: NativeNearbyPairing, approve: Bool) {
+        Task { [weak self] in
+            let response = await Task.detached {
+                UniSyncIOSBridge.shared.respondToNearbyPairing(prompt.id, approve: approve)
+            }.value
+            guard let self else { return }
+            do { let _: NativeNearbyPairingDecision = try self.decode(response) }
+            catch { self.message = error.localizedDescription }
+            self.refreshPresence()
+        }
     }
 
     private func startPresencePoll() {

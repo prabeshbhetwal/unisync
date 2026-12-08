@@ -273,7 +273,7 @@ impl UniSyncEngine {
         let _ = self.events.send(EngineEvent::PeerDiscoveryChanged);
     }
 
-    fn observe(&self, update: DiscoveryUpdate) {
+    pub(super) fn observe(&self, update: DiscoveryUpdate) {
         match update {
             DiscoveryUpdate::Resolved(peer) => {
                 let id = peer.device_id;
@@ -1008,6 +1008,7 @@ impl UniSyncEngine {
                     file_index,
                     start_offset,
                     expected_remaining_bytes,
+                    wait_for_resume_ready,
                 } = msg
                 {
                     engine
@@ -1017,6 +1018,7 @@ impl UniSyncEngine {
                             file_index,
                             start_offset,
                             expected_remaining_bytes,
+                            wait_for_resume_ready,
                             send,
                             recv,
                         )

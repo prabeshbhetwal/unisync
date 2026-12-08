@@ -1,5 +1,5 @@
 use crate::circle::{CircleEpoch, CircleKeyGrant, DeviceProfile};
-use crate::pairing::PairingMessage;
+use crate::pairing::{NearbyPairingMessage, PairingMessage};
 use crate::types::{
     CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, TransferFileEntry,
     TransferResumeOffset,
@@ -170,6 +170,9 @@ pub enum WireMessage {
         file_index: u32,
         offset: u64,
         completed: bool,
+        /// The receiver supports announcing prefix verification progress before resumed data.
+        #[serde(default)]
+        resume_ready: bool,
     },
     /// Header on a dedicated long-lived QUIC/iroh bidirectional stream carrying a single file
     /// of unlimited size in constant RAM (`[u32_be chunk_len][bytes]...` terminated by `0u32`,
@@ -179,6 +182,9 @@ pub enum WireMessage {
         file_index: u32,
         start_offset: u64,
         expected_remaining_bytes: u64,
+        /// Wait for a verified prefix before sending chunks. Only request after negotiation.
+        #[serde(default)]
+        wait_for_resume_ready: bool,
     },
     /// Sent immediately after the `0u32` stream terminator with the BLAKE3-256 digest computed
     /// incrementally during streaming (zero pre-send hashing delay!).
@@ -228,6 +234,13 @@ pub enum WireMessage {
     CircleKeyGrant(CircleKeyGrant),
     /// Both peers selected this authenticated link for application traffic.
     SessionReady { session: Uuid },
+    NearbyPairing(Box<NearbyPairingMessage>),
+    FileTransferResumeReady {
+        transfer_id: Uuid,
+        file_index: u32,
+        verified_bytes: u64,
+        ready: bool,
+    },
 }
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.
@@ -307,6 +320,58 @@ mod tests {
         let hello = encode_frame(&WireMessage::ReplicaHello).unwrap();
         assert!(ciborium::from_reader::<LegacyMessage, _>(&hello[4..]).is_err());
         assert_eq!(decode_payload(&hello[4..]).unwrap(), WireMessage::ReplicaHello);
+    }
+
+    #[test]
+    fn resumed_transfer_headers_negotiate_with_older_clients() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum LegacyMessage {
+            FileTransferCheckpoint {
+                transfer_id: Uuid,
+                file_index: u32,
+                offset: u64,
+                completed: bool,
+            },
+            FileTransferStreamOpen {
+                transfer_id: Uuid,
+                file_index: u32,
+                start_offset: u64,
+                expected_remaining_bytes: u64,
+            },
+        }
+
+        let transfer_id = Uuid::now_v7();
+        let mut old = Vec::new();
+        ciborium::into_writer(
+            &LegacyMessage::FileTransferCheckpoint {
+                transfer_id,
+                file_index: 0,
+                offset: 42,
+                completed: false,
+            },
+            &mut old,
+        ).unwrap();
+        assert!(matches!(
+            decode_payload(&old).unwrap(),
+            WireMessage::FileTransferCheckpoint { resume_ready: false, .. }
+        ));
+
+        let new = encode_frame(&WireMessage::FileTransferStreamOpen {
+            transfer_id,
+            file_index: 0,
+            start_offset: 42,
+            expected_remaining_bytes: 17,
+            wait_for_resume_ready: false,
+        }).unwrap();
+        assert_eq!(
+            ciborium::from_reader::<LegacyMessage, _>(&new[4..]).unwrap(),
+            LegacyMessage::FileTransferStreamOpen {
+                transfer_id,
+                file_index: 0,
+                start_offset: 42,
+                expected_remaining_bytes: 17,
+            }
+        );
     }
 
     #[test]

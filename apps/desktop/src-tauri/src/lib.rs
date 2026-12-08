@@ -307,6 +307,7 @@ struct DiscoveredPeerDto {
     platform: String,
     addr: String,
     iroh_node_id: Option<String>,
+    supports_nearby_pairing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -453,6 +454,7 @@ struct StatusDto {
     excluded_apps: Vec<String>,
     all_tags: Vec<String>,
     peers: Vec<PeerDto>,
+    nearby_pairing: Option<unisync_core::NearbyPairingPrompt>,
     #[serde(flatten)]
     appearance: Appearance,
     capture_now_available: bool,
@@ -598,6 +600,7 @@ impl AppState {
             excluded_apps: prefs.excluded_apps,
             all_tags,
             peers,
+            nearby_pairing: self.engine.nearby_pairing_prompt(),
             appearance: prefs.appearance,
             capture_now_available: true,
             native_clipboard: cfg!(any(windows, target_os = "macos")),
@@ -845,6 +848,7 @@ fn discovered_view(peer: &DiscoveredPeer) -> DiscoveredView {
         addr: endpoints.first().cloned(),
         iroh_node_id: peer.iroh_node_id.clone(),
         has_direct_endpoint: !endpoints.is_empty(),
+        supports_nearby_pairing: peer.supports_nearby_pairing,
     }
 }
 
@@ -1579,8 +1583,29 @@ async fn get_discovered_peers(
             platform: peer.platform,
             addr: peer.addr,
             iroh_node_id: peer.iroh_node_id,
+            supports_nearby_pairing: peer.supports_nearby_pairing,
         })
         .collect())
+}
+
+#[tauri::command]
+async fn request_nearby_pairing(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<String, String> {
+    let id = DeviceId::from_hex(&device_id).map_err(|e| e.to_string())?;
+    state.engine.request_nearby_pairing(id).await
+        .map(|peer| peer.device_name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn respond_to_nearby_pairing(
+    state: State<'_, Arc<AppState>>,
+    request_id: Uuid,
+    approve: bool,
+) -> Result<(), String> {
+    state.engine.respond_to_nearby_pairing(request_id, approve).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2428,6 +2453,16 @@ pub fn run() {
                             Ok(EngineEvent::PeerDiscoveryChanged) => {
                                 let _ = ev_handle.emit("unisync://presence-lag", 0u64);
                             }
+                            Ok(EngineEvent::NearbyPairingChanged) => {
+                                if st.engine.nearby_pairing_prompt().is_some_and(|request| request.incoming)
+                                    && ev_handle.get_webview_window("main").is_some_and(|window| {
+                                        window.is_visible().ok() == Some(false) || window.is_minimized().ok() == Some(true)
+                                    })
+                                {
+                                    show_standard_window(&ev_handle, false, Some("circle"));
+                                }
+                                let _ = ev_handle.emit("unisync://changed", ());
+                            }
                             Ok(EngineEvent::FileTransferUpdated(snap)) => {
                                 let dto = FileTransferDto::from(&snap);
                                 let _ = ev_handle.emit("unisync://transfer", dto);
@@ -2587,6 +2622,8 @@ pub fn run() {
             pair_with_pin,
             pair_with_qr_uri,
             get_discovered_peers,
+            request_nearby_pairing,
+            respond_to_nearby_pairing,
             revoke_device,
             complete_setup,
             set_device_name,

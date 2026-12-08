@@ -42,6 +42,16 @@ data class PeerInfo(
     val irohCloseReason: String? = null
 )
 
+data class NearbyDevice(val deviceId: String, val name: String, val platform: String)
+
+data class NearbyPairingPrompt(
+    val requestId: String,
+    val deviceName: String,
+    val platform: String,
+    val code: String,
+    val incoming: Boolean
+)
+
 data class EngineStatus(
     val deviceId: String,
     val deviceName: String,
@@ -50,7 +60,9 @@ data class EngineStatus(
     val circleEpoch: Long,
     val quicAddr: String,
     val irohNodeId: String?,
-    val peers: List<PeerInfo>
+    val peers: List<PeerInfo>,
+    val nearby: List<NearbyDevice> = emptyList(),
+    val nearbyPairing: NearbyPairingPrompt? = null
 )
 
 data class FileTransfer(
@@ -145,6 +157,8 @@ object UniSyncBridge {
     private external fun nativeStartPairing(qrMode: Boolean): String
     private external fun nativePairWithPin(addr: String, pin: String): String
     private external fun nativePairWithQr(uri: String): String
+    private external fun nativeRequestNearbyPairing(deviceId: String): String
+    private external fun nativeRespondToNearbyPairing(requestId: String, approve: Boolean): String
     private external fun nativeDeleteItem(itemId: String, localOnly: Boolean): String
     private external fun nativeSetPinned(itemId: String, pinned: Boolean): String
     private external fun nativeRevokeDevice(deviceId: String, reason: String): String
@@ -204,6 +218,8 @@ object UniSyncBridge {
                 irohCloseReason = p.optString("iroh_close_reason").takeIf { it.isNotEmpty() && it != "null" }
             )
         }
+        val nearby = d.optJSONArray("nearby_unpaired") ?: JSONArray()
+        val prompt = d.optJSONObject("nearby_pairing")
         return EngineStatus(
             deviceId = d.optString("device_id"),
             deviceName = d.optString("device_name"),
@@ -212,9 +228,30 @@ object UniSyncBridge {
             circleEpoch = d.optLong("circle_epoch"),
             quicAddr = d.optString("quic_addr"),
             irohNodeId = d.optString("iroh_node_id").takeIf { it.isNotEmpty() && it != "null" },
-            peers = peers
+            peers = peers,
+            nearby = (0 until nearby.length()).mapNotNull { index ->
+                val peer = nearby.getJSONObject(index)
+                if (peer.optBoolean("supports_nearby_pairing")) {
+                    NearbyDevice(peer.getString("device_id"), peer.getString("device_name"), peer.getString("platform"))
+                } else null
+            },
+            nearbyPairing = prompt?.let {
+                NearbyPairingPrompt(
+                    it.getString("request_id"),
+                    it.getString("device_name"),
+                    it.getString("platform"),
+                    it.getString("verification_code"),
+                    it.getBoolean("incoming")
+                )
+            }
         )
     }
+
+    fun requestNearbyPairing(deviceId: String): JSONObject =
+        JSONObject(nativeRequestNearbyPairing(deviceId))
+
+    fun respondToNearbyPairing(requestId: String, approve: Boolean): JSONObject =
+        JSONObject(nativeRespondToNearbyPairing(requestId, approve))
 
     fun searchItems(query: String = "", pinnedOnly: Boolean = false, limit: Int = 60): List<PasteItem> {
         if (!libraryLoaded) return emptyList()

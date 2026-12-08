@@ -98,6 +98,15 @@ export interface DiscoveredPeerDto {
   platform: string;
   addr: string;
   iroh_node_id: string | null;
+  supports_nearby_pairing: boolean;
+}
+
+export interface NearbyPairingPrompt {
+  request_id: string;
+  device_name: string;
+  platform: string;
+  verification_code: string;
+  incoming: boolean;
 }
 
 export interface PairingOfferDto {
@@ -198,6 +207,7 @@ export interface StatusDto extends Appearance {
   excluded_apps: string[];
   all_tags: string[];
   peers: PeerDto[];
+  nearby_pairing: NearbyPairingPrompt | null;
   capture_now_available: boolean;
   native_clipboard: boolean;
   remote_arrivals: boolean;

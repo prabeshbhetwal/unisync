@@ -216,6 +216,7 @@ async fn status_payload(engine: &Arc<UniSyncEngine>) -> serde_json::Value {
                 addr: endpoints.first().cloned(),
                 iroh_node_id: peer.iroh_node_id.clone(),
                 has_direct_endpoint: !endpoints.is_empty(),
+                supports_nearby_pairing: peer.supports_nearby_pairing,
             }
         })
         .collect::<Vec<_>>();

@@ -11,7 +11,7 @@ import { AppearanceControls } from "./appearance";
 import { Brand } from "./brand";
 import { copyValue, formatSize, presenceDetail, Transport } from "./clips";
 import type {
-  Appearance, DiscoveredPeerDto, FileTransferDto, PairingOfferDto, PeerDto, PluginDto,
+  Appearance, DiscoveredPeerDto, FileTransferDto, NearbyPairingPrompt, PairingOfferDto, PeerDto, PluginDto,
   StatusDto, UpdateCheckDto, UpdateProgressDto,
 } from "./types";
 
@@ -30,6 +30,29 @@ export function Modal({ title, description, confirm, cancel, action = "Confirm" 
     <h2 id="confirm-title">{title}</h2><p id="confirm-description">{description}</p>
     <div className="row end"><button className="button secondary" autoFocus onClick={cancel}>Cancel</button>
       <button className="button danger" onClick={confirm}>{action}</button></div>
+  </dialog>;
+}
+
+export function PairingRequest({ prompt, run }: { prompt: NearbyPairingPrompt; run: Run }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+
+  async function respond(approve: boolean) {
+    setBusy(true);
+    const accepted = await run(() => api.respondToNearbyPairing(prompt.request_id, approve));
+    if (!accepted) setBusy(false);
+  }
+
+  return <dialog ref={dialog} className="confirm-dialog" aria-labelledby="pairing-title"
+    onCancel={event => { event.preventDefault(); if (!busy) void respond(false); }}>
+    <h2 id="pairing-title">Pair with {prompt.device_name}?</h2>
+    <p>{prompt.platform} · Confirm the code matches the one on the requesting device.</p>
+    <p className="mono"><strong>{prompt.verification_code}</strong></p>
+    <div className="row end">
+      <button className="button secondary" autoFocus disabled={busy} onClick={() => void respond(false)}>Deny</button>
+      <button className="button primary" disabled={busy} onClick={() => void respond(true)}>Approve</button>
+    </div>
   </dialog>;
 }
 
@@ -198,14 +221,20 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
       </Section>
     </div>
     <Section title="Nearby on this network" icon={<Wifi size={17} />}>
-      {onlyUnpaired.length === 0 && <p>No nearby devices found. Open UniSync on the other device and check that it’s on the same network.</p>}
+      {onlyUnpaired.length === 0 && <p>No unpaired devices found on this network.</p>}
       {onlyUnpaired.map(peer => <div className="device-row" key={peer.device_id}>
         <div className="device-icon"><Laptop size={18} /></div>
         <div className="grow"><strong>{peer.device_name}</strong><small>{peer.platform} · {peer.addr}</small></div>
-        <button className="button secondary" onClick={() => {
+        <button className="button secondary" disabled={busy || !!status.nearby_pairing} onClick={async () => {
+          if (peer.supports_nearby_pairing) {
+            setBusy(true);
+            await run(() => api.requestNearbyPairing(peer.device_id), "Device paired");
+            setBusy(false);
+            return;
+          }
           setJoinMode("pin"); setAddr(peer.addr);
           window.requestAnimationFrame(() => first.current?.focus());
-        }}>Pair<ChevronRight size={14} /></button>
+        }}>{peer.supports_nearby_pairing ? "Pair" : "Use PIN"}<ChevronRight size={14} /></button>
       </div>)}
     </Section>
     {revoke && <Modal title={"Revoke " + revoke.device_name + "?"}

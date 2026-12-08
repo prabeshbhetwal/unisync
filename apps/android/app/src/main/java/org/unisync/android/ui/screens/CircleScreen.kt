@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -63,6 +64,8 @@ fun CircleScreen(
     actions: ClipActions,
     modifier: Modifier = Modifier
 ) {
+    val scope = rememberCoroutineScope()
+    var requesting by remember { mutableStateOf(false) }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
@@ -75,6 +78,35 @@ fun CircleScreen(
     ) {
         item { CircleHeaderCard(status, actions) }
         item { DevicesSection(status, actions) }
+        if (!status?.nearby.isNullOrEmpty()) {
+            item { Text("Nearby on this network", style = MaterialTheme.typography.titleMedium) }
+            items(status?.nearby.orEmpty(), key = { it.deviceId }) { peer ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(peer.name)
+                        Text(peer.platform, style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(enabled = !requesting && status?.nearbyPairing == null, onClick = {
+                        requesting = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.requestNearbyPairing(peer.deviceId) }.getOrNull()
+                            }
+                            requesting = false
+                            actions.message(
+                                if (result?.optBoolean("ok") == true) "Device paired"
+                                else result?.optString("error") ?: "Pairing request failed"
+                            )
+                        }
+                    }) { Text("Pair") }
+                }
+            }
+        }
+        status?.nearbyPairing?.takeUnless { it.incoming }?.let { prompt ->
+            item {
+                Text("Waiting for ${prompt.deviceName}. Match this code on both devices · ${prompt.code}")
+            }
+        }
         item { AddDeviceCard(status, actions) }
         item { JoinCircleCard(actions) }
     }

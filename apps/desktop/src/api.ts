@@ -100,6 +100,11 @@ export const api = {
 
   getDiscoveredPeers: () => invoke<DiscoveredPeerDto[]>("get_discovered_peers"),
 
+  requestNearbyPairing: (deviceId: string) => invoke<string>("request_nearby_pairing", { deviceId }),
+
+  respondToNearbyPairing: (requestId: string, approve: boolean) =>
+    invoke<void>("respond_to_nearby_pairing", { requestId, approve }),
+
   revokeDevice: (deviceId: string, reason: string) =>
     invoke<void>("revoke_device", { deviceId, reason }),
 

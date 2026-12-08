@@ -159,6 +159,7 @@ async fn ffi_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::Presence
                 addr: endpoints.first().cloned(),
                 iroh_node_id: peer.iroh_node_id.clone(),
                 has_direct_endpoint: !endpoints.is_empty(),
+                supports_nearby_pairing: peer.supports_nearby_pairing,
             }
         })
         .collect::<Vec<_>>();
@@ -293,6 +294,8 @@ pub mod core_bridge {
             "quic_addr": mr.engine.local_quic_addr().to_string(),
             "iroh_node_id": mr.engine.iroh_node_id(),
             "peers": peers,
+            "nearby_unpaired": presence.nearby_unpaired,
+            "nearby_pairing": mr.engine.nearby_pairing_prompt(),
         }))
     }
 
@@ -641,6 +644,43 @@ pub mod core_bridge {
         }
     }
 
+    pub fn request_nearby_pairing(device_id: String) -> String {
+        let Ok(id) = DeviceId::from_hex(&device_id) else {
+            return err_str("invalid device_id");
+        };
+        let result = {
+            let guard = slot().lock().expect("runtime slot");
+            let Some(mr) = guard.as_ref() else {
+                return err_str("engine not started");
+            };
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let engine = mr.engine.clone();
+            mr.rt.spawn(async move {
+                let _ = send.send(engine.request_nearby_pairing(id).await);
+            });
+            receive
+        };
+        match result.recv() {
+            Ok(Ok(peer)) => ok_str(serde_json::json!({ "peer_name": peer.device_name })),
+            Ok(Err(error)) => err_str(error.to_string()),
+            Err(_) => err_str("pairing request was interrupted"),
+        }
+    }
+
+    pub fn respond_to_nearby_pairing(request_id: String, approve: bool) -> String {
+        let Ok(id) = Uuid::parse_str(&request_id) else {
+            return err_str("invalid request_id");
+        };
+        let guard = slot().lock().expect("runtime slot");
+        let Some(mr) = guard.as_ref() else {
+            return err_str("engine not started");
+        };
+        match mr.engine.respond_to_nearby_pairing(id, approve) {
+            Ok(()) => ok_str(serde_json::json!({ "responded": true })),
+            Err(error) => err_str(error.to_string()),
+        }
+    }
+
     pub fn pair_with_pin(addr: String, pin: String) -> String {
         let guard = slot().lock().expect("runtime slot");
         let Some(mr) = guard.as_ref() else {
@@ -864,6 +904,22 @@ pub unsafe extern "C" fn unisync_ffi_capture_text(
 pub unsafe extern "C" fn unisync_ffi_pair_with_qr(uri: *const c_char) -> *mut c_char {
     into_c_string(core_bridge::pair_with_qr(
         from_c_str(uri).unwrap_or_default(),
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_request_nearby_pairing(device_id: *const c_char) -> *mut c_char {
+    into_c_string(core_bridge::request_nearby_pairing(from_c_str(device_id).unwrap_or_default()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_respond_to_nearby_pairing(
+    request_id: *const c_char,
+    approve: bool,
+) -> *mut c_char {
+    into_c_string(core_bridge::respond_to_nearby_pairing(
+        from_c_str(request_id).unwrap_or_default(),
+        approve,
     ))
 }
 
@@ -1265,6 +1321,27 @@ mod android_jni {
     ) -> jstring {
         let u = get_str(&mut env, uri);
         ret_str(&env, core_bridge::pair_with_qr(u))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRequestNearbyPairing(
+        mut env: JNIEnv,
+        _class: JClass,
+        device_id: JString,
+    ) -> jstring {
+        let id = get_str(&mut env, device_id);
+        ret_str(&env, core_bridge::request_nearby_pairing(id))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRespondToNearbyPairing(
+        mut env: JNIEnv,
+        _class: JClass,
+        request_id: JString,
+        approve: jboolean,
+    ) -> jstring {
+        let id = get_str(&mut env, request_id);
+        ret_str(&env, core_bridge::respond_to_nearby_pairing(id, approve != 0))
     }
 
     #[no_mangle]

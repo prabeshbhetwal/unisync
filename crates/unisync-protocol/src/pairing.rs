@@ -1,5 +1,5 @@
 use crate::circle::{CircleSnapshot, DeviceProfile};
-use crate::types::{DeviceId, EndpointAddr};
+use crate::types::{CircleId, DeviceId, EndpointAddr};
 use crate::wire::ProtocolError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -129,4 +129,22 @@ pub enum PairingMessage {
     Proof(PairingProof),
     Commit(PairingCommit),
     Cancel(PairingCancel),
+}
+
+/// Device and circle information shared over a dedicated, mutually authenticated LAN connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearbyPairingDevice {
+    pub profile: DeviceProfile,
+    pub circle_id: CircleId,
+    pub has_other_members: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NearbyPairingMessage {
+    Request(NearbyPairingDevice),
+    Waiting(NearbyPairingDevice),
+    Approved,
+    Rejected(String),
+    Circle(Box<CircleSnapshot>),
+    Joined,
 }
