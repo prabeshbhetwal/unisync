@@ -1,22 +1,358 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import {
-  ArrowLeft, ArrowRight, Check, ChevronRight, CircleDot, Copy, Cpu, Download, FileUp,
-  FolderOpen, KeyRound, Laptop, Lock, Plus, Puzzle, QrCode, RefreshCw, Send, ShieldCheck,
-  Sparkles, Trash2, Upload, UsersRound, Wifi, X,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type ReactNode,
+} from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronRight,
+  CircleDot,
+  Copy,
+  Cpu,
+  Download,
+  File,
+  FileUp,
+  FolderOpen,
+  Globe,
+  KeyRound,
+  Laptop,
+  Lock,
+  Monitor,
+  Plus,
+  Puzzle,
+  QrCode,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Upload,
+  UsersRound,
+  Wifi,
+  X,
 } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
 import { api } from "./api";
 import { AppearanceControls } from "./appearance";
 import { Brand } from "./brand";
-import { copyValue, formatSize, presenceDetail, Transport } from "./clips";
+import { copyValue, formatSize, presenceDetail, timeAgo, Transport } from "./clips";
 import type {
-  Appearance, DiscoveredPeerDto, FileTransferDto, NearbyPairingPrompt, PairingOfferDto, PeerDto, PluginDto,
-  StatusDto, UpdateCheckDto, UpdateProgressDto,
+  Appearance,
+  DiscoveredPeerDto,
+  FileTransferDto,
+  NearbyPairingPrompt,
+  PairingOfferDto,
+  PeerDto,
+  PluginDto,
+  StatusDto,
+  UpdateCheckDto,
+  UpdateProgressDto,
 } from "./types";
+import "./workspace.css";
 
 type Notify = (title: string, detail?: string) => void;
 type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
+
+export const PIN_ROTATION_DEFAULT_SECS = 30;
+export const QR_OFFER_DEFAULT_SECS = 180;
+
+const TRANSPORT_ORDER = ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null] as const;
+
+export function formatCountdown(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(clamped / 60)}:${String(clamped % 60).padStart(2, "0")}`;
+}
+
+export function deviceInitials(name: string): string {
+  const cleaned = name.trim();
+  if (!cleaned) return "?";
+  const words = cleaned
+    .replace(/['’]s\b/gi, "")
+    .split(/[\s\-_./]+/)
+    .filter(Boolean);
+  if (words.length >= 2) {
+    const first = Array.from(words[0])[0] ?? "";
+    const second = Array.from(words[1])[0] ?? "";
+    return (first + second).toUpperCase();
+  }
+  const token = words[0] ?? cleaned;
+  const camelParts = token.match(/[A-Z][a-z0-9]*|[a-z]+|[0-9]+/g);
+  if (camelParts && camelParts.length >= 2) {
+    return ((camelParts[0][0] ?? "") + (camelParts[1][0] ?? "")).toUpperCase();
+  }
+  const chars = Array.from(token);
+  return chars.slice(0, 2).join("").toUpperCase();
+}
+
+export function sortNearbyPeers(
+  peers: DiscoveredPeerDto[],
+  pairedIds: ReadonlySet<string>,
+): DiscoveredPeerDto[] {
+  const seen = new Set<string>();
+  const filtered: DiscoveredPeerDto[] = [];
+  for (const peer of peers) {
+    if (pairedIds.has(peer.device_id) || seen.has(peer.device_id)) continue;
+    seen.add(peer.device_id);
+    filtered.push(peer);
+  }
+  return filtered.sort(
+    (a, b) =>
+      Number(b.supports_nearby_pairing) - Number(a.supports_nearby_pairing) ||
+      a.device_name.localeCompare(b.device_name, undefined, { sensitivity: "base" }) ||
+      a.device_id.localeCompare(b.device_id),
+  );
+}
+
+export function sortCirclePeers(peers: PeerDto[]): PeerDto[] {
+  return [...peers].sort(
+    (a, b) =>
+      Number(b.is_self) - Number(a.is_self) ||
+      Number(b.connected) - Number(a.connected) ||
+      TRANSPORT_ORDER.indexOf(a.transport_tier) - TRANSPORT_ORDER.indexOf(b.transport_tier) ||
+      Number(b.seen_on_lan) - Number(a.seen_on_lan) ||
+      a.device_name.localeCompare(b.device_name, undefined, { sensitivity: "base" }) ||
+      a.device_id.localeCompare(b.device_id),
+  );
+}
+
+export function peerPresenceSummary(
+  peer: PeerDto,
+  now = Date.now(),
+): { statusLabel: string; detail: string; dotClass: string; stateClass: string } {
+  if (peer.is_self) {
+    return {
+      statusLabel: "This device",
+      detail: `${peer.platform} · This device`,
+      dotClass: "is-self",
+      stateClass: "",
+    };
+  }
+  if (peer.connected) {
+    switch (peer.transport_tier) {
+      case "Lan":
+        return {
+          statusLabel: "LAN",
+          detail: `${peer.platform} · Online on LAN`,
+          dotClass: "is-lan",
+          stateClass: "is-lan",
+        };
+      case "MeshVpn":
+        return {
+          statusLabel: "Tailscale",
+          detail: `${peer.platform} · Online via Tailscale`,
+          dotClass: "is-vpn",
+          stateClass: "is-vpn",
+        };
+      case "P2pIroh":
+        return {
+          statusLabel: "P2P",
+          detail: `${peer.platform} · Online via P2P`,
+          dotClass: "is-p2p",
+          stateClass: "is-p2p",
+        };
+      case "OfflineRelay":
+        return {
+          statusLabel: "Relay",
+          detail: `${peer.platform} · Online via Relay`,
+          dotClass: "is-relay",
+          stateClass: "is-relay",
+        };
+      default:
+        return {
+          statusLabel: "Online",
+          detail: `${peer.platform} · Connected`,
+          dotClass: "is-lan",
+          stateClass: "is-lan",
+        };
+    }
+  }
+  if (peer.seen_on_lan) {
+    return {
+      statusLabel: "Seen on LAN",
+      detail: `${peer.platform} · Seen on LAN`,
+      dotClass: "is-lan",
+      stateClass: "is-lan",
+    };
+  }
+  const lastTs = peer.last_seen_ms ?? peer.last_connected_ms;
+  return {
+    statusLabel: "Offline",
+    detail: lastTs ? `${peer.platform} · Last seen ${timeAgo(lastTs, now)}` : `${peer.platform} · Offline`,
+    dotClass: "",
+    stateClass: "",
+  };
+}
+
+export function middleTruncatePath(
+  rawPath: string,
+  maxNameLen = 38,
+): { name: string; displayName: string; parent: string } {
+  const trimmed = rawPath.replace(/[\\/]+$/, "") || rawPath;
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const name = parts.at(-1) || rawPath;
+  const parentParts = parts.slice(0, -1);
+  const parent =
+    parentParts.length <= 2
+      ? parentParts.join("/")
+      : `…/${parentParts.slice(-2).join("/")}`;
+
+  if (name.length <= maxNameLen) {
+    return { name, displayName: name, parent };
+  }
+  const dot = name.lastIndexOf(".");
+  if (dot > 0 && name.length - dot <= 10) {
+    const ext = name.slice(dot);
+    const keepStart = Math.max(8, maxNameLen - ext.length - 5);
+    const keepEnd = Math.min(4, Math.max(0, dot - keepStart));
+    return {
+      name,
+      displayName: `${name.slice(0, keepStart)}…${name.slice(dot - keepEnd)}`,
+      parent,
+    };
+  }
+  const head = Math.ceil((maxNameLen - 1) / 2);
+  const tail = Math.floor((maxNameLen - 1) / 2);
+  return {
+    name,
+    displayName: `${name.slice(0, head)}…${name.slice(-tail)}`,
+    parent,
+  };
+}
+
+export function extractDroppedPaths(data: {
+  files?: ArrayLike<{ path?: string }> | null;
+  uriList?: string | null;
+}): string[] {
+  const out: string[] = [];
+  const push = (value: string) => {
+    const clean = value.trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  if (data.files) {
+    for (let index = 0; index < data.files.length; index += 1) {
+      const file = data.files[index];
+      if (file && typeof file.path === "string" && file.path.trim()) {
+        push(file.path);
+      }
+    }
+  }
+  if (data.uriList) {
+    for (const rawLine of data.uriList.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || !/^file:\/\//i.test(line)) continue;
+      try {
+        const parsed = new URL(line);
+        let decoded = decodeURIComponent(parsed.pathname);
+        if (/^\/[A-Za-z]:\//.test(decoded)) {
+          decoded = decoded.slice(1);
+        }
+        if (parsed.hostname && parsed.hostname !== "localhost") {
+          decoded = `//${parsed.hostname}${decoded}`;
+        }
+        push(decoded);
+      } catch {
+        // Ignore malformed file URIs.
+      }
+    }
+  }
+  return out;
+}
+
+export function computePinRotationDelayMs(expiresAtMs: number, nowMs: number): number {
+  const remaining = expiresAtMs - nowMs;
+  if (!Number.isFinite(remaining) || remaining <= 0) return 250;
+  return Math.max(250, remaining + 80);
+}
+
+export function shouldAutoRotatePin(params: {
+  offerMode: "QrSecret" | "Pin6";
+  visible: boolean;
+  lockedOut: boolean;
+  pausedAfterJoin: boolean;
+  error: string | null;
+}): boolean {
+  return (
+    params.offerMode === "Pin6" &&
+    params.visible &&
+    !params.lockedOut &&
+    !params.pausedAfterJoin &&
+    !params.error
+  );
+}
+
+export function hasFileDragPayload(dataTransfer: {
+  types?: ArrayLike<string> | null;
+  files?: ArrayLike<unknown> | null;
+} | null | undefined): boolean {
+  if (!dataTransfer) return false;
+  const types = dataTransfer.types ? Array.from(dataTransfer.types) : [];
+  return (
+    types.includes("Files") ||
+    types.includes("text/uri-list") ||
+    Boolean(dataTransfer.files && dataTransfer.files.length > 0)
+  );
+}
+
+export function bestLocalAddress(status: StatusDto, offer?: PairingOfferDto | null): string {
+  if (offer?.listen_addr) return offer.listen_addr;
+  const selfEndpoint = status.peers.find(peer => peer.is_self)?.endpoints[0];
+  return selfEndpoint || status.quic_addr;
+}
+
+function PlatformIcon({ platform, size = 18 }: { platform: string; size?: number }) {
+  const lower = platform.toLowerCase();
+  if (lower.includes("ios") || lower.includes("android") || lower.includes("phone")) {
+    return <Smartphone size={size} aria-hidden="true" />;
+  }
+  if (lower.includes("windows") || lower.includes("linux") || lower.includes("desktop")) {
+    return <Monitor size={size} aria-hidden="true" />;
+  }
+  if (lower.includes("web") || lower.includes("browser")) {
+    return <Globe size={size} aria-hidden="true" />;
+  }
+  return <Laptop size={size} aria-hidden="true" />;
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+function scrollToElement(element: HTMLElement | null) {
+  element?.scrollIntoView({
+    block: "start",
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+  });
+}
+
+function useCopiedFeedback() {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const timer = useRef<number>(0);
+
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const copyWithFeedback = useCallback((key: string, value: string, notify: Notify, label: string) => {
+    copyValue(value, notify, label);
+    setCopiedKey(key);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopiedKey(null), 1600);
+  }, []);
+
+  return { copiedKey, copyWithFeedback };
+}
 
 export function Modal({ title, description, confirm, cancel, action = "Confirm" }: {
   title: string; description: string; confirm: () => void; cancel: () => void; action?: string;
@@ -36,7 +372,18 @@ export function Modal({ title, description, confirm, cancel, action = "Confirm" 
 export function PairingRequest({ prompt, run }: { prompt: NearbyPairingPrompt; run: Run }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const remainingSecs = prompt.expires_at_ms
+    ? Math.max(0, Math.ceil((prompt.expires_at_ms - now) / 1000))
+    : null;
+
   useEffect(() => { dialog.current?.showModal(); }, []);
+
+  useEffect(() => {
+    if (!prompt.expires_at_ms) return;
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, [prompt.expires_at_ms]);
 
   async function respond(approve: boolean) {
     setBusy(true);
@@ -44,21 +391,45 @@ export function PairingRequest({ prompt, run }: { prompt: NearbyPairingPrompt; r
     if (!accepted) setBusy(false);
   }
 
+  const digits = prompt.verification_code.replace(/\s+/g, "").split("");
+
   return <dialog ref={dialog} className="confirm-dialog" aria-labelledby="pairing-title"
     onCancel={event => { event.preventDefault(); if (!busy) void respond(false); }}>
     <h2 id="pairing-title">Pair with {prompt.device_name}?</h2>
-    <p>{prompt.platform} · Confirm the code matches the one on the requesting device.</p>
-    <p className="mono"><strong>{prompt.verification_code}</strong></p>
+    <p>{prompt.platform} · Confirm this verification code matches the requesting device.</p>
+    <div className="ws-pairing-code-boxes" aria-label={"Verification code " + digits.join(" ")} dir="ltr">
+      {digits.map((digit, index) => <span key={index}>{digit}</span>)}
+    </div>
+    {remainingSecs !== null && (
+      <p><small>{remainingSecs > 0 ? `Approval window expires in ${formatCountdown(remainingSecs)}` : "Approval window expired."}</small></p>
+    )}
     <div className="row end">
       <button className="button secondary" autoFocus disabled={busy} onClick={() => void respond(false)}>Deny</button>
-      <button className="button primary" disabled={busy} onClick={() => void respond(true)}>Approve</button>
+      <button className="button primary" disabled={busy || remainingSecs === 0} onClick={() => void respond(true)}>Approve</button>
     </div>
   </dialog>;
 }
 
-function Section({ title, icon, children }: { title: string; icon?: ReactNode; children: ReactNode }) {
-  return <section className="section">
-    <h2>{icon}{title}</h2>
+function Section({
+  id,
+  title,
+  icon,
+  headerRight,
+  className,
+  children,
+}: {
+  id?: string;
+  title: string;
+  icon?: ReactNode;
+  headerRight?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  return <section id={id} className={className ? `section ${className}` : "section"}>
+    <div className="ws-section-head">
+      <h2>{icon}{title}</h2>
+      {headerRight && <div className="ws-section-meta">{headerRight}</div>}
+    </div>
     <div className="section-body">{children}</div>
   </section>;
 }
@@ -99,151 +470,757 @@ function PinInput({ value, setValue, first }: { value: string; setValue: (value:
 export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
   status: StatusDto; nearby: DiscoveredPeerDto[]; run: Run; notify: Notify; pairOnOpen: boolean;
 }) {
+  const [liveNearby, setLiveNearby] = useState<DiscoveredPeerDto[]>(nearby);
+  const [refreshingNearby, setRefreshingNearby] = useState(false);
+  const [requestingPeerId, setRequestingPeerId] = useState<string | null>(null);
+
   const [offer, setOffer] = useState<PairingOfferDto | null>(null);
   const [offerMode, setOfferMode] = useState<"QrSecret" | "Pin6">("QrSecret");
+  const [offerTotalSecs, setOfferTotalSecs] = useState(QR_OFFER_DEFAULT_SECS);
+  const [offerLoading, setOfferLoading] = useState(false);
+  const [offerError, setOfferError] = useState<string | null>(null);
+  const [lockedOut, setLockedOut] = useState(false);
+  const [pausedAfterJoin, setPausedAfterJoin] = useState(false);
   const [qr, setQr] = useState("");
-  const [statusTime, setStatusTime] = useState(Date.now());
+  const [statusTime, setStatusTime] = useState(() => Date.now());
+  const [docVisible, setDocVisible] = useState(() =>
+    typeof document === "undefined" ? true : !document.hidden,
+  );
+
   const [addr, setAddr] = useState("");
   const [pin, setPin] = useState("");
   const [joinMode, setJoinMode] = useState<"qr" | "pin">("pin");
   const [uri, setUri] = useState("");
   const [busy, setBusy] = useState(false);
   const [revoke, setRevoke] = useState<PeerDto | null>(null);
+
   const pairSection = useRef<HTMLDivElement>(null);
+  const joinSection = useRef<HTMLDivElement>(null);
   const first = useRef<HTMLInputElement>(null);
   const joined = useRef(status.peers.length);
-  const expiry = offer ? Math.max(0, Math.ceil((offer.expires_at_ms - statusTime) / 1000)) : 0;
-  const onlyUnpaired = nearby.filter(peer => !status.peers.some(member => member.device_id === peer.device_id));
-  const peers = [...status.peers].sort((a, b) =>
-    Number(b.is_self) - Number(a.is_self) ||
-    Number(b.connected) - Number(a.connected) ||
-    ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null].indexOf(a.transport_tier) -
-      ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null].indexOf(b.transport_tier) ||
-    a.device_name.localeCompare(b.device_name));
-  const connected = peers.filter(peer => !peer.is_self && peer.connected).length;
+  const offerSeq = useRef(0);
+  const offerModeRef = useRef<"QrSecret" | "Pin6">(offerMode);
+  const mountedRef = useRef(true);
+  const docVisibleRef = useRef(docVisible);
+
+  offerModeRef.current = offerMode;
+  docVisibleRef.current = docVisible;
+
+  const { copiedKey, copyWithFeedback } = useCopiedFeedback();
 
   useEffect(() => {
-    if (pairOnOpen) pairSection.current?.scrollIntoView({ block: "start" });
+    setLiveNearby(nearby);
+  }, [nearby]);
+
+  useEffect(() => {
+    setStatusTime(Date.now());
+  }, [status]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      offerSeq.current += 1;
+      if (offerModeRef.current === "Pin6") {
+        void api.cancelPairingAcceptor("Pin6").catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => setDocVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  const refreshNearby = useCallback(async () => {
+    setRefreshingNearby(true);
+    try {
+      const discovered = await api.getDiscoveredPeers();
+      if (mountedRef.current) setLiveNearby(discovered);
+    } catch (error) {
+      notify("Couldn’t refresh nearby devices", String(error));
+    } finally {
+      if (mountedRef.current) setRefreshingNearby(false);
+    }
+  }, [notify]);
+
+  const pairedIds = useMemo(
+    () => new Set(status.peers.map(member => member.device_id)),
+    [status.peers],
+  );
+  const onlyUnpaired = useMemo(
+    () => sortNearbyPeers(liveNearby, pairedIds),
+    [liveNearby, pairedIds],
+  );
+  const peers = useMemo(() => sortCirclePeers(status.peers), [status.peers]);
+  const connected = peers.filter(peer => !peer.is_self && peer.connected).length;
+  const seenOnLan = peers.filter(peer => !peer.is_self && !peer.connected && peer.seen_on_lan).length;
+
+  const expiry = offer ? Math.max(0, Math.ceil((offer.expires_at_ms - statusTime) / 1000)) : 0;
+  const nearbyApprovalSecs = status.nearby_pairing?.expires_at_ms
+    ? Math.max(0, Math.ceil((status.nearby_pairing.expires_at_ms - statusTime) / 1000))
+    : null;
+  const displayAddress = bestLocalAddress(status, offer);
+
+  useEffect(() => {
+    if (pairOnOpen) scrollToElement(pairSection.current);
   }, [pairOnOpen]);
 
   useEffect(() => {
-    if (!offer) return;
+    if (!offer && !status.nearby_pairing?.expires_at_ms) return;
     const interval = window.setInterval(() => setStatusTime(Date.now()), 1000);
     return () => window.clearInterval(interval);
-  }, [offer]);
+  }, [offer, status.nearby_pairing?.expires_at_ms]);
 
   useEffect(() => {
     let current = true;
-    if (offer?.qr_uri) void QRCode.toDataURL(offer.qr_uri, {
-      width: 200, margin: 4, errorCorrectionLevel: "H", color: { dark: "#0B0D12", light: "#FFFFFF" },
-    }).then(value => { if (current) setQr(value); }, () => { if (current) setQr(""); });
+    if (offer?.mode === "QrSecret" && offer.qr_uri) {
+      void QRCode.toDataURL(offer.qr_uri, {
+        width: 200,
+        margin: 4,
+        errorCorrectionLevel: "H",
+        color: { dark: "#0B0D12", light: "#FFFFFF" },
+      }).then(
+        value => { if (current) setQr(value); },
+        () => { if (current) setQr(""); },
+      );
+    } else {
+      setQr("");
+    }
     return () => { current = false; };
   }, [offer]);
 
   useEffect(() => {
-    if (status.peers.length > joined.current) setOffer(null);
+    if (status.peers.length > joined.current) {
+      offerSeq.current += 1;
+      setOffer(null);
+      setOfferError(null);
+      setLockedOut(false);
+      if (offerModeRef.current === "Pin6") {
+        setPausedAfterJoin(true);
+      }
+    }
     joined.current = status.peers.length;
   }, [status.peers.length]);
 
-  async function startOffer() {
-    setBusy(true);
-    setQr("");
-    await run(async () => {
-      setOffer(await api.startPairingAcceptor(offerMode));
+  const issueOffer = useCallback(async (mode: "QrSecret" | "Pin6") => {
+    const seq = ++offerSeq.current;
+    setOfferLoading(true);
+    setOfferError(null);
+    if (mode === "QrSecret") setQr("");
+    try {
+      const issuedAt = Date.now();
+      const next = await api.startPairingAcceptor(mode);
+      const stale =
+        !mountedRef.current ||
+        seq !== offerSeq.current ||
+        offerModeRef.current !== mode ||
+        (mode === "Pin6" && !docVisibleRef.current);
+      if (stale) {
+        if (mode === "Pin6") {
+          void api.cancelPairingAcceptor("Pin6").catch(() => {});
+        }
+        return;
+      }
+      const totalSecs = Math.max(
+        1,
+        Math.round((next.expires_at_ms - issuedAt) / 1000) ||
+          (mode === "Pin6" ? PIN_ROTATION_DEFAULT_SECS : QR_OFFER_DEFAULT_SECS),
+      );
+      setOffer(next);
+      setOfferTotalSecs(totalSecs);
       setStatusTime(Date.now());
-    });
+      setLockedOut(false);
+      setPausedAfterJoin(false);
+    } catch (error) {
+      if (!mountedRef.current || seq !== offerSeq.current) return;
+      const message = String(error);
+      const isLocked = /locked out/i.test(message);
+      setLockedOut(isLocked);
+      setOfferError(message);
+      setOffer(null);
+      notify("Couldn’t start pairing offer", message);
+    } finally {
+      if (mountedRef.current && seq === offerSeq.current) {
+        setOfferLoading(false);
+      }
+    }
+  }, [notify]);
+
+  const selectOfferMode = useCallback((nextMode: "QrSecret" | "Pin6") => {
+    if (nextMode === offerModeRef.current) {
+      if (nextMode === "Pin6" && (pausedAfterJoin || offerError || !offer)) {
+        setPausedAfterJoin(false);
+        setOfferError(null);
+        void issueOffer("Pin6");
+      }
+      return;
+    }
+    offerSeq.current += 1;
+    if (offerModeRef.current === "Pin6") {
+      void api.cancelPairingAcceptor("Pin6").catch(() => {});
+    }
+    setOfferMode(nextMode);
+    setOffer(null);
+    setOfferError(null);
+    setPausedAfterJoin(false);
+  }, [issueOffer, offer, offerError, pausedAfterJoin]);
+
+  // PIN auto-reveal when PIN tab is selected and active; disarm immediately when hidden.
+  useEffect(() => {
+    if (offerMode !== "Pin6") return;
+    if (!docVisible) {
+      offerSeq.current += 1;
+      setOffer(current => (current?.mode === "Pin6" ? null : current));
+      void api.cancelPairingAcceptor("Pin6").catch(() => {});
+      return;
+    }
+    if (
+      shouldAutoRotatePin({
+        offerMode,
+        visible: docVisible,
+        lockedOut,
+        pausedAfterJoin,
+        error: offerError,
+      }) &&
+      (!offer || offer.mode !== "Pin6") &&
+      !offerLoading
+    ) {
+      void issueOffer("Pin6");
+    }
+  }, [offerMode, docVisible, lockedOut, pausedAfterJoin, offerError, offer, offerLoading, issueOffer]);
+
+  // Auto-rotate active PIN every ~30s ONLY while PIN tab is active & visible.
+  useEffect(() => {
+    if (
+      !shouldAutoRotatePin({
+        offerMode,
+        visible: docVisible,
+        lockedOut,
+        pausedAfterJoin,
+        error: offerError,
+      })
+    ) {
+      return;
+    }
+    if (!offer || offer.mode !== "Pin6") return;
+    const delayMs = computePinRotationDelayMs(offer.expires_at_ms, Date.now());
+    const timer = window.setTimeout(() => {
+      void issueOffer("Pin6");
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [offerMode, docVisible, lockedOut, pausedAfterJoin, offerError, offer, issueOffer]);
+
+  async function resetLockoutAndRetry() {
+    setBusy(true);
+    const ok = await run(() => api.resetPairingLockout(), "Pairing lockout reset");
     setBusy(false);
+    if (ok) {
+      setLockedOut(false);
+      setOfferError(null);
+      setPausedAfterJoin(false);
+      if (offerMode === "Pin6") void issueOffer("Pin6");
+    }
   }
 
   async function join() {
     setBusy(true);
     await run(async () => {
-      const name = joinMode === "pin" ? await api.pairWithPin(addr.trim(), pin) : await api.pairWithQrUri(uri.trim());
-      setPin(""); setUri(""); setAddr("");
+      const name =
+        joinMode === "pin"
+          ? await api.pairWithPin(addr.trim(), pin)
+          : await api.pairWithQrUri(uri.trim());
+      setPin("");
+      setUri("");
+      setAddr("");
       notify("Device paired", name);
     });
     setBusy(false);
   }
 
-  return <main className="work-page">
-    <div className="page-title">
-      <div><h1>Device Circle</h1><p>Manage the devices that can share your encrypted clipboard.</p></div>
-      <span className="pill accent-pill"><ShieldCheck size={14} />Signed epoch {status.circle_epoch}</span>
-    </div>
-    <Section title="Your devices" icon={<UsersRound size={17} />}>
-      <div className="setting-row"><small className="mono">Circle {status.circle_id.slice(0, 12) || "—"}</small>
-        <small>{connected} online · {peers.length} devices</small></div>
-      {peers.length === 1 && peers[0]?.is_self && <p>Only this device is paired. Nearby devices you have not paired stay in the list below, and that list is empty when none are on the network.</p>}
-      {peers.map(peer => <div className="device-row" key={peer.device_id}>
-        <div className="device-icon"><Laptop size={18} /></div>
-        <div className="grow overflow"><strong>{peer.device_name}</strong><small>{peer.platform}{peer.is_self && " · This device"}{!peer.is_self && presenceDetail(peer) ? " · " + presenceDetail(peer) : ""}</small></div>
-        {peer.is_self ? <span className="pill cached"><Check size={12} />This device</span> : <Transport peer={peer} />}
-        {peer.iroh_node_id && <button className="icon-button" aria-label={"Copy iroh Node ID for " + peer.device_name} title="Copy iroh Node ID"
-          onClick={() => copyValue(peer.iroh_node_id!, notify, "Node ID copied")}><Copy size={15} /></button>}
-        {!peer.is_self && <button className="icon-button danger-text" title="Revoke device" aria-label={"Revoke " + peer.device_name} onClick={() => setRevoke(peer)}><Trash2 size={16} /></button>}
-      </div>)}
-      {status.iroh_node_id && !peers.some(peer => peer.is_self && peer.iroh_node_id) &&
-        <button className="button secondary" onClick={() => copyValue(status.iroh_node_id!, notify, "Node ID copied")}><Copy size={15} />Copy my iroh Node ID</button>}
-    </Section>
-    <div className="pair-grid" ref={pairSection}>
-      <Section title="Add a device" icon={<Plus size={17} />}>
-        <p>Show a QR code or PIN to a device you want to add.</p>
-        <div className="segments" role="group" aria-label="Pairing offer type">
-          <button aria-pressed={offerMode === "QrSecret"} onClick={() => { setOfferMode("QrSecret"); setOffer(null); }}><QrCode size={15} />QR code</button>
-          <button aria-pressed={offerMode === "Pin6"} onClick={() => { setOfferMode("Pin6"); setOffer(null); }}><KeyRound size={15} />6-digit PIN</button>
+  const pinOfferActive = offer?.mode === "Pin6" && Boolean(offer.pin6);
+  const qrOfferActive = offer?.mode === "QrSecret" && expiry > 0;
+  const progressFraction = offerTotalSecs > 0 ? Math.max(0, Math.min(1, expiry / offerTotalSecs)) : 0;
+
+  return <main className="work-page ws-page ws-circle-page">
+    <div className="ws-shell">
+      <div className="page-title">
+        <div>
+          <h1>Device Circle</h1>
+          <p>Discover unpaired devices on this network first, or pair via QR code and rotating PIN.</p>
         </div>
-        {offer && expiry > 0 && <div className="pair-offer">
-          {offerMode === "QrSecret" && qr && <div className="qr-plate"><img src={qr} alt="Scan this QR code on the other device" /><div><Brand size={32} /></div></div>}
-          {offer.pin6 && <div className="pin-boxes pin-display" aria-label={"Pairing PIN " + offer.pin6.split("").join(" ")} dir="ltr">
-            {offer.pin6.split("").map((digit, index) => <span key={index}>{digit}</span>)}
-          </div>}
-          <small role="status">Waiting for the other device · Expires in {Math.floor(expiry / 60)}:{String(expiry % 60).padStart(2, "0")}</small>
-          <progress value={expiry} max={180} aria-label="Pairing offer time remaining" />
-          {offer.qr_uri && <button className="button secondary" onClick={() => copyValue(offer.qr_uri!, notify, "Pairing link copied")}><Copy size={14} />Copy link</button>}
-          <details><summary>Connection address</summary><p className="mono break-word">{offer.listen_addr}</p></details>
-        </div>}
-        {offer && !expiry && <p className="muted">This pairing offer has expired.</p>}
-        <button className="button primary" disabled={busy} onClick={() => void startOffer()}>{offer ? "Create new offer" : offerMode === "QrSecret" ? "Show QR code" : "Show PIN"}</button>
+        <span className="pill accent-pill"><ShieldCheck size={14} />Signed epoch {status.circle_epoch}</span>
+      </div>
+
+      <Section
+        title="Nearby on this network"
+        icon={<Wifi size={17} />}
+        className="ws-nearby-section"
+        headerRight={
+          <>
+            <span className={"pill " + (onlyUnpaired.length > 0 ? "accent-pill" : "")} role="status">
+              {onlyUnpaired.length > 0
+                ? `${onlyUnpaired.length} nearby`
+                : "Listening on LAN"}
+            </span>
+            <button
+              type="button"
+              className="button ghost"
+              disabled={refreshingNearby}
+              onClick={() => void refreshNearby()}
+              aria-label="Refresh nearby devices"
+            >
+              <RefreshCw size={14} className={refreshingNearby ? "ws-spin" : undefined} />
+              {refreshingNearby ? "Refreshing…" : "Refresh"}
+            </button>
+          </>
+        }
+      >
+        {status.nearby_pairing && (
+          <div className="ws-nearby-banner" role="status" aria-live="polite">
+            <div className="ws-nearby-banner-lead">
+              <ShieldCheck size={18} />
+              <div>
+                <strong>
+                  {status.nearby_pairing.incoming
+                    ? `Incoming pairing request from ${status.nearby_pairing.device_name}`
+                    : `Waiting for ${status.nearby_pairing.device_name} to approve`}
+                </strong>
+                <small style={{ display: "block" }}>
+                  {status.nearby_pairing.platform} · Match this code on both devices
+                  {nearbyApprovalSecs !== null ? ` · ${formatCountdown(nearbyApprovalSecs)} left` : ""}
+                </small>
+              </div>
+            </div>
+            <span className="ws-nearby-banner-code" dir="ltr">
+              {status.nearby_pairing.verification_code.slice(0, 3)}{" "}
+              {status.nearby_pairing.verification_code.slice(3)}
+            </span>
+          </div>
+        )}
+
+        {onlyUnpaired.length === 0 ? (
+          <div className="ws-nearby-empty">
+            <Wifi size={20} />
+            <div>
+              <strong>No unpaired devices found on this network</strong>
+              <small>
+                Open UniSync on another device connected to the same Wi-Fi or LAN, or pair below with a QR code or 6-digit PIN.
+              </small>
+            </div>
+          </div>
+        ) : (
+          <div className="ws-nearby-grid">
+            {onlyUnpaired.map(peer => {
+              const isRequesting = requestingPeerId === peer.device_id;
+              return <div className="ws-nearby-card" key={peer.device_id}>
+                <div className="device-icon"><PlatformIcon platform={peer.platform} size={18} /></div>
+                <div className="grow overflow">
+                  <strong className="single-line" title={peer.device_name}>{peer.device_name}</strong>
+                  <small className="single-line" title={`${peer.platform} · ${peer.addr}`}>
+                    {peer.platform} · <span className="mono">{peer.addr}</span>
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  className={"button " + (peer.supports_nearby_pairing ? "primary" : "secondary")}
+                  disabled={busy || Boolean(status.nearby_pairing) || Boolean(requestingPeerId)}
+                  onClick={async () => {
+                    if (peer.supports_nearby_pairing) {
+                      setRequestingPeerId(peer.device_id);
+                      setBusy(true);
+                      await run(() => api.requestNearbyPairing(peer.device_id), "Device paired");
+                      setBusy(false);
+                      setRequestingPeerId(null);
+                      return;
+                    }
+                    setJoinMode("pin");
+                    setAddr(peer.addr);
+                    scrollToElement(joinSection.current);
+                    window.requestAnimationFrame(() => first.current?.focus());
+                  }}
+                >
+                  {isRequesting
+                    ? "Waiting…"
+                    : peer.supports_nearby_pairing
+                      ? "Pair"
+                      : "Use PIN"}
+                  <ChevronRight size={14} />
+                </button>
+              </div>;
+            })}
+          </div>
+        )}
       </Section>
-      <Section title="Join a circle" icon={<CircleDot size={17} />}>
-        <p>Use a link or PIN shown on a device in the circle.</p>
-        <div className="segments" role="group" aria-label="Join method">
-          <button aria-pressed={joinMode === "pin"} onClick={() => setJoinMode("pin")}><KeyRound size={15} />Address + PIN</button>
-          <button aria-pressed={joinMode === "qr"} onClick={() => setJoinMode("qr")}><QrCode size={15} />Pairing link</button>
+
+      <div className="ws-pair-grid" ref={pairSection}>
+        <Section title="Add a device" icon={<Plus size={17} />}>
+          <p>
+            {offerMode === "Pin6"
+              ? "PIN activates immediately and rotates automatically every 30 seconds while this tab is open."
+              : "Show a scannable QR code or switch to 6-digit PIN for quick pairing."}
+          </p>
+          <div className="segments" role="group" aria-label="Pairing offer type">
+            <button
+              type="button"
+              aria-pressed={offerMode === "QrSecret"}
+              onClick={() => selectOfferMode("QrSecret")}
+            >
+              <QrCode size={15} />QR code
+            </button>
+            <button
+              type="button"
+              aria-pressed={offerMode === "Pin6"}
+              onClick={() => selectOfferMode("Pin6")}
+            >
+              <KeyRound size={15} />6-digit PIN
+            </button>
+          </div>
+
+          {lockedOut && (
+            <div className="ws-lockout-card" role="alert">
+              <strong>Pairing locked after repeated failed attempts</strong>
+              <small>Automatic PIN rotation is paused to protect your Circle. Reset lockout locally to issue a new code.</small>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={busy}
+                onClick={() => void resetLockoutAndRetry()}
+              >
+                Reset pairing lockout
+              </button>
+            </div>
+          )}
+
+          {offerError && !lockedOut && (
+            <div className="stack" role="alert">
+              <small className="danger-text">{offerError}</small>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={offerLoading}
+                onClick={() => void issueOffer(offerMode)}
+              >
+                Try again
+              </button>
+            </div>
+          )}
+
+          {offerMode === "Pin6" && !lockedOut && (
+            <div className="ws-pair-offer">
+              {pausedAfterJoin ? (
+                <div className="ws-pin-panel">
+                  <strong>Device paired with your Circle</strong>
+                  <small>PIN rotation stopped automatically once your device joined.</small>
+                  <button
+                    type="button"
+                    className="button primary"
+                    disabled={offerLoading}
+                    onClick={() => {
+                      setPausedAfterJoin(false);
+                      void issueOffer("Pin6");
+                    }}
+                  >
+                    <KeyRound size={15} />Generate another PIN
+                  </button>
+                </div>
+              ) : !docVisible ? (
+                <div className="ws-pin-panel" role="status">
+                  <strong>PIN paused while window is hidden</strong>
+                  <small>A fresh 30-second PIN will appear automatically when this window is visible.</small>
+                </div>
+              ) : (
+                <div className="ws-pin-panel">
+                  {pinOfferActive && offer?.pin6 ? (
+                    <div
+                      key={offer.pin6 + offer.expires_at_ms}
+                      className="ws-pin-boxes ws-reveal"
+                      aria-label={"Pairing PIN " + offer.pin6.split("").join(" ")}
+                      dir="ltr"
+                    >
+                      {offer.pin6.split("").map((digit, index) => <span key={index}>{digit}</span>)}
+                    </div>
+                  ) : (
+                    <div className="ws-pin-boxes ws-pin-loading" aria-busy="true" aria-label="Generating pairing PIN" dir="ltr">
+                      {Array.from({ length: 6 }, (_, index) => <span key={index}>•</span>)}
+                    </div>
+                  )}
+
+                  <div className="ws-pin-status">
+                    <div className="ws-pin-status-row">
+                      <small>
+                        {offerLoading && !pinOfferActive
+                          ? "Generating 6-digit PIN…"
+                          : expiry > 0
+                            ? `Rotates in ${formatCountdown(expiry)}`
+                            : "Rotating PIN…"}
+                      </small>
+                      <small>Active tab only · 30s rotation</small>
+                    </div>
+                    <div
+                      className="ws-progress-track"
+                      role="progressbar"
+                      aria-label="Seconds until pairing PIN rotates"
+                      aria-valuemin={0}
+                      aria-valuemax={offerTotalSecs}
+                      aria-valuenow={expiry}
+                    >
+                      <div
+                        className="ws-progress-fill"
+                        style={{ transform: `scaleX(${progressFraction})` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="row wrap-row">
+                    {offer?.pin6 && (
+                      <button
+                        type="button"
+                        className="button primary"
+                        onClick={() => copyWithFeedback("pin", offer.pin6!, notify, "Pairing PIN copied")}
+                      >
+                        {copiedKey === "pin" ? <Check size={14} /> : <Copy size={14} />}
+                        {copiedKey === "pin" ? "Copied PIN" : "Copy PIN"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={offerLoading}
+                      onClick={() => void issueOffer("Pin6")}
+                    >
+                      <RefreshCw size={14} className={offerLoading ? "ws-spin" : undefined} />
+                      Rotate now
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {offerMode === "QrSecret" && !lockedOut && (
+            <div className="ws-pair-offer">
+              {qrOfferActive && offer && (
+                <div className="ws-qr-stage ws-reveal">
+                  {qr && (
+                    <div className="ws-qr-plate">
+                      <img src={qr} alt="Scan this QR code on the other device" />
+                      <div><Brand size={30} /></div>
+                    </div>
+                  )}
+                  <div className="stack grow">
+                    <small>
+                      Waiting for the other device · Expires in {formatCountdown(expiry)}
+                    </small>
+                    <div
+                      className="ws-progress-track"
+                      role="progressbar"
+                      aria-label="Pairing QR offer time remaining"
+                      aria-valuemin={0}
+                      aria-valuemax={offerTotalSecs}
+                      aria-valuenow={expiry}
+                    >
+                      <div
+                        className="ws-progress-fill"
+                        style={{ transform: `scaleX(${progressFraction})` }}
+                      />
+                    </div>
+                    <div className="row wrap-row">
+                      {offer.qr_uri && (
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={() =>
+                            copyWithFeedback("qr_uri", offer.qr_uri!, notify, "Pairing link copied")
+                          }
+                        >
+                          {copiedKey === "qr_uri" ? <Check size={14} /> : <Copy size={14} />}
+                          {copiedKey === "qr_uri" ? "Link copied" : "Copy link"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="button ghost"
+                        disabled={offerLoading}
+                        onClick={() => void issueOffer("QrSecret")}
+                      >
+                        <RefreshCw size={14} className={offerLoading ? "ws-spin" : undefined} />
+                        New QR code
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {offer?.mode === "QrSecret" && expiry === 0 && (
+                <p className="muted">This QR pairing offer has expired.</p>
+              )}
+              {!qrOfferActive && (
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={offerLoading}
+                  onClick={() => void issueOffer("QrSecret")}
+                >
+                  <QrCode size={15} />
+                  {offer?.mode === "QrSecret" ? "Create new QR code" : "Show QR code"}
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="ws-address-card" aria-label="Connection details">
+            <div className="ws-address-row">
+              <div className="ws-address-value">
+                <span className="ws-address-label">Connection address</span>
+                <span className="ws-address-code" title={displayAddress}>{displayAddress}</span>
+              </div>
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() =>
+                  copyWithFeedback("listen_addr", displayAddress, notify, "Connection address copied")
+                }
+              >
+                {copiedKey === "listen_addr" ? <Check size={14} /> : <Copy size={14} />}
+                {copiedKey === "listen_addr" ? "Copied" : "Copy address"}
+              </button>
+            </div>
+            {status.iroh_node_id && (
+              <div className="ws-address-row">
+                <div className="ws-address-value">
+                  <span className="ws-address-label">P2P Node ID (fallback)</span>
+                  <span className="ws-address-code" title={status.iroh_node_id}>
+                    {status.iroh_node_id}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="button ghost"
+                  onClick={() =>
+                    copyWithFeedback("self_iroh", status.iroh_node_id!, notify, "Node ID copied")
+                  }
+                >
+                  {copiedKey === "self_iroh" ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === "self_iroh" ? "Copied" : "Copy ID"}
+                </button>
+              </div>
+            )}
+          </div>
+        </Section>
+
+        <div ref={joinSection}>
+          <Section title="Join a circle" icon={<CircleDot size={17} />}>
+            <p>Enter the connection address and rotating PIN, or paste a pairing link from another device.</p>
+            <div className="segments" role="group" aria-label="Join method">
+              <button type="button" aria-pressed={joinMode === "pin"} onClick={() => setJoinMode("pin")}>
+                <KeyRound size={15} />Address + PIN
+              </button>
+              <button type="button" aria-pressed={joinMode === "qr"} onClick={() => setJoinMode("qr")}>
+                <QrCode size={15} />Pairing link
+              </button>
+            </div>
+            <form className="stack" onSubmit={event => { event.preventDefault(); void join(); }}>
+              {joinMode === "pin" ? <>
+                <label>
+                  Address or iroh Node ID
+                  <input
+                    value={addr}
+                    onChange={event => setAddr(event.target.value)}
+                    placeholder="IP address and port"
+                  />
+                </label>
+                <PinInput value={pin} setValue={setPin} first={first} />
+              </> : <label>
+                Pairing link
+                <input
+                  value={uri}
+                  onChange={event => setUri(event.target.value)}
+                  placeholder="Paste the pairing link"
+                />
+              </label>}
+              <button
+                className="button secondary"
+                type="submit"
+                disabled={busy || (joinMode === "pin" ? !/^\d{6}$/.test(pin) || !addr.trim() : !uri.trim())}
+              >
+                Join circle<ArrowRight size={14} />
+              </button>
+            </form>
+          </Section>
         </div>
-        <form className="stack" onSubmit={event => { event.preventDefault(); void join(); }}>
-          {joinMode === "pin" ? <>
-            <label>Address or iroh Node ID<input value={addr} onChange={event => setAddr(event.target.value)} placeholder="IP address and port" /></label>
-            <PinInput value={pin} setValue={setPin} first={first} />
-          </> : <label>Pairing link<input value={uri} onChange={event => setUri(event.target.value)} placeholder="Paste the pairing link" /></label>}
-          <button className="button secondary" type="submit" disabled={busy || (joinMode === "pin" ? !/^\d{6}$/.test(pin) || !addr.trim() : !uri.trim())}>Join circle<ArrowRight size={14} /></button>
-        </form>
+      </div>
+
+      <Section
+        title="Your devices"
+        icon={<UsersRound size={17} />}
+        headerRight={
+          <>
+            <small className="mono">Circle {status.circle_id.slice(0, 12) || "—"}</small>
+            <span className="pill">
+              {connected} online{seenOnLan > 0 ? ` · ${seenOnLan} on LAN` : ""} · {peers.length}{" "}
+              {peers.length === 1 ? "device" : "devices"}
+            </span>
+          </>
+        }
+      >
+        {peers.length === 1 && peers[0]?.is_self && (
+          <p>Only this device is in your Circle. Pair a nearby device above or share your QR code or PIN.</p>
+        )}
+        <div className="ws-device-list">
+          {peers.map(peer => {
+            const summary = peerPresenceSummary(peer, statusTime);
+            const diagnostics = presenceDetail(peer);
+            return <div className="ws-device-row" key={peer.device_id}>
+              <div className="ws-device-avatar">
+                <PlatformIcon platform={peer.platform} size={17} />
+                <span className={"ws-device-dot " + summary.dotClass} aria-hidden="true" />
+              </div>
+              <div className="grow overflow" title={diagnostics || undefined}>
+                <strong className="single-line">{peer.device_name}</strong>
+                <small className="single-line">{summary.detail}</small>
+              </div>
+              {peer.is_self
+                ? <span className="pill cached"><Check size={12} />This device</span>
+                : <Transport peer={peer} />}
+              {peer.iroh_node_id && (
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={"Copy iroh Node ID for " + peer.device_name}
+                  title="Copy iroh Node ID"
+                  onClick={() =>
+                    copyWithFeedback("peer-" + peer.device_id, peer.iroh_node_id!, notify, "Node ID copied")
+                  }
+                >
+                  {copiedKey === "peer-" + peer.device_id ? <Check size={15} /> : <Copy size={15} />}
+                </button>
+              )}
+              {!peer.is_self && (
+                <button
+                  type="button"
+                  className="icon-button danger-text"
+                  title="Revoke device"
+                  aria-label={"Revoke " + peer.device_name}
+                  onClick={() => setRevoke(peer)}
+                >
+                  <Trash2 size={16} />
+                </button>
+              )}
+            </div>;
+          })}
+        </div>
       </Section>
+
+      {revoke && <Modal title={"Revoke " + revoke.device_name + "?"}
+        description="This device will lose access to future clipboard sync. You can pair it again later."
+        action="Revoke device" cancel={() => setRevoke(null)} confirm={() => {
+          const peer = revoke;
+          setRevoke(null);
+          void run(() => api.revokeDevice(peer.device_id, "Removed through UniSync desktop"), "Device revoked");
+        }} />}
     </div>
-    <Section title="Nearby on this network" icon={<Wifi size={17} />}>
-      {onlyUnpaired.length === 0 && <p>No unpaired devices found on this network.</p>}
-      {onlyUnpaired.map(peer => <div className="device-row" key={peer.device_id}>
-        <div className="device-icon"><Laptop size={18} /></div>
-        <div className="grow"><strong>{peer.device_name}</strong><small>{peer.platform} · {peer.addr}</small></div>
-        <button className="button secondary" disabled={busy || !!status.nearby_pairing} onClick={async () => {
-          if (peer.supports_nearby_pairing) {
-            setBusy(true);
-            await run(() => api.requestNearbyPairing(peer.device_id), "Device paired");
-            setBusy(false);
-            return;
-          }
-          setJoinMode("pin"); setAddr(peer.addr);
-          window.requestAnimationFrame(() => first.current?.focus());
-        }}>{peer.supports_nearby_pairing ? "Pair" : "Use PIN"}<ChevronRight size={14} /></button>
-      </div>)}
-    </Section>
-    {revoke && <Modal title={"Revoke " + revoke.device_name + "?"}
-      description="This device will lose access to future clipboard sync. You can pair it again later."
-      action="Revoke device" cancel={() => setRevoke(null)} confirm={() => {
-        const peer = revoke;
-        setRevoke(null);
-        void run(() => api.revokeDevice(peer.device_id, "Removed through UniSync desktop"), "Device revoked");
-      }} />}
   </main>;
 }
 
@@ -279,6 +1256,7 @@ export function SendFilesPage({
   transfers,
   droppedPaths,
   clearDroppedPaths,
+  nativeDragActive,
   run,
   notify,
 }: {
@@ -286,14 +1264,21 @@ export function SendFilesPage({
   transfers: FileTransferDto[];
   droppedPaths: string[];
   clearDroppedPaths: () => void;
+  nativeDragActive?: boolean;
   run: Run;
   notify: Notify;
 }) {
-  const recipients = status.peers.filter(p => !p.is_self);
+  const recipients = useMemo(
+    () => sortCirclePeers(status.peers.filter(peer => !peer.is_self)),
+    [status.peers],
+  );
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
   const [stagedPaths, setStagedPaths] = useState<string[]>([]);
   const [note, setNote] = useState("");
   const [sending, setSending] = useState(false);
+  const [localNativeDrag, setLocalNativeDrag] = useState(false);
+  const [webDragActive, setWebDragActive] = useState(false);
+  const webDragDepth = useRef(0);
 
   useEffect(() => {
     setSelectedPeers(prev => {
@@ -302,14 +1287,109 @@ export function SendFilesPage({
       const preferred = recipients.find(peer => peer.connected) ?? recipients[0];
       return preferred ? [preferred.device_id] : [];
     });
-  }, [status.peers]);
+  }, [recipients]);
 
   useEffect(() => {
     if (droppedPaths.length > 0) {
       setStagedPaths(prev => [...new Set([...prev, ...droppedPaths])]);
+      setLocalNativeDrag(false);
+      setWebDragActive(false);
+      webDragDepth.current = 0;
       clearDroppedPaths();
     }
   }, [droppedPaths, clearDroppedPaths]);
+
+  // Fallback native Tauri hover listener only when App.tsx does not supply nativeDragActive.
+  useEffect(() => {
+    if (nativeDragActive !== undefined) {
+      setLocalNativeDrag(false);
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent(event => {
+          if (disposed) return;
+          if (event.payload.type === "enter" || event.payload.type === "over") {
+            setLocalNativeDrag(true);
+          } else if (event.payload.type === "leave" || event.payload.type === "drop") {
+            setLocalNativeDrag(false);
+          }
+        })
+        .then(fn => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Non-Tauri / web environment: HTML5 drag handlers remain active.
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [nativeDragActive]);
+
+  useEffect(() => {
+    const clearWebDrag = () => {
+      webDragDepth.current = 0;
+      setWebDragActive(false);
+    };
+    window.addEventListener("dragend", clearWebDrag);
+    window.addEventListener("blur", clearWebDrag);
+    return () => {
+      window.removeEventListener("dragend", clearWebDrag);
+      window.removeEventListener("blur", clearWebDrag);
+    };
+  }, []);
+
+  const dragActive = (nativeDragActive ?? localNativeDrag) || webDragActive;
+
+  function handleWebDragEnter(event: DragEvent<HTMLDivElement>) {
+    if (!hasFileDragPayload(event.dataTransfer)) return;
+    event.preventDefault();
+    webDragDepth.current += 1;
+    setWebDragActive(true);
+  }
+
+  function handleWebDragOver(event: DragEvent<HTMLDivElement>) {
+    if (!hasFileDragPayload(event.dataTransfer)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    if (!webDragActive) setWebDragActive(true);
+  }
+
+  function handleWebDragLeave(event: DragEvent<HTMLDivElement>) {
+    if (webDragDepth.current === 0) return;
+    event.preventDefault();
+    webDragDepth.current = Math.max(0, webDragDepth.current - 1);
+    if (webDragDepth.current === 0) {
+      setWebDragActive(false);
+    }
+  }
+
+  function handleWebDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    webDragDepth.current = 0;
+    setWebDragActive(false);
+    const dt = event.dataTransfer;
+    if (!dt) return;
+    const paths = extractDroppedPaths({
+      files: dt.files as unknown as ArrayLike<{ path?: string }>,
+      uriList: dt.getData("text/uri-list"),
+    });
+    if (paths.length > 0) {
+      setStagedPaths(prev => [...new Set([...prev, ...paths])]);
+      notify(`Queued ${paths.length} ${paths.length === 1 ? "item" : "items"} to send`);
+    } else if (dt.files && dt.files.length > 0) {
+      notify(
+        "Drop files from your file manager or use Add Files",
+        "Browser drops do not expose local filesystem paths.",
+      );
+    }
+  }
 
   async function pickFiles(directory: boolean) {
     try {
@@ -346,10 +1426,17 @@ export function SendFilesPage({
     try {
       const results = await api.sendFiles(selectedPeers, stagedPaths, note.trim() || null);
       const failed = results.filter(result => result.error);
-      notify("File transfer offers", results.map(result => {
-        const name = recipients.find(p => p.device_id === result.peer_device_id)?.device_name ?? result.peer_device_id;
-        return name + " — " + (result.error ?? "offered");
-      }).join("\n"));
+      notify(
+        "File transfer offers",
+        results
+          .map(result => {
+            const name =
+              recipients.find(p => p.device_id === result.peer_device_id)?.device_name ??
+              result.peer_device_id;
+            return name + " — " + (result.error ?? "offered");
+          })
+          .join("\n"),
+      );
       if (failed.length) {
         setSelectedPeers(failed.map(result => result.peer_device_id));
       } else {
@@ -373,145 +1460,350 @@ export function SendFilesPage({
     }
   }
 
-  const finishedCount = transfers.filter(t => ["completed", "declined", "cancelled", "failed"].includes(t.status)).length;
+  const finishedCount = transfers.filter(t =>
+    ["completed", "declined", "cancelled", "failed"].includes(t.status),
+  ).length;
+  const anyOfflineSelected = selectedPeers.some(id =>
+    recipients.some(peer => peer.device_id === id && !peer.connected),
+  );
+  const downloadSummary = middleTruncatePath(status.download_dir, 28);
 
-  return <main className="work-page">
-    <div className="page-title">
-      <div>
-        <h1>Send Files</h1>
-        <p>Direct, encrypted, unlimited-size file & folder transfers across your connected Circle devices.</p>
+  return <main className="work-page ws-page ws-send-page">
+    <div className="ws-shell">
+      <div className="page-title">
+        <div>
+          <h1>Send Files</h1>
+          <p>Direct, encrypted, unlimited-size file & folder transfers across your Circle.</p>
+        </div>
+        <span className="pill accent-pill"><ShieldCheck size={14} />Direct E2EE · BLAKE3</span>
       </div>
-      <span className="pill accent-pill"><ShieldCheck size={14} />Direct E2EE · No Size Limit</span>
-    </div>
 
-    <Section title="1. Choose recipients" icon={<UsersRound size={17} />}>
-      {recipients.length === 0 ? (
-        <p className="muted">No other devices are paired. Pair one in Device Circle before sending files.</p>
-      ) : (
-        <div className="pills wrap-row">
-          {recipients.map(peer => {
-            const active = selectedPeers.includes(peer.device_id);
-            const state = peer.connected ? (peer.transport_tier ?? "Direct") : peer.seen_on_lan ? "Seen on LAN" : "Offline";
-            return <button
-              key={peer.device_id}
-              className={"button " + (active ? "primary" : "secondary")}
-              aria-pressed={active}
-              title={presenceDetail(peer)}
-              onClick={() => setSelectedPeers(prev => active ? prev.filter(id => id !== peer.device_id) : [...prev, peer.device_id])}
-            >
-              <Laptop size={14} />{peer.device_name}
-              <small>({state})</small>
-            </button>;
-          })}
-          {recipients.length > 1 && (
-            <button
-              className="button ghost"
-              onClick={() => setSelectedPeers(selectedPeers.length === recipients.length ? [] : recipients.map(p => p.device_id))}
-            >
-              {selectedPeers.length === recipients.length ? "Clear all" : "Select all paired"}
+      <div className="ws-receive-bar" role="region" aria-label="Receive preferences">
+        <label className="ws-receive-toggle" title="Auto-accept files from trusted Circle devices">
+          <input
+            className="switch"
+            type="checkbox"
+            role="switch"
+            checked={status.auto_accept_files}
+            onChange={event =>
+              void run(() => api.setTransferPrefs(event.target.checked, status.download_dir))
+            }
+          />
+          <span>Quick Save from Circle</span>
+        </label>
+        <div className="ws-receive-folder">
+          <span className="ws-receive-path" title={status.download_dir}>
+            <FolderOpen size={13} aria-hidden="true" />
+            <span>{downloadSummary.displayName}</span>
+          </span>
+          <button type="button" className="button secondary" onClick={() => void pickDownloadFolder()}>
+            Change…
+          </button>
+          <button
+            type="button"
+            className="button ghost"
+            onClick={() => void run(() => api.openPath(status.download_dir))}
+          >
+            Open
+          </button>
+        </div>
+      </div>
+
+      <section className="ws-send-stage" aria-label="Compose file transfer">
+        <div
+          className={"ws-dropzone" + (stagedPaths.length > 0 ? " has-items" : "")}
+          data-drag-active={dragActive ? "true" : "false"}
+          aria-label="Drop files or folders to queue for sending"
+          onDragEnter={handleWebDragEnter}
+          onDragOver={handleWebDragOver}
+          onDragLeave={handleWebDragLeave}
+          onDrop={handleWebDrop}
+        >
+          <div className="ws-dropzone-icon" aria-hidden="true">
+            <FileUp size={24} />
+          </div>
+          <div className="ws-dropzone-copy">
+            <h2>{dragActive ? "Release to add to transfer queue" : "Drop files or folders here"}</h2>
+            <p>
+              {dragActive
+                ? "Items will be staged immediately for direct encrypted streaming."
+                : "Streams in 256 KiB chunks with live BLAKE3 integrity verification and zero size limit."}
+            </p>
+          </div>
+          <div className="ws-dropzone-actions">
+            <button type="button" className="button secondary" onClick={() => void pickFiles(false)}>
+              <FileUp size={15} />Add Files…
             </button>
+            <button type="button" className="button secondary" onClick={() => void pickFiles(true)}>
+              <FolderOpen size={15} />Add Folders…
+            </button>
+          </div>
+        </div>
+
+        {stagedPaths.length > 0 && (
+          <div className="ws-queue" aria-label="Queued files and folders">
+            <div className="ws-queue-head">
+              <strong>
+                Queued ({stagedPaths.length} {stagedPaths.length === 1 ? "item" : "items"})
+              </strong>
+              <button type="button" className="button ghost" onClick={() => setStagedPaths([])}>
+                <X size={14} />Clear all
+              </button>
+            </div>
+            <ul className="ws-queue-list">
+              {stagedPaths.map(path => {
+                const { name, displayName, parent } = middleTruncatePath(path);
+                return <li className="ws-queue-item" key={path}>
+                  <File size={15} className="ws-queue-item-icon" aria-hidden="true" />
+                  <div className="ws-queue-item-text" title={path}>
+                    <span className="ws-queue-item-name">{displayName}</span>
+                    {parent && <span className="ws-queue-item-parent">{parent}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={"Remove " + name}
+                    onClick={() => setStagedPaths(prev => prev.filter(item => item !== path))}
+                  >
+                    <X size={13} />
+                  </button>
+                </li>;
+              })}
+            </ul>
+          </div>
+        )}
+
+        <div className="ws-recipients-block">
+          <div className="ws-recipients-head">
+            <h3><UsersRound size={15} />Recipients</h3>
+            {recipients.length > 1 && (
+              <button
+                type="button"
+                className="button ghost"
+                onClick={() =>
+                  setSelectedPeers(
+                    selectedPeers.length === recipients.length
+                      ? []
+                      : recipients.map(peer => peer.device_id),
+                  )
+                }
+              >
+                {selectedPeers.length === recipients.length ? "Clear all" : "Select all paired"}
+              </button>
+            )}
+          </div>
+          {recipients.length === 0 ? (
+            <p className="muted">
+              No other devices are paired yet. Pair a device in Device Circle to send files.
+            </p>
+          ) : (
+            <div className="ws-recipient-grid" role="group" aria-label="Select recipient devices">
+              {recipients.map(peer => {
+                const active = selectedPeers.includes(peer.device_id);
+                const summary = peerPresenceSummary(peer);
+                const initials = deviceInitials(peer.device_name);
+                return <button
+                  type="button"
+                  key={peer.device_id}
+                  className="ws-recipient-tile"
+                  aria-pressed={active}
+                  title={presenceDetail(peer) || summary.detail}
+                  onClick={() =>
+                    setSelectedPeers(prev =>
+                      active
+                        ? prev.filter(id => id !== peer.device_id)
+                        : [...prev, peer.device_id],
+                    )
+                  }
+                >
+                  {active && (
+                    <span className="ws-recipient-check" aria-hidden="true">
+                      <Check size={11} />
+                    </span>
+                  )}
+                  <span className="ws-recipient-avatar" aria-hidden="true">
+                    {initials}
+                    <span className={"ws-recipient-status-dot " + summary.dotClass} />
+                  </span>
+                  <span className="ws-recipient-name">{peer.device_name}</span>
+                  <span className={"ws-recipient-state " + summary.stateClass}>
+                    {summary.statusLabel}
+                  </span>
+                </button>;
+              })}
+            </div>
+          )}
+          {recipients.some(peer => !peer.connected) && (
+            <small>Sending to an offline or LAN-discovered device reconnects over LAN and P2P first.</small>
           )}
         </div>
-      )}
-      {recipients.some(peer => !peer.connected) && <p className="muted">Sending to an offline device reconnects over LAN and iroh first.</p>}
-    </Section>
 
-    <Section title="2. Drop or pick any files & folders" icon={<FileUp size={17} />}>
-      <div className="row wrap-row">
-        <button className="button secondary" onClick={() => void pickFiles(false)}><FileUp size={15} />Add Files…</button>
-        <button className="button secondary" onClick={() => void pickFiles(true)}><FolderOpen size={15} />Add Folders…</button>
-        {stagedPaths.length > 0 && <button className="button ghost" onClick={() => setStagedPaths([])}><X size={14} />Clear ({stagedPaths.length})</button>}
-      </div>
-      <small>Tip: Drag and drop files or entire folders anywhere onto this window to queue them immediately.</small>
-      {stagedPaths.length > 0 && (
-        <ul className="manifest">
-          {stagedPaths.map(p => (
-            <li key={p}>
-              <span className="mono">{p.split(/[\\/]/).pop() || p}</span>
-              <button className="icon-button" aria-label={"Remove " + p} onClick={() => setStagedPaths(prev => prev.filter(x => x !== p))}><X size={13} /></button>
-            </li>
-          ))}
-        </ul>
-      )}
-      <label>Optional note
-        <input value={note} onChange={e => setNote(e.target.value)} placeholder="e.g. Project archive or RAW footage…" />
-      </label>
-      <div className="setting-row">
-        <small>Streams directly in 256 KiB chunks (&lt; 1 MiB RAM) with live BLAKE3 integrity verification.</small>
-        <button className="button primary" disabled={sending || !selectedPeers.length || !stagedPaths.length} onClick={() => void sendNow()}>
-          <Send size={15} />{sending ? "Starting…" : selectedPeers.some(id => recipients.some(peer => peer.device_id === id && !peer.connected)) ? "Reconnect and send" : "Send Now"}
-        </button>
-      </div>
-    </Section>
-
-    <Section title="Receive preferences" icon={<FolderOpen size={17} />}>
-      <label className="setting-row">
-        <span>Auto-accept files from trusted Circle devices (Quick Save)</span>
-        <input className="switch" type="checkbox" role="switch" checked={status.auto_accept_files}
-          onChange={e => void run(() => api.setTransferPrefs(e.target.checked, status.download_dir))} />
-      </label>
-      <div className="setting-row">
-        <div className="overflow"><strong>Download folder</strong><small className="mono single-line">{status.download_dir}</small></div>
-        <div className="row">
-          <button className="button secondary" onClick={() => void pickDownloadFolder()}>Change…</button>
-          <button className="button ghost" onClick={() => void run(() => api.openPath(status.download_dir))}>Open</button>
+        <div className="ws-send-footer">
+          <input
+            value={note}
+            onChange={event => setNote(event.target.value)}
+            aria-label="Optional transfer note"
+            placeholder="Optional note (e.g. Design exports or project folder)…"
+          />
+          <div className="ws-send-submit">
+            <button
+              type="button"
+              className="button primary"
+              disabled={sending || !selectedPeers.length || !stagedPaths.length}
+              onClick={() => void sendNow()}
+            >
+              <Send size={15} />
+              {sending
+                ? "Starting…"
+                : anyOfflineSelected
+                  ? "Reconnect & send"
+                  : selectedPeers.length > 1
+                    ? `Send to ${selectedPeers.length} devices`
+                    : "Send Now"}
+            </button>
+          </div>
         </div>
-      </div>
-    </Section>
+      </section>
 
-    <Section title={"Active & recent transfers (" + transfers.length + ")"} icon={<RefreshCw size={17} />}>
-      {finishedCount > 0 && (
-        <div className="setting-row">
-          <small>{finishedCount} finished</small>
-          <button className="button ghost" onClick={() => void run(() => api.clearFinishedTransfers())}>Clear finished</button>
-        </div>
-      )}
-      {transfers.length === 0 ? (
-        <p className="muted">No transfers yet. Select a connected device above and drop any file or folder to start.</p>
-      ) : (
-        <div className="stack">
-          {transfers.map(t => {
-            const pct = t.total_bytes > 0 ? Math.min(100, Math.round((t.transferred_bytes / t.total_bytes) * 100)) : (t.status === "completed" ? 100 : 0);
-            const firstSaved = t.saved_paths[0] ?? t.save_dir;
-            return <div className="device-row" key={t.transfer_id} style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-              <div className="setting-row">
-                <div className="overflow">
-                  <strong>{t.direction === "outgoing" ? "To " : "From "}{t.peer_device_name}</strong>
-                  <small>{t.total_files} {t.total_files === 1 ? "file" : "files"} · {formatSize(t.total_bytes)}{t.note ? " · “" + t.note + "”" : ""}</small>
-                </div>
-                <span className={"pill " + (t.status === "completed" ? "cached" : t.status === "transferring" ? "accent-pill" : "")}>{t.status}</span>
-              </div>
-              {(t.status === "transferring" || t.status === "completed") && (
-                <>
-                  <progress value={pct} max={100} />
-                  <div className="setting-row">
-                    <small className="single-line">{t.current_file || (t.completed_files + "/" + t.total_files + " files")}</small>
-                    <small>{pct}% · {formatSize(t.transferred_bytes)} / {formatSize(t.total_bytes)}{t.status === "transferring" ? " · " + formatRate(t.bytes_per_sec) + (t.eta_secs != null ? " · " + formatEta(t.eta_secs) : "") : ""}</small>
+      <Section
+        title={`Active & recent transfers (${transfers.length})`}
+        icon={<RefreshCw size={17} />}
+        headerRight={
+          finishedCount > 0 ? (
+            <button
+              type="button"
+              className="button ghost"
+              onClick={() => void run(() => api.clearFinishedTransfers())}
+            >
+              Clear finished ({finishedCount})
+            </button>
+          ) : undefined
+        }
+      >
+        {transfers.length === 0 ? (
+          <p className="muted">No transfers yet. Drop files or folders above and choose a recipient.</p>
+        ) : (
+          <div className="stack">
+            {transfers.map(t => {
+              const pct =
+                t.total_bytes > 0
+                  ? Math.min(100, Math.round((t.transferred_bytes / t.total_bytes) * 100))
+                  : t.status === "completed"
+                    ? 100
+                    : 0;
+              const firstSaved = t.saved_paths[0] ?? t.save_dir;
+              return <div className="ws-transfer-card" key={t.transfer_id}>
+                <div className="setting-row">
+                  <div className="overflow">
+                    <strong>
+                      {t.direction === "outgoing" ? "To " : "From "}
+                      {t.peer_device_name}
+                    </strong>
+                    <small style={{ display: "block" }}>
+                      {t.total_files} {t.total_files === 1 ? "file" : "files"} · {formatSize(t.total_bytes)}
+                      {t.note ? ` · “${t.note}”` : ""}
+                    </small>
                   </div>
-                </>
-              )}
-              {t.error && <small className="danger-text">{t.error}</small>}
-              <div className="row wrap-row">
-                {t.direction === "incoming" && t.status === "offered" && <>
-                  <button className="button primary" onClick={() => void run(() => api.acceptTransfer(t.transfer_id))}>Accept</button>
-                  <button className="button secondary" onClick={() => void acceptIntoFolder(t.transfer_id)}>Save to…</button>
-                  <button className="button ghost danger-text" onClick={() => void run(() => api.declineTransfer(t.transfer_id, "Declined"))}>Decline</button>
-                </>}
-                {(t.status === "transferring" || (t.direction === "outgoing" && t.status === "offered")) && (
-                  <button className="button ghost danger-text" onClick={() => void run(() => api.cancelTransfer(t.transfer_id, "Cancelled by user"))}>Cancel</button>
+                  <span
+                    className={
+                      "pill " +
+                      (t.status === "completed"
+                        ? "cached"
+                        : t.status === "transferring"
+                          ? "accent-pill"
+                          : "")
+                    }
+                  >
+                    {t.status}
+                  </span>
+                </div>
+                {(t.status === "transferring" || t.status === "completed") && (
+                  <>
+                    <progress value={pct} max={100} />
+                    <div className="setting-row">
+                      <small className="single-line">
+                        {t.current_file || `${t.completed_files}/${t.total_files} files`}
+                      </small>
+                      <small>
+                        {pct}% · {formatSize(t.transferred_bytes)} / {formatSize(t.total_bytes)}
+                        {t.status === "transferring"
+                          ? ` · ${formatRate(t.bytes_per_sec)}${t.eta_secs != null ? " · " + formatEta(t.eta_secs) : ""}`
+                          : ""}
+                      </small>
+                    </div>
+                  </>
                 )}
-                {t.status === "completed" && firstSaved && <>
-                  <button className="button secondary" onClick={() => void run(() => api.openPath(firstSaved))}>Open</button>
-                  <button className="button ghost" onClick={() => void run(() => api.revealPath(firstSaved))}>Show in folder</button>
-                </>}
-              </div>
-            </div>;
-          })}
-        </div>
-      )}
-    </Section>
+                {t.error && <small className="danger-text">{t.error}</small>}
+                <div className="row wrap-row">
+                  {t.direction === "incoming" && t.status === "offered" && <>
+                    <button
+                      type="button"
+                      className="button primary"
+                      onClick={() => void run(() => api.acceptTransfer(t.transfer_id))}
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => void acceptIntoFolder(t.transfer_id)}
+                    >
+                      Save to…
+                    </button>
+                    <button
+                      type="button"
+                      className="button ghost danger-text"
+                      onClick={() => void run(() => api.declineTransfer(t.transfer_id, "Declined"))}
+                    >
+                      Decline
+                    </button>
+                  </>}
+                  {(t.status === "transferring" || (t.direction === "outgoing" && t.status === "offered")) && (
+                    <button
+                      type="button"
+                      className="button ghost danger-text"
+                      onClick={() =>
+                        void run(() => api.cancelTransfer(t.transfer_id, "Cancelled by user"))
+                      }
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  {t.status === "completed" && firstSaved && <>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => void run(() => api.openPath(firstSaved))}
+                    >
+                      Open
+                    </button>
+                    <button
+                      type="button"
+                      className="button ghost"
+                      onClick={() => void run(() => api.revealPath(firstSaved))}
+                    >
+                      Show in folder
+                    </button>
+                  </>}
+                </div>
+              </div>;
+            })}
+          </div>
+        )}
+      </Section>
+    </div>
   </main>;
 }
+
+const settingsAnchors = [
+  ["settings-appearance", "Appearance"],
+  ["settings-sync", "Device & Sync"],
+  ["settings-privacy", "Privacy"],
+  ["settings-updates", "Updates"],
+  ["settings-shortcuts", "Shortcuts"],
+  ["settings-plugins", "AI & Plugins"],
+  ["settings-data", "Data & Backup"],
+] as const;
 
 export function Settings({
   status,
@@ -578,182 +1870,443 @@ export function Settings({
     }
   }
 
-  const dlPct = updateProgress && updateProgress.total_bytes > 0
-    ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
-    : 0;
+  const dlPct =
+    updateProgress && updateProgress.total_bytes > 0
+      ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
+      : 0;
 
-  return <main className="work-page settings-page">
-    <div className="page-title"><div><h1>Settings</h1><p>Make UniSync work the way you do.</p></div></div>
-
-    <Section title="Software Updates (Sparkle)" icon={<Sparkles size={17} />}>
-      <div className="setting-row">
-        <div><strong>Installed version</strong><small>{status.sparkle_backend}</small></div>
-        <span className="pill accent-pill">v{status.app_version}</span>
+  return <main className="work-page settings-page ws-page ws-settings-page">
+    <div className="ws-shell">
+      <div className="page-title">
+        <div>
+          <h1>Settings</h1>
+          <p>Make UniSync work the way you do across half and full windows.</p>
+        </div>
+        <span className="pill">v{status.app_version}</span>
       </div>
-      <label className="setting-row">
-        <span>Automatically check for updates</span>
-        <input className="switch" type="checkbox" role="switch" checked={status.auto_check_updates}
-          onChange={e => void run(() => api.setUpdatePrefs(e.target.checked, feedUrl.trim() || status.sparkle_feed_url))} />
-      </label>
-      <form className="stack" onSubmit={e => {
-        e.preventDefault();
-        void run(() => api.setUpdatePrefs(status.auto_check_updates, feedUrl.trim()), "Update feed saved");
-      }}>
-        <label>Sparkle Appcast feed URL
-          <input value={feedUrl} onChange={e => setFeedUrl(e.target.value)} placeholder="https://github.com/.../appcast.xml" />
-        </label>
-        <div className="row wrap-row">
-          <button type="button" className="button primary" disabled={checkingUpdate || installingUpdate}
-            onClick={() => void onCheckUpdates(feedUrl.trim() || undefined, true)}>
-            <RefreshCw size={15} />{checkingUpdate ? "Checking…" : "Check for Updates"}
+
+      <nav className="ws-settings-nav" aria-label="Settings sections">
+        {settingsAnchors.map(([id, label]) => (
+          <button
+            type="button"
+            key={id}
+            onClick={() => scrollToElement(document.getElementById(id))}
+          >
+            {label}
           </button>
-          <button type="submit" className="button secondary">Save Feed URL</button>
-        </div>
-      </form>
-      {updateInfo && (
-        <div className="trust-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-          <div className="setting-row">
-            <strong>{updateInfo.update_available ? "Update available: v" + updateInfo.latest_version : "You’re up to date (v" + updateInfo.current_version + ")"}</strong>
-            <span className="pill">{updateInfo.signature_verification_ready ? "Ed25519 Verified" : "Dev Keyless"}</span>
-          </div>
-          {updateInfo.release_notes && <small>{updateInfo.release_notes}</small>}
-          {updateInfo.update_available && (
-            <button className="button primary" disabled={installingUpdate} onClick={() => void onInstallUpdate(feedUrl.trim() || undefined)}>
-              <Download size={15} />{installingUpdate ? "Downloading & verifying…" : "Download & Install v" + updateInfo.latest_version}
-            </button>
-          )}
-        </div>
-      )}
-      {updateProgress && (
-        <div className="stack">
-          <progress value={dlPct} max={100} />
-          <small>{updateProgress.stage} · {dlPct}% ({formatSize(updateProgress.downloaded_bytes)} / {formatSize(updateProgress.total_bytes)})</small>
-        </div>
-      )}
-    </Section>
-
-    <Section title="Appearance"><AppearanceControls value={appearance} change={changeAppearance} /></Section>
-
-    <Section title="Device & Sync">
-      <form className="row" onSubmit={e => {
-        e.preventDefault();
-        if (deviceName.trim()) void run(() => api.setDeviceName(deviceName.trim()), "Device name updated");
-      }}>
-        <input value={deviceName} onChange={e => setDeviceName(e.target.value)} maxLength={64} aria-label="Device name" />
-        <button className="button secondary" type="submit">Rename</button>
-      </form>
-      <label className="setting-row"><span>Keep removals on this device</span><input className="switch" type="checkbox" role="switch"
-        checked={status.local_only_delete} onChange={event => void run(() => api.setLocalOnlyDelete(event.target.checked))} /></label>
-      <label className="setting-row"><span>Fetch safe URL page titles</span><input className="switch" type="checkbox" role="switch"
-        checked={status.url_previews_enabled} onChange={event => void run(() => api.setUrlPreviewsEnabled(event.target.checked))} /></label>
-      <form className="stack" onSubmit={event => {
-        event.preventDefault();
-        if (relay.trim() && !/^https?:\/\//i.test(relay.trim())) { notify("Enter an HTTP or HTTPS relay address"); return; }
-        void run(() => api.configureRelay(relay.trim() || null, token.trim() || null), "Relay settings saved").then(ok => { if (ok) setToken(""); });
-      }}>
-        <label>Offline relay URL<input value={relay} onChange={event => setRelay(event.target.value)} placeholder="https://relay.example.com" /></label>
-        <label>Relay token<input type="password" autoComplete="off" value={token} onChange={event => setToken(event.target.value)} /></label>
-        <div className="setting-row"><small>The relay only sees encrypted data.</small><button className="button secondary">Save relay</button></div>
-      </form>
-      <details><summary>Transport diagnostics</summary><p className="mono break-word">{status.quic_addr}</p>
-        {status.iroh_node_id && <button className="button secondary" onClick={() => copyValue(status.iroh_node_id!, notify, "Node ID copied")}><Copy size={14} />Copy iroh Node ID</button>}
-        <div className="stack">{status.peers.filter(peer => !peer.is_self).map(peer =>
-          <div className="setting-row" key={peer.device_id}><span>{peer.device_name}<small>{presenceDetail(peer)}</small></span><Transport peer={peer} /></div>)}
-          {status.peers.filter(peer => !peer.is_self).length === 0 && <p>No paired devices. This list stays empty until you pair one.</p>}
-        </div>
-      </details>
-    </Section>
-
-    <Section title="Privacy & ignored apps">
-      <label className="setting-row"><span>Automatic clipboard capture</span><input className="switch" type="checkbox" role="switch"
-        checked={status.capture_enabled} onChange={event => void run(() => api.setCaptureEnabled(event.target.checked))} /></label>
-      <label className="setting-row"><span>Show remote arrival toasts</span><input className="switch" type="checkbox" role="switch"
-        checked={status.remote_arrivals} onChange={event => void run(() => api.setRemoteArrivals(event.target.checked))} /></label>
-      <div className="setting-row"><span>Sensitive clipboard entries</span><span className="pill"><Lock size={12} />Skipped</span></div>
-      <div className="stack">
-        <strong>Ignored apps</strong>
-        <div className="pills wrap-row">{status.excluded_apps.map(app => <button key={app} className="pill removable" aria-label={"Stop ignoring " + app}
-          onClick={() => void run(() => api.setExcludedApps(status.excluded_apps.filter(value => value !== app)))}>{app}<Trash2 size={12} /></button>)}</div>
-        <form className="row" onSubmit={event => {
-          event.preventDefault();
-          const name = excluded.trim();
-          if (!name || status.excluded_apps.some(existing => existing.toLowerCase() === name.toLowerCase())) return;
-          void run(() => api.setExcludedApps([...status.excluded_apps, name])).then(ok => { if (ok) setExcluded(""); });
-        }}>
-          <input value={excluded} onChange={event => setExcluded(event.target.value)} placeholder="App name" aria-label="App to ignore" />
-          <button className="button secondary" disabled={!excluded.trim()}><Plus size={14} />Ignore</button>
-        </form>
-      </div>
-    </Section>
-
-    <Section title="Keyboard shortcuts">
-      <form className="row" onSubmit={e => {
-        e.preventDefault();
-        if (hotkeyVal.trim()) void run(() => api.setHotkey(hotkeyVal.trim()), "Global hotkey updated");
-      }}>
-        <input value={hotkeyVal} onChange={e => setHotkeyVal(e.target.value)} aria-label="Global toggle shortcut" />
-        <button className="button secondary" type="submit">Apply</button>
-      </form>
-      <details><summary>All shortcuts</summary><dl className="shortcuts">{shortcuts.map(([key, label]) => <div className="setting-row" key={key}><dt>{label}</dt><dd><kbd>{key}</kbd></dd></div>)}</dl></details>
-    </Section>
-
-    <Section title="AI / MCP Server & Plugins" icon={<Cpu size={17} />}>
-      <label className="setting-row">
-        <span>Authenticated Local MCP Server (127.0.0.1)</span>
-        <input className="switch" type="checkbox" role="switch" checked={status.mcp_running}
-          onChange={e => void run(() => api.setMcpEnabled(e.target.checked), e.target.checked ? "MCP server started" : "MCP server stopped")} />
-      </label>
-      {status.mcp_running && status.mcp_addr && (
-        <div className="stack">
-          <div className="setting-row"><small className="mono">{status.mcp_addr}</small>
-            <button className="button ghost" onClick={() => copyValue(status.mcp_addr!, notify, "MCP endpoint copied")}><Copy size={14} />Copy URL</button></div>
-          {status.mcp_token && <div className="setting-row"><small className="mono">Bearer {status.mcp_token.slice(0, 12)}…</small>
-            <button className="button ghost" onClick={() => copyValue(status.mcp_token!, notify, "MCP token copied")}><Copy size={14} />Copy Token</button></div>}
-        </div>
-      )}
-      <div className="stack">
-        <div className="row"><Puzzle size={14} /><strong>External Script Plugins ({plugins.length})</strong></div>
-        {plugins.length === 0 ? <small>Drop plugin manifests into your UniSync plugins folder to extend clipboard actions.</small> : plugins.map(p => (
-          <div className="setting-row" key={p.id}>
-            <div><strong>{p.name}</strong> <small>v{p.version} · {p.description}</small></div>
-            {p.approved && !p.needs_reapproval ? (
-              <button className="button ghost danger-text" onClick={() => void run(() => api.revokePlugin(p.id).then(() => api.listPlugins().then(setPlugins)))}>Revoke</button>
-            ) : (
-              <button className="button secondary" onClick={() => void run(() => api.approvePlugin(p.id, p.version).then(() => api.listPlugins().then(setPlugins)))}>Approve</button>
-            )}
-          </div>
         ))}
-      </div>
-    </Section>
+      </nav>
 
-    <Section title="Data, retention & backup">
-      <label className="setting-row"><span>Launch at login</span>
-        <input className="switch" type="checkbox" role="switch" checked={status.autostart} onChange={event => void run(() => api.setAutostart(event.target.checked))} /></label>
-      <form className="row wrap-row" onSubmit={e => {
-        e.preventDefault();
-        void run(() => api.setRetentionPolicy(Number(ttlDays) || 7, Number(maxMb) || 2048), "Retention policy saved");
-      }}>
-        <label>Media TTL (days)<input type="number" min={1} max={365} value={ttlDays} onChange={e => setTtlDays(e.target.value)} /></label>
-        <label>Max cache (MB)<input type="number" min={128} max={102400} value={maxMb} onChange={e => setMaxMb(e.target.value)} /></label>
-        <button className="button secondary" type="submit">Save retention</button>
-      </form>
-      <div className="setting-row"><span>Clipboard history</span><button className="button ghost danger-text" onClick={removeUnpinned}><Trash2 size={15} />Clear unpinned…</button></div>
-      <div className="stack">
-        <label>Encrypted backup passphrase<input type="password" autoComplete="new-password" value={passphrase} onChange={event => setPassphrase(event.target.value)} /></label>
-        <div className="row wrap-row">
-          <button className="button secondary" disabled={busy || !passphrase} onClick={() => void backup(false)}><Download size={15} />Export backup</button>
-          <button className="button secondary" disabled={busy || !passphrase} onClick={() => void backup(true)}><Upload size={15} />Import backup</button>
+      <div className="ws-settings-columns">
+        <div className="ws-settings-col">
+          <Section id="settings-appearance" title="Appearance">
+            <AppearanceControls value={appearance} change={changeAppearance} />
+          </Section>
+
+          <Section id="settings-sync" title="Device & Sync">
+            <form className="row" onSubmit={e => {
+              e.preventDefault();
+              if (deviceName.trim()) void run(() => api.setDeviceName(deviceName.trim()), "Device name updated");
+            }}>
+              <input value={deviceName} onChange={e => setDeviceName(e.target.value)} maxLength={64} aria-label="Device name" />
+              <button className="button secondary" type="submit">Rename</button>
+            </form>
+            <label className="setting-row">
+              <span>Keep removals on this device</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.local_only_delete}
+                onChange={event => void run(() => api.setLocalOnlyDelete(event.target.checked))}
+              />
+            </label>
+            <label className="setting-row">
+              <span>Fetch safe URL page titles</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.url_previews_enabled}
+                onChange={event => void run(() => api.setUrlPreviewsEnabled(event.target.checked))}
+              />
+            </label>
+            <form className="stack" onSubmit={event => {
+              event.preventDefault();
+              if (relay.trim() && !/^https?:\/\//i.test(relay.trim())) {
+                notify("Enter an HTTP or HTTPS relay address");
+                return;
+              }
+              void run(() => api.configureRelay(relay.trim() || null, token.trim() || null), "Relay settings saved")
+                .then(ok => { if (ok) setToken(""); });
+            }}>
+              <div className="ws-field-grid">
+                <label>
+                  Offline relay URL
+                  <input value={relay} onChange={event => setRelay(event.target.value)} placeholder="https://relay.example.com" />
+                </label>
+                <label>
+                  Relay token
+                  <input type="password" autoComplete="off" value={token} onChange={event => setToken(event.target.value)} />
+                </label>
+              </div>
+              <div className="setting-row">
+                <small>The relay only sees encrypted data.</small>
+                <button className="button secondary">Save relay</button>
+              </div>
+            </form>
+            <details>
+              <summary>Transport diagnostics</summary>
+              <p className="mono break-word">{status.quic_addr}</p>
+              {status.iroh_node_id && (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => copyValue(status.iroh_node_id!, notify, "Node ID copied")}
+                >
+                  <Copy size={14} />Copy iroh Node ID
+                </button>
+              )}
+              <div className="stack">
+                {status.peers.filter(peer => !peer.is_self).map(peer => (
+                  <div className="setting-row" key={peer.device_id}>
+                    <span>
+                      {peer.device_name}
+                      <small style={{ display: "block" }}>{presenceDetail(peer)}</small>
+                    </span>
+                    <Transport peer={peer} />
+                  </div>
+                ))}
+                {status.peers.filter(peer => !peer.is_self).length === 0 && (
+                  <p>No paired devices. This list stays empty until you pair one.</p>
+                )}
+              </div>
+            </details>
+          </Section>
+
+          <Section id="settings-privacy" title="Privacy & ignored apps">
+            <label className="setting-row">
+              <span>Automatic clipboard capture</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.capture_enabled}
+                onChange={event => void run(() => api.setCaptureEnabled(event.target.checked))}
+              />
+            </label>
+            <label className="setting-row">
+              <span>Show remote arrival toasts</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.remote_arrivals}
+                onChange={event => void run(() => api.setRemoteArrivals(event.target.checked))}
+              />
+            </label>
+            <div className="setting-row">
+              <span>Sensitive clipboard entries</span>
+              <span className="pill"><Lock size={12} />Skipped</span>
+            </div>
+            <div className="stack">
+              <strong>Ignored apps</strong>
+              <div className="pills wrap-row">
+                {status.excluded_apps.map(app => (
+                  <button
+                    type="button"
+                    key={app}
+                    className="pill removable"
+                    aria-label={"Stop ignoring " + app}
+                    onClick={() =>
+                      void run(() => api.setExcludedApps(status.excluded_apps.filter(value => value !== app)))
+                    }
+                  >
+                    {app}<Trash2 size={12} />
+                  </button>
+                ))}
+              </div>
+              <form className="row" onSubmit={event => {
+                event.preventDefault();
+                const name = excluded.trim();
+                if (!name || status.excluded_apps.some(existing => existing.toLowerCase() === name.toLowerCase())) return;
+                void run(() => api.setExcludedApps([...status.excluded_apps, name])).then(ok => {
+                  if (ok) setExcluded("");
+                });
+              }}>
+                <input
+                  value={excluded}
+                  onChange={event => setExcluded(event.target.value)}
+                  placeholder="App name"
+                  aria-label="App to ignore"
+                />
+                <button className="button secondary" disabled={!excluded.trim()}>
+                  <Plus size={14} />Ignore
+                </button>
+              </form>
+            </div>
+          </Section>
+        </div>
+
+        <div className="ws-settings-col">
+          <Section
+            id="settings-updates"
+            title="Software Updates (Sparkle)"
+            icon={<Sparkles size={17} />}
+            headerRight={<span className="pill accent-pill">v{status.app_version}</span>}
+          >
+            <div className="setting-row">
+              <div><strong>Installed version</strong><small style={{ display: "block" }}>{status.sparkle_backend}</small></div>
+            </div>
+            <label className="setting-row">
+              <span>Automatically check for updates</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.auto_check_updates}
+                onChange={e =>
+                  void run(() => api.setUpdatePrefs(e.target.checked, feedUrl.trim() || status.sparkle_feed_url))
+                }
+              />
+            </label>
+            <form className="stack" onSubmit={e => {
+              e.preventDefault();
+              void run(() => api.setUpdatePrefs(status.auto_check_updates, feedUrl.trim()), "Update feed saved");
+            }}>
+              <label>
+                Sparkle Appcast feed URL
+                <input value={feedUrl} onChange={e => setFeedUrl(e.target.value)} placeholder="https://github.com/.../appcast.xml" />
+              </label>
+              <div className="row wrap-row">
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={checkingUpdate || installingUpdate}
+                  onClick={() => void onCheckUpdates(feedUrl.trim() || undefined, true)}
+                >
+                  <RefreshCw size={15} className={checkingUpdate ? "ws-spin" : undefined} />
+                  {checkingUpdate ? "Checking…" : "Check for Updates"}
+                </button>
+                <button type="submit" className="button secondary">Save Feed URL</button>
+              </div>
+            </form>
+            {updateInfo && (
+              <div className="trust-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                <div className="setting-row">
+                  <strong>
+                    {updateInfo.update_available
+                      ? "Update available: v" + updateInfo.latest_version
+                      : "You’re up to date (v" + updateInfo.current_version + ")"}
+                  </strong>
+                  <span className="pill">
+                    {updateInfo.signature_verification_ready ? "Ed25519 Verified" : "Dev Keyless"}
+                  </span>
+                </div>
+                {updateInfo.release_notes && <small>{updateInfo.release_notes}</small>}
+                {updateInfo.update_available && (
+                  <button
+                    type="button"
+                    className="button primary"
+                    disabled={installingUpdate}
+                    onClick={() => void onInstallUpdate(feedUrl.trim() || undefined)}
+                  >
+                    <Download size={15} />
+                    {installingUpdate ? "Downloading & verifying…" : "Download & Install v" + updateInfo.latest_version}
+                  </button>
+                )}
+              </div>
+            )}
+            {updateProgress && (
+              <div className="stack">
+                <progress value={dlPct} max={100} />
+                <small>
+                  {updateProgress.stage} · {dlPct}% ({formatSize(updateProgress.downloaded_bytes)} /{" "}
+                  {formatSize(updateProgress.total_bytes)})
+                </small>
+              </div>
+            )}
+          </Section>
+
+          <Section id="settings-shortcuts" title="Keyboard shortcuts">
+            <form className="row" onSubmit={e => {
+              e.preventDefault();
+              if (hotkeyVal.trim()) void run(() => api.setHotkey(hotkeyVal.trim()), "Global hotkey updated");
+            }}>
+              <input value={hotkeyVal} onChange={e => setHotkeyVal(e.target.value)} aria-label="Global toggle shortcut" />
+              <button className="button secondary" type="submit">Apply</button>
+            </form>
+            <details>
+              <summary>All shortcuts</summary>
+              <dl className="shortcuts">
+                {shortcuts.map(([key, label]) => (
+                  <div className="setting-row" key={key}>
+                    <dt>{label}</dt>
+                    <dd><kbd>{key}</kbd></dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          </Section>
+
+          <Section id="settings-plugins" title="AI / MCP Server & Plugins" icon={<Cpu size={17} />}>
+            <label className="setting-row">
+              <span>Authenticated Local MCP Server (127.0.0.1)</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.mcp_running}
+                onChange={e =>
+                  void run(
+                    () => api.setMcpEnabled(e.target.checked),
+                    e.target.checked ? "MCP server started" : "MCP server stopped",
+                  )
+                }
+              />
+            </label>
+            {status.mcp_running && status.mcp_addr && (
+              <div className="stack">
+                <div className="setting-row">
+                  <small className="mono">{status.mcp_addr}</small>
+                  <button
+                    type="button"
+                    className="button ghost"
+                    onClick={() => copyValue(status.mcp_addr!, notify, "MCP endpoint copied")}
+                  >
+                    <Copy size={14} />Copy URL
+                  </button>
+                </div>
+                {status.mcp_token && (
+                  <div className="setting-row">
+                    <small className="mono">Bearer {status.mcp_token.slice(0, 12)}…</small>
+                    <button
+                      type="button"
+                      className="button ghost"
+                      onClick={() => copyValue(status.mcp_token!, notify, "MCP token copied")}
+                    >
+                      <Copy size={14} />Copy Token
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="stack">
+              <div className="row"><Puzzle size={14} /><strong>External Script Plugins ({plugins.length})</strong></div>
+              {plugins.length === 0 ? (
+                <small>Drop plugin manifests into your UniSync plugins folder to extend clipboard actions.</small>
+              ) : (
+                plugins.map(p => (
+                  <div className="setting-row" key={p.id}>
+                    <div><strong>{p.name}</strong> <small>v{p.version} · {p.description}</small></div>
+                    {p.approved && !p.needs_reapproval ? (
+                      <button
+                        type="button"
+                        className="button ghost danger-text"
+                        onClick={() =>
+                          void run(() => api.revokePlugin(p.id).then(() => api.listPlugins().then(setPlugins)))
+                        }
+                      >
+                        Revoke
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() =>
+                          void run(() =>
+                            api.approvePlugin(p.id, p.version).then(() => api.listPlugins().then(setPlugins)),
+                          )
+                        }
+                      >
+                        Approve
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </Section>
+
+          <Section id="settings-data" title="Data, retention & backup">
+            <label className="setting-row">
+              <span>Launch at login</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.autostart}
+                onChange={event => void run(() => api.setAutostart(event.target.checked))}
+              />
+            </label>
+            <form className="ws-retention-form" onSubmit={e => {
+              e.preventDefault();
+              void run(
+                () => api.setRetentionPolicy(Number(ttlDays) || 7, Number(maxMb) || 2048),
+                "Retention policy saved",
+              );
+            }}>
+              <label>
+                Media TTL (days)
+                <input type="number" min={1} max={365} value={ttlDays} onChange={e => setTtlDays(e.target.value)} />
+              </label>
+              <label>
+                Max cache (MB)
+                <input type="number" min={128} max={102400} value={maxMb} onChange={e => setMaxMb(e.target.value)} />
+              </label>
+              <button className="button secondary" type="submit">Save retention</button>
+            </form>
+            <div className="setting-row">
+              <span>Clipboard history</span>
+              <button type="button" className="button ghost danger-text" onClick={removeUnpinned}>
+                <Trash2 size={15} />Clear unpinned…
+              </button>
+            </div>
+            <div className="stack">
+              <label>
+                Encrypted backup passphrase
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={passphrase}
+                  onChange={event => setPassphrase(event.target.value)}
+                />
+              </label>
+              <div className="row wrap-row">
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy || !passphrase}
+                  onClick={() => void backup(false)}
+                >
+                  <Download size={15} />Export backup
+                </button>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy || !passphrase}
+                  onClick={() => void backup(true)}
+                >
+                  <Upload size={15} />Import backup
+                </button>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div className="row"><Brand size={20} /><strong>UniSync v{status.app_version}</strong></div>
+              <span className="pill">100% free · GPL-3.0</span>
+            </div>
+          </Section>
         </div>
       </div>
-      <div className="setting-row"><div className="row"><Brand size={20} /><strong>UniSync v{status.app_version}</strong></div><span className="pill">100% free · GPL-3.0</span></div>
-    </Section>
-    {importPath && <Modal title="Import encrypted backup?" description="UniSync will add the clips from this backup to your history."
-      action="Import backup" cancel={() => setImportPath("")}
-      confirm={() => {
-        const path = importPath;
-        setImportPath("");
-        void run(async () => notify("Backup imported", (await api.importBackup(path, passphrase)) + " clips added"));
-      }} />}
+
+      {importPath && <Modal title="Import encrypted backup?" description="UniSync will add the clips from this backup to your history."
+        action="Import backup" cancel={() => setImportPath("")}
+        confirm={() => {
+          const path = importPath;
+          setImportPath("");
+          void run(async () => notify("Backup imported", (await api.importBackup(path, passphrase)) + " clips added"));
+        }} />}
+    </div>
   </main>;
 }
 

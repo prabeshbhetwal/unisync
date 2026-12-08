@@ -155,6 +155,11 @@ pub enum EngineEvent {
     FileTransferUpdated(TransferSnapshot),
 }
 
+/// Default rotating lifetime for an active 6-digit pairing PIN (seconds).
+pub const DEFAULT_PIN_PAIRING_TTL_SECS: u64 = 30;
+/// Default lifetime for an explicit QR pairing offer (seconds).
+pub const DEFAULT_QR_PAIRING_TTL_SECS: u64 = 180;
+
 /// Active pairing offer displayed on screen while waiting for a new device to join.
 #[derive(Debug, Clone)]
 pub struct ActivePairingOffer {
@@ -626,12 +631,16 @@ impl UniSyncEngine {
         mode: PairingMode,
         ttl_secs: u64,
     ) -> Result<ActivePairingOffer, EngineError> {
-        self.pairing_guard
-            .lock()
-            .expect("guard lock")
-            .issue_new_credential()?;
+        let now = now_unix_ms();
+        {
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            let mut guard = self.pairing_guard.lock().expect("guard lock");
+            table.prune_with_guard(now, &mut guard);
+            table.record_uncommitted_attempts(&mut guard);
+            guard.issue_new_credential()?;
+        }
 
-        let expires_at_ms = now_unix_ms() + ttl_secs * 1000;
+        let expires_at_ms = now.saturating_add(ttl_secs.saturating_mul(1000));
         let (secret_bytes, pin6, qr_uri) = match mode {
             PairingMode::Pin6 => {
                 let pin = generate_pin6();
@@ -666,6 +675,17 @@ impl UniSyncEngine {
             qr_uri,
             expires_at_ms,
         })
+    }
+
+    /// Disarms the currently armed pairing credential (optionally only if it matches `mode`)
+    /// so no new pairing intents are accepted while the PIN/QR view is inactive.
+    /// Already-started SPAKE2 handshakes in `pairing_sessions` and active nearby-pairing
+    /// approvals remain intact so outstanding handshakes can finish cleanly.
+    pub fn cancel_pairing_acceptor(&self, mode: Option<PairingMode>) {
+        let mut pending = self.pending_pairing.lock().expect("pairing lock");
+        if mode.is_none() || pending.as_ref().is_some_and(|p| Some(p.mode) == mode) {
+            *pending = None;
+        }
     }
 
     pub fn reset_pairing_lockout(&self) {
@@ -2812,37 +2832,34 @@ impl UniSyncEngine {
         let offer_res: Result<PairingOffer, String> = {
             let now = now_unix_ms();
             let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            let pending = self
+                .pending_pairing
+                .lock()
+                .expect("pairing lock")
+                .as_ref()
+                .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
+            let mut guard = self.pairing_guard.lock().expect("guard lock");
+            table.prune_with_guard(now, &mut guard);
             match table.lookup_intent(now, &intent) {
                 Some(replayed) => replayed.map_err(|e| e.to_string()),
-                None => {
-                    let pending = self
-                        .pending_pairing
-                        .lock()
-                        .expect("pairing lock")
-                        .as_ref()
-                        .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
-                    match pending {
-                        None => Err("pairing not active on acceptor".to_string()),
-                        Some((_, _, expires_at_ms)) if now > expires_at_ms => {
-                            Err("pairing code expired".to_string())
-                        }
-                        Some((mode, secret, expires_at_ms)) => {
-                            let mut guard = self.pairing_guard.lock().expect("guard lock");
-                            table
-                                .handle_intent(
-                                    now,
-                                    &self.identity,
-                                    self.local_profile(),
-                                    mode,
-                                    &secret,
-                                    expires_at_ms,
-                                    &mut guard,
-                                    &intent,
-                                )
-                                .map_err(|e| e.to_string())
-                        }
+                None => match pending {
+                    None => Err("pairing not active on acceptor".to_string()),
+                    Some((_, _, expires_at_ms)) if now > expires_at_ms => {
+                        Err("pairing code expired".to_string())
                     }
-                }
+                    Some((mode, secret, expires_at_ms)) => table
+                        .handle_intent(
+                            now,
+                            &self.identity,
+                            self.local_profile(),
+                            mode,
+                            &secret,
+                            expires_at_ms,
+                            &mut guard,
+                            &intent,
+                        )
+                        .map_err(|e| e.to_string()),
+                },
             }
         };
         let offer = match offer_res {
@@ -2868,6 +2885,7 @@ impl UniSyncEngine {
         let outcome = {
             let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut pguard = self.pairing_guard.lock().expect("guard lock");
+            table.prune_with_guard(now_unix_ms(), &mut pguard);
             let mut circle_guard = self.circle.write().expect("circle lock");
             let res = table.handle_proof(&proof, &mut pguard, |identity, profile| {
                 let current = circle_guard
@@ -4189,3 +4207,166 @@ mod transfer_recovery_tests {
 #[cfg(test)]
 #[path = "engine/transfer_restart_tests.rs"]
 mod transfer_restart_tests;
+
+#[cfg(test)]
+mod pairing_rotation_tests {
+    use super::transfer_recovery_tests::config;
+    use super::*;
+    use crate::pairing::{PairingInitiatorSession, MAX_PAIRING_FAILURES};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn default_ttls_and_qr_flow_are_preserved() {
+        assert_eq!(DEFAULT_PIN_PAIRING_TTL_SECS, 30);
+        assert_eq!(DEFAULT_QR_PAIRING_TTL_SECS, 180);
+
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let host = UniSyncEngine::start(config(a_dir.path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(b_dir.path(), "PeerBeta"))
+            .await
+            .unwrap();
+
+        let before = now_unix_ms();
+        let qr_offer = host
+            .start_pairing_acceptor(PairingMode::QrSecret, DEFAULT_QR_PAIRING_TTL_SECS)
+            .unwrap();
+        let qr_uri = qr_offer.qr_uri.expect("qr uri");
+        assert!(qr_offer.pin6.is_none());
+        assert!(qr_offer.expires_at_ms >= before + 175_000);
+
+        // Cancelling Pin6 must not disarm an active QR offer.
+        host.cancel_pairing_acceptor(Some(PairingMode::Pin6));
+        let joined = joiner.pair_with_qr_uri(&qr_uri).await.unwrap();
+        assert_eq!(joined.device_name, "DeskAlpha");
+        assert_eq!(host.active_members().len(), 2);
+        assert_eq!(joiner.active_members().len(), 2);
+
+        host.shutdown();
+        joiner.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancel_and_pin_rotation_preserve_outstanding_handshakes_and_disarm_new_intents() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let c_dir = tempdir().unwrap();
+        let host = UniSyncEngine::start(config(a_dir.path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(b_dir.path(), "PeerBeta"))
+            .await
+            .unwrap();
+        let bystander = UniSyncEngine::start(config(c_dir.path(), "GuestGamma"))
+            .await
+            .unwrap();
+
+        // 1. Arm a 30s PIN and start a real QUIC SPAKE2 handshake up to Offer.
+        let offer1 = host
+            .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+            .unwrap();
+        let pin1 = offer1.pin6.clone().unwrap();
+
+        let conn = joiner
+            .quic
+            .connect_for_pairing(host.local_quic_addr())
+            .await
+            .unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        let mut send = PeerSendStream::Quic(send);
+        let mut recv = PeerRecvStream::Quic(recv);
+
+        let mut session = PairingInitiatorSession::start(
+            joiner.identity.clone(),
+            joiner.local_profile(),
+            PairingMode::Pin6,
+            pin1.as_bytes(),
+        );
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Intent(
+            session.intent().clone(),
+        )))
+        .await
+        .unwrap();
+        let wire_offer = match recv.read_wire().await.unwrap() {
+            Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
+            other => panic!("expected pairing offer, got {other:?}"),
+        };
+        let proof = session.handle_offer(&wire_offer).unwrap();
+
+        // 2. Rotate to PIN #2 and then disarm PIN #2 while joiner's handshake is in flight.
+        let offer2 = host
+            .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+            .unwrap();
+        let pin2 = offer2.pin6.unwrap();
+        host.cancel_pairing_acceptor(Some(PairingMode::Pin6));
+
+        // A brand-new device cannot use the disarmed PIN #2.
+        let rejected = bystander.pair_with_pin(host.local_quic_addr(), &pin2).await;
+        assert!(rejected.is_err());
+
+        // 3. The already-started handshake for PIN #1 still completes Proof -> Commit cleanly!
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Proof(proof)))
+            .await
+            .unwrap();
+        let commit = match recv.read_wire().await.unwrap() {
+            Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
+            other => panic!("expected pairing commit, got {other:?}"),
+        };
+        send.finish().await;
+        let (circle, peer) = session.handle_commit(&commit).unwrap();
+        assert_eq!(peer.device_name, "DeskAlpha");
+        assert_eq!(circle.active_members().len(), 2);
+        assert_eq!(host.active_members().len(), 2);
+
+        // And host's pending_pairing stays disarmed after commit.
+        assert!(host.pending_pairing.lock().expect("pairing lock").is_none());
+
+        host.shutdown();
+        joiner.shutdown();
+        bystander.shutdown();
+    }
+
+    #[tokio::test]
+    async fn repeated_wrong_pin_probes_across_rotations_lock_out_until_local_reset() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let host = UniSyncEngine::start(config(a_dir.path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let attacker = UniSyncEngine::start(config(b_dir.path(), "ProbeNode"))
+            .await
+            .unwrap();
+
+        for _ in 0..MAX_PAIRING_FAILURES {
+            let offer = host
+                .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+                .unwrap();
+            let real_pin = offer.pin6.unwrap();
+            let wrong_pin = if real_pin == "000000" {
+                "999999"
+            } else {
+                "000000"
+            };
+            let res = attacker
+                .pair_with_pin(host.local_quic_addr(), wrong_pin)
+                .await;
+            assert!(res.is_err());
+        }
+
+        // Next rotation must refuse with LockedOut even though wrong-PIN client dropped before Proof.
+        let locked = host.start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS);
+        assert!(matches!(locked, Err(EngineError::Pairing(PairingError::LockedOut))));
+
+        // Local reset restores pairing cleanly.
+        host.reset_pairing_lockout();
+        let recovered = host
+            .start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
+            .unwrap();
+        assert!(recovered.pin6.is_some());
+
+        host.shutdown();
+        attacker.shutdown();
+    }
+}

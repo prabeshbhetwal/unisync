@@ -15,7 +15,8 @@ use unisync_core::{
     apply_verified_update, check_sparkle_appcast, download_and_verify_update,
     pinned_sparkle_public_key, ClipboardProbe, DiscoveredPeer, EngineConfig, EngineEvent,
     PrivacyPolicyConfig, SearchFilter, TransferDirection, TransferSnapshot, TransferStatus,
-    UniSyncEngine, UpdateTarget, DEFAULT_SPARKLE_FEED_URL,
+    UniSyncEngine, UpdateTarget, DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS,
+    DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_mcp::{load_or_create_mcp_token, spawn_http_mcp_server, McpHandler, RunningMcpHttp};
 use unisync_plugins::{PluginAction, PluginError, PluginHost, PluginInput};
@@ -1506,13 +1507,13 @@ fn start_pairing_acceptor(
     state: State<'_, Arc<AppState>>,
     mode: String,
 ) -> Result<PairingOfferDto, String> {
-    let pm = match mode.as_str() {
-        "QrSecret" => PairingMode::QrSecret,
-        _ => PairingMode::Pin6,
+    let (pm, ttl_secs) = match mode.as_str() {
+        "QrSecret" => (PairingMode::QrSecret, DEFAULT_QR_PAIRING_TTL_SECS),
+        _ => (PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS),
     };
     let offer = state
         .engine
-        .start_pairing_acceptor(pm, 180)
+        .start_pairing_acceptor(pm, ttl_secs)
         .map_err(|e| e.to_string())?;
     let prof = state.engine.local_profile();
     let best_addr = prof
@@ -1531,6 +1532,21 @@ fn start_pairing_acceptor(
         expires_at_ms: offer.expires_at_ms,
         listen_addr: best_addr,
     })
+}
+
+#[tauri::command]
+fn cancel_pairing_acceptor(state: State<'_, Arc<AppState>>, mode: Option<String>) {
+    let pm = match mode.as_deref() {
+        Some("QrSecret") => Some(PairingMode::QrSecret),
+        Some("Pin6") => Some(PairingMode::Pin6),
+        _ => None,
+    };
+    state.engine.cancel_pairing_acceptor(pm);
+}
+
+#[tauri::command]
+fn reset_pairing_lockout(state: State<'_, Arc<AppState>>) {
+    state.engine.reset_pairing_lockout();
 }
 
 #[tauri::command]
@@ -1573,7 +1589,7 @@ async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Resul
 async fn get_discovered_peers(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<DiscoveredPeerDto>, String> {
-    Ok(live_presence(&state.engine)
+    let mut peers: Vec<DiscoveredPeerDto> = live_presence(&state.engine)
         .await
         .nearby_unpaired
         .into_iter()
@@ -1585,7 +1601,14 @@ async fn get_discovered_peers(
             iroh_node_id: peer.iroh_node_id,
             supports_nearby_pairing: peer.supports_nearby_pairing,
         })
-        .collect())
+        .collect();
+    peers.sort_by(|a, b| {
+        b.supports_nearby_pairing
+            .cmp(&a.supports_nearby_pairing)
+            .then_with(|| a.device_name.to_lowercase().cmp(&b.device_name.to_lowercase()))
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    Ok(peers)
 }
 
 #[tauri::command]
@@ -2619,6 +2642,8 @@ pub fn run() {
             edit_text,
             run_ocr,
             start_pairing_acceptor,
+            cancel_pairing_acceptor,
+            reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
             get_discovered_peers,

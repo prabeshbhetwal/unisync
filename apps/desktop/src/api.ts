@@ -93,6 +93,11 @@ export const api = {
   startPairingAcceptor: (mode: "Pin6" | "QrSecret") =>
     invoke<PairingOfferDto>("start_pairing_acceptor", { mode }),
 
+  cancelPairingAcceptor: (mode?: "Pin6" | "QrSecret" | null) =>
+    invoke<void>("cancel_pairing_acceptor", { mode: mode ?? null }),
+
+  resetPairingLockout: () => invoke<void>("reset_pairing_lockout"),
+
   pairWithPin: (addr: string, pin: string) =>
     invoke<string>("pair_with_pin", { addr, pin }),
 
