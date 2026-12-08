@@ -688,11 +688,16 @@ impl AppState {
     ) -> Result<(), String> {
         #[cfg(windows)]
         {
-            if let Some(svc) = self.clipboard.lock().expect("clip lock").as_ref() {
-                svc.write_record(rec, plain_text_only);
-                return Ok(());
-            }
-            Err("The Windows clipboard service is unavailable".into())
+            let rx = {
+                let guard = self.clipboard.lock().expect("clip lock");
+                let Some(svc) = guard.as_ref() else {
+                    return Err("The Windows clipboard service is unavailable".into());
+                };
+                svc.enqueue_write_and_wait(rec, plain_text_only)
+            };
+            rx.await
+                .map_err(|_| "The Windows clipboard service stopped".to_string())?
+                .map_err(|e| e.to_string())
         }
         #[cfg(target_os = "macos")]
         {

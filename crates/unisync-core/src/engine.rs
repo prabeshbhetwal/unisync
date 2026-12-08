@@ -235,6 +235,121 @@ struct ActivePeerLink {
     iroh: Option<iroh::endpoint::Connection>,
 }
 
+const REMOTE_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const APPLE_UNIVERSAL_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCAL_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_TRACKED_STAGED_PATHS: usize = 2048;
+
+struct MaterializedClipboardRecord {
+    origin_device_id: DeviceId,
+    primary_type: PasteType,
+    content_hash: [u8; 32],
+    file_signature: Option<crate::storage::FileManifestSignature>,
+    plain_text_hash: Option<[u8; 32]>,
+    materialized_at: Instant,
+}
+
+#[derive(Default)]
+struct MaterializedClipboardGuard {
+    staging_roots: Vec<PathBuf>,
+    staged_paths: HashSet<PathBuf>,
+    last_materialized: Option<MaterializedClipboardRecord>,
+}
+
+impl MaterializedClipboardGuard {
+    fn register_staging_root(&mut self, root: &Path) {
+        let norm = crate::storage::normalize_path_key(root);
+        if !self.staging_roots.contains(&norm) {
+            self.staging_roots.push(norm);
+        }
+    }
+
+    fn note_staged_path(&mut self, path: &Path) {
+        if self.staged_paths.len() >= MAX_TRACKED_STAGED_PATHS {
+            self.staged_paths.clear();
+        }
+        self.staged_paths
+            .insert(crate::storage::normalize_path_key(path));
+    }
+
+    fn is_staged_path(&self, normalized: &Path) -> bool {
+        if self.staged_paths.contains(normalized) {
+            return true;
+        }
+        self.staging_roots
+            .iter()
+            .any(|root| normalized.starts_with(root))
+    }
+
+    fn note_materialized(&mut self, record: &PasteRecord, plain_text_only: bool) {
+        let plain_text_hash = if plain_text_only || !record.primary_type.is_media_or_file() {
+            record
+                .plain_text_preview()
+                .filter(|s| !s.is_empty())
+                .map(|s| *blake3::hash(s.as_bytes()).as_bytes())
+        } else {
+            None
+        };
+        let file_signature = if !plain_text_only && record.primary_type == PasteType::File {
+            crate::storage::file_manifest_signature(record)
+        } else {
+            None
+        };
+        self.last_materialized = Some(MaterializedClipboardRecord {
+            origin_device_id: record.origin_device_id,
+            primary_type: record.primary_type,
+            content_hash: record.content_hash,
+            file_signature,
+            plain_text_hash,
+            materialized_at: Instant::now(),
+        });
+    }
+
+    fn matches_recent_materialization(
+        &self,
+        local_device: DeviceId,
+        rec: &PasteRecord,
+        decision: &CaptureDecision,
+    ) -> bool {
+        let Some(last) = self.last_materialized.as_ref() else {
+            return false;
+        };
+        let window = if last.origin_device_id != local_device {
+            if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
+                APPLE_UNIVERSAL_ECHO_WINDOW
+            } else {
+                REMOTE_MATERIALIZED_ECHO_WINDOW
+            }
+        } else {
+            LOCAL_MATERIALIZED_ECHO_WINDOW
+        };
+        if last.materialized_at.elapsed() > window {
+            return false;
+        }
+        if rec.primary_type == PasteType::File {
+            return last.primary_type == PasteType::File
+                && last.content_hash == rec.content_hash
+                && last.file_signature == crate::storage::file_manifest_signature(rec);
+        }
+        if rec.primary_type == PasteType::Image {
+            return last.primary_type == PasteType::Image && last.content_hash == rec.content_hash;
+        }
+        if last.primary_type == rec.primary_type && last.content_hash == rec.content_hash {
+            return true;
+        }
+        if let Some(expected_plain) = last.plain_text_hash {
+            if let Some(plain) = rec.plain_text_preview() {
+                return *blake3::hash(plain.as_bytes()).as_bytes() == expected_plain;
+            }
+        }
+        false
+    }
+
+    fn clear_materialized(&mut self) {
+        self.last_materialized = None;
+    }
+}
+
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
     config: RwLock<EngineConfig>,
@@ -259,6 +374,7 @@ pub struct UniSyncEngine {
     replica_wake: Notify,
     legacy_replica_peers: Mutex<HashSet<DeviceId>>,
     transfers: Arc<FileTransferStore>,
+    materialized_clipboard: Mutex<MaterializedClipboardGuard>,
     events: broadcast::Sender<EngineEvent>,
     shutdown_tx: broadcast::Sender<()>,
 }
@@ -354,6 +470,9 @@ impl UniSyncEngine {
             journal,
         )?);
 
+        let mut materialized_guard = MaterializedClipboardGuard::default();
+        materialized_guard.register_staging_root(&config.data_dir.join("staging"));
+
         let engine = Arc::new(Self {
             config: RwLock::new(config.clone()),
             identity,
@@ -377,6 +496,7 @@ impl UniSyncEngine {
             replica_wake: Notify::new(),
             legacy_replica_peers: Mutex::new(HashSet::new()),
             transfers,
+            materialized_clipboard: Mutex::new(materialized_guard),
             events,
             shutdown_tx,
         });
@@ -1185,6 +1305,50 @@ impl UniSyncEngine {
         self.commit_and_broadcast_local(rec, &[], decision).await
     }
 
+    /// Registers a directory used to stage materialized remote clipboard files so paths inside
+    /// it are never recaptured as new local clipboard items.
+    pub fn register_staging_root(&self, root: &Path) {
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .register_staging_root(root);
+    }
+
+    /// Records a specific file or directory path materialized from a remote clipboard item so
+    /// re-reading that staged path never recaptures it as a new local paste.
+    pub fn note_staged_remote_path(&self, path: &Path) {
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .note_staged_path(path);
+    }
+
+    /// Records that `record` was materialized onto the local OS clipboard (from a remote arrival
+    /// or explicit history paste) so immediate recaptures lacking an origin marker are suppressed.
+    pub fn note_clipboard_materialized(&self, record: &PasteRecord, plain_text_only: bool) {
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .note_materialized(record, plain_text_only);
+    }
+
+    /// Returns true when `path` points to a staged remote clipboard file/directory materialized
+    /// by UniSync (either under a registered staging root or persisted in `component_sources`).
+    pub fn is_materialized_staged_path(&self, path: &Path) -> bool {
+        let normalized = crate::storage::normalize_path_key(path);
+        if self
+            .materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .is_staged_path(&normalized)
+        {
+            return true;
+        }
+        self.storage
+            .is_remote_component_source(self.device_id(), path)
+            .unwrap_or(false)
+    }
+
     /// Captures local files (referencing files > 32 MiB in place without duplicating bytes on disk!),
     /// broadcasting only the lightweight metadata + BLAKE3 manifest so remote peers pull bytes lazily on paste.
     pub async fn capture_local_files(
@@ -1200,6 +1364,28 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let mut unique_paths = Vec::with_capacity(paths.len());
+        let mut seen_paths = HashSet::new();
+        for path in paths {
+            if !path.exists() {
+                continue;
+            }
+            let key = crate::storage::normalize_path_key(&path);
+            if seen_paths.insert(key) {
+                unique_paths.push(path);
+            }
+        }
+        if unique_paths.is_empty() {
+            return Ok(None);
+        }
+        if unique_paths
+            .iter()
+            .all(|path| self.is_materialized_staged_path(path))
+        {
+            debug!("ignored recapture of materialized staged remote file path(s)");
+            return Ok(None);
+        }
+
         let mut manifest = Vec::new();
         let mut local_refs = Vec::new();
         let mut total_size = 0u64;
@@ -1207,10 +1393,7 @@ impl UniSyncEngine {
         let mut single_name = None;
 
         let mut flat_files: Vec<(String, PathBuf, bool)> = Vec::new();
-        for (idx, path) in paths.iter().enumerate() {
-            if !path.exists() {
-                continue;
-            }
+        for (idx, path) in unique_paths.iter().enumerate() {
             let root_name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -1334,6 +1517,19 @@ impl UniSyncEngine {
         local_refs: &[(usize, PathBuf)],
         decision: CaptureDecision,
     ) -> Result<Option<PasteRecord>, EngineError> {
+        if self
+            .materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .matches_recent_materialization(self.device_id(), &rec, &decision)
+        {
+            debug!(
+                primary_type = ?rec.primary_type,
+                "suppressed recapture of recently materialized clipboard item"
+            );
+            return Ok(None);
+        }
+
         let scope = match decision {
             CaptureDecision::CaptureAll => SharingScope::Circle,
             CaptureDecision::CaptureSkippingApplePeers => SharingScope::NonApple,
@@ -1344,10 +1540,18 @@ impl UniSyncEngine {
         let outcome = self.storage.insert_paste_with_offers(&rec, local_refs, true, scope, &peers, browser_relay_key.as_deref())?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
-            InsertOutcome::SuppressedDuplicateImage | InsertOutcome::IgnoredOlderThanExisting => {
+            InsertOutcome::SuppressedDuplicateImage
+            | InsertOutcome::SuppressedDuplicateFile
+            | InsertOutcome::SuppressedRemoteEcho
+            | InsertOutcome::IgnoredOlderThanExisting => {
                 return Ok(None);
             }
         };
+
+        self.materialized_clipboard
+            .lock()
+            .expect("materialized clipboard lock")
+            .clear_materialized();
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
 
@@ -1615,6 +1819,7 @@ impl UniSyncEngine {
             .and_then(|r| r.blob_ref.as_ref())
             .ok_or_else(|| EngineError::State("missing file representation".into()))?;
         std::fs::create_dir_all(root)?;
+        self.register_staging_root(root);
         let stage = root.join(Uuid::new_v4().to_string());
         std::fs::create_dir(&stage)?;
         let result = async {
@@ -1661,6 +1866,14 @@ impl UniSyncEngine {
                 }
             }
             self.storage.remember_components(record.id, &files)?;
+            if record.origin_device_id != self.device_id() {
+                for (_, path) in &files {
+                    self.note_staged_remote_path(path);
+                }
+                for top in &roots {
+                    self.note_staged_remote_path(top);
+                }
+            }
             Ok(roots)
         }
         .await;
@@ -4183,6 +4396,253 @@ mod transfer_recovery_tests {
             .pull_remote_blob(record.id, hash, u64::MAX, None)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn parallel_monitor_and_manual_file_capture_deduplicate_without_duplicate_transport() {
+        let win_dir = tempdir().unwrap();
+        let mac_dir = tempdir().unwrap();
+        let win = UniSyncEngine::start(config(win_dir.path(), "WinPC"))
+            .await
+            .unwrap();
+        let mac = UniSyncEngine::start(config(mac_dir.path(), "MacBook"))
+            .await
+            .unwrap();
+        let mut mac_events = mac.subscribe();
+        pair(&win, &mac).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while win.connected_peers().await.is_empty() || mac.connected_peers().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("win and mac should establish live peer links");
+
+        let readme = win_dir.path().join("README.md");
+        std::fs::write(&readme, b"# UniSync Synthetic README\n").unwrap();
+
+        let explorer_probe = ClipboardProbe {
+            platform: Some(PlatformKind::Windows),
+            source_app_id: Some("explorer".into()),
+            source_app_name: Some("explorer".into()),
+            ..Default::default()
+        };
+        let manual_probe = ClipboardProbe {
+            platform: Some(PlatformKind::Windows),
+            source_app_id: None,
+            source_app_name: None,
+            ..Default::default()
+        };
+
+        // Simulate concurrent monitor + manual capture + duplicate path list
+        let (r1, r2, r3) = tokio::join!(
+            win.capture_local_files(vec![readme.clone(), readme.clone()], &explorer_probe),
+            win.capture_local_files(vec![readme.clone()], &manual_probe),
+            win.capture_local_files(vec![readme.clone()], &explorer_probe),
+        );
+        let captured: Vec<_> = [r1.unwrap(), r2.unwrap(), r3.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            captured.len(),
+            1,
+            "parallel monitor/manual captures must commit exactly once"
+        );
+        let first_id = captured[0].id;
+
+        // Follow-up Explorer OLE flush burst 50ms later must also be suppressed
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(win
+            .capture_local_files(vec![readme.clone()], &explorer_probe)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(win.storage.all_visible_items().unwrap().len(), 1);
+
+        // Peer receives exactly ONE live RemotePasteReceived for README.md
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match mac_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) if rec.id == first_id => return rec,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("mac should receive README.md live once");
+        assert_eq!(received.primary_type, PasteType::File);
+
+        let second_live = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+            loop {
+                match mac_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) => return rec,
+                    _ => continue,
+                }
+            }
+        })
+        .await;
+        assert!(
+            second_live.is_err(),
+            "peer must not receive a duplicate live file arrival"
+        );
+        assert_eq!(mac.storage.all_visible_items().unwrap().len(), 1);
+
+        win.shutdown();
+        mac.shutdown();
+    }
+
+    #[tokio::test]
+    async fn recapture_of_materialized_remote_file_is_suppressed_while_intentional_recopy_works() {
+        let mac_dir = tempdir().unwrap();
+        let win_dir = tempdir().unwrap();
+        let mac = UniSyncEngine::start(config(mac_dir.path(), "MacBook"))
+            .await
+            .unwrap();
+        let win = UniSyncEngine::start(config(win_dir.path(), "WinPC"))
+            .await
+            .unwrap();
+        let mut mac_events = mac.subscribe();
+        let mut win_events = win.subscribe();
+        pair(&mac, &win).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mac.connected_peers().await.is_empty() || win.connected_peers().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("mac and win should establish live peer links");
+
+        let mac_readme = mac_dir.path().join("README.md");
+        let payload = b"# Synthetic cross-device README\n";
+        std::fs::write(&mac_readme, payload).unwrap();
+
+        let original = mac
+            .capture_local_files(
+                vec![mac_readme.clone()],
+                &ClipboardProbe {
+                    platform: Some(PlatformKind::MacOs),
+                    source_app_name: Some("Finder".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("mac captures README.md");
+
+        let remote_on_win = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match win_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) if rec.id == original.id => {
+                        return rec;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("win receives README.md live");
+
+        // Materialize remote file into Windows staging directory
+        let staged_root = win_dir.path().join("staging").join(remote_on_win.id.to_string());
+        let staged_paths = win
+            .stage_file_bundle(&remote_on_win, &staged_root)
+            .await
+            .expect("stage remote README.md");
+        assert_eq!(staged_paths.len(), 1);
+
+        // 1. Recapture of staged file path (even without UniSyncOrigin marker!) MUST be suppressed
+        let no_marker_probe = ClipboardProbe {
+            platform: Some(PlatformKind::Windows),
+            source_app_name: Some("explorer".into()),
+            ..Default::default()
+        };
+        assert!(win
+            .capture_local_files(staged_paths.clone(), &no_marker_probe)
+            .await
+            .unwrap()
+            .is_none());
+
+        // 2. Immediate recapture of identical materialized content without origin marker MUST be suppressed
+        let pasted_copy_dir = win_dir.path().join("desktop-paste");
+        std::fs::create_dir_all(&pasted_copy_dir).unwrap();
+        let desktop_readme = pasted_copy_dir.join("README.md");
+        std::fs::write(&desktop_readme, payload).unwrap();
+        assert!(win
+            .capture_local_files(vec![desktop_readme.clone()], &no_marker_probe)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(win.storage.all_visible_items().unwrap().len(), 1);
+
+        // Confirm Mac received NO echo back
+        let echo_on_mac = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            loop {
+                match mac_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec)) => return rec,
+                    _ => continue,
+                }
+            }
+        })
+        .await;
+        assert!(echo_on_mac.is_err(), "remote recapture must never echo back to origin");
+
+        // 3. After an intervening local copy on Windows:
+        //    - Recapturing the staged cache path STILL stays suppressed forever
+        //    - Intentionally copying the user's pasted Desktop/README.md succeeds and syncs
+        win.capture_local_text("intervening note".into(), None, None, &no_marker_probe)
+            .await
+            .unwrap()
+            .expect("intervening text captured");
+        assert!(
+            win.capture_local_files(staged_paths.clone(), &no_marker_probe)
+                .await
+                .unwrap()
+                .is_none(),
+            "staged remote cache paths must never be recaptured even after intervening copies"
+        );
+        let intentional = win
+            .capture_local_files(vec![desktop_readme], &no_marker_probe)
+            .await
+            .unwrap()
+            .expect("intentional recopy of local pasted README.md after intervening copy should succeed");
+        assert_ne!(intentional.id, original.id);
+
+        // 4. On Mac, after an intervening capture, intentionally recopying README.md promotes the
+        //    original single record instead of duplicating it and delivers a live update to Windows.
+        mac.capture_local_text(
+            "mac intervening".into(),
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .expect("mac intervening text");
+        let promoted_mac = mac
+            .capture_local_files(vec![mac_readme], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("intentional recopy on Mac should promote");
+        assert_eq!(promoted_mac.id, original.id);
+        let live_promoted_on_win = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match win_events.recv().await {
+                    Ok(EngineEvent::RemotePasteReceived(rec))
+                        if rec.id == original.id && rec.updated_hlc == promoted_mac.updated_hlc =>
+                    {
+                        return rec;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("Windows should receive live update for Mac's intentional file recopy");
+        assert_eq!(live_promoted_on_win.id, original.id);
+
+        win.shutdown();
+        mac.shutdown();
     }
 }
 
