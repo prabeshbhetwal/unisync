@@ -20,6 +20,7 @@ struct NativeRecord: Decodable {
     let file_name: String?
     let thumbnail_b64: String?
     let blob_cached: Bool
+    let mime_type: String?
 
     var item: PasteItem {
         let type: PasteContentType
@@ -36,7 +37,8 @@ struct NativeRecord: Decodable {
                          pinned: is_pinned, tags: tags, sourceDevice: origin_device_name,
                          sourceApp: source_app_name, createdAt: Date(timeIntervalSince1970: created_ms / 1000),
                          cached: blob_cached, byteSize: total_size_bytes,
-                         data: thumbnail_b64.flatMap { Data(base64Encoded: $0) })
+                         data: thumbnail_b64.flatMap { Data(base64Encoded: $0) },
+                         fileName: file_name, mimeType: mime_type)
     }
 }
 struct NativePeer: Decodable {
@@ -96,6 +98,44 @@ struct NativeNearbyPairingDecision: Decodable { let responded: Bool }
 struct NativeCapture: Decodable { let suppressed: Bool? }
 struct NativePair: Decodable { let peer_name: String; let peer_id: String }
 struct NativeStart: Decodable { let already_running: Bool? }
+
+struct NativeTextInput: Encodable, Sendable {
+    let text: String
+    let html: String?
+    let rtf: Data?
+    let formats: [String]
+}
+struct NativeImageInput: Encodable, Sendable {
+    let mime_type: String
+    let thumbnail: Data?
+    let formats: [String]
+}
+struct NativeFilesInput: Encodable, Sendable {
+    let paths: [String]
+    let formats: [String]
+}
+struct NativeItemText: Decodable, Sendable {
+    let text: String?
+    let html: String?
+    let rtf_b64: Data?
+}
+struct NativeAttachments: Decodable {
+    let path: String?
+    let paths: [String]?
+}
+struct NativePinUpdate: Decodable {
+    let pinned: Bool
+    let changed: Bool
+}
+struct NativePinOffer: Decodable {
+    let pin: String
+    let address: String
+    let expires_at_ms: Double
+
+    var session: PairingSession {
+        PairingSession(pin: pin, uri: "", expiresAt: Date(timeIntervalSince1970: expires_at_ms / 1000), address: address)
+    }
+}
 
 struct NativeFileTransfer: Decodable, Identifiable {
     let transfer_id: String

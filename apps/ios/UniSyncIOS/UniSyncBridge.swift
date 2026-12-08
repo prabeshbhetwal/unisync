@@ -8,13 +8,69 @@ import UIKit
 import UniSyncFFI
 #endif
 
+enum NativeEvent {
+    case changed, remotePaste(UUID), pairingCompleted
+}
+
 #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
-@_silgen_name("unisync_ffi_start_engine") private func c_start(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16) -> UnsafeMutablePointer<CChar>?
+private typealias NativeEventCallback = @convention(c) (UInt8, UnsafePointer<CChar>?) -> Void
+
+private let receiveNativeEvent: NativeEventCallback = { kind, itemID in
+    let event: NativeEvent
+    switch kind {
+    case 1:
+        guard let itemID, let id = UUID(uuidString: String(cString: itemID)) else { return }
+        event = .remotePaste(id)
+    case 2: event = .pairingCompleted
+    default: event = .changed
+    }
+    Task { @MainActor in UniSyncIOSBridge.onEvent?(event) }
+}
+#endif
+
+#if canImport(UniSyncFFI)
+private let c_start = unisync_ffi_start_ios_with_events
+private let c_stop = unisync_ffi_stop_engine
+private let c_status = unisync_ffi_get_status
+private let c_refresh_connectivity = unisync_ffi_refresh_connectivity
+private let c_search = unisync_ffi_search_items
+private let c_capture_text = unisync_ffi_capture_ios_text
+private let c_capture_image = unisync_ffi_capture_ios_image
+private let c_capture_files = unisync_ffi_capture_ios_files
+private let c_cleanup_imports = unisync_ffi_cleanup_ios_clipboard_imports
+private let c_item_text = unisync_ffi_item_text
+private let c_materialize = unisync_ffi_materialize_item
+private let c_pin = unisync_ffi_set_pinned
+private let c_offer_pin = unisync_ffi_offer_ios_pin
+private let c_cancel_pin = unisync_ffi_cancel_ios_pin
+private let c_join_pin = unisync_ffi_join_ios_pin
+private let c_pair = unisync_ffi_pair_with_qr
+private let c_request_nearby = unisync_ffi_request_nearby_pairing
+private let c_respond_nearby = unisync_ffi_respond_to_nearby_pairing
+private let c_send_files = unisync_ffi_send_files
+private let c_list_transfers = unisync_ffi_list_transfers
+private let c_accept_transfer = unisync_ffi_accept_transfer
+private let c_decline_transfer = unisync_ffi_decline_transfer
+private let c_cancel_transfer = unisync_ffi_cancel_transfer
+private let c_configure_transfers = unisync_ffi_configure_transfers
+private let c_check_for_updates = unisync_ffi_check_for_updates
+private let c_free = unisync_ffi_free_string
+#elseif UNISYNC_FFI_LINKED
+@_silgen_name("unisync_ffi_start_ios_with_events") private func c_start(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16, _ callback: NativeEventCallback) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_stop_engine") private func c_stop() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_get_status") private func c_status() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_refresh_connectivity") private func c_refresh_connectivity() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_search_items") private func c_search(_ query: UnsafePointer<CChar>?, _ pinned: Bool, _ limit: UInt32) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_capture_text") private func c_capture(_ text: UnsafePointer<CChar>, _ html: UnsafePointer<CChar>?, _ app: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_capture_ios_text") private func c_capture_text(_ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_capture_ios_image") private func c_capture_image(_ bytes: UnsafePointer<UInt8>?, _ length: Int, _ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_capture_ios_files") private func c_capture_files(_ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_cleanup_ios_clipboard_imports") private func c_cleanup_imports() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_item_text") private func c_item_text(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_materialize_item") private func c_materialize(_ id: UnsafePointer<CChar>, _ path: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_set_pinned") private func c_pin(_ id: UnsafePointer<CChar>, _ pinned: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_offer_ios_pin") private func c_offer_pin() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_cancel_ios_pin") private func c_cancel_pin()
+@_silgen_name("unisync_ffi_join_ios_pin") private func c_join_pin(_ address: UnsafePointer<CChar>, _ pin: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_pair_with_qr") private func c_pair(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_request_nearby_pairing") private func c_request_nearby(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_respond_to_nearby_pairing") private func c_respond_nearby(_ id: UnsafePointer<CChar>, _ approve: Bool) -> UnsafeMutablePointer<CChar>?
@@ -30,6 +86,7 @@ import UniSyncFFI
 
 public final class UniSyncIOSBridge: @unchecked Sendable {
     public static let shared = UniSyncIOSBridge()
+    @MainActor static var onEvent: ((NativeEvent) -> Void)?
     private init() {}
 
     #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
@@ -50,7 +107,9 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     public func start(dataDir: String, deviceName: String) -> String {
         #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
-        return dataDir.withCString { dir in deviceName.withCString { take(c_start(dir, $0, 0)) } }
+        return dataDir.withCString { dir in
+            deviceName.withCString { take(c_start(dir, $0, 0, receiveNativeEvent)) }
+        }
         #else
         return unavailable
         #endif
@@ -89,18 +148,94 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #endif
     }
 
-    public func capture(text: String, sourceApp: String? = "iOS") -> String {
+    func capture(_ text: NativeTextInput) -> String {
         #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
-        return text.withCString { tPtr in
-            if let sourceApp {
-                return sourceApp.withCString { take(c_capture(tPtr, nil, $0)) }
+        return withJSON(text) { take(c_capture_text($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    func capture(image: Data, metadata: NativeImageInput) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return withJSON(metadata) { json in
+            image.withUnsafeBytes { buffer in
+                take(c_capture_image(buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count, json))
             }
-            return take(c_capture(tPtr, nil, nil))
         }
         #else
         return unavailable
         #endif
     }
+
+    func capture(files: NativeFilesInput) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return withJSON(files) { take(c_capture_files($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    func cleanupClipboardImports() {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        _ = take(c_cleanup_imports())
+        #endif
+    }
+
+    func itemText(_ id: UUID) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_item_text($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    func materialize(_ id: UUID, to url: URL) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { itemID in url.path.withCString { take(c_materialize(itemID, $0)) } }
+        #else
+        return unavailable
+        #endif
+    }
+
+    func setPinned(_ id: UUID, pinned: Bool) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_pin($0, pinned)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    func offerPin() -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return take(c_offer_pin())
+        #else
+        return unavailable
+        #endif
+    }
+
+    func cancelPin() {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        c_cancel_pin()
+        #endif
+    }
+
+    func joinPin(address: String, pin: String) -> String {
+        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        return address.withCString { target in pin.withCString { take(c_join_pin(target, $0)) } }
+        #else
+        return unavailable
+        #endif
+    }
+
+    #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+    private func withJSON<Value: Encodable>(_ value: Value, perform: (UnsafePointer<CChar>) -> String) -> String {
+        guard let data = try? JSONEncoder().encode(value) else {
+            return #"{"ok":false,"error":"Could not encode clipboard data."}"#
+        }
+        return String(decoding: data, as: UTF8.self).withCString(perform)
+    }
+    #endif
 
     public func pairWithQr(_ uri: String) -> String {
         #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
