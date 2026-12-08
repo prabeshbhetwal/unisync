@@ -26,13 +26,38 @@ struct UniSyncLogoMark: View {
 struct E2EEStatusChip: View {
     let status: CircleStatus
     @Environment(\.colorScheme) private var scheme
+    @State private var showingHelp = false
     var body: some View {
-        Label(status.label, systemImage: status.style == "online" ? "checkmark.shield" : status.style == "syncing" ? "arrow.triangle.2.circlepath" : "lock")
-            .font(.caption.weight(.medium)).padding(.horizontal, 10).frame(minHeight: 32)
-            .foregroundStyle(UniSyncTokens.color("e2ee.\(status.style).fg", scheme))
-            .background(UniSyncTokens.color("e2ee.\(status.style).bg", scheme), in: Capsule())
-            .overlay(Capsule().stroke(UniSyncTokens.color("e2ee.\(status.style).border", scheme)))
-            .accessibilityLabel(status.peers.isEmpty ? "Local only" : "End-to-end encrypted. \(status.onlineCount) of \(status.peers.count) devices online.")
+        Button { showingHelp = true } label: {
+            Label(status.label, systemImage: status.style == "online" ? "checkmark.shield" : "lock")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10).frame(minHeight: 32)
+                .foregroundStyle(UniSyncTokens.color("e2ee.\(status.style).fg", scheme))
+                .background(UniSyncTokens.color("e2ee.\(status.style).bg", scheme), in: Capsule())
+                .overlay(Capsule().stroke(UniSyncTokens.color("e2ee.\(status.style).border", scheme)))
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("app.encryptionHelp")
+        .accessibilityLabel("\(status.label). About end-to-end encryption")
+        .popover(isPresented: $showingHelp) {
+            ViewThatFits(in: .vertical) {
+                explanation.fixedSize(horizontal: false, vertical: true)
+                ScrollView { explanation }
+            }
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private var explanation: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("End-to-end encryption", systemImage: "lock.shield").font(.headline)
+            Text("UniSync encrypts clipboard items and files on the sending device. Only paired devices in your Circle can decrypt them, even when the connection uses a relay.")
+            Text(status.peers.isEmpty ? "This device has no paired devices." : "\(status.onlineCount) of \(status.peers.count) paired devices online.")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("Done") { showingHelp = false }.frame(minHeight: 44)
+        }
+        .padding().frame(idealWidth: 300, maxWidth: 360, alignment: .leading)
     }
 }
 struct TransportTierBadge: View {
@@ -60,7 +85,7 @@ struct AccentPicker: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
     var body: some View {
-        HStack { ForEach(AccentPalette.allCases) { accent in
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 4)], spacing: 4) { ForEach(AccentPalette.allCases) { accent in
             Button { appearance.accent = accent } label: {
                 Circle().fill(accent.solid(for: scheme)).frame(width: 30, height: 30).overlay { if appearance.accent == accent { Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(accent.color("onSolid", for: scheme)) } }.frame(maxWidth: .infinity, minHeight: 44)
             }.buttonStyle(.plain).accessibilityLabel(accent.rawValue.capitalized).accessibilityAddTraits(appearance.accent == accent ? .isSelected : [])
