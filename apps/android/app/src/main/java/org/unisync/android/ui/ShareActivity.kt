@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -73,11 +74,15 @@ class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        UniSyncForegroundService.start(this)
-
         val action = intent?.action
         val mime = intent?.type ?: "text/plain"
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+            finish()
+            return
+        }
+        if (!UniSyncForegroundService.start(this)) {
+            Toast.makeText(this, "Set up UniSync first, then share again.", Toast.LENGTH_LONG).show()
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
             finish()
             return
         }

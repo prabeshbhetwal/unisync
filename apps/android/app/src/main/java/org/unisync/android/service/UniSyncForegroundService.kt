@@ -53,7 +53,7 @@ class UniSyncForegroundService : Service() {
             }
         }
 
-        val dataDir = filesDir.resolve("unisync-data").apply { mkdirs() }.absolutePath
+        val dataDir = profileDirectory(this).absolutePath
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
         scope.launch {
@@ -167,13 +167,17 @@ class UniSyncForegroundService : Service() {
         private const val PAIRING_CHANNEL_ID = "unisync_pairing_requests"
         private const val PAIRING_NOTIFICATION_ID = 14130
 
-        fun start(context: Context) {
+        fun profileDirectory(context: Context): File = context.filesDir.resolve("unisync-data")
+
+        fun start(context: Context): Boolean {
+            if (!profileDirectory(context).isDirectory) return false
             val intent = Intent(context, UniSyncForegroundService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
+            return true
         }
     }
 }

@@ -1,6 +1,7 @@
 package org.unisync.android.ui
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import org.unisync.android.service.UniSyncForegroundService
@@ -18,7 +19,13 @@ class ClipboardGrabActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        UniSyncForegroundService.start(this)
+        if (!UniSyncForegroundService.start(this)) {
+            handled = true
+            if (intent.getStringExtra(EXTRA_SOURCE_APP) == "Quick Tile") {
+                startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            }
+            finish()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

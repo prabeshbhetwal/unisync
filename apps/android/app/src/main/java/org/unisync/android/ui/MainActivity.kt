@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,10 +26,12 @@ import java.io.File
  */
 class MainActivity : ComponentActivity() {
     private var profileReady by mutableStateOf(false)
+    private val migration by viewModels<AndroidMigrationModel>()
+
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (filesDir.resolve("unisync-data").exists()) startProfile()
+        startProfile()
 
         // Ensure default incoming direct file transfer folder exists (Downloads/UniSync)
         runCatching {
@@ -53,15 +56,14 @@ class MainActivity : ComponentActivity() {
                 UniSyncApp(prefs)
             } else {
                 UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
-                    AndroidMigrationScreen(onReady = ::startProfile)
+                    AndroidMigrationScreen(model = migration, onReady = ::startProfile)
                 }
             }
         }
     }
 
     private fun startProfile() {
-        UniSyncForegroundService.start(this)
-        profileReady = true
+        profileReady = UniSyncForegroundService.start(this)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

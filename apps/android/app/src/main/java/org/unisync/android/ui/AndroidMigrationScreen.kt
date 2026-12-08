@@ -1,5 +1,6 @@
 package org.unisync.android.ui
 
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,34 +18,84 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.service.UniSyncForegroundService
+
+internal class AndroidMigrationModel : ViewModel() {
+    var restoring by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    var completed by mutableStateOf(false)
+        private set
+
+    fun clearError() {
+        error = null
+    }
+
+    fun startFresh(context: Context) {
+        if (restoring || completed) return
+        val profile = UniSyncForegroundService.profileDirectory(context)
+        if (profile.mkdirs() || profile.isDirectory) {
+            completed = true
+        } else {
+            error = "The UniSync profile folder could not be created"
+        }
+    }
+
+    fun restore(context: Context, archive: Uri, passphrase: String) {
+        if (restoring || completed) return
+        restoring = true
+        clearError()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val descriptor = checkNotNull(context.contentResolver.openFileDescriptor(archive, "r")) {
+                        "The backup file could not be opened"
+                    }
+                    descriptor.use {
+                        val profile = UniSyncForegroundService.profileDirectory(context)
+                        val response = UniSyncBridge.restoreMigration(it, profile.absolutePath, passphrase)
+                        check(response.optBoolean("ok")) { response.optString("error", "Restore failed") }
+                    }
+                }
+            }
+            restoring = false
+            result.onSuccess { completed = true }.onFailure {
+                error = it.localizedMessage ?: "Restore failed"
+            }
+        }
+    }
+}
 
 @Composable
-internal fun AndroidMigrationScreen(onReady: () -> Unit) {
+internal fun AndroidMigrationScreen(model: AndroidMigrationModel, onReady: () -> Unit) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var archive by rememberSaveable { mutableStateOf<Uri?>(null) }
     var passphrase by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-    var restoring by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             archive = uri
-            error = null
+            model.clearError()
         }
+    }
+    LaunchedEffect(model.completed) {
+        if (model.completed) onReady()
     }
 
     Column(
@@ -54,7 +105,7 @@ internal fun AndroidMigrationScreen(onReady: () -> Unit) {
     ) {
         Text("Set up UniSync", style = MaterialTheme.typography.headlineMedium)
         Text("Restore an encrypted Android migration backup to keep your clipboard history and Device Circle.")
-        OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !restoring) {
+        OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !model.restoring) {
             Text(if (archive == null) "Choose migration backup" else "Change migration backup")
         }
         if (archive != null) {
@@ -64,42 +115,22 @@ internal fun AndroidMigrationScreen(onReady: () -> Unit) {
                 label = { Text("Migration passphrase") },
                 visualTransformation = PasswordVisualTransformation(),
                 singleLine = true,
-                enabled = !restoring,
+                enabled = !model.restoring,
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
-                enabled = passphrase.isNotEmpty() && !restoring,
+                enabled = passphrase.isNotEmpty() && !model.restoring,
                 onClick = {
                     val selected = archive ?: return@Button
-                    val secret = passphrase
-                    restoring = true
-                    error = null
-                    scope.launch {
-                        val result = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val descriptor = checkNotNull(context.contentResolver.openFileDescriptor(selected, "r")) {
-                                    "The backup file could not be opened"
-                                }
-                                descriptor.use {
-                                    val dataDir = context.filesDir.resolve("unisync-data").absolutePath
-                                    val response = UniSyncBridge.restoreMigration(it, dataDir, secret)
-                                    check(response.optBoolean("ok")) { response.optString("error", "Restore failed") }
-                                }
-                            }
-                        }
-                        restoring = false
-                        passphrase = ""
-                        result.onSuccess { onReady() }.onFailure {
-                            error = it.localizedMessage ?: "Restore failed"
-                        }
-                    }
+                    model.restore(context.applicationContext, selected, passphrase)
+                    passphrase = ""
                 },
             ) {
-                Text(if (restoring) "Restoring…" else "Restore backup")
+                Text(if (model.restoring) "Restoring…" else "Restore backup")
             }
         }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        OutlinedButton(onClick = onReady, enabled = !restoring) {
+        model.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        OutlinedButton(onClick = { model.startFresh(context) }, enabled = !model.restoring) {
             Text("Start without a backup")
         }
     }
