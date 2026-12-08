@@ -473,14 +473,16 @@ impl CircleManager {
                 return KeyApply::Rejected("rotation hash mismatch (competing branch)");
             }
         }
-        // Granter must have been entitled to the key at the rotation epoch AND still be active.
-        let entitled = rotation.body.members.iter().any(|m| m.device_id == pk.granter)
-            && self.is_active_member(&pk.granter);
+        // A member admitted after rotation receives the current key through pairing.
+        // It can relay that key if its grant names the verified rotation on our chain.
+        let was_member = rotation.body.members.iter().any(|m| m.device_id == pk.granter);
+        let verified_binding = pk.rotation_hash == Some(rot_hash) && pk.verified;
+        let entitled = self.is_active_member(&pk.granter) && (was_member || verified_binding);
         if !entitled {
             return KeyApply::Rejected("granter not entitled to this key");
         }
         let is_author = rotation.body.author_device_id == pk.granter;
-        let verified = (pk.rotation_hash.is_some() && pk.verified) || is_author;
+        let verified = verified_binding || is_author;
         let same_key = pk.key == self.snapshot.circle_secret_epoch_key;
         match self.key_status() {
             KeyStatus::Current => {
@@ -872,6 +874,32 @@ mod tests {
             iroh_node_id: None,
             endpoints: vec![],
         }
+    }
+
+    #[test]
+    fn stale_member_recovers_a_rotated_key_from_a_member_paired_after_rotation() {
+        let owner = DeviceIdentity::generate();
+        let lagging = DeviceIdentity::generate();
+        let revoked = DeviceIdentity::generate();
+        let newcomer = DeviceIdentity::generate();
+        let mut circle = CircleManager::create(&owner, make_profile(&owner, "Owner", PlatformKind::MacOs)).unwrap();
+        circle.add_member(&owner, make_profile(&lagging, "Lagging", PlatformKind::Windows)).unwrap();
+        circle.add_member(&owner, make_profile(&revoked, "Revoked", PlatformKind::Linux)).unwrap();
+        let mut recovered = CircleManager::from_verified_snapshot(circle.snapshot().clone()).unwrap();
+        let (rotation, key) = circle.revoke_member(&owner, revoked.device_id(), "removed").unwrap();
+        let admission = circle.add_member(&owner, make_profile(&newcomer, "New", PlatformKind::Android)).unwrap();
+        recovered.apply_remote_epoch(rotation).unwrap();
+        recovered.apply_remote_epoch(admission).unwrap();
+        assert_eq!(recovered.key_status(), KeyStatus::Stale);
+
+        let joined = CircleManager::from_verified_snapshot(circle.snapshot().clone()).unwrap();
+        let grant = joined.key_grant().unwrap();
+        let mut unverified = grant.clone();
+        unverified.verified = false;
+        assert!(matches!(recovered.apply_key_grant(&unverified, newcomer.device_id()), KeyApply::Rejected(_)));
+        assert_eq!(recovered.apply_key_grant(&grant, newcomer.device_id()), KeyApply::Installed);
+        assert_eq!(recovered.epoch_secret_key(), &key);
+        assert_eq!(recovered.key_status(), KeyStatus::Current);
     }
 
     #[test]

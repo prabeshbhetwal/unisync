@@ -2153,7 +2153,8 @@ impl UniSyncEngine {
                     return;
                 }
                 let result: Result<(), String> = async {
-                    if recovering || attempt > 0 {
+                    let mut resume_ready = false;
+                    if recovering || attempt > 0 || start_offset > 0 {
                         match self
                             .query_transfer(peer_id, transfer_id, Some(entry.file_index))
                             .await?
@@ -2163,6 +2164,7 @@ impl UniSyncEngine {
                                 file_index,
                                 offset,
                                 completed,
+                                resume_ready: peer_resume_ready,
                             } if id == transfer_id
                                 && file_index == entry.file_index
                                 && offset <= entry.size_bytes =>
@@ -2171,6 +2173,7 @@ impl UniSyncEngine {
                                     return Ok(());
                                 }
                                 start_offset = offset;
+                                resume_ready = peer_resume_ready;
                             }
                             _ => return Err("receiver has no checkpoint".into()),
                         }
@@ -2197,6 +2200,7 @@ impl UniSyncEngine {
                         &local_path,
                         file,
                         start_offset,
+                        resume_ready,
                         &cancel_flag,
                         |file_bytes_sent| {
                             let should_emit =
@@ -2414,6 +2418,7 @@ impl UniSyncEngine {
         file_index: u32,
         start_offset: u64,
         expected_remaining_bytes: u64,
+        wait_for_resume_ready: bool,
         mut send: PeerSendStream,
         mut recv: PeerRecvStream,
     ) {
@@ -2501,6 +2506,7 @@ impl UniSyncEngine {
             expected_remaining_bytes,
             entry.unix_mode,
             &cancel_flag,
+            wait_for_resume_ready,
             |file_bytes_recv| {
                 let should_emit = last_emit.elapsed() >= std::time::Duration::from_millis(120);
                 if !should_emit {
@@ -3177,6 +3183,7 @@ impl UniSyncEngine {
                         file_index: index,
                         offset,
                         completed,
+                        resume_ready: true,
                     });
                 }
                 Some(WireMessage::FileTransferResponse {
@@ -3969,6 +3976,7 @@ mod transfer_recovery_tests {
             file_index: 0,
             start_offset: 0,
             expected_remaining_bytes: 6,
+            wait_for_resume_ready: false,
         })
         .await
         .unwrap();
