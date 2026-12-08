@@ -87,13 +87,19 @@ fn read_archive(
     staging: &Path,
     restore: bool,
 ) -> MigrationResult<MigrationSummary> {
-    let decryptor = age::Decryptor::new(encrypted)?;
+    // age cannot initialize its localized error messages on Android.
+    let decryptor =
+        age::Decryptor::new(encrypted).map_err(|_| "Cannot read the encrypted migration backup")?;
     if !decryptor.is_scrypt() {
         return Err("Expected a passphrase-encrypted Android migration archive".into());
     }
     let mut identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
     identity.set_max_work_factor(SCRYPT_WORK_FACTOR);
-    let decrypted = decryptor.decrypt(std::iter::once(&identity as &dyn age::Identity))?;
+    let decrypted = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|_| {
+            "Could not decrypt the migration backup. Check the passphrase and try again."
+        })?;
     let mut archive = tar::Archive::new(decrypted);
     let mut summary = MigrationSummary::default();
     let mut paths = std::collections::HashSet::new();
@@ -249,12 +255,13 @@ mod tests {
         );
 
         let destination = temp.path().join("restored");
-        assert!(restore_android_profile(
-            encrypted.as_slice(),
-            "incorrect passphrase",
-            &destination
-        )
-        .is_err());
+        let error =
+            restore_android_profile(encrypted.as_slice(), "incorrect passphrase", &destination)
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not decrypt the migration backup. Check the passphrase and try again."
+        );
         assert!(!destination.exists());
         restore_android_profile(encrypted.as_slice(), PASSPHRASE, &destination).unwrap();
         let vault_bytes = Zeroizing::new(fs::read(destination.join("identity.vault")).unwrap());
@@ -269,10 +276,7 @@ mod tests {
         );
         assert_eq!(storage.get_item(item.id).unwrap().unwrap(), item);
         let blobs = BlobStore::new(destination.join("blobs"), *identity.blob_master_key()).unwrap();
-        assert_eq!(
-            blobs.get_bytes(&blob).unwrap(),
-            b"migration fixture blob"
-        );
+        assert_eq!(blobs.get_bytes(&blob).unwrap(), b"migration fixture blob");
         assert!(restore_android_profile(encrypted.as_slice(), PASSPHRASE, &destination).is_err());
     }
 }
