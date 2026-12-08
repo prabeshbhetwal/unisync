@@ -12,8 +12,8 @@ import SwiftUI
                 .environmentObject(store)
                 .preferredColorScheme(appearance.colorScheme)
                 .tint(appearance.accent.solid(for: appearance.colorScheme ?? scheme))
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { store.noteForeground() }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    store.setAppActive(phase == .active)
                 }
         }
     }

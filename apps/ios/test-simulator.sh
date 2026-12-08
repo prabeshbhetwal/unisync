@@ -6,20 +6,24 @@ cli=$2
 fixture_dir=$(mktemp -d "${TMPDIR:-/tmp}/unisync-ios-qa.XXXXXX")
 data_dir="$fixture_dir/peer"
 derived_data="$fixture_dir/build"
+results="${UNISYNC_QA_RESULT_PATH:-$fixture_dir/ios-test-results.xcresult}"
 file_name="UniSync-iOS-file-fixture.md"
 original="$fixture_dir/$file_name"
 printf '# UniSync simulator QA\nThe synced Markdown file must keep these exact bytes.\n' > "$original"
 
-destinations=$(xcodebuild -project "$project" -scheme UniSync -showdestinations)
-simulator_id=$(printf '%s\n' "$destinations" | awk '
-    /Incompatible destinations/ { unavailable = 1 }
-    /platform:iOS Simulator, arch:arm64, id:.*OS:.*name:iPhone/ && !selected && !unavailable {
-        sub(/^.*id:[[:space:]]*/, "")
-        sub(/,.*/, "")
-        print
-        selected = 1
-    }
-')
+simulator_id="${UNISYNC_QA_SIMULATOR_ID:-}"
+if [[ -z "$simulator_id" ]]; then
+    destinations=$(xcodebuild -project "$project" -scheme UniSync -showdestinations)
+    simulator_id=$(printf '%s\n' "$destinations" | awk '
+        /Incompatible destinations/ { unavailable = 1 }
+        /platform:iOS Simulator, arch:arm64, id:.*OS:.*name:iPhone/ && !selected && !unavailable {
+            sub(/^.*id:[[:space:]]*/, "")
+            sub(/,.*/, "")
+            print
+            selected = 1
+        }
+    ')
+fi
 if [[ -z "$simulator_id" ]]; then
     printf 'An arm64 iPhone simulator is required.\n%s\n' "$destinations" >&2
     exit 1
@@ -84,7 +88,7 @@ PY
 sender_pid=$!
 
 xcodebuild test-without-building -xctestrun "$test_run" -destination "$simulator" \
-    -parallel-testing-enabled NO -resultBundlePath ios-test-results.xcresult -quiet
+    -parallel-testing-enabled NO -resultBundlePath "$results" -quiet
 wait "$sender_pid"
 sender_pid=
 

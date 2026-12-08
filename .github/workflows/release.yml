@@ -256,16 +256,6 @@ jobs:
               -destination "$destination" -derivedDataPath ios-build \
               ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet build
           done
-      - name: Run clipboard and pairing tests on iOS Simulator
-        run: |
-          cargo build --locked --release -p unisync-cli
-          bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$(pwd)/target/release/unisync"
-      - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'pull_request'
-        with:
-          name: unisync-ios-ui-test-results
-          path: ios-test-results.xcresult
-          if-no-files-found: ignore
       - name: Archive the native iOS project and XCFramework
         run: |
           cp apps/ios/test-simulator.sh ios-stage/
@@ -275,6 +265,16 @@ jobs:
         with:
           name: unisync-ios-xcframework
           path: ios-dist/*.zip
+      - name: Run clipboard and pairing tests on iOS Simulator
+        run: |
+          cargo build --locked --release -p unisync-cli
+          UNISYNC_QA_RESULT_PATH="$PWD/ios-test-results.xcresult" bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$(pwd)/target/release/unisync"
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: unisync-ios-ui-test-results
+          path: ios-test-results.xcresult
+          if-no-files-found: ignore
 
   browser-extension:
     name: Package MV3 Browser Extension
