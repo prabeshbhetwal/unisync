@@ -31,9 +31,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.11", features = ["v7"] }
 base64 = "0.22"
 directories = "6.0"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 unisync-platform-windows = { path = "../../../crates/unisync-platform-windows" }
+windows = { version = "0.62", features = ["Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unisync-platform-macos = { path = "../../../crates/unisync-platform-macos" }

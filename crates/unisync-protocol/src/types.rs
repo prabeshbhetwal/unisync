@@ -352,8 +352,37 @@ pub fn validate_relative_path(path: &str) -> Result<(), String> {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(format!("unsafe path segment in: {path}"));
         }
+        #[cfg(windows)]
+        if !valid_windows_file_name(segment) {
+            return Err(format!("This file name cannot be saved on Windows: {segment}"));
+        }
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn valid_windows_file_name(name: &str) -> bool {
+    if name.ends_with([' ', '.'])
+        || name
+            .chars()
+            .any(|c| c.is_ascii_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let device_number = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        && !matches!(device_number, Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+#[cfg(test)]
+#[test]
+fn windows_clipboard_file_names_are_compatible_with_native_file_actions() {
+    assert!(valid_windows_file_name("README (1).md"));
+    assert!(valid_windows_file_name("résumé.md"));
+    assert!(!valid_windows_file_name("document:revision"));
+    assert!(!valid_windows_file_name("AUX.txt"));
+    assert!(!valid_windows_file_name("file. "));
 }
 
 /// CRDT state mutation synced across all devices in the Signed Device Circle.

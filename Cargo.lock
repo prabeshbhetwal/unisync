@@ -6646,6 +6646,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -6659,6 +6660,7 @@ dependencies = [
  "unisync-presence",
  "unisync-protocol",
  "uuid",
+ "windows",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import {
   ArrowDownToLine, Check, ClipboardCopy, CloudDownload, Code2, Copy, ExternalLink,
-  File, Globe, HardDrive, Image, Palette, Pencil, Pin, Plus, ScanText, Sparkles, Tag,
+  File, FolderOpen, Globe, HardDrive, Image, Palette, Pencil, Pin, Plus, ScanText, Sparkles, Tag,
   Trash2, Type, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { api } from "./api";
@@ -16,6 +16,7 @@ export const kinds = {
   Color: { name: "Colors", Icon: Palette, tint: "color" },
   Rich: { name: "Rich Text / HTML", Icon: Sparkles, tint: "html" },
 } satisfies Record<ClipKind, { name: string; Icon: typeof Type; tint: string }>;
+const hasThoroughOcr = /Mac/i.test(navigator.platform);
 
 export function kindOf(item: PasteItemDto): ClipKind {
   if (item.primary_type === "Html" || item.primary_type === "Rtf") return "Rich";
@@ -142,11 +143,57 @@ function RichPreview({ item }: { item: PasteItemDto }) {
   return Array.from(template.content.childNodes).map((child, index) => <Fragment key={index}>{render(child, index)}</Fragment>);
 }
 
-function FileBadge({ cached, fetching }: { cached: boolean; fetching?: boolean }) {
-  return <span className={"pill " + (cached ? "cached" : "lazy")}>
+function FileBadge({ cached }: { cached: boolean }) {
+  return <span className={"pill " + (cached ? "cached" : "lazy")}
+    title={cached ? "The file is available on this device, including offline." : "UniSync will retrieve the file from a connected Circle device when you open, copy or download it."}>
     {cached ? <HardDrive size={12} /> : <CloudDownload size={12} />}
-    {cached ? "Cached" : fetching ? "Fetching…" : "Lazy"}
+    {cached ? "Available offline" : "Available on demand"}
   </span>;
+}
+
+function ImageViewer({ image, onClose }: { image: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [actualSize, setActualSize] = useState(false);
+  const [imageWidth, setImageWidth] = useState(0);
+  const [pixelRatio, setPixelRatio] = useState(() => window.devicePixelRatio || 1);
+  const viewport = useRef<HTMLDivElement>(null);
+
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => {
+    const update = () => setPixelRatio(window.devicePixelRatio || 1);
+    const resolution = window.matchMedia(`(resolution: ${pixelRatio}dppx)`);
+    resolution.addEventListener("change", update);
+    return () => resolution.removeEventListener("change", update);
+  }, [pixelRatio]);
+
+  function toggleSize(next: boolean) {
+    setActualSize(next);
+    viewport.current?.scrollTo(0, 0);
+  }
+
+  function close() {
+    dialog.current?.close();
+    onClose();
+  }
+
+  return <dialog ref={dialog} className="image-viewer" aria-labelledby="image-viewer-title"
+    onCancel={event => { event.preventDefault(); close(); }}>
+    <header className="image-viewer-header">
+      <h2 id="image-viewer-title">Clipboard image</h2>
+      <div className="row">
+        <div className="segments" role="group" aria-label="Image zoom">
+          <button aria-pressed={!actualSize} onClick={() => toggleSize(false)}><ZoomOut size={15} />Fit</button>
+          <button aria-pressed={actualSize} onClick={() => toggleSize(true)}><ZoomIn size={15} />Actual size</button>
+        </div>
+        <button className="icon-button" aria-label="Close image viewer" autoFocus onClick={close}><X size={19} /></button>
+      </div>
+    </header>
+    <div ref={viewport} className={"image-viewport checker" + (actualSize ? " actual-size" : "")}
+      tabIndex={0} aria-label="Image viewing area">
+      <img src={image} alt="Clipboard image at full resolution" onLoad={event => setImageWidth(event.currentTarget.naturalWidth)}
+        style={actualSize && imageWidth ? { width: imageWidth / pixelRatio } : undefined} />
+    </div>
+  </dialog>;
 }
 
 function imageDetails(item: PasteItemDto) {
@@ -311,11 +358,15 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
   const [tagBusy, setTagBusy] = useState(false);
   const [ocr, setOcr] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
+  const [thoroughScan, setThoroughScan] = useState(false);
+  const [ocrError, setOcrError] = useState("");
   const [image, setImage] = useState<string | null>(null);
-  const [zoomed, setZoomed] = useState(false);
+  const [viewer, setViewer] = useState(false);
   const [wrap, setWrap] = useState(false);
   const [fetching, setFetching] = useState(false);
-  const [cached, setCached] = useState(false);
+  const [fileAction, setFileAction] = useState<"open" | "download" | null>(null);
+  const [fileError, setFileError] = useState("");
+  const [downloaded, setDownloaded] = useState<string | null>(null);
   const starter = useRef<string | null>(null);
   const editable = kind === "Text" || kind === "Code" || kind === "Rich" || kind === "Url";
   const values = item.color_info && colorValues(item.color_info);
@@ -328,13 +379,17 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
     }, () => {});
     return () => { current = false; };
   }, [item.blob_cached_locally, item.id, item.primary_type, item.thumbnail_data_url]);
-  const readOcr = async () => {
+  const readOcr = async (thorough = false) => {
+    if (extracting || (!thorough && (ocr !== null || item.ocr_text))) return;
     setExtracting(true);
+    setThoroughScan(thorough);
+    setOcrError("");
     try {
-      setOcr(await api.runOcr(item.id));
+      const result = await api.runOcr(item.id, thorough);
+      setOcr(result || ocr || item.ocr_text || "");
       actions.refresh();
     } catch (error) {
-      actions.notify("Couldn’t extract text", String(error));
+      setOcrError(String(error));
     } finally {
       setExtracting(false);
     }
@@ -377,16 +432,29 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
     }
   }
 
-  async function showActualSize() {
-    if (zoomed) { setZoomed(false); return; }
+  async function showImage() {
     setFetching(true);
     try {
       if (!image) setImage(await api.getImage(item.id));
-      setZoomed(true);
+      setViewer(true);
     } catch (error) {
       actions.notify("Couldn’t load full-size image", String(error));
     } finally {
       setFetching(false);
+    }
+  }
+
+  async function useFile(action: "open" | "download") {
+    setFileAction(action);
+    setFileError("");
+    try {
+      const saved = await api.fileItemAction(item.id, action);
+      if (saved) setDownloaded(saved);
+      actions.refresh();
+    } catch (error) {
+      setFileError((action === "open" ? "Couldn’t open this file. " : "Couldn’t download this file. ") + String(error));
+    } finally {
+      setFileAction(null);
     }
   }
 
@@ -431,30 +499,48 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
             <span className="caption muted">{label}</span><span className="mono">{value}</span><Copy size={14} /></button>)}
         </div> : <div className="detail-text mono">{item.preview_text}</div>)}
         {kind === "Image" && <div className="stack">
-          <div className={"image-detail checker " + (zoomed ? "zoomed" : "")}>
+          <div className="image-detail checker">
             {image || item.thumbnail_data_url ? <img src={image ?? item.thumbnail_data_url ?? undefined} alt="Clipboard image" />
               : <Image size={36} className="muted" aria-label="Preview unavailable" />}
           </div>
           <small>{imageDetails(item)}</small>
           <div className="row wrap-row">
-            <button className="button secondary" disabled={fetching} onClick={() => void showActualSize()}>
-              {zoomed ? <ZoomOut size={15} /> : <ZoomIn size={15} />}{fetching ? "Loading…" : zoomed ? "Fit image" : "Actual size"}
+            <button className="button secondary" disabled={fetching} onClick={() => void showImage()}>
+              <ZoomIn size={15} />{fetching ? "Loading image…" : "View image"}
             </button>
-            <button className="button secondary" disabled={extracting} onClick={() => void readOcr()}>
-              <ScanText size={15} />{extracting ? "Extracting…" : "Extract text"}
-            </button>
+            {!item.ocr_text && ocr === null && <button className="button secondary" disabled={extracting} onClick={() => void readOcr()}>
+              <ScanText size={15} />{extracting ? "Extracting…" : ocrError ? "Try again" : "Extract text"}
+            </button>}
           </div>
+          {extracting && <small role="status">{thoroughScan ? "Reading with automatic language detection…" : item.blob_cached_locally ? "Reading text on this device…" : "Retrieving the image and reading text…"}</small>}
+          {ocrError && <small role="alert">Couldn’t extract text. {ocrError}</small>}
           {(ocr !== null || item.ocr_text) && <div className="stack"><div className="detail-text">{(ocr ?? item.ocr_text) || "No text found in this image."}</div>
-            {(ocr ?? item.ocr_text) && <button className="button ghost" onClick={() => copyValue((ocr ?? item.ocr_text)!, actions.notify, "Extracted text copied")}><Copy size={14} />Copy extracted text</button>}</div>}
+            <div className="row wrap-row">
+              {(ocr ?? item.ocr_text) && <button className="button ghost" onClick={() => copyValue((ocr ?? item.ocr_text)!, actions.notify, "Extracted text copied")}><Copy size={14} />Copy extracted text</button>}
+              {hasThoroughOcr && <button className="button ghost" disabled={extracting} onClick={() => void readOcr(true)}>Scan with language detection</button>}
+            </div></div>}
+          {viewer && image && <ImageViewer image={image} onClose={() => setViewer(false)} />}
         </div>}
         {kind === "File" && <div className="stack">
-          <div className="row wrap-row"><FileBadge cached={cached || item.blob_cached_locally} fetching={fetching} /><small>{formatSize(item.total_size_bytes)}</small></div>
-          {!cached && !item.blob_cached_locally && <button className="button secondary" disabled={fetching} onClick={() => {
-            setFetching(true);
-            void api.fetchItem(item.id).then(() => { setCached(true); actions.refresh(); }, error => actions.notify("Couldn’t fetch file", String(error)))
-              .finally(() => setFetching(false));
-          }}><CloudDownload size={15} />{fetching ? "Fetching…" : "Lazy — Click to Fetch"}</button>}
-          {item.file_entries.length > 0 && <details open><summary>File manifest</summary><ul className="manifest">
+          <div className="row wrap-row"><FileBadge cached={item.blob_cached_locally} /><small>{formatSize(item.total_size_bytes)}</small></div>
+          <small>{item.blob_cached_locally
+            ? "You can open or save this file while offline."
+            : "Opening or downloading retrieves the file from a connected Circle device."}</small>
+          <div className="row wrap-row">
+            <button className="button secondary" disabled={fileAction !== null} onClick={() => void useFile("open")}>
+              <FolderOpen size={15} />Open
+            </button>
+            <button className="button secondary" disabled={fileAction !== null} onClick={() => void useFile("download")}>
+              <ArrowDownToLine size={15} />Download
+            </button>
+          </div>
+          {fileAction && <small role="status">{fileAction === "open" ? "Opening…" : "Saving to your download folder…"}</small>}
+          {fileError && <small role="alert">{fileError}</small>}
+          {downloaded && <div className="row wrap-row" role="status"><small>Saved to your download folder.</small>
+            <button className="button ghost" onClick={() => void api.revealPath(downloaded).catch(error => actions.notify("Couldn’t show the file", String(error)))}>
+              Show in folder
+            </button></div>}
+          {item.file_entries.length > 0 && <details open><summary>Contents</summary><ul className="manifest">
             {item.file_entries.map((entry, index) => <li key={entry.relative_path + index}>
               <span>{entry.relative_path}</span><small>{entry.is_dir ? "Folder" : formatSize(entry.size_bytes)}</small>
             </li>)}</ul></details>}
@@ -478,9 +564,11 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
       </div>
     </div>
     <footer className="inspector-actions">
-      <button className="button primary" onClick={() => actions.copy(item)}><Copy size={15} />Copy</button>
-      <button className="button secondary" onClick={() => actions.copy(item, true)}>Copy plain</button>
-      {nativeClipboard && <button className="button secondary" onClick={() => actions.copy(item, false, true)}>Auto-paste</button>}
+      {(kind !== "File" || nativeClipboard) && <button className="button primary" onClick={() => actions.copy(item)}>
+        <Copy size={15} />{kind === "File" ? "Copy file" : kind === "Image" ? "Copy image" : "Copy"}
+      </button>}
+      {(kind === "Rich" || kind === "Code" || kind === "Url") && <button className="button secondary" onClick={() => actions.copy(item, true)}>Copy plain</button>}
+      {nativeClipboard && kind !== "File" && <button className="button secondary" onClick={() => actions.copy(item, false, true)}>Auto-paste</button>}
       <button className="icon-button" onClick={() => actions.pin(item)} title={item.is_pinned ? "Unpin" : "Pin"} aria-label={item.is_pinned ? "Unpin" : "Pin"}><Pin size={16} /></button>
       <button className="icon-button danger-text" onClick={() => actions.remove([item])} title="Remove" aria-label="Remove"><Trash2 size={16} /></button>
     </footer>

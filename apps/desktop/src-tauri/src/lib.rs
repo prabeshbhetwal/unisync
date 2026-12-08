@@ -29,6 +29,7 @@ use unisync_protocol::{
 use uuid::Uuid;
 
 mod manual_capture;
+mod file_actions;
 
 #[cfg(windows)]
 use unisync_platform_windows::{
@@ -39,7 +40,8 @@ use unisync_platform_windows::{
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
     check_native_sparkle_updates, is_native_sparkle_available,
-    recognize_text_from_image_bytes as mac_vision_ocr, set_autostart as mac_set_autostart,
+    recognize_text_from_image_bytes as mac_vision_ocr, recognize_text_thoroughly,
+    set_autostart as mac_set_autostart,
     simulate_paste_cmd_v, start_native_sparkle, write_record_to_pasteboard as mac_write_record,
     write_text_with_origin as mac_write_text_plain, MacosClipboardService,
 };
@@ -617,7 +619,12 @@ impl AppState {
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(|s| s.to_string());
 
-        let blob_ref = rec.representations.iter().find_map(|r| r.blob_ref.as_ref());
+        let blob_ref = rec
+            .representations
+            .iter()
+            .filter(|rep| rep.rep_type == rec.primary_type)
+            .find_map(|rep| rep.blob_ref.as_ref())
+            .or_else(|| rec.representations.iter().find_map(|rep| rep.blob_ref.as_ref()));
         let rich_source = html_content.clone().or_else(|| {
             rec.representations
                 .iter()
@@ -785,11 +792,17 @@ fn open_in_os(path: &Path, reveal_parent: bool) -> Result<(), String> {
                 .spawn()
                 .map_err(|e| e.to_string())?;
         } else {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", ""])
-                .arg(path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+            let target: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let result = unsafe {
+                ShellExecuteW(None, w!("open"), PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL)
+            };
+            if result.0 as isize <= 32 {
+                return Err(format!("Windows couldn’t open this item (ShellExecute error {})", result.0 as isize));
+            }
         }
         Ok(())
     }
@@ -1183,14 +1196,21 @@ async fn get_image(
 }
 
 #[tauri::command]
-async fn fetch_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<bool, String> {
+async fn file_item_action(
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    action: file_actions::FileAction,
+) -> Result<Option<String>, String> {
     let record = state.record(&item_id)?;
-    state
+    let paths = state
         .engine
         .stage_file_bundle(&record, &state.data_dir.join("staging"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(true)
+    let download_dir = state.effective_download_dir();
+    tokio::task::spawn_blocking(move || file_actions::apply(action, &paths, &download_dir))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1406,14 +1426,17 @@ async fn edit_text(
 
 #[tauri::command]
 #[cfg(any(windows, target_os = "macos"))]
-async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<String, String> {
-    let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
-    let rec = state
-        .engine
-        .storage()
-        .get_item(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "item not found".to_string())?;
+async fn run_ocr(
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    thorough: Option<bool>,
+) -> Result<String, String> {
+    let rec = state.record(&item_id)?;
+    let id = rec.id;
+    let thorough = thorough.unwrap_or_default();
+    if let Some(text) = rec.ocr_text.as_ref().filter(|_| !thorough) {
+        return Ok(text.clone());
+    }
     let bref = rec
         .representations
         .iter()
@@ -1437,7 +1460,13 @@ async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<Str
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
-    let text = tokio::task::spawn_blocking(move || mac_vision_ocr(&bytes))
+    let text = tokio::task::spawn_blocking(move || {
+        if thorough {
+            recognize_text_thoroughly(&bytes)
+        } else {
+            mac_vision_ocr(&bytes)
+        }
+    })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -2606,7 +2635,7 @@ pub fn run() {
             search_items,
             get_item,
             get_image,
-            fetch_item,
+            file_item_action,
             open_link,
             paste_item,
             copy_value,

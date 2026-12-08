@@ -75,7 +75,7 @@ pub use clipboard::{
 #[cfg(target_os = "macos")]
 pub use keychain::KeychainSecretVault;
 #[cfg(target_os = "macos")]
-pub use ocr::{recognize_text_from_image_bytes, render_text_png};
+pub use ocr::{recognize_text_from_image_bytes, recognize_text_thoroughly, render_text_png};
 #[cfg(target_os = "macos")]
 pub use updater::{
     check_native_sparkle_updates, is_native_sparkle_available, start_native_sparkle,

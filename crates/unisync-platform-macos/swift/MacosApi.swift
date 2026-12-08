@@ -849,6 +849,7 @@ public func unisync_macos_keychain_delete(
 public func unisync_macos_vision_ocr(
     _ imagePtr: UnsafePointer<UInt8>?,
     _ imageLen: Int,
+    _ thorough: Bool,
     _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
@@ -874,9 +875,9 @@ public func unisync_macos_vision_ocr(
             }
         }
     }
-    request.recognitionLevel = .accurate
-    request.usesLanguageCorrection = true
-    if #available(macOS 13.0, *) {
+    request.recognitionLevel = thorough ? .accurate : .fast
+    request.usesLanguageCorrection = thorough
+    if thorough, #available(macOS 13.0, *) {
         request.automaticallyDetectsLanguage = true
     }
 

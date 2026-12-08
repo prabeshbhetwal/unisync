@@ -85,6 +85,7 @@ extern "C" {
     pub fn unisync_macos_vision_ocr(
         image_ptr: *const u8,
         image_len: usize,
+        thorough: bool,
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;

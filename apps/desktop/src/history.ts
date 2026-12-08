@@ -34,6 +34,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   const [pinned, setPinned] = useState(false);
   const [limit, setLimit] = useState(pageSize);
   const [records, setRecords] = useState<PasteItemDto[]>([]);
+  const [loadedScope, setLoadedScope] = useState("");
   const [summary, setSummary] = useState<HistorySummary>();
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -45,6 +46,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   const [pasting, setPasting] = useState(false);
   const committing = useRef(new Set<Pending>());
   const anchor = useRef<string | null>(null);
+  const scope = JSON.stringify([query, kind, tag, pinned]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -62,15 +64,25 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
           batch.push(...page);
           if (page.length < size) break;
         }
-        if (!disposed) { setRecords(batch.slice(0, limit)); setHasMore(batch.length > limit); }
+        if (!disposed) {
+          setRecords(batch.slice(0, limit));
+          setHasMore(batch.length > limit);
+        }
       } catch (error) {
-        if (!disposed) setListError(String(error));
+        if (!disposed) {
+          setRecords([]);
+          setHasMore(false);
+          setListError(String(error));
+        }
       } finally {
-        if (!disposed) setLoading(false);
+        if (!disposed) {
+          setLoadedScope(scope);
+          setLoading(false);
+        }
       }
     }, query ? 120 : 0);
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [enabled, version, query, kind, tag, pinned, limit]);
+  }, [enabled, version, query, kind, tag, pinned, limit, scope]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -107,7 +119,8 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   }, [pending, now, enabled, notify, refresh]);
 
   const hidden = useMemo(() => new Set(pending.flatMap(batch => batch.ids)), [pending]);
-  const items = useMemo(() => records.filter(clip => !hidden.has(clip.id)), [records, hidden]);
+  const currentScope = loadedScope === scope;
+  const items = useMemo(() => currentScope ? records.filter(clip => !hidden.has(clip.id)) : [], [records, hidden, currentScope]);
   const activeItem = items.find(item => item.id === active) ?? items[0];
   const multi = selectedIds.filter(id => items.some(item => item.id === id));
   const recentRemoval = [...pending].reverse().find(batch => batch.expires > now);
@@ -223,7 +236,8 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     remove: queueRemove, notify, refresh,
   };
 
-  return { query, kind, tag, pinned, filters, items, summary, hasMore, loading, listError,
+  return { query, kind, tag, pinned, filters, items, summary,
+    hasMore: currentScope && hasMore, loading: !currentScope || loading, listError: currentScope ? listError : "",
     loadMore: () => setLimit(current => current + pageSize), activeItem, multi, select, toggle,
     clearSelection: () => { setSelectedIds([]); setActive(null); anchor.current = null; },
     now, recentRemoval, undo, clearUnpinned, pasteOrder, pasting, actions, setActive };

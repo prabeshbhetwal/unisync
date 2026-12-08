@@ -46,11 +46,31 @@ function sectionFor(item: PasteItemDto, now: number) {
   return item.created_ms >= yesterday.getTime() ? "Yesterday" : "Earlier";
 }
 
+function EncryptionDetails({ detail, onClose }: { detail: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  function close() {
+    dialog.current?.close();
+    onClose();
+  }
+  return <dialog ref={dialog} className="confirm-dialog encryption-dialog"
+    aria-labelledby="encryption-title" onCancel={event => { event.preventDefault(); close(); }}>
+    <div className="row encryption-title">
+      <ShieldCheck size={22} /><h2 id="encryption-title">End-to-end encryption</h2>
+    </div>
+    <p>Your clips and file transfers are encrypted before they leave your device. Only paired devices in your Device Circle can read them.</p>
+    <p>If UniSync uses a relay, it carries encrypted data and can’t read your clips or files.</p>
+    <div className="encryption-status"><span className="status-dot" />{detail}</div>
+    <div className="row end"><button className="button secondary" autoFocus onClick={close}>Done</button></div>
+  </dialog>;
+}
+
 export default function App() {
   const [status, setStatus] = useState<StatusDto>();
   const [nearby, setNearby] = useState<DiscoveredPeerDto[]>([]);
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
   const [droppedPaths, setDroppedPaths] = useState<string[]>([]);
+  const [nativeDragActive, setNativeDragActive] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -64,6 +84,7 @@ export default function App() {
   const [startAction, setStartAction] = useState<"edit" | "ocr" | null>(null);
   const [pairOnOpen, setPairOnOpen] = useState(false);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
+  const [showEncryption, setShowEncryption] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [syncUntil, setSyncUntil] = useState(0);
   const [captureBusy, setCaptureBusy] = useState(false);
@@ -225,14 +246,19 @@ export default function App() {
 
   // Native OS file/folder drag-and-drop IN
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void getCurrentWebview()
       .onDragDropEvent(event => {
+        if (event.payload.type === "enter") {
+          setNativeDragActive(viewRef.current === "send" && event.payload.paths.length > 0);
+        } else if (event.payload.type === "leave" || event.payload.type === "drop") {
+          setNativeDragActive(false);
+        }
         if (event.payload.type === "drop" && event.payload.paths.length > 0) {
           const paths = event.payload.paths;
           if (viewRef.current === "send") {
-            setDroppedPaths(paths);
-            notify("Queued " + paths.length + " item(s) to send");
+            setDroppedPaths(previous => [...previous, ...paths]);
           } else {
             void api.captureDroppedFiles(paths).then(
               count => {
@@ -244,9 +270,9 @@ export default function App() {
           }
         }
       })
-      .then(fn => { unlisten = fn; })
+      .then(fn => { if (disposed) fn(); else unlisten = fn; })
       .catch(() => {});
-    return () => { unlisten?.(); };
+    return () => { disposed = true; unlisten?.(); };
   }, [notify, refresh]);
 
   useEffect(() => {
@@ -435,9 +461,11 @@ export default function App() {
   const encrypted = encryption(status, syncUntil > 0);
   const onlinePeers = status.peers.filter(peer => !peer.is_self && peer.connected).length;
   const peerCount = status.peers.filter(peer => !peer.is_self).length;
+  const historyTitle = history.pinned ? "Pinned" : history.kind ? kinds[history.kind].name : "Clipboard history";
+  const hasHistoryFilter = Boolean(history.query || history.tag);
   const nav = [
-    { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned, click: () => { showView("history"); history.filters({ pinned: false, kind: null, tag: "" }); } },
-    { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, tag: "" }); } },
+    { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.kind, click: () => { showView("history"); history.filters({ pinned: false, kind: null, tag: "", query: "" }); } },
+    { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, tag: "", query: "" }); } },
     { label: "Send Files", Icon: Send, count: activeTransfers > 0 ? activeTransfers : undefined, active: view === "send", click: () => showView("send") },
     { label: "Circle", Icon: UsersRound, count: peerCount, active: view === "circle", click: () => showView("circle") },
     { label: "Settings", Icon: Settings2, active: view === "settings", click: () => showView("settings") },
@@ -447,11 +475,13 @@ export default function App() {
   return <div className={"app-shell surface-standard" + (collapsed ? " rail-collapsed" : "")}>
     <header className="app-header">
       <div className="brand-lockup"><Brand /><strong>UniSync</strong></div>
-      <button className={"encryption-chip " + encrypted.style} title={encrypted.detail} onClick={() => showView("circle")} aria-live="polite">
+      <button className={"encryption-chip " + encrypted.style} title={encrypted.detail} onClick={() => setShowEncryption(true)} aria-haspopup="dialog" aria-live="polite">
         <encrypted.Icon size={14} /><span>{encrypted.label}</span>
       </button>
       {view === "history" && <div className="search">
-        <Search size={16} /><input ref={search} value={history.query} placeholder="Search clipboard…" aria-label="Search clipboard"
+        <Search size={16} /><input ref={search} value={history.query}
+          placeholder={history.pinned ? "Search pinned clips…" : history.kind ? "Search " + historyTitle.toLowerCase() + "…" : "Search clipboard…"}
+          aria-label={"Search " + (history.pinned ? "pinned clips" : history.kind ? historyTitle.toLowerCase() : "clipboard")}
           onChange={event => history.filters({ query: event.target.value })} />
         {history.query ? <button className="icon-button" title="Clear search" aria-label="Clear search" onClick={() => { history.filters({ query: "" }); search.current?.focus(); }}><X size={14} /></button> : <kbd>{hotkey}</kbd>}
       </div>}
@@ -483,9 +513,9 @@ export default function App() {
           </button>)}</div>
         <div className="rail-heading"><span>Content types</span></div>
         <div className="nav-group">{categories.map(([key, { name, Icon, tint }]) =>
-          <button className="nav-item" key={key} title={name} aria-pressed={view === "history" && key === history.kind} onClick={() => {
+          <button className="nav-item" key={key} title={name} aria-current={view === "history" && !history.pinned && key === history.kind ? "page" : undefined} onClick={() => {
             showView("history");
-            history.filters({ kind: key === history.kind ? null : key, tag: "" });
+            history.filters({ kind: key, pinned: false, tag: "", query: "" });
           }}><Icon size={16} className={"type-" + tint} /><span>{name}</span><small>{history.summary?.counts[key] ?? 0}</small></button>)}</div>
         {!!history.summary?.tags.length && <div className="rail-tags">
           <div className="rail-heading"><span>Quick tags</span></div>
@@ -502,7 +532,7 @@ export default function App() {
       {view === "history" && <main className="history-workspace">
         <section className="history-feed" aria-label="Clipboard history">
           <div className="feed-heading">
-            <div className="feed-title"><h1>{history.pinned ? "Pinned" : "Clipboard history"}</h1>
+            <div className="feed-title"><h1>{historyTitle}</h1>
               <span className="caption muted">{history.items.length}{history.hasMore ? "+" : ""} clips</span></div>
             <div className="row">
               {undo && <button className="button ghost removal-chip" onClick={history.undo} title="Undo removal"><Clock3 size={14} />Recently removed · {countdown}</button>}
@@ -510,22 +540,22 @@ export default function App() {
                 onClick={() => setInspector(value => !value)}><PanelRight size={17} /></button>}
             </div>
           </div>
-          {(history.kind || history.tag || !status.capture_enabled) && <div className="feed-filters">
-            {history.kind && <button className="filter" aria-pressed="true" onClick={() => history.filters({ kind: null })}>{kinds[history.kind].name}<X size={12} /></button>}
+          {(history.tag || !status.capture_enabled) && <div className="feed-filters">
             {history.tag && <button className="filter" aria-pressed="true" onClick={() => history.filters({ tag: "" })}>{history.tag}<X size={12} /></button>}
             {!status.capture_enabled && <span className="pill paused"><Pause size={12} />Paused</span>}
           </div>}
           <div className="history-scroll" aria-busy={history.loading}>
             {history.listError && <div className="empty"><p>Couldn’t load clips.</p><small>{history.listError}</small><button className="button secondary" onClick={refresh}>Try again</button></div>}
             {!history.items.length && !history.listError && <div className="empty">
-              <ClipboardList size={42} /><h2>{history.loading ? "Loading clips…" : history.query || history.kind || history.tag ? "No matching clips" : history.pinned ? "No pinned clips" : "Your history is empty"}</h2>
-              {!history.loading && <p>{history.query || history.kind || history.tag ? "Try a different search or filter." : history.pinned ? "Pin a clip to keep it within reach." : "Copy something and it’ll appear here, encrypted."}</p>}
+              <ClipboardList size={42} /><h2>{history.loading ? "Loading clips…" : hasHistoryFilter ? "No matching clips" : history.pinned ? "No pinned clips" : history.kind ? "No clips of this type yet" : "Your history is empty"}</h2>
+              {!history.loading && <p>{hasHistoryFilter ? "Try a different search or tag." : history.pinned ? "Pin a clip to keep it within reach." : "Copy something and it’ll appear here."}</p>}
             </div>}
             {history.items.map((item, index) => {
               const section = sectionFor(item, history.now);
               const previous = history.items[index - 1];
               return <div className="clip-row" key={item.id}>
-                {(!previous || sectionFor(previous, history.now) !== section) && <h2 className="feed-section">{section}</h2>}
+                {!history.pinned && (!previous || sectionFor(previous, history.now) !== section) &&
+                  <h2 className="feed-section">{section}</h2>}
                 <ClipCard item={item} selfId={status.device_id} active={activeItem?.id === item.id} now={history.now}
                   sequence={history.multi.indexOf(item.id) + 1} fresh={Boolean(syncUntil && item.origin_device_id !== status.device_id && history.now - item.created_ms < 2000)}
                   dragItems={history.multi.includes(item.id) ? history.multi.map(id => history.items.find(clip => clip.id === id)!) : []}
@@ -553,6 +583,7 @@ export default function App() {
           actions={history.actions} nativeClipboard={status.native_clipboard} />}
       </main>}
       {view === "send" && <SendFilesPage status={status} transfers={transfers} droppedPaths={droppedPaths}
+        {...{ nativeDragActive }}
         clearDroppedPaths={() => setDroppedPaths([])} run={run} notify={notify} />}
       {view === "circle" && <CircleHub status={status} nearby={nearby} run={run} notify={notify} pairOnOpen={pairOnOpen} />}
       {view === "settings" && <Settings status={status} appearance={appearance} changeAppearance={changeAppearance}
@@ -562,6 +593,7 @@ export default function App() {
     </div>
     {toastStack}
     {pairingDialog}
+    {showEncryption && <EncryptionDetails detail={encrypted.detail} onClose={() => setShowEncryption(false)} />}
     {confirm && <Modal {...confirm} cancel={() => setConfirm(null)} confirm={() => { setConfirm(null); confirm.confirm(); }} />}
   </div>;
 }
