@@ -1033,6 +1033,34 @@ mod android_jni {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRestoreMigration(
+        mut env: JNIEnv,
+        _class: JClass,
+        fd: jint,
+        data_dir: JString,
+        passphrase: JString,
+    ) -> jstring {
+        use std::os::fd::FromRawFd;
+        if fd < 0 {
+            return ret_str(&env, super::err_str("Cannot read the migration archive"));
+        }
+        // Android's ParcelFileDescriptor gives ownership to Rust via detachFd().
+        let archive = unsafe { std::fs::File::from_raw_fd(fd) };
+        let path = std::path::PathBuf::from(get_str(&mut env, data_dir));
+        let passphrase = zeroize::Zeroizing::new(get_str(&mut env, passphrase));
+        let engine = super::slot().lock().expect("runtime slot");
+        if engine.is_some() {
+            return ret_str(&env, super::err_str("Restore requires a fresh UniSync installation"));
+        }
+        let result = unisync_core::android_migration::restore_android_profile(archive, &passphrase, &path);
+        let response = match result {
+            Ok(_) => super::ok_str(serde_json::json!({})),
+            Err(error) => super::err_str(error.to_string()),
+        };
+        ret_str(&env, response)
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeStart(
         mut env: JNIEnv,
         _class: JClass,

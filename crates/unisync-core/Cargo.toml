@@ -11,6 +11,7 @@ default = ["sqlcipher", "iroh-transport"]
 sqlcipher = ["rusqlite/in_gecko", "dep:unisync-sqlcipher"]
 plain-sqlite = ["rusqlite/bundled"]
 iroh-transport = ["dep:iroh"]
+android-migration = ["dep:age", "dep:tar"]
 
 [dependencies]
 unisync-protocol.workspace = true
@@ -51,6 +52,8 @@ reqwest.workspace = true
 rusqlite = { version = "0.43", default-features = false, features = ["modern_sqlite", "functions", "vtab"] }
 tracing.workspace = true
 tempfile.workspace = true
+age = { version = "0.11", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

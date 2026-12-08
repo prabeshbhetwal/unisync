@@ -170,13 +170,36 @@ jobs:
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build -p unisync-ffi --release
       - name: Assemble Android APK
         working-directory: apps/android
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          UNISYNC_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          UNISYNC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          UNISYNC_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
         run: |
-          chmod +x gradlew && ./gradlew assembleDebug
+          chmod +x gradlew
           mkdir -p out-apk
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            cp app/build/outputs/apk/debug/app-debug.apk "out-apk/UniSync-${TAG_VER}-android.apk"
+            : "${ANDROID_RELEASE_KEYSTORE_BASE64:?Configure a persistent Android release keystore before tagging}"
+            : "${UNISYNC_ANDROID_STORE_PASSWORD:?Missing Android release store password}"
+            : "${UNISYNC_ANDROID_KEY_ALIAS:?Missing Android release key alias}"
+            : "${UNISYNC_ANDROID_KEY_PASSWORD:?Missing Android release key password}"
+            umask 077
+            export UNISYNC_ANDROID_KEYSTORE
+            UNISYNC_ANDROID_KEYSTORE="$(mktemp "${RUNNER_TEMP}/unisync-android.XXXXXXXX")"
+            trap 'rm -f -- "$UNISYNC_ANDROID_KEYSTORE"' EXIT
+            printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$UNISYNC_ANDROID_KEYSTORE"
+            unset ANDROID_RELEASE_KEYSTORE_BASE64
+            ./gradlew --no-daemon assembleRelease
+            APK=app/build/outputs/apk/release/app-release.apk
+            CERTIFICATES="$("$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --print-certs "$APK")"
+            if grep -qi 'CN=Android Debug' <<< "$CERTIFICATES"; then
+              echo "A debug signing certificate cannot be used for an Android release" >&2
+              exit 1
+            fi
+            cp "$APK" "out-apk/UniSync-${TAG_VER}-android.apk"
           else
+            ./gradlew assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk "out-apk/UniSync-android.apk"
           fi
       - uses: actions/upload-artifact@v4

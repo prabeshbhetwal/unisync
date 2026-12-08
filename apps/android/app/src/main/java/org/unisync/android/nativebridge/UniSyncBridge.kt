@@ -133,6 +133,13 @@ object UniSyncBridge {
     ): String
 
     private external fun nativeStop(): String
+    private external fun nativeRestoreMigration(fd: Int, dataDir: String, passphrase: String): String
+
+    fun restoreMigration(archive: android.os.ParcelFileDescriptor, dataDir: String, passphrase: String): JSONObject {
+        ensureLoaded()
+        // The native restore owns and closes the detached descriptor.
+        return JSONObject(nativeRestoreMigration(archive.detachFd(), dataDir, passphrase))
+    }
     private external fun nativeGetStatus(): String
     private external fun nativeRefreshConnectivity(): String
     private external fun nativeSearchItems(query: String, pinnedOnly: Boolean, limit: Int): String
