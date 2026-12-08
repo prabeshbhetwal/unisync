@@ -43,11 +43,13 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Clipboard"].waitForExistence(timeout: 5))
 
         app.tabBars.buttons["Circle"].tap()
-        XCTAssertTrue(app.staticTexts["Nearby on this network"].firstMatch.waitForExistence(timeout: 5))
+        let nearby = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Nearby on this network"))
+        XCTAssertTrue(nearby.firstMatch.waitForExistence(timeout: 5))
         app.tabBars.buttons["Send"].tap()
         XCTAssertTrue(app.buttons["send.chooseFiles"].firstMatch.waitForExistence(timeout: 5))
         app.tabBars.buttons["Settings"].tap()
-        XCTAssertTrue(app.staticTexts["Appearance"].firstMatch.waitForExistence(timeout: 5))
+        let appearance = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Appearance"))
+        XCTAssertTrue(appearance.firstMatch.waitForExistence(timeout: 5))
     }
 
     @MainActor
