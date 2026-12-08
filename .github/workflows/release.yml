@@ -32,6 +32,38 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
       - name: Run workspace unit & E2E tests
         run: cargo test --workspace --exclude unisync-desktop
+      - name: Test native Linux clipboard formats on X11 and Wayland
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb xauth sway wl-clipboard xclip
+          env -u WAYLAND_DISPLAY xvfb-run -a cargo test --locked -p unisync-platform-linux --test linux_native -- --ignored --test-threads=1
+
+          runtime_dir=$(mktemp -d)
+          chmod 700 "$runtime_dir"
+          touch "$runtime_dir/sway.conf"
+          env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$runtime_dir" \
+            WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+            sway -c "$runtime_dir/sway.conf" > "$runtime_dir/sway.log" 2>&1 &
+          sway_pid=$!
+          trap 'kill "$sway_pid" 2>/dev/null || true' EXIT
+
+          wayland_socket=
+          for attempt in {1..50}; do
+            for socket in "$runtime_dir"/wayland-*; do
+              if [ -S "$socket" ]; then
+                wayland_socket=${socket##*/}
+                break
+              fi
+            done
+            if [ -n "$wayland_socket" ]; then break; fi
+            sleep 0.2
+          done
+          if [ -z "$wayland_socket" ]; then
+            cat "$runtime_dir/sway.log" >&2
+            exit 1
+          fi
+          env -u DISPLAY XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_socket" \
+            cargo test --locked -p unisync-platform-linux --test linux_native -- --ignored --test-threads=1
 
   desktop-release:
     name: Build Signed Tauri Desktop + Sparkle (${{ matrix.platform }})
