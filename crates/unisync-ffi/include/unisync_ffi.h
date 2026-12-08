@@ -1,0 +1,64 @@
+#ifndef UNISYNC_FFI_H
+#define UNISYNC_FFI_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Returned JSON strings belong to the caller. Release them with unisync_ffi_free_string.
+char *unisync_ffi_start_engine(const char *data_dir, const char *device_name);
+char *unisync_ffi_start_ios(const char *data_dir, const char *device_name, uint16_t port);
+
+enum {
+    UNISYNC_IOS_EVENT_CHANGED = 0,
+    UNISYNC_IOS_EVENT_REMOTE_PASTE = 1,
+    UNISYNC_IOS_EVENT_PAIRING_COMPLETED = 2
+};
+// Called on an engine thread. item_id is borrowed for the duration of the call.
+// Copy it before returning, and do not call the bridge back on that thread.
+typedef void (*unisync_ios_event_callback)(uint8_t kind, const char *item_id);
+char *unisync_ffi_start_ios_with_events(const char *data_dir, const char *device_name,
+                                       uint16_t port, unisync_ios_event_callback callback);
+char *unisync_ffi_stop_engine(void);
+char *unisync_ffi_get_status(void);
+char *unisync_ffi_refresh_connectivity(void);
+char *unisync_ffi_search_items(const char *query, bool pinned_only, uint32_t limit);
+char *unisync_ffi_search(const char *query, bool pinned_only, uint32_t limit);
+
+char *unisync_ffi_capture_text(const char *text, const char *html, const char *source_app);
+// input_json has text, optional html and base64 rtf, and advertised formats.
+char *unisync_ffi_capture_ios_text(const char *input_json);
+// input_json has mime_type, optional base64 thumbnail, and advertised formats.
+char *unisync_ffi_capture_ios_image(const uint8_t *bytes, size_t size, const char *input_json);
+// input_json has paths and advertised formats.
+char *unisync_ffi_capture_ios_files(const char *input_json);
+char *unisync_ffi_cleanup_ios_clipboard_imports(void);
+char *unisync_ffi_item_text(const char *item_id);
+// out_path is a staging directory for file records and a destination file for images.
+char *unisync_ffi_materialize_item(const char *item_id, const char *out_path);
+char *unisync_ffi_set_pinned(const char *item_id, bool pinned);
+
+char *unisync_ffi_offer_ios_pin(void);
+void unisync_ffi_cancel_ios_pin(void);
+char *unisync_ffi_join_ios_pin(const char *address, const char *pin);
+char *unisync_ffi_pair_with_qr(const char *uri);
+char *unisync_ffi_request_nearby_pairing(const char *device_id);
+char *unisync_ffi_respond_to_nearby_pairing(const char *request_id, bool approve);
+
+char *unisync_ffi_send_files(const char *peer_id, const char *paths_json, const char *note);
+char *unisync_ffi_list_transfers(void);
+char *unisync_ffi_accept_transfer(const char *transfer_id, const char *save_dir);
+char *unisync_ffi_decline_transfer(const char *transfer_id, const char *reason);
+char *unisync_ffi_cancel_transfer(const char *transfer_id, const char *reason);
+char *unisync_ffi_configure_transfers(bool auto_accept, const char *download_dir);
+char *unisync_ffi_check_for_updates(const char *feed_url);
+void unisync_ffi_free_string(char *ptr);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

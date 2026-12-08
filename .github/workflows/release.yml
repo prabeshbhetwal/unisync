@@ -236,27 +236,7 @@ jobs:
       - name: Prepare the native iOS project and XCFramework
         run: |
           mkdir -p ios-stage/headers ios-dist
-          cat > ios-stage/headers/unisync_ffi.h <<'EOF'
-          #ifndef UNISYNC_FFI_H
-          #define UNISYNC_FFI_H
-          #include <stdbool.h>
-          #include <stdint.h>
-          char *unisync_ffi_start_engine(const char *data_dir, const char *device_name, uint16_t port);
-          char *unisync_ffi_stop_engine(void);
-          char *unisync_ffi_get_status(void);
-          char *unisync_ffi_search_items(const char *query, bool pinned_only, uint32_t limit);
-          char *unisync_ffi_capture_text(const char *text, const char *html, const char *source_app);
-          char *unisync_ffi_pair_with_qr(const char *uri);
-          char *unisync_ffi_send_files(const char *peer_id, const char *paths_json, const char *note);
-          char *unisync_ffi_list_transfers(void);
-          char *unisync_ffi_accept_transfer(const char *transfer_id, const char *save_dir);
-          char *unisync_ffi_decline_transfer(const char *transfer_id, const char *reason);
-          char *unisync_ffi_cancel_transfer(const char *transfer_id, const char *reason);
-          char *unisync_ffi_configure_transfers(bool auto_accept, const char *download_dir);
-          char *unisync_ffi_check_for_updates(const char *feed_url);
-          void unisync_ffi_free_string(char *ptr);
-          #endif
-          EOF
+          cp crates/unisync-ffi/include/unisync_ffi.h ios-stage/headers/
           cat > ios-stage/headers/module.modulemap <<'EOF'
           module UniSyncFFI {
             header "unisync_ffi.h"
