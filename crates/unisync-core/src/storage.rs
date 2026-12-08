@@ -4,6 +4,7 @@ pub(crate) mod transfers;
 use crate::clock::now_unix_ms;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
@@ -656,6 +657,23 @@ impl Storage {
             })?
             .collect::<Result<_, _>>()?;
         Ok(paths)
+    }
+
+    /// Inspect all persisted local file references, including hidden and deleted items.
+    /// The callback runs under the storage lock and must not call back into storage.
+    pub fn with_local_source_paths<T>(
+        &self,
+        inspect: impl FnOnce(&HashSet<PathBuf>) -> T,
+    ) -> Result<T, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT path FROM component_sources
+             UNION SELECT local_ref_path FROM paste_representations WHERE local_ref_path IS NOT NULL",
+        )?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        Ok(inspect(&paths))
     }
 
     pub fn remember_components(

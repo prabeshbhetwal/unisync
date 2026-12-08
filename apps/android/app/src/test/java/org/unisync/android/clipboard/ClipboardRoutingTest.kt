@@ -7,8 +7,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ProviderInfo
+import android.content.res.AssetFileDescriptor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
 import android.provider.OpenableColumns
@@ -29,6 +31,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import org.unisync.android.nativebridge.PasteItem
 import java.io.File
+import java.util.Base64
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -95,8 +98,7 @@ class ClipboardRoutingTest {
         val inputs = bytes.mapIndexed { index, value ->
             File(context.cacheDir, "source-$index").apply { writeBytes(value) }
         }
-        val provider = object : ContentProvider() {
-            override fun onCreate() = true
+        val provider = object : FixtureProvider() {
             override fun getType(uri: Uri) = "text/markdown"
             override fun query(
                 uri: Uri, projection: Array<out String>?, selection: String?,
@@ -104,17 +106,8 @@ class ClipboardRoutingTest {
             ) = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf("README.md")) }
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
                 ParcelFileDescriptor.open(inputs[uri.lastPathSegment!!.toInt()], ParcelFileDescriptor.MODE_READ_ONLY)
-            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
-            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
-            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
         }
-        provider.attachInfo(context, ProviderInfo().apply {
-            authority = "fixtures"
-            packageName = context.packageName
-            applicationInfo = context.applicationInfo
-            exported = true
-        })
-        ShadowContentResolver.registerProviderInternal("fixtures", provider)
+        registerProvider(provider)
         val stage = context.cacheDir.resolve("synthetic-stage").apply { mkdirs() }
         val attachments = inputs.indices.map { index ->
             ClipboardCapture.stageAttachment(context, Uri.parse("content://fixtures/$index"), emptyList(), stage)
@@ -124,6 +117,86 @@ class ClipboardRoutingTest {
             assertEquals("text/markdown", attachment.mimeType)
             assertArrayEquals(bytes[index], attachment.file.readBytes())
         }
+    }
+
+    @Test
+    fun copiesOriginalGifFramesAndSupportedImageBytes() {
+        val gifBytes = Base64.getDecoder().decode(
+            "R0lGODlhAQABAIAAAP8AAAAA/yH5BAAKAAAALAAAAAABAAEAAAICRAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7"
+        )
+        val pngBytes = Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+        )
+        val source = File(context.cacheDir, "source.gif").apply { writeBytes(gifBytes) }
+        val provider = object : FixtureProvider() {
+            override fun getType(uri: Uri) = "image/gif"
+            override fun getStreamTypes(uri: Uri, mimeTypeFilter: String) = arrayOf("image/png")
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ) = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf("source.gif")) }
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
+                ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        registerProvider(provider)
+        val stage = context.cacheDir.resolve("synthetic-stage").apply { mkdirs() }
+        val imported = ClipboardCapture.stageAttachment(context, Uri.parse("content://fixtures/animation"), emptyList(), stage)
+        assertEquals("image/gif", imported.mimeType)
+        assertNull(desktopImageBytes(imported.file))
+        assertArrayEquals(gifBytes, imported.file.readBytes())
+        // The fixture contains two GIF image descriptors with distinct pixel data.
+        assertEquals(2, imported.file.readBytes().count { it == 0x2c.toByte() })
+
+        val png = File(stage, "source.png").apply { writeBytes(pngBytes) }
+        val image = requireNotNull(desktopImageBytes(png))
+        assertEquals("image/png", image.second)
+        assertArrayEquals(pngBytes, image.first)
+    }
+
+    @Test
+    fun typedOpenPrefersRequestedPdfAndAddsMissingExtension() {
+        val pdf = File(context.cacheDir, "synthetic.pdf").apply { writeText("%PDF-1.7 Synthetic fixture") }
+        val text = File(context.cacheDir, "synthetic.txt").apply { writeText("Synthetic alternative") }
+        val seen = mutableListOf<String>()
+        val provider = object : FixtureProvider() {
+            override fun getType(uri: Uri): String =
+                if (uri.lastPathSegment == "virtual") "application/vnd.fixture.document" else "application/pdf"
+
+            override fun getStreamTypes(uri: Uri, mimeTypeFilter: String): Array<String>? =
+                if (uri.lastPathSegment == "virtual") arrayOf("text/plain", "application/pdf") else null
+
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ) = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf("Report")) }
+
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
+                ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)
+
+            override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?): AssetFileDescriptor {
+                seen += mimeTypeFilter
+                val file = if (uri.lastPathSegment != "virtual" || mimeTypeFilter == "application/pdf") pdf else text
+                return AssetFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), 0, file.length())
+            }
+        }
+        registerProvider(provider)
+        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("pdf", "application/pdf")
+        val stage = context.cacheDir.resolve("synthetic-stage").apply { mkdirs() }
+        val virtualUri = Uri.parse("content://fixtures/virtual")
+        val payload = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            clipData = ClipData("Report", arrayOf("text/plain", "application/pdf"), ClipData.Item(virtualUri))
+        }.sharePayload()
+        val virtual = ClipboardCapture.stageAttachment(context, virtualUri, payload.advertisedTypes, stage)
+        assertEquals(listOf("application/pdf"), seen)
+        assertEquals("Report.pdf", virtual.file.name)
+        assertEquals("application/pdf", mimeForName(virtual.file.name))
+        assertArrayEquals(pdf.readBytes(), virtual.file.readBytes())
+
+        val raw = ClipboardCapture.stageAttachment(context, Uri.parse("content://fixtures/raw"), emptyList(), stage)
+        assertEquals("Report (2).pdf", raw.file.name)
+        assertEquals("application/pdf", raw.mimeType)
+        assertEquals("Report.original", attachmentName("Report.original", "attachment", "application/pdf"))
     }
 
     @Test
@@ -186,6 +259,23 @@ class ClipboardRoutingTest {
         val uri = FileProvider.getUriForFile(context, fileProviderAuthority(context), target)
         assertTrue(context.saveAttachment(file.path, uri))
         assertArrayEquals(bytes, target.readBytes())
+    }
+
+    private fun registerProvider(provider: ContentProvider) {
+        provider.attachInfo(context, ProviderInfo().apply {
+            authority = "fixtures"
+            packageName = context.packageName
+            applicationInfo = context.applicationInfo
+            exported = true
+        })
+        ShadowContentResolver.registerProviderInternal("fixtures", provider)
+    }
+
+    private abstract class FixtureProvider : ContentProvider() {
+        override fun onCreate() = true
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
     }
 
     private fun item(type: String, preview: String) = PasteItem(

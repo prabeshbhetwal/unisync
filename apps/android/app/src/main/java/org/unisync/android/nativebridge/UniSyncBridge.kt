@@ -152,6 +152,7 @@ object UniSyncBridge {
 
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
     private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String): String
+    private external fun nativeCleanupClipboardImports(): String
     private external fun nativePullBlob(itemId: String, outPath: String): String
     private external fun nativeSendFiles(peerId: String, pathsJson: String, note: String): String
     private external fun nativeListTransfers(): String
@@ -294,6 +295,10 @@ object UniSyncBridge {
         val res = JSONObject(nativeCaptureFiles(JSONArray(paths).toString(), sourceApp))
         _stateVersion.update { it + 1 }
         return res
+    }
+
+    fun cleanupClipboardImports() {
+        if (libraryLoaded) nativeCleanupClipboardImports()
     }
 
     fun pullBlob(itemId: String, outPath: String): JSONObject {
