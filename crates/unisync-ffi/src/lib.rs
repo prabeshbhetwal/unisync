@@ -1648,10 +1648,21 @@ mod android_clipboard_tests {
         assert_eq!(staged.file_name().unwrap(), "README.md");
         assert_eq!(std::fs::read(staged).unwrap(), markdown);
 
-        // The same source may be retained by more than one item's manifest.
-        let pinned = data(core_bridge::capture_files(vec![readme.clone()], None, true));
-        let pinned_id = pinned["id"].as_str().unwrap().to_string();
-        data(core_bridge::set_pinned(pinned_id.clone(), true));
+        // Use a distinct manifest that still retains the same staged README.
+        let notes = owned.join("notes.txt");
+        std::fs::write(&notes, b"notes").unwrap();
+        let pinned = data(core_bridge::capture_files(
+            vec![readme.clone(), notes.clone()],
+            None,
+            true,
+        ));
+        assert_eq!(pinned["retained_paths"], serde_json::json!([readme]));
+        // Match Android's cleanup of staged files cached by the engine.
+        std::fs::remove_file(notes).unwrap();
+        let pinned_id = Uuid::parse_str(pinned["id"].as_str().unwrap()).unwrap();
+        let first_id = Uuid::parse_str(file["id"].as_str().unwrap()).unwrap();
+        assert_ne!(first_id, pinned_id);
+        data(core_bridge::set_pinned(pinned_id.to_string(), true));
 
         let abandoned = imports.join("capture-15");
         std::fs::create_dir(&abandoned).unwrap();
@@ -1672,13 +1683,15 @@ mod android_clipboard_tests {
 
         let gc_at = pinned["updated_ms"].as_u64().unwrap() + 60_000;
         engine.storage().run_gc(gc_at, 0, u64::MAX).unwrap();
-        let first_id = Uuid::parse_str(file["id"].as_str().unwrap()).unwrap();
         assert!(engine.storage().get_item(first_id).unwrap().is_none());
+        let remaining = engine.storage().get_item(pinned_id).unwrap().unwrap();
+        assert!(remaining.is_pinned);
         assert_eq!(data(core_bridge::cleanup_android_clipboard_imports()), 0);
         assert_eq!(std::fs::read(&readme).unwrap(), markdown);
 
-        data(core_bridge::set_pinned(pinned_id, false));
+        data(core_bridge::set_pinned(pinned_id.to_string(), false));
         engine.storage().run_gc(gc_at, 0, u64::MAX).unwrap();
+        assert!(engine.storage().get_item(pinned_id).unwrap().is_none());
         assert_eq!(data(core_bridge::cleanup_android_clipboard_imports()), 1);
         assert!(!owned.exists());
         assert_eq!(std::fs::read(user_file).unwrap(), b"user fixture");
