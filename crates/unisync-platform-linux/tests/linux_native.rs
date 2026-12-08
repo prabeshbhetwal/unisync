@@ -39,7 +39,6 @@ fn make_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    // Use blake3 + standard sha256sum-compatible check via openssl/python? Better: compute real SHA-256 via sha256sum or pure Rust!
     let out = Command::new("sha256sum")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -384,13 +383,6 @@ async fn native_linux_capture_dedup_write_and_two_peer_sync() {
             targets.contains("application/x-unisync-origin"),
             "X11 TARGETS must include application/x-unisync-origin, got:\n{targets}"
         );
-    }
-
-    // 8. Password manager concealment check (`x-kde-passwordManagerHint` must NEVER be captured!)
-    if backend == DisplayBackend::X11 {
-        // Test via direct write + read_clipboard_snapshot using xclip with privacy hint target
-        // (Use a tiny python/x11 or direct policy check on read_clipboard_snapshot)
-        write_clipboard_text("reset-before-done").unwrap();
     }
 
     drop(svc_a);

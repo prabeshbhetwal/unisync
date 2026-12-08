@@ -25,6 +25,7 @@ cargo run -p unisync-desktop
 ```
 - Global show/hide hotkey: `Ctrl+Shift+V` (Windows/Linux) / `Cmd+Shift+V` (macOS, customizable in Settings)
 - Runs as a clean, centered **Standard App Window** with close-to-tray background sync, built-in **Send Files** tab for unlimited-size transfers, and **Sparkle** self-update checking in Settings & Tray menu.
+- On Linux, X11 captures and pastes clipboard data directly. Wayland uses `wl-clipboard` and depends on compositor support for clipboard access. Install `tesseract-ocr` for Extract Text and `xdg-utils` for Open and Show in Folder. Auto-paste uses `xdotool` on X11 or `wtype` on supported Wayland compositors.
 
 ### 2. Native CLI & Headless Daemon
 ```bash
@@ -89,7 +90,7 @@ cargo run -p unisync-relay -- --bind 0.0.0.0:8787 --token "your-secret-token"
 | `crates/unisync-core` | E2EE sync engine, RFC 9382 SPAKE2, Signed Circle, SQLCipher, BlobStore, mDNS, QUIC mTLS, `iroh 1.6` |
 | `crates/unisync-platform-windows` | Event-driven Win32 clipboard listener, delayed `CF_HDROP`, `SendInput`, DPAPI, WinRT OCR |
 | `crates/unisync-platform-macos` | Swift 6 bridge (`NSPasteboard`, lazy `NSPasteboardItemDataProvider`, `.nonactivatingPanel`, Apple Vision OCR, Keychain) |
-| `crates/unisync-platform-linux` | Wayland (`wl-clipboard`) & X11 (`xclip`) clipboard bridge + XDG autostart |
+| `crates/unisync-platform-linux` | Typed clipboard capture and paste for X11 and Wayland (`wl-clipboard`), XDG file actions and autostart, local Tesseract OCR |
 | `crates/unisync-ffi` | JNI (Android) & C-ABI (iOS) native engine bridge |
 | `crates/unisync-cli` | Native CLI + `--headless` daemon with bearer-authenticated local IPC |
 | `crates/unisync-mcp` | Authenticated MCP server (stdio + loopback bearer-token Streamable HTTP) |

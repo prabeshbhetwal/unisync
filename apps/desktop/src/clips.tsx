@@ -569,8 +569,10 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
       </button>}
       {(kind === "Rich" || kind === "Code" || kind === "Url") && <button className="button secondary" onClick={() => actions.copy(item, true)}>Copy plain</button>}
       {nativeClipboard && <button className="button secondary" onClick={() => actions.copy(item, false, true)}>Auto-paste</button>}
-      <button className="icon-button" onClick={() => actions.pin(item)} title={item.is_pinned ? "Unpin" : "Pin"} aria-label={item.is_pinned ? "Unpin" : "Pin"}><Pin size={16} /></button>
-      <button className="icon-button danger-text" onClick={() => actions.remove([item])} title="Remove" aria-label="Remove"><Trash2 size={16} /></button>
+      <div className="inspector-item-actions">
+        <button className="icon-button" onClick={() => actions.pin(item)} title={item.is_pinned ? "Unpin" : "Pin"} aria-label={item.is_pinned ? "Unpin" : "Pin"}><Pin size={16} /></button>
+        <button className="icon-button danger-text" onClick={() => actions.remove([item])} title="Remove" aria-label="Remove"><Trash2 size={16} /></button>
+      </div>
     </footer>
   </aside>;
 }

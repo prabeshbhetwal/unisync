@@ -243,8 +243,8 @@ mod platform {
                 }
                 if let Some(html) = &txt.html {
                     for h in [
-                        fingerprint_rich_text(Some(html.as_str()), Some(html.as_str()), txt.rtf.as_deref()),
-                        fingerprint_rich_text(None, Some(html.as_str()), txt.rtf.as_deref()),
+                        fingerprint_rich_text(Some(html), Some(html), None),
+                        fingerprint_rich_text(None, Some(html), None),
                     ] {
                         if !hashes.contains(&h) {
                             hashes.push(h);
@@ -585,7 +585,7 @@ mod platform {
                         info!("linux clipboard monitor recovered");
                     }
                     if capture_tx.try_send(payload).is_err() {
-                        warn!("linux clipboard capture queue full or closed; dropping oldest burst snapshot");
+                        warn!("linux clipboard capture queue full or closed; dropping new snapshot");
                     }
                     next_delay
                 }

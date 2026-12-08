@@ -35,12 +35,12 @@ jobs:
       - name: Test native Linux clipboard formats on X11 and Wayland
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y xvfb xauth sway wl-clipboard xclip
+          sudo apt-get install -y xvfb xauth sway wl-clipboard xclip tesseract-ocr imagemagick fonts-dejavu-core xdg-utils
           env -u WAYLAND_DISPLAY xvfb-run -a cargo test --locked -p unisync-platform-linux --test linux_native -- --ignored --test-threads=1
 
           runtime_dir=$(mktemp -d)
           chmod 700 "$runtime_dir"
-          touch "$runtime_dir/sway.conf"
+          printf 'xwayland disable\n' > "$runtime_dir/sway.conf"
           env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$runtime_dir" \
             WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
             sway -c "$runtime_dir/sway.conf" > "$runtime_dir/sway.log" 2>&1 &

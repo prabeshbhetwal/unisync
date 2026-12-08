@@ -310,6 +310,7 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
 .inspector-scroll > small { display: block; margin-top: var(--us-space-2); }
 .inspector-actions { border-top: var(--hairline); border-bottom: 0; flex-wrap: wrap; justify-content: flex-start; }
 .inspector-actions .button { padding-inline: var(--us-space-1_5); }
+.inspector-item-actions { display: flex; flex: none; gap: var(--us-space-1); margin-inline-start: auto; }
 .metadata { display: grid; gap: var(--us-space-2); margin: var(--us-space-4) 0; border-block: var(--hairline); padding: var(--us-space-3) 0; }
 .metadata > div { display: grid; grid-template-columns: 66px minmax(0, 1fr); gap: var(--us-space-2); }
 .metadata dt { color: var(--us-text-secondary); }
