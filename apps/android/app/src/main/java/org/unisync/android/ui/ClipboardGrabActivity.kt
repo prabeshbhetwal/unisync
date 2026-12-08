@@ -1,19 +1,20 @@
 package org.unisync.android.ui
 
-import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.unisync.android.clipboard.CaptureResult
+import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.service.UniSyncForegroundService
-import org.unisync.android.ui.state.captureClipboardNow
 
 /**
- * Invisible 1-frame activity that acquires window focus for ~30 ms so Android 10+
- * permits reading `ClipboardManager.primaryClip`, immediately syncs it over E2EE,
- * and finishes cleanly without disturbing the foreground app. A short toast confirms
- * the capture (Quick Tile / Accessibility triggers otherwise give no feedback).
+ * The tile and supported Accessibility triggers use a focused window to read Android's clipboard.
  */
-class ClipboardGrabActivity : Activity() {
+class ClipboardGrabActivity : ComponentActivity() {
 
     private var handled = false
 
@@ -33,18 +34,23 @@ class ClipboardGrabActivity : Activity() {
         if (!hasFocus || handled) return
         handled = true
         val source = intent.getStringExtra(EXTRA_SOURCE_APP) ?: "Android"
-        val captured = captureClipboardNow(this, source)
-        // Only the explicit Quick Tile tap shows a toast; passive Accessibility triggers stay silent.
-        if (source == "Quick Tile") {
-            Toast.makeText(
-                applicationContext,
-                if (captured) "Synced to your Circle · E2EE" else "Clipboard is empty",
-                Toast.LENGTH_SHORT
-            ).show()
+        lifecycleScope.launch {
+            if (source != "Quick Tile") delay(120)
+            var (clip, readResult) = ClipboardCapture.read(this@ClipboardGrabActivity)
+            if (readResult == CaptureResult.EMPTY && clip == null && hasWindowFocus()) {
+                delay(120)
+                val retry = ClipboardCapture.read(this@ClipboardGrabActivity)
+                clip = retry.first
+                readResult = retry.second
+            }
+            val result = clip?.let { ClipboardCapture.capture(this@ClipboardGrabActivity, it, source) } ?: readResult
+            if (source == "Quick Tile") {
+                Toast.makeText(applicationContext, result.message, Toast.LENGTH_SHORT).show()
+            }
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
         }
-        finish()
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
     }
 
     companion object {

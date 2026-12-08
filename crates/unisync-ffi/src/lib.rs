@@ -77,7 +77,7 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
 
     let blob_ref = rec.representations.iter().find_map(|r| r.blob_ref.as_ref());
 
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "id": rec.id.to_string(),
         "origin_device_id": rec.origin_device_id.to_hex(),
         "origin_device_name": origin_name,
@@ -96,7 +96,25 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
         "blob_cached": blob_ref.map(|b| engine.bundle_available(b)).unwrap_or(true),
-    })
+    });
+    if engine.local_profile().platform == PlatformKind::Android {
+        if let Some(rep) = rec
+            .representations
+            .iter()
+            .find(|r| r.rep_type == rec.primary_type)
+        {
+            json["mime_type"] = serde_json::json!(rep.mime_type);
+        }
+        if let Some(html) = rec
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::Html)
+            .and_then(|r| std::str::from_utf8(r.inline_data.as_deref()?).ok())
+        {
+            json["clipboard_html"] = serde_json::json!(html);
+        }
+    }
+    json
 }
 
 fn transfer_to_json(t: &TransferSnapshot) -> serde_json::Value {
@@ -381,6 +399,14 @@ pub mod core_bridge {
     }
 
     pub fn capture_file(path: String, source_app: Option<String>) -> String {
+        capture_files(vec![PathBuf::from(path)], source_app, false)
+    }
+
+    pub(super) fn capture_files(
+        paths: Vec<PathBuf>,
+        source_app: Option<String>,
+        report_retained: bool,
+    ) -> String {
         let guard = slot().lock().expect("runtime slot");
         let Some(mr) = guard.as_ref() else {
             return err_str("engine not started");
@@ -391,11 +417,24 @@ pub mod core_bridge {
             source_app_name: source_app,
             ..Default::default()
         };
-        match mr.rt.block_on(async move {
-            eng.capture_local_files(vec![PathBuf::from(path)], &probe)
-                .await
-        }) {
-            Ok(Some(rec)) => ok_str(record_to_json(&mr.engine, &rec)),
+        let mut retained = Vec::new();
+        if report_retained {
+            let threshold = eng.blob_store().ref_threshold();
+            retained.extend(
+                paths
+                    .iter()
+                    .filter(|path| path.metadata().is_ok_and(|meta| meta.len() > threshold))
+                    .cloned(),
+            );
+        }
+        match mr.rt.block_on(eng.capture_local_files(paths, &probe)) {
+            Ok(Some(rec)) => {
+                let mut result = record_to_json(&mr.engine, &rec);
+                if report_retained {
+                    result["retained_paths"] = serde_json::json!(retained);
+                }
+                ok_str(result)
+            }
             Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
             Err(e) => err_str(e.to_string()),
         }
@@ -403,6 +442,10 @@ pub mod core_bridge {
 
     /// Constant-RAM streaming blob pull directly to `out_path` (safe for multi-GB files on mobile).
     pub fn pull_blob_to_file(item_id: String, out_path: String) -> String {
+        pull_blob(item_id, out_path, false)
+    }
+
+    pub(super) fn pull_blob(item_id: String, out_path: String, stage_files: bool) -> String {
         let guard = slot().lock().expect("runtime slot");
         let Some(mr) = guard.as_ref() else {
             return err_str("engine not started");
@@ -421,7 +464,10 @@ pub mod core_bridge {
         let size = bref.total_size_bytes;
         let origin = rec.origin_device_id;
         let out_pb = PathBuf::from(&out_path);
-        if bref.file_manifest.len() > 1 || bref.file_manifest.first().is_some_and(|e| e.is_dir) {
+        if (stage_files && rec.primary_type == PasteType::File)
+            || bref.file_manifest.len() > 1
+            || bref.file_manifest.first().is_some_and(|e| e.is_dir)
+        {
             return match mr.rt.block_on(eng.stage_file_bundle(&rec, &out_pb)) {
                 Ok(paths) => ok_str(
                     serde_json::json!({"path": paths.first().and_then(|p| p.parent()), "paths": paths, "bytes": size}),
@@ -433,10 +479,15 @@ pub mod core_bridge {
             eng.pull_remote_blob_to_path(id, hash, size, Some(origin), out_pb)
                 .await
         }) {
-            Ok(saved) => ok_str(serde_json::json!({
-                "path": saved.to_string_lossy(),
-                "bytes": size,
-            })),
+            Ok(saved) => {
+                if stage_files {
+                    if let Err(e) = mr.engine.storage().remember_components(id, &[(hash, saved.clone())])
+                    {
+                        return err_str(e.to_string());
+                    }
+                }
+                ok_str(serde_json::json!({"path": saved.to_string_lossy(), "bytes": size}))
+            }
             Err(e) => err_str(e.to_string()),
         }
     }
@@ -1197,15 +1248,19 @@ mod android_jni {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCaptureFile(
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCaptureFiles(
         mut env: JNIEnv,
         _class: JClass,
-        path: JString,
+        paths_json: JString,
         source_app: JString,
     ) -> jstring {
-        let p = get_str(&mut env, path);
+        let paths_json = get_str(&mut env, paths_json);
         let src = get_opt_str(&mut env, source_app);
-        ret_str(&env, core_bridge::capture_file(p, src))
+        let paths = match serde_json::from_str(&paths_json) {
+            Ok(paths) => paths,
+            Err(e) => return ret_str(&env, super::err_str(e.to_string())),
+        };
+        ret_str(&env, core_bridge::capture_files(paths, src, true))
     }
 
     #[no_mangle]
@@ -1217,7 +1272,7 @@ mod android_jni {
     ) -> jstring {
         let id = get_str(&mut env, item_id);
         let out = get_str(&mut env, out_path);
-        ret_str(&env, core_bridge::pull_blob_to_file(id, out))
+        ret_str(&env, core_bridge::pull_blob(id, out, true))
     }
 
     #[no_mangle]
@@ -1416,5 +1471,89 @@ mod android_jni {
         let u = get_opt_str(&mut env, url);
         let t = get_opt_str(&mut env, token);
         ret_str(&env, core_bridge::configure_relay(u, t))
+    }
+}
+
+#[cfg(test)]
+mod android_clipboard_tests {
+    use super::*;
+
+    struct StopEngine;
+    impl Drop for StopEngine {
+        fn drop(&mut self) {
+            core_bridge::stop_engine();
+        }
+    }
+
+    fn data(response: String) -> serde_json::Value {
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["ok"], true, "{response}");
+        parsed["data"].clone()
+    }
+
+    #[test]
+    fn android_clipboard_keeps_types_and_stages_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().join("profile"),
+            "Android fixture".into(),
+            PlatformKind::Android,
+        );
+        cfg.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        cfg.url_previews_enabled = false;
+        cfg.local_ref_threshold_bytes = 8;
+        let rt = Runtime::new().unwrap();
+        let engine = rt.block_on(UniSyncEngine::start(cfg)).unwrap();
+        *slot().lock().unwrap() = Some(MobileRuntime { rt, engine });
+        let _stop = StopEngine;
+
+        let text = data(core_bridge::capture_text(
+            "Synthetic text".into(),
+            Some("<b>Synthetic text</b>".into()),
+            None,
+            false,
+        ));
+        assert_eq!(text["primary_type"], "Html");
+        assert_eq!(text["clipboard_html"], "<b>Synthetic text</b>");
+        let link = data(core_bridge::capture_text(
+            "https://example.test/synthetic".into(),
+            None,
+            None,
+            false,
+        ));
+        assert_eq!(link["primary_type"], "Url");
+
+        let png = B64
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
+            .unwrap();
+        let image = data(core_bridge::capture_image(png.clone(), "image/png".into(), None));
+        assert_eq!(image["primary_type"], "Image");
+        assert_eq!(image["mime_type"], "image/png");
+        let image_path = dir.path().join("materialized.png");
+        let image_download = data(core_bridge::pull_blob(
+            image["id"].as_str().unwrap().into(),
+            image_path.to_str().unwrap().into(),
+            true,
+        ));
+        assert_eq!(image_download["path"], image_path.to_str().unwrap());
+        assert_eq!(std::fs::read(image_path).unwrap(), png);
+
+        let readme = dir.path().join("README.md");
+        let markdown = b"# Synthetic README\n";
+        std::fs::write(&readme, markdown).unwrap();
+        let file = data(core_bridge::capture_files(vec![readme.clone()], None, true));
+        assert_eq!(file["primary_type"], "File");
+        assert_eq!(file["file_name"], "README.md");
+        assert_eq!(file["retained_paths"], serde_json::json!([readme]));
+        let files = data(core_bridge::pull_blob(
+            file["id"].as_str().unwrap().into(),
+            dir.path().join("clipboard").to_str().unwrap().into(),
+            true,
+        ));
+        let staged = PathBuf::from(files["paths"][0].as_str().unwrap());
+        assert_eq!(staged.file_name().unwrap(), "README.md");
+        assert_eq!(std::fs::read(staged).unwrap(), markdown);
     }
 }

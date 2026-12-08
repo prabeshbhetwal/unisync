@@ -1,13 +1,11 @@
 package org.unisync.android.ui.state
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import org.unisync.android.nativebridge.PasteItem
-import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.clipboard.writeTextClip
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -164,20 +162,9 @@ fun isToday(thenMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
         a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
 }
 
-/** Copies an item's text to the system clipboard, stamping the echo-loop guard first. */
-fun copyItemToClipboard(context: Context, item: PasteItem, plainText: String = item.displayText()) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    UniSyncBridge.lastAppliedRemoteHash = plainText.hashCode()
-    UniSyncBridge.lastAppliedRemoteAtMs = System.currentTimeMillis()
-    cm.setPrimaryClip(ClipData.newPlainText("UniSync", plainText))
-}
-
-/** Copies arbitrary UI text (PIN, URI, …) without touching the echo guard's sync path. */
+/** Copies local UI values without capturing them back into the circle. */
 fun copyPlainText(context: Context, label: String, text: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    UniSyncBridge.lastAppliedRemoteHash = text.hashCode()
-    UniSyncBridge.lastAppliedRemoteAtMs = System.currentTimeMillis()
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    context.writeTextClip(label, text, sensitive = label == "UniSync PIN" || label == "UniSync pairing link")
 }
 
 fun shareText(context: Context, text: String) {

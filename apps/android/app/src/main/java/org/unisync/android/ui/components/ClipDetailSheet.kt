@@ -23,7 +23,6 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -94,8 +93,7 @@ private fun DetailBody(
     editing: Boolean,
     draft: String,
     onDraftChange: (String) -> Unit,
-    onCopyValue: (String) -> Unit,
-    onPullBlob: () -> Unit
+    onCopyValue: (String) -> Unit
 ) {
     val c = UniSyncTheme.colors
     val text = item.displayText()
@@ -182,30 +180,12 @@ private fun DetailBody(
                     Text(formatBytes(item.totalSizeBytes), style = UniSyncCaption, color = c.text.tertiary)
                 }
                 if (item.blobCached) {
-                    UniSyncPill("Cached", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
+                    UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
                 } else {
-                    UniSyncPill("Lazy", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
+                    UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
             }
-            if (!item.blobCached) {
-                Text(
-                    text = "Fetched from ${item.originDeviceName.ifBlank { "the origin device" }} when you paste or open.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.text.secondary
-                )
-                FilledTonalButton(
-                    onClick = onPullBlob,
-                    modifier = Modifier.height(48.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = c.accent.subtle,
-                        contentColor = c.accent.fg
-                    )
-                ) {
-                    Icon(UniSyncIcons.Lazy, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.size(8.dp))
-                    Text("Download now")
-                }
-            }
+
         }
 
         else -> {
@@ -237,8 +217,10 @@ fun ClipDetailSheet(
     item: PasteItem,
     thisDeviceId: String?,
     onDismiss: () -> Unit,
-    onCopyPlain: (String) -> Unit,
-    onShare: (String) -> Unit,
+    onCopy: () -> Unit,
+    onShare: () -> Unit,
+    onOpen: () -> Unit,
+    onSave: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
     onSaveEdit: (String) -> Unit,
@@ -298,8 +280,7 @@ fun ClipDetailSheet(
                 editing = editing,
                 draft = draft,
                 onDraftChange = { draft = it },
-                onCopyValue = onCopyValue,
-                onPullBlob = onPullBlob
+                onCopyValue = onCopyValue
             )
 
             if (item.tags.isNotEmpty()) {
@@ -340,7 +321,7 @@ fun ClipDetailSheet(
                 }
             } else {
                 Button(
-                    onClick = { onCopyPlain(item.displayText()) },
+                    onClick = onCopy,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
@@ -352,11 +333,11 @@ fun ClipDetailSheet(
                 ) {
                     Icon(UniSyncIcons.Copy, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
-                    Text("Copy plain text")
+                    Text(if (item.isAttachment) "Copy ${kind.label.lowercase()}" else "Copy")
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
-                        onClick = { onShare(item.displayText()) },
+                        onClick = onShare,
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp),
@@ -366,7 +347,14 @@ fun ClipDetailSheet(
                         Spacer(Modifier.size(8.dp))
                         Text("Share")
                     }
-                    if (editable) {
+                    if (item.isAttachment) {
+                        OutlinedButton(onClick = onOpen, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Text("Open")
+                        }
+                        OutlinedButton(onClick = onSave, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Text("Save as")
+                        }
+                    } else if (editable) {
                         OutlinedButton(
                             onClick = { editing = true },
                             modifier = Modifier
@@ -379,6 +367,14 @@ fun ClipDetailSheet(
                             Text("Edit")
                         }
                     }
+                }
+                if (item.isAttachment && !item.blobCached) {
+                    Text(
+                        "Download fetches the original from your Circle when a device with a copy is online.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.text.secondary
+                    )
+                    TextButton(onClick = onPullBlob) { Text("Download now") }
                 }
                 TextButton(
                     onClick = onDelete,

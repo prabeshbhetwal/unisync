@@ -2,7 +2,7 @@ package org.unisync.android.ui
 
 import android.graphics.Color
 import android.os.Bundle
-import android.os.Environment
+import android.content.ClipboardManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -12,13 +12,15 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
+import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.service.UniSyncForegroundService
-import org.unisync.android.ui.state.captureClipboardNow
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncTheme
 import org.unisync.android.ui.theme.rememberUniSyncPrefsState
 import org.unisync.android.ui.theme.resolveDarkTheme
-import java.io.File
 
 /**
  * Single-activity Compose host. UI lives in `ui/UniSyncApp.kt` plus the `ui/screens`,
@@ -27,19 +29,14 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private var profileReady by mutableStateOf(false)
     private val migration by viewModels<AndroidMigrationModel>()
-
+    private var resumed = false
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureWhileFocused() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         startProfile()
 
-        // Ensure default incoming direct file transfer folder exists (Downloads/UniSync)
-        runCatching {
-            File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "UniSync"
-            ).mkdirs()
-        }
+        clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
 
         setContent {
             val prefs = rememberUniSyncPrefsState()
@@ -64,12 +61,34 @@ class MainActivity : ComponentActivity() {
 
     private fun startProfile() {
         profileReady = UniSyncForegroundService.start(this)
+        captureWhileFocused()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        captureWhileFocused()
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && profileReady && UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)) {
-            captureClipboardNow(this, "UniSync")
-        }
+        if (hasFocus) captureWhileFocused()
+    }
+
+    private fun captureWhileFocused() {
+        if (!resumed || !hasWindowFocus() || !profileReady) return
+        if (!UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)) return
+        val (clip, _) = ClipboardCapture.read(this)
+        if (clip != null) lifecycleScope.launch { ClipboardCapture.capture(this@MainActivity, clip, "Android clipboard") }
     }
 }

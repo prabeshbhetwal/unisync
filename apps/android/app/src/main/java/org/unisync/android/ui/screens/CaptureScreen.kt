@@ -48,7 +48,6 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.unisync.android.R
-import org.unisync.android.service.ShizukuClipboardBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.service.UniSyncQuickTileService
 import org.unisync.android.ui.components.CaptureLayerCard
@@ -59,16 +58,13 @@ import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.state.CaptureCoverage
 import org.unisync.android.ui.state.CaptureLayers
 import org.unisync.android.ui.state.ClipActions
-import org.unisync.android.ui.state.SHIZUKU_PACKAGE
 import org.unisync.android.ui.state.coverage
-import org.unisync.android.ui.state.copyPlainText
-import org.unisync.android.ui.state.openUrl
 import org.unisync.android.ui.state.readCaptureLayers
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
-private enum class Layer { SERVICE, TILE, IME, ACCESSIBILITY, SHIZUKU }
+private enum class Layer { SERVICE, IME }
 
 private fun openSettings(context: Context, action: String) {
     val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -100,7 +96,7 @@ private fun requestAddTile(context: Context, prefs: UniSyncPrefsState, actions: 
     }
 }
 
-/** Tab 3 — 4-layer capture hub for Android 10+ background clipboard limits (DESIGN.md §10.4). */
+/** Tab 3 — Clipboard capture hub for Android 10+ background clipboard limits (DESIGN.md §10.4). */
 @Composable
 fun CaptureScreen(
     prefs: UniSyncPrefsState,
@@ -139,8 +135,8 @@ fun CaptureScreen(
     ) {
         item {
             val (style, icon) = when (coverage) {
-                CaptureCoverage.FULL -> PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
-                CaptureCoverage.GOOD -> PillStyle.INFO to UniSyncIcons.CheckCircle
+                CaptureCoverage.KEYBOARD -> PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
+                CaptureCoverage.SHORTCUTS -> PillStyle.INFO to UniSyncIcons.CheckCircle
                 CaptureCoverage.BASIC -> PillStyle.WARNING to UniSyncIcons.Warning
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
@@ -178,7 +174,7 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Notifications,
                 title = "Foreground service",
-                description = "Keeps sync alive and writes incoming clips to your clipboard silently. Needed for every other layer.",
+                description = "Keeps sync running. Incoming text goes to your clipboard. Open the Clipboard tab to use incoming files and images.",
                 statusText = if (layers.serviceRunning) "Active" else "Stopped",
                 statusStyle = if (layers.serviceRunning) PillStyle.SUCCESS else PillStyle.WARNING,
                 statusIcon = if (layers.serviceRunning) UniSyncIcons.CheckCircle else UniSyncIcons.Warning,
@@ -205,7 +201,7 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Capture,
                 title = "Quick Settings tile",
-                description = "One tap on “Sync Clipboard” from any app captures what you just copied.",
+                description = "Tap “Sync Clipboard” to open a focused capture window for the current clipboard.",
                 statusText = if (layers.tileAdded) "Added" else "Not added",
                 statusStyle = if (layers.tileAdded) PillStyle.SUCCESS else PillStyle.NEUTRAL,
                 statusIcon = if (layers.tileAdded) UniSyncIcons.CheckCircle else null,
@@ -219,7 +215,7 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Keyboard,
                 title = "UniSync Clipboard Keyboard",
-                description = "A keyboard always has focus, so it can capture and paste your full history inside any text field.",
+                description = "When selected as your keyboard, it can read the clipboard. Pasting attachments requires a compatible app.",
                 statusText = when {
                     !ime.imeEnabled -> "Not enabled"
                     !ime.imeDefault -> "Enabled · not default"
@@ -244,7 +240,7 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Accessibility,
                 title = "Accessibility capture",
-                description = "Detects when you tap Copy in any app, so clips sync without switching apps.",
+                description = "Detects some Copy actions and opens a brief capture window. Use Share → UniSync if an app’s Copy action goes undetected.",
                 statusText = if (layers.accessibilityOn) "On" else "Off",
                 statusStyle = if (layers.accessibilityOn) PillStyle.SUCCESS else PillStyle.NEUTRAL,
                 statusIcon = if (layers.accessibilityOn) UniSyncIcons.CheckCircle else null,
@@ -253,45 +249,6 @@ fun CaptureScreen(
             )
         }
 
-        item {
-            val statusText = when {
-                layers.shizukuGranted -> "Connected"
-                !layers.shizukuInstalled && !layers.shizukuRunning -> "Shizuku not installed"
-                else -> "Optional"
-            }
-            CaptureLayerCard(
-                icon = UniSyncIcons.Capture,
-                title = "Shizuku power mode",
-                description = "Optional. 100% silent background capture with zero popups, for sideloaded power users.",
-                statusText = statusText,
-                statusStyle = if (layers.shizukuGranted) PillStyle.SUCCESS else PillStyle.NEUTRAL,
-                statusIcon = if (layers.shizukuGranted) UniSyncIcons.CheckCircle else null,
-                actionLabel = when {
-                    layers.shizukuRunning && !layers.shizukuGranted -> "Connect"
-                    layers.shizukuInstalled -> "Open Shizuku"
-                    else -> "Learn more"
-                },
-                onAction = {
-                    when {
-                        layers.shizukuRunning && !layers.shizukuGranted -> {
-                            ShizukuClipboardBridge.requestShizukuPermission()
-                            scope.launch { delay(900); tick++ }
-                        }
-                        layers.shizukuInstalled -> {
-                            val launch = context.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
-                            if (launch != null) context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        }
-                        else -> openUrl(context, "https://shizuku.rikka.app/")
-                    }
-                },
-                extra = {
-                    TextButton(onClick = {
-                        copyPlainText(context, "UniSync ADB setup", ShizukuClipboardBridge.ADB_SETUP_COMMANDS)
-                        actions.message("ADB setup commands copied")
-                    }) { Text("Copy one-time ADB commands", color = c.accent.fg) }
-                }
-            )
-        }
     }
 
     if (showA11yDisclosure) {
@@ -303,8 +260,8 @@ fun CaptureScreen(
             title = { Text("Accessibility access") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("UniSync uses Android’s Accessibility service for one thing: noticing when you copy something so it can sync it to your Circle.")
-                    Text("It does not read your screen, passwords or messages, and nothing leaves your devices unencrypted. You can turn it off any time.")
+                    Text("UniSync checks supported click and notification labels for Copy actions and opens a window to read the clipboard.")
+                    Text("UniSync skips clips marked sensitive. You can turn Accessibility capture off in Android Settings.")
                 }
             },
             confirmButton = {
