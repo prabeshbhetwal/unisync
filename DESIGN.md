@@ -494,11 +494,10 @@ Header summary card: **Capture coverage** `Full` / `Good` / `Basic` (status colo
 
 | Card | Status pill values | Primary action | What it captures |
 |---|---|---|---|
-| **Foreground Service** (incoming sync) | `Active` / `Stopped` | Start / Stop | Writes remote items to the clipboard silently; required for sync |
+| **Foreground Service** (incoming sync) | `Active` / `Stopped` | Start / Stop | Receives clips and adds attachments to history |
 | **Quick Settings Tile** | `Added` / `Not added` | Add tile (`requestAddTileService`) | One-tap "Sync clipboard now" from any app |
 | **UniSync Keyboard (IME)** | `Enabled` / `Not enabled` / `Enabled · not default` | Open keyboard settings | Full history + capture inside any text field |
-| **Accessibility capture** | `On` / `Off` | Open accessibility settings (with prominent disclosure dialog first) | Automatic copy detection without switching apps |
-| **Shizuku power mode** (optional) | `Optional` / `Connected` / `Shizuku not installed` | Connect / Learn more | 100 % silent background capture |
+| **Accessibility capture** | `On` / `Off` | Open accessibility settings (with prominent disclosure dialog first) | Opens a brief capture window for supported copy events |
 
 Each card: 40 dp leading glyph in `overlay` circle, `titleSmall`, `bodySmall` description, pill top-right (status triplets), action as `FilledTonalButton`; disabled layers never nag — at most one recommendation highlighted with `accent.border`.
 

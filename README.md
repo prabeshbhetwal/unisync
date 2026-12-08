@@ -55,7 +55,7 @@ cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs build -p unisync-ffi
 cd apps/android && ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
-Includes all 4 Android capture layers in one direct APK: persistent incoming Foreground Service, Share Sheet + Quick Settings Tile, built-in UniSync Clipboard Keyboard (IME), `AccessibilityService`, and opt-in Shizuku/ADB Power Mode.
+On Android 10 and later, copy in the source app and open UniSync to capture, use the Quick Settings tile, or share directly to UniSync. You can also capture from the active UniSync Keyboard. Received images and files keep their original data and can be copied, opened, saved or shared from the clip details.
 
 ### 4. Authenticated MCP Server (AI Agent Integration)
 ```bash
