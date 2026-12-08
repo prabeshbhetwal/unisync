@@ -1,5 +1,9 @@
 package org.unisync.android.ui
 
+import android.app.Activity
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -10,8 +14,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -47,6 +53,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.LocalAttachment
+import org.unisync.android.clipboard.saveAttachment
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -62,6 +70,7 @@ import org.unisync.android.ui.screens.SendFilesScreen
 import org.unisync.android.ui.screens.SettingsScreen
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.ClipFilter
+import org.unisync.android.ui.state.FileAction
 import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -119,7 +128,62 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
-    val actions = remember(context, scope, snackbar, prefs) { ClipActions(context, scope, snackbar, prefs) }
+    var toSave by rememberSaveable { mutableStateOf<String?>(null) }
+    var fileChoices by remember { mutableStateOf<List<LocalAttachment>>(emptyList()) }
+    var choiceAction by remember { mutableStateOf(FileAction.OPEN) }
+    val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val path = toSave
+        toSave = null
+        if (result.resultCode == Activity.RESULT_OK && path != null) {
+            result.data?.data?.let { target ->
+                scope.launch {
+                    val saved = context.saveAttachment(path, target)
+                    snackbar.currentSnackbarData?.dismiss()
+                    snackbar.showSnackbar(if (saved) "File saved" else "Couldn't save this file")
+                }
+            }
+        }
+    }
+    fun chooseDestination(file: LocalAttachment) {
+        toSave = file.file.path
+        try {
+            savePicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = file.mimeType
+                putExtra(Intent.EXTRA_TITLE, file.file.name)
+            })
+        } catch (e: Exception) {
+            toSave = null
+            throw e
+        }
+    }
+    val actions = remember(context, scope, snackbar, prefs, savePicker) {
+        ClipActions(context, scope, snackbar, prefs) { files, action ->
+            if (files.size == 1 && action == FileAction.SAVE) chooseDestination(files.first())
+            else {
+                fileChoices = files
+                choiceAction = action
+            }
+        }
+    }
+    if (fileChoices.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { fileChoices = emptyList() },
+            title = { Text(if (choiceAction == FileAction.SAVE) "Choose a file to save" else "Choose a file to open") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    items(fileChoices.size) { index ->
+                        val file = fileChoices[index]
+                        TextButton(onClick = {
+                            fileChoices = emptyList()
+                            actions.performFileAction(listOf(file), choiceAction)
+                        }) { Text(file.file.name) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { fileChoices = emptyList() }) { Text("Cancel") } }
+        )
+    }
 
     val stateVersion by UniSyncBridge.stateVersion.collectAsState()
     val pending by PendingDeletes.pending.collectAsState()

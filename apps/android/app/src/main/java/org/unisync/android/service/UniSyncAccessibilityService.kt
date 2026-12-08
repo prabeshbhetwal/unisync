@@ -6,9 +6,8 @@ import android.view.accessibility.AccessibilityEvent
 import org.unisync.android.ui.ClipboardGrabActivity
 
 /**
- * Layer 3 (out-of-the-box automatic capture, matching CrossPaste Android):
- * Detects copy actions / clipboard toast notifications across apps and triggers
- * a fast, invisible single-frame clipboard read via `ClipboardGrabActivity`.
+ * Best-effort capture for exposed Copy controls and clipboard notifications.
+ * The focused activity still has to obtain a readable clip from Android.
  */
 class UniSyncAccessibilityService : AccessibilityService() {
 
@@ -20,12 +19,13 @@ class UniSyncAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
 
-        val joinedText = event.text.joinToString(" ").lowercase()
+        val joinedText = (event.text + listOfNotNull(event.contentDescription))
+            .joinToString(" ").lowercase().trim()
         val isCopyTrigger = when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED ->
-                joinedText.contains("copy") || joinedText.contains("cut")
+                joinedText == "copy" || joinedText == "cut" || joinedText.startsWith("copy ")
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ->
-                joinedText.contains("copied") || joinedText.contains("clipboard")
+                joinedText.contains("copied to clipboard") || joinedText == "copied"
             else -> false
         }
 

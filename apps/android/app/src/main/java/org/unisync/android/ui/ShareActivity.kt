@@ -1,14 +1,16 @@
 package org.unisync.android.ui
 
+import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -36,11 +38,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.CapturePayload
+import org.unisync.android.clipboard.CaptureResult
+import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.capturePayload
+import org.unisync.android.clipboard.sharePayload
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.E2eeStatusChip
@@ -54,136 +60,76 @@ import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncTheme
 import org.unisync.android.ui.theme.rememberUniSyncPrefsState
-import java.io.File
-
-private enum class SharePhase { SENDING, DONE, FAILED }
 
 private data class SharePreview(val typeLabel: String, val summary: String)
 
-/**
- * Layer 1a: Android Share Sheet ingress (supports text, links, images, single & multi-file
- * ACTION_SEND_MULTIPLE shares using constant-RAM 256 KiB streaming).
- */
+/** Android's Share target for text, links, images and file selections. */
 class ShareActivity : ComponentActivity() {
-
-    private var phase by mutableStateOf(SharePhase.SENDING)
-    private var chip by mutableStateOf(
-        E2eeChipModel(E2eeState.LOCAL_ONLY, "Local only", "Local only.")
-    )
+    private val model by viewModels<ShareCaptureModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val action = intent?.action
-        val mime = intent?.type ?: "text/plain"
-        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) {
             finish()
             return
         }
         if (!UniSyncForegroundService.start(this)) {
-            Toast.makeText(this, "Set up UniSync first, then share again.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Open UniSync to check setup, then share again.", Toast.LENGTH_LONG).show()
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
             finish()
             return
         }
 
-        val sharedText = if (action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else null
-        val singleUri: Uri? = if (action == Intent.ACTION_SEND && sharedText.isNullOrBlank()) readStreamUri() else null
-        val multiUris: List<Uri> = if (action == Intent.ACTION_SEND_MULTIPLE) readStreamUris() else emptyList()
-        val preview = describe(sharedText, singleUri, multiUris, mime)
-
+        val payload = runCatching { intent.sharePayload() }.getOrElse { capturePayload(null) }
+        model.submit(applicationContext, payload)
         setContent {
             val prefs: UniSyncPrefsState = rememberUniSyncPrefsState()
-            UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
-                ShareSheet(preview = preview, phase = phase, chip = chip, onDismiss = { finish() })
-            }
-        }
-
-        CoroutineScope(Dispatchers.IO).launch {
-            val ok = runCatching {
-                when {
-                    !sharedText.isNullOrBlank() -> {
-                        UniSyncBridge.captureText(sharedText, null, "Android Share", false)
-                    }
-                    singleUri != null -> {
-                        handleSharedUri(singleUri, mime)
-                    }
-                    multiUris.isNotEmpty() -> {
-                        multiUris.forEach { uri -> handleSharedUri(uri, mime) }
-                    }
+            val preview = remember(payload) { describe(payload) }
+            val result = model.result
+            LaunchedEffect(result) {
+                if (result != null) {
+                    delay(if (result == CaptureResult.CAPTURED) 1_100L else 3_200L)
+                    finish()
                 }
-                Unit
-            }.isSuccess
-            val status = runCatching { UniSyncBridge.getStatus() }.getOrNull()
-            val model = buildE2eeChip(status, syncing = false, relayConfigured = false)
-            withContext(Dispatchers.Main) {
-                chip = model
-                phase = if (ok) SharePhase.DONE else SharePhase.FAILED
             }
-            delay(if (ok) 1_100L else 2_200L)
-            withContext(Dispatchers.Main) {
-                if (!isFinishing) finish()
-                Unit
+            UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
+                ShareSheet(preview = preview, result = result, chip = model.chip, onDismiss = ::finish)
             }
         }
     }
 
-    private fun readStreamUri(): Uri? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    private fun describe(payload: CapturePayload): SharePreview = when {
+        payload.attachments.size > 1 -> SharePreview("Files", "${payload.attachments.size} shared files")
+        payload.attachments.isNotEmpty() && payload.advertisedTypes.any { it.startsWith("image/") } ->
+            SharePreview("Image", "Shared image")
+        payload.attachments.isNotEmpty() -> SharePreview("File", "Shared file")
+        payload.text.isNotEmpty() -> {
+            val text = payload.text.first().text.trim()
+            val link = text.startsWith("http://", true) || text.startsWith("https://", true)
+            SharePreview(if (link) "Link" else "Text", text.take(160))
         }
-
-    private fun readStreamUris(): List<Uri> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
-        }
-
-    private fun describe(text: String?, uri: Uri?, multi: List<Uri>, mime: String): SharePreview = when {
-        !text.isNullOrBlank() -> {
-            val isUrl = text.trim().startsWith("http://") || text.trim().startsWith("https://")
-            SharePreview(if (isUrl) "Link" else "Text", text.trim().take(160))
-        }
-        multi.isNotEmpty() -> SharePreview("Files", "${multi.size} shared files")
-        uri != null && mime.startsWith("image/") -> SharePreview("Image", displayName(uri) ?: "Shared image")
-        uri != null -> SharePreview("File", displayName(uri) ?: "Shared file")
         else -> SharePreview("Clip", "Nothing to send")
     }
+}
 
-    private fun displayName(uri: Uri): String? = runCatching {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) cursor.getString(0) else null
-        }
-    }.getOrNull()
+internal class ShareCaptureModel : ViewModel() {
+    var result by mutableStateOf<CaptureResult?>(null)
+        private set
+    var chip by mutableStateOf(E2eeChipModel(E2eeState.LOCAL_ONLY, "Local only", "Local only."))
+        private set
+    private var started = false
 
-    private fun resolveDisplayName(uri: Uri): String {
-        val raw = displayName(uri)
-        if (!raw.isNullOrBlank()) {
-            return raw.replace('/', '_').replace('\\', '_')
-        }
-        return "shared-${System.currentTimeMillis()}.bin"
-    }
-
-    private fun handleSharedUri(uri: Uri, mime: String) {
-        val fileName = resolveDisplayName(uri)
-        val outDir = File(cacheDir, "shared-stream").apply { mkdirs() }
-        val cacheFile = File(outDir, fileName)
-        contentResolver.openInputStream(uri)?.use { input ->
-            cacheFile.outputStream().use { output ->
-                input.copyTo(output, bufferSize = 256 * 1024)
+    fun submit(context: Context, payload: CapturePayload) {
+        if (started) return
+        started = true
+        viewModelScope.launch {
+            val captured = ClipboardCapture.capture(context, payload, "Android Share")
+            chip = withContext(Dispatchers.IO) {
+                val status = runCatching { UniSyncBridge.getStatus() }.getOrNull()
+                buildE2eeChip(status, syncing = false, relayConfigured = false)
             }
-        } ?: return
-
-        if (mime.startsWith("image/") && cacheFile.length() <= 16L * 1024L * 1024L) {
-            UniSyncBridge.captureImage(cacheFile.readBytes(), mime, "Android Share")
-            cacheFile.delete()
-        } else {
-            UniSyncBridge.captureFile(cacheFile.absolutePath, "Android Share")
+            result = captured
         }
     }
 }
@@ -191,7 +137,7 @@ class ShareActivity : ComponentActivity() {
 @Composable
 private fun ShareSheet(
     preview: SharePreview,
-    phase: SharePhase,
+    result: CaptureResult?,
     chip: E2eeChipModel,
     onDismiss: () -> Unit
 ) {
@@ -239,21 +185,17 @@ private fun ShareSheet(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                when (phase) {
-                    SharePhase.SENDING -> CircularProgressIndicator(
+                when (result) {
+                    null -> CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp,
                         color = c.accent.solid
                     )
-                    SharePhase.DONE -> Icon(UniSyncIcons.CheckCircle, null, tint = c.status.success.fg, modifier = Modifier.size(20.dp))
-                    SharePhase.FAILED -> Icon(UniSyncIcons.Warning, null, tint = c.status.warning.fg, modifier = Modifier.size(20.dp))
+                    CaptureResult.CAPTURED -> Icon(UniSyncIcons.CheckCircle, null, tint = c.status.success.fg, modifier = Modifier.size(20.dp))
+                    else -> Icon(UniSyncIcons.Warning, null, tint = c.status.warning.fg, modifier = Modifier.size(20.dp))
                 }
                 Text(
-                    text = when (phase) {
-                        SharePhase.SENDING -> "Encrypting and sending…"
-                        SharePhase.DONE -> "Sent · end-to-end encrypted"
-                        SharePhase.FAILED -> "Couldn't send. Open UniSync to check your Circle."
-                    },
+                    text = result?.message ?: "Adding to UniSync…",
                     style = MaterialTheme.typography.labelLarge,
                     color = c.text.primary
                 )

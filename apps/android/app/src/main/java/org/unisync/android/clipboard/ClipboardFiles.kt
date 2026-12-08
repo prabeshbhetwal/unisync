@@ -1,0 +1,167 @@
+package org.unisync.android.clipboard
+
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Environment
+import android.os.PersistableBundle
+import android.util.LruCache
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.service.UniSyncForegroundService
+import java.io.File
+import java.util.ArrayList
+import java.util.Locale
+import java.util.UUID
+
+internal data class LocalAttachment(val file: File, val mimeType: String) {
+    fun uri(context: Context): Uri = FileProvider.getUriForFile(context, fileProviderAuthority(context), file)
+}
+
+internal fun fileProviderAuthority(context: Context): String = "${context.packageName}.fileprovider"
+
+internal fun receivedFilesDirectory(context: Context): File =
+    UniSyncForegroundService.profileDirectory(context).resolve("received-files")
+
+internal fun receivedAttachment(context: Context, path: String): LocalAttachment {
+    val file = File(path).canonicalFile
+    @Suppress("DEPRECATION")
+    val legacy = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "UniSync")
+    val roots = listOf(receivedFilesDirectory(context), legacy)
+    require(file.isFile && roots.any { file.toPath().startsWith(it.canonicalFile.toPath()) })
+    return LocalAttachment(file, mimeForName(file.name))
+}
+
+internal fun mimeForName(name: String): String {
+    val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    return when (extension) {
+        "md", "markdown" -> "text/markdown"
+        else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+    }
+}
+
+internal fun attachmentName(name: String?, fallback: String, mime: String): String {
+    val clean = name?.map { if (it in "/\\:\u0000" || it.isISOControl()) '_' else it }?.joinToString("")?.trim()
+    if (!clean.isNullOrEmpty() && clean != "." && clean != "..") return clean
+    val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+    return if (extension == null) fallback else "$fallback.$extension"
+}
+
+internal object ClipboardFiles {
+    private val lock = Mutex()
+    private val materialized = LruCache<String, List<LocalAttachment>>(32)
+
+    suspend fun get(context: Context, item: PasteItem): List<LocalAttachment> = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val engineId = UUID.fromString(item.id)
+            val image = item.primaryType.equals("Image", ignoreCase = true)
+            val key = "${context.cacheDir}/$engineId/${item.fileName.orEmpty()}"
+            materialized.get(key)?.takeIf { files -> files.all { it.file.isFile } }?.let { return@withLock it }
+
+            val root = File(context.cacheDir, "clipboard-items/$engineId").apply { mkdirs() }.canonicalFile
+            val mime = item.mimeType?.takeIf { image && it.startsWith("image/") } ?: "image/png"
+            val imageName = attachmentName(
+                item.fileName?.substringBeforeLast('.')?.let { base ->
+                    val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "png"
+                    "$base.$extension"
+                },
+                "image",
+                mime
+            )
+            val output = if (image) File(root, imageName) else root
+            val result = UniSyncBridge.pullBlob(item.id, output.absolutePath)
+            check(result.optBoolean("ok")) { "Attachment unavailable" }
+            val data = checkNotNull(result.optJSONObject("data"))
+            val paths = data.optJSONArray("paths")?.let { arr ->
+                (0 until arr.length()).map { File(arr.getString(it)).canonicalFile }
+            } ?: listOf(File(data.getString("path")).canonicalFile)
+            check(paths.all { it.toPath().startsWith(root.toPath()) })
+            val files = paths.flatMap { path ->
+                // Android consumers receive individual documents, including the files in a staged folder.
+                path.walkTopDown().filter(File::isFile).map { file ->
+                    LocalAttachment(file, if (image) mime else mimeForName(file.name))
+                }.toList()
+            }
+            check(files.isNotEmpty()) { "This selection has no files" }
+            materialized.put(key, files)
+            files
+        }
+    }
+}
+
+internal fun Context.writeOwnedClip(clip: ClipData, sensitive: Boolean = false) {
+    clip.description.extras = PersistableBundle().apply {
+        putBoolean(OWN_CLIP_EXTRA, true)
+        if (sensitive) putBoolean(SENSITIVE_EXTRA, true)
+    }
+    clipboardManager(this).setPrimaryClip(clip)
+}
+
+internal fun Context.writeTextClip(label: String, text: String, html: String? = null, sensitive: Boolean = false) {
+    writeOwnedClip(
+        if (html == null) ClipData.newPlainText(label, text) else ClipData.newHtmlText(label, text, html),
+        sensitive
+    )
+}
+
+private fun List<LocalAttachment>.asClipData(context: Context): ClipData {
+    val first = first()
+    return ClipData(
+        if (size == 1) first.file.name else "$size files",
+        map { it.mimeType }.distinct().toTypedArray(),
+        ClipData.Item(first.uri(context))
+    ).also { clip ->
+        drop(1).forEach { clip.addItem(ClipData.Item(it.uri(context))) }
+    }
+}
+
+internal fun Context.copyAttachments(files: List<LocalAttachment>) {
+    writeOwnedClip(files.asClipData(this))
+}
+
+internal fun Context.applyIncomingClipboard(item: PasteItem) {
+    if (item.isAttachment || item.previewText.isEmpty()) return
+    writeTextClip("UniSync (${item.originDeviceName})", item.previewText, item.clipboardHtml)
+}
+
+internal suspend fun Context.saveAttachment(path: String, target: Uri): Boolean = withContext(Dispatchers.IO) {
+    runCatching {
+        val output = checkNotNull(contentResolver.openOutputStream(target, "wt"))
+        output.use { stream -> File(path).inputStream().use { it.copyTo(stream, 256 * 1024) } }
+    }.isSuccess
+}
+
+internal fun Context.openAttachment(file: LocalAttachment) {
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(file.uri(this@openAttachment), file.mimeType)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        startActivity(intent)
+    } catch (e: ActivityNotFoundException) {
+        if (file.mimeType != "text/markdown") throw e
+        startActivity(intent.setDataAndType(intent.data, "text/plain"))
+    }
+}
+
+internal fun Context.shareAttachments(files: List<LocalAttachment>) {
+    val attachments = files.asClipData(this)
+    val intent = Intent(if (files.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
+        type = files.map { it.mimeType }.distinct().singleOrNull()
+            ?: files.map { it.mimeType.substringBefore('/') }.distinct().singleOrNull()?.let { "$it/*" }
+            ?: "*/*"
+        clipData = attachments
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (files.size == 1) putExtra(Intent.EXTRA_STREAM, attachments.getItemAt(0).uri)
+        else putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files.map { it.uri(this@shareAttachments) }))
+    }
+    startActivity(Intent.createChooser(intent, "Share files").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+}

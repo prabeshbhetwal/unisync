@@ -135,7 +135,7 @@ fun ClipboardScreen(
                                 nowMs = nowMs,
                                 onCopy = { actions.copy(item) },
                                 onTogglePin = { actions.togglePin(item) },
-                                onShare = { actions.share(item.previewText.ifBlank { item.fileName ?: "" }) },
+                                onShare = { actions.share(item) },
                                 onDelete = { requestDelete(item) },
                                 onOpenDetail = { detailId = item.id }
                             )
@@ -165,11 +165,13 @@ fun ClipboardScreen(
             item = detailItem,
             thisDeviceId = thisDeviceId,
             onDismiss = { detailId = null },
-            onCopyPlain = { text ->
-                actions.copy(detailItem, text)
+            onCopy = {
+                actions.copy(detailItem)
                 detailId = null
             },
-            onShare = { text -> actions.share(text) },
+            onShare = { actions.share(detailItem) },
+            onOpen = { actions.open(detailItem) },
+            onSave = { actions.save(detailItem) },
             onTogglePin = { actions.togglePin(detailItem) },
             onDelete = {
                 detailId = null
@@ -177,7 +179,7 @@ fun ClipboardScreen(
             },
             onSaveEdit = { text -> actions.saveEditAsNew(text) },
             onPullBlob = { actions.pullBlob(detailItem) },
-            onCopyValue = { text -> actions.copy(detailItem, text) }
+            onCopyValue = actions::copyValue
         )
     }
 

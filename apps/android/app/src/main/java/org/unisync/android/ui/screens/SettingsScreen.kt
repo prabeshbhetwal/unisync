@@ -205,7 +205,7 @@ fun SettingsScreen(
             SettingsGroup("Privacy", UniSyncIcons.Privacy) {
                 SettingRow(
                     title = "Capture clipboard when UniSync opens",
-                    subtitle = "Reads your clipboard once each time you open the app.",
+                    subtitle = "Reads your clipboard when UniSync opens or is in focus.",
                     trailing = { UniSyncSwitch(prefs.autoCaptureOnOpen, prefs::updateAutoCaptureOnOpen) }
                 )
                 SettingsDivider()

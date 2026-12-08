@@ -2,12 +2,13 @@ package org.unisync.android.ui.screens
 
 import android.content.Context
 import android.net.Uri
-import android.os.Environment
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -54,6 +56,7 @@ import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.FileAction
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -77,6 +80,7 @@ private fun resolveUriFileName(context: Context, uri: Uri): String {
 }
 
 /** Direct, unlimited-size E2EE file transfer screen (LocalSend / SendAnywhere style). */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SendFilesScreen(
     status: EngineStatus?,
@@ -99,12 +103,7 @@ fun SendFilesScreen(
     var autoAccept by remember { mutableStateOf(true) }
     var sending by remember { mutableStateOf(false) }
 
-    val downloadDir = remember {
-        File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "UniSync"
-        ).apply { runCatching { mkdirs() } }.absolutePath
-    }
+    val downloadDir = remember(context) { receivedFilesDirectory(context).absolutePath }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -255,7 +254,7 @@ fun SendFilesScreen(
             SettingsGroup("Receiving", UniSyncIcons.TypeFolder) {
                 SettingRow(
                     title = "Auto-accept from trusted Circle",
-                    subtitle = "Saves directly to Downloads/UniSync without prompting.",
+                    subtitle = "Receives files into UniSync. Use Save as to choose where to keep a copy.",
                     trailing = {
                         UniSyncSwitch(
                             checked = autoAccept,
@@ -308,7 +307,21 @@ fun SendFilesScreen(
                         color = c.text.secondary,
                         modifier = Modifier.padding(top = 4.dp)
                     )
-                    if (!t.currentFile.isNullOrBlank()) {
+                    if (t.status == "completed" && t.direction == "incoming") {
+                        t.savedPaths.forEach { path ->
+                            Text(
+                                File(path).name,
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(onClick = { actions.transferFile(path, FileAction.OPEN) }) { Text("Open") }
+                                TextButton(onClick = { actions.transferFile(path, FileAction.SAVE) }) { Text("Save as") }
+                                TextButton(onClick = { actions.transferFile(path, FileAction.SHARE) }) { Text("Share") }
+                                TextButton(onClick = { actions.transferFile(path, FileAction.COPY) }) { Text("Copy") }
+                            }
+                        }
+                    } else if (!t.currentFile.isNullOrBlank()) {
                         Text(
                             text = t.currentFile,
                             style = MaterialTheme.typography.bodySmall,

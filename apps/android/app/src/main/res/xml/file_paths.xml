@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="unisync_updates" path="updates/" />
-    <cache-path name="unisync_shared" path="." />
-    <files-path name="unisync_files" path="." />
+    <cache-path name="unisync_clipboard" path="clipboard-items/" />
+    <files-path name="unisync_received" path="unisync-data/received-files/" />
     <external-path name="unisync_downloads" path="Download/UniSync/" />
 </paths>
