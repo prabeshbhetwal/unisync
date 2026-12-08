@@ -245,6 +245,17 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Provision an iPhone simulator for the selected Xcode
+        run: |
+          simulator_version=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          runtime_id="com.apple.CoreSimulator.SimRuntime.iOS-${simulator_version//./-}"
+          if ! xcrun simctl list runtimes available --json | jq -e --arg id "$runtime_id" \
+            'any(.runtimes[]; .identifier == $id and .isAvailable)' > /dev/null; then
+            xcodebuild -downloadPlatform iOS -buildVersion "$simulator_version"
+          fi
+          simulator_id=$(xcrun simctl create 'UniSync CI iPhone' \
+            com.apple.CoreSimulator.SimDeviceType.iPhone-16 "$runtime_id")
+          echo "UNISYNC_QA_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
