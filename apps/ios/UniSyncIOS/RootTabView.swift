@@ -5,7 +5,6 @@ struct RootTabView: View {
     @AppStorage("onboarding.complete") private var onboardingComplete = false
     @State private var tab = 0
     @State private var incomingPairing: NativeNearbyPairing?
-    @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         TabView(selection: $tab) {
             ClipboardFeedView().tabItem { Label("Clipboard", systemImage: "doc.on.clipboard") }.tag(0)
@@ -13,7 +12,6 @@ struct RootTabView: View {
             CirclePairingView().tabItem { Label("Circle", systemImage: "laptopcomputer.and.iphone") }.tag(2)
             SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
         }
-        .onChange(of: scenePhase) { _, phase in if phase == .active { store.refresh() } }
         .onChange(of: store.nearbyPairing) { _, prompt in
             incomingPairing = prompt?.incoming == true ? prompt : nil
         }
