@@ -30,6 +30,7 @@ class ClipActions internal constructor(
     private val scope: CoroutineScope,
     private val snackbar: SnackbarHostState,
     private val prefs: UniSyncPrefsState,
+    private val hasWindowFocus: () -> Boolean,
     private val chooseFile: (List<LocalAttachment>, FileAction) -> Unit
 ) {
     fun message(text: String) {
@@ -137,8 +138,9 @@ class ClipActions internal constructor(
     }
 
     fun captureNow() {
-        val (clip, result) = ClipboardCapture.read(context)
+        val initial = ClipboardCapture.read(context)
         scope.launch {
+            val (clip, result) = ClipboardCapture.retryEmptyRead(context, initial, hasWindowFocus)
             if (clip == null) message(result.message)
             else {
                 UniSyncForegroundService.start(context)

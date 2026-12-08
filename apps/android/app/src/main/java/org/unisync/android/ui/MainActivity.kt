@@ -13,7 +13,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.service.UniSyncForegroundService
@@ -30,6 +32,7 @@ class MainActivity : ComponentActivity() {
     private var profileReady by mutableStateOf(false)
     private val migration by viewModels<AndroidMigrationModel>()
     private var resumed = false
+    private var emptyReadRetry: Job? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureWhileFocused() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,6 +75,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         resumed = false
+        emptyReadRetry?.cancel()
         super.onPause()
     }
 
@@ -83,12 +87,28 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) captureWhileFocused()
+        else emptyReadRetry?.cancel()
     }
 
+    private fun canAutoCapture(): Boolean =
+        resumed && hasWindowFocus() && profileReady &&
+            UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)
+
     private fun captureWhileFocused() {
-        if (!resumed || !hasWindowFocus() || !profileReady) return
-        if (!UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)) return
-        val (clip, _) = ClipboardCapture.read(this)
-        if (clip != null) lifecycleScope.launch { ClipboardCapture.capture(this@MainActivity, clip, "Android clipboard") }
+        if (!canAutoCapture()) return
+        val initial = ClipboardCapture.read(this)
+        val (clip, result) = initial
+        if (clip == null && result == CaptureResult.EMPTY) {
+            if (emptyReadRetry?.isActive == true) return
+            emptyReadRetry = lifecycleScope.launch {
+                val (retry, _) = ClipboardCapture.retryEmptyRead(this@MainActivity, initial, ::canAutoCapture)
+                if (retry != null) ClipboardCapture.capture(this@MainActivity, retry, "Android clipboard")
+            }
+        } else {
+            emptyReadRetry?.cancel()
+            if (clip != null) lifecycleScope.launch {
+                ClipboardCapture.capture(this@MainActivity, clip, "Android clipboard")
+            }
+        }
     }
 }

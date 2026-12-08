@@ -163,6 +163,7 @@ object UniSyncBridge {
     private external fun nativeCheckForUpdates(feedUrl: String): String
     private external fun nativeDownloadVerifiedUpdate(feedUrl: String, destDir: String): String
     private external fun nativeStartPairing(qrMode: Boolean): String
+    private external fun nativeCancelPinPairing()
     private external fun nativePairWithPin(addr: String, pin: String): String
     private external fun nativePairWithQr(uri: String): String
     private external fun nativeRequestNearbyPairing(deviceId: String): String
@@ -398,6 +399,11 @@ object UniSyncBridge {
     fun startPairing(qrMode: Boolean): JSONObject {
         ensureLoaded()
         return JSONObject(nativeStartPairing(qrMode))
+    }
+
+    fun cancelPinPairing() {
+        ensureLoaded()
+        nativeCancelPinPairing()
     }
 
     fun pairWithPin(addr: String, pin: String): JSONObject {

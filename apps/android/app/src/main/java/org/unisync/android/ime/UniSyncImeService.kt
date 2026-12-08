@@ -356,8 +356,11 @@ class UniSyncImeService : InputMethodService() {
                 13f, c.text.secondary.argb()
             )
             ClipKind.FILE -> imeLabel(
-                "${middleTruncate(item.fileName ?: text, 32)} · ${formatBytes(item.totalSizeBytes)} · " +
-                    if (item.blobCached) "Cached" else "Lazy",
+                listOfNotNull(
+                    middleTruncate(item.fileName ?: text, 32),
+                    formatBytes(item.totalSizeBytes),
+                    if (item.blobCached) "On device" else "Download needed"
+                ).joinToString(" · "),
                 13f, c.text.primary.argb()
             )
             ClipKind.TEXT, ClipKind.RICH -> imeLabel(text.take(200), 13f, c.text.primary.argb()).apply { maxLines = 2 }
