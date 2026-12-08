@@ -2,9 +2,10 @@
 
 use super::{
     enumerate_ranked_endpoints, now_unix_ms, CircleManager, DeviceId, DeviceProfile, EngineError,
-    EngineEvent, KeyStatus, PeerRecvStream, PeerSendStream, QuicTransport, TransportTier,
-    UniSyncEngine, WireMessage,
+    EngineEvent, KeyStatus, PeerSendStream, QuicTransport, TransportTier, UniSyncEngine,
+    WireMessage,
 };
+use crate::network::read_wire_message;
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -142,11 +143,10 @@ impl UniSyncEngine {
             tracing::debug!(remote = %conn.remote_address(), local = ?conn.local_ip(), "Rejected nearby pairing from outside the LAN");
             return;
         }
-        let Ok(Ok((send, recv))) = timeout(EXCHANGE_TIMEOUT, conn.accept_bi()).await else {
+        let Ok(Ok((send, mut recv))) = timeout(EXCHANGE_TIMEOUT, conn.accept_bi()).await else {
             return;
         };
         let mut send = PeerSendStream::Quic(send);
-        let mut recv = PeerRecvStream::Quic(recv);
         if let Err(error) = self.answer_nearby(&conn, &mut send, &mut recv).await {
             let _ = write(&mut send, NearbyPairingMessage::Rejected(error.to_string())).await;
             super::finish_and_drain(&mut send, Duration::from_secs(1)).await;
@@ -157,7 +157,7 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         conn: &quinn::Connection,
         send: &mut PeerSendStream,
-        recv: &mut PeerRecvStream,
+        recv: &mut quinn::RecvStream,
     ) -> Result<(), EngineError> {
         let NearbyPairingMessage::Request(remote) = read(recv, EXCHANGE_TIMEOUT).await? else {
             return Err(pairing_error("Invalid pairing request"));
@@ -282,7 +282,7 @@ impl UniSyncEngine {
     async fn send_nearby_circle(
         self: &Arc<Self>,
         send: &mut PeerSendStream,
-        recv: &mut PeerRecvStream,
+        recv: &mut quinn::RecvStream,
         local: &NearbyPairingDevice,
         remote: &NearbyPairingDevice,
         address: Option<SocketAddr>,
@@ -347,7 +347,7 @@ impl UniSyncEngine {
     async fn receive_nearby_circle(
         self: &Arc<Self>,
         send: &mut PeerSendStream,
-        recv: &mut PeerRecvStream,
+        recv: &mut quinn::RecvStream,
         local: &NearbyPairingDevice,
         remote: &NearbyPairingDevice,
         address: Option<SocketAddr>,
@@ -410,12 +410,12 @@ impl UniSyncEngine {
 
 async fn open_stream(
     conn: &quinn::Connection,
-) -> Result<(PeerSendStream, PeerRecvStream), EngineError> {
+) -> Result<(PeerSendStream, quinn::RecvStream), EngineError> {
     let (send, recv) = timeout(EXCHANGE_TIMEOUT, conn.open_bi())
         .await
         .map_err(|_| pairing_error("Opening the pairing connection timed out"))?
         .map_err(|error| pairing_error(error.to_string()))?;
-    Ok((PeerSendStream::Quic(send), PeerRecvStream::Quic(recv)))
+    Ok((PeerSendStream::Quic(send), recv))
 }
 
 async fn write(send: &mut PeerSendStream, msg: NearbyPairingMessage) -> Result<(), EngineError> {
@@ -429,12 +429,13 @@ async fn write(send: &mut PeerSendStream, msg: NearbyPairingMessage) -> Result<(
 }
 
 async fn read(
-    recv: &mut PeerRecvStream,
+    recv: &mut quinn::RecvStream,
     wait: Duration,
 ) -> Result<NearbyPairingMessage, EngineError> {
-    let Some(WireMessage::NearbyPairing(message)) = timeout(wait, recv.read_wire())
-        .await
-        .map_err(|_| pairing_error("Pairing request timed out"))??
+    let Some(WireMessage::NearbyPairing(message)) =
+        timeout(wait, read_wire_message(recv))
+            .await
+            .map_err(|_| pairing_error("Pairing request timed out"))??
     else {
         return Err(pairing_error(
             "The pairing connection closed or returned an invalid response",
@@ -598,6 +599,7 @@ mod tests {
         source: &Arc<UniSyncEngine>,
         target: &Arc<UniSyncEngine>,
         approve: bool,
+        decision_delay: Duration,
     ) -> Result<DeviceProfile, EngineError> {
         observe(source, target);
         let (result, ()) = tokio::join!(source.request_nearby_pairing(target.device_id()), async {
@@ -608,6 +610,7 @@ mod tests {
             assert!(target
                 .respond_to_nearby_pairing(Uuid::new_v4(), true)
                 .is_err());
+            tokio::time::sleep(decision_delay).await;
             target
                 .respond_to_nearby_pairing(incoming.request_id, approve)
                 .unwrap();
@@ -659,20 +662,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn denial_preserves_circles_and_approval_joins_the_receivers_circle_when_both_are_solo() {
+    async fn denial_preserves_circles_and_delayed_approval_joins_the_receivers_circle() {
         let dirs = tempfile::tempdir().unwrap();
         let win = start(&dirs.path().join("win"), "Windows", PlatformKind::Windows).await;
         let phone = start(&dirs.path().join("phone"), "Samsung", PlatformKind::Android).await;
         let original_win = win.circle_snapshot().unwrap();
         let original_phone = phone.circle_snapshot().unwrap();
-        let denied = decide(&win, &phone, false).await.unwrap_err();
+        let denied = decide(&win, &phone, false, Duration::ZERO)
+            .await
+            .unwrap_err();
         assert!(denied.to_string().contains("denied"));
         assert_eq!(win.circle_snapshot().unwrap(), original_win);
         assert_eq!(phone.circle_snapshot().unwrap(), original_phone);
         assert!(win.nearby_pairing_prompt().is_none());
         assert!(phone.nearby_pairing_prompt().is_none());
 
-        let peer = decide(&win, &phone, true).await.unwrap();
+        // Approve after the transfer stream's 30-second timeout but before the prompt expires.
+        let peer = decide(&win, &phone, true, Duration::from_secs(31))
+            .await
+            .unwrap();
         assert_eq!(peer.device_id, phone.device_id());
         assert_eq!(
             win.circle_id_and_epoch().unwrap(),
@@ -700,7 +708,7 @@ mod tests {
             .unwrap();
         let original_circle = win.circle_id_and_epoch().unwrap().0;
 
-        decide(&win, &phone, true).await.unwrap();
+        decide(&win, &phone, true, Duration::ZERO).await.unwrap();
         assert_eq!(win.circle_id_and_epoch().unwrap(), (original_circle, 2));
         assert_eq!(phone.circle_snapshot(), win.circle_snapshot());
         assert!(win.member_profile(mac.device_id()).is_ok());
