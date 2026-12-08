@@ -1,4 +1,5 @@
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 
 final class ClipboardAndCircleTests: XCTestCase {
@@ -29,6 +30,48 @@ final class ClipboardAndCircleTests: XCTestCase {
         library.tap()
         app.buttons["All History"].firstMatch.tap()
         XCTAssertTrue(clip.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testImagePasteOpensViewerAndExtractsText() {
+        let sampleText = "BLUE OCEAN"
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let bounds = CGRect(x: 0, y: 0, width: 1600, height: 500)
+        let png = UIGraphicsImageRenderer(size: bounds.size, format: format).pngData { context in
+            UIColor.white.setFill()
+            context.fill(bounds)
+            (sampleText as NSString).draw(at: CGPoint(x: 100, y: 100), withAttributes: [
+                .font: UIFont.systemFont(ofSize: 96, weight: .semibold),
+                .foregroundColor: UIColor.black,
+            ])
+        }
+        UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
+        let app = launchApp()
+
+        let paste = app.buttons["clipboard.paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 10))
+        XCTAssertTrue(paste.isEnabled)
+        paste.tap()
+        let library = app.buttons["clipboard.libraryView"]
+        library.tap()
+        app.buttons["Images"].firstMatch.tap()
+        let clip = app.staticTexts["Image"].firstMatch
+        XCTAssertTrue(clip.waitForExistence(timeout: 10))
+        clip.tap()
+
+        let view = app.buttons["View Actual Size"].firstMatch
+        XCTAssertTrue(view.waitForExistence(timeout: 5))
+        view.tap()
+        XCTAssertTrue(app.buttons["Fit to Screen"].waitForExistence(timeout: 5))
+        app.buttons["Fit to Screen"].tap()
+        app.buttons["Actual Size"].tap()
+        app.buttons["Done"].firstMatch.tap()
+
+        let extract = app.buttons["Extract Text"].firstMatch
+        XCTAssertTrue(extract.waitForExistence(timeout: 5))
+        extract.tap()
+        XCTAssertTrue(app.staticTexts[sampleText].firstMatch.waitForExistence(timeout: 10))
     }
 
     @MainActor
