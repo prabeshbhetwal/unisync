@@ -4,14 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Native Linux platform bridge for UniSync (Wayland wl-clipboard / X11 xclip capture, Secret Service vault, XDG autostart)"
+description = "Native Linux platform bridge for UniSync (X11 x11rb/xclip & Wayland wl-clipboard multi-format capture/write, XDG file actions, Tesseract OCR, XDG autostart)"
 
 [dependencies]
 blake3.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "tiff"] }
 thiserror.workspace = true
+unisync-protocol.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 unisync-core = { path = "../unisync-core" }
-unisync-protocol.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true

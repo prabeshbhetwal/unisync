@@ -49,7 +49,9 @@ use unisync_platform_macos::{
 
 #[cfg(target_os = "linux")]
 use unisync_platform_linux::{
-    set_autostart as linux_set_autostart, spawn_linux_clipboard_monitor, write_clipboard_text,
+    open_path_in_os as linux_open_path, open_url_in_os as linux_open_url,
+    recognize_text_from_image_bytes as linux_tesseract_ocr, set_autostart as linux_set_autostart,
+    simulate_paste_ctrl_v as linux_simulate_paste_ctrl_v, LinuxClipboardService,
 };
 
 fn default_true() -> bool {
@@ -491,6 +493,8 @@ struct AppState {
     clipboard: Mutex<Option<WindowsClipboardService>>,
     #[cfg(target_os = "macos")]
     _mac_clipboard: Mutex<Option<MacosClipboardService>>,
+    #[cfg(target_os = "linux")]
+    linux_clipboard: Mutex<Option<Arc<LinuxClipboardService>>>,
 }
 
 impl AppState {
@@ -606,7 +610,7 @@ impl AppState {
             nearby_pairing: self.engine.nearby_pairing_prompt(),
             appearance: prefs.appearance,
             capture_now_available: true,
-            native_clipboard: cfg!(any(windows, target_os = "macos")),
+            native_clipboard: cfg!(any(windows, target_os = "macos", target_os = "linux")),
             remote_arrivals: prefs.remote_arrivals,
         }
     }
@@ -725,11 +729,15 @@ impl AppState {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = plain_text_only;
-            let text = rec
-                .plain_text_preview()
-                .ok_or("No plain text is available")?;
-            write_clipboard_text(&text).map_err(|e| e.to_string())
+            let svc = self
+                .linux_clipboard
+                .lock()
+                .expect("linux clip lock")
+                .clone()
+                .ok_or_else(|| "The Linux clipboard service is unavailable".to_string())?;
+            svc.write_record_and_wait(rec, plain_text_only)
+                .await
+                .map_err(|e| e.to_string())
         }
     }
 }
@@ -842,16 +850,7 @@ fn open_in_os(path: &Path, reveal_parent: bool) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let target = if reveal_parent {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
-        std::process::Command::new("xdg-open")
-            .arg(target)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        linux_open_path(path, reveal_parent).map_err(|e| e.to_string())
     }
 }
 
@@ -1249,17 +1248,24 @@ fn open_link(state: State<'_, Arc<AppState>>, item_id: String) -> Result<(), Str
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err("Only HTTP and HTTPS links can be opened".into());
     }
-    #[cfg(windows)]
-    let program = "explorer.exe";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let program = "xdg-open";
-    std::process::Command::new(program)
-        .arg(url.as_str())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        linux_open_url(url.as_str()).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(windows)]
+        let program = "explorer.exe";
+        #[cfg(target_os = "macos")]
+        let program = "open";
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let program = "xdg-open";
+        std::process::Command::new(program)
+            .arg(url.as_str())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 async fn send_paste_keystroke() -> Result<(), String> {
@@ -1268,7 +1274,12 @@ async fn send_paste_keystroke() -> Result<(), String> {
     return simulate_paste_ctrl_v().map_err(|e| e.to_string());
     #[cfg(target_os = "macos")]
     return simulate_paste_cmd_v().map_err(|e| e.to_string());
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    return tokio::task::spawn_blocking(linux_simulate_paste_ctrl_v)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string());
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     Err("Automatic paste is unavailable on this desktop. Use the system paste shortcut.".into())
 }
 
@@ -1506,7 +1517,45 @@ async fn run_ocr(
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+async fn run_ocr(
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    thorough: Option<bool>,
+) -> Result<String, String> {
+    let rec = state.record(&item_id)?;
+    let thorough = thorough.unwrap_or_default();
+    if let Some(text) = rec.ocr_text.as_ref().filter(|_| !thorough) {
+        return Ok(text.clone());
+    }
+    let blob = rec
+        .representations
+        .iter()
+        .find(|rep| rep.rep_type == PasteType::Image)
+        .and_then(|rep| rep.blob_ref.as_ref())
+        .ok_or("No image is available")?;
+    let bytes = state
+        .engine
+        .pull_remote_blob(
+            rec.id,
+            blob.blob_hash,
+            blob.total_size_bytes,
+            Some(rec.origin_device_id),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = tokio::task::spawn_blocking(move || linux_tesseract_ocr(&bytes))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if !text.is_empty() {
+        let _ = state.engine.set_ocr_text(rec.id, text.clone()).await;
+    }
+    Ok(text)
+}
+
+#[tauri::command]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
     let rec = state.record(&item_id)?;
@@ -2115,11 +2164,16 @@ fn complete_setup(
             prefs.device_name = Some(clean_name);
         }
         prefs.autostart = autostart;
-        state.engine.update_privacy_config(PrivacyPolicyConfig {
+        let policy = PrivacyPolicyConfig {
             capture_enabled: prefs.capture_enabled,
             excluded_app_ids: Vec::new(),
             excluded_app_substrings: prefs.excluded_apps.clone(),
-        });
+        };
+        state.engine.update_privacy_config(policy.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(svc) = state.linux_clipboard.lock().expect("linux clip lock").as_ref() {
+            svc.set_privacy_policy(policy);
+        }
     }
     if autostart {
         let _ = apply_os_autostart(true);
@@ -2146,11 +2200,16 @@ fn set_capture_enabled(app: AppHandle, state: State<'_, Arc<AppState>>, enabled:
     {
         let mut prefs = state.prefs.write().expect("prefs");
         prefs.capture_enabled = enabled && prefs.setup_completed;
-        state.engine.update_privacy_config(PrivacyPolicyConfig {
+        let policy = PrivacyPolicyConfig {
             capture_enabled: prefs.capture_enabled,
             excluded_app_ids: Vec::new(),
             excluded_app_substrings: prefs.excluded_apps.clone(),
-        });
+        };
+        state.engine.update_privacy_config(policy.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(svc) = state.linux_clipboard.lock().expect("linux clip lock").as_ref() {
+            svc.set_privacy_policy(policy);
+        }
     }
     state.save_prefs();
     let _ = app.emit("unisync://changed", ());
@@ -2220,11 +2279,16 @@ fn set_excluded_apps(state: State<'_, Arc<AppState>>, apps: Vec<String>) {
     {
         let mut prefs = state.prefs.write().expect("prefs");
         prefs.excluded_apps = apps.clone();
-        state.engine.update_privacy_config(PrivacyPolicyConfig {
+        let policy = PrivacyPolicyConfig {
             capture_enabled: prefs.setup_completed && prefs.capture_enabled,
             excluded_app_ids: Vec::new(),
             excluded_app_substrings: apps,
-        });
+        };
+        state.engine.update_privacy_config(policy.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(svc) = state.linux_clipboard.lock().expect("linux clip lock").as_ref() {
+            svc.set_privacy_policy(policy);
+        }
     }
     state.save_prefs();
 }
@@ -2427,9 +2491,24 @@ pub fn run() {
             };
 
             #[cfg(target_os = "linux")]
-            {
-                let _ = spawn_linux_clipboard_monitor(engine.clone());
-            }
+            let linux_clipboard_service = {
+                let staging = data_dir.join("staging");
+                let eng_clone = engine.clone();
+                let init_policy = PrivacyPolicyConfig {
+                    capture_enabled: prefs.setup_completed && prefs.capture_enabled,
+                    excluded_app_ids: Vec::new(),
+                    excluded_app_substrings: prefs.excluded_apps.clone(),
+                };
+                match tauri::async_runtime::block_on(async move {
+                    LinuxClipboardService::start_with_policy(eng_clone, staging, init_policy)
+                }) {
+                    Ok(svc) => Some(Arc::new(svc)),
+                    Err(e) => {
+                        warn!("LinuxClipboardService failed to start: {e}");
+                        None
+                    }
+                }
+            };
 
             let plugins_dir = data_dir.join("plugins");
             let _ = std::fs::create_dir_all(&plugins_dir);
@@ -2449,6 +2528,8 @@ pub fn run() {
                 clipboard: Mutex::new(clipboard_service),
                 #[cfg(target_os = "macos")]
                 _mac_clipboard: Mutex::new(mac_clipboard_service),
+                #[cfg(target_os = "linux")]
+                linux_clipboard: Mutex::new(linux_clipboard_service),
             });
 
             // Auto-start authenticated MCP server if user previously enabled it
@@ -2478,12 +2559,6 @@ pub fn run() {
                     loop {
                         match rx.recv().await {
                             Ok(EngineEvent::RemotePasteReceived(record)) => {
-                                #[cfg(target_os = "linux")]
-                                if !record.primary_type.is_media_or_file() {
-                                    if let Some(plain) = record.plain_text_preview() {
-                                        let _ = write_clipboard_text(&plain);
-                                    }
-                                }
                                 let name = st.peer_name_for(record.origin_device_id);
                                 let preview = match record.primary_type {
                                     PasteType::Image => "Image".into(),
