@@ -1730,13 +1730,6 @@ async fn send_files(
         .map(|s| DeviceId::from_hex(&s))
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
-    for id in &ids {
-        state
-            .engine
-            .ensure_connected(*id)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
     let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     Ok(state
         .engine

@@ -816,7 +816,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
           <div className="ws-nearby-grid">
             {onlyUnpaired.map(peer => {
               const isRequesting = requestingPeerId === peer.device_id;
-              return <div className="ws-nearby-card" key={peer.device_id}>
+              return <div className="ws-nearby-card ws-reveal" key={peer.device_id}>
                 <div className="device-icon"><PlatformIcon platform={peer.platform} size={18} /></div>
                 <div className="grow overflow">
                   <strong className="single-line" title={peer.device_name}>{peer.device_name}</strong>
@@ -1273,22 +1273,37 @@ export function SendFilesPage({
     () => sortCirclePeers(status.peers.filter(peer => !peer.is_self)),
     [status.peers],
   );
-  const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
+  const [recipientSelection, setSelectedPeers] = useState<string[] | null>(null);
+  const selectedPeers = recipientSelection ?? [];
   const [stagedPaths, setStagedPaths] = useState<string[]>([]);
   const [note, setNote] = useState("");
   const [sending, setSending] = useState(false);
   const [localNativeDrag, setLocalNativeDrag] = useState(false);
   const [webDragActive, setWebDragActive] = useState(false);
   const webDragDepth = useRef(0);
+  const receiveMenu = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
     setSelectedPeers(prev => {
+      if (prev === null) {
+        const preferred = recipients.find(peer => peer.connected) ?? recipients[0];
+        return preferred ? [preferred.device_id] : null;
+      }
       const valid = prev.filter(id => recipients.some(p => p.device_id === id));
-      if (valid.length > 0) return valid;
-      const preferred = recipients.find(peer => peer.connected) ?? recipients[0];
-      return preferred ? [preferred.device_id] : [];
+      return valid.length === prev.length ? prev : valid;
     });
   }, [recipients]);
+
+  useEffect(() => {
+    const dismissReceiveMenu = (event: PointerEvent) => {
+      const menu = receiveMenu.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) {
+        menu.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", dismissReceiveMenu);
+    return () => document.removeEventListener("pointerdown", dismissReceiveMenu);
+  }, []);
 
   useEffect(() => {
     if (droppedPaths.length > 0) {
@@ -1439,15 +1454,18 @@ export function SendFilesPage({
           .join("\n"),
       );
       if (failed.length) {
-        setSelectedPeers(failed.map(result => result.peer_device_id));
+        setSelectedPeers(current =>
+          current === recipientSelection ? failed.map(result => result.peer_device_id) : current,
+        );
       } else {
-        setStagedPaths([]);
-        setNote("");
+        setStagedPaths(current => current.filter(path => !stagedPaths.includes(path)));
+        setNote(current => current === note ? "" : current);
       }
     } catch (error) {
       notify("Couldn’t send files", String(error));
+    } finally {
+      setSending(false);
     }
-    setSending(false);
   }
 
   async function acceptIntoFolder(transferId: string) {
@@ -1476,7 +1494,7 @@ export function SendFilesPage({
           <h1>Send Files</h1>
           <p>Send files and folders directly to paired devices.</p>
         </div>
-        <details className="ws-receive-menu" onKeyDown={event => {
+        <details ref={receiveMenu} className="ws-receive-menu" onKeyDown={event => {
           if (event.key !== "Escape" || !event.currentTarget.open) return;
           event.preventDefault();
           event.currentTarget.open = false;
@@ -1596,11 +1614,12 @@ export function SendFilesPage({
                   aria-pressed={active}
                   title={presenceDetail(peer) || summary.detail}
                   onClick={() =>
-                    setSelectedPeers(prev =>
-                      active
-                        ? prev.filter(id => id !== peer.device_id)
-                        : [...prev, peer.device_id],
-                    )
+                    setSelectedPeers(prev => {
+                      const selected = prev ?? [];
+                      return selected.includes(peer.device_id)
+                        ? selected.filter(id => id !== peer.device_id)
+                        : [...selected, peer.device_id];
+                    })
                   }
                 >
                   {active && (
