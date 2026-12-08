@@ -35,7 +35,10 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 unisync-platform-windows = { path = "../../../crates/unisync-platform-windows" }
-windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unisync-platform-macos = { path = "../../../crates/unisync-platform-macos" }

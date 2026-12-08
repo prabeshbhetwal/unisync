@@ -50,17 +50,35 @@ fn download(paths: &[PathBuf], first: &Path, folder: &Path) -> io::Result<PathBu
         }
     }
 
-    if paths.len() == 1 {
-        let target = create_folder(folder, Path::new(file_name(first)?))?;
-        return clean_on_error(target, |target| copy_contents(first, target));
-    }
-    let target = create_folder(folder, Path::new("UniSync files"))?;
-    clean_on_error(target, |target| {
+    let staging = tempfile::Builder::new()
+        .prefix(".unisync-download-")
+        .tempdir_in(folder)?;
+    let name = if paths.len() == 1 {
+        copy_contents(first, staging.path())?;
+        Path::new(file_name(first)?)
+    } else {
         for path in paths {
-            copy_entry(path, &target.join(file_name(path)?))?;
+            copy_entry(path, &staging.path().join(file_name(path)?))?;
         }
-        Ok(())
-    })
+        Path::new("UniSync files")
+    };
+    for index in 0.. {
+        let target = destination(folder, name, index);
+        match publish_folder(staging.path(), &target) {
+            Ok(()) => {
+                let _ = staging.keep();
+                return Ok(target);
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    || target.symlink_metadata().is_ok() =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the destination name sequence is unbounded")
 }
 
 fn file_name(path: &Path) -> io::Result<&std::ffi::OsStr> {
@@ -81,27 +99,28 @@ fn destination(folder: &Path, name: &Path, index: usize) -> PathBuf {
     folder.join(numbered)
 }
 
-fn create_folder(folder: &Path, name: &Path) -> io::Result<PathBuf> {
-    for index in 0.. {
-        let target = destination(folder, name, index);
-        match fs::create_dir(&target) {
-            Ok(()) => return Ok(target),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("the destination name sequence is unbounded")
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn publish_folder(source: &Path, target: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
-fn clean_on_error(
-    target: PathBuf,
-    copy: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<PathBuf> {
-    if let Err(error) = copy(&target) {
-        let _ = fs::remove_dir_all(&target);
-        return Err(error);
-    }
-    Ok(target)
+#[cfg(windows)]
+fn publish_folder(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+    unsafe { MoveFileW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr())) }.map_err(|error| {
+        let code = error.code().0 as u32;
+        if code >> 16 == 0x8007 {
+            io::Error::from_raw_os_error((code & 0xffff) as i32)
+        } else {
+            io::Error::other(error)
+        }
+    })
 }
 
 fn copy_contents(source: &Path, target: &Path) -> io::Result<()> {
@@ -165,5 +184,32 @@ mod tests {
             b"nested bytes"
         );
         assert!(path.join("Project/empty").is_dir());
+    }
+
+    #[test]
+    fn bundle_download_does_not_replace_an_existing_directory_or_expose_a_failed_copy() {
+        let staging = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let personal = folder.path().join("UniSync files");
+        fs::create_dir(&personal).unwrap();
+        fs::write(personal.join("notes.txt"), b"personal notes").unwrap();
+        let first = staging.path().join("notes.txt");
+        fs::write(&first, b"synced notes").unwrap();
+        let second = staging.path().join("another.txt");
+        assert!(download(&[first.clone(), second.clone()], &first, folder.path()).is_err());
+        assert_eq!(
+            fs::read(personal.join("notes.txt")).unwrap(),
+            b"personal notes"
+        );
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+
+        fs::write(&second, b"another file").unwrap();
+        let saved = download(&[first.clone(), second], &first, folder.path()).unwrap();
+        assert_eq!(saved, folder.path().join("UniSync files (1)"));
+        assert_eq!(fs::read(saved.join("notes.txt")).unwrap(), b"synced notes");
+        assert_eq!(
+            fs::read(personal.join("notes.txt")).unwrap(),
+            b"personal notes"
+        );
     }
 }

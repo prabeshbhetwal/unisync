@@ -229,6 +229,12 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
 .load-more { margin: var(--us-space-3) auto; }
 .empty { min-height: 180px; height: 100%; display: grid; align-content: center; justify-items: center; gap: var(--us-space-2); text-align: center; padding: var(--us-space-4); }
 .empty > svg { color: var(--us-text-tertiary); margin-bottom: var(--us-space-2); }
+.history-error {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--us-space-2);
+  padding: var(--us-space-2); margin-bottom: var(--us-space-2);
+  border: var(--hairline); border-radius: var(--us-radius-md);
+}
+.history-error small { flex: 1 1 120px; overflow-wrap: anywhere; }
 
 .clip-card {
   position: relative; display: flex; flex-direction: column; gap: var(--us-space-1_5);

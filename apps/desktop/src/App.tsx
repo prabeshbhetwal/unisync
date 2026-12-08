@@ -81,7 +81,7 @@ export default function App() {
   const [view, setView] = useState<View>("history");
   const [collapsed, setCollapsed] = useState(false);
   const [inspector, setInspector] = useState(() => window.innerWidth >= 860);
-  const [startAction, setStartAction] = useState<"edit" | "ocr" | null>(null);
+  const [startAction, setStartAction] = useState<{ itemId: string; action: "edit" | "ocr" } | null>(null);
   const [pairOnOpen, setPairOnOpen] = useState(false);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [showEncryption, setShowEncryption] = useState(false);
@@ -324,9 +324,9 @@ export default function App() {
     setCaptureBusy(false);
   }
 
-  function showDetails(action: "edit" | "ocr" | null = null) {
+  function showDetails(action?: "edit" | "ocr", itemId = history.activeItem?.id) {
     setInspector(true);
-    setStartAction(action);
+    setStartAction(action && itemId ? { itemId, action } : null);
   }
 
   useEffect(() => {
@@ -547,7 +547,9 @@ export default function App() {
             {!status.capture_enabled && <span className="pill paused"><Pause size={12} />Paused</span>}
           </div>}
           <div className="history-scroll" aria-busy={history.loading}>
-            {history.listError && <div className="empty"><p>Couldn’t load clips.</p><small>{history.listError}</small><button className="button secondary" onClick={refresh}>Try again</button></div>}
+            {history.listError && <div className={history.items.length ? "history-error" : "empty"} role="alert">
+              <p>Couldn’t refresh clips.</p><small>{history.listError}</small><button className="button secondary" onClick={refresh}>Try again</button>
+            </div>}
             {!history.items.length && !history.listError && <div className="empty">
               <ClipboardList size={42} /><h2>{history.loading ? "Loading clips…" : hasHistoryFilter ? "No matching clips" : history.pinned ? "No pinned clips" : history.kind ? "No clips of this type yet" : "Your history is empty"}</h2>
               {!history.loading && <p>{hasHistoryFilter ? "Try a different search or tag." : history.pinned ? "Pin a clip to keep it within reach." : "Copy something and it’ll appear here."}</p>}
@@ -562,7 +564,7 @@ export default function App() {
                   sequence={history.multi.indexOf(item.id) + 1} fresh={Boolean(syncUntil && item.origin_device_id !== status.device_id && history.now - item.created_ms < 2000)}
                   dragItems={history.multi.includes(item.id) ? history.multi.map(id => history.items.find(clip => clip.id === id)!) : []}
                   actions={history.actions} onToggle={() => history.toggle(item.id)}
-                  onOcr={() => { history.setActive(item.id); showDetails("ocr"); }}
+                  onOcr={() => { history.setActive(item.id); showDetails("ocr", item.id); }}
                   onSelect={event => {
                     history.select(item.id, event.shiftKey ? "range" : event.ctrlKey || event.metaKey ? "toggle" : undefined);
                     if (!event.shiftKey && !event.ctrlKey && !event.metaKey) showDetails();
@@ -581,11 +583,12 @@ export default function App() {
           </div>}
         </section>
         {inspector && activeItem && <Inspector item={activeItem} key={activeItem.id} origin={status.peers.find(peer => peer.device_id === activeItem.origin_device_id)}
-          onClose={() => { setInspector(false); setStartAction(null); }} startAction={startAction}
+          onClose={() => { setInspector(false); setStartAction(null); }}
+          startAction={startAction?.itemId === activeItem.id ? startAction.action : null}
           actions={history.actions} nativeClipboard={status.native_clipboard} />}
       </main>}
       {view === "send" && <SendFilesPage status={status} transfers={transfers} droppedPaths={droppedPaths}
-        {...{ nativeDragActive }}
+        nativeDragActive={nativeDragActive}
         clearDroppedPaths={() => setDroppedPaths([])} run={run} notify={notify} />}
       {view === "circle" && <CircleHub status={status} nearby={nearby} run={run} notify={notify} pairOnOpen={pairOnOpen} />}
       {view === "settings" && <Settings status={status} appearance={appearance} changeAppearance={changeAppearance}
