@@ -20,8 +20,21 @@ android {
         }
     }
 
+    val releaseKeystore = System.getenv("UNISYNC_ANDROID_KEYSTORE")
+    signingConfigs {
+        if (!releaseKeystore.isNullOrBlank()) {
+            create("unisyncRelease") {
+                storeFile = file(releaseKeystore)
+                storePassword = checkNotNull(System.getenv("UNISYNC_ANDROID_STORE_PASSWORD"))
+                keyAlias = checkNotNull(System.getenv("UNISYNC_ANDROID_KEY_ALIAS"))
+                keyPassword = checkNotNull(System.getenv("UNISYNC_ANDROID_KEY_PASSWORD"))
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("unisyncRelease")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

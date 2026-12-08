@@ -1,3 +1,5 @@
+mod android_migration;
+
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
 use std::io::{self, Read};
@@ -129,6 +131,11 @@ enum Commands {
         #[command(subcommand)]
         action: UpdateCmd,
     },
+    /// Export or verify a v0.2.0 Android migration archive.
+    AndroidMigration {
+        #[command(subcommand)]
+        action: android_migration::MigrationCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -254,6 +261,12 @@ async fn main() {
         Commands::Update { action } => {
             if let Err(e) = run_update_command(&data_dir, action).await {
                 eprintln!("update error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::AndroidMigration { action } => {
+            if let Err(error) = android_migration::run(action) {
+                eprintln!("Android migration: {error}");
                 std::process::exit(1);
             }
         }
@@ -433,7 +446,9 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
                 reason,
             },
         },
-        Commands::Daemon { .. } | Commands::Update { .. } => unreachable!(),
+        Commands::Daemon { .. } | Commands::Update { .. } | Commands::AndroidMigration { .. } => {
+            unreachable!()
+        }
     };
 
     let resp = transact(data_dir, req).await?;

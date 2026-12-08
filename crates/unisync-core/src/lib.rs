@@ -3,6 +3,8 @@
 //! Pure-Rust core compiled natively for macOS, Windows, Linux, Android (UniFFI), and iOS (UniFFI).
 
 pub mod backup;
+#[cfg(feature = "android-migration")]
+pub mod android_migration;
 pub mod blob_store;
 pub mod circle;
 pub mod clock;

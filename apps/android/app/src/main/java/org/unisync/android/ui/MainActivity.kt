@@ -8,9 +8,13 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.state.captureClipboardNow
 import org.unisync.android.ui.theme.UniSyncPrefs
+import org.unisync.android.ui.theme.UniSyncTheme
 import org.unisync.android.ui.theme.rememberUniSyncPrefsState
 import org.unisync.android.ui.theme.resolveDarkTheme
 import java.io.File
@@ -20,9 +24,11 @@ import java.io.File
  * `ui/components` and `ui/state` packages; the theme in `ui/theme` (Encrypted Precision, DESIGN.md §10).
  */
 class MainActivity : ComponentActivity() {
+    private var profileReady by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        UniSyncForegroundService.start(this)
+        if (filesDir.resolve("unisync-data").exists()) startProfile()
 
         // Ensure default incoming direct file transfer folder exists (Downloads/UniSync)
         runCatching {
@@ -43,13 +49,24 @@ class MainActivity : ComponentActivity() {
                 )
                 onDispose { }
             }
-            UniSyncApp(prefs)
+            if (profileReady) {
+                UniSyncApp(prefs)
+            } else {
+                UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
+                    AndroidMigrationScreen(onReady = ::startProfile)
+                }
+            }
         }
+    }
+
+    private fun startProfile() {
+        UniSyncForegroundService.start(this)
+        profileReady = true
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)) {
+        if (hasFocus && profileReady && UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)) {
             captureClipboardNow(this, "UniSync")
         }
     }
