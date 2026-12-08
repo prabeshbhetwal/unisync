@@ -1,0 +1,431 @@
+use super::*;
+use crate::relay_client::MailboxEntry;
+use std::collections::HashSet;
+use std::future::Future;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use tempfile::tempdir;
+
+const TOKEN: &str = "local-mailbox-integration-test";
+
+struct TestRelay(Child);
+
+impl TestRelay {
+    async fn start(binary: &Path, addr: SocketAddr, data_dir: &Path) -> Self {
+        let mut command = Command::new(binary);
+        command
+            .args(["--bind", &addr.to_string(), "--token", TOKEN, "--data-dir"])
+            .arg(data_dir)
+            .args(["--max-per-tag", "64", "--max-ttl-secs", "86400"])
+            .env_remove("UNISYNC_RELAY_IN_MEMORY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let relay = Self(command.spawn().expect("start the companion relay binary"));
+        let http = reqwest::Client::new();
+        let health = format!("http://{addr}/healthz");
+        eventually("relay listening with persistent storage", || async {
+            let response = http.get(&health).send().await.ok()?;
+            let body = response.json::<serde_json::Value>().await.ok()?;
+            (body["persistent"] == true).then_some(())
+        })
+        .await;
+        relay
+    }
+}
+
+impl Drop for TestRelay {
+    fn drop(&mut self) {
+        // Abrupt termination exercises recovery from persisted data, without a shutdown flush.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn eventually<T, F: Future<Output = Option<T>>>(
+    description: &str,
+    mut attempt: impl FnMut() -> F,
+) -> T {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(result) = attempt().await {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {description}"))
+}
+
+fn test_device(
+    path: &Path,
+    platform: PlatformKind,
+) -> (DeviceIdentity, DeviceProfile, EngineConfig) {
+    std::fs::create_dir_all(path).unwrap();
+    let identity = PlatformSecretVault::new(path.join("identity.vault"))
+        .load_or_create_identity()
+        .unwrap();
+    let mut config =
+        EngineConfig::default_for(path.into(), platform.display_name().into(), platform);
+    config.bind_addr = "127.0.0.1:0".parse().unwrap();
+    config.enable_iroh = false;
+    config.enable_mdns = false;
+    config.url_previews_enabled = false;
+    let profile = DeviceProfile {
+        device_id: identity.device_id(),
+        device_name: config.device_name.clone(),
+        platform,
+        os_version: config.os_version.clone(),
+        app_version: config.app_version.clone(),
+        ed25519_pub: identity.ed25519_public_bytes(),
+        x25519_pub: identity.x25519_public_bytes(),
+        iroh_node_id: None,
+        // Even when both processes are running, they have no discovery or dial targets.
+        endpoints: Vec::new(),
+    };
+    (identity, profile, config)
+}
+
+async fn capture(engine: &Arc<UniSyncEngine>, text: String, formats: &[&str]) -> Uuid {
+    engine
+        .capture_local_text(
+            text,
+            None,
+            None,
+            &ClipboardProbe {
+                advertised_formats: formats.iter().map(|name| (*name).into()).collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+async fn read_mailbox(client: &RelayClient, tag: &str) -> Vec<MailboxEntry> {
+    let mut entries = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = client
+            .poll_mailbox(tag, after)
+            .await
+            .expect("companion relay must implement ordered mailbox pagination");
+        let Some(last) = page.last() else {
+            return entries;
+        };
+        after = last.sequence;
+        entries.extend(page);
+        assert!(entries.len() < 64, "fixture produced too many envelopes");
+    }
+}
+
+fn delivered_ids(entries: &[MailboxEntry], route: CircleId, key: &[u8; 32]) -> HashSet<Uuid> {
+    entries
+        .iter()
+        .map(
+            |entry| match open_relay_envelope(route, key, &entry.envelope).unwrap() {
+                WireMessage::ReplicaPush { state, live: false } => state.base.id,
+                message => panic!("unexpected outgoing mailbox message: {message:?}"),
+            },
+        )
+        .collect()
+}
+
+fn assert_history_events(events: &mut broadcast::Receiver<EngineEvent>, expected: &HashSet<Uuid>) {
+    let mut received = HashSet::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            EngineEvent::RemotePasteReceived(record) => {
+                panic!(
+                    "offline record {} reached the live clipboard event",
+                    record.id
+                );
+            }
+            EngineEvent::RemoteHistoryUpdated(record) => {
+                assert!(received.insert(record.id), "duplicate history event");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(&received, expected);
+}
+
+/// Set UNISYNC_RELAY_TEST_BIN to the built companion relay executable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the companion relay executable in UNISYNC_RELAY_TEST_BIN"]
+async fn replication_native_mailbox_survives_relay_and_client_restarts() {
+    let binary = PathBuf::from(std::env::var_os("UNISYNC_RELAY_TEST_BIN").unwrap());
+    let data = tempdir().unwrap();
+    let relay_data = data.path().join("relay");
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let url = format!("http://{addr}");
+    let relay = TestRelay::start(&binary, addr, &relay_data).await;
+    let http = RelayClient::new(url.clone(), Some(TOKEN.into()));
+    let (sender_identity, sender_profile, sender_config) =
+        test_device(&data.path().join("sender"), PlatformKind::Windows);
+    let (receiver_identity, receiver_profile, receiver_config) =
+        test_device(&data.path().join("receiver"), PlatformKind::Linux);
+    let (apple_identity, apple_profile, apple_config) =
+        test_device(&data.path().join("apple"), PlatformKind::MacOs);
+    let mut membership = CircleManager::create(&sender_identity, sender_profile).unwrap();
+    membership
+        .add_member(&sender_identity, receiver_profile.clone())
+        .unwrap();
+    membership
+        .add_member(&sender_identity, apple_profile.clone())
+        .unwrap();
+    let snapshot = membership.snapshot();
+    for (identity, config) in [
+        (&sender_identity, &sender_config),
+        (&receiver_identity, &receiver_config),
+        (&apple_identity, &apple_config),
+    ] {
+        Storage::open(config.data_dir.join("unisync.db"), identity.db_master_key())
+            .unwrap()
+            .save_circle_snapshot(snapshot)
+            .unwrap();
+    }
+    let circle = membership.circle_id();
+    let epoch = membership.current_epoch();
+    let (receiver_route, receiver_key) = mailbox_key(
+        &sender_identity,
+        circle,
+        &snapshot.circle_secret_epoch_key,
+        &receiver_profile,
+        sender_identity.device_id(),
+    )
+    .unwrap();
+    let (apple_route, apple_key) = mailbox_key(
+        &sender_identity,
+        circle,
+        &snapshot.circle_secret_epoch_key,
+        &apple_profile,
+        sender_identity.device_id(),
+    )
+    .unwrap();
+    let receiver_tag = hex::encode(compute_relay_routing_tag(receiver_route, epoch));
+    let apple_tag = hex::encode(compute_relay_routing_tag(apple_route, epoch));
+    let route_checkpoint = http.checkpoint_key(&receiver_tag);
+    let sender = UniSyncEngine::start(sender_config.clone()).await.unwrap();
+    let mut public_ids = HashSet::new();
+    for index in 0..10 {
+        public_ids.insert(capture(&sender, format!("offline record {index}"), &[]).await);
+    }
+    let tombstone = capture(&sender, "offline delete".into(), &[]).await;
+    public_ids.insert(tombstone);
+    sender.delete_item(tombstone, false).await.unwrap();
+    let mut legacy = sender.storage.get_item(tombstone).unwrap().unwrap();
+    legacy.id = Uuid::now_v7();
+    legacy.is_deleted = false;
+    sender
+        .storage
+        .insert_or_merge_paste(&legacy, &[], false)
+        .unwrap();
+    sender.configure_relay(Some(url.clone()), Some(TOKEN.into()));
+    let web_id = capture(&sender, "browser-compatible fresh capture".into(), &[]).await;
+    public_ids.insert(web_id);
+    let private = capture(
+        &sender,
+        "local-only record".into(),
+        &["dyn.com.rustdesk.owner"],
+    )
+    .await;
+    let skip_apple = capture(
+        &sender,
+        "non-Apple record".into(),
+        &["com.apple.is-remote-clipboard"],
+    )
+    .await;
+    let receiver_ids: HashSet<_> = public_ids.iter().copied().chain([skip_apple]).collect();
+    let uploaded = eventually(
+        "multiple mailbox pages while both recipients are offline",
+        || async {
+            let receiver = read_mailbox(&http, &receiver_tag).await;
+            let apple = read_mailbox(&http, &apple_tag).await;
+            (receiver.len() == receiver_ids.len() && apple.len() == public_ids.len())
+                .then_some((receiver, apple))
+        },
+    )
+    .await;
+    assert_eq!(
+        delivered_ids(&uploaded.0, receiver_route, &receiver_key),
+        receiver_ids
+    );
+    assert_eq!(
+        delivered_ids(&uploaded.1, apple_route, &apple_key),
+        public_ids
+    );
+    // The unchanged web reader polls the original circle-wide route for PushPaste.
+    let browser = http
+        .poll_messages(circle, epoch, &snapshot.circle_secret_epoch_key, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        browser.len(),
+        1,
+        "only the eligible fresh capture is published to web"
+    );
+    let (envelope, message) = &browser[0];
+    assert_eq!(envelope.envelope_id, web_id);
+    let WireMessage::PushPaste(web_record) = message else {
+        panic!("expected browser-compatible PushPaste")
+    };
+    assert_eq!(web_record.id, web_id);
+    assert_eq!(
+        web_record.plain_text_preview().as_deref(),
+        Some("browser-compatible fresh capture")
+    );
+    assert!(sender.connected_peers().await.is_empty());
+    sender.configure_relay(None, None);
+    sender.shutdown();
+    drop(sender);
+
+    let last_before_restart = uploaded.0.last().unwrap().sequence;
+    drop(relay);
+    let relay = TestRelay::start(&binary, addr, &relay_data).await;
+    let persisted = read_mailbox(&http, &receiver_tag).await;
+    assert_eq!(persisted.last().unwrap().sequence, last_before_restart);
+    assert_eq!(
+        delivered_ids(&persisted, receiver_route, &receiver_key),
+        receiver_ids
+    );
+
+    let receiver = UniSyncEngine::start(receiver_config.clone()).await.unwrap();
+    let mut events = receiver.subscribe();
+    receiver.configure_relay(Some(url.clone()), Some(TOKEN.into()));
+    eventually(
+        "recipient applies both pages and persists inbound checkpoint",
+        || async {
+            (receiver
+                .storage
+                .mailbox_checkpoint(&route_checkpoint)
+                .unwrap()
+                == last_before_restart)
+                .then_some(())
+        },
+    )
+    .await;
+    assert_history_events(&mut events, &receiver_ids);
+    assert!(
+        receiver
+            .storage
+            .get_item(tombstone)
+            .unwrap()
+            .unwrap()
+            .is_deleted
+    );
+    assert!(receiver.storage.get_item(private).unwrap().is_none());
+    assert_eq!(
+        receiver
+            .storage
+            .get_item(skip_apple)
+            .unwrap()
+            .unwrap()
+            .plain_text_preview()
+            .as_deref(),
+        Some("non-Apple record")
+    );
+    assert!(receiver.connected_peers().await.is_empty());
+    let duplicate = receiver
+        .storage
+        .replica_for_delivery(circle, skip_apple)
+        .unwrap()
+        .unwrap();
+    receiver.configure_relay(None, None);
+    receiver.shutdown();
+    drop(receiver);
+    drop(relay);
+    let _relay = TestRelay::start(&binary, addr, &relay_data).await;
+
+    // A delayed retry has an older client timestamp and a new server sequence.
+    let delayed_retry = crate::crypto::seal_relay_envelope(
+        receiver_route,
+        epoch,
+        &receiver_key,
+        &WireMessage::ReplicaPush {
+            state: Box::new(duplicate),
+            live: true,
+        },
+        now_unix_ms() - 60_000,
+        600,
+    )
+    .unwrap();
+    reqwest::Client::new()
+        .post(format!("{url}/v1/envelopes"))
+        .bearer_auth(TOKEN)
+        .json(&delayed_retry)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let duplicate_sequence = read_mailbox(&http, &receiver_tag)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    assert!(duplicate_sequence > last_before_restart);
+    let receiver = UniSyncEngine::start(receiver_config).await.unwrap();
+    assert_eq!(
+        receiver
+            .storage
+            .mailbox_checkpoint(&route_checkpoint)
+            .unwrap(),
+        last_before_restart
+    );
+    let mut events = receiver.subscribe();
+    receiver.configure_relay(Some(url.clone()), Some(TOKEN.into()));
+    eventually("recipient checkpoints retry after restart", || async {
+        (receiver
+            .storage
+            .mailbox_checkpoint(&route_checkpoint)
+            .unwrap()
+            == duplicate_sequence)
+            .then_some(())
+    })
+    .await;
+    assert_history_events(&mut events, &HashSet::new());
+
+    let sender = UniSyncEngine::start(sender_config.clone()).await.unwrap();
+    let recipient = receiver.device_id();
+    let pending = |peer, platform| {
+        sender
+            .storage
+            .pending_replicas(circle, peer, platform, "", 32)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(pending(recipient, PlatformKind::Linux), receiver_ids.len());
+    sender.configure_relay(Some(url), Some(TOKEN.into()));
+    eventually(
+        "sender reads reverse-mailbox acknowledgments after its restart",
+        || async { (pending(recipient, PlatformKind::Linux) == 0).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        pending(apple_profile.device_id, PlatformKind::MacOs),
+        public_ids.len()
+    );
+    assert!(sender.connected_peers().await.is_empty());
+    sender.shutdown();
+    receiver.shutdown();
+    drop(sender);
+    let reopened = Storage::open(
+        sender_config.data_dir.join("unisync.db"),
+        sender_identity.db_master_key(),
+    )
+    .unwrap();
+    assert!(reopened
+        .pending_replicas(circle, recipient, PlatformKind::Linux, "", 32)
+        .unwrap()
+        .is_empty());
+}

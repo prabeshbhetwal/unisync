@@ -1,4 +1,4 @@
-use crate::circle::{CircleEpoch, DeviceProfile};
+use crate::circle::{CircleEpoch, CircleKeyGrant, DeviceProfile};
 use crate::pairing::PairingMessage;
 use crate::types::{
     CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, TransferFileEntry,
@@ -37,6 +37,31 @@ pub struct RelayEnvelope {
     pub ttl_secs: u64,
 }
 
+/// Persistent audience for an item and its mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharingScope {
+    Local,
+    NonApple,
+    Circle,
+}
+
+impl SharingScope {
+    pub fn allows(self, platform: crate::PlatformKind) -> bool {
+        match self {
+            Self::Local => false,
+            Self::NonApple => !platform.is_apple(),
+            Self::Circle => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaState {
+    pub scope: SharingScope,
+    pub base: PasteRecord,
+    pub mutations: Vec<PasteMutation>,
+}
+
 /// Top-level wire message exchanged over QUIC / iroh streams (always inside TLS 1.3 mTLS
 /// except `Pairing` which runs its own authenticated & encrypted SPAKE2 handshake).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +70,19 @@ pub enum WireMessage {
     Hello {
         protocol_version: u32,
         device: DeviceProfile,
+        /// Echoed by the accepting peer before either side publishes a ready session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_hash: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<crate::types::TransportTier>,
+        /// Authenticated iroh endpoint and relay hints, independent of the direct QUIC port.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iroh_contact: Option<String>,
+        /// Session this peer currently serves. Nil means none; absent means legacy negotiation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incumbent: Option<Uuid>,
         circle_id: CircleId,
         circle_epoch: u64,
     },
@@ -68,6 +106,15 @@ pub enum WireMessage {
         cursors: Vec<(DeviceId, HlcTimestamp)>,
         /// Highest circle epoch known locally.
         circle_epoch: u64,
+    },
+    ReplicaHello,
+    ReplicaPush {
+        state: Box<ReplicaState>,
+        live: bool,
+    },
+    ReplicaAck {
+        item_id: Uuid,
+        digest: [u8; 32],
     },
     /// Live or catch-up clipboard item push (metadata + inline representations; blobs pulled lazily).
     PushPaste(PasteRecord),
@@ -113,6 +160,17 @@ pub enum WireMessage {
         reason: Option<String>,
         resume_offsets: Vec<TransferResumeOffset>,
     },
+    /// Query a retained decision or the durable prefix of an interrupted file.
+    FileTransferQuery {
+        transfer_id: Uuid,
+        file_index: Option<u32>,
+    },
+    FileTransferCheckpoint {
+        transfer_id: Uuid,
+        file_index: u32,
+        offset: u64,
+        completed: bool,
+    },
     /// Header on a dedicated long-lived QUIC/iroh bidirectional stream carrying a single file
     /// of unlimited size in constant RAM (`[u32_be chunk_len][bytes]...` terminated by `0u32`,
     /// followed by `FileTransferFileComplete`).
@@ -142,22 +200,73 @@ pub enum WireMessage {
         transfer_id: Uuid,
         reason: Option<String>,
     },
+    // ---------------------------------------------------------------------------------
+    // v0.2.1+ circle reconciliation (appended; never reorder variants above this line).
+    // ---------------------------------------------------------------------------------
+    /// Authenticated circle catch-up request sent on its own bidirectional stream right after
+    /// a trusted session becomes ready (or when a gap / competing head is detected).
+    CircleSyncRequest {
+        circle_id: CircleId,
+        /// Requester's head epoch number.
+        head_epoch: u64,
+        /// `epoch_hash()` of the requester's head epoch.
+        head_hash: [u8; 32],
+        /// Rotation-epoch hash the requester's current key is bound to (`None` = legacy key).
+        key_epoch_hash: Option<[u8; 32]>,
+    },
+    /// Reply to `CircleSyncRequest` (also pushed unsolicited to a peer on a losing branch).
+    CircleSyncResponse {
+        circle_id: CircleId,
+        /// `true` when `epochs` is the full chain from epoch 0 (requester head not on our
+        /// chain), `false` when it is the suffix after the requester's head.
+        full_chain: bool,
+        epochs: Vec<CircleEpoch>,
+        /// Present only when the requester is an active member of the responder's head.
+        key_grant: Option<CircleKeyGrant>,
+    },
+    /// Live delivery of a rotated circle key bound to its rotation epoch hash.
+    CircleKeyGrant(CircleKeyGrant),
+    /// Both peers selected this authenticated link for application traffic.
+    SessionReady { session: Uuid },
 }
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.
 pub fn encode_frame(msg: &WireMessage) -> Result<Vec<u8>, ProtocolError> {
-    let mut payload = Vec::new();
-    ciborium::into_writer(msg, &mut payload).map_err(|e| ProtocolError::Encode(e.to_string()))?;
-    if payload.len() > MAX_FRAME_SIZE {
-        return Err(ProtocolError::FrameTooLarge {
-            size: payload.len(),
-            max: MAX_FRAME_SIZE,
-        });
+    // Encode into the final frame. Large directory manifests must not allocate
+    // a second payload buffer or grow without limit before the size check.
+    struct FrameWriter {
+        bytes: Vec<u8>,
+        payload_size: usize,
     }
-    let len = payload.len() as u32;
-    let mut framed = Vec::with_capacity(4 + payload.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(&payload);
+    impl std::io::Write for FrameWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.payload_size = self.payload_size.saturating_add(data.len());
+            if self.payload_size > MAX_FRAME_SIZE {
+                return Err(std::io::Error::other("wire frame size exceeded"));
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = FrameWriter {
+        bytes: vec![0; 4],
+        payload_size: 0,
+    };
+    if let Err(e) = ciborium::into_writer(msg, &mut writer) {
+        if writer.payload_size > MAX_FRAME_SIZE {
+            return Err(ProtocolError::FrameTooLarge {
+                size: writer.payload_size,
+                max: MAX_FRAME_SIZE,
+            });
+        }
+        return Err(ProtocolError::Encode(e.to_string()));
+    }
+    let mut framed = writer.bytes;
+    framed[..4].copy_from_slice(&(writer.payload_size as u32).to_be_bytes());
     Ok(framed)
 }
 
@@ -177,6 +286,28 @@ mod tests {
     use super::*;
     use crate::types::{PasteRepresentation, PasteType, PlatformKind, TransportTier};
     use crate::PROTOCOL_VERSION;
+
+    #[test]
+    fn replication_keeps_the_legacy_summary_wire_shape() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum LegacyMessage {
+            SyncSummary {
+                cursors: Vec<(DeviceId, HlcTimestamp)>,
+                circle_epoch: u64,
+            },
+        }
+
+        let legacy = LegacyMessage::SyncSummary { cursors: Vec::new(), circle_epoch: 2 };
+        let mut payload = Vec::new();
+        ciborium::into_writer(&legacy, &mut payload).unwrap();
+        assert_eq!(decode_payload(&payload).unwrap(), WireMessage::SyncSummary {
+            cursors: Vec::new(),
+            circle_epoch: 2,
+        });
+        let hello = encode_frame(&WireMessage::ReplicaHello).unwrap();
+        assert!(ciborium::from_reader::<LegacyMessage, _>(&hello[4..]).is_err());
+        assert_eq!(decode_payload(&hello[4..]).unwrap(), WireMessage::ReplicaHello);
+    }
 
     #[test]
     fn roundtrip_wire_frame_and_qr_uri() {
@@ -249,6 +380,41 @@ mod tests {
         let parsed = crate::pairing::QrPairingPayload::from_uri(&uri).expect("qr decode");
         assert_eq!(parsed, qr);
         assert_eq!(PlatformKind::MacOs.display_name(), "macOS");
+    }
+
+    #[test]
+    fn circle_reconciliation_frames_roundtrip_and_legacy_variants_unchanged() {
+        let cid = CircleId([3u8; 16]);
+        let grant = CircleKeyGrant {
+            circle_id: cid,
+            key_epoch: 4,
+            rotation_epoch_hash: [5u8; 32],
+            circle_secret_epoch_key: [6u8; 32],
+            verified: true,
+        };
+        for msg in [
+            WireMessage::CircleSyncRequest {
+                circle_id: cid,
+                head_epoch: 2,
+                head_hash: [1u8; 32],
+                key_epoch_hash: None,
+            },
+            WireMessage::CircleSyncResponse {
+                circle_id: cid,
+                full_chain: false,
+                epochs: vec![],
+                key_grant: Some(grant.clone()),
+            },
+            WireMessage::CircleKeyGrant(grant),
+            WireMessage::CircleKeyRotation {
+                circle_id: cid,
+                epoch: 4,
+                circle_secret_epoch_key: [6u8; 32],
+            },
+        ] {
+            let framed = encode_frame(&msg).unwrap();
+            assert_eq!(decode_payload(&framed[4..]).unwrap(), msg);
+        }
     }
 
     #[test]

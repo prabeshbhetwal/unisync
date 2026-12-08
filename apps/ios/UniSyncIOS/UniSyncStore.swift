@@ -22,6 +22,8 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
     @Published private(set) var nativeState: NativeStoreState = .local
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var refreshGeneration = 0
+    private var statusGeneration = 0
+    private var presencePoll: Task<Void, Never>?
     private let bridge = UniSyncIOSBridge.shared
     var nativeMode: Bool { nativeState != .local }
     var nativeReady: Bool { nativeState == .ready }
@@ -45,6 +47,7 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
                 let _: NativeStart = try self.decode(response)
                 self.nativeState = .ready
                 self.refresh()
+                self.startPresencePoll()
             } catch { self.nativeState = .failed; self.message = "Native engine could not start: \(error.localizedDescription)" }
         }
     }
@@ -59,7 +62,9 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
     func refresh() {
         guard nativeReady else { return }
         refreshGeneration += 1
+        statusGeneration += 1
         let generation = refreshGeneration
+        let statusGen = statusGeneration
         Task { [weak self] in
             let responses = await Task.detached { (UniSyncIOSBridge.shared.search(limit: 200), UniSyncIOSBridge.shared.status(), UniSyncIOSBridge.shared.listTransfers()) }.value
             guard let self, generation == self.refreshGeneration else { return }
@@ -67,11 +72,45 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
                 let records: [NativeRecord] = try self.decode(responses.0)
                 let status: NativeStatus = try self.decode(responses.1)
                 self.items = records.map(\.item)
-                self.circle = CircleStatus(peers: status.peers.filter { !$0.is_self }.map(\.peer), epoch: status.circle_id == nil ? nil : status.circle_epoch)
+                if statusGen == self.statusGeneration { self.apply(status) }
                 if let list: [NativeFileTransfer] = try? self.decode(responses.2) {
                     self.transfers = list
                 }
             } catch { self.message = "Could not refresh native data: \(error.localizedDescription)" }
+        }
+    }
+
+    /// Foreground entry: wake discovery and retries, then re-read presence. The 4s poll does not call this.
+    func noteForeground() {
+        guard nativeReady else { return }
+        Task.detached { _ = UniSyncIOSBridge.shared.refreshConnectivity() }
+        refreshPresence()
+    }
+
+    /// Re-reads peer presence without replacing the clipboard list, so a missed engine callback cannot leave a device online.
+    func refreshPresence() {
+        guard nativeReady else { return }
+        statusGeneration += 1
+        let generation = statusGeneration
+        Task { [weak self] in
+            let response = await Task.detached { UniSyncIOSBridge.shared.status() }.value
+            guard let self, generation == self.statusGeneration else { return }
+            if let status: NativeStatus = try? self.decode(response) { self.apply(status) }
+        }
+    }
+
+    private func apply(_ status: NativeStatus) {
+        circle = CircleStatus(peers: status.peers.filter { !$0.is_self }.map(\.peer), epoch: status.circle_id == nil ? nil : status.circle_epoch)
+    }
+
+    private func startPresencePoll() {
+        presencePoll?.cancel()
+        presencePoll = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                self?.refreshPresence()
+            }
         }
     }
     func capture() {

@@ -240,7 +240,20 @@ pub fn seal_relay_envelope(
     created_at_ms: u64,
     ttl_secs: u64,
 ) -> Result<RelayEnvelope, CryptoError> {
-    let envelope_id = Uuid::now_v7();
+    seal_relay_envelope_with_id(
+        circle_id, epoch, circle_secret_epoch_key, msg, created_at_ms, ttl_secs, Uuid::now_v7(),
+    )
+}
+
+pub(crate) fn seal_relay_envelope_with_id(
+    circle_id: CircleId,
+    epoch: u64,
+    circle_secret_epoch_key: &[u8; 32],
+    msg: &WireMessage,
+    created_at_ms: u64,
+    ttl_secs: u64,
+    envelope_id: Uuid,
+) -> Result<RelayEnvelope, CryptoError> {
     let routing_tag = compute_relay_routing_tag(circle_id, epoch);
     let mut info = b"unisync-relay-item-key-v1".to_vec();
     info.extend_from_slice(envelope_id.as_bytes());

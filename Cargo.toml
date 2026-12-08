@@ -11,6 +11,7 @@ members = [
     "crates/unisync-ffi",
     "crates/unisync-mcp",
     "crates/unisync-plugins",
+    "crates/unisync-presence",
     "crates/unisync-relay",
     "apps/desktop/src-tauri",
 ]

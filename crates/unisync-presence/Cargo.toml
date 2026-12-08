@@ -1,0 +1,10 @@
+[package]
+name = "unisync-presence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Circle presence assembly and single-owner data-directory lock for UniSync desktop and daemon"
+
+[dependencies]
+serde = { workspace = true }

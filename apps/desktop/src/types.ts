@@ -81,6 +81,15 @@ export interface PeerDto {
   transport_tier: TransportTier | null;
   iroh_node_id: string | null;
   endpoints: string[];
+  seen_on_lan: boolean;
+  last_seen_ms: number | null;
+  last_connected_ms: number | null;
+  last_error: string | null;
+  next_retry_ms: number | null;
+  direct_lookup_ready: boolean;
+  direct_close_reason: string | null;
+  iroh_lookup_ready: boolean;
+  iroh_close_reason: string | null;
 }
 
 export interface DiscoveredPeerDto {

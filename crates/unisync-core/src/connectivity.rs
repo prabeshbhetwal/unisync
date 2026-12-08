@@ -1,0 +1,1048 @@
+use super::*;
+use crate::network::DiscoveryUpdate;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(8);
+const CONTACT_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+impl UniSyncEngine {
+    pub(super) fn remember_pairing_address(
+        &self,
+        circle: CircleId,
+        peer: DeviceId,
+        address: SocketAddr,
+    ) {
+        let mut contact = self.saved_contact(peer);
+        contact.observed = now_unix_ms();
+        contact.addresses.retain(|addr| addr != &address);
+        contact.addresses.insert(0, address);
+        if let Ok(json) = serde_json::to_string(&contact) {
+            if let Err(e) = self.storage.save_peer_contact(circle, peer, &json) {
+                warn!("could not persist pairing route: {e}");
+            }
+        }
+    }
+    /// Refresh discovery and retry offline members when a client returns to the foreground.
+    pub fn refresh_connectivity(&self) {
+        self.connectivity.refresh.store(true, Ordering::Release);
+        self.connectivity.wake.notify_one();
+    }
+
+    fn dial_lock(&self, id: DeviceId) -> Arc<AsyncMutex<()>> {
+        self.connectivity
+            .peers
+            .lock()
+            .expect("peer lock")
+            .entry(id)
+            .or_default()
+            .dial
+            .clone()
+    }
+
+    async fn online(&self, id: DeviceId) -> bool {
+        self.peer_links
+            .read()
+            .await
+            .get(&id)
+            .is_some_and(|link| !link.is_closed())
+    }
+
+    pub async fn ensure_connected(self: &Arc<Self>, id: DeviceId) -> Result<(), EngineError> {
+        self.member_profile(id)?;
+        let _guard = self.dial_lock(id).lock_owned().await;
+        self.recover_peer(id).await
+    }
+
+    async fn recover_peer(self: &Arc<Self>, id: DeviceId) -> Result<(), EngineError> {
+        let mut stop = self.shutdown_tx.subscribe();
+        if self.connectivity.stopped.load(Ordering::Acquire) {
+            return Err(EngineError::State("engine is stopping".into()));
+        }
+        if self.online(id).await {
+            return Ok(());
+        }
+        let member = self.member_profile(id)?;
+        let discovered = self
+            .connectivity
+            .nearby
+            .read()
+            .expect("discovery lock")
+            .get(&id)
+            .cloned();
+        let saved = self.saved_contact(id);
+        let mut routes = Vec::new();
+        let fresh = discovered
+            .iter()
+            .flat_map(|peer| peer.endpoints.iter())
+            .filter_map(socket_for);
+        // A confirmed address comes first. New mDNS candidates precede pairing-time hints.
+        for addr in saved
+            .addresses
+            .first()
+            .copied()
+            .into_iter()
+            .chain(fresh)
+            .chain(saved.addresses.iter().copied())
+            .chain(member.endpoints.iter().filter_map(socket_for))
+        {
+            if (addr.is_ipv4() || self.quic.local_addr().is_ipv6()) && !routes.contains(&addr) {
+                routes.push(addr);
+            }
+        }
+        let mut attempts = JoinSet::new();
+        for (index, addr) in routes.into_iter().take(24).enumerate() {
+            let engine = self.clone();
+            attempts.spawn(async move {
+                sleep(Duration::from_millis(160 * index as u64)).await;
+                timeout(Duration::from_secs(6), engine.connect_peer_quic(id, addr))
+                    .await
+                    .map_err(|_| {
+                        EngineError::State(format!("direct connection timed out at {addr}"))
+                    })?
+            });
+        }
+        #[cfg(feature = "iroh-transport")]
+        if self.iroh.read().expect("iroh lock").is_some() {
+            let node = hex::encode(member.ed25519_pub);
+            let engine = self.clone();
+            attempts.spawn(async move {
+                sleep(Duration::from_millis(850)).await;
+                timeout(Duration::from_secs(14), engine.connect_peer_iroh(id, &node))
+                    .await
+                    .map_err(|_| EngineError::State("iroh connection timed out".into()))?
+            });
+        }
+        let mut failure = EngineError::State("no usable peer addresses".into());
+        loop {
+            tokio::select! {
+                _ = stop.recv() => return Err(EngineError::State("engine is stopping".into())),
+                result = attempts.join_next() => match result {
+                    Some(Ok(Ok(()))) => return Ok(()),
+                    Some(Ok(Err(error))) => failure = error,
+                    Some(Err(error)) => failure = EngineError::State(error.to_string()),
+                    None => break,
+                }
+            }
+        }
+        if self.online(id).await {
+            return Ok(());
+        }
+        let mut peers = self.connectivity.peers.lock().expect("peer lock");
+        let state = peers.entry(id).or_default();
+        state.failures = (state.failures + 1).min(6);
+        let delay = (1000_u64 << state.failures).min(60000);
+        state.diagnostics.last_error = Some(failure.to_string());
+        state.diagnostics.next_retry_ms =
+            Some(now_unix_ms() + delay + u64::from(rand::random::<u16>()) % 800);
+        Err(failure)
+    }
+
+    pub(super) fn start_connectivity(self: &Arc<Self>) {
+        let engine = self.clone();
+        let stop = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            engine.maintain_connections(stop).await;
+        });
+        #[cfg(feature = "iroh-transport")]
+        if self.config.read().expect("config lock").enable_iroh {
+            let engine = self.clone();
+            let stop = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                engine.maintain_iroh(stop).await;
+            });
+        }
+    }
+
+    async fn maintain_connections(self: Arc<Self>, mut stop: broadcast::Receiver<()>) {
+        let mut timer = tokio::time::interval(Duration::from_secs(3));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_tick = now_unix_ms();
+        let mut interfaces = Vec::new();
+        let mut discovery: Option<tokio::sync::mpsc::Receiver<DiscoveryUpdate>> = None;
+        loop {
+            let check_network = tokio::select! {
+                _ = stop.recv() => break,
+                event = async { discovery.as_mut().expect("active discovery").recv().await }, if discovery.is_some() => {
+                    if let Some(update) = event { self.observe(update); }
+                    else { discovery = None; self.reset_discovery(); }
+                    false
+                }
+                _ = self.connectivity.wake.notified() => self.connectivity.refresh.load(Ordering::Acquire),
+                _ = timer.tick() => true,
+            };
+            if check_network {
+                let now = now_unix_ms();
+                let routes: Vec<_> = enumerate_ranked_endpoints(self.local_quic_addr().port())
+                    .into_iter()
+                    .map(|ep| (ep.ip, ep.prefix_len, ep.interface_name))
+                    .collect();
+                let resumed = now.abs_diff(last_tick) > 12_000;
+                let requested = self.connectivity.refresh.swap(false, Ordering::AcqRel);
+                let changed = requested || interfaces != routes || resumed;
+                last_tick = now;
+                if changed {
+                    let interfaces_changed = !interfaces.is_empty() && interfaces != routes;
+                    if resumed || interfaces_changed {
+                        for link in self.peer_links.read().await.values() {
+                            if resumed || link.quic.is_some() {
+                                link.close(b"network interfaces changed");
+                            }
+                        }
+                    }
+                    interfaces = routes;
+                    discovery = None;
+                    self.reset_discovery();
+                    for state in self
+                        .connectivity
+                        .peers
+                        .lock()
+                        .expect("peer lock")
+                        .values_mut()
+                    {
+                        state.diagnostics.next_retry_ms = None;
+                        state.failures = 0;
+                    }
+                    #[cfg(feature = "iroh-transport")]
+                    if let Some(transport) = self.iroh.read().expect("iroh lock").clone() {
+                        tokio::spawn(async move {
+                            transport.endpoint().network_change().await;
+                        });
+                    }
+                }
+                let config = self.config.read().expect("config lock").clone();
+                if config.enable_mdns && discovery.is_none() {
+                    match MdnsDiscovery::start(
+                        self.device_id(),
+                        &config.device_name,
+                        config.platform,
+                        self.quic.local_addr(),
+                        self.iroh_node_id().as_deref(),
+                    ) {
+                        Ok((daemon, updates)) => {
+                            let mut slot = self.mdns.lock().expect("mdns lock");
+                            if self.connectivity.stopped.load(Ordering::Acquire) {
+                                daemon.shutdown();
+                                break;
+                            }
+                            *slot = Some(daemon);
+                            discovery = Some(updates);
+                        }
+                        Err(error) => debug!("mDNS unavailable: {error}"),
+                    }
+                }
+            }
+            if self.connectivity.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            for peer in self.active_members() {
+                let id = peer.device_id;
+                if id == self.device_id()
+                    || self.online(id).await
+                    || self
+                        .peer_diagnostics(id)
+                        .next_retry_ms
+                        .is_some_and(|at| at > now_unix_ms())
+                {
+                    continue;
+                }
+                if let Ok(guard) = self.dial_lock(id).try_lock_owned() {
+                    let engine = self.clone();
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let _ = engine.recover_peer(id).await;
+                    });
+                }
+            }
+        }
+    }
+
+    fn reset_discovery(&self) {
+        if let Some(daemon) = self.mdns.lock().expect("mdns lock").take() {
+            daemon.shutdown();
+        }
+        self.connectivity
+            .nearby
+            .write()
+            .expect("discovery lock")
+            .clear();
+        let _ = self.events.send(EngineEvent::PeerDiscoveryChanged);
+    }
+
+    fn observe(&self, update: DiscoveryUpdate) {
+        match update {
+            DiscoveryUpdate::Resolved(peer) => {
+                let id = peer.device_id;
+                let mut nearby = self.connectivity.nearby.write().expect("discovery lock");
+                if !nearby.contains_key(&id) && nearby.len() >= 256 {
+                    return;
+                }
+                let changed = nearby.get(&id).is_none_or(|old| {
+                    !old.endpoints
+                        .iter()
+                        .map(socket_for)
+                        .eq(peer.endpoints.iter().map(socket_for))
+                });
+                nearby.insert(id, peer.clone());
+                drop(nearby);
+                if self.member_profile(id).is_ok() {
+                    let mut peers = self.connectivity.peers.lock().expect("peer lock");
+                    let state = peers.entry(id).or_default();
+                    state.diagnostics.last_seen_ms = Some(now_unix_ms());
+                    if changed {
+                        state.diagnostics.next_retry_ms = None;
+                    }
+                }
+                let _ = self.events.send(EngineEvent::PeerDiscovered(peer));
+            }
+            DiscoveryUpdate::Removed(id) => {
+                self.connectivity
+                    .nearby
+                    .write()
+                    .expect("discovery lock")
+                    .remove(&id);
+                let _ = self.events.send(EngineEvent::PeerDiscoveryChanged);
+            }
+        }
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    async fn maintain_iroh(self: Arc<Self>, mut stop: broadcast::Receiver<()>) {
+        loop {
+            let existing = self.iroh.read().expect("iroh lock").clone();
+            let endpoint = match existing {
+                Some(endpoint) => endpoint,
+                None => {
+                    let result = tokio::select! { _ = stop.recv() => return, result = IrohTransport::bind(&self.identity) => result };
+                    match result {
+                        Ok(transport) => {
+                            let endpoint = Arc::new(transport);
+                            let mut slot = self.iroh.write().expect("iroh lock");
+                            if self.connectivity.stopped.load(Ordering::Acquire) {
+                                return;
+                            }
+                            *slot = Some(endpoint.clone());
+                            endpoint
+                        }
+                        Err(error) => {
+                            debug!("iroh unavailable: {error}");
+                            tokio::select! { _ = stop.recv() => return, _ = sleep(Duration::from_secs(15)) => continue }
+                        }
+                    }
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = stop.recv() => return,
+                    incoming = endpoint.endpoint().accept() => {
+                        let Some(incoming) = incoming else { break; };
+                        let engine = self.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Ok(conn)) = timeout(HELLO_TIMEOUT, incoming).await {
+                                engine.handle_incoming_iroh_connection(conn).await;
+                            }
+                        });
+                    }
+                }
+            }
+            self.iroh.write().expect("iroh lock").take();
+            if self.connectivity.stopped.load(Ordering::Acquire) {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct PeerDiagnostics {
+    pub last_seen_ms: Option<u64>,
+    pub last_connected_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub next_retry_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct PeerState {
+    diagnostics: PeerDiagnostics,
+    failures: u8,
+    dial: Arc<AsyncMutex<()>>,
+}
+
+#[derive(Default)]
+pub(super) struct Connectivity {
+    peers: Mutex<HashMap<DeviceId, PeerState>>,
+    nearby: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
+    wake: Notify,
+    refresh: AtomicBool,
+    pub(super) stopped: AtomicBool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Contact {
+    observed: u64,
+    addresses: Vec<SocketAddr>,
+    pub(super) iroh: Option<String>,
+}
+
+pub(super) fn route_tier(ip: IpAddr) -> TransportTier {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) if v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64 => {
+            TransportTier::MeshVpn
+        }
+        IpAddr::V6(v6) if v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] => TransportTier::MeshVpn,
+        _ => TransportTier::Lan,
+    }
+}
+
+fn socket_for(endpoint: &EndpointAddr) -> Option<SocketAddr> {
+    let ip = endpoint.ip.parse::<IpAddr>().ok()?.to_canonical();
+    if ip.is_unspecified() || ip.is_multicast() || endpoint.port == 0 {
+        return None;
+    }
+    Some(SocketAddr::new(ip, endpoint.port))
+}
+
+#[derive(Default)]
+struct SessionSelection {
+    local: Option<Uuid>,
+    remote: Option<Uuid>,
+}
+
+impl SessionSelection {
+    fn retain(&self, incumbent: &ActivePeerLink, candidate: &ActivePeerLink) -> bool {
+        // A restarted peer cannot serve a previously selected connection, even
+        // while our UDP endpoint still considers that connection open.
+        let abandoned = self.local == Some(incumbent.session)
+            && self.remote.is_some_and(|id| id != incumbent.session);
+        let agreed = self.local == Some(incumbent.session) && self.local == self.remote;
+        !abandoned
+            && !incumbent.is_closed()
+            && (incumbent.rank() <= candidate.rank()
+                || (agreed && incumbent.tier <= candidate.tier))
+    }
+}
+
+impl ActivePeerLink {
+    // Rank on information identical at both endpoints, even on asymmetric VPN routes.
+    fn rank(&self) -> (TransportTier, DeviceId, Uuid) {
+        (self.tier, self.initiator, self.session)
+    }
+
+    fn generation(&self) -> (bool, usize) {
+        if let Some(conn) = &self.quic {
+            return (false, conn.stable_id());
+        }
+        #[cfg(feature = "iroh-transport")]
+        if let Some(conn) = &self.iroh {
+            return (true, conn.stable_id());
+        }
+        unreachable!("active connection has a transport")
+    }
+
+    fn peer_selected_existing_session(&self) -> bool {
+        if let Some(quinn::ConnectionError::ApplicationClosed(close)) =
+            self.quic.as_ref().and_then(|conn| conn.close_reason())
+        {
+            return close.reason.as_ref() == b"duplicate connection";
+        }
+        #[cfg(feature = "iroh-transport")]
+        if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
+            self.iroh.as_ref().and_then(|conn| conn.close_reason())
+        {
+            return close.reason.as_ref() == b"duplicate connection";
+        }
+        false
+    }
+
+    fn close(&self, reason: &[u8]) {
+        if let Some(conn) = &self.quic {
+            conn.close(0u32.into(), reason);
+        }
+        #[cfg(feature = "iroh-transport")]
+        if let Some(conn) = &self.iroh {
+            conn.close(0u32.into(), reason);
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        if let Some(conn) = &self.quic {
+            return conn.close_reason().is_some();
+        }
+        #[cfg(feature = "iroh-transport")]
+        if let Some(conn) = &self.iroh {
+            return conn.close_reason().is_some();
+        }
+        true
+    }
+
+    async fn accept(&self) -> Result<(PeerSendStream, PeerRecvStream), EngineError> {
+        if let Some(conn) = &self.quic {
+            let (send, recv) = conn
+                .accept_bi()
+                .await
+                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            return Ok((PeerSendStream::Quic(send), PeerRecvStream::Quic(recv)));
+        }
+        #[cfg(feature = "iroh-transport")]
+        if let Some(conn) = &self.iroh {
+            let (send, recv) = conn
+                .accept_bi()
+                .await
+                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            return Ok((PeerSendStream::Iroh(send), PeerRecvStream::Iroh(recv)));
+        }
+        Err(EngineError::State("peer transport unavailable".into()))
+    }
+}
+
+impl UniSyncEngine {
+    pub fn discovered_peers(&self) -> Vec<DiscoveredPeer> {
+        self.connectivity
+            .nearby
+            .read()
+            .expect("discovery lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn peer_diagnostics(&self, id: DeviceId) -> PeerDiagnostics {
+        self.connectivity
+            .peers
+            .lock()
+            .expect("peer lock")
+            .get(&id)
+            .map(|p| p.diagnostics.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn member_profile(&self, id: DeviceId) -> Result<DeviceProfile, EngineError> {
+        self.circle
+            .read()
+            .expect("circle lock")
+            .as_ref()
+            .and_then(|circle| {
+                circle
+                    .active_members()
+                    .iter()
+                    .find(|peer| peer.device_id == id && id != self.device_id())
+                    .cloned()
+            })
+            .ok_or_else(|| NetworkError::UntrustedPeer(id).into())
+    }
+
+    pub(super) fn saved_contact(&self, id: DeviceId) -> Contact {
+        self.circle_id_and_epoch()
+            .ok()
+            .and_then(|(circle, _)| self.storage.peer_contact(circle, id).ok().flatten())
+            .and_then(|json| serde_json::from_str::<Contact>(&json).ok())
+            .filter(|contact| now_unix_ms().saturating_sub(contact.observed) <= CONTACT_AGE_MS)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn record_connect_error(&self, id: DeviceId, error: &EngineError) {
+        let mut peers = self.connectivity.peers.lock().expect("peer lock");
+        let state = peers.entry(id).or_default();
+        state.diagnostics.last_error = Some(error.to_string());
+    }
+
+    fn hello(
+        &self,
+        session: Option<Uuid>,
+        tier: TransportTier,
+        incumbent: Option<Uuid>,
+    ) -> Result<WireMessage, EngineError> {
+        let (circle_id, circle_epoch, hash) = self.circle_head()?;
+        #[cfg(feature = "iroh-transport")]
+        let iroh_contact = self
+            .iroh
+            .read()
+            .expect("iroh lock")
+            .as_ref()
+            .and_then(|iroh| serde_json::to_string(&iroh.endpoint().addr()).ok());
+        #[cfg(not(feature = "iroh-transport"))]
+        let iroh_contact = None;
+        Ok(WireMessage::Hello {
+            circle_id,
+            circle_epoch,
+            protocol_version: PROTOCOL_VERSION,
+            device: self.local_profile(),
+            session,
+            incumbent: Some(incumbent.unwrap_or_else(Uuid::nil)),
+            route: Some(tier),
+            head_hash: Some(hash),
+            iroh_contact,
+        })
+    }
+
+    /// The transport already authenticated this public key. Former members may receive
+    /// only their own signed removal on the first stream and never enter peer_links.
+    pub(super) async fn accept_authenticated_peer(
+        self: &Arc<Self>,
+        link: ActivePeerLink,
+        public_key: [u8; 32],
+    ) -> Result<(), EngineError> {
+        let id = link.device_id;
+        if self
+            .member_profile(id)
+            .is_ok_and(|member| member.ed25519_pub == public_key)
+        {
+            return self.establish_session(link, None).await;
+        }
+        let notice = {
+            let guard = self.circle.read().expect("circle lock");
+            let circle = guard.as_ref().ok_or(NetworkError::UntrustedPeer(id))?;
+            let (member, epochs) = circle
+                .revocation_for(id)
+                .ok_or(NetworkError::UntrustedPeer(id))?;
+            if member.ed25519_pub != public_key || !circle.is_active_member(&self.device_id()) {
+                return Err(NetworkError::UntrustedPeer(id).into());
+            }
+            (member.x25519_pub, circle.circle_id(), epochs.to_vec())
+        };
+        let (x25519, circle, epochs) = notice;
+        let result = timeout(HELLO_TIMEOUT, async {
+            let (mut send, mut recv) = link.accept().await?;
+            let Some(WireMessage::Hello {
+                circle_id,
+                device,
+                protocol_version,
+                ..
+            }) = recv.read_wire().await?
+            else {
+                return Err(NetworkError::UntrustedPeer(id).into());
+            };
+            if circle_id != circle
+                || protocol_version != PROTOCOL_VERSION
+                || device.device_id != id
+                || device.ed25519_pub != public_key
+                || device.x25519_pub != x25519
+            {
+                return Err(NetworkError::UntrustedPeer(id).into());
+            }
+            send.write_wire(&WireMessage::CircleSyncResponse {
+                circle_id,
+                full_chain: true,
+                epochs,
+                key_grant: None,
+            })
+            .await?;
+            send.finish().await;
+            let _ = recv.read_wire().await;
+            Ok::<_, EngineError>(())
+        })
+        .await;
+        link.close(b"revoked");
+        result.map_err(|_| EngineError::State("revocation notice timed out".into()))?
+    }
+
+    async fn handshake(
+        self: &Arc<Self>,
+        link: &mut ActivePeerLink,
+        selection: &mut SessionSelection,
+    ) -> Result<Option<(CircleId, DeviceProfile, Option<String>)>, EngineError> {
+        let outbound = link.initiator == self.device_id();
+        let (mut send, mut recv) = if outbound {
+            self.open_bi_on_link(link).await?
+        } else {
+            link.accept().await?
+        };
+        selection.local = self
+            .peer_links
+            .read()
+            .await
+            .get(&link.device_id)
+            .filter(|current| !current.is_closed())
+            .map(|current| current.session);
+        let mut sent_hello = self.hello(Some(link.session), link.tier, selection.local)?;
+        if outbound {
+            send.write_wire(&sent_hello).await?;
+        }
+        let first = recv.read_wire().await?;
+        if let Some(WireMessage::CircleSyncResponse {
+            circle_id,
+            full_chain: true,
+            epochs,
+            key_grant: None,
+        }) = first
+        {
+            if outbound && epochs.last().is_some_and(|epoch| {
+                matches!(epoch.body.action, unisync_protocol::CircleAction::RevokeMember { revoked_device_id, .. }
+                    if revoked_device_id == self.device_id())
+            }) {
+                self.apply_circle_sync(link.device_id, circle_id, true, epochs, None, CircleSyncMode::RevocationOnly).await?;
+                send.finish().await;
+            }
+            return Err(EngineError::State("peer refused circle membership".into()));
+        }
+        let Some(WireMessage::Hello {
+            circle_id,
+            circle_epoch,
+            head_hash,
+            device,
+            protocol_version,
+            session,
+            route,
+            iroh_contact,
+            incumbent,
+            ..
+        }) = first
+        else {
+            return Err(EngineError::State(
+                "expected peer Hello; older peers must initiate the connection".into(),
+            ));
+        };
+        let member = self.member_profile(link.device_id)?;
+        if protocol_version != PROTOCOL_VERSION
+            || self.circle_id_and_epoch()?.0 != circle_id
+            || device.device_id != member.device_id
+            || device.ed25519_pub != member.ed25519_pub
+            || device.x25519_pub != member.x25519_pub
+        {
+            return Err(EngineError::State(
+                "peer Hello does not match the trusted identity, protocol or circle".into(),
+            ));
+        }
+        if outbound && session != Some(link.session) {
+            return Err(EngineError::State(
+                "peer did not acknowledge the sync session".into(),
+            ));
+        }
+        if let Some(route) = route {
+            match (link.tier, route) {
+                (
+                    TransportTier::Lan | TransportTier::MeshVpn,
+                    TransportTier::Lan | TransportTier::MeshVpn,
+                ) => link.tier = link.tier.max(route),
+                (TransportTier::P2pIroh, TransportTier::P2pIroh) => {}
+                _ => return Err(EngineError::State("inconsistent sync transport".into())),
+            }
+        }
+        if !outbound {
+            if session == Some(Uuid::nil()) {
+                return Err(EngineError::State("empty peer session ID".into()));
+            }
+            // A v0.2.0 initiator already authenticates to us and sends its circle in Hello.
+            link.session = session.unwrap_or_else(Uuid::new_v4);
+            if session.is_some() {
+                sent_hello = self.hello(session, link.tier, selection.local)?;
+                send.write_wire(&sent_hello).await?;
+            }
+        }
+        let WireMessage::Hello {
+            circle_epoch: local_epoch,
+            head_hash: Some(local_hash),
+            ..
+        } = sent_hello
+        else {
+            unreachable!()
+        };
+        if let Some(remote_hash) = head_hash {
+            if remote_hash != local_hash {
+                self.align_circle_heads(
+                    link.device_id,
+                    circle_id,
+                    circle_epoch,
+                    remote_hash,
+                    &mut send,
+                    &mut recv,
+                )
+                .await?;
+            }
+        } else if local_epoch != circle_epoch {
+            return Err(EngineError::State(
+                "older peer has a different circle epoch; update the peer to reconcile".into(),
+            ));
+        }
+        selection.remote = incumbent;
+        if incumbent.is_some() {
+            if self
+                .peer_links
+                .read()
+                .await
+                .get(&link.device_id)
+                .is_some_and(|old| selection.retain(old, link))
+            {
+                link.close(b"duplicate connection");
+                return Ok(None);
+            }
+            let ready = WireMessage::SessionReady {
+                session: link.session,
+            };
+            let (_, reply) = tokio::try_join!(send.write_wire(&ready), recv.read_wire())?;
+            if reply.as_ref() != Some(&ready) {
+                return Err(EngineError::State(
+                    "peer did not select this sync session".into(),
+                ));
+            }
+        }
+        send.finish().await;
+        Ok(Some((circle_id, device, iroh_contact)))
+    }
+
+    fn circle_head(&self) -> Result<(CircleId, u64, [u8; 32]), EngineError> {
+        let guard = self.circle.read().expect("circle lock");
+        let circle = guard
+            .as_ref()
+            .ok_or_else(|| EngineError::State("missing circle".into()))?;
+        Ok((
+            circle.circle_id(),
+            circle.current_epoch(),
+            circle.head_hash()?,
+        ))
+    }
+
+    // Exchange signed membership history before making any data streams available.
+    // Replaying a valid admission from the losing branch may create another epoch.
+    async fn align_circle_heads(
+        self: &Arc<Self>,
+        peer: DeviceId,
+        circle_id: CircleId,
+        mut remote_epoch: u64,
+        mut remote_hash: [u8; 32],
+        send: &mut PeerSendStream,
+        recv: &mut PeerRecvStream,
+    ) -> Result<(), EngineError> {
+        for _ in 0..4 {
+            let response = {
+                let guard = self.circle.read().expect("circle lock");
+                let c = guard
+                    .as_ref()
+                    .ok_or_else(|| EngineError::State("missing circle".into()))?;
+                if c.circle_id() != circle_id {
+                    return Err(CircleError::CircleIdMismatch.into());
+                }
+                let (full_chain, epochs) = c.sync_payload_for(remote_epoch, &remote_hash);
+                WireMessage::CircleSyncResponse {
+                    circle_id,
+                    full_chain,
+                    epochs,
+                    key_grant: None,
+                }
+            };
+            let (_, received) = tokio::try_join!(send.write_wire(&response), recv.read_wire())?;
+            let Some(WireMessage::CircleSyncResponse {
+                circle_id: offered,
+                full_chain,
+                epochs,
+                ..
+            }) = received
+            else {
+                return Err(EngineError::State("expected signed circle history".into()));
+            };
+            if offered != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            self.apply_circle_sync(
+                peer,
+                circle_id,
+                full_chain,
+                epochs,
+                None,
+                CircleSyncMode::Exchange,
+            )
+            .await?;
+            self.member_profile(peer)?;
+            let (current, epoch, hash) = self.circle_head()?;
+            if current != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            let ack = WireMessage::CircleSyncRequest {
+                circle_id,
+                head_epoch: epoch,
+                head_hash: hash,
+                key_epoch_hash: None,
+            };
+            let (_, confirmed) = tokio::try_join!(send.write_wire(&ack), recv.read_wire())?;
+            let Some(WireMessage::CircleSyncRequest {
+                circle_id: other,
+                head_epoch,
+                head_hash,
+                ..
+            }) = confirmed
+            else {
+                return Err(EngineError::State(
+                    "expected circle head confirmation".into(),
+                ));
+            };
+            if other != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            if hash == head_hash && epoch == head_epoch {
+                return Ok(());
+            }
+            remote_epoch = head_epoch;
+            remote_hash = head_hash;
+        }
+        Err(EngineError::State(
+            "circle head changed during reconciliation".into(),
+        ))
+    }
+
+    pub(super) async fn establish_session(
+        self: &Arc<Self>,
+        mut link: ActivePeerLink,
+        address: Option<SocketAddr>,
+    ) -> Result<(), EngineError> {
+        let mut selection = SessionSelection::default();
+        let exchange = timeout(HELLO_TIMEOUT, self.handshake(&mut link, &mut selection))
+            .await
+            .map_err(|_| EngineError::State("peer Hello timed out".into()))
+            .and_then(|result| result);
+        let (circle, profile, hint) = match exchange {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(()),
+            Err(_)
+                if link.peer_selected_existing_session() && self.online(link.device_id).await =>
+            {
+                return Ok(())
+            }
+            Err(error) => {
+                link.close(b"sync handshake rejected");
+                return Err(error);
+            }
+        };
+        let id = link.device_id;
+        let now = now_unix_ms();
+        {
+            let mut links = self.peer_links.write().await;
+            if self.connectivity.stopped.load(Ordering::Acquire)
+                || self.circle_id_and_epoch()?.0 != circle
+            {
+                link.close(b"circle or engine changed");
+                return Err(EngineError::State(
+                    "circle or engine changed during handshake".into(),
+                ));
+            }
+            self.member_profile(id)?;
+            if let Some(current) = links.get(&id) {
+                if selection.retain(current, &link) {
+                    link.close(b"duplicate connection");
+                    return Ok(());
+                }
+                current.close(b"superseded connection");
+            }
+            links.insert(id, link.clone());
+            info!(peer = %id, route = ?link.tier, session = %link.session, "sync session ready");
+            let mut peers = self.connectivity.peers.lock().expect("peer lock");
+            let state = peers.entry(id).or_default();
+            state.failures = 0;
+            state.diagnostics.last_connected_ms = Some(now);
+            state.diagnostics.last_error = None;
+            state.diagnostics.next_retry_ms = None;
+            let _ = self.events.send(EngineEvent::PeerConnected {
+                device_id: id,
+                device_name: profile.device_name.clone(),
+                tier: link.tier,
+            });
+        }
+        let mut addresses: Vec<_> = address.into_iter().collect();
+        for candidate in profile.endpoints.iter().filter_map(socket_for).take(32) {
+            if !addresses.contains(&candidate) {
+                addresses.push(candidate);
+            }
+        }
+        let contact = Contact {
+            observed: now,
+            addresses,
+            iroh: hint.filter(|s| s.len() <= 8192),
+        };
+        if let Ok(json) = serde_json::to_string(&contact) {
+            if let Err(error) = self.storage.save_peer_contact(circle, id, &json) {
+                warn!("failed to persist authenticated contact for {id}: {error}");
+            }
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.serve_session(link).await;
+        });
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = engine.reconcile_circle_with_peer(id).await {
+                debug!(peer = %id, %error, "circle reconciliation deferred");
+            }
+            if engine.member_profile(id).is_ok() {
+                engine.on_peer_ready(id).await;
+            }
+        });
+        Ok(())
+    }
+
+    async fn serve_session(self: Arc<Self>, link: ActivePeerLink) {
+        let id = link.device_id;
+        let generation = link.generation();
+        let slots = Arc::new(tokio::sync::Semaphore::new(32));
+        let reason = loop {
+            let permit = slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("live stream limiter");
+            let (mut send, mut recv) = match link.accept().await {
+                Ok(streams) => streams,
+                Err(e) => break e.to_string(),
+            };
+            let engine = self.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let Ok(Ok(Some(msg))) = timeout(Duration::from_secs(20), recv.read_wire()).await
+                else {
+                    return;
+                };
+                if engine.member_profile(id).is_err()
+                    || !engine
+                        .peer_links
+                        .read()
+                        .await
+                        .get(&id)
+                        .is_some_and(|current| current.generation() == generation)
+                {
+                    return;
+                }
+                if let WireMessage::FileTransferStreamOpen {
+                    transfer_id,
+                    file_index,
+                    start_offset,
+                    expected_remaining_bytes,
+                } = msg
+                {
+                    engine
+                        .handle_incoming_file_stream(
+                            id,
+                            transfer_id,
+                            file_index,
+                            start_offset,
+                            expected_remaining_bytes,
+                            send,
+                            recv,
+                        )
+                        .await;
+                    return;
+                }
+                if let Some(reply) = engine.handle_trusted_message(id, msg).await {
+                    let _ = timeout(Duration::from_secs(20), send.write_wire(&reply)).await;
+                }
+                send.finish().await;
+            });
+        };
+        let mut links = self.peer_links.write().await;
+        if links
+            .get(&id)
+            .is_some_and(|current| current.generation() == generation)
+        {
+            links.remove(&id);
+            let mut peers = self.connectivity.peers.lock().expect("peer lock");
+            let state = peers.entry(id).or_default();
+            state.diagnostics.last_error = Some(reason);
+            state.diagnostics.next_retry_ms = Some(now_unix_ms());
+            let _ = self
+                .events
+                .send(EngineEvent::PeerDisconnected { device_id: id });
+            self.connectivity.wake.notify_one();
+        }
+    }
+}

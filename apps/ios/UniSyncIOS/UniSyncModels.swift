@@ -26,8 +26,18 @@ struct PasteItem: Identifiable, Codable, Hashable {
     var byteSize: Int? = nil
     var data: Data? = nil
 }
-enum TransportTier: String, Codable { case lan, meshVpn, p2p, relay, offline
-    var title: String { switch self { case .lan: "LAN"; case .meshVpn: "Tailscale"; case .p2p: "P2P"; case .relay: "Relay"; case .offline: "Offline" } }
+enum TransportTier: String, Codable { case lan, meshVpn, p2p, relay, offline, seenOnLan
+    var title: String {
+        switch self {
+        case .lan: "LAN"
+        case .meshVpn: "Tailscale"
+        case .p2p: "P2P"
+        case .relay: "Relay"
+        case .offline: "Offline"
+        case .seenOnLan: "Seen on LAN"
+        }
+    }
+    var colorToken: String { self == .seenOnLan ? "lan" : rawValue }
 }
 struct CirclePeer: Identifiable, Codable {
     var deviceId: String
@@ -35,7 +45,23 @@ struct CirclePeer: Identifiable, Codable {
     var platform: String
     var transportTier: TransportTier
     var online: Bool
+    var seenOnLan = false
+    var lastError: String? = nil
+    var directLookupReady = false
+    var directCloseReason: String? = nil
+    var irohLookupReady = false
+    var irohCloseReason: String? = nil
     var id: String { deviceId }
+    var badgeTier: TransportTier {
+        if online { return transportTier }
+        if seenOnLan { return .seenOnLan }
+        return .offline
+    }
+    var diagnosticsLine: String {
+        let direct = "Direct " + (directLookupReady ? "ready" : "not ready") + (directCloseReason.map { " · \($0)" } ?? "")
+        let iroh = "iroh " + (irohLookupReady ? "ready" : "not ready") + (irohCloseReason.map { " · \($0)" } ?? "")
+        return direct + " · " + iroh
+    }
 }
 struct CircleStatus {
     var peers: [CirclePeer] = []

@@ -25,6 +25,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.PasteItem
@@ -126,6 +129,16 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
     var syncing by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        scope.launch {
+            val fresh = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.refreshConnectivity() }
+                runCatching { UniSyncBridge.getStatus() }.getOrNull()
+            }
+            if (fresh != null) status = fresh
+        }
+    }
+
     LaunchedEffect(stateVersion, query) {
         if (query.isNotEmpty()) delay(120) // search debounce
         val loaded = withContext(Dispatchers.IO) {
@@ -135,6 +148,18 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
         }
         status = loaded.first
         items = loaded.second
+    }
+
+    // Presence can go stale when an engine event is dropped. Re-read status on a short interval
+    // without reloading the clipboard list.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(4_000)
+            val fresh = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.getStatus() }.getOrNull()
+            }
+            if (fresh != null) status = fresh
+        }
     }
 
     // E2EE chip shows "syncing" for at least 1.2 s after engine activity.

@@ -2,8 +2,25 @@ name = "unisync-relay"
 main = "worker.ts"
 compatibility_date = "2026-01-01"
 
-# Create a free KV namespace: `wrangler kv namespace create MAILBOX`
-# Then paste its ID below and set optional secret: `wrangler secret put RELAY_TOKEN`
-[[kv_namespaces]]
-binding = "MAILBOX"
-id = "REPLACE_WITH_YOUR_FREE_KV_NAMESPACE_ID"
+# Strongly consistent per-mailbox Durable Object (SQLite-backed — included on Workers Free plan).
+# Serializes sequence allocation and envelope writes atomically per routing tag so
+# cross-PoP / cross-isolate senders and readers can never skip an earlier envelope.
+[durable_objects]
+bindings = [
+  { name = "MAILBOX_DO", class_name = "MailboxDurableObject" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MailboxDurableObject"]
+
+# Optional Bearer token secret:
+#   wrangler secret put RELAY_TOKEN
+#
+# Optional legacy KV namespace retained read-only for pre-upgrade compatibility
+# (`tag:<hex>` arrays and legacy `env:<hex>:*` / `seq:<hex>` keys) until existing
+# TTLs expire. Keep this binding when upgrading an existing KV deployment; it can
+# be omitted for fresh installs.
+# [[kv_namespaces]]
+# binding = "MAILBOX"
+# id = "REPLACE_WITH_YOUR_EXISTING_KV_NAMESPACE_ID"

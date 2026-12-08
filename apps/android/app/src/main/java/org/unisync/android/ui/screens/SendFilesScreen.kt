@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,14 +86,16 @@ fun SendFilesScreen(
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val onlinePeers = remember(status) {
-        status?.peers?.filter { !it.isSelf && it.connected }.orEmpty()
+    val recipients = remember(status) {
+        status?.peers?.filter { !it.isSelf }.orEmpty()
     }
-    var selectedPeerId by remember(onlinePeers) {
-        mutableStateOf(onlinePeers.firstOrNull()?.deviceId)
-    }
+    var chosenPeerId by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedPeerId = recipients.firstOrNull { it.deviceId == chosenPeerId }?.deviceId
+        ?: recipients.firstOrNull { it.connected }?.deviceId
+        ?: recipients.firstOrNull()?.deviceId
+    var pickerPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
-    var note by remember { mutableStateOf("") }
+    var note by rememberSaveable { mutableStateOf("") }
     var autoAccept by remember { mutableStateOf(true) }
     var sending by remember { mutableStateOf(false) }
 
@@ -116,7 +119,8 @@ fun SendFilesScreen(
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        val peerId = selectedPeerId
+        val peerId = pickerPeerId
+        pickerPeerId = null
         if (uris.isEmpty() || peerId == null) return@rememberLauncherForActivityResult
         sending = true
         scope.launch(Dispatchers.IO) {
@@ -171,18 +175,23 @@ fun SendFilesScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = c.text.secondary
                     )
-                    if (onlinePeers.isEmpty()) {
+                    if (recipients.isEmpty()) {
                         Text(
-                            "No other Circle devices are currently online. Open UniSync on a paired Mac, Windows, or Linux device to send files.",
+                            "No other devices are paired. Pair one in Circle before sending files.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.text.tertiary
                         )
                     } else {
                         Text("Recipient", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
-                        onlinePeers.forEach { peer ->
+                        recipients.forEach { peer ->
                             val selected = peer.deviceId == selectedPeerId
+                            val state = when {
+                                peer.connected -> peer.transportTier ?: "Direct"
+                                peer.seenOnLan -> "Seen on LAN"
+                                else -> "Offline"
+                            }
                             OutlinedButton(
-                                onClick = { selectedPeerId = peer.deviceId },
+                                onClick = { chosenPeerId = peer.deviceId },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -195,11 +204,18 @@ fun SendFilesScreen(
                                         color = if (selected) c.accent.fg else c.text.primary
                                     )
                                     UniSyncPill(
-                                        text = if (selected) "Selected · ${peer.transportTier ?: "Direct"}" else (peer.transportTier ?: "Online"),
+                                        text = if (selected) "Selected · $state" else state,
                                         uppercase = false
                                     )
                                 }
                             }
+                        }
+                        if (recipients.any { !it.connected }) {
+                            Text(
+                                "Sending to an offline device reconnects over LAN and iroh first.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.text.tertiary
+                            )
                         }
                         OutlinedTextField(
                             value = note,
@@ -211,14 +227,24 @@ fun SendFilesScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                         Button(
-                            onClick = { filePicker.launch(arrayOf("*/*")) },
+                            onClick = {
+                                pickerPeerId = selectedPeerId
+                                filePicker.launch(arrayOf("*/*"))
+                            },
                             enabled = !sending && selectedPeerId != null,
                             colors = ButtonDefaults.buttonColors(containerColor = c.accent.solid),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
                         ) {
-                            Text(if (sending) "Preparing stream…" else "Pick & Send Files (Any Size)")
+                            Text(
+                                when {
+                                    sending -> "Preparing stream…"
+                                    recipients.any { it.deviceId == selectedPeerId && !it.connected } ->
+                                        "Reconnect and send"
+                                    else -> "Pick & Send Files (Any Size)"
+                                }
+                            )
                         }
                     }
                 }

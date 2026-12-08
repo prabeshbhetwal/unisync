@@ -148,7 +148,7 @@ export const api = {
   listTransfers: () => invoke<FileTransferDto[]>("list_transfers"),
 
   sendFiles: (peerIds: string[], paths: string[], note?: string | null) =>
-    invoke<FileTransferDto[]>("send_files", {
+    invoke<{ peer_device_id: string; error: string | null }[]>("send_files", {
       peerIds,
       paths,
       note: note ?? null,
@@ -215,6 +215,9 @@ export const api = {
   // Events
   onEngineChanged: (handler: () => void): Promise<UnlistenFn> =>
     listen("unisync://changed", () => handler()),
+
+  onPresenceLag: (handler: () => void): Promise<UnlistenFn> =>
+    listen("unisync://presence-lag", () => handler()),
 
   onPickerShown: (handler: (surface: "standard" | "send" | "circle" | "settings") => void): Promise<UnlistenFn> =>
     listen<"standard" | "send" | "circle" | "settings">("unisync://picker-shown", ({ payload }) => handler(payload)),

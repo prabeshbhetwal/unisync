@@ -1,0 +1,594 @@
+mod browser;
+mod legacy_blobs;
+mod live;
+
+pub(super) use live::replace_live_offers;
+
+use super::{update_cursor, write_paste_row, Storage, StorageError};
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::Serialize;
+use unisync_protocol::{
+    CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteRepresentation, PasteType,
+    PlatformKind, ReplicaState, SharingScope,
+};
+use uuid::Uuid;
+
+/// Also bounds the JSON encoding of an encrypted mailbox envelope.
+pub(crate) const MAX_REPLICA_BYTES: usize = 256 * 1024;
+const MAX_BASE_BYTES: usize = 128 * 1024;
+
+fn valid_mutation_size(mutation: &PasteMutation, encoded_size: usize) -> bool {
+    let limit = match mutation {
+        PasteMutation::EditText { .. } => 64 * 1024,
+        PasteMutation::SetTags { .. } | PasteMutation::SetOcrText { .. } => 16 * 1024,
+        _ => 4 * 1024,
+    };
+    encoded_size <= limit
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, StorageError> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).map_err(|e| StorageError::Cbor(e.to_string()))?;
+    Ok(bytes)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StorageError> {
+    ciborium::from_reader(bytes).map_err(|e| StorageError::Cbor(e.to_string()))
+}
+
+pub(super) fn wins<T: Serialize>(
+    incoming_hlc: HlcTimestamp,
+    incoming: &T,
+    existing_hlc: HlcTimestamp,
+    existing: &T,
+) -> Result<bool, StorageError> {
+    if incoming_hlc == existing_hlc {
+        return Ok(blake3::hash(&encode(incoming)?).as_bytes()
+            > blake3::hash(&encode(existing)?).as_bytes());
+    }
+    Ok(incoming_hlc > existing_hlc)
+}
+
+pub(super) fn scope_value(scope: SharingScope) -> i64 {
+    match scope {
+        SharingScope::Local => 0,
+        SharingScope::NonApple => 1,
+        SharingScope::Circle => 2,
+    }
+}
+
+fn field(mutation: &PasteMutation) -> i64 {
+    match mutation {
+        PasteMutation::Delete { .. } | PasteMutation::Restore { .. } => 0,
+        PasteMutation::SetPinned { .. } => 1,
+        PasteMutation::SetTags { .. } => 2,
+        PasteMutation::EditText { .. } => 3,
+        PasteMutation::SetOcrText { .. } => 4,
+        PasteMutation::SetUrlTitle { .. } => 5,
+    }
+}
+
+fn merge_mutation(
+    mutations: &mut Vec<PasteMutation>,
+    mutation: &PasteMutation,
+) -> Result<bool, StorageError> {
+    match mutations.binary_search_by_key(&field(mutation), field) {
+        Ok(index) => {
+            let existing = &mut mutations[index];
+            if !wins(mutation.hlc(), mutation, existing.hlc(), existing)? {
+                return Ok(false);
+            }
+            *existing = mutation.clone();
+        }
+        Err(index) => mutations.insert(index, mutation.clone()),
+    }
+    Ok(true)
+}
+
+fn set_text_representation(rec: &mut PasteRecord, kind: PasteType, mime_type: &str, data: &[u8]) {
+    let representation = PasteRepresentation {
+        rep_type: kind,
+        mime_type: mime_type.into(),
+        inline_data: Some(data.to_vec()),
+        blob_ref: None,
+        size_bytes: data.len() as u64,
+    };
+    if let Some(existing) = rec.representations.iter_mut().find(|rep| {
+        rep.rep_type == kind
+            || (kind == PasteType::Text
+                && matches!(rep.rep_type, PasteType::Url | PasteType::Color))
+    }) {
+        *existing = representation;
+    } else {
+        rec.representations.push(representation);
+    }
+}
+
+fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
+    match mutation {
+        PasteMutation::Delete { .. } => rec.is_deleted = true,
+        PasteMutation::Restore { .. } => rec.is_deleted = false,
+        PasteMutation::SetPinned { pinned, .. } => rec.is_pinned = *pinned,
+        PasteMutation::SetTags { tags, .. } => rec.tags = tags.clone(),
+        PasteMutation::EditText {
+            new_text, new_html, ..
+        } => {
+            rec.representations
+                .retain(|rep| !matches!(rep.rep_type, PasteType::Html | PasteType::Rtf));
+            set_text_representation(
+                rec,
+                PasteType::Text,
+                "text/plain; charset=utf-8",
+                new_text.as_bytes(),
+            );
+            if let Some(html) = new_html {
+                set_text_representation(rec, PasteType::Html, "text/html", html.as_bytes());
+            }
+            rec.content_hash = super::text_content_hash(
+                new_text.as_bytes(),
+                new_html
+                    .iter()
+                    .map(|html| (PasteType::Html, html.as_bytes())),
+            );
+            rec.total_size_bytes = rec.representations.iter().map(|rep| rep.size_bytes).sum();
+        }
+        PasteMutation::SetOcrText { ocr_text, .. } => rec.ocr_text = Some(ocr_text.clone()),
+        PasteMutation::SetUrlTitle { url_title, .. } => rec.url_title = Some(url_title.clone()),
+    }
+    rec.updated_hlc = rec.updated_hlc.max(mutation.hlc());
+}
+
+fn materialize(state: &ReplicaState) -> PasteRecord {
+    let mut record = state.base.clone();
+    for mutation in &state.mutations {
+        apply(&mut record, mutation);
+    }
+    record
+}
+
+fn record_ack(
+    conn: &rusqlite::Connection,
+    peer: DeviceId,
+    item: Uuid,
+    digest: [u8; 32],
+) -> Result<(), StorageError> {
+    // An ACK for an older revision cannot replace an ACK for the current one.
+    conn.execute(
+        "INSERT OR REPLACE INTO replica_ack (peer_id, item_id, digest)
+         SELECT ?1, item_id, digest FROM replica_state WHERE item_id = ?2 AND digest = ?3",
+        params![peer.to_hex(), item.to_string(), digest.as_slice()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn replica_state(
+    tx: &Transaction<'_>,
+    id: Uuid,
+) -> Result<Option<ReplicaState>, StorageError> {
+    let raw: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT s.state_cbor FROM replica_state s
+             JOIN paste_items p ON p.id = s.item_id WHERE s.item_id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.as_deref().map(decode).transpose()
+}
+
+pub(super) fn prune_evicted_replicas(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    // Retention applies to backfill as well as visible history. Retain the ID so
+    // another replica of an evicted item cannot refill local storage after GC.
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO replica_evictions (item_id)
+           SELECT item_id FROM replica_state s WHERE s.scope > 0 AND NOT EXISTS (
+               SELECT 1 FROM paste_items p WHERE p.id = s.item_id
+           );
+         DELETE FROM replica_state WHERE NOT EXISTS (
+             SELECT 1 FROM paste_items p WHERE p.id = replica_state.item_id
+         );
+         DELETE FROM replica_ack WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM mailbox_upload WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM replica_live_offer WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM browser_relay_offer WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM replica_pending WHERE item_id IN (SELECT item_id FROM replica_evictions);",
+    )?;
+    Ok(())
+}
+
+pub(super) fn save_state(tx: &Transaction<'_>, state: &ReplicaState) -> Result<(), StorageError> {
+    let bytes = encode(state)?;
+    if state.scope != SharingScope::Local
+        && (bytes.len() > MAX_REPLICA_BYTES || encode(&state.base)?.len() > MAX_BASE_BYTES)
+    {
+        return Err(StorageError::Replication(
+            "clipboard replication payload exceeds limit".into(),
+        ));
+    }
+    tx.execute(
+        "INSERT INTO replica_state (item_id, circle_id, scope, digest, state_cbor)
+         VALUES (?1, COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), ''), ?2, ?3, ?4)
+         ON CONFLICT(item_id) DO UPDATE SET scope = excluded.scope,
+             digest = excluded.digest, state_cbor = excluded.state_cbor",
+        params![
+            state.base.id.to_string(),
+            scope_value(state.scope),
+            blake3::hash(&bytes).as_bytes().as_slice(),
+            bytes
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn apply_pending(
+    tx: &Transaction<'_>,
+    mut rec: PasteRecord,
+) -> Result<PasteRecord, StorageError> {
+    let mut query =
+        tx.prepare("SELECT mutation_cbor FROM replica_pending WHERE item_id = ?1 ORDER BY field")?;
+    let rows = query.query_map([rec.id.to_string()], |row| row.get::<_, Vec<u8>>(0))?;
+    let baseline = rec.updated_hlc;
+    for row in rows {
+        let mutation: PasteMutation = decode(&row?)?;
+        if mutation.hlc() >= baseline {
+            apply(&mut rec, &mutation);
+        }
+    }
+    Ok(rec)
+}
+
+impl Storage {
+    pub fn restored_clock(&self, node: DeviceId) -> Result<crate::clock::HlcClock, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let max: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT max_phys_ms, max_logical FROM peer_cursors
+             ORDER BY max_phys_ms DESC, max_logical DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match max {
+            Some((physical, logical)) => {
+                crate::clock::HlcClock::with_initial(node, physical as u64, logical as u32)
+            }
+            None => crate::clock::HlcClock::new(node),
+        })
+    }
+
+    pub(crate) fn apply_mutation_inner(
+        &self,
+        mutation: &PasteMutation,
+        local_only: bool,
+        legacy_remote: bool,
+    ) -> Result<bool, StorageError> {
+        let bytes = encode(mutation)?;
+        if !valid_mutation_size(mutation, bytes.len()) {
+            return Err(StorageError::Replication(
+                "clipboard mutation exceeds limit".into(),
+            ));
+        }
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let id = mutation.item_id();
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
+               AND NOT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1)",
+            [id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        let raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT record_cbor FROM paste_items WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if local_only {
+            if !matches!(mutation, PasteMutation::Delete { .. }) {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE paste_items SET local_only_deleted = 1 WHERE id = ?1 AND local_only_deleted = 0",
+                [id.to_string()],
+            )? > 0;
+            tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", [id.to_string()])?;
+            if changed {
+                live::clear_live_offers(&tx, id)?;
+                update_cursor(&tx, mutation.hlc().node_id, mutation.hlc())?;
+            }
+            tx.commit()?;
+            return Ok(changed);
+        }
+        if let Some(mut state) = replica_state(&tx, id)? {
+            if legacy_remote
+                || mutation.hlc() < state.base.created_hlc
+                || !merge_mutation(&mut state.mutations, mutation)?
+            {
+                return Ok(false);
+            }
+            save_state(&tx, &state)?;
+            let rec = materialize(&state);
+            if rec.is_deleted {
+                live::clear_live_offers(&tx, id)?;
+            }
+            write_paste_row(&tx, &rec, &[])?;
+            update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
+            tx.commit()?;
+            return Ok(true);
+        }
+
+        if raw.is_none() && !legacy_remote {
+            return Ok(false);
+        }
+
+        // Unscoped v1 records remain local. Persist the strongest operation per field
+        // even if its base record has not arrived yet.
+        let previous: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT mutation_cbor FROM replica_pending WHERE item_id = ?1 AND field = ?2",
+                params![id.to_string(), field(mutation)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous {
+            let previous: PasteMutation = decode(&previous)?;
+            if !wins(mutation.hlc(), mutation, previous.hlc(), &previous)? {
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO replica_pending (item_id, field, mutation_cbor) VALUES (?1, ?2, ?3)",
+            params![id.to_string(), field(mutation), bytes],
+        )?;
+        let mut changed = false;
+        if let Some(raw) = raw {
+            let mut rec: PasteRecord = decode(&raw)?;
+            if mutation.hlc() >= rec.created_hlc {
+                apply(&mut rec, mutation);
+                write_paste_row(&tx, &rec, &[])?;
+                changed = true;
+            }
+        }
+        update_cursor(&tx, mutation.hlc().node_id, mutation.hlc())?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub(crate) fn accept_replica(
+        &self,
+        incoming: &ReplicaState,
+        live_from: Option<DeviceId>,
+    ) -> Result<(Option<(PasteRecord, bool)>, [u8; 32]), StorageError> {
+        incoming
+            .base
+            .validate_file_paths()
+            .map_err(StorageError::UnsafePath)?;
+        let bytes = encode(incoming)?;
+        let digest = *blake3::hash(&bytes).as_bytes();
+        if incoming.scope == SharingScope::Local
+            || bytes.len() > MAX_REPLICA_BYTES
+            || encode(&incoming.base)?.len() > MAX_BASE_BYTES
+            || incoming.base.updated_hlc < incoming.base.created_hlc
+            || incoming.mutations.len() > 6
+            || incoming
+                .mutations
+                .windows(2)
+                .any(|pair| field(&pair[0]) >= field(&pair[1]))
+            || incoming
+                .mutations
+                .iter()
+                .any(|m| m.item_id() != incoming.base.id || m.hlc() < incoming.base.created_hlc)
+        {
+            return Err(StorageError::Replication("invalid replica state".into()));
+        }
+        for mutation in &incoming.mutations {
+            if !valid_mutation_size(mutation, encode(mutation)?.len()) {
+                return Err(StorageError::Replication(
+                    "clipboard mutation exceeds limit".into(),
+                ));
+            }
+        }
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let item = incoming.base.id.to_string();
+        let evicted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
+               OR EXISTS(SELECT 1 FROM replica_state WHERE item_id = ?1 AND NOT EXISTS (
+                   SELECT 1 FROM paste_items WHERE id = ?1
+               ))",
+            [&item],
+            |row| row.get(0),
+        )?;
+        if evicted {
+            return Ok((None, digest));
+        }
+        let mut state = incoming.clone();
+        let mut changed = true;
+        if let Some(previous) = replica_state(&tx, incoming.base.id)? {
+            let current_circle: bool = tx.query_row(
+                "SELECT circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), '')
+                 FROM replica_state WHERE item_id = ?1",
+                [incoming.base.id.to_string()],
+                |row| row.get(0),
+            )?;
+            if !current_circle
+                || previous.scope != incoming.scope
+                || previous.base.origin_device_id != incoming.base.origin_device_id
+                || previous.base.created_hlc != incoming.base.created_hlc
+            {
+                return Err(StorageError::Replication(
+                    "replica provenance differs".into(),
+                ));
+            }
+            state = previous.clone();
+            if wins(
+                incoming.base.updated_hlc,
+                &incoming.base,
+                state.base.updated_hlc,
+                &state.base,
+            )? {
+                state.base = incoming.base.clone();
+            }
+            for mutation in &incoming.mutations {
+                merge_mutation(&mut state.mutations, mutation)?;
+            }
+            changed = state != previous;
+        }
+        let rec = materialize(&state);
+        if changed {
+            save_state(&tx, &state)?;
+            write_paste_row(&tx, &rec, &[])?;
+            if rec.is_deleted {
+                live::clear_live_offers(&tx, rec.id)?;
+            }
+            update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
+        }
+        let applied_live = live_from == Some(rec.origin_device_id)
+            && !rec.is_deleted
+            && incoming.base.updated_hlc == state.base.updated_hlc
+            && live::record_live_receipt(&tx, &state.base)?;
+        tx.commit()?;
+        Ok((
+            (changed || applied_live).then_some((rec, applied_live)),
+            digest,
+        ))
+    }
+
+    pub(crate) fn pending_replicas(
+        &self,
+        circle: CircleId,
+        peer: DeviceId,
+        platform: PlatformKind,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<(String, ReplicaState)>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT s.item_id, s.state_cbor FROM replica_state s
+             LEFT JOIN replica_ack a ON a.item_id = s.item_id AND a.peer_id = ?1
+             JOIN paste_items p ON p.id = s.item_id
+             WHERE s.item_id > ?2 AND s.scope >= ?3 AND s.circle_id = ?4
+               AND p.local_only_deleted = 0
+               AND (a.digest IS NULL OR a.digest != s.digest)
+             ORDER BY s.item_id LIMIT ?5",
+        )?;
+        let minimum_scope = if platform.is_apple() { 2 } else { 1 };
+        let rows = stmt.query_map(
+            params![peer.to_hex(), after, minimum_scope, circle.to_hex(), limit],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )?;
+        rows.map(|row| {
+            let (id, raw) = row?;
+            Ok((id, decode(&raw)?))
+        })
+        .collect()
+    }
+
+    pub(crate) fn replica_for_delivery(
+        &self,
+        circle: CircleId,
+        id: Uuid,
+    ) -> Result<Option<ReplicaState>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let raw: Option<Vec<u8>> = conn.query_row(
+            "SELECT s.state_cbor FROM replica_state s JOIN paste_items p ON p.id = s.item_id
+             WHERE s.item_id = ?1 AND s.scope > 0 AND s.circle_id = ?2
+               AND p.local_only_deleted = 0",
+            params![id.to_string(), circle.to_hex()], |row| row.get(0),
+        ).optional()?;
+        raw.as_deref().map(decode).transpose()
+    }
+
+    pub(crate) fn acknowledge_replica(
+        &self,
+        peer: DeviceId,
+        item: Uuid,
+        digest: [u8; 32],
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        record_ack(&conn, peer, item, digest)
+    }
+
+    pub(crate) fn pending_mailbox_replicas(
+        &self,
+        circle: CircleId,
+        peer: DeviceId,
+        platform: PlatformKind,
+        route: &str,
+        limit: u32,
+    ) -> Result<Vec<ReplicaState>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT s.state_cbor FROM replica_state s
+             LEFT JOIN replica_ack a ON a.item_id = s.item_id AND a.peer_id = ?1
+             JOIN paste_items p ON p.id = s.item_id
+             LEFT JOIN mailbox_upload u ON u.item_id = s.item_id AND u.route = ?2
+             WHERE s.scope >= ?3 AND s.circle_id = ?4
+               AND p.local_only_deleted = 0
+               AND (a.digest IS NULL OR a.digest != s.digest)
+               AND (u.digest IS NULL OR u.digest != s.digest OR u.sent_at <= ?5)
+             ORDER BY COALESCE(u.sent_at, 0), s.item_id LIMIT ?6",
+        )?;
+        let minimum_scope = if platform.is_apple() { 2 } else { 1 };
+        let retry_before = super::now_unix_ms().saturating_sub(300_000) as i64;
+        let rows = stmt.query_map(
+            params![
+                peer.to_hex(),
+                route,
+                minimum_scope,
+                circle.to_hex(),
+                retry_before,
+                limit
+            ],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        rows.map(|row| decode(&row?)).collect()
+    }
+
+    pub(crate) fn mark_mailbox_uploaded(
+        &self,
+        route: &str,
+        state: &ReplicaState,
+    ) -> Result<(), StorageError> {
+        let digest = blake3::hash(&encode(state)?);
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT OR REPLACE INTO mailbox_upload VALUES (?1, ?2, ?3, ?4)",
+            params![
+                route,
+                state.base.id.to_string(),
+                digest.as_bytes().as_slice(),
+                super::now_unix_ms() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn mailbox_checkpoint(&self, route: &str) -> Result<u64, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn
+            .query_row(
+                "SELECT sequence FROM mailbox_checkpoint WHERE route = ?1",
+                [route],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0) as u64)
+    }
+
+    pub(crate) fn advance_mailbox(&self, route: &str, sequence: u64) -> Result<(), StorageError> {
+        let sequence = i64::try_from(sequence).map_err(|_| {
+            StorageError::Replication("mailbox sequence exceeds SQLite integer range".into())
+        })?;
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO mailbox_checkpoint VALUES (?1, ?2)
+             ON CONFLICT(route) DO UPDATE SET sequence = MAX(sequence, excluded.sequence)",
+            params![route, sequence],
+        )?;
+        Ok(())
+    }
+}

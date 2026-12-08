@@ -1,17 +1,18 @@
+mod replication;
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
-use crate::circle::{CircleError, CircleManager};
+use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
 use crate::clock::{now_unix_ms, HlcClock};
 use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault};
 #[cfg(feature = "iroh-transport")]
-use crate::iroh_transport::{read_iroh_message, write_iroh_message, IrohTransport};
+use crate::iroh_transport::{write_iroh_message, IrohTransport};
 use crate::network::{
-    enumerate_ranked_endpoints, read_wire_message, write_wire_message, DiscoveredPeer,
+    enumerate_ranked_endpoints, write_wire_message, DiscoveredPeer,
     MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT, UNISYNC_PAIR_ALPN,
 };
 use crate::pairing::{
-    generate_pin6, generate_qr_secret, PairingAcceptor, PairingError, PairingGuard,
-    PairingInitiator,
+    generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
+    PairingInitiatorSession,
 };
 use crate::policy::{
     classify_text, evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
@@ -19,27 +20,35 @@ use crate::policy::{
 use crate::relay_client::RelayClient;
 use crate::storage::{InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
-    collect_transfer_entries, compute_speed_and_eta, stream_recv_file, stream_send_file,
+    collect_transfer_entries, compute_speed_and_eta, receive_file_part, ack_file, stream_open_file,
     FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream, TransferDirection,
     TransferSnapshot, TransferStatus,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use thiserror::Error;
-use tokio::sync::{broadcast, oneshot, RwLock as AsyncRwLock};
+use tokio::sync::{broadcast, oneshot, Notify, RwLock as AsyncRwLock};
 use tracing::{debug, info, warn};
 use unisync_protocol::{
-    validate_relative_path, BlobRef, CircleId, DeviceId, DeviceProfile, EndpointAddr, FileEntry,
-    PairingCancel, PairingMessage, PairingMode, PasteMutation, PasteRecord, PasteRepresentation,
-    PasteType, PlatformKind, QrPairingPayload, TransportTier, WireMessage,
+    validate_relative_path, BlobRef, CircleEpoch, CircleId, CircleKeyGrant, DeviceId,
+    DeviceProfile, EndpointAddr, FileEntry, PairingCancel, PairingMessage, PairingMode,
+    PairingOffer, PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind,
+    QrPairingPayload, SharingScope, TransportTier, WireMessage,
     DEFAULT_LOCAL_REF_THRESHOLD_BYTES, DEFAULT_WAN_MAX_FILE_BYTES, FILE_CHUNK_SIZE,
     PROTOCOL_VERSION, UNISYNC_ALPN,
 };
 use uuid::Uuid;
+
+#[path = "connectivity.rs"]
+mod connectivity;
+pub use connectivity::PeerDiagnostics;
+use connectivity::Connectivity;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -117,6 +126,7 @@ impl EngineConfig {
 pub enum EngineEvent {
     LocalPasteCaptured(PasteRecord),
     RemotePasteReceived(PasteRecord),
+    RemoteHistoryUpdated(PasteRecord),
     ItemMutated(PasteMutation),
     PeerConnected {
         device_id: DeviceId,
@@ -132,6 +142,7 @@ pub enum EngineEvent {
         member_count: usize,
     },
     PeerDiscovered(DiscoveredPeer),
+    PeerDiscoveryChanged,
     PairingCompleted {
         peer: DeviceProfile,
         circle_id: CircleId,
@@ -155,8 +166,64 @@ struct PendingAcceptorSecret {
     expires_at_ms: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CircleSyncMode {
+    Push,
+    Exchange,
+    RevocationOnly,
+}
+
+/// Result of [`UniSyncEngine::reconcile_circle_with_peer`].
+#[derive(Debug, Clone)]
+pub struct CircleReconcileOutcome {
+    /// `None` when a reconcile with this peer was already in flight (skipped).
+    pub merge: Option<ChainMerge>,
+    pub key_status: KeyStatus,
+    pub circle_id: CircleId,
+    pub epoch: u64,
+    /// Epochs this device re-signed from an orphaned branch (sticky revokes / own re-adds).
+    pub replayed_epochs: usize,
+    /// The adopted head explicitly revoked this device (it reset to a fresh solo circle).
+    pub self_revoked: bool,
+    /// Live sessions closed because the new head no longer authorizes them.
+    pub sessions_closed: usize,
+}
+
+/// One dialable pairing route; every route of an attempt shares one replay-safe session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PairCandidate {
+    Direct(SocketAddr),
+    #[cfg_attr(not(feature = "iroh-transport"), allow(dead_code))]
+    Iroh(String),
+}
+
+struct ReconcileInflight<'a> {
+    set: &'a Mutex<HashSet<DeviceId>>,
+    peer: DeviceId,
+}
+
+impl<'a> ReconcileInflight<'a> {
+    fn acquire(set: &'a Mutex<HashSet<DeviceId>>, peer: DeviceId) -> Option<Self> {
+        if set.lock().expect("reconcile lock").insert(peer) {
+            Some(Self { set, peer })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ReconcileInflight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.set.lock() {
+            s.remove(&self.peer);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActivePeerLink {
+    session: Uuid,
+    initiator: DeviceId,
     device_id: DeviceId,
     tier: TransportTier,
     quic: Option<quinn::Connection>,
@@ -169,18 +236,23 @@ pub struct UniSyncEngine {
     config: RwLock<EngineConfig>,
     identity: DeviceIdentity,
     clock: HlcClock,
-    storage: Storage,
+    storage: Arc<Storage>,
     blob_store: BlobStore,
     circle: Arc<RwLock<Option<CircleManager>>>,
     quic: Arc<QuicTransport>,
     #[cfg(feature = "iroh-transport")]
-    iroh: Option<Arc<IrohTransport>>,
+    iroh: RwLock<Option<Arc<IrohTransport>>>,
     mdns: Mutex<Option<MdnsDiscovery>>,
     relay: RwLock<Option<RelayClient>>,
     pairing_guard: Mutex<PairingGuard>,
     pending_pairing: Mutex<Option<PendingAcceptorSecret>>,
+    pairing_sessions: Mutex<AcceptorSessionTable>,
+    reconcile_inflight: Mutex<HashSet<DeviceId>>,
     peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
-    peer_endpoints: RwLock<HashMap<DeviceId, Vec<EndpointAddr>>>,
+    connectivity: Connectivity,
+    replica_pages: Mutex<HashMap<DeviceId, String>>,
+    replica_wake: Notify,
+    legacy_replica_peers: Mutex<HashSet<DeviceId>>,
     transfers: Arc<FileTransferStore>,
     events: broadcast::Sender<EngineEvent>,
     shutdown_tx: broadcast::Sender<()>,
@@ -195,11 +267,15 @@ impl UniSyncEngine {
         let identity = vault.load_or_create_identity()?;
         let device_id = identity.device_id();
 
-        let storage = Storage::open(config.data_dir.join("unisync.db"), identity.db_master_key())?;
-        let blob_store = BlobStore::new(config.data_dir.join("blobs"), *identity.blob_master_key())?
-            .with_ref_threshold(config.local_ref_threshold_bytes);
+        let storage = Arc::new(Storage::open(
+            config.data_dir.join("unisync.db"),
+            identity.db_master_key(),
+        )?);
+        let blob_store =
+            BlobStore::new(config.data_dir.join("blobs"), *identity.blob_master_key())?
+                .with_ref_threshold(config.local_ref_threshold_bytes);
 
-        let clock = HlcClock::new(device_id);
+        let clock = storage.restored_clock(device_id)?;
         let circle_slot: Arc<RwLock<Option<CircleManager>>> = Arc::new(RwLock::new(None));
 
         // Bind Tier 1 & Tier 2 direct QUIC TLS 1.3 mTLS transport (with ephemeral port fallback)
@@ -244,7 +320,7 @@ impl UniSyncEngine {
                 let prof = build_local_profile(
                     &identity,
                     &config,
-                    quic.local_addr().port(),
+                    quic.local_addr(),
                     iroh_node_id.clone(),
                 );
                 let created = CircleManager::create(&identity, prof)?;
@@ -262,10 +338,16 @@ impl UniSyncEngine {
         let (events, _) = broadcast::channel(512);
         let (shutdown_tx, _) = broadcast::channel(8);
 
-        let transfers = Arc::new(FileTransferStore::new(
+        let journal = crate::storage::transfers::TransferJournal::new(
+            storage.clone(),
+            &identity,
+            circle_slot.clone(),
+        )?;
+        let transfers = Arc::new(FileTransferStore::open(
             config.download_dir.clone(),
             config.auto_accept_file_transfers,
-        ));
+            journal,
+        )?);
 
         let engine = Arc::new(Self {
             config: RwLock::new(config.clone()),
@@ -276,48 +358,24 @@ impl UniSyncEngine {
             circle: circle_slot,
             quic,
             #[cfg(feature = "iroh-transport")]
-            iroh,
+            iroh: RwLock::new(iroh),
             mdns: Mutex::new(None),
             relay: RwLock::new(relay),
             pairing_guard: Mutex::new(PairingGuard::new()),
             pending_pairing: Mutex::new(None),
+            pairing_sessions: Mutex::new(AcceptorSessionTable::new()),
+            reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: AsyncRwLock::new(HashMap::new()),
-            peer_endpoints: RwLock::new(HashMap::new()),
+            connectivity: Connectivity::default(),
+            replica_pages: Mutex::new(HashMap::new()),
+            replica_wake: Notify::new(),
+            legacy_replica_peers: Mutex::new(HashSet::new()),
             transfers,
             events,
             shutdown_tx,
         });
 
-        // Start Tier 1 mDNS advertiser/browser if enabled
-        if config.enable_mdns {
-            match MdnsDiscovery::start(
-                engine.device_id(),
-                &config.device_name,
-                config.platform,
-                engine.quic.local_addr().port(),
-                iroh_node_id.as_deref(),
-            ) {
-                Ok((mdns, mut rx)) => {
-                    *engine.mdns.lock().expect("mdns lock") = Some(mdns);
-                    let eng = engine.clone();
-                    let mut stop = eng.shutdown_tx.subscribe();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                _ = stop.recv() => break,
-                                Some(peer) = rx.recv() => {
-                                    eng.handle_discovered_peer(peer).await;
-                                }
-                                else => break,
-                            }
-                        }
-                    });
-                }
-                Err(err) => {
-                    warn!("mDNS discovery unavailable: {err}");
-                }
-            }
-        }
+        engine.start_connectivity();
 
         // Spawn direct QUIC incoming accept loop
         {
@@ -334,30 +392,6 @@ impl UniSyncEngine {
                                 match incoming.await {
                                     Ok(conn) => eng2.handle_incoming_quic_connection(conn).await,
                                     Err(e) => warn!("incoming QUIC handshake rejected: {e}"),
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-        }
-
-        // Spawn Tier 3 iroh incoming accept loop
-        #[cfg(feature = "iroh-transport")]
-        if let Some(iroh_ep) = engine.iroh.clone() {
-            let eng = engine.clone();
-            let mut stop = eng.shutdown_tx.subscribe();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = stop.recv() => break,
-                        incoming = iroh_ep.endpoint().accept() => {
-                            let Some(incoming) = incoming else { break; };
-                            let eng2 = eng.clone();
-                            tokio::spawn(async move {
-                                match incoming.await {
-                                    Ok(conn) => eng2.handle_incoming_iroh_connection(conn).await,
-                                    Err(e) => debug!("incoming iroh handshake rejected: {e}"),
                                 }
                             });
                         }
@@ -387,41 +421,30 @@ impl UniSyncEngine {
             });
         }
 
-        // Auto-reconnect to already-paired circle members (LAN/VPN first, then Tier 3 iroh)
         {
             let eng = engine.clone();
+            let mut stop = eng.shutdown_tx.subscribe();
             tokio::spawn(async move {
-                let local_id = eng.device_id();
-                for member in eng.active_members() {
-                    if member.device_id == local_id {
-                        continue;
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                loop {
+                    tokio::select! {
+                        _ = stop.recv() => break,
+                        _ = tick.tick() => eng.deliver_replica_pages().await,
+                        _ = eng.replica_wake.notified() => eng.deliver_replica_pages().await,
                     }
-                    let mut connected = false;
-                    for ep in &member.endpoints {
-                        if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                            let addr = SocketAddr::new(ip, ep.port);
-                            if let Ok(Ok(())) = tokio::time::timeout(
-                                std::time::Duration::from_secs(3),
-                                eng.connect_peer_quic(member.device_id, addr),
-                            )
-                            .await
-                            {
-                                connected = true;
-                                break;
-                            }
-                        }
+                }
+            });
+        }
+        {
+            let eng = engine.clone();
+            let mut stop = eng.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        _ = stop.recv() => break,
+                        _ = tick.tick() => eng.exchange_mailboxes().await,
                     }
-                    #[cfg(feature = "iroh-transport")]
-                    if !connected {
-                        if let Some(node_id) = member.iroh_node_id.as_deref() {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(10),
-                                eng.connect_peer_iroh(member.device_id, node_id),
-                            )
-                            .await;
-                        }
-                    }
-                    let _ = connected;
                 }
             });
         }
@@ -445,7 +468,7 @@ impl UniSyncEngine {
     pub fn iroh_node_id(&self) -> Option<String> {
         #[cfg(feature = "iroh-transport")]
         {
-            self.iroh.as_ref().map(|i| i.node_id_string())
+            self.iroh.read().expect("iroh lock").as_ref().map(|i| i.node_id_string())
         }
         #[cfg(not(feature = "iroh-transport"))]
         {
@@ -458,7 +481,7 @@ impl UniSyncEngine {
         build_local_profile(
             &self.identity,
             &cfg,
-            self.quic.local_addr().port(),
+            self.quic.local_addr(),
             self.iroh_node_id(),
         )
     }
@@ -497,6 +520,7 @@ impl UniSyncEngine {
             .read()
             .await
             .values()
+            .filter(|link| !link.is_closed())
             .map(|l| (l.device_id, l.tier))
             .collect()
     }
@@ -571,7 +595,15 @@ impl UniSyncEngine {
 
     /// Shuts down mDNS, QUIC, and background workers gracefully.
     pub fn shutdown(&self) {
+        self.transfers.stop();
+        self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
+        #[cfg(feature = "iroh-transport")]
+        if let Some(transport) = self.iroh.write().expect("iroh lock").take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move { transport.endpoint().close().await; });
+            }
+        }
         if let Some(mdns) = self.mdns.lock().expect("mdns lock").take() {
             mdns.shutdown();
         }
@@ -643,12 +675,20 @@ impl UniSyncEngine {
         addr: SocketAddr,
         pin: &str,
     ) -> Result<DeviceProfile, EngineError> {
-        self.run_initiator_pairing_quic(addr, PairingMode::Pin6, pin.as_bytes())
-            .await
+        self.run_pairing_candidates(
+            PairingMode::Pin6,
+            pin.as_bytes(),
+            vec![PairCandidate::Direct(addr)],
+            std::time::Duration::from_secs(15),
+        )
+        .await
     }
 
-    /// Pairs using either a direct `host:port` (with crisp 3 s timeout and automatic fallback to
-    /// `fallback_iroh_node_id` if firewalled) OR a direct `iroh` NodeId.
+    /// Pairs using a direct `ip:port`, a `hostname:port` (every resolved address is tried),
+    /// or a bare `iroh` NodeId. All dialable alternatives (resolved addresses, mDNS-discovered
+    /// endpoints of the same device, then `fallback_iroh_node_id`) share ONE SPAKE2 session, so
+    /// falling back after a partial handshake replays the same frames instead of burning the
+    /// single-use PIN.
     pub async fn pair_with_pin_auto(
         self: &Arc<Self>,
         target: &str,
@@ -656,34 +696,43 @@ impl UniSyncEngine {
         fallback_iroh_node_id: Option<&str>,
     ) -> Result<DeviceProfile, EngineError> {
         let trimmed = target.trim();
+        let mut seeds: Vec<SocketAddr> = Vec::new();
+        let mut iroh_target = fallback_iroh_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-            match tokio::time::timeout(
+            seeds.push(sock);
+        } else if let Some((host, port)) = split_host_port(trimmed) {
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                self.pair_with_pin(sock, pin),
+                tokio::net::lookup_host((host, port)),
             )
             .await
             {
-                Ok(Ok(peer)) => return Ok(peer),
-                Ok(Err(e)) => {
-                    if let Some(node_id) = fallback_iroh_node_id {
-                        if let Ok(peer) = self.pair_with_iroh_pin(node_id, pin).await {
-                            return Ok(peer);
-                        }
-                    }
-                    return Err(e);
-                }
-                Err(_) => {
-                    if let Some(node_id) = fallback_iroh_node_id {
-                        return self.pair_with_iroh_pin(node_id, pin).await;
-                    }
-                    return Err(NetworkError::Quic(format!(
-                        "direct connect to {sock} timed out (tip: use QR or iroh NodeId if blocked by firewall)"
-                    ))
-                    .into());
-                }
+                seeds.extend(addrs);
             }
+            if seeds.is_empty() && iroh_target.is_none() {
+                return Err(NetworkError::Quic(format!("could not resolve {trimmed}")).into());
+            }
+        } else {
+            // Bare iroh NodeId is the primary target.
+            iroh_target = Some(trimmed.to_string());
         }
-        self.pair_with_iroh_pin(trimmed, pin).await
+        let candidates = self.build_pair_candidates(&seeds, None, iroh_target);
+        if candidates.is_empty() {
+            return Err(NetworkError::Quic(format!(
+                "no dialable address for {trimmed} (address family not supported by local socket)"
+            ))
+            .into());
+        }
+        self.run_pairing_candidates(
+            PairingMode::Pin6,
+            pin.as_bytes(),
+            candidates,
+            std::time::Duration::from_secs(3),
+        )
+        .await
     }
 
     /// Connects to a peer over Tier 3 `iroh` P2P QUIC `/unisync/pair/1` using its `EndpointId`
@@ -695,8 +744,13 @@ impl UniSyncEngine {
     ) -> Result<DeviceProfile, EngineError> {
         #[cfg(feature = "iroh-transport")]
         {
-            self.run_initiator_pairing_iroh(node_id, PairingMode::Pin6, pin.as_bytes())
-                .await
+            self.run_pairing_candidates(
+                PairingMode::Pin6,
+                pin.as_bytes(),
+                vec![PairCandidate::Iroh(node_id.trim().to_string())],
+                std::time::Duration::from_secs(3),
+            )
+            .await
         }
         #[cfg(not(feature = "iroh-transport"))]
         {
@@ -705,9 +759,9 @@ impl UniSyncEngine {
         }
     }
 
-    /// Parses a `unisync://pair/v1/...` QR URI, dials the best endpoint (LAN/Tailscale first,
-    /// falling back automatically to Tier 3 `iroh` P2P QUIC), runs the full encrypted SPAKE2
-    /// handshake, and joins the Signed Device Circle.
+    /// Parses a `unisync://pair/v1/...` QR URI, dials every dialable endpoint (filtered to
+    /// address families the local socket supports, plus mDNS-discovered alternatives of the
+    /// same device), falling back to Tier 3 `iroh`, all within one replay-safe SPAKE2 session.
     pub async fn pair_with_qr_uri(
         self: &Arc<Self>,
         uri: &str,
@@ -716,88 +770,210 @@ impl UniSyncEngine {
         if now_unix_ms() > payload.expires_at_ms {
             return Err(PairingError::CredentialConsumed.into());
         }
-        // Try ranked LAN/VPN endpoints first with a crisp 3s timeout so firewalled NICs fall back quickly.
-        let mut last_err = None;
-        for ep in &payload.endpoints {
-            if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, ep.port);
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    self.run_initiator_pairing_quic(addr, PairingMode::QrSecret, &payload.pake_secret),
-                )
-                .await
-                {
-                    Ok(Ok(peer)) => return Ok(peer),
-                    Ok(Err(e)) => last_err = Some(e),
-                    Err(_) => {
-                        last_err = Some(NetworkError::Quic(format!("direct connect to {addr} timed out")).into());
+        let seeds: Vec<SocketAddr> = payload
+            .endpoints
+            .iter()
+            .filter_map(|ep| ep.ip.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, ep.port)))
+            .collect();
+        let candidates =
+            self.build_pair_candidates(&seeds, Some(payload.device_id), payload.iroh_node_id.clone());
+        if candidates.is_empty() {
+            return Err(EngineError::State("no reachable endpoint in QR code".into()));
+        }
+        self.run_pairing_candidates(
+            PairingMode::QrSecret,
+            &payload.pake_secret,
+            candidates,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+    }
+
+    fn dialable(&self, addr: &SocketAddr) -> bool {
+        self.quic.local_addr().is_ipv6() || addr.is_ipv4()
+    }
+
+    /// Ordered, de-duplicated, family-filtered candidate list: seeds first, then every other
+    /// discovered endpoint of a device that owns a seed (or of `device`), then iroh.
+    fn build_pair_candidates(
+        &self,
+        seeds: &[SocketAddr],
+        device: Option<DeviceId>,
+        iroh_node_id: Option<String>,
+    ) -> Vec<PairCandidate> {
+        let mut direct: Vec<SocketAddr> = seeds.to_vec();
+        {
+            for peer in self.discovered_peers() {
+                let eps = &peer.endpoints;
+                let owns_seed = eps.iter().any(|e| {
+                    seeds
+                        .iter()
+                        .any(|s| e.port == s.port() && e.ip.parse::<IpAddr>().ok() == Some(s.ip()))
+                });
+                if device == Some(peer.device_id) || owns_seed {
+                    for e in eps {
+                        if let Ok(ip) = e.ip.parse::<IpAddr>() {
+                            direct.push(SocketAddr::new(ip, e.port));
+                        }
                     }
                 }
             }
         }
-        // Fallback to Tier 3 iroh P2P QUIC (traverses NATs, 5G, and OS firewalls with zero port forwarding)
-        #[cfg(feature = "iroh-transport")]
-        if let Some(node_id) = payload.iroh_node_id.as_deref() {
-            match self
-                .run_initiator_pairing_iroh(node_id, PairingMode::QrSecret, &payload.pake_secret)
-                .await
-            {
-                Ok(peer) => return Ok(peer),
-                Err(e) => last_err = Some(e),
+        let mut out: Vec<PairCandidate> = Vec::new();
+        for addr in direct {
+            let cand = PairCandidate::Direct(addr);
+            if self.dialable(&addr) && !out.contains(&cand) {
+                out.push(cand);
             }
         }
-        Err(last_err.unwrap_or_else(|| EngineError::State("no reachable endpoint in QR code".into())))
+        #[cfg(feature = "iroh-transport")]
+        if self.iroh.read().expect("iroh lock").is_some() {
+            if let Some(node) = iroh_node_id.filter(|n| !n.is_empty()) {
+                out.push(PairCandidate::Iroh(node));
+            }
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        let _ = iroh_node_id;
+        out
     }
 
-    #[cfg(feature = "iroh-transport")]
-    async fn run_initiator_pairing_iroh(
+    /// Runs one SPAKE2 session across `candidates`. A candidate failing on a network error moves
+    /// on to the next one, replaying the identical Intent/Proof (the acceptor serves its cached
+    /// Offer/Commit), so a commit lost on direct QUIC is recovered over iroh or another address
+    /// without a second credential attempt. If the acceptor already engaged the credential, a
+    /// second, more patient pass is made before giving up.
+    async fn run_pairing_candidates(
         self: &Arc<Self>,
-        node_id: &str,
         mode: PairingMode,
         secret: &[u8],
+        candidates: Vec<PairCandidate>,
+        direct_timeout: std::time::Duration,
     ) -> Result<DeviceProfile, EngineError> {
-        let iroh = self
-            .iroh
-            .as_ref()
-            .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
-        let conn = iroh.connect_for_pairing(node_id).await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        let session = Mutex::new(PairingInitiatorSession::start(
+            self.identity.clone(),
+            self.local_profile(),
+            mode,
+            secret,
+        ));
+        let mut last_err: Option<EngineError> = None;
+        for pass in 0..2u32 {
+            if pass == 1 && !session.lock().expect("pairing session lock").credential_engaged() {
+                break;
+            }
+            for cand in &candidates {
+                let limit = match cand {
+                    PairCandidate::Direct(_) if pass == 0 => direct_timeout,
+                    PairCandidate::Direct(_) => direct_timeout.max(std::time::Duration::from_secs(10)),
+                    PairCandidate::Iroh(_) if pass == 0 => std::time::Duration::from_secs(20),
+                    PairCandidate::Iroh(_) => std::time::Duration::from_secs(30),
+                };
+                match tokio::time::timeout(limit, self.attempt_pairing_candidate(&session, cand)).await
+                {
+                    Ok(Ok((joined, peer))) => {
+                        return self.finalize_pairing_join(joined, peer, cand).await;
+                    }
+                    Ok(Err(e)) if is_retryable_pairing_error(&e) => {
+                        debug!("pairing via {cand:?} failed, trying next route: {e}");
+                        last_err = Some(e);
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        last_err = Some(
+                            NetworkError::Quic(format!("pairing via {cand:?} timed out")).into(),
+                        );
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| EngineError::State("no pairing route available".into())))
+    }
 
-        let (mut initiator, intent) =
-            PairingInitiator::start(self.identity.clone(), self.local_profile(), mode, secret);
+    async fn attempt_pairing_candidate(
+        self: &Arc<Self>,
+        session: &Mutex<PairingInitiatorSession>,
+        cand: &PairCandidate,
+    ) -> Result<(CircleManager, DeviceProfile), EngineError> {
+        // Keep the connection alive for the lifetime of the attempt.
+        let (mut send, mut recv, _conn): (PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>) =
+            match cand {
+                PairCandidate::Direct(addr) => {
+                    let conn = self.quic.connect_for_pairing(*addr).await?;
+                    let (s, r) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+                    (PeerSendStream::Quic(s), PeerRecvStream::Quic(r), Box::new(conn))
+                }
+                #[cfg(feature = "iroh-transport")]
+                PairCandidate::Iroh(node_id) => {
+                    let iroh = self
+                        .iroh.read().expect("iroh lock").clone()
+                        .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
+                    let conn = iroh.connect_for_pairing(node_id).await?;
+                    let (s, r) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+                    (PeerSendStream::Iroh(s), PeerRecvStream::Iroh(r), Box::new(conn))
+                }
+                #[cfg(not(feature = "iroh-transport"))]
+                PairCandidate::Iroh(_) => {
+                    return Err(EngineError::State("iroh transport feature is disabled".into()))
+                }
+            };
 
-        write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Intent(intent))).await?;
-
-        let offer = match read_iroh_message(&mut recv).await? {
+        let intent = session.lock().expect("pairing session lock").intent().clone();
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Intent(intent)))
+            .await?;
+        let offer = match recv.read_wire().await? {
             Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
             Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
                 return Err(PairingError::Spake2(c.reason).into());
             }
-            _ => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
+            Some(_) => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
+            None => return Err(NetworkError::Quic("pairing stream closed before Offer".into()).into()),
         };
-
-        let proof = initiator.process_offer(&offer)?;
-        write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Proof(proof))).await?;
-
-        let commit = match read_iroh_message(&mut recv).await? {
+        let proof = session
+            .lock()
+            .expect("pairing session lock")
+            .handle_offer(&offer)?;
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Proof(proof)))
+            .await?;
+        let commit = match recv.read_wire().await? {
             Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
             Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
                 return Err(PairingError::Spake2(c.reason).into());
             }
-            _ => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
+            Some(_) => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
+            None => return Err(NetworkError::Quic("pairing stream closed before Commit".into()).into()),
         };
-        let _ = send.finish();
+        send.finish().await;
+        let joined = session
+            .lock()
+            .expect("pairing session lock")
+            .handle_commit(&commit)?;
+        Ok(joined)
+    }
 
-        let (joined_circle, peer_profile) = initiator.finish_commit(&commit)?;
-        let circle_id = joined_circle.circle_id();
-        let epoch = joined_circle.current_epoch();
-        let member_count = joined_circle.active_members().len();
-
-        self.storage.save_circle_snapshot(joined_circle.snapshot())?;
-        *self.circle.write().expect("circle lock") = Some(joined_circle);
+    /// Durably persists the joined circle BEFORE installing it, revokes every live session the
+    /// new circle does not authorize (prior-circle peers), then opens the trusted session.
+    async fn finalize_pairing_join(
+        self: &Arc<Self>,
+        joined: CircleManager,
+        peer_profile: DeviceProfile,
+        via: &PairCandidate,
+    ) -> Result<DeviceProfile, EngineError> {
+        let circle_id = joined.circle_id();
+        let epoch = joined.current_epoch();
+        let member_count = joined.active_members().len();
+        {
+            let mut guard = self.circle.write().expect("circle lock");
+            self.storage.save_circle_snapshot(joined.snapshot())?;
+            *guard = Some(joined);
+        }
+        // Credentials armed for the previous circle must not admit devices into the new one.
+        *self.pending_pairing.lock().expect("pairing lock") = None;
+        self.enforce_live_membership().await;
 
         let _ = self.events.send(EngineEvent::CircleUpdated {
             circle_id,
@@ -810,84 +986,11 @@ impl UniSyncEngine {
             epoch,
         });
 
-        let target_node = peer_profile
-            .iroh_node_id
-            .as_deref()
-            .unwrap_or(node_id);
-        let _ = self.connect_peer_iroh(peer_profile.device_id, target_node).await;
-        Ok(peer_profile)
-    }
-
-    async fn run_initiator_pairing_quic(
-        self: &Arc<Self>,
-        addr: SocketAddr,
-        mode: PairingMode,
-        secret: &[u8],
-    ) -> Result<DeviceProfile, EngineError> {
-        let conn = self.quic.connect_for_pairing(addr).await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
-
-        let (mut initiator, intent) =
-            PairingInitiator::start(self.identity.clone(), self.local_profile(), mode, secret);
-
-        write_wire_message(&mut send, &WireMessage::Pairing(PairingMessage::Intent(intent))).await?;
-
-        let offer = match read_wire_message(&mut recv).await? {
-            Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
-            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
-                return Err(PairingError::Spake2(c.reason).into());
-            }
-            _ => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
-        };
-
-        let proof = initiator.process_offer(&offer)?;
-        write_wire_message(&mut send, &WireMessage::Pairing(PairingMessage::Proof(proof))).await?;
-
-        let commit = match read_wire_message(&mut recv).await? {
-            Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
-            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
-                return Err(PairingError::Spake2(c.reason).into());
-            }
-            _ => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
-        };
-        let _ = send.finish();
-
-        let (joined_circle, peer_profile) = initiator.finish_commit(&commit)?;
-        let circle_id = joined_circle.circle_id();
-        let epoch = joined_circle.current_epoch();
-        let member_count = joined_circle.active_members().len();
-
-        self.storage.save_circle_snapshot(joined_circle.snapshot())?;
-        *self.circle.write().expect("circle lock") = Some(joined_circle);
-
-        // Remember the endpoint we just paired over and immediately open a trusted mTLS sync session!
-        self.record_peer_endpoint(
-            peer_profile.device_id,
-            EndpointAddr {
-                ip: addr.ip().to_string(),
-                port: addr.port(),
-                prefix_len: if addr.is_ipv4() { 24 } else { 64 },
-                tier: TransportTier::Lan,
-                interface_name: None,
-                last_seen_ms: now_unix_ms(),
-            },
-        );
-
-        let _ = self.events.send(EngineEvent::CircleUpdated {
-            circle_id,
-            epoch,
-            member_count,
-        });
-        let _ = self.events.send(EngineEvent::PairingCompleted {
-            peer: peer_profile.clone(),
-            circle_id,
-            epoch,
-        });
-
-        let _ = self.connect_peer_quic(peer_profile.device_id, addr).await;
+        if let PairCandidate::Direct(address) = via {
+            self.remember_pairing_address(circle_id, peer_profile.device_id, *address);
+        }
+        // Pairing is already durable. A slow first sync must not invalidate the credential.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.ensure_connected(peer_profile.device_id)).await;
         Ok(peer_profile)
     }
 
@@ -912,6 +1015,12 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let inline_bytes = plain_text.len()
+            .saturating_add(html.as_ref().map_or(0, String::len))
+            .saturating_add(rtf.as_ref().map_or(0, Vec::len));
+        if inline_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES {
+            return Err(EngineError::State("clipboard text payload exceeds limit".into()));
+        }
         let (mut primary_type, is_code, code_lang, color_info) = classify_text(&plain_text);
         let mut reps = Vec::new();
         let mut total_size = 0u64;
@@ -945,7 +1054,10 @@ impl UniSyncEngine {
         }
 
         let text_bytes = plain_text.into_bytes();
-        let content_hash = *blake3::hash(&text_bytes).as_bytes();
+        let content_hash = crate::storage::text_content_hash(
+            &text_bytes,
+            reps.iter().filter_map(|rep| rep.inline_data.as_deref().map(|bytes| (rep.rep_type, bytes))),
+        );
         total_size += text_bytes.len() as u64;
         let text_rep_type = match primary_type {
             PasteType::Url => PasteType::Url,
@@ -1105,9 +1217,15 @@ impl UniSyncEngine {
             }
         }
 
+        let mut names = std::collections::HashSet::new();
         for (idx, (rel_path, path, is_dir)) in flat_files.iter().enumerate() {
             if validate_relative_path(rel_path).is_err() {
                 continue;
+            }
+            if !names.insert(rel_path) {
+                return Err(EngineError::State(format!(
+                    "duplicate clipboard path {rel_path}"
+                )));
             }
             if *is_dir {
                 if idx == 0 {
@@ -1128,7 +1246,7 @@ impl UniSyncEngine {
                 single_name = Some(rel_path.clone());
             }
             if let Some(rp) = ref_path {
-                local_refs.push((0usize, rp));
+                local_refs.push((manifest.len(), rp));
             }
             total_size += size;
             manifest.push(FileEntry {
@@ -1198,7 +1316,10 @@ impl UniSyncEngine {
             relay_seen: vec![self.device_id()],
         };
 
-        self.commit_and_broadcast_local(rec, &local_refs, decision).await
+        unisync_protocol::encode_frame(&WireMessage::PushPaste(rec.clone()))
+            .map_err(NetworkError::from)?;
+        self.commit_and_broadcast_local(rec, &local_refs, decision)
+            .await
     }
 
     async fn commit_and_broadcast_local(
@@ -1207,7 +1328,14 @@ impl UniSyncEngine {
         local_refs: &[(usize, PathBuf)],
         decision: CaptureDecision,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        let outcome = self.storage.insert_or_merge_paste(&rec, local_refs, true)?;
+        let scope = match decision {
+            CaptureDecision::CaptureAll => SharingScope::Circle,
+            CaptureDecision::CaptureSkippingApplePeers => SharingScope::NonApple,
+            CaptureDecision::CaptureLocalOnly | CaptureDecision::Ignore { .. } => SharingScope::Local,
+        };
+        let peers = self.live_replica_recipients(scope).await;
+        let browser_relay_key = self.browser_relay_key(scope, &rec);
+        let outcome = self.storage.insert_paste_with_offers(&rec, local_refs, true, scope, &peers, browser_relay_key.as_deref())?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             InsertOutcome::SuppressedDuplicateImage | InsertOutcome::IgnoredOlderThanExisting => {
@@ -1217,18 +1345,7 @@ impl UniSyncEngine {
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
 
-        match decision {
-            CaptureDecision::CaptureLocalOnly => {}
-            CaptureDecision::CaptureAll => {
-                self.broadcast_wire_message(&WireMessage::PushPaste(saved.clone()), false)
-                    .await;
-            }
-            CaptureDecision::CaptureSkippingApplePeers => {
-                self.broadcast_wire_message(&WireMessage::PushPaste(saved.clone()), true)
-                    .await;
-            }
-            CaptureDecision::Ignore { .. } => {}
-        }
+        self.publish_live_replica(saved.id, &peers).await;
 
         Ok(Some(saved))
     }
@@ -1248,11 +1365,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, local_only)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            if !local_only {
-                self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                    .await;
-            }
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1265,9 +1379,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1284,9 +1397,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1305,9 +1417,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1324,9 +1435,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1343,9 +1453,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1358,6 +1467,7 @@ impl UniSyncEngine {
                 hlc: self.clock.tick(),
             };
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
             return Ok(true);
         }
         let mutation = PasteMutation::Restore {
@@ -1366,9 +1476,8 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation.clone()));
-            self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                .await;
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -1380,45 +1489,38 @@ impl UniSyncEngine {
         target: DeviceId,
         reason: impl Into<String>,
     ) -> Result<(), EngineError> {
-        let (signed_epoch, new_secret, circle_id, member_count) = {
+        // Sign on a copy; install only after the new epoch + rotated key are durably persisted.
+        let (signed_epoch, circle_id, member_count) = {
             let mut guard = self.circle.write().expect("circle lock");
-            let circle = guard
-                .as_mut()
+            let current = guard
+                .as_ref()
                 .ok_or_else(|| EngineError::State("no active circle".into()))?;
-            let (ep, secret) = circle.revoke_member(&self.identity, target, reason)?;
-            self.storage.save_circle_snapshot(circle.snapshot())?;
-            (ep, secret, circle.circle_id(), circle.active_members().len())
+            let mut next = current.clone();
+            let (ep, _secret) = next.revoke_member(&self.identity, target, reason)?;
+            self.storage.save_circle_snapshot(next.snapshot())?;
+            let info = (ep, next.circle_id(), next.active_members().len());
+            *guard = Some(next);
+            info
         };
 
         // Notify the revoked peer of the signed revocation epoch (WITHOUT the new epoch secret!)
-        // so it cleanly resets its UI to solo mode, then immediately sever its connection.
-        if let Some(link) = self.peer_links.write().await.remove(&target) {
-            let _ = tokio::time::timeout(
+        // so it cleanly resets its UI to solo mode, then immediately sever every session the
+        // new head no longer authorizes.
+        let target_link = self.peer_links.read().await.get(&target).cloned();
+        if let Some(link) = target_link {
+            self.send_and_await_delivery(
+                &link,
+                &WireMessage::CircleUpdate(signed_epoch.clone()),
                 std::time::Duration::from_secs(2),
-                self.send_via_link(&link, &WireMessage::CircleUpdate(signed_epoch.clone())),
             )
             .await;
-            if let Some(q) = link.quic {
-                q.close(1u32.into(), b"revoked");
-            }
-            #[cfg(feature = "iroh-transport")]
-            if let Some(i) = link.iroh {
-                i.close(1u32.into(), b"revoked");
-            }
         }
+        self.enforce_live_membership().await;
 
         let epoch_num = signed_epoch.body.epoch;
         self.broadcast_wire_message(&WireMessage::CircleUpdate(signed_epoch), false)
             .await;
-        self.broadcast_wire_message(
-            &WireMessage::CircleKeyRotation {
-                circle_id,
-                epoch: epoch_num,
-                circle_secret_epoch_key: new_secret,
-            },
-            false,
-        )
-        .await;
+        self.send_current_key_to_live_members().await;
 
         let _ = self.events.send(EngineEvent::CircleUpdated {
             circle_id,
@@ -1441,32 +1543,40 @@ impl UniSyncEngine {
         expected_size: u64,
         preferred_peer: Option<DeviceId>,
     ) -> Result<Vec<u8>, EngineError> {
-        // Fast path: already cached or referenced locally
-        if self.blob_store.has_blob(&blob_hash) {
-            return Ok(self.blob_store.get_bytes(&blob_hash)?);
+        if expected_size > crate::blob_store::MAX_MEMORY_BLOB_BYTES {
+            return Err(EngineError::State(
+                "blob exceeds in-memory limit; fetch to a file".into(),
+            ));
         }
-        if let Some(ref_path) = self.storage.find_local_ref_path(&blob_hash)? {
-            if ref_path.exists() {
-                let bytes = std::fs::read(&ref_path)?;
-                let actual = *blake3::hash(&bytes).as_bytes();
-                if actual == blob_hash {
+        if let Ok(bytes) = self.blob_store.get_bytes_bounded(&blob_hash, expected_size) {
+            if bytes.len() as u64 == expected_size {
+                return Ok(bytes);
+            }
+        }
+        for path in self.storage.local_ref_paths(&blob_hash)? {
+            use std::io::Read;
+            if let Ok(file) = std::fs::File::open(path) {
+                let mut bytes = Vec::new();
+                if file.take(expected_size + 1).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() as u64 == expected_size
+                    && blake3::hash(&bytes).as_bytes() == &blob_hash
+                {
                     return Ok(bytes);
                 }
             }
         }
 
         // Choose candidate peers ordered by preference & transport tier (LAN -> MeshVPN -> iroh)
-        let mut candidates: Vec<ActivePeerLink> = {
-            let links = self.peer_links.read().await;
-            links.values().cloned().collect()
-        };
-        candidates.sort_by_key(|l| {
-            let not_pref = Some(l.device_id) != preferred_peer;
-            (not_pref, l.tier)
-        });
-
+        let candidates = self.blob_candidates(preferred_peer).await;
         let mut last_err = None;
-        for link in candidates {
+        for peer in candidates {
+            let link = match self.transfer_link(peer).await {
+                Ok(link) => link,
+                Err(reason) => {
+                    last_err = Some(EngineError::State(reason));
+                    continue;
+                }
+            };
             match self
                 .pull_blob_from_link(&link, item_id, blob_hash, expected_size)
                 .await
@@ -1485,6 +1595,93 @@ impl UniSyncEngine {
         Err(last_err.unwrap_or_else(|| BlobError::NotFound(hex::encode(blob_hash)).into()))
     }
 
+    /// Materialize a complete clipboard selection. Only return its top-level paths once
+    /// every component has been verified. Each invocation owns its staging directory.
+    pub async fn stage_file_bundle(
+        self: &Arc<Self>,
+        record: &PasteRecord,
+        root: &Path,
+    ) -> Result<Vec<PathBuf>, EngineError> {
+        let blob = record
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::File)
+            .and_then(|r| r.blob_ref.as_ref())
+            .ok_or_else(|| EngineError::State("missing file representation".into()))?;
+        std::fs::create_dir_all(root)?;
+        let stage = root.join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&stage)?;
+        let result = async {
+            let mut roots = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut files = Vec::new();
+            if blob.file_manifest.is_empty() {
+                let name = blob.file_name.as_deref().unwrap_or("file.bin");
+                validate_relative_path(name).map_err(EngineError::State)?;
+                let path = stage.join(name);
+                self.pull_remote_blob_to_path(
+                    record.id,
+                    blob.blob_hash,
+                    blob.total_size_bytes,
+                    Some(record.origin_device_id),
+                    &path,
+                )
+                .await?;
+                files.push((blob.blob_hash, path.clone()));
+                roots.push(path);
+            }
+            for entry in &blob.file_manifest {
+                validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
+                let path = stage.join(&entry.relative_path);
+                if entry.is_dir {
+                    std::fs::create_dir_all(&path)?;
+                } else {
+                    if path.exists() {
+                        return Err(EngineError::State("duplicate manifest path".into()));
+                    }
+                    self.pull_remote_blob_to_path(
+                        record.id,
+                        entry.blake3,
+                        entry.size_bytes,
+                        Some(record.origin_device_id),
+                        &path,
+                    )
+                    .await?;
+                    files.push((entry.blake3, path));
+                }
+                let top = stage.join(entry.relative_path.split('/').next().unwrap());
+                if seen.insert(top.clone()) {
+                    roots.push(top);
+                }
+            }
+            self.storage.remember_components(record.id, &files)?;
+            Ok(roots)
+        }
+        .await;
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&stage);
+        }
+        result
+    }
+
+    pub fn bundle_available(&self, blob: &BlobRef) -> bool {
+        let available = |hash| {
+            self.blob_store.has_blob(hash)
+                || self
+                    .storage
+                    .find_local_ref_path(hash)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.is_file())
+        };
+        if blob.file_manifest.is_empty() {
+            return available(&blob.blob_hash);
+        }
+        blob.file_manifest
+            .iter()
+            .all(|entry| entry.is_dir || available(&entry.blake3))
+    }
+
     /// Streams a remote blob of ANY size directly to `dest_path` in constant RAM (< 2 MiB),
     /// verifying its BLAKE3-256 digest before atomically committing the destination file.
     pub async fn pull_remote_blob_to_path(
@@ -1497,29 +1694,45 @@ impl UniSyncEngine {
     ) -> Result<PathBuf, EngineError> {
         let dest = dest_path.as_ref().to_path_buf();
         if self.blob_store.has_blob(&blob_hash) {
-            return Ok(self.blob_store.materialize_to_path(&blob_hash, &dest)?);
+            if let Ok(path) = self
+                .blob_store
+                .materialize_sized(&blob_hash, expected_size, &dest)
+            {
+                return Ok(path);
+            }
         }
-        if let Some(ref_path) = self.storage.find_local_ref_path(&blob_hash)? {
-            if ref_path.exists() {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
+        for path in self.storage.local_ref_paths(&blob_hash)? {
+            let verified_copy = || -> Result<PathBuf, BlobError> {
+                use std::io::Read;
+                let mut file = std::fs::File::open(path)?;
+                let mut output = FileChunkAssembler::new(blob_hash, expected_size, &dest)?;
+                let mut buf = vec![0; FILE_CHUNK_SIZE];
+                let mut offset = 0;
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    output.push_chunk(offset, &buf[..n])?;
+                    offset += n as u64;
                 }
-                std::fs::copy(&ref_path, &dest)?;
-                return Ok(dest);
+                output.finalize_and_verify()
+            };
+            if let Ok(path) = verified_copy() {
+                return Ok(path);
             }
         }
 
-        let mut candidates: Vec<ActivePeerLink> = {
-            let links = self.peer_links.read().await;
-            links.values().cloned().collect()
-        };
-        candidates.sort_by_key(|l| {
-            let not_pref = Some(l.device_id) != preferred_peer;
-            (not_pref, l.tier)
-        });
-
+        let candidates = self.blob_candidates(preferred_peer).await;
         let mut last_err = None;
-        for link in candidates {
+        for peer in candidates {
+            let link = match self.transfer_link(peer).await {
+                Ok(link) => link,
+                Err(reason) => {
+                    last_err = Some(EngineError::State(reason));
+                    continue;
+                }
+            };
             match self
                 .pull_blob_from_link_to_path(&link, item_id, blob_hash, expected_size, &dest)
                 .await
@@ -1544,36 +1757,13 @@ impl UniSyncEngine {
         let mut offset = 0u64;
 
         loop {
-            let (mut send, mut recv) = self.open_bi_on_link(link).await?;
-            send.write_wire(&WireMessage::PullBlobRequest {
-                item_id,
-                blob_hash,
-                relative_path: None,
-                offset,
-                length: FILE_CHUNK_SIZE as u32,
-            })
-            .await?;
-            send.finish().await;
-
-            match recv.read_wire().await? {
-                Some(WireMessage::PullBlobChunk {
-                    offset: chunk_off,
-                    data,
-                    eof,
-                    ..
-                }) => {
-                    assembler.push_chunk(chunk_off, &data)?;
-                    offset += data.len() as u64;
-                    if eof {
-                        break;
-                    }
-                }
-                Some(WireMessage::BlobNotFound { .. }) => {
-                    return Err(BlobError::NotFound(hex::encode(blob_hash)).into());
-                }
-                _ => {
-                    return Err(NetworkError::Quic("unexpected blob pull response".into()).into());
-                }
+            let (data, eof) = self
+                .read_blob_chunk(link, item_id, blob_hash, offset, expected_size)
+                .await?;
+            assembler.push_chunk(offset, &data)?;
+            offset += data.len() as u64;
+            if eof {
+                break;
             }
         }
         Ok(assembler.finalize_and_verify()?)
@@ -1602,15 +1792,7 @@ impl UniSyncEngine {
             .map(|m| m.device_name)
             .ok_or(NetworkError::UntrustedPeer(peer_id))?;
 
-        // Ensure peer is connected (attempt quick reconnect if link wasn't established yet)
-        if !self.peer_links.read().await.contains_key(&peer_id) {
-            self.try_reconnect_peer(peer_id).await;
-        }
-        if !self.peer_links.read().await.contains_key(&peer_id) {
-            return Err(EngineError::State(format!(
-                "{peer_name} is currently offline — both devices must be connected to send files"
-            )));
-        }
+        self.ensure_connected(peer_id).await?;
 
         let (entries, source_map, total_bytes) =
             tokio::task::spawn_blocking(move || collect_transfer_entries(&paths))
@@ -1649,7 +1831,7 @@ impl UniSyncEngine {
         let (resp_tx, resp_rx) = oneshot::channel();
         let cancel_flag = self
             .transfers
-            .insert_outgoing(snapshot.clone(), source_map, resp_tx);
+            .insert_outgoing(snapshot.clone(), source_map, resp_tx)?;
         let _ = self
             .events
             .send(EngineEvent::FileTransferUpdated(snapshot.clone()));
@@ -1665,28 +1847,66 @@ impl UniSyncEngine {
             created_at_ms: now,
         };
 
-        let link = self
-            .peer_links
-            .read()
-            .await
-            .get(&peer_id)
-            .cloned()
-            .ok_or_else(|| EngineError::State("peer disconnected before offer".into()))?;
-        if let Err(e) = self.send_via_link(&link, &offer).await {
+        let mut last_error = None;
+        for attempt in 0..3 {
+            let delivered = async {
+                let link = self.transfer_link(peer_id).await?;
+                let (mut send, mut recv) = self
+                    .open_bi_on_link(&link)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                send.write_wire(&offer).await.map_err(|e| e.to_string())?;
+                send.finish().await;
+                if let Some(WireMessage::FileTransferResponse {
+                    transfer_id: id,
+                    accepted,
+                    reason,
+                    resume_offsets,
+                }) = recv.read_wire().await.map_err(|e| e.to_string())?
+                {
+                    if id == transfer_id {
+                        self.transfers.deliver_offer_response(
+                            id,
+                            OfferDecision {
+                                accepted,
+                                reason,
+                                resume_offsets,
+                            },
+                        );
+                    }
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            match delivered {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(reason) => last_error = Some(reason),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        if let Some(reason) = last_error {
             if let Some(failed) = self.transfers.update_state(transfer_id, |st| {
                 st.snapshot.status = TransferStatus::Failed;
-                st.snapshot.error = Some(e.to_string());
+                st.snapshot.error = Some(reason.clone());
             }) {
                 let _ = self.events.send(EngineEvent::FileTransferUpdated(failed));
             }
-            return Err(e.into());
+            return Err(EngineError::State(reason));
         }
 
         // Spawn async sender worker
         let eng = self.clone();
+        let mut stop = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
-            eng.run_outgoing_transfer_worker(transfer_id, peer_id, entries, cancel_flag, resp_rx)
-                .await;
+            tokio::select! {
+                _ = stop.recv() => {},
+                _ = eng.run_outgoing_transfer_worker(transfer_id, peer_id, entries, cancel_flag, resp_rx, false) => {}
+            }
         });
 
         Ok(snapshot)
@@ -1700,20 +1920,105 @@ impl UniSyncEngine {
         note: Option<String>,
     ) -> Result<Vec<TransferSnapshot>, EngineError> {
         let mut snapshots = Vec::new();
-        let mut last_err = None;
-        for pid in peer_ids {
-            match self
-                .send_files_to_peer(pid, paths.clone(), note.clone())
-                .await
-            {
-                Ok(snap) => snapshots.push(snap),
-                Err(e) => last_err = Some(e),
+        let mut error = EngineError::State("no recipients provided".into());
+        for (_, result) in self.send_files_with_results(peer_ids, paths, note).await {
+            match result {
+                Ok(snapshot) => snapshots.push(snapshot),
+                Err(e) => error = e,
             }
         }
         if snapshots.is_empty() {
-            return Err(last_err.unwrap_or_else(|| EngineError::State("no recipients provided".into())));
+            Err(error)
+        } else {
+            Ok(snapshots)
         }
-        Ok(snapshots)
+    }
+
+    pub async fn send_files_with_results(
+        self: &Arc<Self>,
+        peer_ids: Vec<DeviceId>,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+    ) -> Vec<(DeviceId, Result<TransferSnapshot, EngineError>)> {
+        let mut results = Vec::with_capacity(peer_ids.len());
+        for peer in peer_ids {
+            let outcome = self
+                .send_files_to_peer(peer, paths.clone(), note.clone())
+                .await;
+            results.push((peer, outcome));
+        }
+        results
+    }
+
+    async fn blob_candidates(&self, preferred: Option<DeviceId>) -> Vec<DeviceId> {
+        let mut links: Vec<_> = self
+            .peer_links
+            .read()
+            .await
+            .values()
+            .map(|link| (link.tier, link.device_id))
+            .collect();
+        links.sort_by_key(|(tier, id)| (Some(*id) != preferred, *tier));
+        let mut peers: Vec<_> = links.into_iter().map(|(_, id)| id).collect();
+        // Retry the origin after surviving replicas. Resolve its link afresh for each
+        // attempt so a connection replaced during a chunk request can be used.
+        if let Some(origin) = preferred.filter(|id| *id != self.device_id()) {
+            peers.push(origin);
+        }
+        peers
+    }
+
+    async fn transfer_link(self: &Arc<Self>, peer: DeviceId) -> Result<ActivePeerLink, String> {
+        self.ensure_connected(peer).await.map_err(|e| e.to_string())?;
+        self.peer_links
+            .read()
+            .await
+            .get(&peer)
+            .cloned()
+            .ok_or_else(|| "peer disconnected".into())
+    }
+
+    async fn query_transfer(
+        self: &Arc<Self>,
+        peer: DeviceId,
+        transfer_id: Uuid,
+        file_index: Option<u32>,
+    ) -> Result<WireMessage, String> {
+        // A simultaneous dial can supersede the transport between looking it
+        // up and reading the reply. Querying receiver state is idempotent.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let request = WireMessage::FileTransferQuery { transfer_id, file_index };
+            for attempt in 0..2 {
+                let link = self.transfer_link(peer).await?;
+                let result = async {
+                    let (mut send, mut recv) = self.open_bi_on_link(&link).await?;
+                    send.write_wire(&request).await?;
+                    send.finish().await;
+                    recv.read_wire().await?.ok_or_else(|| NetworkError::Quic("missing transfer checkpoint".into()))
+                }.await;
+                match result {
+                    Ok(reply) => return Ok(reply),
+                    Err(e) if attempt == 1 => return Err(e.to_string()),
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                }
+            }
+            unreachable!()
+        })
+        .await
+        .map_err(|_| "transfer checkpoint timed out".to_string())?
+    }
+
+    fn resume_peer_transfers(self: &Arc<Self>, peer: DeviceId) {
+        for (snapshot, flag, rx) in self.transfers.recovered_workers(peer) {
+            let engine = self.clone();
+            let mut stop = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.recv() => {},
+                    _ = engine.run_outgoing_transfer_worker(snapshot.transfer_id, peer, snapshot.entries, flag, rx, true) => {}
+                }
+            });
+        }
     }
 
     async fn run_outgoing_transfer_worker(
@@ -1723,9 +2028,22 @@ impl UniSyncEngine {
         entries: Vec<unisync_protocol::TransferFileEntry>,
         cancel_flag: Arc<std::sync::atomic::AtomicBool>,
         resp_rx: oneshot::Receiver<OfferDecision>,
+        recovering: bool,
     ) {
-        let decision = match tokio::time::timeout(std::time::Duration::from_secs(600), resp_rx).await
-        {
+        let mut resp_rx = resp_rx;
+        let decision = match tokio::time::timeout(std::time::Duration::from_secs(600), async {
+            loop {
+                tokio::select! {
+                    decision = &mut resp_rx => return decision,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                        if let Ok(WireMessage::FileTransferResponse { transfer_id: id, accepted, reason, resume_offsets }) =
+                            self.query_transfer(peer_id, transfer_id, None).await {
+                            if id == transfer_id { return Ok(OfferDecision { accepted, reason, resume_offsets }); }
+                        }
+                    }
+                }
+            }
+        }).await {
             Ok(Ok(d)) => d,
             Ok(Err(_)) => {
                 if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
@@ -1741,6 +2059,7 @@ impl UniSyncEngine {
             Err(_) => {
                 if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
                     st.snapshot.status = TransferStatus::Failed;
+                    st.sender_accepted = false;
                     st.snapshot.error = Some("timed out waiting for recipient to accept".into());
                 }) {
                     let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
@@ -1764,7 +2083,11 @@ impl UniSyncEngine {
                 TransferStatus::Declined
             };
             if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
-                if !st.snapshot.is_terminal() {
+                if !matches!(
+                    st.snapshot.status,
+                    TransferStatus::Completed | TransferStatus::Cancelled
+                ) {
+                    st.sender_accepted = false;
                     st.snapshot.status = status;
                     st.snapshot.error = decision.reason.clone();
                 }
@@ -1776,10 +2099,22 @@ impl UniSyncEngine {
 
         let started_at = Instant::now();
         if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
+            if st.cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
             st.started_at = started_at;
+            st.sender_accepted = true;
+            if recovering {
+                st.completed_file_bytes = 0;
+                st.snapshot.completed_files = 0;
+                st.snapshot.transferred_bytes = 0;
+                st.snapshot.error = None;
+            }
             st.snapshot.status = TransferStatus::Transferring;
         }) {
             let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+        } else {
+            return;
         }
 
         let resume_map: HashMap<u32, u64> = decision
@@ -1794,75 +2129,103 @@ impl UniSyncEngine {
             }
             let local_path = {
                 let mut found = None;
-                let _ = self.transfers.update_state(transfer_id, |st| {
+                let _ = self.transfers.progress(transfer_id, |st| {
                     found = st.local_sources.get(&entry.file_index).cloned();
                     st.snapshot.current_file = Some(entry.relative_path.clone());
                     st.active_file_bytes = 0;
                 });
                 match found {
                     Some(p) => p,
-                    None => continue,
+                    None => return,
                 }
             };
 
-            let link = match self.peer_links.read().await.get(&peer_id).cloned() {
-                Some(l) => l,
-                None => {
-                    if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
-                        st.snapshot.status = TransferStatus::Failed;
-                        st.snapshot.error = Some("peer disconnected during transfer".into());
-                    }) {
-                        let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
-                    }
+            let mut start_offset = resume_map.get(&entry.file_index).copied().unwrap_or(0);
+            let mut attempt = 0;
+            let res = loop {
+                if cancel_flag.load(Ordering::Relaxed) {
                     return;
                 }
-            };
-
-            let (mut send, mut recv) = match self.open_bi_on_link(&link).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
-                        st.snapshot.status = TransferStatus::Failed;
-                        st.snapshot.error = Some(e.to_string());
-                    }) {
-                        let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
-                    }
-                    return;
-                }
-            };
-
-            let start_offset = resume_map.get(&entry.file_index).copied().unwrap_or(0);
-            let mut last_emit = Instant::now();
-            let res = stream_send_file(
-                &mut send,
-                &mut recv,
-                transfer_id,
-                entry.file_index,
-                &local_path,
-                start_offset,
-                &cancel_flag,
-                |file_bytes_sent| {
-                    let should_emit = last_emit.elapsed() >= std::time::Duration::from_millis(120);
-                    if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
-                        st.active_file_bytes = file_bytes_sent;
-                        let total_done = st.completed_file_bytes.saturating_add(file_bytes_sent);
-                        st.snapshot.transferred_bytes = total_done.min(st.snapshot.total_bytes);
-                        let (bps, eta) = compute_speed_and_eta(
-                            st.snapshot.transferred_bytes,
-                            st.snapshot.total_bytes,
-                            st.started_at,
-                        );
-                        st.snapshot.bytes_per_sec = bps;
-                        st.snapshot.eta_secs = eta;
-                    }) {
-                        if should_emit {
-                            last_emit = Instant::now();
-                            let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                let result: Result<(), String> = async {
+                    if recovering || attempt > 0 {
+                        match self
+                            .query_transfer(peer_id, transfer_id, Some(entry.file_index))
+                            .await?
+                        {
+                            WireMessage::FileTransferCheckpoint {
+                                transfer_id: id,
+                                file_index,
+                                offset,
+                                completed,
+                            } if id == transfer_id
+                                && file_index == entry.file_index
+                                && offset <= entry.size_bytes =>
+                            {
+                                if completed {
+                                    return Ok(());
+                                }
+                                start_offset = offset;
+                            }
+                            _ => return Err("receiver has no checkpoint".into()),
                         }
                     }
-                },
-            )
-            .await;
+                    let link = self.transfer_link(peer_id).await?;
+                    let (mut send, mut recv) = self
+                        .open_bi_on_link(&link)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut last_emit = Instant::now();
+                    let file = tokio::fs::File::open(&local_path)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.transfers.authorize_source(
+                        transfer_id,
+                        entry.file_index,
+                        &file.metadata().await.map_err(|e| e.to_string())?,
+                    )?;
+                    stream_open_file(
+                        &mut send,
+                        &mut recv,
+                        transfer_id,
+                        entry.file_index,
+                        &local_path,
+                        file,
+                        start_offset,
+                        &cancel_flag,
+                        |file_bytes_sent| {
+                            let should_emit =
+                                last_emit.elapsed() >= std::time::Duration::from_millis(120);
+                            if !should_emit {
+                                return;
+                            }
+                            if let Some(snap) = self.transfers.progress(transfer_id, |st| {
+                                st.active_file_bytes = file_bytes_sent;
+                                let total_done =
+                                    st.completed_file_bytes.saturating_add(file_bytes_sent);
+                                st.snapshot.transferred_bytes =
+                                    total_done.min(st.snapshot.total_bytes);
+                                let (bps, eta) = compute_speed_and_eta(
+                                    st.snapshot.transferred_bytes,
+                                    st.snapshot.total_bytes,
+                                    st.started_at,
+                                );
+                                st.snapshot.bytes_per_sec = bps;
+                                st.snapshot.eta_secs = eta;
+                            }) {
+                                last_emit = Instant::now();
+                                let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                            }
+                        },
+                    )
+                    .await
+                }
+                .await;
+                if result.is_ok() || attempt == 4 {
+                    break result;
+                }
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250 * attempt)).await;
+            };
 
             match res {
                 Ok(()) => {
@@ -1893,6 +2256,7 @@ impl UniSyncEngine {
                             } else {
                                 TransferStatus::Failed
                             };
+                            st.restart_worker = !is_cancel;
                             st.snapshot.error = Some(err.clone());
                             st.snapshot.bytes_per_sec = 0;
                             st.snapshot.eta_secs = None;
@@ -1924,10 +2288,20 @@ impl UniSyncEngine {
         transfer_id: Uuid,
         save_dir_override: Option<PathBuf>,
     ) -> Result<TransferSnapshot, EngineError> {
+        let current = self
+            .transfers
+            .get_snapshot(transfer_id)
+            .ok_or_else(|| EngineError::State("transfer not found".into()))?;
+        let lock = self
+            .transfers
+            .receive_lock(transfer_id, current.peer_device_id)
+            .ok_or_else(|| EngineError::State("not an incoming offer".into()))?;
+        let _guard = lock.lock().await;
         let save_dir = save_dir_override.unwrap_or_else(|| self.transfers.default_download_dir());
         std::fs::create_dir_all(&save_dir)?;
+        let save_dir = std::fs::canonicalize(save_dir)?;
 
-        let (peer_id, entries, total_files) = {
+        let (peer_id, entries) = {
             let snap = self
                 .transfers
                 .get_snapshot(transfer_id)
@@ -1935,36 +2309,23 @@ impl UniSyncEngine {
             if snap.direction != TransferDirection::Incoming {
                 return Err(EngineError::State("cannot accept an outgoing transfer".into()));
             }
-            (snap.peer_device_id, snap.entries, snap.total_files)
+            if snap.status != TransferStatus::Offered {
+                return Err(EngineError::State("offer already decided".into()));
+            }
+            (snap.peer_device_id, snap.entries)
         };
 
         // Pre-create any directory entries safely under `save_dir`
         for entry in entries.iter().filter(|e| e.is_dir) {
-            if validate_relative_path(&entry.relative_path).is_ok() {
-                let mut dir = save_dir.clone();
-                for seg in entry.relative_path.split('/') {
-                    dir.push(seg);
-                }
-                let _ = std::fs::create_dir_all(&dir);
-            }
+            let dir = crate::transfer::checked_destination(&save_dir, &entry.relative_path)
+                .map_err(EngineError::State)?;
+            std::fs::create_dir_all(dir)?;
         }
 
         let updated = self
             .transfers
-            .update_state(transfer_id, |st| {
-                st.started_at = Instant::now();
-                st.snapshot.save_dir = Some(save_dir.clone());
-                st.snapshot.status = if total_files == 0 {
-                    TransferStatus::Completed
-                } else {
-                    TransferStatus::Transferring
-                };
-                if total_files == 0 {
-                    st.snapshot.eta_secs = Some(0);
-                }
-            })
-            .ok_or_else(|| EngineError::State("transfer disappeared".into()))?;
-
+            .decide_incoming(transfer_id, Some(save_dir), None)
+            .map_err(EngineError::State)?;
         let _ = self
             .events
             .send(EngineEvent::FileTransferUpdated(updated.clone()));
@@ -1989,14 +2350,19 @@ impl UniSyncEngine {
         transfer_id: Uuid,
         reason: Option<String>,
     ) -> Result<(), EngineError> {
+        let current = self
+            .transfers
+            .get_snapshot(transfer_id)
+            .ok_or_else(|| EngineError::State("transfer not found".into()))?;
+        let lock = self
+            .transfers
+            .receive_lock(transfer_id, current.peer_device_id)
+            .ok_or_else(|| EngineError::State("not an incoming offer".into()))?;
+        let _guard = lock.lock().await;
         let snap = self
             .transfers
-            .update_state(transfer_id, |st| {
-                st.cancel_flag.store(true, Ordering::SeqCst);
-                st.snapshot.status = TransferStatus::Declined;
-                st.snapshot.error = reason.clone();
-            })
-            .ok_or_else(|| EngineError::State("transfer not found".into()))?;
+            .decide_incoming(transfer_id, None, reason.clone())
+            .map_err(EngineError::State)?;
         let _ = self
             .events
             .send(EngineEvent::FileTransferUpdated(snap.clone()));
@@ -2045,6 +2411,13 @@ impl UniSyncEngine {
         mut send: PeerSendStream,
         mut recv: PeerRecvStream,
     ) {
+        let Some(lock) = self.transfers.receive_lock(transfer_id, from_peer) else {
+            return;
+        };
+        let _guard = lock.lock().await;
+        if self.transfers.reconcile_install(transfer_id).is_err() {
+            return;
+        }
         let Some(snap) = self.transfers.get_snapshot(transfer_id) else {
             let _ = send
                 .write_wire(&WireMessage::FileTransferAck {
@@ -2084,10 +2457,20 @@ impl UniSyncEngine {
             return;
         };
 
-        let save_dir = snap
-            .save_dir
-            .clone()
-            .unwrap_or_else(|| self.transfers.default_download_dir());
+        if snap.save_dir.is_none()
+            || !matches!(
+                snap.status,
+                TransferStatus::Transferring | TransferStatus::Failed
+            )
+            || entry.is_dir
+            || start_offset.checked_add(expected_remaining_bytes) != Some(entry.size_bytes)
+            || self.transfers.file_finished(transfer_id, file_index)
+        {
+            return;
+        }
+        let Some(part_path) = self.transfers.partial_path(transfer_id, file_index) else {
+            return;
+        };
         let cancel_flag = self
             .transfers
             .cancel_flag(transfer_id)
@@ -2096,24 +2479,28 @@ impl UniSyncEngine {
         let _ = self.transfers.update_state(transfer_id, |st| {
             st.snapshot.status = TransferStatus::Transferring;
             st.snapshot.current_file = Some(entry.relative_path.clone());
+            st.snapshot.error = None;
             st.active_file_bytes = start_offset;
         });
 
         let mut last_emit = Instant::now();
-        let res = stream_recv_file(
+        let res = receive_file_part(
             &mut send,
             &mut recv,
             transfer_id,
             file_index,
-            &save_dir,
             &entry.relative_path,
+            &part_path,
             start_offset,
             expected_remaining_bytes,
             entry.unix_mode,
             &cancel_flag,
             |file_bytes_recv| {
                 let should_emit = last_emit.elapsed() >= std::time::Duration::from_millis(120);
-                if let Some(updated) = self.transfers.update_state(transfer_id, |st| {
+                if !should_emit {
+                    return;
+                }
+                if let Some(updated) = self.transfers.progress(transfer_id, |st| {
                     st.active_file_bytes = file_bytes_recv;
                     let total_done = st.completed_file_bytes.saturating_add(file_bytes_recv);
                     st.snapshot.transferred_bytes = total_done.min(st.snapshot.total_bytes);
@@ -2125,37 +2512,31 @@ impl UniSyncEngine {
                     st.snapshot.bytes_per_sec = bps;
                     st.snapshot.eta_secs = eta;
                 }) {
-                    if should_emit {
-                        last_emit = Instant::now();
-                        let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
-                    }
+                    last_emit = Instant::now();
+                    let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
                 }
             },
         )
         .await;
 
-        match res {
-            Ok(saved_path) => {
-                if let Some(updated) = self.transfers.update_state(transfer_id, |st| {
-                    st.completed_file_bytes =
-                        st.completed_file_bytes.saturating_add(entry.size_bytes);
-                    st.active_file_bytes = 0;
-                    st.snapshot.completed_files = st.snapshot.completed_files.saturating_add(1);
-                    st.snapshot.saved_paths.push(saved_path.clone());
-                    st.snapshot.transferred_bytes =
-                        st.completed_file_bytes.min(st.snapshot.total_bytes);
-                    if st.snapshot.completed_files >= st.snapshot.total_files {
-                        st.snapshot.status = TransferStatus::Completed;
-                        st.snapshot.current_file = None;
-                        st.snapshot.transferred_bytes = st.snapshot.total_bytes;
-                        st.snapshot.eta_secs = Some(0);
-                    }
-                }) {
-                    let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
-                }
+        match res.and_then(|digest| {
+            self.transfers
+                .install_file(transfer_id, file_index, &part_path, digest)
+        }) {
+            Ok(updated) => {
+                let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
+                ack_file(&mut send, transfer_id, file_index).await;
             }
             Err(err) => {
                 let is_cancel = cancel_flag.load(Ordering::Relaxed);
+                if is_cancel
+                    && self
+                        .transfers
+                        .get_snapshot(transfer_id)
+                        .is_some_and(|s| s.status == TransferStatus::Cancelled)
+                {
+                    let _ = std::fs::remove_file(&part_path);
+                }
                 if let Some(updated) = self.transfers.update_state(transfer_id, |st| {
                     if !st.snapshot.is_terminal() {
                         st.snapshot.status = if is_cancel {
@@ -2174,45 +2555,6 @@ impl UniSyncEngine {
         }
     }
 
-    async fn try_reconnect_peer(self: &Arc<Self>, peer_id: DeviceId) {
-        let member = self
-            .active_members()
-            .into_iter()
-            .find(|m| m.device_id == peer_id);
-        let Some(member) = member else {
-            return;
-        };
-        let mut endpoints = self
-            .peer_endpoints
-            .read()
-            .expect("endpoints lock")
-            .get(&peer_id)
-            .cloned()
-            .unwrap_or_default();
-        endpoints.extend(member.endpoints);
-
-        for ep in &endpoints {
-            if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, ep.port);
-                if let Ok(Ok(())) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    self.connect_peer_quic(peer_id, addr),
-                )
-                .await
-                {
-                    return;
-                }
-            }
-        }
-        #[cfg(feature = "iroh-transport")]
-        if let Some(node_id) = member.iroh_node_id.as_deref() {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(6),
-                self.connect_peer_iroh(peer_id, node_id),
-            )
-            .await;
-        }
-    }
 
     async fn open_bi_on_link(
         &self,
@@ -2246,94 +2588,63 @@ impl UniSyncEngine {
         let mut assembler = ChunkAssembler::new(blob_hash, expected_size);
         let mut offset = 0u64;
 
-        if let Some(conn) = &link.quic {
-            loop {
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string()))?;
-                write_wire_message(
-                    &mut send,
-                    &WireMessage::PullBlobRequest {
-                        item_id,
-                        blob_hash,
-                        relative_path: None,
-                        offset,
-                        length: FILE_CHUNK_SIZE as u32,
-                    },
-                )
+        loop {
+            let (data, eof) = self
+                .read_blob_chunk(link, item_id, blob_hash, offset, expected_size)
                 .await?;
-                let _ = send.finish();
-
-                match read_wire_message(&mut recv).await? {
-                    Some(WireMessage::PullBlobChunk {
-                        offset: chunk_off,
-                        data,
-                        eof,
-                        ..
-                    }) => {
-                        assembler.push_chunk(chunk_off, &data)?;
-                        offset += data.len() as u64;
-                        if eof {
-                            break;
-                        }
-                    }
-                    Some(WireMessage::BlobNotFound { .. }) => {
-                        return Err(BlobError::NotFound(hex::encode(blob_hash)).into());
-                    }
-                    _ => {
-                        return Err(NetworkError::Quic("unexpected blob pull response".into()).into());
-                    }
-                }
+            assembler.push_chunk(offset, &data)?;
+            offset += data.len() as u64;
+            if eof {
+                break;
             }
-            return Ok(assembler.finalize_and_verify()?);
         }
+        Ok(assembler.finalize_and_verify()?)
+    }
 
-        #[cfg(feature = "iroh-transport")]
-        if let Some(conn) = &link.iroh {
-            loop {
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string()))?;
-                write_iroh_message(
-                    &mut send,
-                    &WireMessage::PullBlobRequest {
-                        item_id,
-                        blob_hash,
-                        relative_path: None,
-                        offset,
-                        length: FILE_CHUNK_SIZE as u32,
-                    },
-                )
-                .await?;
-                let _ = send.finish();
-
-                match read_iroh_message(&mut recv).await? {
-                    Some(WireMessage::PullBlobChunk {
-                        offset: chunk_off,
-                        data,
-                        eof,
-                        ..
-                    }) => {
-                        assembler.push_chunk(chunk_off, &data)?;
-                        offset += data.len() as u64;
-                        if eof {
-                            break;
-                        }
-                    }
-                    Some(WireMessage::BlobNotFound { .. }) => {
-                        return Err(BlobError::NotFound(hex::encode(blob_hash)).into());
-                    }
-                    _ => {
-                        return Err(NetworkError::Quic("unexpected iroh blob response".into()).into());
-                    }
+    async fn read_blob_chunk(
+        &self,
+        link: &ActivePeerLink,
+        item_id: Uuid,
+        blob_hash: [u8; 32],
+        offset: u64,
+        size: u64,
+    ) -> Result<(Vec<u8>, bool), EngineError> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (mut send, mut recv) = self.open_bi_on_link(link).await?;
+            send.write_wire(&WireMessage::PullBlobRequest {
+                item_id,
+                blob_hash,
+                relative_path: None,
+                offset,
+                length: FILE_CHUNK_SIZE as u32,
+            })
+            .await?;
+            send.finish().await;
+            match recv.read_wire().await? {
+                Some(WireMessage::PullBlobChunk {
+                    item_id: id,
+                    blob_hash: hash,
+                    offset: pos,
+                    data,
+                    eof,
+                    total_size,
+                }) if id == item_id
+                    && hash == blob_hash
+                    && pos == offset
+                    && total_size == size
+                    && data.len() <= FILE_CHUNK_SIZE
+                    && (eof || !data.is_empty())
+                    && offset
+                        .checked_add(data.len() as u64)
+                        .is_some_and(|end| end <= size && eof == (end == size)) =>
+                {
+                    Ok((data, eof))
                 }
+                _ => Err(BlobError::NotFound(hex::encode(blob_hash)).into()),
             }
-            return Ok(assembler.finalize_and_verify()?);
-        }
-
-        Err(BlobError::NotFound(hex::encode(blob_hash)).into())
+        })
+        .await
+        .map_err(|_| EngineError::State("blob chunk timed out".into()))?
     }
 
     // -------------------------------------------------------------------------
@@ -2405,124 +2716,21 @@ impl UniSyncEngine {
     // -------------------------------------------------------------------------
 
     /// Explicitly connects to a trusted circle peer over direct QUIC TLS 1.3 mTLS (LAN or Tailscale)
-    /// and immediately triggers causal catch-up (`SyncSummary`).
+    /// and starts acknowledged clipboard catch-up.
     pub async fn connect_peer_quic(
         self: &Arc<Self>,
         peer_id: DeviceId,
         addr: SocketAddr,
     ) -> Result<(), EngineError> {
-        let (peer_pub, peer_name) = {
-            let guard = self.circle.read().expect("circle lock");
-            let circle = guard
-                .as_ref()
-                .ok_or_else(|| EngineError::State("no active circle".into()))?;
-            let member = circle
-                .find_member(&peer_id)
-                .ok_or(NetworkError::UntrustedPeer(peer_id))?;
-            (member.ed25519_pub, member.device_name.clone())
+        let peer = self.member_profile(peer_id)?;
+        let conn = self.quic.connect_trusted_peer(addr, peer.ed25519_pub).await?;
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: self.device_id(), session: Uuid::new_v4(),
+            tier: connectivity::route_tier(addr.ip()), quic: Some(conn),
+            #[cfg(feature = "iroh-transport")]
+            iroh: None,
         };
-
-        let conn = self.quic.connect_trusted_peer(addr, peer_pub).await?;
-        let tier = match addr.ip() {
-            IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 => {
-                TransportTier::MeshVpn
-            }
-            _ => TransportTier::Lan,
-        };
-
-        self.register_quic_peer_link(peer_id, peer_name, tier, conn.clone())
-            .await;
-
-        // Send Hello + SyncSummary for immediate causal catch-up
-        let (circle_id, circle_epoch) = self.circle_id_and_epoch()?;
-        let _ = self
-            .send_quic_message(
-                &conn,
-                &WireMessage::Hello {
-                    protocol_version: PROTOCOL_VERSION,
-                    device: self.local_profile(),
-                    circle_id,
-                    circle_epoch,
-                },
-            )
-            .await;
-        let cursors = self.storage.get_sync_cursors()?;
-        let _ = self
-            .send_quic_message(
-                &conn,
-                &WireMessage::SyncSummary {
-                    cursors,
-                    circle_epoch,
-                },
-            )
-            .await;
-
-        Ok(())
-    }
-
-    async fn register_quic_peer_link(
-        self: &Arc<Self>,
-        peer_id: DeviceId,
-        peer_name: String,
-        tier: TransportTier,
-        conn: quinn::Connection,
-    ) {
-        self.peer_links.write().await.insert(
-            peer_id,
-            ActivePeerLink {
-                device_id: peer_id,
-                tier,
-                quic: Some(conn.clone()),
-                #[cfg(feature = "iroh-transport")]
-                iroh: None,
-            },
-        );
-        let _ = self.events.send(EngineEvent::PeerConnected {
-            device_id: peer_id,
-            device_name: peer_name,
-            tier,
-        });
-
-        let eng = self.clone();
-        tokio::spawn(async move {
-            loop {
-                match conn.accept_bi().await {
-                    Ok((mut send, mut recv)) => {
-                        let eng2 = eng.clone();
-                        tokio::spawn(async move {
-                            if let Ok(Some(msg)) = read_wire_message(&mut recv).await {
-                                if let WireMessage::FileTransferStreamOpen {
-                                    transfer_id,
-                                    file_index,
-                                    start_offset,
-                                    expected_remaining_bytes,
-                                } = msg
-                                {
-                                    eng2.handle_incoming_file_stream(
-                                        peer_id,
-                                        transfer_id,
-                                        file_index,
-                                        start_offset,
-                                        expected_remaining_bytes,
-                                        PeerSendStream::Quic(send),
-                                        PeerRecvStream::Quic(recv),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                if let Some(reply) = eng2.handle_trusted_message(peer_id, msg).await {
-                                    let _ = write_wire_message(&mut send, &reply).await;
-                                }
-                                let _ = send.finish();
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-            eng.peer_links.write().await.remove(&peer_id);
-            let _ = eng.events.send(EngineEvent::PeerDisconnected { device_id: peer_id });
-        });
+        self.establish_session(link, Some(addr)).await
     }
 
     async fn handle_incoming_quic_connection(self: &Arc<Self>, conn: quinn::Connection) {
@@ -2546,164 +2754,163 @@ impl UniSyncEngine {
             conn.close(3u32.into(), b"missing peer cert");
             return;
         };
-        let peer_name = {
-            let guard = self.circle.read().expect("circle lock");
-            match guard.as_ref().and_then(|c| c.find_member_by_ed25519(&peer_pub)) {
-                Some(m) => m.device_name.clone(),
-                None => {
-                    conn.close(4u32.into(), b"untrusted peer");
-                    return;
-                }
-            }
-        };
 
-        let remote = conn.remote_address();
-        let tier = match remote.ip() {
-            IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 => {
-                TransportTier::MeshVpn
-            }
-            _ => TransportTier::Lan,
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
+            tier: connectivity::route_tier(conn.remote_address().ip()), quic: Some(conn),
+            #[cfg(feature = "iroh-transport")]
+            iroh: None,
         };
-        self.register_quic_peer_link(peer_id, peer_name, tier, conn)
-            .await;
+        if let Err(error) = self.accept_authenticated_peer(link, peer_pub).await {
+            self.record_connect_error(peer_id, &error);
+        }
     }
 
     async fn handle_incoming_pairing_quic(self: &Arc<Self>, conn: quinn::Connection) {
-        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        let Ok((send, recv)) = conn.accept_bi().await else {
             return;
         };
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) =
-            read_wire_message(&mut recv).await
+        self.serve_pairing_stream(PeerSendStream::Quic(send), PeerRecvStream::Quic(recv))
+            .await;
+    }
+
+    /// Acceptor side of SPAKE2 pairing, identical for direct QUIC and iroh.
+    ///
+    /// Replay safety: a byte-identical Intent for a known `session_id` is answered from the
+    /// session cache (even after the PIN/QR was consumed or cleared) without touching the guard;
+    /// a byte-identical Proof after commit re-sends the cached Commit without signing another
+    /// epoch. Any other session needs the armed credential and consumes its single attempt.
+    /// Atomicity: the new epoch is durably persisted BEFORE the Commit is sent.
+    async fn serve_pairing_stream(
+        self: &Arc<Self>,
+        mut send: PeerSendStream,
+        mut recv: PeerRecvStream,
+    ) {
+        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) = recv.read_wire().await
         else {
             return;
         };
+        let session_id = intent.session_id;
 
-        let pending = {
-            let guard = self.pending_pairing.lock().expect("pairing lock");
-            guard.as_ref().map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms))
+        let offer_res: Result<PairingOffer, String> = {
+            let now = now_unix_ms();
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            match table.lookup_intent(now, &intent) {
+                Some(replayed) => replayed.map_err(|e| e.to_string()),
+                None => {
+                    let pending = self
+                        .pending_pairing
+                        .lock()
+                        .expect("pairing lock")
+                        .as_ref()
+                        .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
+                    match pending {
+                        None => Err("pairing not active on acceptor".to_string()),
+                        Some((_, _, expires_at_ms)) if now > expires_at_ms => {
+                            Err("pairing code expired".to_string())
+                        }
+                        Some((mode, secret, expires_at_ms)) => {
+                            let mut guard = self.pairing_guard.lock().expect("guard lock");
+                            table
+                                .handle_intent(
+                                    now,
+                                    &self.identity,
+                                    self.local_profile(),
+                                    mode,
+                                    &secret,
+                                    expires_at_ms,
+                                    &mut guard,
+                                    &intent,
+                                )
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                }
+            }
         };
-        let Some((expected_mode, secret_bytes, expires_at_ms)) = pending else {
-            let _ = write_wire_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing not active on acceptor".into(),
-                })),
-            )
-            .await;
-            return;
-        };
-        if now_unix_ms() > expires_at_ms {
-            let _ = write_wire_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing code expired".into(),
-                })),
-            )
-            .await;
-            return;
-        }
-
-        let accept_res = {
-            let mut guard = self.pairing_guard.lock().expect("guard lock");
-            PairingAcceptor::accept_intent(
-                self.identity.clone(),
-                self.local_profile(),
-                expected_mode,
-                &secret_bytes,
-                &mut guard,
-                &intent,
-            )
-        };
-        let (acceptor, offer) = match accept_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = write_wire_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
+        let offer = match offer_res {
+            Ok(o) => o,
+            Err(reason) => {
+                send_pairing_cancel(&mut send, session_id, reason).await;
                 return;
             }
         };
-
-        if write_wire_message(&mut send, &WireMessage::Pairing(PairingMessage::Offer(offer)))
+        if send
+            .write_wire(&WireMessage::Pairing(PairingMessage::Offer(offer)))
             .await
             .is_err()
         {
             return;
         }
 
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) =
-            read_wire_message(&mut recv).await
+        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) = recv.read_wire().await
         else {
             return;
         };
 
-        let commit_res = {
-            let mut circle_guard = self.circle.write().expect("circle lock");
+        let outcome = {
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut pguard = self.pairing_guard.lock().expect("guard lock");
-            match circle_guard.as_mut() {
-                Some(circle) => {
-                    let res = acceptor.verify_and_commit(&proof, circle, &mut pguard);
-                    if res.is_ok() {
-                        let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                    }
-                    res.map(|(c, p)| {
-                        (
-                            c,
-                            p,
-                            circle.snapshot().latest_epoch.clone(),
-                            circle.circle_id(),
-                            circle.current_epoch(),
-                            circle.active_members().len(),
-                        )
-                    })
-                }
-                None => Err(PairingError::Spake2("missing local circle".into())),
-            }
+            let mut circle_guard = self.circle.write().expect("circle lock");
+            let res = table.handle_proof(&proof, &mut pguard, |identity, profile| {
+                let current = circle_guard
+                    .as_ref()
+                    .ok_or_else(|| PairingError::Spake2("missing local circle".into()))?;
+                let mut next = current.clone();
+                next.add_member(identity, profile.clone())?;
+                self.storage
+                    .save_circle_snapshot(next.snapshot())
+                    .map_err(|e| {
+                        PairingError::Serialization(format!(
+                            "failed to persist circle before commit: {e}"
+                        ))
+                    })?;
+                *circle_guard = Some(next.clone());
+                Ok(next)
+            });
+            res.map(|o| {
+                let info = circle_guard.as_ref().map(|c| {
+                    (
+                        c.snapshot().latest_epoch.clone(),
+                        c.circle_id(),
+                        c.current_epoch(),
+                        c.active_members().len(),
+                    )
+                });
+                (o, info)
+            })
         };
 
-        match commit_res {
-            Ok((commit, joined_profile, new_epoch, circle_id, epoch_num, member_count)) => {
-                *self.pending_pairing.lock().expect("pairing lock") = None;
-                let _ = write_wire_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Commit(commit)),
-                )
-                .await;
-                let _ = send.finish();
-                // Wait briefly for the initiator to drain `Commit` before dropping this stream/connection
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), send.stopped()).await;
-
-                // Propagate the newly signed epoch to all OTHER already-connected circle devices!
-                self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
+        match outcome {
+            Ok((o, info)) => {
+                if o.newly_joined.is_some() {
+                    *self.pending_pairing.lock().expect("pairing lock") = None;
+                }
+                let _ = send
+                    .write_wire(&WireMessage::Pairing(PairingMessage::Commit(o.commit)))
                     .await;
+                finish_and_drain(&mut send, std::time::Duration::from_secs(3)).await;
 
-                let _ = self.events.send(EngineEvent::CircleUpdated {
-                    circle_id,
-                    epoch: epoch_num,
-                    member_count,
-                });
-                let _ = self.events.send(EngineEvent::PairingCompleted {
-                    peer: joined_profile,
-                    circle_id,
-                    epoch: epoch_num,
-                });
+                if let (Some(joined_profile), Some((new_epoch, circle_id, epoch_num, member_count))) =
+                    (o.newly_joined, info)
+                {
+                    // Propagate the newly signed epoch to all OTHER already-connected circle devices!
+                    self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
+                        .await;
+                    let _ = self.events.send(EngineEvent::CircleUpdated {
+                        circle_id,
+                        epoch: epoch_num,
+                        member_count,
+                    });
+                    let _ = self.events.send(EngineEvent::PairingCompleted {
+                        peer: joined_profile,
+                        circle_id,
+                        epoch: epoch_num,
+                    });
+                }
             }
             Err(e) => {
-                let _ = write_wire_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
+                send_pairing_cancel(&mut send, session_id, e.to_string()).await;
             }
         }
     }
@@ -2715,122 +2922,20 @@ impl UniSyncEngine {
         peer_id: DeviceId,
         node_id: &str,
     ) -> Result<(), EngineError> {
-        let iroh = self
-            .iroh
-            .as_ref()
-            .ok_or_else(|| EngineError::State("iroh P2P transport is not enabled".into()))?;
-        let (peer_pub, peer_name) = {
-            let guard = self.circle.read().expect("circle lock");
-            let circle = guard
-                .as_ref()
-                .ok_or_else(|| EngineError::State("no active circle".into()))?;
-            let member = circle
-                .find_member(&peer_id)
-                .ok_or(NetworkError::UntrustedPeer(peer_id))?;
-            (member.ed25519_pub, member.device_name.clone())
-        };
-
-        let conn = iroh.connect_trusted_peer(node_id).await?;
-        if *conn.remote_id().as_bytes() != peer_pub {
+        let iroh = self.iroh.read().expect("iroh lock").clone()
+            .ok_or_else(|| EngineError::State("iroh P2P transport is unavailable".into()))?;
+        let peer = self.member_profile(peer_id)?;
+        let hint = self.saved_contact(peer_id).iroh;
+        let conn = iroh.connect_trusted_with_hint(node_id, hint.as_deref()).await?;
+        if *conn.remote_id().as_bytes() != peer.ed25519_pub {
             conn.close(4u32.into(), b"peer key mismatch");
             return Err(NetworkError::UntrustedPeer(peer_id).into());
         }
-
-        self.register_iroh_peer_link(peer_id, peer_name, conn.clone())
-            .await;
-
-        let (circle_id, circle_epoch) = self.circle_id_and_epoch()?;
-        let _ = self
-            .send_iroh_message(
-                &conn,
-                &WireMessage::Hello {
-                    protocol_version: PROTOCOL_VERSION,
-                    device: self.local_profile(),
-                    circle_id,
-                    circle_epoch,
-                },
-            )
-            .await;
-        let cursors = self.storage.get_sync_cursors()?;
-        let _ = self
-            .send_iroh_message(
-                &conn,
-                &WireMessage::SyncSummary {
-                    cursors,
-                    circle_epoch,
-                },
-            )
-            .await;
-        Ok(())
-    }
-
-    #[cfg(feature = "iroh-transport")]
-    async fn register_iroh_peer_link(
-        self: &Arc<Self>,
-        peer_id: DeviceId,
-        peer_name: String,
-        conn: iroh::endpoint::Connection,
-    ) {
-        self.peer_links.write().await.insert(
-            peer_id,
-            ActivePeerLink {
-                device_id: peer_id,
-                tier: TransportTier::P2pIroh,
-                quic: None,
-                iroh: Some(conn.clone()),
-            },
-        );
-        let _ = self.events.send(EngineEvent::PeerConnected {
-            device_id: peer_id,
-            device_name: peer_name,
-            tier: TransportTier::P2pIroh,
-        });
-
-        let eng = self.clone();
-        tokio::spawn(async move {
-            loop {
-                match conn.accept_bi().await {
-                    Ok((mut send, mut recv)) => {
-                        let eng2 = eng.clone();
-                        tokio::spawn(async move {
-                            if let Ok(Some(msg)) = read_iroh_message(&mut recv).await {
-                                if let WireMessage::FileTransferStreamOpen {
-                                    transfer_id,
-                                    file_index,
-                                    start_offset,
-                                    expected_remaining_bytes,
-                                } = msg
-                                {
-                                    eng2.handle_incoming_file_stream(
-                                        peer_id,
-                                        transfer_id,
-                                        file_index,
-                                        start_offset,
-                                        expected_remaining_bytes,
-                                        PeerSendStream::Iroh(send),
-                                        PeerRecvStream::Iroh(recv),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                if let Some(reply) = eng2.handle_trusted_message(peer_id, msg).await {
-                                    let _ = write_iroh_message(&mut send, &reply).await;
-                                }
-                                let _ = send.finish();
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
-                                    send.stopped(),
-                                )
-                                .await;
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-            eng.peer_links.write().await.remove(&peer_id);
-            let _ = eng.events.send(EngineEvent::PeerDisconnected { device_id: peer_id });
-        });
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: self.device_id(), session: Uuid::new_v4(),
+            tier: TransportTier::P2pIroh, quic: None, iroh: Some(conn),
+        };
+        self.establish_session(link, None).await
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -2848,165 +2953,23 @@ impl UniSyncEngine {
         let remote_pub = *conn.remote_id().as_bytes();
         let peer_id = DeviceId::from_ed25519_pub(&remote_pub);
 
-        let peer_name = {
-            let guard = self.circle.read().expect("circle lock");
-            match guard.as_ref().and_then(|c| c.find_member_by_ed25519(&remote_pub)) {
-                Some(m) => m.device_name.clone(),
-                None => {
-                    conn.close(4u32.into(), b"untrusted iroh peer");
-                    return;
-                }
-            }
-        };
 
-        self.register_iroh_peer_link(peer_id, peer_name, conn).await;
+        let link = ActivePeerLink {
+            device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
+            tier: TransportTier::P2pIroh, quic: None, iroh: Some(conn),
+        };
+        if let Err(error) = self.accept_authenticated_peer(link, remote_pub).await {
+            self.record_connect_error(peer_id, &error);
+        }
     }
 
     #[cfg(feature = "iroh-transport")]
     async fn handle_incoming_pairing_iroh(self: &Arc<Self>, conn: iroh::endpoint::Connection) {
-        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        let Ok((send, recv)) = conn.accept_bi().await else {
             return;
         };
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) =
-            read_iroh_message(&mut recv).await
-        else {
-            return;
-        };
-
-        let pending = {
-            let guard = self.pending_pairing.lock().expect("pairing lock");
-            guard.as_ref().map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms))
-        };
-        let Some((expected_mode, secret_bytes, expires_at_ms)) = pending else {
-            let _ = write_iroh_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing not active on acceptor".into(),
-                })),
-            )
+        self.serve_pairing_stream(PeerSendStream::Iroh(send), PeerRecvStream::Iroh(recv))
             .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            return;
-        };
-        if now_unix_ms() > expires_at_ms {
-            let _ = write_iroh_message(
-                &mut send,
-                &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                    session_id: intent.session_id,
-                    reason: "pairing code expired".into(),
-                })),
-            )
-            .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            return;
-        }
-
-        let accept_res = {
-            let mut guard = self.pairing_guard.lock().expect("guard lock");
-            PairingAcceptor::accept_intent(
-                self.identity.clone(),
-                self.local_profile(),
-                expected_mode,
-                &secret_bytes,
-                &mut guard,
-                &intent,
-            )
-        };
-        let (acceptor, offer) = match accept_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = write_iroh_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-                return;
-            }
-        };
-
-        if write_iroh_message(&mut send, &WireMessage::Pairing(PairingMessage::Offer(offer)))
-            .await
-            .is_err()
-        {
-            return;
-        }
-
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) =
-            read_iroh_message(&mut recv).await
-        else {
-            return;
-        };
-
-        let commit_res = {
-            let mut circle_guard = self.circle.write().expect("circle lock");
-            let mut pguard = self.pairing_guard.lock().expect("guard lock");
-            match circle_guard.as_mut() {
-                Some(circle) => {
-                    let res = acceptor.verify_and_commit(&proof, circle, &mut pguard);
-                    if res.is_ok() {
-                        let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                    }
-                    res.map(|(c, p)| {
-                        (
-                            c,
-                            p,
-                            circle.snapshot().latest_epoch.clone(),
-                            circle.circle_id(),
-                            circle.current_epoch(),
-                            circle.active_members().len(),
-                        )
-                    })
-                }
-                None => Err(PairingError::Spake2("missing local circle".into())),
-            }
-        };
-
-        match commit_res {
-            Ok((commit, joined_profile, new_epoch, circle_id, epoch_num, member_count)) => {
-                *self.pending_pairing.lock().expect("pairing lock") = None;
-                let _ = write_iroh_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Commit(commit)),
-                )
-                .await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), send.stopped()).await;
-
-                self.broadcast_wire_message(&WireMessage::CircleUpdate(new_epoch), false)
-                    .await;
-
-                let _ = self.events.send(EngineEvent::CircleUpdated {
-                    circle_id,
-                    epoch: epoch_num,
-                    member_count,
-                });
-                let _ = self.events.send(EngineEvent::PairingCompleted {
-                    peer: joined_profile,
-                    circle_id,
-                    epoch: epoch_num,
-                });
-            }
-            Err(e) => {
-                let _ = write_iroh_message(
-                    &mut send,
-                    &WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
-                        session_id: intent.session_id,
-                        reason: e.to_string(),
-                    })),
-                )
-                .await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            }
-        }
     }
 
     async fn handle_trusted_message(
@@ -3014,118 +2977,52 @@ impl UniSyncEngine {
         from_peer: DeviceId,
         msg: WireMessage,
     ) -> Option<WireMessage> {
+        if self.member_profile(from_peer).is_err() {
+            return None;
+        }
         match msg {
-            WireMessage::Hello { .. } => {
-                // Send back our SyncSummary so catch-up is 100% bidirectional on connect!
-                if let (Ok((_, circle_epoch)), Ok(cursors)) =
-                    (self.circle_id_and_epoch(), self.storage.get_sync_cursors())
-                {
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        eng.send_to_peer(
-                            from_peer,
-                            &WireMessage::SyncSummary {
-                                cursors,
-                                circle_epoch,
-                            },
-                        )
-                        .await;
-                    });
+            WireMessage::Hello { .. } | WireMessage::Heartbeat { .. } => None,
+            WireMessage::ReplicaHello => self.replica_peer(from_peer).map(|_| WireMessage::ReplicaHello),
+            WireMessage::ReplicaPush { state, live } => {
+                match self.receive_replica(from_peer, *state, live) {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        warn!("rejected replica from {from_peer}: {error}");
+                        None
+                    }
                 }
-                None
             }
-            WireMessage::Heartbeat { .. } => None,
-            WireMessage::PushPaste(mut rec) => {
-                self.clock.observe(rec.updated_hlc);
+            WireMessage::PushPaste(rec) => {
+                // v1 did not distinguish history, scope, or live delivery.
                 match self.storage.insert_or_merge_paste(&rec, &[], false) {
-                    Ok(InsertOutcome::Inserted(saved)) | Ok(InsertOutcome::PromotedExisting(saved)) => {
-                        let _ = self.events.send(EngineEvent::RemotePasteReceived(saved.clone()));
-
-                        // Cross-subnet relay hop (guarded by `relay_seen` so no frame ever loops)
-                        if !rec.relay_seen.contains(&self.device_id()) {
-                            rec.relay_seen.push(self.device_id());
-                            let eng = self.clone();
-                            let relay_rec = rec;
-                            tokio::spawn(async move {
-                                eng.relay_paste_to_unseen_peers(&relay_rec, from_peer).await;
-                            });
-                        }
+                    Ok(InsertOutcome::Inserted(saved) | InsertOutcome::PromotedExisting(saved)) => {
+                        self.clock.observe(saved.updated_hlc);
+                        let _ = self.events.send(EngineEvent::RemoteHistoryUpdated(saved));
                     }
                     Ok(_) => {}
-                    Err(e) => warn!("rejected incoming paste from {from_peer}: {e}"),
+                    Err(error) => warn!("rejected legacy paste from {from_peer}: {error}"),
                 }
                 None
             }
             WireMessage::StateMutation(mutation) => {
-                self.clock.observe(mutation.hlc());
-                if let Ok(true) = self.storage.apply_mutation(&mutation, false) {
+                if let Ok(true) = self.storage.apply_mutation_inner(&mutation, false, true) {
+                    self.clock.observe(mutation.hlc());
                     let _ = self.events.send(EngineEvent::ItemMutated(mutation));
                 }
                 None
             }
             WireMessage::CircleUpdate(epoch) => {
-                let mut self_was_revoked = false;
-                let updated = {
-                    let mut guard = self.circle.write().expect("circle lock");
-                    if let Some(circle) = guard.as_mut() {
-                        if circle.apply_remote_epoch(epoch).is_ok() {
-                            if !circle.is_active_member(&self.device_id()) {
-                                self_was_revoked = true;
-                                let prof = self.local_profile();
-                                if let Ok(fresh) = CircleManager::create(&self.identity, prof) {
-                                    let _ = self.storage.save_circle_snapshot(fresh.snapshot());
-                                    let info = (
-                                        fresh.circle_id(),
-                                        fresh.current_epoch(),
-                                        fresh.active_members().len(),
-                                    );
-                                    *guard = Some(fresh);
-                                    Some(info)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                                Some((
-                                    circle.circle_id(),
-                                    circle.current_epoch(),
-                                    circle.active_members().len(),
-                                ))
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+                // Next epoch: verified + persisted before install. Anything else (gap, competing
+                // head, older epoch) goes through authenticated chain reconciliation.
+                let circle_id = epoch.body.circle_id;
+                if let Err(e) = self
+                    .apply_circle_sync(from_peer, circle_id, false, vec![epoch], None, CircleSyncMode::Push)
+                    .await
+                {
+                    debug!("CircleUpdate from {from_peer} needs reconciliation: {e}");
+                    if !matches!(e, EngineError::Circle(CircleError::CircleIdMismatch)) {
+                        self.spawn_reconcile(from_peer, true);
                     }
-                };
-                if self_was_revoked {
-                    let drained: Vec<ActivePeerLink> = self
-                        .peer_links
-                        .write()
-                        .await
-                        .drain()
-                        .map(|(_, l)| l)
-                        .collect();
-                    for link in drained {
-                        if let Some(q) = link.quic {
-                            q.close(1u32.into(), b"revoked");
-                        }
-                        #[cfg(feature = "iroh-transport")]
-                        if let Some(i) = link.iroh {
-                            i.close(1u32.into(), b"revoked");
-                        }
-                        let _ = self.events.send(EngineEvent::PeerDisconnected {
-                            device_id: link.device_id,
-                        });
-                    }
-                }
-                if let Some((circle_id, epoch, member_count)) = updated {
-                    let _ = self.events.send(EngineEvent::CircleUpdated {
-                        circle_id,
-                        epoch,
-                        member_count,
-                    });
                 }
                 None
             }
@@ -3134,28 +3031,62 @@ impl UniSyncEngine {
                 epoch,
                 circle_secret_epoch_key,
             } => {
-                let mut guard = self.circle.write().expect("circle lock");
-                if let Some(circle) = guard.as_mut() {
-                    if circle.circle_id() == circle_id {
-                        if circle
-                            .apply_rotated_secret(epoch, circle_secret_epoch_key)
-                            .is_ok()
-                        {
-                            let _ = self.storage.save_circle_snapshot(circle.snapshot());
-                        }
-                    }
+                // Legacy (v0.2.0) frame: bound by epoch number only.
+                self.apply_key_offer(from_peer, |c| {
+                    c.apply_legacy_rotation(circle_id, epoch, circle_secret_epoch_key, from_peer)
+                });
+                None
+            }
+            WireMessage::CircleKeyGrant(grant) => {
+                self.apply_key_offer(from_peer, |c| c.apply_key_grant(&grant, from_peer));
+                None
+            }
+            WireMessage::CircleSyncRequest {
+                circle_id,
+                head_epoch,
+                head_hash,
+                key_epoch_hash: _,
+            } => {
+                let self_id = self.device_id();
+                let guard = self.circle.read().expect("circle lock");
+                let c = guard.as_ref()?;
+                if c.circle_id() != circle_id {
+                    return None;
+                }
+                let (full_chain, epochs) = c.sync_payload_for(head_epoch, &head_hash);
+                // Signed epochs are public; the key only goes to an active member of our head.
+                let key_grant = if c.is_active_member(&from_peer) && c.is_active_member(&self_id) {
+                    c.key_grant()
+                } else {
+                    None
+                };
+                Some(WireMessage::CircleSyncResponse {
+                    circle_id,
+                    full_chain,
+                    epochs,
+                    key_grant,
+                })
+            }
+            WireMessage::CircleSyncResponse {
+                circle_id,
+                full_chain,
+                epochs,
+                key_grant,
+            } => {
+                // Unsolicited push from a peer whose branch is ahead of / beats ours.
+                if let Err(e) = self
+                    .apply_circle_sync(from_peer, circle_id, full_chain, epochs, key_grant, CircleSyncMode::Push)
+                    .await
+                {
+                    debug!("ignored circle sync push from {from_peer}: {e}");
                 }
                 None
             }
-            WireMessage::SyncSummary { cursors, .. } => {
-                // Push all missing items (including tombstones) asynchronously to `from_peer`
-                if let Ok(missing) = self.storage.items_newer_than(&cursors, 500) {
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        for item in missing {
-                            eng.send_to_peer(from_peer, &WireMessage::PushPaste(item)).await;
-                        }
-                    });
+            // Accept the legacy conversation without exposing history to clients
+            // that cannot enforce its audience or distinguish it from live capture.
+            WireMessage::SyncSummary { .. } => {
+                if self.replica_peer(from_peer).is_some() {
+                    self.legacy_replica_peers.lock().expect("legacy replicas").insert(from_peer);
                 }
                 None
             }
@@ -3166,11 +3097,28 @@ impl UniSyncEngine {
                 length,
                 ..
             } => {
-                let ref_path = self.storage.find_local_ref_path(&blob_hash).ok().flatten();
-                match self
-                    .blob_store
-                    .read_chunk(&blob_hash, ref_path.as_deref(), offset, length)
-                {
+                let allowed = self.replica_peer(from_peer).is_some_and(|(circle, peer)| {
+                    self.storage.may_serve_replica_blob(circle, from_peer, peer.platform, item_id, &blob_hash)
+                        .unwrap_or(false)
+                });
+                if !allowed {
+                    return Some(WireMessage::BlobNotFound { item_id, blob_hash });
+                }
+                let store = self.blob_store.clone();
+                let paths = self.storage.local_ref_paths(&blob_hash).unwrap_or_default();
+                let chunk = tokio::task::spawn_blocking(move || {
+                    let mut chunk = store.read_chunk(&blob_hash, None, offset, length);
+                    for path in paths {
+                        if chunk.is_ok() {
+                            break;
+                        }
+                        chunk = store.read_chunk(&blob_hash, Some(&path), offset, length);
+                    }
+                    chunk
+                })
+                .await
+                .ok()?;
+                match chunk {
                     Ok((data, total_size, eof)) => Some(WireMessage::PullBlobChunk {
                         item_id,
                         blob_hash,
@@ -3181,6 +3129,51 @@ impl UniSyncEngine {
                     }),
                     Err(_) => Some(WireMessage::BlobNotFound { item_id, blob_hash }),
                 }
+            }
+            WireMessage::FileTransferQuery {
+                transfer_id,
+                file_index,
+            } => {
+                let lock = self.transfers.receive_lock(transfer_id, from_peer)?;
+                let _guard = lock.lock().await;
+                self.transfers.reconcile_install(transfer_id).ok()?;
+                let snap = self.transfers.get_snapshot(transfer_id)?;
+                if snap.direction != TransferDirection::Incoming
+                    || snap.status == TransferStatus::Offered
+                {
+                    return None;
+                }
+                let accepted = matches!(
+                    snap.status,
+                    TransferStatus::Transferring
+                        | TransferStatus::Completed
+                        | TransferStatus::Failed
+                ) && snap.save_dir.is_some();
+                if let Some(index) = file_index.filter(|_| accepted) {
+                    let entry = snap
+                        .entries
+                        .iter()
+                        .find(|entry| entry.file_index == index && !entry.is_dir)?;
+                    let path = self.transfers.partial_path(transfer_id, index)?;
+                    let completed = self.transfers.file_finished(transfer_id, index);
+                    let offset = if completed {
+                        entry.size_bytes
+                    } else {
+                        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+                    };
+                    return Some(WireMessage::FileTransferCheckpoint {
+                        transfer_id,
+                        file_index: index,
+                        offset,
+                        completed,
+                    });
+                }
+                Some(WireMessage::FileTransferResponse {
+                    transfer_id,
+                    accepted,
+                    reason: snap.error,
+                    resume_offsets: Vec::new(),
+                })
             }
             WireMessage::FileTransferOffer {
                 transfer_id,
@@ -3202,6 +3195,25 @@ impl UniSyncEngine {
                             resume_offsets: Vec::new(),
                         });
                     }
+                }
+                let mut indices = std::collections::HashSet::new();
+                let mut names = std::collections::HashSet::new();
+                let size = entries.iter().try_fold(0u64, |sum, entry| {
+                    if !indices.insert(entry.file_index)
+                        || !names.insert(&entry.relative_path)
+                        || (entry.is_dir && entry.size_bytes != 0)
+                    {
+                        return None;
+                    }
+                    sum.checked_add(entry.size_bytes)
+                });
+                if size != Some(total_bytes) || entries.is_empty() {
+                    return Some(WireMessage::FileTransferResponse {
+                        transfer_id,
+                        accepted: false,
+                        reason: Some("invalid transfer manifest".into()),
+                        resume_offsets: Vec::new(),
+                    });
                 }
                 let total_files = entries.iter().filter(|e| !e.is_dir).count() as u32;
                 let now = now_unix_ms();
@@ -3230,7 +3242,19 @@ impl UniSyncEngine {
                     created_at_ms: if created_at_ms > 0 { created_at_ms } else { now },
                     updated_at_ms: now,
                 };
-                self.transfers.insert_incoming(snapshot.clone());
+                match self.transfers.insert_incoming(snapshot.clone()) {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(error) => {
+                        warn!("persist incoming offer: {error}");
+                        return Some(WireMessage::FileTransferResponse {
+                            transfer_id,
+                            accepted: false,
+                            reason: Some("could not record file offer".into()),
+                            resume_offsets: Vec::new(),
+                        });
+                    }
+                }
                 let _ = self.events.send(EngineEvent::FileTransferUpdated(snapshot));
 
                 // Seamless Circle Quick-Save: auto-accept from trusted Circle devices when enabled!
@@ -3248,6 +3272,11 @@ impl UniSyncEngine {
                 reason,
                 resume_offsets,
             } => {
+                if !self.transfers.get_snapshot(transfer_id).is_some_and(|s| {
+                    s.peer_device_id == from_peer && s.direction == TransferDirection::Outgoing
+                }) {
+                    return None;
+                }
                 self.transfers.deliver_offer_response(
                     transfer_id,
                     OfferDecision {
@@ -3262,6 +3291,13 @@ impl UniSyncEngine {
                 transfer_id,
                 reason,
             } => {
+                if !self
+                    .transfers
+                    .get_snapshot(transfer_id)
+                    .is_some_and(|s| s.peer_device_id == from_peer)
+                {
+                    return None;
+                }
                 if let Some((_, snap)) = self.transfers.mark_cancelled(transfer_id, reason) {
                     let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
                 }
@@ -3271,106 +3307,393 @@ impl UniSyncEngine {
         }
     }
 
-    async fn handle_discovered_peer(self: &Arc<Self>, peer: DiscoveredPeer) {
-        let _ = self.events.send(EngineEvent::PeerDiscovered(peer.clone()));
-        for ep in &peer.endpoints {
-            self.record_peer_endpoint(peer.device_id, ep.clone());
-        }
+    // -------------------------------------------------------------------------
+    // Circle chain reconciliation (missed epochs, competing heads, key recovery)
+    // -------------------------------------------------------------------------
 
-        // Automatically establish mTLS QUIC connection to trusted circle peers on discovery
-        let is_member = self
-            .circle
+    /// Transport registration hook: authenticated circle catch-up with `peer_id` over its live
+    /// session (call after the link is in `peer_links` and the remote can serve streams).
+    ///
+    /// Sends `CircleSyncRequest` on a fresh bidirectional stream, verifies the returned suffix /
+    /// full chain signature-by-signature, resolves competing heads deterministically, re-signs
+    /// sticky revocations from an orphaned branch, installs a hash-bound key grant, persists the
+    /// result BEFORE installing it, then revokes every live session the new head no longer
+    /// authorizes. If the peer is behind or on the losing branch, our chain is pushed to it.
+    /// If the current key is still missing afterwards, the other live members are asked.
+    pub async fn reconcile_circle_with_peer(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+    ) -> Result<CircleReconcileOutcome, EngineError> {
+        self.reconcile_with_peer_inner(peer_id, true).await
+    }
+
+    async fn reconcile_with_peer_inner(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        recover_key_from_others: bool,
+    ) -> Result<CircleReconcileOutcome, EngineError> {
+        let Some(_inflight) = ReconcileInflight::acquire(&self.reconcile_inflight, peer_id) else {
+            let (circle_id, epoch) = self.circle_id_and_epoch()?;
+            return Ok(CircleReconcileOutcome {
+                merge: None,
+                key_status: self.circle_key_status().unwrap_or(KeyStatus::Stale),
+                circle_id,
+                epoch,
+                replayed_epochs: 0,
+                self_revoked: false,
+                sessions_closed: 0,
+            });
+        };
+        let link = self
+            .peer_links
+            .read()
+            .await
+            .get(&peer_id)
+            .cloned()
+            .ok_or_else(|| EngineError::State(format!("peer {peer_id} has no live session")))?;
+        let request = {
+            let guard = self.circle.read().expect("circle lock");
+            let c = guard
+                .as_ref()
+                .ok_or_else(|| EngineError::State("no active circle".into()))?;
+            WireMessage::CircleSyncRequest {
+                circle_id: c.circle_id(),
+                head_epoch: c.current_epoch(),
+                head_hash: c.head_hash()?,
+                key_epoch_hash: c.key_epoch_hash(),
+            }
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let (mut send, mut recv) = self.open_bi_on_link(&link).await?;
+            send.write_wire(&request).await?;
+            let resp = recv.read_wire().await?;
+            send.finish().await;
+            Ok::<_, EngineError>(resp)
+        })
+        .await
+        .map_err(|_| EngineError::State("circle reconcile timed out".into()))??;
+
+        match response {
+            Some(WireMessage::CircleSyncResponse {
+                circle_id,
+                full_chain,
+                epochs,
+                key_grant,
+            }) => {
+                let outcome = self
+                    .apply_circle_sync(peer_id, circle_id, full_chain, epochs, key_grant, CircleSyncMode::Exchange)
+                    .await?;
+                if recover_key_from_others
+                    && outcome.key_status == KeyStatus::Stale
+                    && !outcome.self_revoked
+                {
+                    let others: Vec<DeviceId> = self
+                        .peer_links
+                        .read()
+                        .await
+                        .keys()
+                        .filter(|id| **id != peer_id)
+                        .cloned()
+                        .collect();
+                    for other in others {
+                        self.spawn_reconcile(other, false);
+                    }
+                }
+                Ok(outcome)
+            }
+            Some(_) => Err(EngineError::State(
+                "unexpected reply to CircleSyncRequest".into(),
+            )),
+            None => Err(EngineError::State(
+                "peer closed the circle reconcile stream (peer may predate circle sync)".into(),
+            )),
+        }
+    }
+
+    /// Spawns a reconcile without making the calling future recursive.
+    fn spawn_reconcile(self: &Arc<Self>, peer_id: DeviceId, recover_key_from_others: bool) {
+        let eng = self.clone();
+        let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            if let Err(e) = eng
+                .reconcile_with_peer_inner(peer_id, recover_key_from_others)
+                .await
+            {
+                debug!("circle reconcile with {peer_id} failed: {e}");
+            }
+        });
+        tokio::spawn(fut);
+    }
+
+    fn circle_key_status(&self) -> Option<KeyStatus> {
+        self.circle
             .read()
             .expect("circle lock")
             .as_ref()
-            .map(|c| c.is_active_member(&peer.device_id))
-            .unwrap_or(false);
-        if !is_member {
-            return;
-        }
-        if self.peer_links.read().await.contains_key(&peer.device_id) {
-            return;
-        }
-        let mut connected = false;
-        for ep in &peer.endpoints {
-            if let Ok(ip) = ep.ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, ep.port);
-                if let Ok(Ok(())) = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    self.connect_peer_quic(peer.device_id, addr),
-                )
-                .await
-                {
-                    connected = true;
-                    break;
+            .map(|c| c.key_status())
+    }
+
+    /// Freshness of the local circle key (`Stale` = a rotation was missed and not yet recovered).
+    pub fn circle_key_freshness(&self) -> Option<KeyStatus> {
+        self.circle_key_status()
+    }
+
+    /// Verifies + merges a remote chain (and optional key grant) from authenticated `from_peer`.
+    async fn apply_circle_sync(
+        self: &Arc<Self>,
+        from_peer: DeviceId,
+        circle_id: CircleId,
+        full_chain: bool,
+        epochs: Vec<CircleEpoch>,
+        key_grant: Option<CircleKeyGrant>,
+        mode: CircleSyncMode,
+    ) -> Result<CircleReconcileOutcome, EngineError> {
+        let self_id = self.device_id();
+        let (merge, replayed, self_revoked, changed, peer_push, info) = {
+            let mut guard = self.circle.write().expect("circle lock");
+            let current = guard
+                .as_ref()
+                .ok_or_else(|| EngineError::State("no active circle".into()))?;
+            if current.circle_id() != circle_id {
+                return Err(CircleError::CircleIdMismatch.into());
+            }
+            let mut next = current.clone();
+            let merge = next.merge_remote_chain(&epochs, full_chain)?;
+            if mode == CircleSyncMode::RevocationOnly
+                && (next.is_active_member(&self_id) || !next.is_revoked(&self_id))
+            {
+                return Err(EngineError::State("peer did not prove local revocation".into()));
+            }
+            // Key grants are judged against the merged chain (hash-bound to its rotation epoch).
+            let key_res = key_grant
+                .as_ref()
+                .map(|g| next.apply_key_grant(g, from_peer));
+
+            let mut replayed: Vec<(CircleEpoch, bool)> = Vec::new();
+            if let ChainMerge::SwitchedFork { orphaned, .. } = &merge {
+                if next.is_active_member(&self_id) {
+                    for op in next.replay_plan(orphaned, self_id) {
+                        match op {
+                            ReplayOp::Revoke { target, reason } => {
+                                if next.is_active_member(&target) {
+                                    let (ep, _) = next.revoke_member(&self.identity, target, reason)?;
+                                    replayed.push((ep, true));
+                                }
+                            }
+                            ReplayOp::Add(member) => {
+                                let ep = next.add_member(&self.identity, member)?;
+                                replayed.push((ep, false));
+                            }
+                        }
+                    }
                 }
             }
-        }
-        #[cfg(feature = "iroh-transport")]
-        if !connected {
-            if let Some(node_id) = peer.iroh_node_id.as_deref() {
-                let _ = self.connect_peer_iroh(peer.device_id, node_id).await;
+
+            let self_revoked = next.is_revoked(&self_id) && !next.is_active_member(&self_id);
+            if self_revoked {
+                next = CircleManager::create(&self.identity, self.local_profile())?;
             }
-        }
-        let _ = connected;
-    }
-
-    fn record_peer_endpoint(&self, peer_id: DeviceId, ep: EndpointAddr) {
-        let mut map = self.peer_endpoints.write().expect("endpoints lock");
-        let list = map.entry(peer_id).or_default();
-        list.retain(|e| !(e.ip == ep.ip && e.port == ep.port));
-        list.insert(0, ep);
-        list.truncate(8); // LRU-8
-    }
-
-    async fn broadcast_wire_message(&self, msg: &WireMessage, skip_apple_peers: bool) {
-        let apple_ids: Vec<DeviceId> = if skip_apple_peers {
-            self.active_members()
-                .into_iter()
-                .filter(|m| m.platform.is_apple())
-                .map(|m| m.device_id)
-                .collect()
-        } else {
-            Vec::new()
+            let changed = merge.changed_local()
+                || matches!(key_res, Some(KeyApply::Installed))
+                || !replayed.is_empty()
+                || self_revoked;
+            let peer_push = if merge.peer_needs_ours() && !self_revoked {
+                let grant = if next.is_active_member(&from_peer) {
+                    next.key_grant()
+                } else {
+                    None
+                };
+                Some((next.snapshot().epoch_chain.clone(), grant))
+            } else {
+                None
+            };
+            if changed {
+                // Atomic persistence: nothing is installed (or acknowledged) unless durable.
+                self.storage.save_circle_snapshot(next.snapshot())?;
+            }
+            let info = (
+                next.circle_id(),
+                next.current_epoch(),
+                next.active_members().len(),
+                next.key_status(),
+            );
+            // Install even when unchanged so buffered out-of-order key grants are retained.
+            *guard = Some(next);
+            (merge, replayed, self_revoked, changed, peer_push, info)
         };
+        let (new_circle_id, epoch, member_count, key_status) = info;
 
-        let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
-        let mut delivered = 0usize;
-        for link in links {
-            if apple_ids.contains(&link.device_id) {
-                continue;
-            }
-            if self.send_via_link(&link, msg).await.is_ok() {
-                delivered += 1;
-            }
+        // 1. Re-signed epochs reach every live session (a soon-to-be-cut device learns its
+        //    revocation) BEFORE unauthorized sessions are dropped.
+        for (ep, _) in &replayed {
+            self.broadcast_wire_message(&WireMessage::CircleUpdate(ep.clone()), false)
+                .await;
         }
-
-        // If no peers were directly reachable and a Tier 4 offline relay is configured, upload encrypted envelope
-        if delivered == 0 {
-            if let Some(relay) = self.relay.read().expect("relay lock").clone() {
-                if let Some(snap) = self.circle_snapshot() {
-                    let cid = snap.latest_epoch.body.circle_id;
-                    let ep = snap.latest_epoch.body.epoch;
-                    let key = snap.circle_secret_epoch_key;
-                    let msg_clone = msg.clone();
-                    tokio::spawn(async move {
-                        let _ = relay
-                            .upload_message(cid, ep, &key, &msg_clone, 86_400)
-                            .await;
-                    });
-                }
-            }
+        // 2. Revoke every live session not authorized by the adopted head.
+        let sessions_closed = self.enforce_live_membership().await;
+        // 3. A rotated key only goes to the remaining authorized sessions.
+        if replayed.iter().any(|(_, rotated)| *rotated) {
+            self.send_current_key_to_live_members().await;
         }
+        // 4. Peer behind / on the losing branch: push our chain (+ key when entitled).
+        if let Some((chain, grant)) = peer_push {
+            self.send_to_peer(
+                from_peer,
+                &WireMessage::CircleSyncResponse {
+                    circle_id: new_circle_id,
+                    full_chain: true,
+                    epochs: chain,
+                    key_grant: grant,
+                },
+            )
+            .await;
+        }
+        if changed {
+            let _ = self.events.send(EngineEvent::CircleUpdated {
+                circle_id: new_circle_id,
+                epoch,
+                member_count,
+            });
+        }
+        // 5. Delivery recovery: still missing the current key -> ask this peer explicitly.
+        if mode == CircleSyncMode::Push && key_status == KeyStatus::Stale && !self_revoked {
+            self.spawn_reconcile(from_peer, true);
+        }
+        Ok(CircleReconcileOutcome {
+            merge: Some(merge),
+            key_status,
+            circle_id: new_circle_id,
+            epoch,
+            replayed_epochs: replayed.len(),
+            self_revoked,
+            sessions_closed,
+        })
     }
 
-    async fn relay_paste_to_unseen_peers(&self, rec: &PasteRecord, from_peer: DeviceId) {
+    /// Applies a key offer on a copy; persists before install when a key is installed.
+    fn apply_key_offer<F>(self: &Arc<Self>, from_peer: DeviceId, offer: F) -> KeyApply
+    where
+        F: FnOnce(&mut CircleManager) -> KeyApply,
+    {
+        let res = {
+            let mut guard = self.circle.write().expect("circle lock");
+            let Some(current) = guard.as_ref() else {
+                return KeyApply::Rejected("no active circle");
+            };
+            let mut next = current.clone();
+            let res = offer(&mut next);
+            if res == KeyApply::Installed && self.storage.save_circle_snapshot(next.snapshot()).is_err()
+            {
+                return KeyApply::Rejected("failed to persist rotated key");
+            }
+            if matches!(res, KeyApply::Installed | KeyApply::Buffered) {
+                *guard = Some(next);
+            }
+            res
+        };
+        match &res {
+            // Key for a rotation epoch we have not seen: we missed epochs, catch up.
+            KeyApply::Buffered => self.spawn_reconcile(from_peer, true),
+            KeyApply::Rejected(reason) => debug!("rejected circle key from {from_peer}: {reason}"),
+            _ => {}
+        }
+        res
+    }
+
+    /// Sends the current key (hash-bound grant + legacy frame for v0.2.0 peers) directly to
+    /// every live session authorized by the current head. Never uploaded to the relay.
+    async fn send_current_key_to_live_members(&self) {
+        let grant = {
+            let guard = self.circle.read().expect("circle lock");
+            guard.as_ref().and_then(|c| c.key_grant().map(|g| (g, c.clone())))
+        };
+        let Some((grant, circle)) = grant else {
+            return;
+        };
+        let legacy = WireMessage::CircleKeyRotation {
+            circle_id: grant.circle_id,
+            epoch: grant.key_epoch,
+            circle_secret_epoch_key: grant.circle_secret_epoch_key,
+        };
+        let msg = WireMessage::CircleKeyGrant(grant);
         let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
-        let msg = WireMessage::PushPaste(rec.clone());
         for link in links {
-            if link.device_id == from_peer || rec.relay_seen.contains(&link.device_id) {
+            if !circle.is_active_member(&link.device_id) {
                 continue;
             }
             let _ = self.send_via_link(&link, &msg).await;
+            let _ = self.send_via_link(&link, &legacy).await;
+        }
+    }
+
+    /// Closes every live session whose device is not an active member of the current head
+    /// (all of them when this device itself is no longer a member). Returns the count.
+    ///
+    /// While this device is still a member, each cut-off session first receives the adopted
+    /// signed chain (never the key) so the peer learns its revocation instead of retrying.
+    pub async fn enforce_live_membership(&self) -> usize {
+        let self_id = self.device_id();
+        self.transfers.remove_unauthorized();
+        let removed = {
+            let mut links = self.peer_links.write().await;
+            let guard = self.circle.read().expect("circle lock");
+            let circle = guard.as_ref().filter(|c| c.is_active_member(&self_id));
+            let ids: Vec<_> = links.keys().copied()
+                .filter(|id| !circle.is_some_and(|c| c.is_active_member(id))).collect();
+            ids.into_iter().filter_map(|id| {
+                let link = links.remove(&id)?;
+                let notice = circle.and_then(|c| c.revocation_for(id).map(|(_, epochs)| {
+                    WireMessage::CircleSyncResponse {
+                        circle_id: c.circle_id(), full_chain: true, epochs: epochs.to_vec(), key_grant: None,
+                    }
+                }));
+                Some((link, notice))
+            }).collect::<Vec<_>>()
+        };
+        for (link, notice) in &removed {
+            if let Some(notice) = notice {
+                self.send_and_await_delivery(link, notice, std::time::Duration::from_secs(2)).await;
+            }
+            if let Some(q) = &link.quic {
+                q.close(1u32.into(), b"revoked");
+            }
+            #[cfg(feature = "iroh-transport")]
+            if let Some(i) = &link.iroh {
+                i.close(1u32.into(), b"revoked");
+            }
+            let _ = self.events.send(EngineEvent::PeerDisconnected {
+                device_id: link.device_id,
+            });
+        }
+        removed.len()
+    }
+
+    /// Writes one frame on a fresh stream and waits (bounded) until the peer has consumed it,
+    /// so a connection close right after cannot discard it in flight.
+    async fn send_and_await_delivery(
+        &self,
+        link: &ActivePeerLink,
+        msg: &WireMessage,
+        wait: std::time::Duration,
+    ) {
+        let _ = tokio::time::timeout(wait, async {
+            if let Ok((mut send, mut recv)) = self.open_bi_on_link(link).await {
+                if send.write_wire(msg).await.is_ok() {
+                    send.finish().await;
+                    // The receiver finishes its reply (or closes the connection on
+                    // self-removal) only after the membership change is persisted.
+                    let _ = recv.read_wire().await;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn broadcast_wire_message(&self, msg: &WireMessage, skip_apple_peers: bool) {
+        let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
+        for link in links {
+            if self.replica_peer(link.device_id).is_some_and(|(_, peer)| !skip_apple_peers || !peer.platform.is_apple()) {
+                let _ = self.send_via_link(&link, msg).await;
+            }
         }
     }
 
@@ -3443,36 +3766,10 @@ impl UniSyncEngine {
                 } => {
                     self.delete_item(item_id, local_only).await.map(|_| ())
                 }
-                TaskKind::SyncPushPaste { item_id } => {
-                    if let Some(item) = self.storage.get_item(item_id)? {
-                        self.broadcast_wire_message(&WireMessage::PushPaste(item), false)
-                            .await;
-                    }
-                    Ok(())
-                }
-                TaskKind::SyncPushMutation { mutation, .. } => {
-                    self.broadcast_wire_message(&WireMessage::StateMutation(mutation), false)
-                        .await;
-                    Ok(())
-                }
                 TaskKind::BlobGc => self.run_gc().map(|_| ()),
-                TaskKind::RelayUploadEnvelope { item_id } => {
-                    let relay = self.relay.read().expect("relay lock").clone();
-                    let snap = self.circle_snapshot();
-                    let item = self.storage.get_item(item_id)?;
-                    if let (Some(item), Some(relay), Some(snap)) = (item, relay, snap) {
-                        let _ = relay
-                            .upload_message(
-                                snap.latest_epoch.body.circle_id,
-                                snap.latest_epoch.body.epoch,
-                                &snap.circle_secret_epoch_key,
-                                &WireMessage::PushPaste(item),
-                                86_400,
-                            )
-                            .await;
-                    }
-                    Ok(())
-                }
+                TaskKind::SyncPushPaste { .. }
+                | TaskKind::SyncPushMutation { .. }
+                | TaskKind::RelayUploadEnvelope { .. } => Ok(()),
             };
             match res {
                 Ok(()) => self.storage.complete_task(task.id)?,
@@ -3487,12 +3784,61 @@ impl UniSyncEngine {
     }
 }
 
+/// Splits `hostname:port` (not an IP literal; those parse as `SocketAddr`).
+fn split_host_port(target: &str) -> Option<(&str, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || (host.contains(':') && host.parse::<IpAddr>().is_err()) {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// Network-level failures move on to the next pairing route; protocol / credential / crypto
+/// failures (wrong PIN, consumed credential, lockout, cancel) are terminal.
+fn is_retryable_pairing_error(e: &EngineError) -> bool {
+    matches!(e, EngineError::Network(_) | EngineError::Io(_))
+}
+
+async fn finish_and_drain(send: &mut PeerSendStream, wait: std::time::Duration) {
+    match send {
+        PeerSendStream::Quic(s) => {
+            let _ = s.finish();
+            let _ = tokio::time::timeout(wait, s.stopped()).await;
+        }
+        #[cfg(feature = "iroh-transport")]
+        PeerSendStream::Iroh(s) => {
+            let _ = s.finish();
+            let _ = tokio::time::timeout(wait, s.stopped()).await;
+        }
+    }
+}
+
+async fn send_pairing_cancel(send: &mut PeerSendStream, session_id: [u8; 16], reason: String) {
+    let _ = send
+        .write_wire(&WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
+            session_id,
+            reason,
+        })))
+        .await;
+    finish_and_drain(send, std::time::Duration::from_secs(2)).await;
+}
+
 fn build_local_profile(
     identity: &DeviceIdentity,
     config: &EngineConfig,
-    quic_port: u16,
+    bound: SocketAddr,
     iroh_node_id: Option<String>,
 ) -> DeviceProfile {
+    let endpoints = if bound.ip().is_unspecified() {
+        enumerate_ranked_endpoints(bound.port()).into_iter()
+            .filter(|ep| bound.is_ipv6() || ep.ip.parse::<Ipv4Addr>().is_ok()).collect()
+    } else {
+        vec![EndpointAddr { ip: bound.ip().to_string(), port: bound.port(),
+            tier: connectivity::route_tier(bound.ip()), prefix_len: 0, interface_name: None,
+            last_seen_ms: now_unix_ms() }]
+    };
     DeviceProfile {
         device_id: identity.device_id(),
         device_name: config.device_name.clone(),
@@ -3502,7 +3848,7 @@ fn build_local_profile(
         ed25519_pub: identity.ed25519_public_bytes(),
         x25519_pub: identity.x25519_public_bytes(),
         iroh_node_id,
-        endpoints: enumerate_ranked_endpoints(quic_port),
+        endpoints,
     }
 }
 
@@ -3539,3 +3885,288 @@ fn collect_clipboard_dir_entries(
         }
     }
 }
+
+#[cfg(test)]
+mod transfer_recovery_tests {
+    use super::*;
+    use tempfile::tempdir;
+    use crate::transfer::stream_send_file;
+    use unisync_protocol::TransferFileEntry;
+
+    pub(super) fn config(root: &Path, name: &str) -> EngineConfig {
+        let mut cfg =
+            EngineConfig::default_for(root.to_owned(), name.to_string(), PlatformKind::MacOs);
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        cfg.local_ref_threshold_bytes = 32;
+        cfg.download_dir = root.join("downloads");
+        cfg.auto_accept_file_transfers = false;
+        cfg
+    }
+
+    pub(super) async fn pair(a: &Arc<UniSyncEngine>, b: &Arc<UniSyncEngine>) {
+        let pin = a
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap();
+        b.pair_with_pin(a.local_quic_addr(), &pin).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_prefix_and_lost_decision_and_ack() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let a = UniSyncEngine::start(config(src.path(), "sender"))
+            .await
+            .unwrap();
+        let b = UniSyncEngine::start(config(dst.path(), "receiver"))
+            .await
+            .unwrap();
+        pair(&a, &b).await;
+        let peer = b.device_id();
+        let id = Uuid::now_v7();
+        let entry = TransferFileEntry {
+            file_index: 0,
+            relative_path: "file".into(),
+            size_bytes: 6,
+            is_dir: false,
+            unix_mode: None,
+            mime_type: None,
+        };
+        let offer = WireMessage::FileTransferOffer {
+            transfer_id: id,
+            sender_device_id: a.device_id(),
+            sender_device_name: "sender".into(),
+            entries: vec![entry],
+            total_bytes: 6,
+            note: None,
+            created_at_ms: 1,
+        };
+        b.handle_trusted_message(a.device_id(), offer).await;
+        // No outgoing observer is registered, so the initial decision is lost.
+        b.accept_transfer(id, None).await.unwrap();
+        assert!(matches!(
+            a.query_transfer(peer, id, None).await.unwrap(),
+            WireMessage::FileTransferResponse { accepted: true, .. }
+        ));
+        let link = a.transfer_link(peer).await.unwrap();
+        let (mut send, mut recv) = a.open_bi_on_link(&link).await.unwrap();
+        send.write_wire(&WireMessage::FileTransferStreamOpen {
+            transfer_id: id,
+            file_index: 0,
+            start_offset: 0,
+            expected_remaining_bytes: 6,
+        })
+        .await
+        .unwrap();
+        send.write_all(&3u32.to_be_bytes()).await.unwrap();
+        send.write_all(b"abc").await.unwrap();
+        send.finish().await;
+        assert!(matches!(
+            recv.read_wire().await.unwrap(),
+            Some(WireMessage::FileTransferAck { ok: false, .. })
+        ));
+        link.quic.as_ref().unwrap().close(0u32.into(), b"interrupted transfer");
+        let replacement = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Ok(next) = a.transfer_link(peer).await {
+                    if next.session != link.session && !next.is_closed() {
+                        return next;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(replacement.session, link.session);
+        assert!(matches!(
+            a.query_transfer(peer, id, Some(0)).await.unwrap(),
+            WireMessage::FileTransferCheckpoint {
+                offset: 3,
+                completed: false,
+                ..
+            }
+        ));
+        let path = src.path().join("file");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let send_remaining = |offset| {
+            let path = path.clone();
+            let a = a.clone();
+            async move {
+                let link = a.transfer_link(peer).await.unwrap();
+                let (mut send, mut recv) = a.open_bi_on_link(&link).await.unwrap();
+                stream_send_file(
+                    &mut send,
+                    &mut recv,
+                    id,
+                    0,
+                    &path,
+                    offset,
+                    &Default::default(),
+                    |_| {},
+                )
+                .await
+            }
+        };
+        // A valid suffix cannot conceal a damaged local prefix.
+        std::fs::write(b.transfers.partial_path(id, 0).unwrap(), b"xxx").unwrap();
+        assert!(send_remaining(3).await.unwrap_err().contains("integrity"));
+        assert!(!dst.path().join("downloads/file").exists());
+        std::fs::write(b.transfers.partial_path(id, 0).unwrap(), b"abc").unwrap();
+        let mut snapshot = b.get_transfer(id).unwrap();
+        snapshot.direction = TransferDirection::Outgoing;
+        snapshot.peer_device_id = peer;
+        snapshot.status = TransferStatus::Offered;
+        let entries = snapshot.entries.clone();
+        let (tx, rx) = oneshot::channel();
+        let flag = a
+            .transfers
+            .insert_outgoing(snapshot, HashMap::from([(0, path)]), tx)
+            .unwrap();
+        // Trigger the worker's real retry loop with an obsolete offset. The receiver
+        // reports the durable prefix, and the worker hashes it before resuming.
+        a.transfers.deliver_offer_response(
+            id,
+            OfferDecision {
+                accepted: true,
+                reason: None,
+                resume_offsets: vec![unisync_protocol::TransferResumeOffset {
+                    file_index: 0,
+                    byte_offset: 1,
+                }],
+            },
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            a.run_outgoing_transfer_worker(id, peer, entries, flag, rx, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            a.get_transfer(id).unwrap().status,
+            TransferStatus::Completed
+        );
+        // The sender can recover a lost final ACK without replaying a completed file.
+        assert!(matches!(
+            a.query_transfer(peer, id, Some(0)).await.unwrap(),
+            WireMessage::FileTransferCheckpoint {
+                offset: 6,
+                completed: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            std::fs::read(dst.path().join("downloads/file")).unwrap(),
+            b"abcdef"
+        );
+        assert_eq!(b.get_transfer(id).unwrap().completed_files, 1);
+        let next = Uuid::now_v7();
+        let mut incoming = b.get_transfer(id).unwrap();
+        incoming.transfer_id = next;
+        incoming.entries[0].relative_path = "second".into();
+        incoming.status = TransferStatus::Offered;
+        incoming.completed_files = 0;
+        incoming.saved_paths.clear();
+        b.transfers.insert_incoming(incoming.clone()).unwrap();
+        b.accept_transfer(next, None).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        incoming.direction = TransferDirection::Outgoing;
+        incoming.peer_device_id = peer;
+        let entries = incoming.entries.clone();
+        let (tx, rx) = oneshot::channel();
+        let flag = a
+            .transfers
+            .insert_outgoing(incoming, HashMap::from([(0, src.path().join("file"))]), tx)
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            a.run_outgoing_transfer_worker(next, peer, entries, flag, rx, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            a.get_transfer(next).unwrap().status,
+            TransferStatus::Completed
+        );
+        assert_eq!(
+            std::fs::read(dst.path().join("downloads/second")).unwrap(),
+            b"abcdef"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_complete_bundle_and_reject_changed_reference() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let a = UniSyncEngine::start(config(src.path(), "origin"))
+            .await
+            .unwrap();
+        let b = UniSyncEngine::start(config(dst.path(), "recipient"))
+            .await
+            .unwrap();
+        pair(&a, &b).await;
+        let dir = src.path().join("bundle");
+        std::fs::create_dir_all(dir.join("nested/empty")).unwrap();
+        let standalone = src.path().join("outside");
+        std::fs::write(&standalone, [3; 90]).unwrap();
+        std::fs::write(dir.join("first"), [1; 64]).unwrap();
+        std::fs::write(dir.join("nested/second"), [2; 80]).unwrap();
+        let missing_peer = DeviceId::from_ed25519_pub(&[7; 32]);
+        let outcomes = a
+            .send_files_with_results(
+                vec![missing_peer, b.device_id()],
+                vec![standalone.clone()],
+                None,
+            )
+            .await;
+        assert_eq!(outcomes[0].0, missing_peer);
+        assert!(outcomes[0].1.is_err());
+        assert_eq!(outcomes[1].0, b.device_id());
+        assert!(outcomes[1].1.is_ok());
+        let record = a
+            .capture_local_files(vec![dir.clone(), standalone], &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        b.storage
+            .insert_or_merge_paste(&record, &[], false)
+            .unwrap();
+        let roots = b
+            .stage_file_bundle(&record, &dst.path().join("stage"))
+            .await
+            .unwrap();
+        assert_eq!(roots.len(), 2);
+        assert!(roots[0].join("nested/empty").is_dir());
+        assert_eq!(std::fs::read(roots[0].join("first")).unwrap(), [1; 64]);
+        assert_eq!(
+            std::fs::read(roots[0].join("nested/second")).unwrap(),
+            [2; 80]
+        );
+        assert_eq!(std::fs::read(&roots[1]).unwrap(), [3; 90]);
+        let mut wrong = [1; 64];
+        wrong[0] = 9;
+        std::fs::write(dir.join("first"), wrong).unwrap();
+        let hash = *blake3::hash(&[1; 64]).as_bytes();
+        assert!(a
+            .blob_store
+            .read_chunk(&hash, Some(&dir.join("first")), 0, 64)
+            .is_err());
+        // A verified recipient now supplies the original bytes.
+        let out = src.path().join("recovered");
+        a.pull_remote_blob_to_path(record.id, hash, 64, Some(b.device_id()), &out)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), [1; 64]);
+        assert!(a
+            .pull_remote_blob(record.id, hash, u64::MAX, None)
+            .await
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "engine/transfer_restart_tests.rs"]
+mod transfer_restart_tests;

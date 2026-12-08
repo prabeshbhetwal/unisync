@@ -1,11 +1,15 @@
 //! Tier 4 optional user-self-hosted zero-knowledge offline mailbox relay client.
 //!
 //! All payloads are encrypted client-side with `XChaCha20-Poly1305` (`RelayEnvelope`)
-//! derived from the circle's epoch secret key. The relay server only stores opaque
-//! ciphertext envelopes indexed by a blind `circle_routing_tag` with short TTLs.
+//! derived from the circle's epoch secret key. Native mailboxes also use the
+//! devices' pairwise secret and a distinct routing tag for each direction.
+//! The relay stores opaque ciphertext indexed by the routing tag.
 
 use crate::clock::now_unix_ms;
-use crate::crypto::{compute_relay_routing_tag, open_relay_envelope, seal_relay_envelope, CryptoError};
+use crate::crypto::{
+    compute_relay_routing_tag, open_relay_envelope, seal_relay_envelope, CryptoError,
+};
+use serde::Deserialize;
 use thiserror::Error;
 use unisync_protocol::{CircleId, RelayEnvelope, WireMessage};
 
@@ -21,6 +25,12 @@ pub enum RelayError {
     NotConfigured,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct MailboxEntry {
+    pub sequence: u64,
+    pub envelope: RelayEnvelope,
+}
+
 #[derive(Debug, Clone)]
 pub struct RelayClient {
     base_url: String,
@@ -34,7 +44,10 @@ impl RelayClient {
         Self {
             base_url,
             bearer_token,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("relay client"),
         }
     }
 
@@ -55,8 +68,13 @@ impl RelayClient {
             now_unix_ms(),
             ttl_secs,
         )?;
+        self.upload_envelope(&env).await?;
+        Ok(env)
+    }
+
+    pub(crate) async fn upload_envelope(&self, envelope: &RelayEnvelope) -> Result<(), RelayError> {
         let url = format!("{}/v1/envelopes", self.base_url);
-        let mut req = self.http.post(&url).json(&env);
+        let mut req = self.http.post(&url).json(envelope);
         if let Some(tok) = &self.bearer_token {
             req = req.bearer_auth(tok);
         }
@@ -64,7 +82,56 @@ impl RelayClient {
         if !resp.status().is_success() {
             return Err(RelayError::Status(resp.status().as_u16()));
         }
-        Ok(env)
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_key(&self, tag: &str) -> String {
+        format!("{}/{tag}", self.base_url)
+    }
+
+    /// Sequence numbers are allocated by the relay upon persistence.
+    pub(crate) async fn poll_mailbox(
+        &self,
+        tag: &str,
+        after_seq: u64,
+    ) -> Result<Vec<MailboxEntry>, RelayError> {
+        let url = format!(
+            "{}/v1/mailboxes/{tag}?after_seq={after_seq}&limit=8",
+            self.base_url
+        );
+        let mut req = self.http.get(url);
+        if let Some(token) = &self.bearer_token {
+            req = req.bearer_auth(token);
+        }
+        let response = req.send().await?;
+        if !response.status().is_success() {
+            return Err(RelayError::Status(response.status().as_u16()));
+        }
+        // Limit the response even when the server omits Content-Length.
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > 9 * 1024 * 1024 {
+                return Err(RelayError::Status(413));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let entries: Vec<MailboxEntry> =
+            serde_json::from_slice(&body).map_err(|_| RelayError::Status(502))?;
+        if entries.len() > 8
+            || entries
+                .first()
+                .is_some_and(|entry| entry.sequence <= after_seq)
+            || entries
+                .last()
+                .is_some_and(|entry| entry.sequence > i64::MAX as u64)
+            || entries
+                .windows(2)
+                .any(|pair| pair[0].sequence >= pair[1].sequence)
+        {
+            return Err(RelayError::Status(502));
+        }
+        Ok(entries)
     }
 
     /// Polls `/v1/envelopes/<routing_tag_hex>?since_ms=<ms>` and decrypts valid circle messages.

@@ -4,11 +4,18 @@ import UniformTypeIdentifiers
 struct SendFilesView: View {
     @EnvironmentObject private var store: UniSyncStore
     @State private var selectedPeerId: String?
+    @State private var pickerPeerId: String?
     @State private var note = ""
     @State private var pickingFiles = false
 
-    private var onlinePeers: [CirclePeer] {
-        store.circle.peers.filter(\.online)
+    private var recipients: [CirclePeer] {
+        store.circle.peers
+    }
+
+    private var selectedRecipient: CirclePeer? {
+        recipients.first { $0.deviceId == selectedPeerId }
+            ?? recipients.first { $0.online }
+            ?? recipients.first
     }
 
     var body: some View {
@@ -18,23 +25,30 @@ struct SendFilesView: View {
                     Text("Send any size file directly to connected Circle devices with streaming BLAKE3 verification.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    if onlinePeers.isEmpty {
-                        Text("No other Circle devices are currently online. Open UniSync on a paired Mac, Windows, Linux, or Android device.")
+                    if recipients.isEmpty {
+                        Text("No other devices are paired. Pair one in Circle before sending files.")
                             .foregroundStyle(.secondary)
                     } else {
                         Picker("Recipient", selection: Binding(
-                            get: { selectedPeerId ?? onlinePeers.first?.deviceId ?? "" },
+                            get: { selectedRecipient?.deviceId ?? "" },
                             set: { selectedPeerId = $0 }
                         )) {
-                            ForEach(onlinePeers) { peer in
-                                Text("\(peer.name) (\(peer.platform))").tag(peer.deviceId)
+                            ForEach(recipients) { peer in
+                                Text("\(peer.name) (\(peer.badgeTier.title))").tag(peer.deviceId)
                             }
+                        }
+                        if recipients.contains(where: { !$0.online }) {
+                            Text("Sending to an offline device reconnects over LAN and iroh first.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                         TextField("Optional note", text: $note)
                         Button {
+                            guard let peerId = selectedRecipient?.deviceId else { return }
+                            pickerPeerId = peerId
                             pickingFiles = true
                         } label: {
-                            Label("Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
+                            Label(selectedRecipient?.online == false ? "Reconnect and send" : "Pick & Send Files (Any Size)", systemImage: "paperplane.fill")
                         }
                         .disabled(!store.nativeReady)
                     }
@@ -87,8 +101,9 @@ struct SendFilesView: View {
                 allowedContentTypes: [.item],
                 allowsMultipleSelection: true
             ) { result in
+                defer { pickerPeerId = nil }
                 if case .success(let urls) = result,
-                   let peerId = selectedPeerId ?? onlinePeers.first?.deviceId {
+                   let peerId = pickerPeerId {
                     store.sendFiles(toPeerId: peerId, urls: urls, note: note.isEmpty ? nil : note)
                     note = ""
                 }

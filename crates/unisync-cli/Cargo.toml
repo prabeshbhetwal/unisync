@@ -6,12 +6,17 @@ license.workspace = true
 repository.workspace = true
 description = "Native UniSync CLI and --headless background daemon over authenticated local IPC"
 
+[lib]
+name = "unisync_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "unisync"
 path = "src/main.rs"
 
 [dependencies]
 unisync-core = { path = "../unisync-core" }
+unisync-presence = { path = "../unisync-presence" }
 unisync-protocol.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 tokio.workspace = true
