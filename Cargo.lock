@@ -6709,11 +6709,15 @@ name = "unisync-platform-linux"
 version = "0.3.1"
 dependencies = [
  "blake3",
+ "image",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "unisync-core",
  "unisync-protocol",
+ "uuid",
+ "x11rb",
 ]
 
 [[package]]

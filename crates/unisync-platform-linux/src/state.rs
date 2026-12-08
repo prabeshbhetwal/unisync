@@ -1,8 +1,11 @@
-//! Pure-Rust Linux clipboard self-write echo suppression and availability recovery state machine.
+//! Pure-Rust Linux clipboard self-write echo suppression, display detection,
+//! and availability recovery state machine.
 //!
-//! Compiled across all platforms so feedback-loop and recovery regressions run in unit tests
-//! without requiring X11/Wayland utilities or sleeping.
+//! Compiled across all platforms so feedback-loop, multi-type self-write suppression,
+//! and recovery regressions run in unit tests without requiring X11/Wayland utilities.
 
+use crate::DisplayBackend;
+use std::ffi::OsStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -10,14 +13,15 @@ pub const NORMAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const MIN_RECOVERY_BACKOFF: Duration = Duration::from_millis(500);
 pub const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SelfWriteEntry {
-    hash: [u8; 32],
+    hashes: Vec<[u8; 32]>,
     generation: u64,
 }
 
-/// Tracks UniSync's own outbound Linux clipboard writes so the polling monitor suppresses
-/// immediate self-echoes without permanently ignoring future manual copies of the same text.
+/// Tracks UniSync's own outbound Linux clipboard writes (text, rich text, images, files) so
+/// the polling monitor suppresses immediate self-echoes without permanently ignoring future
+/// manual copies of the same payload.
 #[derive(Debug, Default)]
 pub struct SelfWriteTracker {
     active: Option<SelfWriteEntry>,
@@ -29,27 +33,32 @@ impl SelfWriteTracker {
         Self::default()
     }
 
-    /// Registers an outbound self-write BEFORE spawning `wl-copy`/`xclip`/`xsel` so a concurrent
-    /// monitor tick cannot race ahead and recapture UniSync's write.
+    /// Registers an outbound self-write for plain text BEFORE invoking the OS clipboard.
     pub fn begin_write(&mut self, text: &str) -> u64 {
         let hash = *blake3::hash(text.as_bytes()).as_bytes();
+        self.begin_write_hashes(vec![hash])
+    }
+
+    /// Registers one or more equivalent payload fingerprints for an outbound self-write
+    /// (e.g. primary image hash + transcoded PNG hash, or rich-text hash + plain fallback hash).
+    pub fn begin_write_hashes(&mut self, hashes: Vec<[u8; 32]>) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
-        self.active = Some(SelfWriteEntry { hash, generation });
+        self.active = Some(SelfWriteEntry { hashes, generation });
         generation
     }
 
     /// Reverts a registered self-write if the clipboard utility failed, unless a newer write
     /// already superseded it.
     pub fn abort_write(&mut self, generation: u64) {
-        if self.active.is_some_and(|e| e.generation == generation) {
+        if self.active.as_ref().is_some_and(|e| e.generation == generation) {
             self.active = None;
         }
     }
 
     /// Clears the active self-write entry if it matches `hash`.
     pub fn clear_if_matches(&mut self, hash: &[u8; 32]) {
-        if self.active.is_some_and(|e| &e.hash == hash) {
+        if self.active.as_ref().is_some_and(|e| e.hashes.contains(hash)) {
             self.active = None;
         }
     }
@@ -59,8 +68,8 @@ impl SelfWriteTracker {
     /// - If it matches, consumes (clears) the active entry and returns `true` (suppress echo).
     /// - If it differs, clears the stale entry (the user overwrote the clipboard) and returns `false`.
     pub fn consume_or_clear_on_observed(&mut self, observed_hash: &[u8; 32]) -> bool {
-        match self.active {
-            Some(entry) if &entry.hash == observed_hash => {
+        match &self.active {
+            Some(entry) if entry.hashes.contains(observed_hash) => {
                 self.active = None;
                 true
             }
@@ -86,11 +95,32 @@ pub fn begin_global_self_write(text: &str) -> u64 {
         .begin_write(text)
 }
 
+pub fn begin_global_self_write_hashes(hashes: Vec<[u8; 32]>) -> u64 {
+    global_self_write_tracker()
+        .lock()
+        .expect("linux self-write tracker lock")
+        .begin_write_hashes(hashes)
+}
+
 pub fn abort_global_self_write(generation: u64) {
     global_self_write_tracker()
         .lock()
         .expect("linux self-write tracker lock")
         .abort_write(generation);
+}
+
+/// Detects the active Linux display backend from environment values, ignoring empty strings.
+pub fn detect_display_backend_from_env(
+    wayland_display: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+) -> Option<DisplayBackend> {
+    if wayland_display.is_some_and(|v| !v.is_empty()) {
+        Some(DisplayBackend::Wayland)
+    } else if x11_display.is_some_and(|v| !v.is_empty()) {
+        Some(DisplayBackend::X11)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,25 +131,45 @@ pub enum LinuxPollDecision {
         recovered: bool,
         next_delay: Duration,
     },
-    /// Matches UniSync's own recent `write_clipboard_text` -> suppress echo loop.
+    /// Matches UniSync's own recent write -> suppress echo loop.
     SuppressedSelfWrite {
         recovered: bool,
         next_delay: Duration,
     },
-    /// Unchanged text or empty/non-text clipboard while backend is healthy.
+    /// Unchanged content or empty/ignored clipboard while backend is healthy.
     Skip {
         recovered: bool,
         next_delay: Duration,
     },
-    /// Clipboard backend or display server is temporarily unavailable -> back off and keep polling
-    /// instead of permanently terminating the monitor.
+    /// Clipboard backend or display server is temporarily unavailable -> back off and keep polling.
     Unavailable {
         newly_unavailable: bool,
         next_delay: Duration,
     },
 }
 
-/// Stateful poll controller handling deduplication, self-write echo suppression, and
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxSnapshotPollDecision<T> {
+    Capture {
+        payload: T,
+        recovered: bool,
+        next_delay: Duration,
+    },
+    SuppressedSelfWrite {
+        recovered: bool,
+        next_delay: Duration,
+    },
+    Skip {
+        recovered: bool,
+        next_delay: Duration,
+    },
+    Unavailable {
+        newly_unavailable: bool,
+        next_delay: Duration,
+    },
+}
+
+/// Stateful poll controller handling deduplication, multi-type self-write echo suppression, and
 /// bounded-backoff availability recovery.
 #[derive(Debug, Clone)]
 pub struct LinuxMonitorState {
@@ -152,16 +202,60 @@ impl LinuxMonitorState {
         result: Result<Option<String>, &str>,
         tracker: &mut SelfWriteTracker,
     ) -> LinuxPollDecision {
+        let mapped = result.map(|opt| {
+            opt.map(|text| {
+                let hash = *blake3::hash(text.as_bytes()).as_bytes();
+                (text, hash)
+            })
+        });
+        match self.on_snapshot_poll_result(mapped, tracker) {
+            LinuxSnapshotPollDecision::Capture {
+                payload,
+                recovered,
+                next_delay,
+            } => LinuxPollDecision::Capture {
+                text: payload,
+                recovered,
+                next_delay,
+            },
+            LinuxSnapshotPollDecision::SuppressedSelfWrite {
+                recovered,
+                next_delay,
+            } => LinuxPollDecision::SuppressedSelfWrite {
+                recovered,
+                next_delay,
+            },
+            LinuxSnapshotPollDecision::Skip {
+                recovered,
+                next_delay,
+            } => LinuxPollDecision::Skip {
+                recovered,
+                next_delay,
+            },
+            LinuxSnapshotPollDecision::Unavailable {
+                newly_unavailable,
+                next_delay,
+            } => LinuxPollDecision::Unavailable {
+                newly_unavailable,
+                next_delay,
+            },
+        }
+    }
+
+    pub fn on_snapshot_poll_result<T>(
+        &mut self,
+        result: Result<Option<(T, [u8; 32])>, &str>,
+        tracker: &mut SelfWriteTracker,
+    ) -> LinuxSnapshotPollDecision<T> {
         match result {
-            Ok(Some(text)) => {
+            Ok(Some((payload, hash))) => {
                 let recovered = !self.available;
                 self.available = true;
                 self.consecutive_errors = 0;
 
-                let hash = *blake3::hash(text.as_bytes()).as_bytes();
                 if self.last_hash == Some(hash) {
                     tracker.clear_if_matches(&hash);
-                    return LinuxPollDecision::Skip {
+                    return LinuxSnapshotPollDecision::Skip {
                         recovered,
                         next_delay: NORMAL_POLL_INTERVAL,
                     };
@@ -169,15 +263,15 @@ impl LinuxMonitorState {
 
                 if tracker.consume_or_clear_on_observed(&hash) {
                     self.last_hash = Some(hash);
-                    return LinuxPollDecision::SuppressedSelfWrite {
+                    return LinuxSnapshotPollDecision::SuppressedSelfWrite {
                         recovered,
                         next_delay: NORMAL_POLL_INTERVAL,
                     };
                 }
 
                 self.last_hash = Some(hash);
-                LinuxPollDecision::Capture {
-                    text,
+                LinuxSnapshotPollDecision::Capture {
+                    payload,
                     recovered,
                     next_delay: NORMAL_POLL_INTERVAL,
                 }
@@ -186,7 +280,7 @@ impl LinuxMonitorState {
                 let recovered = !self.available;
                 self.available = true;
                 self.consecutive_errors = 0;
-                LinuxPollDecision::Skip {
+                LinuxSnapshotPollDecision::Skip {
                     recovered,
                     next_delay: NORMAL_POLL_INTERVAL,
                 }
@@ -199,7 +293,7 @@ impl LinuxMonitorState {
                 let backoff_ms = (MIN_RECOVERY_BACKOFF.as_millis() as u64)
                     .saturating_mul(1u64 << shift)
                     .min(MAX_RECOVERY_BACKOFF.as_millis() as u64);
-                LinuxPollDecision::Unavailable {
+                LinuxSnapshotPollDecision::Unavailable {
                     newly_unavailable,
                     next_delay: Duration::from_millis(backoff_ms),
                 }
@@ -209,23 +303,27 @@ impl LinuxMonitorState {
 }
 
 /// Classifies non-zero stderr output from `wl-paste` / `xclip` / `xsel` into either
-/// an empty/non-text clipboard or a display-server / backend unavailability error.
+/// an empty/non-matching clipboard or a display-server / backend unavailability error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendFailureKind {
     EmptyOrUnsupportedType,
+    CompositorUnsupported,
     DisplayOrBackendUnavailable,
 }
 
 pub fn classify_backend_stderr(stderr: &str) -> BackendFailureKind {
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("can't open display")
+    if lower.contains("compositor does not support") {
+        BackendFailureKind::CompositorUnsupported
+    } else if lower.contains("can't open display")
         || lower.contains("cannot open display")
         || lower.contains("failed to connect to a wayland display")
         || lower.contains("wayland_display")
         || lower.contains("xdg_runtime_dir")
         || lower.contains("no protocol specified")
         || lower.contains("authorization required")
-        || lower.contains("compositor does not support")
+        || lower.contains("unable to connect")
+        || lower.contains("connection refused")
     {
         BackendFailureKind::DisplayOrBackendUnavailable
     } else {
@@ -236,6 +334,8 @@ pub fn classify_backend_stderr(stderr: &str) -> BackendFailureKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::{fingerprint_files, fingerprint_image};
+    use std::path::PathBuf;
 
     #[test]
     fn suppresses_self_write_feedback_loop_while_allowing_later_manual_recopy() {
@@ -293,6 +393,46 @@ mod tests {
     }
 
     #[test]
+    fn suppresses_multiformat_image_and_file_self_writes_without_blocking_later_recopy() {
+        let mut monitor = LinuxMonitorState::new();
+        let mut tracker = SelfWriteTracker::new();
+
+        let img_orig = fingerprint_image(b"jpeg-bytes");
+        let img_png = fingerprint_image(b"png-bytes");
+        let _g = tracker.begin_write_hashes(vec![img_orig, img_png]);
+
+        // Monitor observes transcoded PNG hash -> suppressed!
+        assert_eq!(
+            monitor.on_snapshot_poll_result(Ok(Some(("img", img_png))), &mut tracker),
+            LinuxSnapshotPollDecision::SuppressedSelfWrite {
+                recovered: false,
+                next_delay: NORMAL_POLL_INTERVAL,
+            }
+        );
+
+        // File self-write suppressed
+        let file_hash = fingerprint_files(&[PathBuf::from("/tmp/README.md")]);
+        let _gf = tracker.begin_write_hashes(vec![file_hash]);
+        assert_eq!(
+            monitor.on_snapshot_poll_result(Ok(Some(("file", file_hash))), &mut tracker),
+            LinuxSnapshotPollDecision::SuppressedSelfWrite {
+                recovered: false,
+                next_delay: NORMAL_POLL_INTERVAL,
+            }
+        );
+
+        // Later manual copy of the original image -> captured!
+        assert_eq!(
+            monitor.on_snapshot_poll_result(Ok(Some(("img", img_orig))), &mut tracker),
+            LinuxSnapshotPollDecision::Capture {
+                payload: "img",
+                recovered: false,
+                next_delay: NORMAL_POLL_INTERVAL,
+            }
+        );
+    }
+
+    #[test]
     fn aborted_write_does_not_suppress_real_user_copy_and_generation_prevents_stale_abort() {
         let mut monitor = LinuxMonitorState::new();
         let mut tracker = SelfWriteTracker::new();
@@ -326,7 +466,6 @@ mod tests {
         let mut monitor = LinuxMonitorState::new();
         let mut tracker = SelfWriteTracker::new();
 
-        // First error -> newly_unavailable=true, 500ms backoff
         assert_eq!(
             monitor.on_poll_result(Err("no backend"), &mut tracker),
             LinuxPollDecision::Unavailable {
@@ -336,7 +475,6 @@ mod tests {
         );
         assert!(!monitor.is_available());
 
-        // Subsequent errors back off 1s, 2s, 4s, capped at 5s without spamming newly_unavailable
         let expected = [1000, 2000, 4000, 5000, 5000];
         for ms in expected {
             assert_eq!(
@@ -348,7 +486,6 @@ mod tests {
             );
         }
 
-        // Backend becomes available again with new text -> recovers cleanly to 250ms & captures!
         assert_eq!(
             monitor.on_poll_result(Ok(Some("recovered text".into())), &mut tracker),
             LinuxPollDecision::Capture {
@@ -359,7 +496,6 @@ mod tests {
         );
         assert!(monitor.is_available());
 
-        // Next error resets backoff back to 500ms
         assert_eq!(
             monitor.on_poll_result(Err("transient display restart"), &mut tracker),
             LinuxPollDecision::Unavailable {
@@ -367,7 +503,6 @@ mod tests {
                 next_delay: Duration::from_millis(500),
             }
         );
-        // Recovers even on empty clipboard (Ok(None))
         assert_eq!(
             monitor.on_poll_result(Ok(None), &mut tracker),
             LinuxPollDecision::Skip {
@@ -379,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_display_errors_vs_normal_empty_clipboard() {
+    fn classifies_display_errors_vs_normal_empty_clipboard_and_empty_env_vars() {
         assert_eq!(
             classify_backend_stderr("Error: Can't open display: :0"),
             BackendFailureKind::DisplayOrBackendUnavailable
@@ -389,12 +524,30 @@ mod tests {
             BackendFailureKind::DisplayOrBackendUnavailable
         );
         assert_eq!(
+            classify_backend_stderr("Compositor does not support the data-control protocol"),
+            BackendFailureKind::CompositorUnsupported
+        );
+        assert_eq!(
             classify_backend_stderr("Nothing is copied"),
             BackendFailureKind::EmptyOrUnsupportedType
         );
         assert_eq!(
             classify_backend_stderr("Error: target STRING not available"),
             BackendFailureKind::EmptyOrUnsupportedType
+        );
+
+        // Empty WAYLAND_DISPLAY="" must NOT falsely select Wayland when DISPLAY=":99" is set!
+        assert_eq!(
+            detect_display_backend_from_env(Some(OsStr::new("")), Some(OsStr::new(":99"))),
+            Some(DisplayBackend::X11)
+        );
+        assert_eq!(
+            detect_display_backend_from_env(Some(OsStr::new("wayland-1")), Some(OsStr::new(":0"))),
+            Some(DisplayBackend::Wayland)
+        );
+        assert_eq!(
+            detect_display_backend_from_env(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
         );
     }
 }

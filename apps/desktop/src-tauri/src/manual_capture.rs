@@ -1,5 +1,7 @@
 use std::path::PathBuf;
-use unisync_core::{evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig};
+#[cfg(not(target_os = "linux"))]
+use unisync_core::{evaluate_capture_policy, CaptureDecision};
+use unisync_core::{ClipboardProbe, PrivacyPolicyConfig};
 
 #[derive(Default)]
 pub struct Snapshot {
@@ -11,6 +13,7 @@ pub struct Snapshot {
     pub files: Vec<PathBuf>,
 }
 
+#[cfg(not(target_os = "linux"))]
 fn permitted(probe: &ClipboardProbe, policy: &PrivacyPolicyConfig) -> bool {
     !matches!(
         evaluate_capture_policy(probe, policy),
@@ -340,12 +343,31 @@ mod win {
 #[cfg(windows)]
 pub use win::read;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
+    let Some(snap) =
+        unisync_platform_linux::read_clipboard_snapshot(policy).map_err(|e| e.to_string())?
+    else {
+        return Ok(Snapshot::default());
+    };
+    Ok(Snapshot {
+        probe: snap.probe,
+        text: snap.text,
+        html: snap.html,
+        rtf: snap.rtf,
+        image: snap
+            .image
+            .map(|img| (img.bytes, img.mime_type, img.width, img.height)),
+        files: snap.files,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
     if !policy.excluded_app_substrings.is_empty() {
         return Err("Clipboard owners cannot be checked on this desktop. Capture was skipped to respect ignored apps.".into());
     }
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let (tool, targets, plain) = if wayland {
         (
             "wl-paste",
