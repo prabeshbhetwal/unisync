@@ -150,6 +150,12 @@ async fn eligible_files_cache_and_large_items_keep_history_without_automatic_dow
     })
     .await;
     assert!(has_history(&phone, &small));
+    wait_for("durable clipboard delivery acknowledgement", || {
+        mac.clipboard_delivery_acks(small.id)
+            .unwrap()
+            .contains(&phone.device_id())
+    })
+    .await;
 
     let paths: Vec<_> = [0x47, 0x48]
         .into_iter()

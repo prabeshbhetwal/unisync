@@ -792,6 +792,45 @@ impl Storage {
         Ok(inspect(&paths))
     }
 
+    /// Rebases references inside a profile copied into a shared app container. The original
+    /// database and references outside that profile are untouched.
+    pub fn rebase_clipboard_profile_paths(&self, old: &Path, new: &Path) -> Result<usize, StorageError> {
+        let new = new.canonicalize().unwrap_or_else(|_| new.to_path_buf());
+        let mut prefixes = vec![old.to_path_buf()];
+        if let Ok(resolved) = old.canonicalize() {
+            if resolved != old {
+                prefixes.push(resolved);
+            }
+        }
+        let destination = format!("{}{}", new.display(), std::path::MAIN_SEPARATOR);
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let mut rebased = 0;
+        for old in prefixes {
+            if new.starts_with(&old) || old.starts_with(&new) {
+                continue;
+            }
+            let source = format!("{}{}", old.display(), std::path::MAIN_SEPARATOR);
+            tx.execute(
+                "INSERT OR IGNORE INTO component_sources (item_id, hash, path)
+                 SELECT item_id, hash, ?2 || substr(path, length(?1) + 1) FROM component_sources
+                 WHERE substr(path, 1, length(?1)) = ?1",
+                params![source, destination],
+            )?;
+            rebased += tx.execute(
+                "DELETE FROM component_sources WHERE substr(path, 1, length(?1)) = ?1",
+                [&source],
+            )?;
+            rebased += tx.execute(
+                "UPDATE paste_representations SET local_ref_path = ?2 || substr(local_ref_path, length(?1) + 1)
+                 WHERE substr(local_ref_path, 1, length(?1)) = ?1",
+                params![source, destination],
+            )?;
+        }
+        tx.commit()?;
+        Ok(rebased)
+    }
+
     pub fn remember_components(
         &self,
         item: Uuid,
@@ -1766,6 +1805,30 @@ mod tests {
         storage.finish_clipboard_download(record.id, false, size).unwrap();
         storage.run_gc(now, 10_000, budget).unwrap();
         assert!(storage.get_item(record.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn migrated_profile_rebases_only_its_clipboard_paths() {
+        let dir = tempdir().unwrap();
+        let legacy = dir.path().join("legacy");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let storage = Storage::open(shared.join("history.db"), &[1; 32]).unwrap();
+        let record = make_text_record(DeviceId([2; 16]), "fixture", now_unix_ms(), 0);
+        storage.insert_or_merge_paste(&record, &[], false).unwrap();
+        let path = legacy.join("clipboard-imports/image.png");
+        let external = dir.path().join("original.png");
+        storage.remember_components(record.id, &[
+            (record.content_hash, path),
+            (record.content_hash, external.clone()),
+        ]).unwrap();
+        assert_eq!(storage.rebase_clipboard_profile_paths(&legacy, &shared).unwrap(), 1);
+        let paths = storage.local_ref_paths(&record.content_hash).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&shared.canonicalize().unwrap().join("clipboard-imports/image.png")));
+        assert!(paths.contains(&external));
+        assert_eq!(storage.rebase_clipboard_profile_paths(&legacy, &shared).unwrap(), 0);
     }
 
     #[test]

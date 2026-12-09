@@ -231,7 +231,11 @@ impl UniSyncEngine {
         {
             return Ok(());
         }
-        let member = self.member_profile(rule.revision.node_id)?;
+        let member = if rule.revision.node_id == self.device_id() {
+            self.local_profile()
+        } else {
+            self.member_profile(rule.revision.node_id)?
+        };
         crate::crypto::verify_ed25519(
             &member.ed25519_pub,
             &signed_rule_bytes(circle, rule.revision, rule.policy)?,
@@ -368,7 +372,8 @@ impl UniSyncEngine {
                 self.blob_store.put_bytes(&bytes)?;
             } else {
                 std::fs::create_dir_all(&dir)?;
-                let path = dir.join(format!("{}.image", hex::encode(blob.blob_hash)));
+                let attempt = tempfile::tempdir_in(&dir)?;
+                let path = attempt.path().join("image");
                 let path = self
                     .pull_remote_blob_to_path(
                         record.id,
@@ -380,6 +385,7 @@ impl UniSyncEngine {
                     .await?;
                 self.storage
                     .remember_components(record.id, &[(blob.blob_hash, path)])?;
+                let _ = attempt.keep();
             }
         }
         Ok(())

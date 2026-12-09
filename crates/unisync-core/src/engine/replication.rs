@@ -8,6 +8,13 @@ const DIRECT_PAGE: u32 = 32;
 const MAILBOX_PAGE: u32 = 8;
 
 impl UniSyncEngine {
+    /// Active peers that acknowledged the current local clipboard revision.
+    pub fn clipboard_delivery_acks(&self, item: Uuid) -> Result<Vec<DeviceId>, EngineError> {
+        let (circle, _) = self.circle_id_and_epoch()?;
+        Ok(self.storage.clipboard_delivery_acks(circle, item)?
+            .into_iter().filter(|peer| self.replica_peer(*peer).is_some()).collect())
+    }
+
     /// Transport calls this on both sides after authenticating and registering the link.
     pub(super) async fn on_peer_ready(self: &Arc<Self>, peer_id: DeviceId) {
         self.resume_peer_transfers(peer_id);

@@ -29,6 +29,9 @@ char *unisync_ios_get_clipboard_download_policy(void);
 char *unisync_ios_set_clipboard_download_policy(const char *mode, uint64_t limit_bytes,
                                                bool apply_to_circle);
 char *unisync_ios_keep_clipboard_item_offline(const char *id);
+char *unisync_ios_clipboard_delivery_status(const char *id);
+// Rebase references in a migrated copy before starting an engine, with its owner lock held.
+char *unisync_ios_rebase_clipboard_paths(const char *legacy_path, const char *shared_path);
 char *unisync_ffi_refresh_connectivity(void);
 char *unisync_ffi_search_items(const char *query, bool pinned_only, uint32_t limit);
 char *unisync_ffi_search(const char *query, bool pinned_only, uint32_t limit);

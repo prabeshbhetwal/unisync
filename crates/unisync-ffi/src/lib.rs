@@ -439,6 +439,47 @@ pub mod core_bridge {
         }
     }
 
+    pub(super) fn clipboard_delivery_status(id: String) -> String {
+        let Ok(id) = Uuid::parse_str(&id) else { return err_str("invalid clipboard item ID"); };
+        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
+        let Some(engine) = guard.as_ref().and_then(Weak::upgrade) else {
+            return err_str("engine not started");
+        };
+        match engine.clipboard_delivery_acks(id) {
+            Ok(peers) => ok_str(serde_json::json!({
+                "acknowledged_device_ids": peers.iter().map(|peer| peer.to_hex()).collect::<Vec<_>>()
+            })),
+            Err(error) => err_str(error.to_string()),
+        }
+    }
+
+    pub(super) fn rebase_ios_clipboard_paths(legacy: PathBuf, shared: PathBuf) -> String {
+        if !legacy.is_absolute() || !shared.is_absolute() {
+            return err_str("invalid clipboard profile path");
+        }
+        let runtime = slot().lock().expect("runtime slot");
+        if runtime.is_some() {
+            return err_str("stop UniSync before migrating clipboard paths");
+        }
+        let database = shared.join("unisync.db");
+        if !database.is_file() {
+            return ok_str(serde_json::json!({ "rebased": 0 }));
+        }
+        let identity = shared.join("identity.vault");
+        if !identity.is_file() {
+            return err_str("migrated clipboard identity is missing");
+        }
+        let result = (|| -> Result<usize, unisync_core::EngineError> {
+            let identity = unisync_core::PlatformSecretVault::new(identity).load_or_create_identity()?;
+            let storage = unisync_core::Storage::open(database, identity.db_master_key())?;
+            Ok(storage.rebase_clipboard_profile_paths(&legacy, &shared)?)
+        })();
+        match result {
+            Ok(count) => ok_str(serde_json::json!({ "rebased": count })),
+            Err(error) => err_str(error.to_string()),
+        }
+    }
+
     /// Wakes the engine supervisor after the app returns to the foreground.
     /// Sleep gaps on macOS and Windows are handled inside the engine.
     pub fn refresh_connectivity() -> String {
@@ -1338,6 +1379,22 @@ pub unsafe extern "C" fn unisync_ios_set_clipboard_download_policy(
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ios_keep_clipboard_item_offline(id: *const c_char) -> *mut c_char {
     into_c_string(core_bridge::keep_clipboard_item_offline(from_c_str(id).unwrap_or_default()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ios_clipboard_delivery_status(id: *const c_char) -> *mut c_char {
+    into_c_string(core_bridge::clipboard_delivery_status(from_c_str(id).unwrap_or_default()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ios_rebase_clipboard_paths(
+    legacy_path: *const c_char,
+    shared_path: *const c_char,
+) -> *mut c_char {
+    into_c_string(core_bridge::rebase_ios_clipboard_paths(
+        PathBuf::from(from_c_str(legacy_path).unwrap_or_default()),
+        PathBuf::from(from_c_str(shared_path).unwrap_or_default()),
+    ))
 }
 
 #[no_mangle]
