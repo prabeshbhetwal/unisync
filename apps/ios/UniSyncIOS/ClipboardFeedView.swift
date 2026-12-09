@@ -8,9 +8,23 @@ struct ClipboardFeedView: View {
     @State private var selecting = false
     @State private var importing = false
 
+    private var selectedHasOfflineCandidate: Bool {
+        store.selected.contains { id in
+            guard let item = store.items.first(where: { $0.id == id }) else { return false }
+            return (item.type == .file || item.type == .image) && !item.keptOffline
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if !store.clipboardQueueEntries.isEmpty {
+                    Section("Queued from Share") {
+                        ForEach(store.clipboardQueueEntries) { entry in
+                            SharedQueueEntryRow(entry: entry)
+                        }
+                    }
+                }
                 Section {
                     if store.filtered.isEmpty {
                         ContentUnavailableView(emptyTitle, systemImage: store.filter.symbol, description: Text(emptyDescription))
@@ -19,7 +33,11 @@ struct ClipboardFeedView: View {
                         Button {
                             if selecting { store.toggleSelection(item.id) } else { detail = item }
                         } label: {
-                            PasteCard(item: item, selection: store.selected.firstIndex(of: item.id).map { $0 + 1 })
+                            PasteCard(
+                                item: item,
+                                selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
+                                status: cardAttachmentStatus(for: item)
+                            )
                         }
                         .buttonStyle(.plain)
                         .swipeActions(edge: .leading) { pinButton(item).tint(.orange) }
@@ -32,6 +50,12 @@ struct ClipboardFeedView: View {
                             Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
                             if item.type == .richHtml || item.type == .url {
                                 Button("Copy Plain Text", systemImage: "text.alignleft") { store.copyPlainText(item) }
+                            }
+                            if (item.type == .file || item.type == .image) && !item.keptOffline {
+                                Button("Keep Offline", systemImage: "arrow.down.to.line.circle") {
+                                    store.keepItemOfflineInBackground(item)
+                                }
+                                .disabled(store.keepingOfflineIDs.contains(item.id))
                             }
                             Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
                             Button("Show Details", systemImage: "info.circle") { detail = item }
@@ -73,6 +97,12 @@ struct ClipboardFeedView: View {
                 ToolbarItem(placement: .topBarLeading) { E2EEStatusChip(status: store.circle) }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if selecting {
+                        if selectedHasOfflineCandidate {
+                            Button("Keep Offline") {
+                                store.keepSelectedOffline()
+                                selecting = false
+                            }
+                        }
                         Button("Copy \(store.selected.count)") { store.copySelected(); selecting = false }
                             .disabled(store.selected.isEmpty)
                         Button("Done") { store.selected = []; selecting = false }
@@ -112,6 +142,26 @@ struct ClipboardFeedView: View {
         }
     }
 
+    private func cardAttachmentStatus(for item: PasteItem) -> PasteCardAttachmentStatus? {
+        guard item.type == .file || item.type == .image else { return nil }
+        if store.keepingOfflineIDs.contains(item.id) {
+            return .savingOffline
+        }
+        if let error = store.itemErrors[item.id] {
+            return .error(error)
+        }
+        if item.keptOffline {
+            return .keptOffline
+        }
+        if item.cached {
+            return .cached
+        }
+        if store.canAutoDownload(item) {
+            return .waiting(sourceDevice: item.sourceDevice, peerOnline: store.circle.onlineCount > 0)
+        }
+        return .onDemand
+    }
+
     private func pinButton(_ item: PasteItem) -> some View {
         Button(item.pinned ? "Unpin" : "Pin", systemImage: item.pinned ? "pin.slash" : "pin") { store.togglePin(item) }
     }
@@ -126,10 +176,75 @@ struct ClipboardFeedView: View {
         default: return "No \(store.filter.title.lowercased())"
         }
     }
+
     private var emptyDescription: String {
         if !store.query.isEmpty { return "Try another word in this view." }
         if store.filter == .pinned { return "Pin a clipboard item to find it here." }
-        return "Paste from the clipboard or import a file using Clipboard Actions."
+        return "Paste from the clipboard, share from another app, or import a file using Clipboard Actions."
+    }
+}
+
+struct SharedQueueEntryRow: View {
+    @EnvironmentObject private var store: UniSyncStore
+    let entry: SharedQueueEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(entry.summaryLabel, systemImage: entry.items.first?.kind.symbol ?? "square.and.arrow.down")
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                Spacer()
+                statusBadge
+            }
+            if let peerName = entry.targetPeerName {
+                Text("Recipient: \(peerName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let error = entry.errorMessage, !error.isEmpty {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if entry.status == .queued {
+                Text("Waiting in the shared queue.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if entry.status == .failed || entry.status == .queued {
+                HStack(spacing: 12) {
+                    Button("Retry") { store.retrySharedQueueEntry(entry.id) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(minHeight: 44)
+                    Button("Discard", role: .destructive) { store.removeSharedQueueEntry(entry.id) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(minHeight: 44)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        switch entry.status {
+        case .queued:
+            Text("Queued")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.orange)
+        case .importing:
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Importing")
+                    .font(.caption2.weight(.semibold))
+            }
+        case .failed:
+            Text("Needs attention")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.red)
+        }
     }
 }
 
@@ -149,9 +264,19 @@ private extension FeedFilter {
     }
 }
 
+enum PasteCardAttachmentStatus: Equatable {
+    case savingOffline
+    case keptOffline
+    case cached
+    case waiting(sourceDevice: String, peerOnline: Bool)
+    case onDemand
+    case error(String)
+}
+
 struct PasteCard: View {
     let item: PasteItem
     var selection: Int? = nil
+    var status: PasteCardAttachmentStatus? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -176,9 +301,8 @@ struct PasteCard: View {
                     .font(item.type == .code ? .system(.footnote, design: .monospaced) : .body)
                     .lineLimit(4).multilineTextAlignment(.leading)
             }
-            if item.type == .file || item.type == .image {
-                Label(item.cached ? "On this device" : "Download from source device",
-                      systemImage: item.cached ? "internaldrive" : "icloud.and.arrow.down").font(.caption)
+            if let resolvedStatus {
+                attachmentStatusLabel(resolvedStatus)
             }
             ViewThatFits(in: .horizontal) {
                 HStack { Text(item.sourceDevice); if let app = item.sourceApp { Text(app) }; Spacer(); Text(item.createdAt, style: .relative) }
@@ -187,7 +311,44 @@ struct PasteCard: View {
         }
         .padding(.vertical, 6).contentShape(Rectangle()).accessibilityElement(children: .combine)
     }
+
+    private var resolvedStatus: PasteCardAttachmentStatus? {
+        if let status { return status }
+        guard item.type == .file || item.type == .image else { return nil }
+        if item.keptOffline { return .keptOffline }
+        return item.cached ? .cached : .onDemand
+    }
+
+    @ViewBuilder
+    private func attachmentStatusLabel(_ status: PasteCardAttachmentStatus) -> some View {
+        switch status {
+        case .savingOffline:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Saving offline…").font(.caption).foregroundStyle(.secondary)
+            }
+        case .keptOffline:
+            Label("Kept offline", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.tint)
+        case .cached:
+            Label("On this device", systemImage: "internaldrive")
+                .font(.caption)
+        case .waiting(let source, let online):
+            Label(online ? "Waiting to download…" : "Waiting for \(source)", systemImage: "icloud.and.arrow.down")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .onDemand:
+            Label("Download from source device", systemImage: "icloud.and.arrow.down")
+                .font(.caption)
+        case .error(let message):
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+    }
 }
+
 struct ParsedColor {
     let red: Int; let green: Int; let blue: Int
     init?(_ text: String) {

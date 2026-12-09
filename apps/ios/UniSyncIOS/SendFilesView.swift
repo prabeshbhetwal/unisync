@@ -18,6 +18,13 @@ struct SendFilesView: View {
     var body: some View {
         NavigationStack {
             List {
+                if !store.transferQueueEntries.isEmpty {
+                    Section("Queued from Share") {
+                        ForEach(store.transferQueueEntries) { entry in
+                            SharedQueueEntryRow(entry: entry)
+                        }
+                    }
+                }
                 Section("Recipient") {
                     if store.circle.peers.isEmpty {
                         Label("Pair a device in Circle to send files.", systemImage: "laptopcomputer.and.iphone")
@@ -80,9 +87,26 @@ struct SendFilesView: View {
                 if let errorMessage {
                     Text(errorMessage).foregroundStyle(.red)
                 }
+                if !store.interruptedTransfers.isEmpty {
+                    Section {
+                        ForEach(store.interruptedTransfers) { interrupted in
+                            InterruptedTransferRow(record: interrupted)
+                        }
+                    } header: {
+                        Text("Interrupted by iOS")
+                    } footer: {
+                        Text("iOS suspends peer-to-peer sockets when UniSync leaves the foreground. Re-send any unfinished files while keeping UniSync open.")
+                    }
+                }
                 if !store.transfers.isEmpty {
-                    Section("Transfers") {
+                    Section {
                         ForEach(store.transfers) { TransferRow(transfer: $0) }
+                    } header: {
+                        Text("Transfers")
+                    } footer: {
+                        if store.hasActiveTransfers {
+                            Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
+                        }
                     }
                 }
             }
@@ -159,6 +183,37 @@ struct SendFilesView: View {
             note = ""
             errorMessage = nil
         } catch { errorMessage = error.localizedDescription }
+    }
+}
+
+private struct InterruptedTransferRow: View {
+    @EnvironmentObject private var store: UniSyncStore
+    let record: InterruptedTransferRecord
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("\(record.direction == "outgoing" ? "To" : "From") \(record.peerName)")
+                    .font(.headline)
+                Spacer()
+                Label("Interrupted", systemImage: "pause.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
+            Text("\(record.completedFiles) of \(record.totalFiles) \(record.totalFiles == 1 ? "file" : "files") · \(ByteCountFormatter.string(fromByteCount: record.transferredBytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: record.totalBytes, countStyle: .file))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(record.reason)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button("Dismiss") {
+                store.dismissInterruptedTransfer(record.id)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .frame(minHeight: 44)
+        }
+        .padding(.vertical, 4)
     }
 }
 

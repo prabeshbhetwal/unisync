@@ -6,8 +6,10 @@ struct NativeResult<Value: Decodable>: Decodable {
     let data: Value?
     let error: String?
 }
+
 struct NativeRecord: Decodable {
     let id: UUID
+    let origin_device_id: String?
     let origin_device_name: String
     let created_ms: Double
     let primary_type: String
@@ -20,6 +22,7 @@ struct NativeRecord: Decodable {
     let file_name: String?
     let thumbnail_b64: String?
     let blob_cached: Bool
+    let kept_offline: Bool?
     let mime_type: String?
 
     var item: PasteItem {
@@ -33,14 +36,26 @@ struct NativeRecord: Decodable {
         case "File": type = .file
         default: type = .plainText
         }
-        return PasteItem(id: id, type: type, text: preview_text.isEmpty ? (file_name ?? "") : preview_text,
-                         pinned: is_pinned, tags: tags, sourceDevice: origin_device_name,
-                         sourceApp: source_app_name, createdAt: Date(timeIntervalSince1970: created_ms / 1000),
-                         cached: blob_cached, byteSize: total_size_bytes,
-                         data: thumbnail_b64.flatMap { Data(base64Encoded: $0) },
-                         fileName: file_name, mimeType: mime_type)
+        return PasteItem(
+            id: id,
+            type: type,
+            text: preview_text.isEmpty ? (file_name ?? "") : preview_text,
+            pinned: is_pinned,
+            tags: tags,
+            originDeviceId: origin_device_id,
+            sourceDevice: origin_device_name,
+            sourceApp: source_app_name,
+            createdAt: Date(timeIntervalSince1970: created_ms / 1000),
+            cached: blob_cached,
+            keptOffline: kept_offline ?? false,
+            byteSize: total_size_bytes,
+            data: thumbnail_b64.flatMap { Data(base64Encoded: $0) },
+            fileName: file_name,
+            mimeType: mime_type
+        )
     }
 }
+
 struct NativePeer: Decodable {
     let device_id: String
     let device_name: String
@@ -64,20 +79,30 @@ struct NativePeer: Decodable {
         default: tier = .offline
         }
         return CirclePeer(
-            deviceId: device_id, name: device_name, platform: platform, transportTier: tier, online: connected,
-            seenOnLan: seen_on_lan ?? false, lastError: last_error, directLookupReady: direct_lookup_ready ?? false,
-            directCloseReason: direct_close_reason, irohLookupReady: iroh_lookup_ready ?? false,
+            deviceId: device_id,
+            name: device_name,
+            platform: platform,
+            transportTier: tier,
+            online: connected,
+            seenOnLan: seen_on_lan ?? false,
+            lastError: last_error,
+            directLookupReady: direct_lookup_ready ?? false,
+            directCloseReason: direct_close_reason,
+            irohLookupReady: iroh_lookup_ready ?? false,
             irohCloseReason: iroh_close_reason
         )
     }
 }
+
 struct NativeStatus: Decodable {
+    let device_id: String?
     let circle_id: String?
     let circle_epoch: Int
     let peers: [NativePeer]
     let nearby_unpaired: [NativeNearbyDevice]?
     let nearby_pairing: NativeNearbyPairing?
 }
+
 struct NativeNearbyDevice: Decodable, Identifiable, Sendable {
     let device_id: String
     let device_name: String
@@ -85,6 +110,7 @@ struct NativeNearbyDevice: Decodable, Identifiable, Sendable {
     let supports_nearby_pairing: Bool
     var id: String { device_id }
 }
+
 struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     let request_id: String
     let device_name: String
@@ -93,11 +119,24 @@ struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     let incoming: Bool
     var id: String { request_id }
 }
+
 struct NativeNearbyPairingResult: Decodable { let peer_name: String }
 struct NativeNearbyPairingDecision: Decodable { let responded: Bool }
-struct NativeCapture: Decodable { let suppressed: Bool? }
+struct NativeCapture: Decodable {
+    let id: UUID?
+    let suppressed: Bool?
+}
 struct NativePair: Decodable { let peer_name: String; let peer_id: String }
 struct NativeStart: Decodable { let already_running: Bool? }
+struct NativeKeepOfflineResult: Decodable {
+    let kept_offline: Bool
+}
+struct NativeRebasePathsResult: Decodable {
+    let rebased: Int
+}
+struct NativeClipboardDeliveryStatus: Decodable {
+    let acknowledged_device_ids: [String]
+}
 
 struct NativeTextInput: Encodable, Sendable {
     let text: String
@@ -105,28 +144,34 @@ struct NativeTextInput: Encodable, Sendable {
     let rtf: Data?
     let formats: [String]
 }
+
 struct NativeImageInput: Encodable, Sendable {
     let mime_type: String
     let thumbnail: Data?
     let formats: [String]
 }
+
 struct NativeFilesInput: Encodable, Sendable {
     let paths: [String]
     let formats: [String]
 }
+
 struct NativeItemText: Decodable, Sendable {
     let text: String?
     let html: String?
     let rtf_b64: Data?
 }
+
 struct NativeAttachments: Decodable {
     let path: String?
     let paths: [String]?
 }
+
 struct NativePinUpdate: Decodable {
     let pinned: Bool
     let changed: Bool
 }
+
 struct NativePinOffer: Decodable {
     let pin: String
     let address: String
@@ -137,7 +182,7 @@ struct NativePinOffer: Decodable {
     }
 }
 
-struct NativeFileTransfer: Decodable, Identifiable {
+struct NativeFileTransfer: Decodable, Identifiable, Equatable {
     let transfer_id: String
     let direction: String
     let peer_device_id: String

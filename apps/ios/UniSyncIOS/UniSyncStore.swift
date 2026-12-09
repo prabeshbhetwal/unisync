@@ -5,7 +5,19 @@ import UIKit
 import UniformTypeIdentifiers
 #endif
 
-enum NativeStoreState: Equatable { case local, starting, ready, failed }
+enum NativeStoreState: Equatable { case local, starting, ready, suspended, failed }
+
+struct InterruptedTransferRecord: Identifiable, Equatable {
+    let id: String
+    let direction: String
+    let peerName: String
+    let totalFiles: Int
+    let completedFiles: Int
+    let transferredBytes: Int64
+    let totalBytes: Int64
+    let interruptedAt: Date
+    let reason: String
+}
 
 @MainActor final class UniSyncStore: ObservableObject {
     @Published var items: [PasteItem] = []
@@ -25,72 +37,401 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
     @Published var message: String?
     @Published var autoCapture = false
     @Published var transfers: [NativeFileTransfer] = []
+    @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = []
     @Published var autoAcceptTransfers = true
     @Published var updateInfo: NativeUpdateCheck?
     @Published var checkingUpdates = false
     @Published private(set) var nativeState: NativeStoreState = .local
+    @Published private(set) var clipboardPolicyState: ClipboardDownloadPolicyState = .iosDefault
+    @Published private(set) var policyLoaded = false
+    @Published private(set) var savingPolicy = false
+    @Published var policyError: String?
+    @Published var policyStatusMessage: String?
+    @Published private(set) var keepingOfflineIDs: Set<UUID> = []
+    @Published private(set) var itemErrors: [UUID: String] = [:]
+    @Published private(set) var sharedQueueEntries: [SharedQueueEntry] = []
+    @Published private(set) var profileResolution: ProfileResolution
+
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var statusGeneration = 0
     private var presencePoll: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
     private var eventRefresh: Task<Void, Never>?
+    private var startEngineTask: Task<Void, Never>?
+    private var suspendTask: Task<Void, Never>?
+    private var queueDrainTask: Task<Void, Never>?
     private var pendingArrivalID: UUID?
+    private var lastAutoAppliedRemoteID: UUID?
     private var pairingExpiration: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
     private var appActive = true
     private var ownPasteboardChange: Int?
+    private var lastObservedPasteboardChangeCount: Int?
+    private var localClipboardChangedAt: Date?
+    private var localDeviceID: String?
     private var pinUpdates: Set<UUID> = []
     private var materializedItems: [UUID: [URL]] = [:]
     private var materializationTasks: [UUID: Task<[URL], Error>] = [:]
     private var transferStages: [String: URL] = [:]
-    private let profileDirectory = URL.applicationSupportDirectory.appending(path: "UniSync", directoryHint: .isDirectory)
+    private var ownerLock: DataDirOwnerLock?
+    private var queueObserver: ShareQueueDarwinObserver?
+    #if canImport(UIKit)
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    #endif
+
+    private let profileDirectory: URL
     private let cacheDirectory = URL.cachesDirectory.appending(path: "UniSync", directoryHint: .isDirectory)
     private let bridge = UniSyncIOSBridge.shared
+
     var nativeMode: Bool { nativeState != .local }
     var nativeReady: Bool { nativeState == .ready }
 
+    var clipboardQueueEntries: [SharedQueueEntry] {
+        sharedQueueEntries.filter { $0.destination == .clipboard }
+    }
+
+    var transferQueueEntries: [SharedQueueEntry] {
+        sharedQueueEntries.filter { $0.destination == .directTransfer }
+    }
+
+    var hasActiveTransfers: Bool {
+        transfers.contains { $0.status == "offered" || $0.status == "transferring" }
+    }
+
     init() {
-        guard bridge.available, ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" else { return }
+        let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
+        self.profileResolution = resolution
+        self.profileDirectory = resolution.directory
+        #if canImport(UIKit)
+        self.lastObservedPasteboardChangeCount = UIPasteboard.general.changeCount
+        #endif
+
+        self.queueObserver = ShareQueueDarwinObserver { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.appActive else { return }
+                self.drainSharedQueue()
+            }
+        }
+
+        refreshSharedQueueSnapshot()
+
+        guard bridge.available, ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" else {
+            return
+        }
+        UniSyncIOSBridge.onEvent = { [weak self] in self?.receive($0) }
+        startNativeEngine(isInitialLaunch: true)
+    }
+
+    var filtered: [PasteItem] {
+        items.filter {
+            filter.matches($0)
+                && (query.isEmpty
+                    || $0.text.localizedCaseInsensitiveContains(query)
+                    || $0.tags.contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+    }
+
+    private nonisolated static func decode<T: Decodable>(_ json: String) throws -> T {
+        let result = try JSONDecoder().decode(NativeResult<T>.self, from: Data(json.utf8))
+        guard result.ok, let value = result.data else {
+            throw NativeError(message: result.error ?? "Unexpected native response")
+        }
+        return value
+    }
+
+    // MARK: - Engine Lifecycle, Owner Lock & Background Handoff
+
+    private func startNativeEngine(isInitialLaunch: Bool) {
+        guard bridge.available else { return }
+        guard nativeState != .starting && nativeState != .ready else { return }
+        suspendTask?.cancel()
+        suspendTask = nil
+        endBackgroundTaskIfNeeded()
+
         nativeState = .starting
         let directory = profileDirectory
-        do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
-        catch { nativeState = .failed; message = "Could not prepare native storage: \(error.localizedDescription)"; return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            nativeState = .failed
+            message = "Could not prepare native storage: \(error.localizedDescription)"
+            return
+        }
+
         #if canImport(UIKit)
         let deviceName = UIDevice.current.name
         #else
         let deviceName = "iOS device"
         #endif
-        UniSyncIOSBridge.onEvent = { [weak self] in self?.receive($0) }
         let transferRoot = cacheDirectory.appending(path: "transfer-staging", directoryHint: .isDirectory)
-        Task { [weak self] in
-            let response = await Task.detached {
-                let bridge = UniSyncIOSBridge.shared
-                let response = bridge.start(dataDir: directory.path, deviceName: deviceName)
-                if let result = try? Self.decode(response) as NativeStart, result.already_running != true {
-                    bridge.cleanupClipboardImports()
-                    // The outgoing worker and its local source map are process-local.
-                    try? FileManager.default.removeItem(at: transferRoot)
+
+        startEngineTask?.cancel()
+        startEngineTask = Task { [weak self] in
+            let outcome: Result<(DataDirOwnerLock, NativeStart), Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    // Wait briefly if the Share Extension is currently finishing a short P2P push and releasing the lock.
+                    var acquired: DataDirOwnerLock?
+                    var lastError: Error?
+                    for attempt in 0..<20 {
+                        if Task.isCancelled { throw CancellationError() }
+                        do {
+                            acquired = try DataDirOwnerLock.tryAcquire(in: directory, role: "ios-app")
+                            break
+                        } catch let err as SharedContainerError {
+                            lastError = err
+                            if attempt < 19 {
+                                try? await Task.sleep(for: .milliseconds(250))
+                            }
+                        }
+                    }
+                    guard let lock = acquired else {
+                        throw lastError ?? SharedContainerError.lockBusy(role: "another UniSync process", pid: nil)
+                    }
+
+                    let bridge = UniSyncIOSBridge.shared
+                    // Before starting the engine, rebase legacy SQLCipher file references once while DataDirOwnerLock is held.
+                    if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory),
+                       !receipt.referencesRebased {
+                        let rebaseResponse = bridge.rebaseClipboardPaths(
+                            oldDir: receipt.legacyProfilePath,
+                            sharedDir: receipt.sharedProfilePath
+                        )
+                        if let _: NativeRebasePathsResult = try? Self.decode(rebaseResponse) {
+                            UniSyncSharedContainer.markMigrationReferencesRebased(in: directory)
+                        }
+                    }
+
+                    let response = bridge.start(dataDir: directory.path, deviceName: deviceName)
+                    do {
+                        let startResult: NativeStart = try Self.decode(response)
+                        if startResult.already_running != true {
+                            bridge.cleanupClipboardImports()
+                            if isInitialLaunch {
+                                // The outgoing transfer worker and its local source map are process-local.
+                                try? FileManager.default.removeItem(at: transferRoot)
+                            }
+                        }
+                        return .success((lock, startResult))
+                    } catch {
+                        lock.release()
+                        throw error
+                    }
+                } catch {
+                    return .failure(error)
                 }
-                return response
             }.value
-            guard let self else { return }
-            do {
-                let _: NativeStart = try Self.decode(response)
+
+            guard let self, !Task.isCancelled else {
+                if case .success(let pair) = outcome {
+                    _ = UniSyncIOSBridge.shared.stop()
+                    pair.0.release()
+                }
+                return
+            }
+
+            switch outcome {
+            case .success(let pair):
+                self.ownerLock = pair.0
                 self.nativeState = .ready
+                self.publishRuntimeSnapshot(active: self.appActive)
                 self.refresh()
                 self.startPresencePoll()
-            } catch { self.nativeState = .failed; self.message = "Native engine could not start: \(error.localizedDescription)" }
+                self.drainSharedQueue()
+            case .failure(let error):
+                if error is CancellationError { return }
+                self.nativeState = .failed
+                self.message = "Native engine could not start: \(error.localizedDescription)"
+            }
         }
     }
-    var filtered: [PasteItem] {
-        items.filter { filter.matches($0) && (query.isEmpty || $0.text.localizedCaseInsensitiveContains(query) || $0.tags.contains { $0.localizedCaseInsensitiveContains(query) }) }
+
+    func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            setAppActive(true)
+        case .inactive:
+            appActive = false
+            cancelPairing()
+            copyTask?.cancel()
+            eventRefresh?.cancel()
+            eventRefresh = nil
+            pendingArrivalID = nil
+        case .background:
+            appActive = false
+            handleDidEnterBackground()
+        @unknown default:
+            appActive = false
+        }
     }
-    private nonisolated static func decode<T: Decodable>(_ json: String) throws -> T {
-        let result = try JSONDecoder().decode(NativeResult<T>.self, from: Data(json.utf8))
-        guard result.ok, let value = result.data else { throw NativeError(message: result.error ?? "Unexpected native response") }
-        return value
+
+    func setAppActive(_ active: Bool) {
+        appActive = active
+        if active {
+            suspendTask?.cancel()
+            suspendTask = nil
+            endBackgroundTaskIfNeeded()
+            observePasteboardRevisionOnForeground()
+            if nativeState == .suspended || nativeState == .failed {
+                startNativeEngine(isInitialLaunch: false)
+            } else {
+                noteForeground()
+            }
+            publishRuntimeSnapshot(active: true)
+        } else {
+            cancelPairing()
+            copyTask?.cancel()
+            eventRefresh?.cancel()
+            eventRefresh = nil
+            pendingArrivalID = nil
+            publishRuntimeSnapshot(active: false)
+        }
     }
+
+    /// Releases engine & `instance.lock` ownership cleanly before iOS suspends SQLite WAL in the App Group container,
+    /// allowing the Share Extension to run safely when the host app was previously used and minimized.
+    ///
+    /// If file transfers or downloads are actively running, requests a finite iOS background execution window first;
+    /// if iOS expires that window before completion, records truthful interruption state before stopping the engine.
+    func handleDidEnterBackground() {
+        appActive = false
+        cancelPairing()
+        copyTask?.cancel()
+        eventRefresh?.cancel()
+        eventRefresh = nil
+        pendingArrivalID = nil
+        presencePoll?.cancel()
+        presencePoll = nil
+        publishRuntimeSnapshot(active: false)
+
+        guard nativeMode, nativeState != .suspended else { return }
+        guard suspendTask == nil else { return }
+
+        #if canImport(UIKit)
+        beginBackgroundTaskIfNeeded()
+        #endif
+
+        let activeBeforeSuspend = hasActiveTransfers || !materializationTasks.isEmpty || capturing
+        suspendTask = Task { [weak self] in
+            guard let self else { return }
+            if activeBeforeSuspend {
+                // Give short in-flight transfers or captures a brief window to finish inside the iOS background grant.
+                let deadline = Date().addingTimeInterval(20)
+                while Date() < deadline && !Task.isCancelled && !self.appActive {
+                    if self.nativeReady {
+                        let listResponse = await Task.detached { UniSyncIOSBridge.shared.listTransfers() }.value
+                        if let list: [NativeFileTransfer] = try? Self.decode(listResponse) {
+                            self.applyTransfers(list)
+                        }
+                    }
+                    if !self.hasActiveTransfers && self.materializationTasks.isEmpty && !self.capturing {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+            }
+            guard !Task.isCancelled, !self.appActive else {
+                self.suspendTask = nil
+                self.endBackgroundTaskIfNeeded()
+                return
+            }
+            await self.releaseEngineForSuspension(reason: "iOS suspended UniSync while this transfer was in progress.")
+            self.suspendTask = nil
+            self.endBackgroundTaskIfNeeded()
+        }
+    }
+
+    private func releaseEngineForSuspension(reason: String) async {
+        // Record truthful interruption state for any transfer still in flight before stopping the engine.
+        recordInterruptedTransfers(reason: reason)
+        startEngineTask?.cancel()
+        startEngineTask = nil
+        presencePoll?.cancel()
+        presencePoll = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+
+        let lockToRelease = ownerLock
+        ownerLock = nil
+        if nativeState == .ready || nativeState == .starting {
+            nativeState = .suspended
+        }
+
+        await Task.detached(priority: .utility) {
+            _ = UniSyncIOSBridge.shared.stop()
+            lockToRelease?.release()
+        }.value
+        publishRuntimeSnapshot(active: false)
+    }
+
+    private func recordInterruptedTransfers(reason: String) {
+        let active = transfers.filter { $0.status == "offered" || $0.status == "transferring" }
+        guard !active.isEmpty else { return }
+        let now = Date()
+        for transfer in active {
+            let record = InterruptedTransferRecord(
+                id: transfer.id,
+                direction: transfer.direction,
+                peerName: transfer.peer_device_name,
+                totalFiles: transfer.total_files,
+                completedFiles: transfer.completed_files,
+                transferredBytes: transfer.transferred_bytes,
+                totalBytes: transfer.total_bytes,
+                interruptedAt: now,
+                reason: reason
+            )
+            if let idx = interruptedTransfers.firstIndex(where: { $0.id == record.id }) {
+                interruptedTransfers[idx] = record
+            } else {
+                interruptedTransfers.insert(record, at: 0)
+            }
+        }
+        // Clear stale active entries from the in-memory list so UI never displays a frozen "Transferring" row.
+        transfers.removeAll { $0.status == "offered" || $0.status == "transferring" }
+    }
+
+    func dismissInterruptedTransfer(_ id: String) {
+        interruptedTransfers.removeAll { $0.id == id }
+    }
+
+    #if canImport(UIKit)
+    private func beginBackgroundTaskIfNeeded() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "org.unisync.ios.suspend-handoff") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.suspendTask?.cancel()
+                self.suspendTask = nil
+                await self.releaseEngineForSuspension(reason: "iOS background execution time expired before the transfer completed.")
+                self.endBackgroundTaskIfNeeded()
+            }
+        }
+    }
+    #endif
+
+    private func endBackgroundTaskIfNeeded() {
+        #if canImport(UIKit)
+        guard backgroundTaskID != .invalid else { return }
+        let id = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+        #endif
+    }
+
+    private func observePasteboardRevisionOnForeground() {
+        #if canImport(UIKit)
+        let current = UIPasteboard.general.changeCount
+        if let previous = lastObservedPasteboardChangeCount,
+           current != previous,
+           current != ownPasteboardChange {
+            localClipboardChangedAt = Date()
+        }
+        lastObservedPasteboardChangeCount = current
+        #endif
+    }
+
+    // MARK: - Refresh, Policy & Events
+
     func refresh() {
         guard nativeReady else { return }
         refreshPending = true
@@ -103,8 +444,25 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
                 let statusGen = self.statusGeneration
                 let responses = await Task.detached {
                     let bridge = UniSyncIOSBridge.shared
-                    return (bridge.search(limit: 200), bridge.status(), bridge.listTransfers())
+                    return (
+                        bridge.search(limit: 200),
+                        bridge.status(),
+                        bridge.listTransfers(),
+                        bridge.clipboardDownloadPolicy()
+                    )
                 }.value
+
+                if let policyState: ClipboardDownloadPolicyState = try? Self.decode(responses.3) {
+                    if policyState != self.clipboardPolicyState {
+                        self.clipboardPolicyState = policyState
+                    }
+                    self.policyLoaded = true
+                }
+
+                if statusGen == self.statusGeneration, let status: NativeStatus = try? Self.decode(responses.1) {
+                    self.apply(status)
+                }
+
                 do {
                     let records: [NativeRecord] = try Self.decode(responses.0)
                     let items = records.map(\.item)
@@ -113,29 +471,202 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
                        let item = items.first(where: { $0.id == arrivalID }) {
                         self.arrival = ArrivalToast(item: item)
                         if self.pendingArrivalID == arrivalID { self.pendingArrivalID = nil }
+                        self.maybeAutoApplyRemotePaste(item)
                     }
                 } catch {
                     self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
                 }
-                if statusGen == self.statusGeneration, let status: NativeStatus = try? Self.decode(responses.1) {
-                    self.apply(status)
+
+                if let list: [NativeFileTransfer] = try? Self.decode(responses.2) {
+                    self.applyTransfers(list)
                 }
-                if let list: [NativeFileTransfer] = try? Self.decode(responses.2) { self.applyTransfers(list) }
             }
             self?.refreshTask = nil
         }
     }
 
-    func setAppActive(_ active: Bool) {
-        appActive = active
-        if active {
-            noteForeground()
-        } else {
-            cancelPairing()
-            copyTask?.cancel()
-            eventRefresh?.cancel()
-            eventRefresh = nil
-            pendingArrivalID = nil
+    func refreshClipboardPolicy() {
+        guard nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached { UniSyncIOSBridge.shared.clipboardDownloadPolicy() }.value
+            guard let self else { return }
+            do {
+                let state: ClipboardDownloadPolicyState = try Self.decode(response)
+                self.clipboardPolicyState = state
+                self.policyLoaded = true
+                self.policyError = nil
+            } catch {
+                self.policyError = error.localizedDescription
+            }
+        }
+    }
+
+    func updateClipboardDownloadPolicy(_ policy: ClipboardDownloadPolicy, applyToCircle: Bool) {
+        let normalized = policy.normalized
+        policyError = nil
+        policyStatusMessage = nil
+
+        guard nativeMode else {
+            let newShared = applyToCircle ? normalized : clipboardPolicyState.shared
+            clipboardPolicyState = ClipboardDownloadPolicyState(
+                local: normalized,
+                shared: newShared,
+                effective: normalized,
+                usesShared: applyToCircle
+            )
+            policyLoaded = true
+            policyStatusMessage = applyToCircle
+                ? "Applied to paired devices (preview mode)."
+                : "Updated for this device (preview mode)."
+            return
+        }
+
+        guard nativeReady, !savingPolicy else { return }
+        savingPolicy = true
+        Task { [weak self] in
+            let response = await Task.detached {
+                UniSyncIOSBridge.shared.setClipboardDownloadPolicy(
+                    mode: normalized.mode.rawValue,
+                    limitBytes: normalized.limitBytes,
+                    applyToCircle: applyToCircle
+                )
+            }.value
+            guard let self else { return }
+            self.savingPolicy = false
+            do {
+                let updated: ClipboardDownloadPolicyState = try Self.decode(response)
+                self.clipboardPolicyState = updated
+                self.policyLoaded = true
+                self.policyError = nil
+                self.policyStatusMessage = applyToCircle
+                    ? "Applied rule to all paired devices."
+                    : "Updated rule for this device."
+                self.refresh()
+            } catch {
+                self.policyError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Receiving-device policy check determining whether a remote attachment is eligible for automatic download.
+    func canAutoDownload(_ item: PasteItem) -> Bool {
+        guard item.type == .file || item.type == .image else { return false }
+        if let localDeviceID, let origin = item.originDeviceId, origin == localDeviceID {
+            return true
+        }
+        guard let bytes = item.byteSize, bytes >= 0 else { return false }
+        return clipboardPolicyState.effective.allowsAutoDownload(totalAttachmentBytes: UInt64(bytes))
+    }
+
+    /// Applies an incoming remote text/link item to `UIPasteboard.general` ONLY when current policy allows text paste
+    /// and no newer local clipboard revision exists. Never auto-pulls full images or applies files if forbidden.
+    private func maybeAutoApplyRemotePaste(_ item: PasteItem) {
+        #if canImport(UIKit)
+        guard appActive else { return }
+        if let localDeviceID, let origin = item.originDeviceId, origin == localDeviceID { return }
+        let policy = clipboardPolicyState.effective
+        guard policy.allowsAutoTextPaste else { return }
+        // Never auto-pull a full image or apply a file/image to system clipboard on arrival.
+        guard item.type != .file, item.type != .image else { return }
+        guard lastAutoAppliedRemoteID != item.id else { return }
+
+        let currentCount = UIPasteboard.general.changeCount
+        if let observed = lastObservedPasteboardChangeCount,
+           currentCount != observed,
+           currentCount != ownPasteboardChange {
+            lastObservedPasteboardChangeCount = currentCount
+            localClipboardChangedAt = Date()
+            return
+        }
+        if let localChangedAt = localClipboardChangedAt, item.createdAt <= localChangedAt {
+            return
+        }
+
+        lastAutoAppliedRemoteID = item.id
+        copyTask?.cancel()
+        copyTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                guard self.appActive, self.clipboardPolicyState.effective.allowsAutoTextPaste else { return }
+                let nowCount = UIPasteboard.general.changeCount
+                if let observed = self.lastObservedPasteboardChangeCount,
+                   nowCount != observed,
+                   nowCount != self.ownPasteboardChange {
+                    self.lastObservedPasteboardChangeCount = nowCount
+                    self.localClipboardChangedAt = Date()
+                    return
+                }
+                try await self.writeClipboard(item, plainText: false)
+                self.lastObservedPasteboardChangeCount = UIPasteboard.general.changeCount
+            } catch is CancellationError {
+                return
+            } catch {
+                // Keep item in history without interrupting with a modal alert; user can copy manually.
+            }
+        }
+        #endif
+    }
+
+    func keepItemOffline(_ item: PasteItem) async throws {
+        guard item.type == .file || item.type == .image else { return }
+        itemErrors[item.id] = nil
+        keepingOfflineIDs.insert(item.id)
+        defer { keepingOfflineIDs.remove(item.id) }
+
+        guard nativeMode else {
+            if let index = items.firstIndex(where: { $0.id == item.id }) {
+                items[index].keptOffline = true
+                items[index].cached = true
+            }
+            return
+        }
+
+        guard nativeReady else {
+            let error = NativeError(message: "The native engine is not ready.")
+            itemErrors[item.id] = error.localizedDescription
+            throw error
+        }
+
+        let itemID = item.id
+        do {
+            let result: NativeKeepOfflineResult = try await Task.detached(priority: .userInitiated) {
+                try Self.decode(UniSyncIOSBridge.shared.keepClipboardItemOffline(itemID))
+            }.value
+            if let index = items.firstIndex(where: { $0.id == itemID }) {
+                items[index].keptOffline = result.kept_offline
+                if result.kept_offline {
+                    items[index].cached = true
+                }
+            }
+            refresh()
+        } catch {
+            itemErrors[item.id] = error.localizedDescription
+            throw error
+        }
+    }
+
+    func keepItemOfflineInBackground(_ item: PasteItem) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.keepItemOffline(item)
+            } catch {
+                // Error is already surfaced on the item row (`itemErrors[item.id]`).
+            }
+        }
+    }
+
+    func keepSelectedOffline() {
+        let targets = selected.compactMap { id in
+            items.first { $0.id == id && ($0.type == .file || $0.type == .image) && !$0.keptOffline }
+        }
+        selected = []
+        guard !targets.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            for item in targets {
+                try? await self.keepItemOffline(item)
+            }
         }
     }
 
@@ -143,6 +674,7 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
         guard nativeReady else { return }
         Task.detached { _ = UniSyncIOSBridge.shared.refreshConnectivity() }
         refresh()
+        drainSharedQueue()
     }
 
     private func receive(_ event: NativeEvent) {
@@ -173,10 +705,149 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
     }
 
     private func apply(_ status: NativeStatus) {
-        circle = CircleStatus(peers: status.peers.filter { !$0.is_self }.map(\.peer), epoch: status.circle_id == nil ? nil : status.circle_epoch)
+        if let id = status.device_id, !id.isEmpty {
+            localDeviceID = id
+        }
+        circle = CircleStatus(
+            peers: status.peers.filter { !$0.is_self }.map(\.peer),
+            epoch: status.circle_id == nil ? nil : status.circle_epoch
+        )
         nearbyDevices = (status.nearby_unpaired ?? []).filter(\.supports_nearby_pairing)
         nearbyPairing = status.nearby_pairing
+        publishRuntimeSnapshot(active: appActive)
     }
+
+    private func publishRuntimeSnapshot(active: Bool) {
+        guard UniSyncSharedContainer.isAvailable else { return }
+        let snapshot = SharedRuntimeSnapshot(
+            updatedAt: Date(),
+            hasCircle: circle.epoch != nil || !circle.peers.isEmpty,
+            circleEpoch: circle.epoch,
+            peers: circle.peers.map {
+                SharedPeerSummary(
+                    deviceId: $0.deviceId,
+                    name: $0.name,
+                    platform: $0.platform,
+                    online: $0.online,
+                    transportTitle: $0.badgeTier.title
+                )
+            },
+            mainAppActive: active
+        )
+        Task.detached(priority: .utility) {
+            SharedImportQueue.saveRuntimeSnapshot(snapshot)
+        }
+    }
+
+    // MARK: - Share Extension Persistent Queue Coordination
+
+    func refreshSharedQueueSnapshot() {
+        guard UniSyncSharedContainer.isAvailable else {
+            sharedQueueEntries = []
+            return
+        }
+        Task { [weak self] in
+            let entries = await Task.detached(priority: .utility) {
+                SharedImportQueue.recoverInterruptedImports()
+                return SharedImportQueue.listEntries()
+            }.value
+            guard let self else { return }
+            if entries != self.sharedQueueEntries {
+                self.sharedQueueEntries = entries
+            }
+        }
+    }
+
+    func drainSharedQueue() {
+        guard UniSyncSharedContainer.isAvailable else { return }
+        guard nativeReady else {
+            refreshSharedQueueSnapshot()
+            return
+        }
+        guard queueDrainTask == nil else { return }
+        let profileDir = profileDirectory
+
+        queueDrainTask = Task { [weak self] in
+            defer { self?.queueDrainTask = nil }
+            guard let self else { return }
+
+            let initialEntries = await Task.detached(priority: .utility) {
+                SharedImportQueue.recoverInterruptedImports()
+                return SharedImportQueue.listEntries()
+            }.value
+            self.sharedQueueEntries = initialEntries
+
+            while self.nativeReady && self.appActive && !Task.isCancelled {
+                let claimed = await Task.detached(priority: .userInitiated) {
+                    SharedImportQueue.claimNextQueuedEntry()
+                }.value
+                guard let entry = claimed else { break }
+
+                self.sharedQueueEntries = await Task.detached { SharedImportQueue.listEntries() }.value
+
+                switch entry.destination {
+                case .clipboard:
+                    do {
+                        _ = try await Task.detached(priority: .userInitiated) {
+                            try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profileDir)
+                        }.value
+                        await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
+                        self.refresh()
+                    } catch is CancellationError {
+                        await Task.detached { SharedImportQueue.requeueInterrupted(id: entry.id) }.value
+                        break
+                    } catch {
+                        await Task.detached {
+                            SharedImportQueue.markFailed(id: entry.id, message: error.localizedDescription)
+                        }.value
+                    }
+
+                case .directTransfer:
+                    do {
+                        guard let peerID = entry.targetPeerId, !peerID.isEmpty else {
+                            throw NativeError(message: "The queued transfer has no recipient device.")
+                        }
+                        let urls = try await Task.detached(priority: .userInitiated) {
+                            try SharedNativeCapture.resolveDirectTransferFiles(for: entry)
+                        }.value
+                        try await self.startFileTransfer(toPeerId: peerID, urls: urls, note: entry.note)
+                        await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
+                    } catch is CancellationError {
+                        await Task.detached { SharedImportQueue.requeueInterrupted(id: entry.id) }.value
+                        break
+                    } catch {
+                        await Task.detached {
+                            SharedImportQueue.markFailed(id: entry.id, message: error.localizedDescription)
+                        }.value
+                    }
+                }
+
+                self.sharedQueueEntries = await Task.detached { SharedImportQueue.listEntries() }.value
+            }
+        }
+    }
+
+    func retrySharedQueueEntry(_ id: UUID) {
+        Task { [weak self] in
+            await Task.detached(priority: .userInitiated) {
+                SharedImportQueue.retry(id: id)
+            }.value
+            guard let self else { return }
+            self.refreshSharedQueueSnapshot()
+            self.drainSharedQueue()
+        }
+    }
+
+    func removeSharedQueueEntry(_ id: UUID) {
+        Task { [weak self] in
+            await Task.detached(priority: .userInitiated) {
+                SharedImportQueue.remove(id: id)
+            }.value
+            self?.refreshSharedQueueSnapshot()
+        }
+    }
+
+    // MARK: - Pairing
 
     func requestNearbyPairing(_ peer: NativeNearbyDevice) {
         guard nativeReady, !requestingPairing else { return }
@@ -215,6 +886,7 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
             }
         }
     }
+
     func capture() { captureFromPasteboard() }
 
     func captureFromPasteboard() {
@@ -409,10 +1081,16 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
             let response = await Task.detached(operation: connect).value
             guard let self else { return }
             self.joiningPairing = false
-            do { let result: NativePair = try Self.decode(response); self.message = "Paired with \(result.peer_name)."; self.refresh() }
-            catch { self.message = "Pairing failed: \(error.localizedDescription)" }
+            do {
+                let result: NativePair = try Self.decode(response)
+                self.message = "Paired with \(result.peer_name)."
+                self.refresh()
+            } catch { self.message = "Pairing failed: \(error.localizedDescription)" }
         }
     }
+
+    // MARK: - Copy & Attachment Materialization
+
     func copy(_ item: PasteItem) {
         #if canImport(UIKit)
         copyItems([item])
@@ -483,6 +1161,7 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
             pasteboard.setItems([values], options: [.localOnly: true])
         }
         ownPasteboardChange = pasteboard.changeCount
+        lastObservedPasteboardChangeCount = pasteboard.changeCount
     }
     #endif
 
@@ -531,6 +1210,7 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
         defer { materializationTasks[item.id] = nil }
         let urls = try await task.value
         materializedItems[item.id] = urls
+        itemErrors[item.id] = nil
         if native, let index = items.firstIndex(where: { $0.id == item.id }) { items[index].cached = true }
         return urls
     }
@@ -574,6 +1254,8 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
         return base + "." + ext
     }
 
+    // MARK: - Pinning & Local Editing
+
     func togglePin(_ item: PasteItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         guard nativeMode else { items[index].pinned.toggle(); return }
@@ -591,7 +1273,12 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
             } catch { self.message = "Could not update pin: \(error.localizedDescription)" }
         }
     }
-    func update(_ item: PasteItem) { guard !nativeMode else { return }; if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item } }
+
+    func update(_ item: PasteItem) {
+        guard !nativeMode else { return }
+        if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item }
+    }
+
     func delete(_ item: PasteItem) {
         guard !nativeMode, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items.remove(at: index)
@@ -604,13 +1291,19 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
             self.deleteTasks[item.id] = nil
         }
     }
+
     func undo(_ deletion: PendingDeleteToast) {
         guard deletion.expiresAt > Date(), let index = pendingDeletes.firstIndex(where: { $0.item.id == deletion.item.id }) else { return }
         deleteTasks[deletion.item.id]?.cancel(); deleteTasks[deletion.item.id] = nil
         pendingDeletes.remove(at: index)
         items.insert(deletion.item, at: min(deletion.index, items.count))
     }
-    func toggleSelection(_ id: UUID) { if selected.contains(id) { selected.removeAll { $0 == id } } else { selected.append(id) } }
+
+    func toggleSelection(_ id: UUID) {
+        if selected.contains(id) { selected.removeAll { $0 == id } } else { selected.append(id) }
+    }
+
+    // MARK: - Direct File Transfers
 
     func sendFiles(toPeerId peerId: String, urls: [URL], note: String? = nil) {
         Task { [weak self] in
@@ -642,6 +1335,10 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
     private func applyTransfers(_ list: [NativeFileTransfer]) {
         transfers = list
         let finished = Set(["completed", "declined", "cancelled", "failed"])
+        let completedIDs = Set(list.filter { $0.status == "completed" }.map(\.id))
+        if !completedIDs.isEmpty {
+            interruptedTransfers.removeAll { completedIDs.contains($0.id) }
+        }
         let released = list.compactMap { transfer in
             finished.contains(transfer.status) ? transferStages.removeValue(forKey: transfer.id) : nil
         }
@@ -680,6 +1377,8 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
         Task.detached { _ = UniSyncIOSBridge.shared.configureTransfers(autoAccept: enabled) }
     }
 
+    // MARK: - Updates
+
     func checkForUpdates() {
         checkingUpdates = true
         Task { [weak self] in
@@ -699,9 +1398,14 @@ enum NativeStoreState: Equatable { case local, starting, ready, failed }
     }
 
     func openUpdateRelease(_ urlString: String) {
-        bridge.openUpdateUrl(urlString)
+        #if canImport(UIKit)
+        guard let url = URL(string: urlString),
+              url.scheme == "https" || url.scheme == "itms-beta" else { return }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        #endif
     }
 }
+
 private struct NativeError: LocalizedError { let message: String; var errorDescription: String? { message } }
 
 private enum ClipboardPayload: Sendable {
