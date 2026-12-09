@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -35,17 +35,9 @@
         <activity
             android:name=".ui.ShareActivity"
             android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/*" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="image/*" />
-            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -58,7 +50,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Transparent 1-frame focus grabber for Quick Tile & Accessibility clipboard capture -->
+        <!-- User-triggered focused clipboard capture from the Quick Settings tile -->
         <activity
             android:name=".ui.ClipboardGrabActivity"
             android:exported="false"
@@ -77,11 +69,11 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- Persistent Foreground Service for incoming sync -->
+        <!-- Maintains LAN discovery and sync with paired peer devices -->
         <service
             android:name=".service.UniSyncForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="connectedDevice" />
 
         <!-- Layer 1b: Quick Settings Tile ("Sync Clipboard Now") -->
         <service
@@ -107,20 +99,6 @@
             <meta-data
                 android:name="android.view.im"
                 android:resource="@xml/unisync_ime" />
-        </service>
-
-        <!-- Layer 3: AccessibilityService Automatic Copy Capture -->
-        <service
-            android:name=".service.UniSyncAccessibilityService"
-            android:exported="true"
-            android:label="UniSync Clipboard Sync"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/unisync_accessibility" />
         </service>
 
         <!-- Autostart on Boot -->

@@ -63,19 +63,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startProfile() {
-        profileReady = UniSyncForegroundService.start(this)
+        profileReady = UniSyncForegroundService.profileDirectory(this).isDirectory
+        if (profileReady) UniSyncForegroundService.start(this)
         captureWhileFocused()
+        reportClipboardFocus()
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
         captureWhileFocused()
+        reportClipboardFocus()
     }
 
     override fun onPause() {
         resumed = false
         emptyReadRetry?.cancel()
+        reportClipboardFocus()
         super.onPause()
     }
 
@@ -88,6 +92,11 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) captureWhileFocused()
         else emptyReadRetry?.cancel()
+        reportClipboardFocus()
+    }
+
+    private fun reportClipboardFocus() {
+        UniSyncForegroundService.reportMainClipboardFocus(resumed && hasWindowFocus() && profileReady)
     }
 
     private fun canAutoCapture(): Boolean =

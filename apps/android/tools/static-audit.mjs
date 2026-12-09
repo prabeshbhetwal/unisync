@@ -220,8 +220,8 @@ const KOTLIN_DEFAULT_TYPES = new Set([
   "RuntimeException", "Math", "System", "Thread", "Runnable", "Suppress", "Deprecated", "OptIn", "Volatile",
   "Synchronized", "JvmStatic", "JvmField", "ByteArray", "IntArray", "Function", "Lazy", "StringBuilder", "Locale",
   "UnsatisfiedLinkError", "NoSuchElementException", "IllegalStateException", "IllegalArgumentException", "Void",
-  "HashMap", "MutableCollection", "Sequence", "CharRange", "IntRange", "Annotation", "SuppressWarnings", "Override",
-  "Error", "StackOverflowError", "Object", "Class", "Iterator", "ClosedRange", "START_STICKY"
+  "ArrayList", "HashMap", "MutableCollection", "Sequence", "CharRange", "IntRange", "Annotation", "SuppressWarnings", "Override",
+  "Error", "StackOverflowError", "Object", "Class", "Iterator", "ClosedRange", "START_STICKY", "START_NOT_STICKY"
 ]);
 
 // Compose / Android symbols that are easy to forget to import: symbol -> import FQN (any listed one satisfies).
@@ -390,7 +390,7 @@ const bridgeFns = new Map();
 {
   const objStart = bridgeSrc.indexOf("object UniSyncBridge");
   const body = bridgeSrc.slice(objStart);
-  for (const m of body.matchAll(/^\s{4}fun\s+(\w+)\s*\(([^)]*)\)/gm)) {
+  for (const m of body.matchAll(/^ {4}(?:internal )?fun\s+(\w+)\s*\(([^)]*)\)/gm)) {
     const params = m[2].split(",").map((s) => s.trim()).filter(Boolean).map((p) => {
       const [nm, rest] = [p.split(":")[0].trim(), p];
       return { name: nm, optional: /=/.test(rest) };

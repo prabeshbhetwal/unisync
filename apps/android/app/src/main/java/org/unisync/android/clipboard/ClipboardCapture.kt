@@ -6,8 +6,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.OpenableColumns
+import android.util.LruCache
+import androidx.core.content.IntentCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -27,7 +28,8 @@ internal data class CapturePayload(
     val attachments: List<Uri>,
     val text: List<ClipText>,
     val advertisedTypes: List<String>,
-    val timestamp: Long = 0
+    val timestamp: Long = 0,
+    val sensitive: Boolean = false
 )
 
 internal enum class CaptureResult(val message: String) {
@@ -91,29 +93,26 @@ private fun Uri.isWebLink(): Boolean =
 internal fun Intent.sharePayload(): CapturePayload {
     val streams = when (action) {
         Intent.ACTION_SEND -> listOfNotNull(
-            if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            else {
-                @Suppress("DEPRECATION")
-                getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-            }
+            IntentCompat.getParcelableExtra(this, Intent.EXTRA_STREAM, Uri::class.java) ?: data
         )
         Intent.ACTION_SEND_MULTIPLE ->
-            if (Build.VERSION.SDK_INT >= 33) getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
-            else {
-                @Suppress("DEPRECATION")
-                getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
-            }
+            IntentCompat.getParcelableArrayListExtra(this, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
         else -> emptyList()
     }
     val text = getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let {
         ClipText(it, getStringExtra(Intent.EXTRA_HTML_TEXT))
     }
-    return capturePayload(clipData, streams, text, type)
+    return capturePayload(clipData, streams, text, type).copy(
+        sensitive = getBooleanExtra(SENSITIVE_EXTRA, false) || clipData?.description?.shouldSkipCapture() == true
+    )
 }
 
 internal object ClipboardCapture {
     private val captureLock = Mutex()
-    @Volatile private var capturedTimestamp = 0L
+    private val capturedRevisions = LruCache<Long, Unit>(32)
+
+    private fun alreadyCaptured(timestamp: Long): Boolean =
+        timestamp > 0 && capturedRevisions.get(timestamp) != null
 
     suspend fun cleanupImports() = withContext(Dispatchers.IO) {
         captureLock.withLock { UniSyncBridge.cleanupClipboardImports() }
@@ -125,7 +124,7 @@ internal object ClipboardCapture {
             val manager = clipboardManager(context)
             val description = manager.primaryClipDescription ?: return null to CaptureResult.EMPTY
             if (description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
-            if (description.timestamp > 0 && description.timestamp == capturedTimestamp) {
+            if (alreadyCaptured(description.timestamp)) {
                 return null to CaptureResult.ALREADY_CAPTURED
             }
             val clip = manager.primaryClip ?: return null to CaptureResult.EMPTY
@@ -146,12 +145,13 @@ internal object ClipboardCapture {
 
     suspend fun capture(context: Context, payload: CapturePayload, source: String): CaptureResult =
         withContext(Dispatchers.IO) {
+            if (payload.sensitive) return@withContext CaptureResult.SKIPPED
+            if (payload.attachments.isEmpty() && payload.text.isEmpty()) return@withContext CaptureResult.EMPTY
+            if (!UniSyncForegroundService.awaitEngine()) return@withContext CaptureResult.UNAVAILABLE
             captureLock.withLock {
-                if (payload.timestamp > 0 && payload.timestamp == capturedTimestamp) {
+                if (alreadyCaptured(payload.timestamp)) {
                     return@withLock CaptureResult.ALREADY_CAPTURED
                 }
-                if (payload.attachments.isEmpty() && payload.text.isEmpty()) return@withLock CaptureResult.EMPTY
-                if (!UniSyncForegroundService.awaitEngine()) return@withLock CaptureResult.UNAVAILABLE
                 val result = try {
                     if (payload.attachments.isEmpty()) {
                         engineResult(payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) })
@@ -163,8 +163,8 @@ internal object ClipboardCapture {
                 } catch (_: Exception) {
                     CaptureResult.FAILED
                 }
-                if (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED) {
-                    capturedTimestamp = payload.timestamp.takeIf { it > 0 } ?: capturedTimestamp
+                if (payload.timestamp > 0 && (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED)) {
+                    capturedRevisions.put(payload.timestamp, Unit)
                 }
                 result
             }

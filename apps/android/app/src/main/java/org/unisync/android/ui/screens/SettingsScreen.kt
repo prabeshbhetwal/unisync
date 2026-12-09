@@ -102,6 +102,12 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item {
+            SettingsGroup("Clipboard downloads", UniSyncIcons.Lazy) {
+                ClipboardDownloadControls()
+            }
+        }
+
+        item {
             SettingsGroup("Appearance", UniSyncIcons.Dark) {
                 Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Theme", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
