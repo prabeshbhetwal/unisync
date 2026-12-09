@@ -1,5 +1,19 @@
 export type PasteType = "Text" | "Url" | "Html" | "File" | "Image" | "Rtf" | "Color";
 
+export type ClipboardDownloadMode = "off" | "text_only" | "size_limit";
+
+export interface ClipboardDownloadPolicy {
+  mode: ClipboardDownloadMode;
+  limit_bytes: number;
+}
+
+export interface ClipboardDownloadPolicyState {
+  local: ClipboardDownloadPolicy;
+  shared: ClipboardDownloadPolicy | null;
+  effective: ClipboardDownloadPolicy;
+  uses_shared: boolean;
+}
+
 export type TransportTier = "Lan" | "MeshVpn" | "P2pIroh" | "OfflineRelay";
 
 export type TransferDirection = "outgoing" | "incoming";
@@ -70,6 +84,7 @@ export interface PasteItemDto {
   image_height: number | null;
   mime_type: string | null;
   blob_cached_locally: boolean;
+  kept_offline: boolean;
 }
 
 export interface PeerDto {
@@ -212,4 +227,5 @@ export interface StatusDto extends Appearance {
   capture_now_available: boolean;
   native_clipboard: boolean;
   remote_arrivals: boolean;
+  clipboard_download_policy: ClipboardDownloadPolicyState;
 }

@@ -521,7 +521,7 @@ fn native_linux_ocr_open_autostart_and_direct_helpers() {
     let desktop_path = set_autostart(true, "/usr/bin/unisync-desktop").expect("enable autostart");
     assert!(desktop_path.exists());
     let contents = std::fs::read_to_string(&desktop_path).unwrap();
-    assert!(contents.contains("Exec=/usr/bin/unisync-desktop"));
+    assert!(contents.contains("Exec=/usr/bin/unisync-desktop --minimized"));
     set_autostart(false, "/usr/bin/unisync-desktop").expect("disable autostart");
     assert!(!desktop_path.exists());
     std::env::remove_var("XDG_CONFIG_HOME");

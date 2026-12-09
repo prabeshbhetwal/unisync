@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Appearance,
   Arrival,
+  ClipboardDownloadPolicy,
+  ClipboardDownloadPolicyState,
   ClipKind,
   DiscoveredPeerDto,
   FileTransferDto,
@@ -40,6 +42,18 @@ export const api = {
   historySummary: () => invoke<HistorySummary>("history_summary"),
   getAppearance: () => invoke<Appearance>("get_appearance"),
   setAppearance: (value: Appearance) => invoke<void>("set_appearance", { ...value }),
+  getClipboardDownloadPolicy: () =>
+    invoke<ClipboardDownloadPolicyState>("get_clipboard_download_policy"),
+  setClipboardDownloadPolicy: (
+    policy: ClipboardDownloadPolicy,
+    applyToCircle: boolean,
+  ) =>
+    invoke<ClipboardDownloadPolicyState>("set_clipboard_download_policy", {
+      policy,
+      applyToCircle,
+    }),
+  keepClipboardItemOffline: (itemId: string) =>
+    invoke<PasteItemDto>("keep_clipboard_item_offline", { itemId }),
   captureNow: () => invoke<boolean>("capture_now"),
   getItem: (itemId: string) => invoke<PasteItemDto>("get_item", { itemId }),
   getImage: (itemId: string, cachedOnly = false) => invoke<string>("get_image", { itemId, cachedOnly }),

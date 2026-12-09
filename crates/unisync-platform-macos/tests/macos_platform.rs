@@ -280,6 +280,7 @@ fn launch_agent_autostart_writes_and_removes_valid_plist() {
     let contents = std::fs::read_to_string(&plist_path).unwrap();
     assert!(contents.contains(LAUNCH_AGENT_LABEL));
     assert!(contents.contains("UniSync &amp; Co.app/Contents/MacOS/unisync-desktop"));
+    assert!(contents.contains("<string>--minimized</string>"));
     assert!(contents.contains("<key>RunAtLoad</key>"));
     assert!(contents.contains("<true/>"));
 

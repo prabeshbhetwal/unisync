@@ -1,7 +1,8 @@
 use crate::clipboard_logic::{
-    advertised_has_capturable_payload, normalize_existing_macos_paths, parse_raw_snapshot_frame,
-    resolve_macos_snapshot_disposition, validate_and_resolve_image_write, MacosCaptureSelection,
-    MacosPollerState, MacosRetryDisposition, MacosSnapshotDisposition, DEFAULT_MAX_SAME_REV_RETRIES,
+    advertised_has_capturable_payload, is_attachment_record, normalize_existing_macos_paths,
+    parse_raw_snapshot_frame, resolve_macos_snapshot_disposition, validate_and_resolve_image_write,
+    MacosCaptureSelection, MacosPollerState, MacosRetryDisposition, MacosSnapshotDisposition,
+    RemotePastePolicyDecision, DEFAULT_MAX_SAME_REV_RETRIES,
 };
 use crate::ffi;
 use crate::PlatformError;
@@ -12,13 +13,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use unisync_core::{
-    evaluate_capture_policy, CaptureDecision, ClipboardProbe, EngineEvent, PrivacyPolicyConfig,
-    UniSyncEngine,
+    evaluate_capture_policy, CaptureDecision, ClipboardDownloadMode, ClipboardProbe, EngineEvent,
+    PrivacyPolicyConfig, SearchFilter, UniSyncEngine,
 };
 use unisync_protocol::{
     validate_relative_path, DeviceId, FileEntry, PasteRecord, PasteType, PlatformKind,
@@ -277,6 +278,7 @@ struct LazyFileEntry {
     expected_size: u64,
     staging_root: PathBuf,
     staged_path: Mutex<Option<PathBuf>>,
+    passive_record: Option<PasteRecord>,
 }
 
 static NEXT_LAZY_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -299,6 +301,15 @@ pub fn register_lazy_remote_files(
     engine: &Arc<UniSyncEngine>,
     record: &PasteRecord,
     staging_root: PathBuf,
+) -> Result<LazyFileRegistration, PlatformError> {
+    register_lazy_remote_files_inner(engine, record, staging_root, false)
+}
+
+fn register_lazy_remote_files_inner(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    staging_root: PathBuf,
+    is_passive_remote: bool,
 ) -> Result<LazyFileRegistration, PlatformError> {
     record
         .validate_file_paths()
@@ -365,6 +376,7 @@ pub fn register_lazy_remote_files(
                     expected_size: file.size_bytes,
                     staging_root: staging_root.clone(),
                     staged_path: Mutex::new(None),
+                    passive_record: is_passive_remote.then(|| record.clone()),
                 }),
             );
             tokens.push(token);
@@ -422,6 +434,16 @@ pub fn fulfill_lazy_file_token(token: u64) -> Result<String, PlatformError> {
 }
 
 fn pull_and_stage_lazy_entry(entry: &LazyFileEntry) -> Result<PathBuf, PlatformError> {
+    if let Some(ref record) = entry.passive_record {
+        let engine = entry.engine.upgrade().ok_or_else(|| {
+            PlatformError::Pasteboard("UniSyncEngine has been shut down".into())
+        })?;
+        if !evaluate_engine_remote_policy(&engine, record).should_apply() {
+            return Err(PlatformError::Pasteboard(
+                "current macOS clipboard download policy forbids auto-pulling this file".into(),
+            ));
+        }
+    }
     if let Some(existing) = entry.staged_path.lock().expect("staged lock").as_ref() {
         if existing.exists() {
             return Ok(existing.clone());
@@ -658,13 +680,64 @@ pub async fn write_record_to_pasteboard_with_staging(
 /// - Subscribes to `engine.subscribe()` so incoming `EngineEvent::RemotePasteReceived`
 ///   automatically writes to `NSPasteboard.general` tagged with `com.unisync.origin`.
 pub struct MacosClipboardService {
+    engine: Arc<UniSyncEngine>,
+    staging_root: PathBuf,
+    poller_state: Arc<Mutex<MacosPollerState>>,
     shutdown_tx: watch::Sender<bool>,
     poller_task: Option<JoinHandle<()>>,
     remote_task: Option<JoinHandle<()>>,
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn seed_latest_local_hlc(engine: &UniSyncEngine, poller: &mut MacosPollerState) {
+    let self_id = engine.device_id();
+    let filter = SearchFilter {
+        limit: 25,
+        ..Default::default()
+    };
+    if let Ok(items) = engine.search(&filter) {
+        for rec in items {
+            if rec.origin_device_id == self_id {
+                poller.record_local_hlc(rec.updated_hlc);
+                break;
+            }
+        }
+    }
+}
+
+fn evaluate_engine_remote_policy(
+    engine: &UniSyncEngine,
+    record: &PasteRecord,
+) -> RemotePastePolicyDecision {
+    if is_attachment_record(record) {
+        if engine.can_auto_download_clipboard(record) {
+            RemotePastePolicyDecision::ApplyToClipboard
+        } else {
+            let reason = match engine.clipboard_download_policy().effective.mode {
+                ClipboardDownloadMode::Off => "policy_off",
+                ClipboardDownloadMode::TextOnly => "policy_text_only_forbids_attachments",
+                ClipboardDownloadMode::SizeLimit => "policy_attachment_exceeds_size_limit",
+            };
+            RemotePastePolicyDecision::HistoryOnly { reason }
+        }
+    } else if engine.clipboard_download_policy().effective.allows_text() {
+        RemotePastePolicyDecision::ApplyToClipboard
+    } else {
+        RemotePastePolicyDecision::HistoryOnly {
+            reason: "policy_off",
+        }
+    }
+}
+
 impl MacosClipboardService {
-    /// Starts the 200 ms macOS `NSPasteboard` monitor and remote paste applier.
+    /// Starts the 200 ms macOS `NSPasteboard` monitor and remote paste applier, enforcing
+    /// the engine's live receiving-device clipboard download policy and local revision guards.
     pub fn start(engine: Arc<UniSyncEngine>) -> Result<Self, PlatformError> {
         Self::start_with_staging_root(engine, default_staging_root())
     }
@@ -679,10 +752,10 @@ impl MacosClipboardService {
         let shutdown_rx_remote = shutdown_tx.subscribe();
 
         let initial_change_count = current_change_count();
-        let poller_state = Arc::new(Mutex::new(MacosPollerState::new(
-            initial_change_count,
-            DEFAULT_MAX_SAME_REV_RETRIES,
-        )));
+        let mut initial_poller =
+            MacosPollerState::new(initial_change_count, DEFAULT_MAX_SAME_REV_RETRIES);
+        seed_latest_local_hlc(&engine, &mut initial_poller);
+        let poller_state = Arc::new(Mutex::new(initial_poller));
 
         let poll_engine = engine.clone();
         let poll_state = poller_state.clone();
@@ -690,18 +763,57 @@ impl MacosClipboardService {
             run_pasteboard_poller(poll_engine, poll_state, shutdown_rx_poll).await;
         });
 
-        let remote_engine = engine;
+        let remote_engine = engine.clone();
+        let remote_staging = staging_root.clone();
+        let remote_poller = poller_state.clone();
         let remote_task = tokio::spawn(async move {
-            run_remote_paste_applier(remote_engine, staging_root, poller_state, shutdown_rx_remote)
-                .await;
+            run_remote_paste_applier(
+                remote_engine,
+                remote_staging,
+                remote_poller,
+                shutdown_rx_remote,
+            )
+            .await;
         });
 
         info!("MacosClipboardService started (200 ms changeCount poller + remote applier)");
         Ok(Self {
+            engine,
+            staging_root,
+            poller_state,
             shutdown_tx,
             poller_task: Some(poller_task),
             remote_task: Some(remote_task),
         })
+    }
+
+    /// Explicit manual clipboard write (e.g., desktop Copy / Auto-paste). Always permitted
+    /// regardless of automatic download policy and updates `poller_state` self-write tracking.
+    pub async fn write_record_and_wait(
+        &self,
+        record: &PasteRecord,
+        plain_text_only: bool,
+    ) -> Result<i64, PlatformError> {
+        let change_count = if plain_text_only {
+            let plain = record.plain_text_preview().ok_or_else(|| {
+                PlatformError::InvalidArgument("No plain text is available".into())
+            })?;
+            let cc = write_text_with_origin(&record.id.to_string(), Some(&plain), None, None)?;
+            self.engine.note_clipboard_materialized(record, true);
+            cc
+        } else {
+            write_record_to_pasteboard_with_staging(
+                &self.engine,
+                record,
+                self.staging_root.clone(),
+            )
+            .await?
+        };
+        self.poller_state
+            .lock()
+            .expect("poller state lock")
+            .record_self_write(change_count);
+        Ok(change_count)
     }
 
     /// Gracefully stops both background tasks.
@@ -780,10 +892,12 @@ async fn run_pasteboard_poller(
                     &PrivacyPolicyConfig::default_enabled(),
                 );
                 if let CaptureDecision::Ignore { reason } = pre_decision {
-                    poller_state
-                        .lock()
-                        .expect("poller state lock")
-                        .record_ignored(probe_res.after_change_count);
+                    let mut st = poller_state.lock().expect("poller state lock");
+                    if reason == "self_origin_marker" {
+                        st.record_ignored(probe_res.after_change_count);
+                    } else {
+                        st.record_ignored_local(probe_res.after_change_count, now_unix_ms());
+                    }
                     debug!(reason, change_count = probe_res.after_change_count, "ignoring pasteboard change");
                     continue;
                 }
@@ -826,10 +940,12 @@ async fn run_pasteboard_poller(
                     &PrivacyPolicyConfig::default_enabled(),
                 );
                 if let CaptureDecision::Ignore { reason } = post_decision {
-                    poller_state
-                        .lock()
-                        .expect("poller state lock")
-                        .record_ignored(snapshot.after_change_count);
+                    let mut st = poller_state.lock().expect("poller state lock");
+                    if reason == "self_origin_marker" {
+                        st.record_ignored(snapshot.after_change_count);
+                    } else {
+                        st.record_ignored_local(snapshot.after_change_count, now_unix_ms());
+                    }
                     debug!(reason, change_count = snapshot.after_change_count, "ignoring pasteboard snapshot");
                     continue;
                 }
@@ -855,16 +971,25 @@ async fn run_pasteboard_poller(
                             selection,
                         )
                         .await;
-                        if dispatched {
-                            poller_state
-                                .lock()
-                                .expect("poller state lock")
-                                .record_captured(snap_cc);
-                        } else {
-                            let _ = poller_state
-                                .lock()
-                                .expect("poller state lock")
-                                .record_transient_failure(snap_cc);
+                        match dispatched {
+                            Some(Some(captured)) => {
+                                poller_state
+                                    .lock()
+                                    .expect("poller state lock")
+                                    .record_local_capture(snap_cc, captured.updated_hlc);
+                            }
+                            Some(None) => {
+                                poller_state
+                                    .lock()
+                                    .expect("poller state lock")
+                                    .record_captured(snap_cc);
+                            }
+                            None => {
+                                let _ = poller_state
+                                    .lock()
+                                    .expect("poller state lock")
+                                    .record_transient_failure(snap_cc);
+                            }
                         }
                     }
                     MacosSnapshotDisposition::IgnoreEmpty => {
@@ -949,20 +1074,21 @@ async fn dispatch_snapshot_to_engine(
     snapshot: PasteboardSnapshot,
     existing_paths: Vec<PathBuf>,
     selection: MacosCaptureSelection,
-) -> bool {
+) -> Option<Option<PasteRecord>> {
     match selection {
-        MacosCaptureSelection::Files => {
-            if let Err(err) = engine
-                .capture_local_files(existing_paths, &snapshot.probe)
-                .await
-            {
+        MacosCaptureSelection::Files => match engine
+            .capture_local_files(existing_paths, &snapshot.probe)
+            .await
+        {
+            Ok(rec) => Some(rec),
+            Err(err) => {
                 warn!(error = %err, "failed to capture local files/folders");
+                Some(None)
             }
-            true
-        }
+        },
         MacosCaptureSelection::Image => {
             if let Some(img) = snapshot.image {
-                if let Err(err) = engine
+                match engine
                     .capture_local_image(
                         img.bytes,
                         img.mime_type,
@@ -973,24 +1099,124 @@ async fn dispatch_snapshot_to_engine(
                     )
                     .await
                 {
-                    warn!(error = %err, "failed to capture local image");
+                    Ok(rec) => Some(rec),
+                    Err(err) => {
+                        warn!(error = %err, "failed to capture local image");
+                        Some(None)
+                    }
                 }
-                true
             } else {
-                false
+                None
             }
         }
         MacosCaptureSelection::RichText => {
             let plain = snapshot.plain_text.unwrap_or_default();
-            if let Err(err) = engine
+            match engine
                 .capture_local_text(plain, snapshot.html, snapshot.rtf, &snapshot.probe)
                 .await
             {
-                warn!(error = %err, "failed to capture local text");
+                Ok(rec) => Some(rec),
+                Err(err) => {
+                    warn!(error = %err, "failed to capture local text");
+                    Some(None)
+                }
             }
-            true
         }
-        MacosCaptureSelection::Empty => false,
+        MacosCaptureSelection::Empty => None,
+    }
+}
+
+enum PreparedMacosRemoteWrite {
+    File,
+    Image {
+        bytes: Vec<u8>,
+        mime_type: String,
+    },
+    Text {
+        plain: Option<String>,
+        html: Option<String>,
+        rtf: Option<Vec<u8>>,
+    },
+}
+
+async fn prepare_passive_macos_remote_write(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+) -> Result<PreparedMacosRemoteWrite, PlatformError> {
+    match record.primary_type {
+        PasteType::File => {
+            record
+                .validate_file_paths()
+                .map_err(PlatformError::InvalidArgument)?;
+            Ok(PreparedMacosRemoteWrite::File)
+        }
+        PasteType::Image => {
+            let img_rep = record
+                .representations
+                .iter()
+                .find(|r| r.rep_type == PasteType::Image)
+                .ok_or_else(|| {
+                    PlatformError::InvalidArgument(
+                        "image record missing image representation".into(),
+                    )
+                })?;
+
+            let bytes = if let Some(inline) = &img_rep.inline_data {
+                inline.clone()
+            } else if let Some(bref) = &img_rep.blob_ref {
+                engine
+                    .pull_remote_blob(
+                        record.id,
+                        bref.blob_hash,
+                        bref.total_size_bytes,
+                        Some(record.origin_device_id),
+                    )
+                    .await?
+            } else {
+                return Err(PlatformError::InvalidArgument(
+                    "image representation has neither inline_data nor blob_ref".into(),
+                ));
+            };
+
+            validate_and_resolve_image_write(&bytes, &img_rep.mime_type)
+                .map_err(|msg| PlatformError::InvalidArgument(msg.into()))?;
+            Ok(PreparedMacosRemoteWrite::Image {
+                bytes,
+                mime_type: img_rep.mime_type.clone(),
+            })
+        }
+        PasteType::Text | PasteType::Url | PasteType::Html | PasteType::Rtf | PasteType::Color => {
+            let mut plain: Option<String> = None;
+            let mut html: Option<String> = None;
+            let mut rtf: Option<Vec<u8>> = None;
+
+            for rep in &record.representations {
+                let Some(bytes) = &rep.inline_data else {
+                    continue;
+                };
+                match rep.rep_type {
+                    PasteType::Text | PasteType::Url | PasteType::Color if plain.is_none() => {
+                        plain = String::from_utf8(bytes.clone()).ok();
+                    }
+                    PasteType::Html if html.is_none() => {
+                        html = String::from_utf8(bytes.clone()).ok();
+                    }
+                    PasteType::Rtf if rtf.is_none() => {
+                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                        if end > 0 {
+                            rtf = Some(bytes[..end].to_vec());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if plain.is_none() && html.is_none() && rtf.is_none() {
+                plain = record.plain_text_preview();
+            }
+
+            Ok(PreparedMacosRemoteWrite::Text { plain, html, rtf })
+        }
     }
 }
 
@@ -1010,19 +1236,106 @@ async fn run_remote_paste_applier(
             }
             ev = events.recv() => {
                 match ev {
+                    Ok(EngineEvent::LocalPasteCaptured(local_rec)) => {
+                        poller_state
+                            .lock()
+                            .expect("poller state lock")
+                            .record_local_hlc(local_rec.updated_hlc);
+                    }
                     Ok(EngineEvent::RemotePasteReceived(record)) => {
-                        match write_record_to_pasteboard_with_staging(
-                            &engine,
-                            &record,
-                            staging_root.clone(),
-                        )
-                        .await
+                        // 1. Local pasteboard sequence/revision check FIRST (before collecting
+                        //    text or pulling any remote image/file bytes).
+                        let baseline_cc = current_change_count();
+                        if let Err(reason) = poller_state
+                            .lock()
+                            .expect("poller state lock")
+                            .can_accept_remote_paste(baseline_cc, record.created_hlc)
                         {
+                            debug!(
+                                item_id = %record.id,
+                                reason,
+                                "skipped automatic macOS remote paste due to newer local clipboard revision"
+                            );
+                            continue;
+                        }
+
+                        // 2. Receiving-device policy check BEFORE pulling any remote image or
+                        //    registering lazy file promises.
+                        if let RemotePastePolicyDecision::HistoryOnly { reason } =
+                            evaluate_engine_remote_policy(&engine, &record)
+                        {
+                            debug!(
+                                item_id = %record.id,
+                                primary_type = ?record.primary_type,
+                                reason,
+                                "kept remote clipboard item in history only under current macOS policy"
+                            );
+                            continue;
+                        }
+
+                        let prepared = match prepare_passive_macos_remote_write(&engine, &record).await {
+                            Ok(prepared) => prepared,
+                            Err(err) => {
+                                warn!(
+                                    item_id = %record.id,
+                                    error = %err,
+                                    "failed to prepare remote paste for NSPasteboard"
+                                );
+                                continue;
+                            }
+                        };
+
+                        // 3. Final guard right BEFORE destructive NSPasteboard.clearContents() write.
+                        if !evaluate_engine_remote_policy(&engine, &record).should_apply() {
+                            debug!(
+                                item_id = %record.id,
+                                "aborted macOS remote paste before write after policy changed"
+                            );
+                            continue;
+                        }
+                        let current_cc = current_change_count();
+                        if let Err(reason) = poller_state
+                            .lock()
+                            .expect("poller state lock")
+                            .can_commit_remote_paste(baseline_cc, current_cc, record.created_hlc)
+                        {
+                            debug!(
+                                item_id = %record.id,
+                                reason,
+                                "aborted macOS remote paste before write due to newer local clipboard revision"
+                            );
+                            continue;
+                        }
+
+                        let origin_tag = record.id.to_string();
+                        let write_res = match prepared {
+                            PreparedMacosRemoteWrite::File => register_lazy_remote_files_inner(
+                                &engine,
+                                &record,
+                                staging_root.clone(),
+                                true,
+                            )
+                            .map(|reg| reg.change_count),
+                            PreparedMacosRemoteWrite::Image { bytes, mime_type } => {
+                                write_image_with_origin(&origin_tag, &bytes, &mime_type)
+                            }
+                            PreparedMacosRemoteWrite::Text { plain, html, rtf } => {
+                                write_text_with_origin(
+                                    &origin_tag,
+                                    plain.as_deref(),
+                                    html.as_deref(),
+                                    rtf.as_deref(),
+                                )
+                            }
+                        };
+
+                        match write_res {
                             Ok(change_count) => {
+                                engine.note_clipboard_materialized(&record, false);
                                 poller_state
                                     .lock()
                                     .expect("poller state lock")
-                                    .record_self_write(change_count);
+                                    .record_remote_applied(change_count, record.created_hlc);
                             }
                             Err(err) => {
                                 warn!(

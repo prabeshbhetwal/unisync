@@ -6,9 +6,11 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/prabeshbhetwal/unisync"
 description = "Native macOS platform bridge for UniSync (NSPasteboard, lazy file provider, non-activating panel, CGEvent paste, Keychain, Apple Vision OCR, LaunchAgent)"
 
+[dependencies]
+unisync-protocol = { path = "../unisync-protocol" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 unisync-core = { path = "../unisync-core" }
-unisync-protocol = { path = "../unisync-protocol" }
 tokio = { version = "1.43", features = ["full"] }
 thiserror = "2.0"
 tracing = "0.1"
@@ -22,6 +24,7 @@ zeroize = "1.8"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "tiff"] }
+uuid = { version = "1.11", features = ["v7"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = "3.15"
