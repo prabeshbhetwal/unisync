@@ -1817,7 +1817,8 @@ mod tests {
         let storage = Storage::open(shared.join("history.db"), &[1; 32]).unwrap();
         let record = make_text_record(DeviceId([2; 16]), "fixture", now_unix_ms(), 0);
         storage.insert_or_merge_paste(&record, &[], false).unwrap();
-        let path = legacy.join("clipboard-imports/image.png");
+        let attachment = Path::new("clipboard-imports").join("image.png");
+        let path = legacy.join(&attachment);
         let external = dir.path().join("original.png");
         storage.remember_components(record.id, &[
             (record.content_hash, path),
@@ -1826,7 +1827,7 @@ mod tests {
         assert_eq!(storage.rebase_clipboard_profile_paths(&legacy, &shared).unwrap(), 1);
         let paths = storage.local_ref_paths(&record.content_hash).unwrap();
         assert_eq!(paths.len(), 2);
-        assert!(paths.contains(&shared.canonicalize().unwrap().join("clipboard-imports/image.png")));
+        assert!(paths.contains(&shared.canonicalize().unwrap().join(&attachment)));
         assert!(paths.contains(&external));
         assert_eq!(storage.rebase_clipboard_profile_paths(&legacy, &shared).unwrap(), 0);
     }
