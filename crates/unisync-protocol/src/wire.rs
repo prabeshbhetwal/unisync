@@ -1,4 +1,5 @@
 use crate::circle::{CircleEpoch, CircleKeyGrant, DeviceProfile};
+use crate::clipboard_download::SignedClipboardDownloadPolicy;
 use crate::pairing::{NearbyPairingMessage, PairingMessage};
 use crate::types::{
     CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, TransferFileEntry,
@@ -108,6 +109,11 @@ pub enum WireMessage {
         circle_epoch: u64,
     },
     ReplicaHello,
+    /// Exchange the latest signed receiving-device rule on a separate stream.
+    ClipboardDownloadPolicyExchange {
+        circle_id: CircleId,
+        update: Option<SignedClipboardDownloadPolicy>,
+    },
     ReplicaPush {
         state: Box<ReplicaState>,
         live: bool,

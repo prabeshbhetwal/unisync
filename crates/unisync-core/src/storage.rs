@@ -285,6 +285,14 @@ impl Storage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS clipboard_downloads (
+                item_id TEXT PRIMARY KEY REFERENCES paste_items(id) ON DELETE CASCADE,
+                next_attempt_ms INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                kept_offline INTEGER NOT NULL DEFAULT 0,
+                cached_bytes INTEGER NOT NULL DEFAULT 0
+            );
             "#,
         )?;
 
@@ -965,18 +973,107 @@ impl Storage {
 
     pub(crate) fn peer_contact(&self, circle: unisync_protocol::CircleId, peer: DeviceId) -> Result<Option<String>, StorageError> {
         let key = format!("contact/{circle}/{peer}");
+        self.read_config(&key)
+    }
+
+    pub(crate) fn save_peer_contact(&self, circle: unisync_protocol::CircleId, peer: DeviceId, value: &str) -> Result<(), StorageError> {
+        let key = format!("contact/{circle}/{peer}");
+        self.write_config(&key, value)
+    }
+
+    pub(crate) fn read_config(&self, key: &str) -> Result<Option<String>, StorageError> {
         Ok(self.conn.lock().expect("db lock").query_row(
             "SELECT value FROM kv_config WHERE key = ?1", [key], |row| row.get(0),
         ).optional()?)
     }
 
-    pub(crate) fn save_peer_contact(&self, circle: unisync_protocol::CircleId, peer: DeviceId, value: &str) -> Result<(), StorageError> {
-        let key = format!("contact/{circle}/{peer}");
+    pub(crate) fn write_config(&self, key: &str, value: &str) -> Result<(), StorageError> {
         self.conn.lock().expect("db lock").execute(
             "INSERT INTO kv_config (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![key,value],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn queue_clipboard_download(&self, item_id: Uuid) -> Result<(), StorageError> {
+        self.conn.lock().expect("db lock").execute(
+            "INSERT OR IGNORE INTO clipboard_downloads (item_id, next_attempt_ms)
+             SELECT id, ?2 FROM paste_items WHERE id = ?1 AND is_deleted = 0 AND local_only_deleted = 0",
+            params![item_id.to_string(), now_unix_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn next_clipboard_download(&self) -> Result<Option<(Uuid, u32)>, StorageError> {
+        let row: Option<(String, u32)> = self.conn.lock().expect("db lock").query_row(
+            "SELECT d.item_id, d.attempts FROM clipboard_downloads d
+             JOIN paste_items p ON p.id = d.item_id
+             WHERE d.next_attempt_ms <= ?1 AND p.is_deleted = 0 AND p.local_only_deleted = 0
+             ORDER BY d.next_attempt_ms, d.item_id LIMIT 1",
+            [now_unix_ms() as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        row.map(|(id, attempts)| Ok((Uuid::parse_str(&id).map_err(|e| StorageError::Cbor(e.to_string()))?, attempts)))
+            .transpose()
+    }
+
+    pub(crate) fn retry_clipboard_download(&self, item: Uuid, attempts: u32) -> Result<(), StorageError> {
+        let retry = now_unix_ms() as i64 + (2_000i64 << attempts.min(7));
+        self.conn.lock().expect("db lock").execute(
+            "UPDATE clipboard_downloads SET next_attempt_ms = ?2, attempts = ?3
+             WHERE item_id = ?1 AND next_attempt_ms IS NOT NULL",
+            params![item.to_string(), retry, attempts.saturating_add(1)],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn wake_clipboard_downloads(&self) -> Result<(), StorageError> {
+        self.conn.lock().expect("db lock").execute(
+            "UPDATE clipboard_downloads SET next_attempt_ms = ?1 WHERE next_attempt_ms > ?1",
+            [now_unix_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_clipboard_download(&self, item: Uuid, kept: bool, bytes: u64) -> Result<bool, StorageError> {
+        let changed = self.conn.lock().expect("db lock").execute(
+            "INSERT INTO clipboard_downloads (item_id, kept_offline, cached_bytes)
+             SELECT id, ?2, ?3 FROM paste_items WHERE id = ?1 AND is_deleted = 0 AND local_only_deleted = 0
+             ON CONFLICT(item_id) DO UPDATE SET next_attempt_ms = NULL,
+                kept_offline = MAX(clipboard_downloads.kept_offline, excluded.kept_offline),
+                cached_bytes = MAX(clipboard_downloads.cached_bytes, excluded.cached_bytes)",
+            params![item.to_string(), kept, bytes.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub(crate) fn is_clipboard_download_kept(&self, item: Uuid) -> Result<bool, StorageError> {
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT kept_offline FROM clipboard_downloads WHERE item_id = ?1",
+            [item.to_string()], |row| row.get(0),
+        ).optional()?.unwrap_or(false))
+    }
+
+    pub(crate) fn is_clipboard_item_visible(&self, item: Uuid) -> Result<bool, StorageError> {
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1 AND is_deleted = 0 AND local_only_deleted = 0)",
+            [item.to_string()], |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn has_cached_clipboard_download(&self, item: Uuid) -> Result<bool, StorageError> {
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT EXISTS(SELECT 1 FROM clipboard_downloads WHERE item_id = ?1 AND cached_bytes > 0)",
+            [item.to_string()], |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn has_clipboard_components_under(&self, item: Uuid, dir: &Path) -> Result<bool, StorageError> {
+        let prefix = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT EXISTS(SELECT 1 FROM component_sources WHERE item_id = ?1 AND substr(path, 1, length(?2)) = ?2)",
+            params![item.to_string(), prefix], |row| row.get(0),
+        )?)
     }
 
     /// Enqueues a durable background task (persisted in SQLite immediately).
@@ -1072,6 +1169,9 @@ impl Storage {
                  JOIN paste_items p ON p.id = r.item_id
                  WHERE r.blob_hash IS NOT NULL
                    AND p.is_pinned = 0
+                   AND (p.local_only_deleted = 1 OR NOT EXISTS (
+                       SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1
+                   ))
                    AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                    AND (
                        (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
@@ -1097,6 +1197,9 @@ impl Storage {
             "DELETE FROM paste_fts WHERE item_id IN (
                 SELECT p.id FROM paste_items p
                 WHERE p.is_pinned = 0
+                  AND (p.local_only_deleted = 1 OR NOT EXISTS (
+                      SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1
+                  ))
                   AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                   AND (
                       (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
@@ -1109,6 +1212,9 @@ impl Storage {
         tx.execute(
             "DELETE FROM paste_items
              WHERE is_pinned = 0 AND is_deleted = 0
+               AND (local_only_deleted = 1 OR NOT EXISTS (
+                   SELECT 1 FROM clipboard_downloads d WHERE d.item_id = paste_items.id AND d.kept_offline = 1
+               ))
                AND NOT (local_only_deleted = 1 AND EXISTS (
                    SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id AND s.scope > 0
                ))
@@ -1122,11 +1228,20 @@ impl Storage {
         )?;
 
         // Size-cap eviction for remaining untagged/unpinned items
+        // A large file represented only by a source path or a remote reference does not occupy
+        // its advertised size in the receiving device's clipboard cache.
+        let retention_cost = "SELECT p.id, p.updated_phys_ms, p.updated_logical,
+                 MAX(COALESCE(d.cached_bytes, 0), CASE WHEN p.primary_type = ?2 AND p.total_size_bytes > ?1
+                     THEN 0 ELSE p.total_size_bytes END) AS retained_bytes
+             FROM paste_items p LEFT JOIN clipboard_downloads d ON d.item_id = p.id
+             WHERE p.is_deleted = 0 AND p.is_pinned = 0 AND p.local_only_deleted = 0
+               AND COALESCE(d.kept_offline, 0) = 0
+               AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)";
+        let threshold = unisync_protocol::DEFAULT_LOCAL_REF_THRESHOLD_BYTES as i64;
+        let file_type = PasteType::File.as_u8();
         let total_untagged: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(total_size_bytes), 0) FROM paste_items
-             WHERE is_deleted = 0 AND is_pinned = 0
-               AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)",
-            [],
+            &format!("SELECT COALESCE(SUM(retained_bytes), 0) FROM ({retention_cost})"),
+            params![threshold, file_type],
             |r| r.get(0),
         )?;
 
@@ -1134,13 +1249,11 @@ impl Storage {
             let mut to_free = (total_untagged as u64) - (max_storage_bytes * 80 / 100);
             let mut victims = Vec::new();
             {
-                let mut stmt = tx.prepare(
-                    "SELECT id, total_size_bytes FROM paste_items
-                     WHERE is_deleted = 0 AND is_pinned = 0 AND local_only_deleted = 0
-                       AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT id, retained_bytes FROM ({retention_cost}) WHERE retained_bytes > 0
                      ORDER BY updated_phys_ms ASC, updated_logical ASC",
-                )?;
-                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                ))?;
+                let rows = stmt.query_map(params![threshold, file_type], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
                 for row in rows {
                     let (id, sz) = row?;
                     victims.push(id);
@@ -1614,6 +1727,45 @@ mod tests {
             [circle.to_hex()],
         ).unwrap();
         circle
+    }
+
+    #[test]
+    fn remote_large_file_metadata_does_not_count_as_cached_bytes() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("history.db"), &[1; 32]).unwrap();
+        replication_circle(&storage);
+        let origin = DeviceId([2; 16]);
+        let now = now_unix_ms();
+        let size = 10 * 1024 * 1024 * 1024;
+        let mut record = make_text_record(origin, "video", now, 0);
+        record.primary_type = PasteType::File;
+        record.total_size_bytes = size;
+        record.representations = vec![PasteRepresentation {
+            rep_type: PasteType::File,
+            mime_type: "video/mp4".into(),
+            inline_data: None,
+            size_bytes: size,
+            blob_ref: Some(BlobRef {
+                blob_hash: record.content_hash,
+                total_size_bytes: size,
+                file_name: Some("video.mp4".into()),
+                image_width: None,
+                image_height: None,
+                thumbnail_bytes: None,
+                file_manifest: vec![],
+            }),
+        }];
+        storage.accept_replica(&ReplicaState {
+            scope: SharingScope::Circle,
+            base: record.clone(),
+            mutations: vec![],
+        }, Some(origin)).unwrap();
+        let budget = 2 * 1024 * 1024 * 1024;
+        storage.run_gc(now, 10_000, budget).unwrap();
+        assert!(storage.get_item(record.id).unwrap().is_some());
+        storage.finish_clipboard_download(record.id, false, size).unwrap();
+        storage.run_gc(now, 10_000, budget).unwrap();
+        assert!(storage.get_item(record.id).unwrap().is_none());
     }
 
     #[test]
