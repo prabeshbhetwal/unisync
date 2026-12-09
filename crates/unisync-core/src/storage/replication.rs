@@ -441,6 +441,13 @@ impl Storage {
         if changed {
             save_state(&tx, &state)?;
             write_paste_row(&tx, &rec, &[])?;
+            if !rec.is_deleted && matches!(rec.primary_type, PasteType::File | PasteType::Image) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO clipboard_downloads (item_id, next_attempt_ms)
+                     SELECT id, ?2 FROM paste_items WHERE id = ?1 AND local_only_deleted = 0",
+                    params![item, crate::clock::now_unix_ms() as i64],
+                )?;
+            }
             if rec.is_deleted {
                 live::clear_live_offers(&tx, rec.id)?;
             }

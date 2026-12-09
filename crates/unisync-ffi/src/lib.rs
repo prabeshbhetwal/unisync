@@ -20,7 +20,8 @@ use unisync_core::engine::DEFAULT_PIN_PAIRING_TTL_SECS;
 #[cfg(target_os = "android")]
 use unisync_core::engine::DEFAULT_QR_PAIRING_TTL_SECS;
 use unisync_core::{
-    check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key, ClipboardProbe,
+    check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key,
+    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe,
     EngineConfig, EngineEvent, SearchFilter, TransferSnapshot, UniSyncEngine, UpdateTarget,
     DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
 };
@@ -104,6 +105,7 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "is_code_snippet": rec.is_code_snippet,
         "code_language": rec.code_language,
         "is_pinned": rec.is_pinned,
+        "kept_offline": engine.clipboard_item_kept_offline(rec.id),
         "tags": rec.tags,
         "ocr_text": rec.ocr_text,
         "url_title": rec.url_title,
@@ -392,6 +394,49 @@ pub mod core_bridge {
             "nearby_unpaired": presence.nearby_unpaired,
             "nearby_pairing": mr.engine.nearby_pairing_prompt(),
         }))
+    }
+
+    pub fn get_clipboard_download_policy() -> String {
+        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
+        match guard.as_ref().and_then(Weak::upgrade) {
+            Some(engine) => ok_str(engine.clipboard_download_policy()),
+            None => err_str("engine not started"),
+        }
+    }
+
+    pub fn set_clipboard_download_policy(mode: String, limit_bytes: u64, apply_to_circle: bool) -> String {
+        let mode = match mode.as_str() {
+            "off" => ClipboardDownloadMode::Off,
+            "text_only" => ClipboardDownloadMode::TextOnly,
+            "size_limit" => ClipboardDownloadMode::SizeLimit,
+            _ => return err_str("invalid clipboard download mode"),
+        };
+        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
+        let Some(engine) = guard.as_ref().and_then(Weak::upgrade) else {
+            return err_str("engine not started");
+        };
+        match engine.set_clipboard_download_policy(ClipboardDownloadPolicy { mode, limit_bytes }, apply_to_circle) {
+            Ok(state) => ok_str(state),
+            Err(error) => err_str(error.to_string()),
+        }
+    }
+
+    pub fn keep_clipboard_item_offline(id: String) -> String {
+        let Ok(id) = Uuid::parse_str(&id) else { return err_str("invalid clipboard item ID"); };
+        let (send, recv) = tokio::sync::oneshot::channel();
+        {
+            let guard = slot().lock().expect("runtime slot");
+            let Some(mr) = guard.as_ref() else { return err_str("engine not started"); };
+            let engine = mr.engine.clone();
+            mr.rt.spawn(async move {
+                let _ = send.send(engine.keep_clipboard_item_offline(id).await);
+            });
+        }
+        match recv.blocking_recv() {
+            Ok(Ok(())) => ok_str(serde_json::json!({ "kept_offline": true })),
+            Ok(Err(error)) => err_str(error.to_string()),
+            Err(_) => err_str("clipboard download interrupted"),
+        }
     }
 
     /// Wakes the engine supervisor after the app returns to the foreground.
@@ -1275,6 +1320,27 @@ pub extern "C" fn unisync_ffi_get_status() -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn unisync_ios_get_clipboard_download_policy() -> *mut c_char {
+    into_c_string(core_bridge::get_clipboard_download_policy())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ios_set_clipboard_download_policy(
+    mode: *const c_char,
+    limit_bytes: u64,
+    apply_to_circle: bool,
+) -> *mut c_char {
+    into_c_string(core_bridge::set_clipboard_download_policy(
+        from_c_str(mode).unwrap_or_default(), limit_bytes, apply_to_circle,
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ios_keep_clipboard_item_offline(id: *const c_char) -> *mut c_char {
+    into_c_string(core_bridge::keep_clipboard_item_offline(from_c_str(id).unwrap_or_default()))
+}
+
+#[no_mangle]
 pub extern "C" fn unisync_ffi_refresh_connectivity() -> *mut c_char {
     into_c_string(core_bridge::refresh_connectivity())
 }
@@ -1560,7 +1626,7 @@ pub unsafe extern "C" fn unisync_ffi_check_for_updates(feed_url: *const c_char) 
 mod android_jni {
     use super::core_bridge;
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-    use jni::sys::{jboolean, jint, jstring};
+    use jni::sys::{jboolean, jint, jlong, jstring};
     use jni::JNIEnv;
     use std::sync::Arc;
     use unisync_protocol::PlatformKind;
@@ -1697,6 +1763,40 @@ mod android_jni {
         _class: JClass,
     ) -> jstring {
         ret_str(&env, core_bridge::get_status())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeGetClipboardDownloadPolicy(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        ret_str(&env, core_bridge::get_clipboard_download_policy())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSetClipboardDownloadPolicy(
+        mut env: JNIEnv,
+        _class: JClass,
+        mode: JString,
+        limit_bytes: jlong,
+        apply_to_circle: jboolean,
+    ) -> jstring {
+        let mode = get_str(&mut env, mode);
+        let result = match u64::try_from(limit_bytes) {
+            Ok(limit) => core_bridge::set_clipboard_download_policy(mode, limit, apply_to_circle != 0),
+            Err(_) => super::err_str("invalid clipboard download limit"),
+        };
+        ret_str(&env, result)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeKeepClipboardItemOffline(
+        mut env: JNIEnv,
+        _class: JClass,
+        id: JString,
+    ) -> jstring {
+        let id = get_str(&mut env, id);
+        ret_str(&env, core_bridge::keep_clipboard_item_offline(id))
     }
 
     #[no_mangle]

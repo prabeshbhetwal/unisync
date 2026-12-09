@@ -1,0 +1,222 @@
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::time::{sleep, timeout};
+use unisync_core::{
+    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, EngineConfig, SearchFilter,
+    UniSyncEngine,
+};
+use unisync_protocol::{PairingMode, PasteRecord, PlatformKind};
+
+const MIB: u64 = 1024 * 1024;
+const OFF: ClipboardDownloadPolicy = ClipboardDownloadPolicy {
+    mode: ClipboardDownloadMode::Off,
+    limit_bytes: 0,
+};
+const TEXT: ClipboardDownloadPolicy = ClipboardDownloadPolicy {
+    mode: ClipboardDownloadMode::TextOnly,
+    limit_bytes: 0,
+};
+
+fn up_to(limit_bytes: u64) -> ClipboardDownloadPolicy {
+    ClipboardDownloadPolicy {
+        mode: ClipboardDownloadMode::SizeLimit,
+        limit_bytes,
+    }
+}
+
+fn config(path: &Path, platform: PlatformKind) -> EngineConfig {
+    let mut config =
+        EngineConfig::default_for(path.to_path_buf(), platform.display_name().into(), platform);
+    config.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    config.enable_mdns = false;
+    config.enable_iroh = false;
+    config
+}
+
+async fn pair(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
+    let offer = host.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
+    joiner
+        .pair_with_pin(host.local_quic_addr(), &offer.pin6.unwrap())
+        .await
+        .unwrap();
+}
+
+async fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(20), async {
+        while !ready() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
+}
+
+fn has_history(engine: &UniSyncEngine, record: &PasteRecord) -> bool {
+    engine
+        .search(&SearchFilter {
+            limit: 100,
+            ..Default::default()
+        })
+        .unwrap()
+        .iter()
+        .any(|item| item.id == record.id)
+}
+
+#[tokio::test]
+async fn shared_rule_overrides_local_choice_and_reaches_an_offline_device_after_restart() {
+    let mac_dir = tempdir().unwrap();
+    let win_dir = tempdir().unwrap();
+    let phone_dir = tempdir().unwrap();
+    let mac = UniSyncEngine::start(config(mac_dir.path(), PlatformKind::MacOs))
+        .await
+        .unwrap();
+    let win = UniSyncEngine::start(config(win_dir.path(), PlatformKind::Windows))
+        .await
+        .unwrap();
+    let phone_config = config(phone_dir.path(), PlatformKind::Android);
+    let phone = UniSyncEngine::start(phone_config.clone()).await.unwrap();
+    assert_eq!(mac.clipboard_download_policy().effective, up_to(50 * MIB));
+    assert_eq!(win.clipboard_download_policy().effective, up_to(100 * MIB));
+    assert_eq!(phone.clipboard_download_policy().effective, up_to(10 * MIB));
+    pair(&mac, &win).await;
+    pair(&mac, &phone).await;
+
+    phone.set_clipboard_download_policy(OFF, false).unwrap();
+    let phone_id = phone.device_id();
+    phone.shutdown();
+    drop(phone);
+
+    let shared = up_to(100 * MIB);
+    win.set_clipboard_download_policy(shared, true).unwrap();
+    wait_for("Windows rule on Mac", || {
+        mac.clipboard_download_policy().shared == Some(shared)
+    })
+    .await;
+    let restarted_phone = UniSyncEngine::start(phone_config).await.unwrap();
+    assert_eq!(restarted_phone.device_id(), phone_id);
+    wait_for("shared policy on the restarted phone", || {
+        restarted_phone.clipboard_download_policy().uses_shared
+    })
+    .await;
+    let state = restarted_phone.clipboard_download_policy();
+    assert_eq!(state.local, OFF);
+    assert_eq!(state.effective, shared);
+
+    restarted_phone
+        .set_clipboard_download_policy(TEXT, false)
+        .unwrap();
+    assert_eq!(restarted_phone.clipboard_download_policy().effective, TEXT);
+    assert_eq!(win.clipboard_download_policy().effective, shared);
+    mac.set_clipboard_download_policy(OFF, true).unwrap();
+    wait_for("new all-device rule on both peers", || {
+        restarted_phone.clipboard_download_policy().effective == OFF
+            && win.clipboard_download_policy().effective == OFF
+    })
+    .await;
+    assert!(win.set_clipboard_download_policy(up_to(0), false).is_err());
+    restarted_phone.shutdown();
+    win.shutdown();
+    mac.shutdown();
+}
+
+#[tokio::test]
+async fn eligible_files_cache_and_large_items_keep_history_without_automatic_download() {
+    let mac_dir = tempdir().unwrap();
+    let phone_dir = tempdir().unwrap();
+    let mac = UniSyncEngine::start(config(mac_dir.path(), PlatformKind::MacOs))
+        .await
+        .unwrap();
+    let phone_config = config(phone_dir.path(), PlatformKind::Android);
+    let phone = UniSyncEngine::start(phone_config.clone()).await.unwrap();
+    pair(&mac, &phone).await;
+    phone
+        .set_clipboard_download_policy(up_to(65_536), false)
+        .unwrap();
+
+    let data = vec![0x75; 65_536];
+    let small = mac_dir.path().join("at-the-limit.bin");
+    std::fs::write(&small, &data).unwrap();
+    let small = mac
+        .capture_local_files(vec![small], &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let small_blob = small.representations[0].blob_ref.as_ref().unwrap();
+    wait_for("automatic download at exact cap", || {
+        phone.bundle_available(small_blob)
+    })
+    .await;
+    assert!(has_history(&phone, &small));
+
+    let paths: Vec<_> = [0x47, 0x48]
+        .into_iter()
+        .map(|value| {
+            let path = mac_dir.path().join(format!("group-{value}.bin"));
+            std::fs::write(&path, vec![value; 40_000]).unwrap();
+            path
+        })
+        .collect();
+    let group = mac
+        .capture_local_files(paths, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for("over-limit group in history", || {
+        has_history(&phone, &group)
+    })
+    .await;
+    assert!(!phone.can_auto_download_clipboard(&group));
+
+    let mut large_items = vec![];
+    for gib in [1, 10]
+        .into_iter()
+        .filter(|_| cfg!(unix) && std::env::var_os("UNISYNC_QA_LARGE_FILES").is_some())
+    {
+        let size = gib * 1024 * MIB;
+        let path = mac_dir.path().join(format!("video-{gib}GiB.mp4"));
+        // A sparse fixture exercises the true file size and hashing without allocating 11 GiB.
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let item = mac
+            .capture_local_files(vec![path], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.total_size_bytes, size);
+        wait_for("large metadata in receiving history", || {
+            has_history(&phone, &item)
+        })
+        .await;
+        assert!(!phone.can_auto_download_clipboard(&item));
+        large_items.push(item);
+    }
+    sleep(Duration::from_millis(2_200)).await;
+    let group_blob = group.representations[0].blob_ref.as_ref().unwrap();
+    assert!(!phone.bundle_available(group_blob));
+    phone.run_gc().unwrap();
+    for item in &large_items {
+        assert!(has_history(&phone, item));
+        assert!(!phone.bundle_available(item.representations[0].blob_ref.as_ref().unwrap()));
+    }
+
+    phone.keep_clipboard_item_offline(group.id).await.unwrap();
+    assert!(phone.clipboard_item_kept_offline(group.id));
+    phone.set_retention_policy(0, 0);
+    phone.run_gc().unwrap();
+    assert!(has_history(&phone, &group));
+    mac.shutdown();
+    phone.shutdown();
+    drop(phone);
+
+    let restarted = UniSyncEngine::start(phone_config).await.unwrap();
+    assert!(restarted.clipboard_item_kept_offline(group.id));
+    let materialized = restarted
+        .stage_file_bundle(&group, &phone_dir.path().join("paste"))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&materialized[0]).unwrap(), vec![0x47; 40_000]);
+    assert_eq!(std::fs::read(&materialized[1]).unwrap(), vec![0x48; 40_000]);
+    restarted.shutdown();
+}
