@@ -3,8 +3,10 @@ use base64::Engine;
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -13,10 +15,10 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{info, warn};
 use unisync_core::{
     apply_verified_update, check_sparkle_appcast, download_and_verify_update,
-    pinned_sparkle_public_key, ClipboardProbe, DiscoveredPeer, EngineConfig, EngineEvent,
-    PrivacyPolicyConfig, SearchFilter, TransferDirection, TransferSnapshot, TransferStatus,
-    UniSyncEngine, UpdateTarget, DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS,
-    DEFAULT_SPARKLE_FEED_URL,
+    pinned_sparkle_public_key, BlobStore, ClipboardDownloadPolicy, ClipboardDownloadPolicyState,
+    ClipboardProbe, DiscoveredPeer, EngineConfig, EngineEvent, PrivacyPolicyConfig, SearchFilter,
+    TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget,
+    DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_mcp::{load_or_create_mcp_token, spawn_http_mcp_server, McpHandler, RunningMcpHttp};
 use unisync_plugins::{PluginAction, PluginError, PluginHost, PluginInput};
@@ -282,6 +284,7 @@ struct PasteItemDto {
     image_height: Option<u32>,
     mime_type: Option<String>,
     blob_cached_locally: bool,
+    kept_offline: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -465,6 +468,7 @@ struct StatusDto {
     capture_now_available: bool,
     native_clipboard: bool,
     remote_arrivals: bool,
+    clipboard_download_policy: ClipboardDownloadPolicyState,
 }
 
 #[derive(Clone, Serialize)]
@@ -489,10 +493,11 @@ struct AppState {
     paste_lock: tokio::sync::Mutex<()>,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
+    shutting_down: AtomicBool,
     #[cfg(windows)]
     clipboard: Mutex<Option<WindowsClipboardService>>,
     #[cfg(target_os = "macos")]
-    _mac_clipboard: Mutex<Option<MacosClipboardService>>,
+    mac_clipboard: Mutex<Option<Arc<MacosClipboardService>>>,
     #[cfg(target_os = "linux")]
     linux_clipboard: Mutex<Option<Arc<LinuxClipboardService>>>,
 }
@@ -612,6 +617,7 @@ impl AppState {
             capture_now_available: true,
             native_clipboard: cfg!(any(windows, target_os = "macos", target_os = "linux")),
             remote_arrivals: prefs.remote_arrivals,
+            clipboard_download_policy: self.engine.clipboard_download_policy(),
         }
     }
 
@@ -690,6 +696,7 @@ impl AppState {
                 .find(|r| r.rep_type == rec.primary_type)
                 .map(|r| r.mime_type.clone()),
             blob_cached_locally,
+            kept_offline: self.engine.clipboard_item_kept_offline(rec.id),
         }
     }
 
@@ -713,7 +720,13 @@ impl AppState {
         }
         #[cfg(target_os = "macos")]
         {
-            if plain_text_only {
+            let svc = self.mac_clipboard.lock().expect("mac clip lock").clone();
+            if let Some(svc) = svc {
+                svc.write_record_and_wait(&rec, plain_text_only)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else if plain_text_only {
                 let plain = rec
                     .plain_text_preview()
                     .ok_or("No plain text is available")?;
@@ -979,6 +992,44 @@ fn set_appearance(
 }
 
 #[tauri::command]
+fn get_clipboard_download_policy(
+    state: State<'_, Arc<AppState>>,
+) -> ClipboardDownloadPolicyState {
+    state.engine.clipboard_download_policy()
+}
+
+#[tauri::command]
+fn set_clipboard_download_policy(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    policy: ClipboardDownloadPolicy,
+    apply_to_circle: bool,
+) -> Result<ClipboardDownloadPolicyState, String> {
+    let updated = state
+        .engine
+        .set_clipboard_download_policy(policy, apply_to_circle)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("unisync://changed", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn keep_clipboard_item_offline(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+) -> Result<PasteItemDto, String> {
+    let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
+    state
+        .engine
+        .keep_clipboard_item_offline(id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("unisync://changed", ());
+    Ok(state.record_to_dto(&state.record(&item_id)?))
+}
+
+#[tauri::command]
 fn set_remote_arrivals(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<(), String> {
     state.prefs.write().expect("prefs").remote_arrivals = enabled;
     state.persist_prefs()
@@ -1172,8 +1223,51 @@ fn get_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<PasteIte
     Ok(state.record_to_dto(&state.record(&item_id)?))
 }
 
+fn read_cached_image_bytes(
+    engine: &UniSyncEngine,
+    blob: &unisync_protocol::BlobRef,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if blob.total_size_bytes > max_bytes {
+        return Err("This image exceeds the full-size preview limit".into());
+    }
+    if let Ok(bytes) = engine.blob_store().get_bytes(&blob.blob_hash) {
+        if bytes.len() as u64 == blob.total_size_bytes {
+            return Ok(bytes);
+        }
+    }
+    let refs = engine
+        .storage()
+        .local_ref_paths(&blob.blob_hash)
+        .map_err(|e| e.to_string())?;
+    for path in refs {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok((hash, size)) = BlobStore::hash_local_file(&path) else {
+            continue;
+        };
+        if hash != blob.blob_hash || size != blob.total_size_bytes {
+            continue;
+        }
+        if let Ok(file) = std::fs::File::open(&path) {
+            let mut bytes = Vec::new();
+            if file
+                .take(blob.total_size_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() as u64 == blob.total_size_bytes
+            {
+                return Ok(bytes);
+            }
+        }
+    }
+    Err("Image is not downloaded on this device yet".into())
+}
+
 #[tauri::command]
 async fn get_image(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     item_id: String,
     cached_only: Option<bool>,
@@ -1184,28 +1278,30 @@ async fn get_image(
         .iter()
         .find(|rep| rep.rep_type == PasteType::Image)
         .ok_or("No image is available")?;
-    let blob = image
-        .blob_ref
-        .as_ref()
-        .ok_or("No image data is available")?;
     let mime = match image.mime_type.as_str() {
         mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
         | "image/tiff") => mime,
         _ => return Err("This image format cannot be previewed".into()),
     };
     let preview_only = cached_only.unwrap_or(false);
-    let limit = if preview_only { 4 } else { 32 };
-    if blob.total_size_bytes > limit * 1024 * 1024 {
+    let max_bytes = (if preview_only { 4u64 } else { 32u64 }) * 1024 * 1024;
+    let Some(blob) = image.blob_ref.as_ref() else {
+        let inline = image
+            .inline_data
+            .as_ref()
+            .ok_or("No image data is available")?;
+        if inline.len() as u64 > max_bytes {
+            return Err("This image exceeds the full-size preview limit".into());
+        }
+        return Ok(format!("data:{mime};base64,{}", B64.encode(inline)));
+    };
+    if blob.total_size_bytes > max_bytes {
         return Err("This image exceeds the full-size preview limit".into());
     }
     let bytes = if preview_only {
-        state
-            .engine
-            .blob_store()
-            .get_bytes(&blob.blob_hash)
-            .map_err(|e| e.to_string())?
+        read_cached_image_bytes(&state.engine, blob, max_bytes)?
     } else {
-        state
+        let pulled = state
             .engine
             .pull_remote_blob(
                 record.id,
@@ -1214,13 +1310,16 @@ async fn get_image(
                 Some(record.origin_device_id),
             )
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let _ = app.emit("unisync://changed", ());
+        pulled
     };
     Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
 }
 
 #[tauri::command]
 async fn file_item_action(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     item_id: String,
     action: file_actions::FileAction,
@@ -1232,9 +1331,11 @@ async fn file_item_action(
         .await
         .map_err(|e| e.to_string())?;
     let download_dir = state.effective_download_dir();
-    tokio::task::spawn_blocking(move || file_actions::apply(action, &paths, &download_dir))
+    let result = tokio::task::spawn_blocking(move || file_actions::apply(action, &paths, &download_dir))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    let _ = app.emit("unisync://changed", ());
+    Ok(result)
 }
 
 #[tauri::command]
@@ -2362,6 +2463,31 @@ fn hide_picker(app: AppHandle) {
     }
 }
 
+fn shutdown_app_services(app: &AppHandle) {
+    let Some(st) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if st.shutting_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(srv) = st.mcp_server.lock().expect("mcp").take() {
+        srv.shutdown();
+    }
+    #[cfg(windows)]
+    if let Some(svc) = st.clipboard.lock().expect("clip lock").take() {
+        svc.stop();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = st.mac_clipboard.lock().expect("mac clip lock").take();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = st.linux_clipboard.lock().expect("linux clip lock").take();
+    }
+    st.engine.shutdown();
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("unisync=info,warn")
@@ -2482,7 +2608,7 @@ pub fn run() {
                 match tauri::async_runtime::block_on(async move {
                     MacosClipboardService::start(eng_clone)
                 }) {
-                    Ok(svc) => Some(svc),
+                    Ok(svc) => Some(Arc::new(svc)),
                     Err(e) => {
                         warn!("MacosClipboardService failed to start: {e}");
                         None
@@ -2524,10 +2650,11 @@ pub fn run() {
                 paste_lock: tokio::sync::Mutex::new(()),
                 plugin_host,
                 mcp_server: Mutex::new(None),
+                shutting_down: AtomicBool::new(false),
                 #[cfg(windows)]
                 clipboard: Mutex::new(clipboard_service),
                 #[cfg(target_os = "macos")]
-                _mac_clipboard: Mutex::new(mac_clipboard_service),
+                mac_clipboard: Mutex::new(mac_clipboard_service),
                 #[cfg(target_os = "linux")]
                 linux_clipboard: Mutex::new(linux_clipboard_service),
             });
@@ -2610,6 +2737,10 @@ pub fn run() {
                             Ok(EngineEvent::FileTransferUpdated(snap)) => {
                                 let dto = FileTransferDto::from(&snap);
                                 let _ = ev_handle.emit("unisync://transfer", dto);
+                            }
+                            Ok(EngineEvent::ClipboardDownloadPolicyChanged)
+                            | Ok(EngineEvent::ClipboardDownloadAvailabilityChanged(_)) => {
+                                let _ = ev_handle.emit("unisync://changed", ());
                             }
                             Ok(_) => {
                                 let _ = ev_handle.emit("unisync://changed", ());
@@ -2699,11 +2830,7 @@ pub fn run() {
                         });
                     }
                     "quit" => {
-                        let st = app.state::<Arc<AppState>>();
-                        if let Some(srv) = st.mcp_server.lock().expect("mcp").take() {
-                            srv.shutdown();
-                        }
-                        st.engine.shutdown();
+                        shutdown_app_services(app);
                         app.exit(0);
                     }
                     _ => {}
@@ -2744,6 +2871,9 @@ pub fn run() {
             get_status,
             get_appearance,
             set_appearance,
+            get_clipboard_download_policy,
+            set_clipboard_download_policy,
+            keep_clipboard_item_offline,
             set_remote_arrivals,
             capture_now,
             history_summary,
@@ -2806,18 +2936,182 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error building UniSync desktop")
-        .run(|app, event| {
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => {
+                shutdown_app_services(app);
+            }
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
+            tauri::RunEvent::Reopen {
                 has_visible_windows,
                 ..
-            } = event
-            {
+            } => {
                 if !has_visible_windows {
                     show_standard_window(app, false, None);
                 }
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
+            _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unisync_core::ClipboardDownloadMode;
+    use unisync_protocol::BlobRef;
+
+    async fn test_engine(name: &str, platform: PlatformKind) -> (tempfile::TempDir, Arc<UniSyncEngine>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = EngineConfig::default_for(dir.path().to_path_buf(), name.into(), platform);
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        cfg.url_previews_enabled = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("start test engine");
+        (dir, engine)
+    }
+
+    #[tokio::test]
+    async fn desktop_policy_state_json_and_offline_helpers_match_core_contract() {
+        let (_dir, engine) = test_engine("Desktop-QA", PlatformKind::Windows).await;
+
+        let initial = engine.clipboard_download_policy();
+        assert_eq!(initial.effective.mode, ClipboardDownloadMode::SizeLimit);
+        assert_eq!(initial.effective.limit_bytes, 100 * 1024 * 1024);
+        assert!(!initial.uses_shared);
+        assert!(initial.shared.is_none());
+
+        let json = serde_json::to_value(&initial).expect("serialize policy state");
+        assert_eq!(json["effective"]["mode"], "size_limit");
+        assert_eq!(json["effective"]["limit_bytes"], 100 * 1024 * 1024);
+        assert_eq!(json["uses_shared"], false);
+        assert!(json["shared"].is_null());
+
+        // Invalid non-size mode with non-zero bytes is rejected.
+        assert!(engine
+            .set_clipboard_download_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::Off,
+                    limit_bytes: 1024,
+                },
+                false,
+            )
+            .is_err());
+
+        // Apply to circle sets shared rule and becomes effective.
+        let shared = engine
+            .set_clipboard_download_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::TextOnly,
+                    limit_bytes: 0,
+                },
+                true,
+            )
+            .expect("apply shared rule");
+        assert!(shared.uses_shared);
+        assert_eq!(shared.effective.mode, ClipboardDownloadMode::TextOnly);
+        assert_eq!(shared.shared, Some(shared.effective));
+
+        // Local override takes precedence over current shared rule without clearing shared.
+        let overridden = engine
+            .set_clipboard_download_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::SizeLimit,
+                    limit_bytes: 25 * 1024 * 1024,
+                },
+                false,
+            )
+            .expect("apply local override");
+        assert!(!overridden.uses_shared);
+        assert_eq!(overridden.local.limit_bytes, 25 * 1024 * 1024);
+        assert_eq!(overridden.effective.limit_bytes, 25 * 1024 * 1024);
+        assert_eq!(
+            overridden.shared.map(|p| p.mode),
+            Some(ClipboardDownloadMode::TextOnly)
+        );
+
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn read_cached_image_bytes_reads_only_local_blobs_and_refs_without_network_pull() {
+        let (_dir, engine) = test_engine("Desktop-Image-Cache-QA", PlatformKind::Windows).await;
+
+        let missing = BlobRef {
+            blob_hash: [0xAB; 32],
+            total_size_bytes: 16,
+            file_name: None,
+            file_manifest: Vec::new(),
+            thumbnail_bytes: None,
+            image_width: Some(1),
+            image_height: Some(1),
+        };
+        assert!(read_cached_image_bytes(&engine, &missing, 4 * 1024 * 1024).is_err());
+
+        let sample = b"\x89PNG\r\n\x1a\ncached-image-bytes".to_vec();
+        let hash = engine.blob_store().put_bytes(&sample).expect("put blob");
+        let cached = BlobRef {
+            blob_hash: hash,
+            total_size_bytes: sample.len() as u64,
+            file_name: None,
+            file_manifest: Vec::new(),
+            thumbnail_bytes: None,
+            image_width: Some(1),
+            image_height: Some(1),
+        };
+        assert_eq!(
+            read_cached_image_bytes(&engine, &cached, 4 * 1024 * 1024).expect("cached read"),
+            sample
+        );
+        // Oversized preview is rejected even when cached.
+        assert!(read_cached_image_bytes(&engine, &cached, 4).is_err());
+
+        // Local ref fallback works without touching the network (and Keep offline persists it).
+        let ref_dir = tempfile::tempdir().expect("ref dir");
+        let ref_path = ref_dir.path().join("local-ref.png");
+        let ref_bytes = b"\x89PNG\r\n\x1a\nlocal-ref-image-bytes".to_vec();
+        std::fs::write(&ref_path, &ref_bytes).expect("write ref file");
+        let probe = ClipboardProbe {
+            source_app_name: Some("QA".into()),
+            ..Default::default()
+        };
+        let captured = engine
+            .capture_local_image(
+                ref_bytes.clone(),
+                "image/png".into(),
+                Some(1),
+                Some(1),
+                None,
+                &probe,
+            )
+            .await
+            .expect("capture image")
+            .expect("captured image record");
+        let ref_blob = captured
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::Image)
+            .and_then(|r| r.blob_ref.clone())
+            .expect("image blob ref");
+        // Remove encrypted cache copy so read_cached_image_bytes must resolve via local ref path.
+        engine
+            .blob_store()
+            .delete_blob(&ref_blob.blob_hash)
+            .expect("delete blob cache copy");
+        engine
+            .storage()
+            .remember_components(captured.id, &[(ref_blob.blob_hash, ref_path)])
+            .expect("remember ref");
+        assert_eq!(
+            read_cached_image_bytes(&engine, &ref_blob, 4 * 1024 * 1024).expect("local ref read"),
+            ref_bytes
+        );
+        assert!(!engine.clipboard_item_kept_offline(captured.id));
+        engine
+            .keep_clipboard_item_offline(captured.id)
+            .await
+            .expect("keep offline");
+        assert!(engine.clipboard_item_kept_offline(captured.id));
+
+        engine.shutdown();
+    }
 }

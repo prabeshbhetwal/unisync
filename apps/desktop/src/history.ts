@@ -156,6 +156,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   async function copy(item: PasteItemDto, plain = false, auto = false) {
     try {
       await api.pasteItem(item.id, plain, auto && nativeClipboard);
+      if (item.primary_type === "Image" || item.primary_type === "File") refresh();
       if (!auto || !nativeClipboard) notify(plain ? "Copied plain text" : "Copied to clipboard");
     } catch (error) { notify(auto ? "Couldn’t paste clip" : "Couldn’t copy clip", String(error)); }
   }

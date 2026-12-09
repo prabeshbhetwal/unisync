@@ -41,6 +41,7 @@ pub enum NextRetryStep {
 #[derive(Debug, Clone)]
 pub struct WindowsRevisionTracker {
     committed_seq: Option<u32>,
+    last_self_write_seq: Option<u32>,
     in_flight_seq: Option<u32>,
     pending_seq: Option<u32>,
     max_retries: u32,
@@ -50,6 +51,7 @@ impl WindowsRevisionTracker {
     pub fn new(initial_seq: u32, max_retries: u32) -> Self {
         Self {
             committed_seq: Some(initial_seq),
+            last_self_write_seq: None,
             in_flight_seq: None,
             pending_seq: None,
             max_retries,
@@ -60,12 +62,20 @@ impl WindowsRevisionTracker {
         self.committed_seq
     }
 
+    pub fn last_self_write_seq(&self) -> Option<u32> {
+        self.last_self_write_seq
+    }
+
     pub fn in_flight_seq(&self) -> Option<u32> {
         self.in_flight_seq
     }
 
     pub fn pending_seq(&self) -> Option<u32> {
         self.pending_seq
+    }
+
+    pub fn has_pending_or_in_flight(&self) -> bool {
+        self.pending_seq.is_some() || self.in_flight_seq.is_some()
     }
 
     /// Returns true if `seq` has already been committed or is currently being processed.
@@ -77,6 +87,7 @@ impl WindowsRevisionTracker {
     /// never recaptures it.
     pub fn mark_self_write(&mut self, seq: u32) {
         self.committed_seq = Some(seq);
+        self.last_self_write_seq = Some(seq);
         if self.in_flight_seq == Some(seq) {
             self.in_flight_seq = None;
         }
@@ -113,6 +124,9 @@ impl WindowsRevisionTracker {
     /// under the same owner).
     pub fn complete_revision(&mut self, expected_seq: u32, final_seq: u32) {
         self.committed_seq = Some(final_seq);
+        if self.last_self_write_seq != Some(final_seq) {
+            self.last_self_write_seq = None;
+        }
         if self.in_flight_seq == Some(expected_seq) || self.in_flight_seq == Some(final_seq) {
             self.in_flight_seq = None;
         }
@@ -144,6 +158,9 @@ impl WindowsRevisionTracker {
         match outcome {
             AttemptOutcome::Completed => {
                 self.committed_seq = Some(seq);
+                if self.last_self_write_seq != Some(seq) {
+                    self.last_self_write_seq = None;
+                }
                 if self.in_flight_seq == Some(seq) {
                     self.in_flight_seq = None;
                 }
@@ -302,10 +319,17 @@ mod tests {
     #[test]
     fn self_write_suppresses_recapture_for_written_sequence() {
         let mut tracker = WindowsRevisionTracker::new(20, 3);
+        assert_eq!(tracker.last_self_write_seq(), None);
+        assert!(!tracker.has_pending_or_in_flight());
         tracker.mark_self_write(21);
         assert_eq!(tracker.committed_seq(), Some(21));
+        assert_eq!(tracker.last_self_write_seq(), Some(21));
         assert!(!tracker.begin_update(21));
         assert!(tracker.begin_update(22));
+        assert!(tracker.has_pending_or_in_flight());
+        tracker.complete_revision(22, 22);
+        assert_eq!(tracker.last_self_write_seq(), None);
+        assert!(!tracker.has_pending_or_in_flight());
     }
 
     #[test]

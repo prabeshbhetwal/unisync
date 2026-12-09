@@ -10,6 +10,7 @@
 
 pub mod cf_html;
 pub mod media;
+pub mod remote_policy;
 pub mod retry;
 #[cfg(windows)]
 pub mod clipboard;
@@ -17,6 +18,12 @@ pub mod clipboard;
 pub mod input;
 #[cfg(windows)]
 pub mod system;
+
+pub use remote_policy::{
+    evaluate_engine_remote_clipboard_policy, evaluate_remote_clipboard_policy,
+    is_attachment_record, record_attachment_bytes, ClipboardDownloadMode, ClipboardDownloadPolicy,
+    RemotePastePolicyDecision, WindowsRemoteRevisionState,
+};
 
 use thiserror::Error;
 
