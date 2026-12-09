@@ -24,7 +24,9 @@ data class PasteItem(
     val fileName: String?,
     val blobCached: Boolean,
     val mimeType: String? = null,
-    val clipboardHtml: String? = null
+    val clipboardHtml: String? = null,
+    val createdMs: Long = updatedMs,
+    val keptOffline: Boolean = false
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
 }
@@ -154,6 +156,9 @@ object UniSyncBridge {
     private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String): String
     private external fun nativeCleanupClipboardImports(): String
     private external fun nativePullBlob(itemId: String, outPath: String): String
+    private external fun nativeGetClipboardDownloadPolicy(): String
+    private external fun nativeSetClipboardDownloadPolicy(mode: String, limitBytes: Long, applyToCircle: Boolean): String
+    private external fun nativeKeepClipboardItemOffline(id: String): String
     private external fun nativeSendFiles(peerId: String, pathsJson: String, note: String): String
     private external fun nativeListTransfers(): String
     private external fun nativeAcceptTransfer(transferId: String, saveDir: String): String
@@ -307,6 +312,33 @@ object UniSyncBridge {
         val res = JSONObject(nativePullBlob(itemId, outPath))
         if (res.optBoolean("ok")) _stateVersion.update { it + 1 }
         return res
+    }
+
+    internal fun clipboardDownloadPolicy(): ClipboardDownloadPolicyState {
+        ensureLoaded()
+        return parseClipboardDownloadPolicyState(resultData(nativeGetClipboardDownloadPolicy()))
+    }
+
+    internal fun setClipboardDownloadPolicy(
+        policy: ClipboardDownloadPolicy,
+        applyToCircle: Boolean
+    ): ClipboardDownloadPolicyState {
+        ensureLoaded()
+        val data = resultData(nativeSetClipboardDownloadPolicy(policy.mode.wireValue, policy.limitBytes, applyToCircle))
+        _stateVersion.update { it + 1 }
+        return parseClipboardDownloadPolicyState(data)
+    }
+
+    internal fun keepClipboardItemOffline(id: String) {
+        ensureLoaded()
+        check(resultData(nativeKeepClipboardItemOffline(id)).getBoolean("kept_offline"))
+        _stateVersion.update { it + 1 }
+    }
+
+    private fun resultData(raw: String): JSONObject {
+        val response = JSONObject(raw)
+        check(response.optBoolean("ok")) { response.optString("error", "UniSync is unavailable") }
+        return response.getJSONObject("data")
     }
 
     // Direct Any-Size File Transfers
@@ -468,7 +500,9 @@ object UniSyncBridge {
             fileName = o.optString("file_name").takeIf { it.isNotEmpty() && it != "null" },
             blobCached = o.optBoolean("blob_cached", true),
             mimeType = o.optString("mime_type").takeIf { it.isNotEmpty() && it != "null" },
-            clipboardHtml = o.optString("clipboard_html").takeIf { it.isNotEmpty() && it != "null" }
+            clipboardHtml = o.optString("clipboard_html").takeIf { it.isNotEmpty() && it != "null" },
+            createdMs = o.optLong("created_ms", o.optLong("updated_ms")),
+            keptOffline = o.optBoolean("kept_offline")
         )
     }
 }

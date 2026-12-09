@@ -17,6 +17,7 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,7 +30,10 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.util.ReflectionHelpers
+import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.parseClipboardDownloadPolicyState
 import java.io.File
 import java.util.Base64
 
@@ -90,6 +94,20 @@ class ClipboardRoutingTest {
         assertEquals("image/png", incomingMime(null, emptyList(), "photo.png", payload.advertisedTypes))
         assertEquals("image/jpeg", desktopImageMime(byteArrayOf(-1, -40, -1, -32)))
         assertNull(desktopImageMime("photo.png".toByteArray()))
+    }
+
+    @Test
+    fun shareUsesIntentDataAndHonoursSensitivity() {
+        val uri = Uri.parse("content://fixtures/attachment")
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            setDataAndType(uri, "text/markdown")
+            putExtra(SENSITIVE_EXTRA, true)
+            putExtra(Intent.EXTRA_TEXT, "filename.md")
+        }
+        val payload = intent.sharePayload()
+        assertEquals(listOf(uri), payload.attachments)
+        assertTrue(payload.text.isEmpty())
+        assertTrue(payload.sensitive)
     }
 
     @Test
@@ -265,15 +283,60 @@ class ClipboardRoutingTest {
 
     @Test
     fun incomingFilesAndImagesLeaveUserClipboardIntact() {
-        clipboard.setPrimaryClip(ClipData.newPlainText("Other app", "Keep this"))
-        context.applyIncomingClipboard(item("File", "README.md"))
-        context.applyIncomingClipboard(item("Image", "photo.png"))
+        setLocalClipboard("Keep this", revision = 1)
+        context.applyIncomingClipboard(item("File", "README.md"), revision = 2, allowEmptyClipboard = true)
+        context.applyIncomingClipboard(item("Image", "photo.png"), revision = 2, allowEmptyClipboard = true)
         assertEquals("Keep this", clipboard.primaryClip?.getItemAt(0)?.text)
 
-        context.applyIncomingClipboard(item("Url", "https://example.test/remote"))
+        context.applyIncomingClipboard(item("Url", "https://example.test/remote"), revision = 2, allowEmptyClipboard = true)
         val clip = requireNotNull(clipboard.primaryClip)
         assertEquals("https://example.test/remote", clip.getItemAt(0).text)
         assertTrue(clip.description.shouldSkipCapture())
+    }
+
+    @Test
+    fun newerLocalClipboardWinsOverQueuedRemoteText() {
+        setLocalClipboard("Newer local copy", revision = 3)
+        context.applyIncomingClipboard(item("Text", "Remote text"), revision = 2, allowEmptyClipboard = true)
+        assertEquals("Newer local copy", clipboard.primaryClip?.getItemAt(0)?.text)
+        context.applyIncomingClipboard(item("Text", "Equal revision"), revision = 3, allowEmptyClipboard = true)
+        assertEquals("Newer local copy", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun deferredRemoteTextDoesNotReplaceAnUnknownClipboard() {
+        clipboard.clearPrimaryClip()
+        context.applyIncomingClipboard(item("Text", "Deferred"), revision = 2, allowEmptyClipboard = false)
+        assertNull(clipboard.primaryClip)
+        context.applyIncomingClipboard(item("Text", "Eligible"), revision = 3, allowEmptyClipboard = true)
+        assertEquals("Eligible", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun policyUsesEffectiveRuleEvenWhenDifferentFromLocal() {
+        val state = parseClipboardDownloadPolicyState(JSONObject(
+            """{
+                "local":{"mode":"off","limit_bytes":0},
+                "shared":{"mode":"size_limit","limit_bytes":104857600},
+                "effective":{"mode":"size_limit","limit_bytes":104857600},
+                "uses_shared":true
+            }"""
+        ))
+        assertEquals(ClipboardDownloadMode.OFF, state.local.mode)
+        assertFalse(state.local.allowsTextPaste)
+        assertEquals(104_857_600L, state.effective.limitBytes)
+        assertTrue(state.effective.allowsTextPaste)
+        assertTrue(state.usesShared)
+        assertEquals(state.shared, state.effective)
+    }
+
+    private fun setLocalClipboard(text: String, revision: Long) {
+        clipboard.setPrimaryClip(ClipData.newPlainText("Other app", text))
+        ReflectionHelpers.callInstanceMethod<Void>(
+            clipboard.primaryClipDescription,
+            "setTimestamp",
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, revision)
+        )
     }
 
     @Test

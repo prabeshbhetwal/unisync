@@ -4,6 +4,104 @@
 //! Compiled on all host targets with zero macOS SDK dependencies so unit regressions
 //! run everywhere without touching `NSPasteboard.general`.
 
+use unisync_protocol::{
+    ClipboardDownloadMode, ClipboardDownloadPolicy, HlcTimestamp, PasteRecord,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemotePastePolicyDecision {
+    ApplyToClipboard,
+    HistoryOnly { reason: &'static str },
+}
+
+impl RemotePastePolicyDecision {
+    pub fn should_apply(self) -> bool {
+        matches!(self, Self::ApplyToClipboard)
+    }
+}
+
+/// Returns `true` when `record` carries a binary media/file attachment (as opposed to ordinary
+/// text, link, rich text, or color).
+pub fn is_attachment_record(record: &PasteRecord) -> bool {
+    record.primary_type.is_media_or_file()
+        || record
+            .representations
+            .iter()
+            .any(|rep| rep.rep_type.is_media_or_file() || rep.blob_ref.is_some())
+}
+
+/// Computes the total attachment bytes for a copied clipboard record, or `None` for ordinary
+/// text/link/rich-text/color items with no binary media/file attachments.
+pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
+    if !is_attachment_record(record) {
+        return None;
+    }
+
+    let mut total = 0u64;
+    for rep in &record.representations {
+        if rep.rep_type.is_media_or_file() || rep.blob_ref.is_some() {
+            let rep_bytes = if let Some(bref) = &rep.blob_ref {
+                let manifest_sum = bref
+                    .file_manifest
+                    .iter()
+                    .filter(|entry| !entry.is_dir)
+                    .fold(0u64, |acc, entry| acc.saturating_add(entry.size_bytes));
+                bref.total_size_bytes.max(manifest_sum)
+            } else {
+                rep.inline_data
+                    .as_ref()
+                    .map(|bytes| bytes.len() as u64)
+                    .unwrap_or(0)
+                    .max(rep.size_bytes)
+            };
+            total = total.saturating_add(rep_bytes);
+        }
+    }
+
+    Some(total.max(record.total_size_bytes))
+}
+
+/// Evaluates whether `record` may be automatically downloaded and applied to `NSPasteboard`
+/// under `policy` on this receiving device.
+pub fn evaluate_remote_clipboard_policy(
+    policy: ClipboardDownloadPolicy,
+    record: &PasteRecord,
+) -> RemotePastePolicyDecision {
+    if !policy.is_valid() {
+        return RemotePastePolicyDecision::HistoryOnly {
+            reason: "policy_invalid",
+        };
+    }
+    match record_attachment_bytes(record) {
+        None => {
+            if policy.allows_text() {
+                RemotePastePolicyDecision::ApplyToClipboard
+            } else {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_off",
+                }
+            }
+        }
+        Some(attachment_bytes) => {
+            if policy.allows_attachment(attachment_bytes) {
+                RemotePastePolicyDecision::ApplyToClipboard
+            } else if policy.mode == ClipboardDownloadMode::Off {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_off",
+                }
+            } else if policy.mode == ClipboardDownloadMode::TextOnly {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_text_only_forbids_attachments",
+                }
+            } else {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_attachment_exceeds_size_limit",
+                }
+            }
+        }
+    }
+}
+
 /// Supported clipboard image formats exchanged on macOS (`NSPasteboard`) and cross-platform peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacImageFormat {
@@ -356,21 +454,37 @@ pub enum MacosRetryDisposition {
 #[derive(Debug, Clone)]
 pub struct MacosPollerState {
     committed_change_count: i64,
+    last_self_write_change_count: Option<i64>,
     pending_retry: Option<(i64, u32)>,
     max_retries: u32,
+    latest_local_hlc: Option<HlcTimestamp>,
+    last_applied_remote_hlc: Option<HlcTimestamp>,
+    last_ignored_local_change_ms: Option<u64>,
 }
 
 impl MacosPollerState {
     pub fn new(initial_change_count: i64, max_retries: u32) -> Self {
         Self {
             committed_change_count: initial_change_count,
+            last_self_write_change_count: None,
             pending_retry: None,
             max_retries,
+            latest_local_hlc: None,
+            last_applied_remote_hlc: None,
+            last_ignored_local_change_ms: None,
         }
     }
 
     pub fn committed_change_count(&self) -> i64 {
         self.committed_change_count
+    }
+
+    pub fn last_self_write_change_count(&self) -> Option<i64> {
+        self.last_self_write_change_count
+    }
+
+    pub fn has_pending_retry(&self) -> bool {
+        self.pending_retry.is_some()
     }
 
     pub fn should_poll(&self, current_change_count: i64) -> bool {
@@ -382,16 +496,118 @@ impl MacosPollerState {
         self.pending_retry = None;
     }
 
+    /// Records a local pasteboard revision that was ignored for privacy (e.g. concealed password),
+    /// clearing `last_self_write_change_count` and tracking its timestamp so stale remote pastes
+    /// cannot clobber it.
+    pub fn record_ignored_local(&mut self, change_count: i64, observed_at_ms: u64) {
+        self.committed_change_count = change_count;
+        if self.last_self_write_change_count != Some(change_count) {
+            self.last_self_write_change_count = None;
+        }
+        self.pending_retry = None;
+        if self
+            .last_ignored_local_change_ms
+            .is_none_or(|prev| observed_at_ms > prev)
+        {
+            self.last_ignored_local_change_ms = Some(observed_at_ms);
+        }
+    }
+
     pub fn record_captured(&mut self, change_count: i64) {
         self.committed_change_count = change_count;
+        if self.last_self_write_change_count != Some(change_count) {
+            self.last_self_write_change_count = None;
+        }
         self.pending_retry = None;
+    }
+
+    pub fn record_local_hlc(&mut self, hlc: HlcTimestamp) {
+        if self.latest_local_hlc.is_none_or(|prev| hlc > prev) {
+            self.latest_local_hlc = Some(hlc);
+        }
+    }
+
+    pub fn record_local_capture(&mut self, change_count: i64, hlc: HlcTimestamp) {
+        self.record_captured(change_count);
+        self.record_local_hlc(hlc);
     }
 
     /// Records the `changeCount` produced by UniSync's own pasteboard write so the poller
     /// never probes or recaptures our materialized remote/history clipboard write.
     pub fn record_self_write(&mut self, change_count: i64) {
         self.committed_change_count = change_count;
+        self.last_self_write_change_count = Some(change_count);
         self.pending_retry = None;
+    }
+
+    pub fn record_remote_applied(&mut self, change_count: i64, hlc: HlcTimestamp) {
+        self.record_self_write(change_count);
+        if self.last_applied_remote_hlc.is_none_or(|prev| hlc > prev) {
+            self.last_applied_remote_hlc = Some(hlc);
+        }
+    }
+
+    /// Pre-prepare check executed BEFORE collecting remote text or pulling remote blobs.
+    pub fn can_accept_remote_paste(
+        &self,
+        current_change_count: i64,
+        record_hlc: HlcTimestamp,
+    ) -> Result<(), &'static str> {
+        if self.pending_retry.is_some() {
+            return Err("local_pasteboard_capture_pending");
+        }
+        if current_change_count != self.committed_change_count {
+            return Err("newer_unprocessed_local_pasteboard_change");
+        }
+        if self.latest_local_hlc.is_some_and(|local| local > record_hlc) {
+            return Err("newer_local_paste_exists");
+        }
+        if self
+            .last_ignored_local_change_ms
+            .is_some_and(|ignored_ms| record_hlc.physical_ms < ignored_ms)
+        {
+            return Err("newer_ignored_local_pasteboard_change");
+        }
+        if self
+            .last_applied_remote_hlc
+            .is_some_and(|applied| applied > record_hlc)
+        {
+            return Err("newer_remote_paste_already_applied");
+        }
+        Ok(())
+    }
+
+    /// Final guard executed right BEFORE destructive `NSPasteboard.clearContents()` writes.
+    pub fn can_commit_remote_paste(
+        &self,
+        baseline_change_count: i64,
+        current_change_count: i64,
+        record_hlc: HlcTimestamp,
+    ) -> Result<(), &'static str> {
+        if self.pending_retry.is_some() {
+            return Err("local_pasteboard_capture_pending");
+        }
+        if current_change_count != baseline_change_count
+            && self.last_self_write_change_count != Some(current_change_count)
+        {
+            return Err("local_pasteboard_changed_before_write");
+        }
+        if self.latest_local_hlc.is_some_and(|local| local > record_hlc) {
+            return Err("newer_local_paste_exists");
+        }
+        if self
+            .last_ignored_local_change_ms
+            .is_some_and(|ignored_ms| record_hlc.physical_ms < ignored_ms)
+        {
+            return Err("newer_ignored_local_pasteboard_change");
+        }
+        if self
+            .last_applied_remote_hlc
+            .is_some_and(|applied| applied > record_hlc)
+        {
+            return Err("newer_remote_paste_already_applied");
+        }
+        Ok(())
     }
 
     pub fn record_transient_failure(&mut self, change_count: i64) -> MacosRetryDisposition {
@@ -784,5 +1000,121 @@ mod tests {
         assert_eq!(normalized, vec![readme.clone()]);
 
         let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn macos_remote_policy_and_poller_revision_guards_prevent_clobber_and_oversized_downloads() {
+        use unisync_protocol::{
+            BlobRef, DeviceId, FileEntry, PasteRepresentation, PasteType, PlatformKind,
+        };
+        use uuid::Uuid;
+
+        const MIB: u64 = 1024 * 1024;
+        let off = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::Off,
+            limit_bytes: 0,
+        };
+        let text_only = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::TextOnly,
+            limit_bytes: 0,
+        };
+        let mac_default = ClipboardDownloadPolicy::for_platform(PlatformKind::MacOs);
+        assert_eq!(
+            mac_default,
+            ClipboardDownloadPolicy {
+                mode: ClipboardDownloadMode::SizeLimit,
+                limit_bytes: 50 * MIB,
+            }
+        );
+
+        let dev_remote = DeviceId::from_ed25519_pub(&[2u8; 32]);
+        let dev_local = DeviceId::from_ed25519_pub(&[1u8; 32]);
+        let make_rec = |ms: u64, pt: PasteType, bytes: u64| PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev_remote,
+            created_hlc: HlcTimestamp::new(ms, 0, dev_remote),
+            updated_hlc: HlcTimestamp::new(ms, 0, dev_remote),
+            primary_type: pt,
+            content_hash: [7; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: pt,
+                mime_type: if pt == PasteType::Image {
+                    "image/png".into()
+                } else {
+                    "text/plain".into()
+                },
+                inline_data: (!pt.is_media_or_file()).then(|| b"hello".to_vec()),
+                blob_ref: pt.is_media_or_file().then(|| BlobRef {
+                    blob_hash: [7; 32],
+                    total_size_bytes: bytes,
+                    file_name: Some("item.bin".into()),
+                    image_width: None,
+                    image_height: None,
+                    thumbnail_bytes: None,
+                    file_manifest: if pt == PasteType::File {
+                        vec![FileEntry {
+                            relative_path: "item.bin".into(),
+                            size_bytes: bytes,
+                            blake3: [7; 32],
+                            is_dir: false,
+                            unix_mode: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                size_bytes: bytes,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: bytes,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+
+        let text = make_rec(3000, PasteType::Text, 5);
+        let img_50m = make_rec(3001, PasteType::Image, 50 * MIB);
+        let img_over = make_rec(3002, PasteType::Image, 50 * MIB + 1);
+        let file_small = make_rec(3003, PasteType::File, 1024);
+
+        assert!(!evaluate_remote_clipboard_policy(off, &text).should_apply());
+        assert!(evaluate_remote_clipboard_policy(text_only, &text).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(text_only, &img_50m).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(text_only, &file_small).should_apply());
+        assert!(evaluate_remote_clipboard_policy(mac_default, &img_50m).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(mac_default, &img_over).should_apply());
+
+        // Revision guard checks
+        let mut poller = MacosPollerState::new(10, 3);
+        // Unpolled changeCount jump (11 != 10) blocks before preparing remote text/blobs
+        assert!(poller
+            .can_accept_remote_paste(11, HlcTimestamp::new(3000, 0, dev_remote))
+            .is_err());
+        // Local capture at HLC 4000 blocks older remote paste (3000)
+        poller.record_local_capture(11, HlcTimestamp::new(4000, 0, dev_local));
+        assert!(poller
+            .can_accept_remote_paste(11, HlcTimestamp::new(3000, 0, dev_remote))
+            .is_err());
+        // Newer remote paste (5000) accepted at baseline 11
+        assert!(poller
+            .can_accept_remote_paste(11, HlcTimestamp::new(5000, 0, dev_remote))
+            .is_ok());
+        // Local changeCount moved to 12 mid-flight -> commit blocked before clearContents()
+        assert!(poller
+            .can_commit_remote_paste(11, 12, HlcTimestamp::new(5000, 0, dev_remote))
+            .is_err());
+        // Self-write changeCount 12 allows newer remote paste (6000)
+        poller.record_remote_applied(12, HlcTimestamp::new(5000, 0, dev_remote));
+        assert!(poller
+            .can_commit_remote_paste(11, 12, HlcTimestamp::new(6000, 0, dev_remote))
+            .is_ok());
     }
 }

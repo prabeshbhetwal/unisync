@@ -16,7 +16,7 @@ export const kinds = {
   Color: { name: "Colors", Icon: Palette, tint: "color" },
   Rich: { name: "Rich Text / HTML", Icon: Sparkles, tint: "html" },
 } satisfies Record<ClipKind, { name: string; Icon: typeof Type; tint: string }>;
-const hasThoroughOcr = /Mac/i.test(navigator.platform);
+const hasThoroughOcr = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform ?? "");
 
 export function kindOf(item: PasteItemDto): ClipKind {
   if (item.primary_type === "Html" || item.primary_type === "Rtf") return "Rich";
@@ -143,11 +143,19 @@ function RichPreview({ item }: { item: PasteItemDto }) {
   return Array.from(template.content.childNodes).map((child, index) => <Fragment key={index}>{render(child, index)}</Fragment>);
 }
 
-function FileBadge({ cached }: { cached: boolean }) {
-  return <span className={"pill " + (cached ? "cached" : "lazy")}
-    title={cached ? "The file is available on this device, including offline." : "UniSync will retrieve the file from a connected Circle device when you open, copy or download it."}>
-    {cached ? <HardDrive size={12} /> : <CloudDownload size={12} />}
-    {cached ? "Available offline" : "Available on demand"}
+function AvailabilityBadge({ cached, keptOffline, kind }: { cached: boolean; keptOffline: boolean; kind: "Image" | "File" }) {
+  const noun = kind === "Image" ? "image" : "file";
+  const label = keptOffline ? "Kept offline" : cached ? "Available offline" : "Available on demand";
+  const title = keptOffline
+    ? `Kept offline on this device. UniSync retains this ${noun} locally for offline access.`
+    : cached
+      ? `This ${noun} is cached on this device and available offline.`
+      : kind === "Image"
+        ? "UniSync will retrieve this image from a connected Circle device when you view, copy, or keep it offline."
+        : "UniSync will retrieve this file from a connected Circle device when you open, copy, download, or keep it offline.";
+  return <span className={"pill " + (keptOffline || cached ? "cached" : "lazy")} title={title}>
+    {keptOffline || cached ? <HardDrive size={12} /> : <CloudDownload size={12} />}
+    {label}
   </span>;
 }
 
@@ -329,7 +337,8 @@ export function ClipCard({ item, selfId, active, sequence, fresh, now, onSelect,
       <div className="pills">
         {kind === "Text" && <span className="caption muted">{textStats(item.preview_text)}</span>}
         {kind === "Rich" && <><span className="pill accent-pill">Rich</span><span className="pill">{item.primary_type.toUpperCase()}</span></>}
-        {kind === "File" && <><FileBadge cached={item.blob_cached_locally} />
+        {kind === "Image" && <AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="Image" />}
+        {kind === "File" && <><AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="File" />
           {fileName(item).includes(".") && <span className="pill">{fileName(item).split(".").at(-1)?.slice(0, 8)}</span>}</>}
         {kind === "Color" && <span className="pill">HEX / RGB / HSL</span>}
         {item.tags.slice(0, 3).map(tag => <span className="pill tag" key={tag}>{tag}</span>)}
@@ -364,6 +373,9 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
   const [viewer, setViewer] = useState(false);
   const [wrap, setWrap] = useState(false);
   const [fetching, setFetching] = useState(false);
+  const [imageError, setImageError] = useState("");
+  const [keepingOffline, setKeepingOffline] = useState(false);
+  const [offlineError, setOfflineError] = useState("");
   const [fileAction, setFileAction] = useState<"open" | "download" | null>(null);
   const [fileError, setFileError] = useState("");
   const [downloaded, setDownloaded] = useState<string | null>(null);
@@ -434,13 +446,34 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
 
   async function showImage() {
     setFetching(true);
+    setImageError("");
     try {
-      if (!image) setImage(await api.getImage(item.id));
+      if (!image) {
+        const loaded = await api.getImage(item.id);
+        setImage(loaded);
+        actions.refresh();
+      }
       setViewer(true);
     } catch (error) {
+      setImageError("Couldn’t load full-size image. " + String(error));
       actions.notify("Couldn’t load full-size image", String(error));
     } finally {
       setFetching(false);
+    }
+  }
+
+  async function keepOffline() {
+    if (keepingOffline || item.kept_offline) return;
+    setKeepingOffline(true);
+    setOfflineError("");
+    try {
+      await api.keepClipboardItemOffline(item.id);
+      actions.refresh();
+      actions.notify("Kept offline on this device");
+    } catch (error) {
+      setOfflineError("Couldn’t keep this item offline. " + String(error));
+    } finally {
+      setKeepingOffline(false);
     }
   }
 
@@ -503,16 +536,31 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
             {image || item.thumbnail_data_url ? <img src={image ?? item.thumbnail_data_url ?? undefined} alt="Clipboard image" />
               : <Image size={36} className="muted" aria-label="Preview unavailable" />}
           </div>
-          <small>{imageDetails(item)}</small>
+          <div className="row wrap-row">
+            <AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="Image" />
+            <small>{imageDetails(item)}</small>
+          </div>
+          <small>{item.kept_offline
+            ? "Kept offline on this device for full-resolution viewing and copying."
+            : item.blob_cached_locally
+              ? "Cached locally on this device. Choose Keep offline to retain it persistently."
+              : "Full-size image stays on demand until you view, copy, or keep it offline."}</small>
           <div className="row wrap-row">
             <button className="button secondary" disabled={fetching} onClick={() => void showImage()}>
               <ZoomIn size={15} />{fetching ? "Loading image…" : "View image"}
             </button>
+            {!item.kept_offline && <button className="button secondary" disabled={keepingOffline} onClick={() => void keepOffline()}>
+              <HardDrive size={15} />{keepingOffline ? "Keeping offline…" : "Keep offline"}
+            </button>}
             {!item.ocr_text && ocr === null && <button className="button secondary" disabled={extracting} onClick={() => void readOcr()}>
               <ScanText size={15} />{extracting ? "Extracting…" : ocrError ? "Try again" : "Extract text"}
             </button>}
           </div>
+          {fetching && <small role="status">{item.blob_cached_locally ? "Opening full-size image…" : "Retrieving full-size image from a connected Circle device…"}</small>}
+          {keepingOffline && <small role="status">Downloading and keeping image offline on this device…</small>}
           {extracting && <small role="status">{thoroughScan ? "Reading with automatic language detection…" : item.blob_cached_locally ? "Reading text on this device…" : "Retrieving the image and reading text…"}</small>}
+          {imageError && <small role="alert">{imageError}</small>}
+          {offlineError && <small role="alert">{offlineError}</small>}
           {ocrError && <small role="alert">Couldn’t extract text. {ocrError}</small>}
           {(ocr !== null || item.ocr_text) && <div className="stack"><div className="detail-text">{(ocr ?? item.ocr_text) || "No text found in this image."}</div>
             <div className="row wrap-row">
@@ -522,10 +570,15 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
           {viewer && image && <ImageViewer image={image} onClose={() => setViewer(false)} />}
         </div>}
         {kind === "File" && <div className="stack">
-          <div className="row wrap-row"><FileBadge cached={item.blob_cached_locally} /><small>{formatSize(item.total_size_bytes)}</small></div>
-          <small>{item.blob_cached_locally
-            ? "You can open or save this file while offline."
-            : "Opening or downloading retrieves the file from a connected Circle device."}</small>
+          <div className="row wrap-row">
+            <AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="File" />
+            <small>{formatSize(item.total_size_bytes)}</small>
+          </div>
+          <small>{item.kept_offline
+            ? "Kept offline on this device so you can open, copy, or save it anytime."
+            : item.blob_cached_locally
+              ? "Cached locally. Choose Keep offline to retain this file persistently."
+              : "Opening, downloading, copying, or keeping offline retrieves this file from a connected Circle device."}</small>
           <div className="row wrap-row">
             <button className="button secondary" disabled={fileAction !== null} onClick={() => void useFile("open")}>
               <FolderOpen size={15} />Open
@@ -533,9 +586,16 @@ export function Inspector({ item, actions, origin, onClose, startAction, nativeC
             <button className="button secondary" disabled={fileAction !== null} onClick={() => void useFile("download")}>
               <ArrowDownToLine size={15} />Download
             </button>
+            {!item.kept_offline && <button className="button secondary" disabled={keepingOffline} onClick={() => void keepOffline()}>
+              <HardDrive size={15} />{keepingOffline ? "Keeping offline…" : "Keep offline"}
+            </button>}
           </div>
-          {fileAction && <small role="status">{fileAction === "open" ? "Opening…" : "Saving to your download folder…"}</small>}
+          {fileAction && <small role="status">{fileAction === "open"
+            ? (item.blob_cached_locally ? "Opening…" : "Retrieving and opening…")
+            : (item.blob_cached_locally ? "Saving to your download folder…" : "Downloading and saving to your download folder…")}</small>}
+          {keepingOffline && <small role="status">Downloading and keeping file offline on this device…</small>}
           {fileError && <small role="alert">{fileError}</small>}
+          {offlineError && <small role="alert">{offlineError}</small>}
           {downloaded && <div className="row wrap-row" role="status"><small>Saved to your download folder.</small>
             <button className="button ghost" onClick={() => void api.revealPath(downloaded).catch(error => actions.notify("Couldn’t show the file", String(error)))}>
               Show in folder

@@ -49,6 +49,9 @@ import { Brand } from "./brand";
 import { copyValue, formatSize, presenceDetail, timeAgo, Transport } from "./clips";
 import type {
   Appearance,
+  ClipboardDownloadMode,
+  ClipboardDownloadPolicy,
+  ClipboardDownloadPolicyState,
   DiscoveredPeerDto,
   FileTransferDto,
   NearbyPairingPrompt,
@@ -66,6 +69,85 @@ type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
 
 export const PIN_ROTATION_DEFAULT_SECS = 30;
 export const QR_OFFER_DEFAULT_SECS = 180;
+export const MIB_BYTES = 1024 * 1024;
+export const CLIPBOARD_POLICY_PRESETS_MIB = [5, 10, 25, 50, 100, 250] as const;
+
+export function defaultLimitMibForPlatform(platform: string): number {
+  const normalized = platform.trim().toLowerCase();
+  if (normalized.includes("win")) return 100;
+  if (normalized.includes("mac")) return 50;
+  if (normalized.includes("linux")) return 25;
+  if (normalized.includes("android")) return 10;
+  if (normalized.includes("ios")) return 5;
+  return 50;
+}
+
+export function formatPolicyLimit(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const gib = 1024 * 1024 * 1024;
+  if (bytes >= gib && bytes % gib === 0) return `${bytes / gib} GiB`;
+  if (bytes >= MIB_BYTES) {
+    const mib = bytes / MIB_BYTES;
+    return Number.isInteger(mib) ? `${mib} MiB` : `${Number(mib.toFixed(1))} MiB`;
+  }
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export function describeClipboardPolicy(policy: ClipboardDownloadPolicy): string {
+  switch (policy.mode) {
+    case "off":
+      return "Off (history only)";
+    case "text_only":
+      return "Text and links only";
+    case "size_limit":
+      return `Text + attachments up to ${formatPolicyLimit(policy.limit_bytes)}`;
+  }
+}
+
+export function limitBytesToMibInput(bytes: number, platform: string): string {
+  if (Number.isFinite(bytes) && bytes > 0) {
+    const mib = bytes / MIB_BYTES;
+    return Number.isInteger(mib) ? String(mib) : String(Number(mib.toFixed(2)));
+  }
+  return String(defaultLimitMibForPlatform(platform));
+}
+
+export function parseLimitMibInput(raw: string): { bytes: number; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { bytes: 0, error: "Enter an attachment size limit in MiB." };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return { bytes: 0, error: "Enter a size limit greater than 0 MiB." };
+  }
+  if (parsed > 1_048_576) {
+    return { bytes: 0, error: "Size limit is too large. Enter 1,048,576 MiB (1 TiB) or less." };
+  }
+  const bytes = Math.round(parsed * MIB_BYTES);
+  if (bytes < 1) {
+    return { bytes: 0, error: "Enter a size limit greater than 0 MiB." };
+  }
+  return { bytes, error: null };
+}
+
+export function buildClipboardPolicy(
+  mode: ClipboardDownloadMode,
+  limitMibRaw: string,
+): { policy: ClipboardDownloadPolicy | null; error: string | null } {
+  if (mode === "off" || mode === "text_only") {
+    return { policy: { mode, limit_bytes: 0 }, error: null };
+  }
+  const parsed = parseLimitMibInput(limitMibRaw);
+  if (parsed.error) return { policy: null, error: parsed.error };
+  return { policy: { mode: "size_limit", limit_bytes: parsed.bytes }, error: null };
+}
+
+export function clipboardPoliciesEqual(
+  a: ClipboardDownloadPolicy,
+  b: ClipboardDownloadPolicy,
+): boolean {
+  return a.mode === b.mode && a.limit_bytes === b.limit_bytes;
+}
 
 const TRANSPORT_ORDER = ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null] as const;
 
@@ -1803,6 +1885,7 @@ export function SendFilesPage({
 
 const settingsAnchors = [
   ["settings-appearance", "Appearance"],
+  ["settings-clipboard", "Clipboard Rules"],
   ["settings-sync", "Device & Sync"],
   ["settings-privacy", "Privacy"],
   ["settings-updates", "Updates"],
@@ -1851,12 +1934,75 @@ export function Settings({
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
   const [busy, setBusy] = useState(false);
 
+  const policyState: ClipboardDownloadPolicyState = status.clipboard_download_policy ?? {
+    local: {
+      mode: "size_limit",
+      limit_bytes: defaultLimitMibForPlatform(status.platform) * MIB_BYTES,
+    },
+    shared: null,
+    effective: {
+      mode: "size_limit",
+      limit_bytes: defaultLimitMibForPlatform(status.platform) * MIB_BYTES,
+    },
+    uses_shared: false,
+  };
+  const [draftPolicyMode, setDraftPolicyMode] = useState<ClipboardDownloadMode>(
+    policyState.effective.mode,
+  );
+  const [draftPolicyLimitMib, setDraftPolicyLimitMib] = useState<string>(() =>
+    limitBytesToMibInput(
+      policyState.effective.mode === "size_limit"
+        ? policyState.effective.limit_bytes
+        : policyState.local.limit_bytes,
+      status.platform,
+    ),
+  );
+  const [policySavingTarget, setPolicySavingTarget] = useState<"local" | "circle" | null>(null);
+  const [policyError, setPolicyError] = useState("");
+
+  const effectivePolicyKey = `${policyState.effective.mode}:${policyState.effective.limit_bytes}:${policyState.uses_shared ? "1" : "0"}`;
+  useEffect(() => {
+    setDraftPolicyMode(policyState.effective.mode);
+    if (policyState.effective.mode === "size_limit") {
+      setDraftPolicyLimitMib(limitBytesToMibInput(policyState.effective.limit_bytes, status.platform));
+    }
+    setPolicyError("");
+  }, [effectivePolicyKey, status.platform]);
+
   useEffect(() => { setDeviceName(status.device_name); }, [status.device_name]);
   useEffect(() => { setHotkeyVal(status.hotkey); }, [status.hotkey]);
   useEffect(() => { setFeedUrl(status.sparkle_feed_url); }, [status.sparkle_feed_url]);
   useEffect(() => {
     void api.listPlugins().then(setPlugins, () => {});
   }, [status.device_id]);
+
+  async function saveClipboardPolicy(applyToCircle: boolean) {
+    const built = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib);
+    if (!built.policy) {
+      setPolicyError(built.error ?? "Invalid clipboard download policy.");
+      return;
+    }
+    setPolicyError("");
+    setPolicySavingTarget(applyToCircle ? "circle" : "local");
+    try {
+      await run(
+        () => api.setClipboardDownloadPolicy(built.policy!, applyToCircle),
+        applyToCircle
+          ? "Clipboard rule applied to all paired devices"
+          : "Clipboard rule updated on this device",
+      );
+    } catch (error) {
+      setPolicyError(String(error));
+    } finally {
+      setPolicySavingTarget(null);
+    }
+  }
+
+  const draftBuilt = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib);
+  const selectedPresetMib =
+    draftPolicyMode === "size_limit" && draftBuilt.policy
+      ? draftBuilt.policy.limit_bytes / MIB_BYTES
+      : null;
 
   async function backup(importing: boolean) {
     setBusy(true);
@@ -1907,6 +2053,153 @@ export function Settings({
         <div className="ws-settings-col">
           <Section id="settings-appearance" title="Appearance">
             <AppearanceControls value={appearance} change={changeAppearance} />
+          </Section>
+
+          <Section
+            id="settings-clipboard"
+            title="Automatic paste & downloads"
+            icon={<Settings2 size={17} />}
+            headerRight={
+              <span className={policyState.uses_shared ? "pill accent-pill" : "pill"}>
+                {policyState.uses_shared ? "Shared rule" : "This device"}
+              </span>
+            }
+          >
+            <div className="ws-policy-summary">
+              <div className="setting-row">
+                <strong>Effective on this device</strong>
+                <span className="pill">{describeClipboardPolicy(policyState.effective)}</span>
+              </div>
+              <small>
+                {policyState.uses_shared
+                  ? "Following your Circle’s shared rule. Saving locally overrides it on this device until a newer shared rule is applied."
+                  : policyState.shared
+                    ? `Using this device’s rule (${describeClipboardPolicy(policyState.local)}), overriding the shared Circle rule (${describeClipboardPolicy(policyState.shared)}) until a newer shared rule is applied.`
+                    : `Using this device’s rule. Default for ${status.platform}: ${defaultLimitMibForPlatform(status.platform)} MiB.`}
+              </small>
+            </div>
+
+            <div className="ws-policy-options" role="radiogroup" aria-label="Incoming clipboard rule">
+              {(
+                [
+                  {
+                    mode: "off",
+                    title: "Off (history only)",
+                    detail:
+                      "Keep incoming clips in UniSync history without changing this device’s clipboard or auto-downloading attachments.",
+                  },
+                  {
+                    mode: "text_only",
+                    title: "Text and links only",
+                    detail:
+                      "Automatically paste ordinary text and links when no newer local copy exists. Images and files stay on demand.",
+                  },
+                  {
+                    mode: "size_limit",
+                    title: "Text + attachments up to limit",
+                    detail:
+                      "Automatically paste incoming text and eligible images/files whose per-item total attachment size fits the cap below.",
+                  },
+                ] as const
+              ).map(option => {
+                const selected = draftPolicyMode === option.mode;
+                return (
+                  <label
+                    key={option.mode}
+                    className={"ws-policy-option" + (selected ? " is-selected" : "")}
+                  >
+                    <input
+                      type="radio"
+                      name="clipboard-download-mode"
+                      value={option.mode}
+                      checked={selected}
+                      onChange={() => {
+                        setDraftPolicyMode(option.mode);
+                        setPolicyError("");
+                      }}
+                    />
+                    <span className="ws-policy-option-copy">
+                      <strong>{option.title}</strong>
+                      <small>{option.detail}</small>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+
+            {draftPolicyMode === "size_limit" && (
+              <div className="ws-policy-limit stack">
+                <div className="ws-policy-presets" role="group" aria-label="Attachment size presets">
+                  {CLIPBOARD_POLICY_PRESETS_MIB.map(mib => (
+                    <button
+                      key={mib}
+                      type="button"
+                      className="filter"
+                      aria-pressed={selectedPresetMib === mib}
+                      onClick={() => {
+                        setDraftPolicyLimitMib(String(mib));
+                        setPolicyError("");
+                      }}
+                    >
+                      {mib} MiB
+                    </button>
+                  ))}
+                </div>
+                <label>
+                  Per-item attachment limit (MiB)
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min={0.1}
+                    max={1048576}
+                    step="any"
+                    value={draftPolicyLimitMib}
+                    onChange={event => {
+                      setDraftPolicyLimitMib(event.target.value);
+                      setPolicyError("");
+                    }}
+                  />
+                </label>
+                <small>
+                  Checked on this receiving device against each copied item’s total attachment bytes. Larger items remain available on demand.
+                </small>
+              </div>
+            )}
+
+            <div className="ws-policy-actions">
+              <button
+                type="button"
+                className="button secondary"
+                disabled={policySavingTarget !== null}
+                onClick={() => void saveClipboardPolicy(false)}
+              >
+                {policySavingTarget === "local" ? "Saving for this device…" : "Use on this device"}
+              </button>
+              <button
+                type="button"
+                className="button primary"
+                disabled={policySavingTarget !== null}
+                onClick={() => void saveClipboardPolicy(true)}
+              >
+                {policySavingTarget === "circle"
+                  ? "Applying to paired devices…"
+                  : "Apply to all paired devices"}
+              </button>
+            </div>
+            {policySavingTarget && (
+              <small role="status">
+                {policySavingTarget === "circle"
+                  ? "Signing and sharing this clipboard rule across paired devices…"
+                  : "Updating this device’s clipboard rule…"}
+              </small>
+            )}
+            {policyError && <small role="alert">{policyError}</small>}
+            <small>
+              “Use on this device” overrides only this machine. “Apply to all paired devices” propagates the chosen rule to every paired device, including devices previously set locally.
+            </small>
+            <small>
+              Background clipboard history continues while the window is minimized or closed to the tray; choose Quit UniSync in the tray to stop. Automatic paste never overwrites a newer local copy, and manual copy, open, download, and Keep offline actions always remain available.
+            </small>
           </Section>
 
           <Section id="settings-sync" title="Device & Sync">

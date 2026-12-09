@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -23,6 +24,7 @@ import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefsState
 
 internal enum class FileAction { OPEN, SAVE, SHARE, COPY }
+enum class AttachmentRequest { DOWNLOAD, KEEP_OFFLINE }
 
 /** UI-facing clip operations; every engine call runs off the main thread. */
 class ClipActions internal constructor(
@@ -33,6 +35,8 @@ class ClipActions internal constructor(
     private val hasWindowFocus: () -> Boolean,
     private val chooseFile: (List<LocalAttachment>, FileAction) -> Unit
 ) {
+    private val attachmentRequests = mutableStateMapOf<String, AttachmentRequest>()
+
     fun message(text: String) {
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
@@ -93,7 +97,34 @@ class ClipActions internal constructor(
         }
     }
 
-    fun pullBlob(item: PasteItem) = withAttachments(item) { message("Files available on this device") }
+    fun attachmentRequest(item: PasteItem): AttachmentRequest? = attachmentRequests[item.id]
+
+    fun requestAttachment(item: PasteItem, request: AttachmentRequest) {
+        if (!item.isAttachment || item.id in attachmentRequests) return
+        attachmentRequests[item.id] = request
+        scope.launch {
+            try {
+                when (request) {
+                    AttachmentRequest.DOWNLOAD -> {
+                        ClipboardFiles.get(context, item)
+                        message("Download complete")
+                    }
+                    AttachmentRequest.KEEP_OFFLINE -> {
+                        withContext(Dispatchers.IO) { UniSyncBridge.keepClipboardItemOffline(item.id) }
+                        message("Kept offline on this device")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                message("Couldn't get this attachment. Check that a device with a copy is online.")
+            } catch (_: UnsatisfiedLinkError) {
+                message("Keep offline is unavailable in this build.")
+            } finally {
+                attachmentRequests.remove(item.id)
+            }
+        }
+    }
 
     fun open(item: PasteItem) = withAttachments(item) { performFileAction(it, FileAction.OPEN) }
 

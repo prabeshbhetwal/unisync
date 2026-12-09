@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "UniSync — Private clipboard",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Capture, search, and pin encrypted clipboard history in your browser or hand capture to UniSync Desktop, with Sparkle Appcast update checks.",
   "permissions": [
     "clipboardRead",

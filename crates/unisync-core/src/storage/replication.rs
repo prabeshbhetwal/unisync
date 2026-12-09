@@ -441,6 +441,13 @@ impl Storage {
         if changed {
             save_state(&tx, &state)?;
             write_paste_row(&tx, &rec, &[])?;
+            if !rec.is_deleted && matches!(rec.primary_type, PasteType::File | PasteType::Image) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO clipboard_downloads (item_id, next_attempt_ms)
+                     SELECT id, ?2 FROM paste_items WHERE id = ?1 AND local_only_deleted = 0",
+                    params![item, crate::clock::now_unix_ms() as i64],
+                )?;
+            }
             if rec.is_deleted {
                 live::clear_live_offers(&tx, rec.id)?;
             }
@@ -510,6 +517,17 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("db lock");
         record_ack(&conn, peer, item, digest)
+    }
+
+    pub(crate) fn clipboard_delivery_acks(&self, circle: CircleId, item: Uuid) -> Result<Vec<DeviceId>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT a.peer_id FROM replica_ack a JOIN replica_state s ON s.item_id = a.item_id
+             WHERE a.item_id = ?1 AND s.circle_id = ?2 AND a.digest = s.digest ORDER BY a.peer_id",
+        )?;
+        let rows = stmt.query_map(params![item.to_string(), circle.to_hex()], |row| row.get::<_, String>(0))?;
+        let peers = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(peers.iter().filter_map(|peer| DeviceId::from_hex(peer).ok()).collect())
     }
 
     pub(crate) fn pending_mailbox_replicas(

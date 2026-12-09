@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import org.unisync.android.ui.state.AttachmentRequest
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -224,7 +225,8 @@ fun ClipDetailSheet(
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
     onSaveEdit: (String) -> Unit,
-    onPullBlob: () -> Unit,
+    attachmentRequest: AttachmentRequest?,
+    onRequestAttachment: (AttachmentRequest) -> Unit,
     onCopyValue: (String) -> Unit
 ) {
     val c = UniSyncTheme.colors
@@ -368,13 +370,34 @@ fun ClipDetailSheet(
                         }
                     }
                 }
-                if (item.isAttachment && !item.blobCached) {
-                    Text(
-                        "Download fetches the original from your Circle when a device with a copy is online.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.text.secondary
-                    )
-                    TextButton(onClick = onPullBlob) { Text("Download now") }
+                if (item.isAttachment) {
+                    when {
+                        attachmentRequest != null -> Text(
+                            "Waiting for the original from your Circle…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.text.secondary
+                        )
+                        item.keptOffline -> UniSyncPill("Kept offline", style = PillStyle.SUCCESS)
+                        else -> Text(
+                            "Keep offline saves a copy on this device for later.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.text.secondary
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!item.blobCached) {
+                            TextButton(
+                                enabled = attachmentRequest == null,
+                                onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
+                            ) { Text("Download now") }
+                        }
+                        if (!item.keptOffline) {
+                            TextButton(
+                                enabled = attachmentRequest == null,
+                                onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) }
+                            ) { Text("Keep offline") }
+                        }
+                    }
                 }
                 TextButton(
                     onClick = onDelete,

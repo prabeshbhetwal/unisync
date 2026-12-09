@@ -3,16 +3,25 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { ClipCard, Inspector, type ClipActions } from "../src/clips";
 import {
   bestLocalAddress,
+  buildClipboardPolicy,
   CircleHub,
+  clipboardPoliciesEqual,
   computePinRotationDelayMs,
+  defaultLimitMibForPlatform,
+  describeClipboardPolicy,
   deviceInitials,
   extractDroppedPaths,
   formatCountdown,
+  formatPolicyLimit,
   hasFileDragPayload,
+  limitBytesToMibInput,
+  MIB_BYTES,
   middleTruncatePath,
   PairingRequest,
+  parseLimitMibInput,
   peerPresenceSummary,
   PIN_ROTATION_DEFAULT_SECS,
   QR_OFFER_DEFAULT_SECS,
@@ -26,6 +35,7 @@ import type {
   Appearance,
   DiscoveredPeerDto,
   FileTransferDto,
+  PasteItemDto,
   PeerDto,
   StatusDto,
 } from "../src/types";
@@ -123,9 +133,56 @@ function makeStatus(overrides: Partial<StatusDto> = {}): StatusDto {
     capture_now_available: true,
     native_clipboard: true,
     remote_arrivals: true,
+    clipboard_download_policy: {
+      local: { mode: "size_limit", limit_bytes: 50 * MIB_BYTES },
+      shared: null,
+      effective: { mode: "size_limit", limit_bytes: 50 * MIB_BYTES },
+      uses_shared: false,
+    },
     ...overrides,
   };
 }
+
+function makeClip(overrides: Partial<PasteItemDto> = {}): PasteItemDto {
+  return {
+    id: "clip-synthetic-1",
+    origin_device_id: "dev-lan",
+    origin_device_name: "Lab Workstation",
+    created_ms: Date.now() - 60_000,
+    updated_ms: Date.now() - 60_000,
+    primary_type: "File",
+    preview_text: "archive.zip",
+    html_content: null,
+    rich_source: null,
+    source_app_id: null,
+    source_app_name: "Explorer",
+    is_code_snippet: false,
+    code_language: null,
+    color_info: null,
+    is_pinned: false,
+    tags: [],
+    ocr_text: null,
+    url_title: null,
+    total_size_bytes: 150 * MIB_BYTES,
+    file_name: "archive.zip",
+    file_entries: [{ relative_path: "archive.zip", size_bytes: 150 * MIB_BYTES, is_dir: false }],
+    thumbnail_data_url: null,
+    image_width: null,
+    image_height: null,
+    mime_type: "application/zip",
+    blob_cached_locally: false,
+    kept_offline: false,
+    ...overrides,
+  };
+}
+
+const noopClipActions: ClipActions = {
+  copy: () => {},
+  pin: () => {},
+  remove: () => {},
+  notify: () => {},
+  refresh: () => {},
+};
 
 const noopRun = async () => true;
 const noopNotify = () => {};
@@ -318,6 +375,47 @@ describe("workspace pure helpers", () => {
       }),
     ).toBe("192.168.10.99:51820");
   });
+
+  test("clipboard download policy helpers match core defaults, formatting, and validation", () => {
+    expect(defaultLimitMibForPlatform("Windows")).toBe(100);
+    expect(defaultLimitMibForPlatform("macOS")).toBe(50);
+    expect(defaultLimitMibForPlatform("Linux")).toBe(25);
+    expect(defaultLimitMibForPlatform("Android")).toBe(10);
+    expect(defaultLimitMibForPlatform("iOS")).toBe(5);
+
+    expect(formatPolicyLimit(100 * MIB_BYTES)).toBe("100 MiB");
+    expect(formatPolicyLimit(1024 * MIB_BYTES)).toBe("1 GiB");
+    expect(describeClipboardPolicy({ mode: "off", limit_bytes: 0 })).toBe("Off (history only)");
+    expect(describeClipboardPolicy({ mode: "text_only", limit_bytes: 0 })).toBe("Text and links only");
+    expect(describeClipboardPolicy({ mode: "size_limit", limit_bytes: 25 * MIB_BYTES })).toBe(
+      "Text + attachments up to 25 MiB",
+    );
+
+    expect(limitBytesToMibInput(50 * MIB_BYTES, "Windows")).toBe("50");
+    expect(limitBytesToMibInput(0, "Windows")).toBe("100");
+
+    expect(buildClipboardPolicy("off", "999")).toEqual({
+      policy: { mode: "off", limit_bytes: 0 },
+      error: null,
+    });
+    expect(buildClipboardPolicy("text_only", "100")).toEqual({
+      policy: { mode: "text_only", limit_bytes: 0 },
+      error: null,
+    });
+    expect(buildClipboardPolicy("size_limit", "25")).toEqual({
+      policy: { mode: "size_limit", limit_bytes: 25 * MIB_BYTES },
+      error: null,
+    });
+    expect(buildClipboardPolicy("size_limit", "0").policy).toBeNull();
+    expect(parseLimitMibInput("-5").error).toBeTruthy();
+    expect(parseLimitMibInput("abc").error).toBeTruthy();
+    expect(
+      clipboardPoliciesEqual(
+        { mode: "size_limit", limit_bytes: 10 * MIB_BYTES },
+        { mode: "size_limit", limit_bytes: 10 * MIB_BYTES },
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("workspace SSR regressions", () => {
@@ -429,12 +527,152 @@ describe("workspace SSR regressions", () => {
     expect(html).toContain("ws-settings-page");
     expect(html).toContain("ws-settings-columns");
     expect(html).toContain("Appearance");
+    expect(html).toContain("Automatic paste &amp; downloads");
+    expect(html).toContain("Use on this device");
+    expect(html).toContain("Apply to all paired devices");
+    expect(html).toContain("Off (history only)");
+    expect(html).toContain("Text and links only");
+    expect(html).toContain("Text + attachments up to limit");
     expect(html).toContain("Device &amp; Sync");
     expect(html).toContain("Privacy &amp; ignored apps");
     expect(html).toContain("Software Updates (Sparkle)");
     expect(html).toContain("Keyboard shortcuts");
     expect(html).toContain("AI / MCP Server &amp; Plugins");
     expect(html).toContain("Data, retention &amp; backup");
+  });
+
+  test("Settings shows shared rule badge vs local override of shared rule clearly", () => {
+    const sharedHtml = renderToStaticMarkup(
+      React.createElement(Settings, {
+        status: makeStatus({
+          platform: "Windows",
+          clipboard_download_policy: {
+            local: { mode: "size_limit", limit_bytes: 100 * MIB_BYTES },
+            shared: { mode: "text_only", limit_bytes: 0 },
+            effective: { mode: "text_only", limit_bytes: 0 },
+            uses_shared: true,
+          },
+        }),
+        appearance: defaultAppearance,
+        changeAppearance: () => {},
+        updateInfo: null,
+        updateProgress: null,
+        checkingUpdate: false,
+        installingUpdate: false,
+        onCheckUpdates: async () => {},
+        onInstallUpdate: async () => {},
+        run: noopRun,
+        notify: noopNotify,
+        removeUnpinned: () => {},
+      }),
+    );
+    expect(sharedHtml).toContain("Shared rule");
+    expect(sharedHtml).toContain("Following your Circle’s shared rule");
+    expect(sharedHtml).toContain("Text and links only");
+
+    const overriddenHtml = renderToStaticMarkup(
+      React.createElement(Settings, {
+        status: makeStatus({
+          platform: "Windows",
+          clipboard_download_policy: {
+            local: { mode: "size_limit", limit_bytes: 25 * MIB_BYTES },
+            shared: { mode: "off", limit_bytes: 0 },
+            effective: { mode: "size_limit", limit_bytes: 25 * MIB_BYTES },
+            uses_shared: false,
+          },
+        }),
+        appearance: defaultAppearance,
+        changeAppearance: () => {},
+        updateInfo: null,
+        updateProgress: null,
+        checkingUpdate: false,
+        installingUpdate: false,
+        onCheckUpdates: async () => {},
+        onInstallUpdate: async () => {},
+        run: noopRun,
+        notify: noopNotify,
+        removeUnpinned: () => {},
+      }),
+    );
+    expect(overriddenHtml).toContain("This device");
+    expect(overriddenHtml).toContain("overriding the shared Circle rule");
+    expect(overriddenHtml).toContain("Off (history only)");
+    expect(overriddenHtml).toContain("Text + attachments up to 25 MiB");
+  });
+
+  test("ClipCard and Inspector show on-demand, offline, and Keep offline states for files and images", () => {
+    const onDemandFile = makeClip({ blob_cached_locally: false, kept_offline: false });
+    const fileInspectorHtml = renderToStaticMarkup(
+      React.createElement(Inspector, {
+        item: onDemandFile,
+        actions: noopClipActions,
+        onClose: () => {},
+        startAction: null,
+        nativeClipboard: true,
+      }),
+    );
+    expect(fileInspectorHtml).toContain("Available on demand");
+    expect(fileInspectorHtml).toContain("Download");
+    expect(fileInspectorHtml).toContain("Keep offline");
+    expect(fileInspectorHtml).toContain("Copy file");
+
+    const keptFileHtml = renderToStaticMarkup(
+      React.createElement(Inspector, {
+        item: makeClip({ blob_cached_locally: true, kept_offline: true }),
+        actions: noopClipActions,
+        onClose: () => {},
+        startAction: null,
+        nativeClipboard: true,
+      }),
+    );
+    expect(keptFileHtml).toContain("Kept offline");
+    expect(keptFileHtml).not.toContain(">Keep offline<");
+
+    const onDemandImage = makeClip({
+      id: "clip-img-1",
+      primary_type: "Image",
+      file_name: null,
+      file_entries: [],
+      mime_type: "image/png",
+      total_size_bytes: 40 * MIB_BYTES,
+      image_width: 3840,
+      image_height: 2160,
+      thumbnail_data_url: null,
+      blob_cached_locally: false,
+      kept_offline: false,
+    });
+    const imageCardHtml = renderToStaticMarkup(
+      React.createElement(ClipCard, {
+        item: onDemandImage,
+        selfId: "dev-self",
+        active: false,
+        sequence: 0,
+        fresh: false,
+        now: Date.now(),
+        onSelect: () => {},
+        onToggle: () => {},
+        actions: noopClipActions,
+        onOcr: () => {},
+        dragItems: [],
+      }),
+    );
+    expect(imageCardHtml).toContain("Available on demand");
+    expect(imageCardHtml).toContain("thumbnail-empty");
+    expect(imageCardHtml).not.toContain("<img");
+
+    const imageInspectorHtml = renderToStaticMarkup(
+      React.createElement(Inspector, {
+        item: onDemandImage,
+        actions: noopClipActions,
+        onClose: () => {},
+        startAction: null,
+        nativeClipboard: true,
+      }),
+    );
+    expect(imageInspectorHtml).toContain("Available on demand");
+    expect(imageInspectorHtml).toContain("View image");
+    expect(imageInspectorHtml).toContain("Keep offline");
+    expect(imageInspectorHtml).toContain("Copy image");
   });
 
   test("PairingRequest renders verification code digits and expiry text", () => {

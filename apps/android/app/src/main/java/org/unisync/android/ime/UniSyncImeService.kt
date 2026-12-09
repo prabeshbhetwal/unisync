@@ -20,12 +20,14 @@ import androidx.core.view.inputmethod.InputContentInfoCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.clipboardManager
@@ -36,6 +38,7 @@ import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.isUniSyncKeyboardDefault
 import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.relativeTime
@@ -59,6 +62,7 @@ class UniSyncImeService : InputMethodService() {
     private var chipRow: LinearLayout? = null
     private var e2eeLabel: TextView? = null
     private var showPinned = false
+    private var refreshJob: Job? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureCurrentClipboard() }
 
     private fun systemDark(): Boolean =
@@ -69,6 +73,28 @@ class UniSyncImeService : InputMethodService() {
 
     override fun onCreateInputView(): View = buildRoot(resolveColors())
 
+    override fun onCreate() {
+        super.onCreate()
+        clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
+        scope.launch {
+            UniSyncBridge.stateVersion.collect {
+                if (isInputViewShown) refreshItems()
+            }
+        }
+    }
+
+    override fun onBindInput() {
+        super.onBindInput()
+        captureCurrentClipboard()
+        UniSyncForegroundService.clipboardAccessChanged()
+    }
+
+    override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(info, restarting)
+        captureCurrentClipboard()
+        UniSyncForegroundService.clipboardAccessChanged()
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         val fresh = resolveColors()
@@ -77,15 +103,7 @@ class UniSyncImeService : InputMethodService() {
         if (old != null && (old.isDark != fresh.isDark || old.accentName != fresh.accentName)) {
             setInputView(buildRoot(fresh))
         }
-        clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
-        clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
-        captureCurrentClipboard()
         refreshItems()
-    }
-
-    override fun onFinishInputView(finishingInput: Boolean) {
-        clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
-        super.onFinishInputView(finishingInput)
     }
 
     override fun onDestroy() {
@@ -204,13 +222,21 @@ class UniSyncImeService : InputMethodService() {
     }
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
+        if (!isUniSyncKeyboardDefault(this)) return
+        if (!UniSyncForegroundService.profileDirectory(this).isDirectory) {
+            if (announce) Toast.makeText(this, CaptureResult.UNAVAILABLE.message, Toast.LENGTH_SHORT).show()
+            return
+        }
         val (clip, readResult) = ClipboardCapture.read(this)
         if (clip == null && !announce) return
         scope.launch {
-            if (announce && clip != null) UniSyncForegroundService.start(this@UniSyncImeService)
-            val result = clip?.let { ClipboardCapture.capture(this@UniSyncImeService, it, "UniSync keyboard") } ?: readResult
+            val result = when {
+                clip == null -> readResult
+                !UniSyncForegroundService.startFromDefaultKeyboard(this@UniSyncImeService, explicit = announce) ->
+                    CaptureResult.UNAVAILABLE
+                else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard")
+            }
             if (announce) Toast.makeText(this@UniSyncImeService, result.message, Toast.LENGTH_SHORT).show()
-            refreshItems()
         }
     }
 
@@ -253,7 +279,9 @@ class UniSyncImeService : InputMethodService() {
 
     private fun refreshItems() {
         val c = colors ?: return
-        scope.launch {
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
+            if (!UniSyncForegroundService.awaitEngine()) return@launch
             val (status, items) = withContext(Dispatchers.IO) {
                 val s = runCatching { UniSyncBridge.getStatus() }.getOrNull()
                 val list = runCatching { UniSyncBridge.searchItems("", showPinned, 30) }.getOrDefault(emptyList())

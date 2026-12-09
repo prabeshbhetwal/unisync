@@ -128,9 +128,34 @@ internal fun Context.copyAttachments(files: List<LocalAttachment>) {
     writeOwnedClip(files.asClipData(this))
 }
 
-internal fun Context.applyIncomingClipboard(item: PasteItem) {
-    if (item.isAttachment || item.previewText.isEmpty()) return
-    writeTextClip("UniSync (${item.originDeviceName})", item.previewText, item.clipboardHtml)
+private const val REMOTE_CLIP_REVISION = "org.unisync.android.clipboard.REMOTE_CLIP_REVISION"
+
+internal val PasteItem.canPasteAsText: Boolean
+    get() = primaryType in setOf("Text", "Url", "Html", "Rtf", "Color") && previewText.isNotEmpty()
+
+/** Call only when Android permits inspection of the clipboard in this profile. */
+internal fun Context.applyIncomingClipboard(item: PasteItem, revision: Long, allowEmptyClipboard: Boolean) {
+    if (!item.canPasteAsText || revision <= 0) return
+    val manager = clipboardManager(this)
+    val current = manager.primaryClipDescription
+    if (current == null) {
+        // A deferred item cannot tell whether an unobserved clipboard was cleared or hidden by Android.
+        if (!allowEmptyClipboard || manager.hasPrimaryClip()) return
+    } else {
+        if (current.extras?.getBoolean(SENSITIVE_EXTRA) == true) return
+        val previousRemote = current.extras?.takeIf { it.getBoolean(OWN_CLIP_EXTRA) }
+            ?.getLong(REMOTE_CLIP_REVISION)?.takeIf { it > 0 }
+        val currentRevision = previousRemote ?: current.timestamp
+        if (currentRevision <= 0 || currentRevision >= revision) return
+    }
+    val label = "UniSync (${item.originDeviceName})"
+    val clip = if (item.clipboardHtml == null) ClipData.newPlainText(label, item.previewText)
+        else ClipData.newHtmlText(label, item.previewText, item.clipboardHtml)
+    clip.description.extras = PersistableBundle().apply {
+        putBoolean(OWN_CLIP_EXTRA, true)
+        putLong(REMOTE_CLIP_REVISION, revision)
+    }
+    manager.setPrimaryClip(clip)
 }
 
 internal suspend fun Context.saveAttachment(path: String, target: Uri): Boolean = withContext(Dispatchers.IO) {

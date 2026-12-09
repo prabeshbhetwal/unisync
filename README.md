@@ -13,6 +13,13 @@
 
 ---
 
+## Background clipboard and downloads
+
+- On macOS, Windows and Linux, closing the UniSync window leaves sync running in the menu bar or system tray. Choose **Quit UniSync** to stop it. **Start at login** is available in Settings.
+- On Android, use **Share → UniSync** from another app. The optional UniSync clipboard keyboard can capture copies while it is selected as the default keyboard. On iPhone and iPad, use **Share → UniSync** to send from another app.
+- In **Clipboard & Sync**, choose **Off**, **Text and links only**, or an attachment size limit. **Use on this device** saves a local rule. **Apply to all paired devices** shares the rule across your Circle. A size limit covers the combined attachments in one copied item.
+- Larger files still appear in history. Use **Download** or **Keep offline** to get the file from a reachable paired device that has it.
+
 ## Quick Start
 
 ### 1. Desktop App (macOS, Windows, Linux — Tauri 2 + React 19)

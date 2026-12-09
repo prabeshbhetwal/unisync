@@ -3,7 +3,8 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::time::timeout;
 use unisync_core::{
-    ClipboardProbe, EngineConfig, EngineEvent, SearchFilter, UniSyncEngine,
+    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, EngineConfig, EngineEvent,
+    SearchFilter, UniSyncEngine,
 };
 use unisync_protocol::{PairingMode, PasteType, PlatformKind};
 
@@ -115,6 +116,10 @@ async fn e2e_pairing_circle_sync_lazy_files_mutations_revocation_and_backup() {
     let win = UniSyncEngine::start(test_config(win_dir.path(), "PrabeshPC", PlatformKind::Windows))
         .await
         .expect("start win");
+    win.set_clipboard_download_policy(ClipboardDownloadPolicy {
+        mode: ClipboardDownloadMode::TextOnly,
+        limit_bytes: 0,
+    }, false).unwrap();
     let android = UniSyncEngine::start(test_config(
         android_dir.path(),
         "S24 Ultra",

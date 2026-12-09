@@ -7,6 +7,12 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		11223344556677889900AA01 /* UniSyncFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F4C612277C35AB9D678B9014 /* UniSyncFFI.xcframework */; };
+		11223344556677889900AA02 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = CE921A5A5733DC568EB355A9 /* Security.framework */; };
+		11223344556677889900AA03 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 08F94C829509A09C077957B1 /* Network.framework */; };
+		11223344556677889900AA04 /* libresolv.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = C06018AE0A7FE8A3E658011C /* libresolv.tbd */; };
+		11223344556677889900AA05 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E50B4F20990122510C09AB2C /* SystemConfiguration.framework */; };
+		11223344556677889900AA06 /* UniSyncShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 22334455667788990011BB01 /* UniSyncShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		3D208E828B010524764F3EB0 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E50B4F20990122510C09AB2C /* SystemConfiguration.framework */; };
 		7635B218FB21C3FC5F643436 /* libresolv.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = C06018AE0A7FE8A3E658011C /* libresolv.tbd */; };
 		9288089CE146C3DDF0D2BD4D /* UniSyncFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F4C612277C35AB9D678B9014 /* UniSyncFFI.xcframework */; };
@@ -15,6 +21,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		33445566778899001122CC01 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 7EED672EC82CA010EC810EF7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 44556677889900112233DD01;
+			remoteInfo = UniSyncShareExtension;
+		};
 		5FEBE1AA905770EAB70F8649 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 7EED672EC82CA010EC810EF7 /* Project object */;
@@ -24,8 +37,24 @@
 		};
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		55667788990011223344EE01 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				11223344556677889900AA06 /* UniSyncShareExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		08F94C829509A09C077957B1 /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		22334455667788990011BB01 /* UniSyncShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = UniSyncShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		22334455667788990011BB02 /* UniSyncSharedTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = UniSyncSharedTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7B6DD42BFBE4C05B1285BCED /* UniSync.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = UniSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8DB2C25D3DB0453514CB7B19 /* UniSyncUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = UniSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		C06018AE0A7FE8A3E658011C /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
@@ -35,6 +64,33 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
+		1A2B3C4D5E6F708192A3B4C5 /* UniSyncShared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = UniSyncShared;
+			sourceTree = "<group>";
+		};
+		2B3C4D5E6F708192A3B4C5D6 /* UniSyncShareExtension */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = UniSyncShareExtension;
+			sourceTree = "<group>";
+		};
+		3C4D5E6F708192A3B4C5D6E7 /* UniSyncSharedTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = UniSyncSharedTests;
+			sourceTree = "<group>";
+		};
 		5C09B4A6C689ECB771890C05 /* UniSyncUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			explicitFileTypes = {
@@ -56,6 +112,25 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		66778899001122334455FF01 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				11223344556677889900AA01 /* UniSyncFFI.xcframework in Frameworks */,
+				11223344556677889900AA02 /* Security.framework in Frameworks */,
+				11223344556677889900AA03 /* Network.framework in Frameworks */,
+				11223344556677889900AA04 /* libresolv.tbd in Frameworks */,
+				11223344556677889900AA05 /* SystemConfiguration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		66778899001122334455FF02 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A75D37253EA35BDB8FFE95AC /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -75,6 +150,8 @@
 			isa = PBXGroup;
 			children = (
 				7B6DD42BFBE4C05B1285BCED /* UniSync.app */,
+				22334455667788990011BB01 /* UniSyncShareExtension.appex */,
+				22334455667788990011BB02 /* UniSyncSharedTests.xctest */,
 				8DB2C25D3DB0453514CB7B19 /* UniSyncUITests.xctest */,
 			);
 			name = Products;
@@ -83,7 +160,10 @@
 		9C80E1B20DDE6A3315B0251B = {
 			isa = PBXGroup;
 			children = (
+				1A2B3C4D5E6F708192A3B4C5 /* UniSyncShared */,
 				BB74284F2F6641D9E4B77E6C /* UniSyncIOS */,
+				2B3C4D5E6F708192A3B4C5D6 /* UniSyncShareExtension */,
+				3C4D5E6F708192A3B4C5D6E7 /* UniSyncSharedTests */,
 				5C09B4A6C689ECB771890C05 /* UniSyncUITests */,
 				ED391496B58C1826E406F130 /* Frameworks */,
 				5D64FEE0E100EAB011D312A2 /* Products */,
@@ -127,6 +207,52 @@
 			productReference = 8DB2C25D3DB0453514CB7B19 /* UniSyncUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		44556677889900112233DD01 /* UniSyncShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 77889900112233445566AA01 /* Build configuration list for PBXNativeTarget "UniSyncShareExtension" */;
+			buildPhases = (
+				88990011223344556677BB01 /* Sources */,
+				88990011223344556677BB02 /* Resources */,
+				66778899001122334455FF01 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				1A2B3C4D5E6F708192A3B4C5 /* UniSyncShared */,
+				2B3C4D5E6F708192A3B4C5D6 /* UniSyncShareExtension */,
+			);
+			name = UniSyncShareExtension;
+			packageProductDependencies = (
+			);
+			productName = UniSyncShareExtension;
+			productReference = 22334455667788990011BB01 /* UniSyncShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		44556677889900112233DD02 /* UniSyncSharedTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 77889900112233445566AA02 /* Build configuration list for PBXNativeTarget "UniSyncSharedTests" */;
+			buildPhases = (
+				88990011223344556677BB03 /* Sources */,
+				88990011223344556677BB04 /* Resources */,
+				66778899001122334455FF02 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				1A2B3C4D5E6F708192A3B4C5 /* UniSyncShared */,
+				3C4D5E6F708192A3B4C5D6E7 /* UniSyncSharedTests */,
+			);
+			name = UniSyncSharedTests;
+			packageProductDependencies = (
+			);
+			productName = UniSyncSharedTests;
+			productReference = 22334455667788990011BB02 /* UniSyncSharedTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		C030FC6F6E5B7D6F2EE81AFF /* UniSync */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 09FCABDF7E188182904FC91E /* Build configuration list for PBXNativeTarget "UniSync" */;
@@ -134,12 +260,15 @@
 				84182DA89D8F74E94BF8FF06 /* Sources */,
 				FCC4F1AE9256F1F4B323C4F1 /* Resources */,
 				A75D37253EA35BDB8FFE95AC /* Frameworks */,
+				55667788990011223344EE01 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				99001122334455667788CC01 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
+				1A2B3C4D5E6F708192A3B4C5 /* UniSyncShared */,
 				BB74284F2F6641D9E4B77E6C /* UniSyncIOS */,
 			);
 			name = UniSync;
@@ -178,12 +307,28 @@
 			projectRoot = "";
 			targets = (
 				C030FC6F6E5B7D6F2EE81AFF /* UniSync */,
+				44556677889900112233DD01 /* UniSyncShareExtension */,
+				44556677889900112233DD02 /* UniSyncSharedTests */,
 				0EA803E181938D93FA51C5C8 /* UniSyncUITests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		88990011223344556677BB02 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		88990011223344556677BB04 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		DCFF19C745ED94BB05676D20 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -208,6 +353,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		88990011223344556677BB01 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		88990011223344556677BB03 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		9164520E3FC919DB2A1BAB63 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -218,6 +377,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		99001122334455667788CC01 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 44556677889900112233DD01 /* UniSyncShareExtension */;
+			targetProxy = 33445566778899001122CC01 /* PBXContainerItemProxy */;
+		};
 		C42035D4AD76B448F14FF1D9 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = C030FC6F6E5B7D6F2EE81AFF /* UniSync */;
@@ -226,6 +390,86 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		00112233445566778899DD01 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = UniSyncShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = UniSyncShareExtensionInfo.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.share;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) UNISYNC_FFI_LINKED";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		00112233445566778899DD02 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = UniSyncShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = UniSyncShareExtensionInfo.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.share;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) UNISYNC_FFI_LINKED";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		00112233445566778899DD03 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = UniSync.entitlements;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.SharedTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		00112233445566778899DD04 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = UniSync.entitlements;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.SharedTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		9024F2751D72F46EB4E0D775 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -247,6 +491,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = UniSync.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -315,7 +560,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -328,7 +573,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.4.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -373,7 +618,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -392,7 +637,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.4.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -408,6 +653,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = UniSync.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -433,6 +679,24 @@
 			buildConfigurations = (
 				90AB3F87AA961723D20860E6 /* Debug */,
 				E8848565E359242F7326D7A8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		77889900112233445566AA01 /* Build configuration list for PBXNativeTarget "UniSyncShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00112233445566778899DD01 /* Debug */,
+				00112233445566778899DD02 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		77889900112233445566AA02 /* Build configuration list for PBXNativeTarget "UniSyncSharedTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00112233445566778899DD03 /* Debug */,
+				00112233445566778899DD04 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

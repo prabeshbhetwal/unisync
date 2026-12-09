@@ -45,6 +45,17 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "44556677889900112233DD02"
+               BuildableName = "UniSyncSharedTests.xctest"
+               BlueprintName = "UniSyncSharedTests"
+               ReferencedContainer = "container:UniSync.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "0EA803E181938D93FA51C5C8"
                BuildableName = "UniSyncUITests.xctest"
                BlueprintName = "UniSyncUITests"

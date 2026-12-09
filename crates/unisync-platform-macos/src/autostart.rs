@@ -64,9 +64,11 @@ pub fn set_autostart_in_dir(
             "-g".to_string(),
             "-a".to_string(),
             app_str.into_owned(),
+            "--args".to_string(),
+            "--minimized".to_string(),
         ]
     } else {
-        vec![app_str.into_owned()]
+        vec![app_str.into_owned(), "--minimized".to_string()]
     };
 
     let args_xml: String = program_args

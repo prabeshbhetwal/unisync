@@ -1,5 +1,7 @@
 mod replication;
 mod nearby_pairing;
+mod clipboard_download;
+pub use clipboard_download::{ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardDownloadPolicyState};
 pub use nearby_pairing::NearbyPairingPrompt;
 use nearby_pairing::NearbyPairing;
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
@@ -152,6 +154,8 @@ pub enum EngineEvent {
         epoch: u64,
     },
     NearbyPairingChanged,
+    ClipboardDownloadPolicyChanged,
+    ClipboardDownloadAvailabilityChanged(Uuid),
     FileTransferUpdated(TransferSnapshot),
 }
 
@@ -378,6 +382,7 @@ pub struct UniSyncEngine {
     replica_pages: Mutex<HashMap<DeviceId, String>>,
     replica_wake: Notify,
     legacy_replica_peers: Mutex<HashSet<DeviceId>>,
+    clipboard_downloads: clipboard_download::ClipboardDownloads,
     transfers: Arc<FileTransferStore>,
     materialized_clipboard: Mutex<MaterializedClipboardGuard>,
     events: broadcast::Sender<EngineEvent>,
@@ -500,6 +505,7 @@ impl UniSyncEngine {
             replica_pages: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
             legacy_replica_peers: Mutex::new(HashSet::new()),
+            clipboard_downloads: clipboard_download::ClipboardDownloads::default(),
             transfers,
             materialized_clipboard: Mutex::new(materialized_guard),
             events,
@@ -507,6 +513,7 @@ impl UniSyncEngine {
         });
 
         engine.start_connectivity();
+        engine.start_clipboard_download_worker();
 
         // Spawn direct QUIC incoming accept loop
         {
@@ -2910,6 +2917,7 @@ impl UniSyncEngine {
         for hash in orphaned {
             let _ = self.blob_store.delete_blob(&hash);
         }
+        self.clean_clipboard_cache()?;
         Ok(count)
     }
 
@@ -3231,6 +3239,19 @@ impl UniSyncEngine {
         match msg {
             WireMessage::Hello { .. } | WireMessage::Heartbeat { .. } => None,
             WireMessage::ReplicaHello => self.replica_peer(from_peer).map(|_| WireMessage::ReplicaHello),
+            WireMessage::ClipboardDownloadPolicyExchange { circle_id, update } => {
+                if self.circle_id_and_epoch().ok().map(|(circle, _)| circle) != Some(circle_id) {
+                    return None;
+                }
+                if let Some(rule) = update {
+                    if let Err(error) = self.accept_clipboard_rule(circle_id, rule) {
+                        debug!("clipboard download rule rejected: {error}");
+                    }
+                }
+                self.shared_clipboard_rule(circle_id).ok().map(|update| {
+                    WireMessage::ClipboardDownloadPolicyExchange { circle_id, update }
+                })
+            }
             WireMessage::ReplicaPush { state, live } => {
                 match self.receive_replica(from_peer, *state, live) {
                     Ok(reply) => reply,
@@ -3245,6 +3266,11 @@ impl UniSyncEngine {
                 match self.storage.insert_or_merge_paste(&rec, &[], false) {
                     Ok(InsertOutcome::Inserted(saved) | InsertOutcome::PromotedExisting(saved)) => {
                         self.clock.observe(saved.updated_hlc);
+                        if matches!(saved.primary_type, PasteType::File | PasteType::Image) {
+                            if let Err(error) = self.storage.queue_clipboard_download(saved.id) {
+                                warn!("could not queue clipboard download: {error}");
+                            }
+                        }
                         let _ = self.events.send(EngineEvent::RemoteHistoryUpdated(saved));
                     }
                     Ok(_) => {}
@@ -4568,6 +4594,9 @@ mod transfer_recovery_tests {
             .await
             .expect("stage remote README.md");
         assert_eq!(staged_paths.len(), 1);
+        // The native clipboard writer records the successful write. History arrival alone
+        // does not count as materialization when the receiving download policy is disabled.
+        win.note_clipboard_materialized(&remote_on_win, false);
 
         // 1. Recapture of staged file path (even without UniSyncOrigin marker!) MUST be suppressed
         let no_marker_probe = ClipboardProbe {

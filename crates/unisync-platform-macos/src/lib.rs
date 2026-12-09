@@ -14,6 +14,12 @@
 
 pub mod clipboard_logic;
 
+pub use clipboard_logic::{
+    evaluate_remote_clipboard_policy, is_attachment_record, record_attachment_bytes,
+    RemotePastePolicyDecision,
+};
+pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
+
 #[cfg(target_os = "macos")]
 pub mod autostart;
 #[cfg(target_os = "macos")]

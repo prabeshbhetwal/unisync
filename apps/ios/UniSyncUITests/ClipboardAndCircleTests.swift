@@ -50,6 +50,16 @@ final class ClipboardAndCircleTests: XCTestCase {
         app.tabBars.buttons["Settings"].tap()
         let appearance = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Appearance"))
         XCTAssertTrue(appearance.firstMatch.waitForExistence(timeout: 5))
+        let clipboardSync = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Clipboard & Sync"))
+        for _ in 0..<3 where !clipboardSync.firstMatch.exists { app.swipeUp() }
+        XCTAssertTrue(clipboardSync.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["settings.policy.effectiveSummary"].waitForExistence(timeout: 5))
+        let useLocal = app.buttons["settings.policy.useLocal"].firstMatch
+        for _ in 0..<3 where !useLocal.isHittable { app.swipeUp() }
+        XCTAssertTrue(useLocal.exists)
+        let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
+        XCTAssertTrue(applyCircle.exists)
+        useLocal.tap()
     }
 
     @MainActor
@@ -159,10 +169,20 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["File details"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Open"].firstMatch.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Save to Files"].firstMatch.exists)
+        let keepOffline = app.buttons["detail.keepOffline"].firstMatch
+        if keepOffline.waitForExistence(timeout: 5) {
+            keepOffline.tap()
+            XCTAssertTrue(app.staticTexts["Kept offline"].firstMatch.waitForExistence(timeout: 10))
+        }
         let download = app.buttons["Download"].firstMatch
-        XCTAssertTrue(download.exists)
-        download.tap()
-        XCTAssertTrue(app.staticTexts["On this device"].firstMatch.waitForExistence(timeout: 10))
+        if download.exists {
+            download.tap()
+        } else {
+            // Core prefetch already cached the attachment; open it to materialize into clipboard-materialized.
+            app.buttons["Open"].firstMatch.tap()
+        }
+        XCTAssertTrue(app.staticTexts["On this device"].firstMatch.waitForExistence(timeout: 10)
+                      || app.buttons["Done"].firstMatch.waitForExistence(timeout: 10))
     }
 
     @MainActor

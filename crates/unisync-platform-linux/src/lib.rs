@@ -10,6 +10,12 @@
 pub mod media;
 pub mod state;
 
+pub use state::{
+    evaluate_remote_clipboard_policy, is_attachment_record, record_attachment_bytes,
+    LinuxRemoteRevisionGuard, RemotePastePolicyDecision,
+};
+pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
+
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "linux")]
@@ -59,26 +65,84 @@ mod platform {
     };
     use super::state::{
         abort_global_self_write, begin_global_self_write, begin_global_self_write_hashes,
-        detect_display_backend_from_env, global_self_write_tracker, LinuxMonitorState,
-        LinuxSnapshotPollDecision, NORMAL_POLL_INTERVAL,
+        detect_display_backend_from_env, global_self_write_tracker, is_attachment_record,
+        LinuxMonitorState, LinuxRemoteRevisionGuard, LinuxSnapshotPollDecision,
+        RemotePastePolicyDecision, NORMAL_POLL_INTERVAL,
     };
     use super::wayland_backend;
     use super::x11_backend;
     use super::{DisplayBackend, LinuxPlatformError};
     use std::path::PathBuf;
-    use std::sync::{Arc, RwLock};
+    use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
     use tokio::sync::watch;
     use tokio::task::JoinHandle;
     use tracing::{debug, info, warn};
     use unisync_core::{
-        ClipboardProbe, EngineEvent, PrivacyPolicyConfig, UniSyncEngine,
+        ClipboardDownloadMode, ClipboardProbe, EngineEvent, PrivacyPolicyConfig, SearchFilter,
+        UniSyncEngine,
     };
     use unisync_protocol::{PasteRecord, PasteType};
 
-    const PASSIVE_REMOTE_FILE_STAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_TORN_READ_RETRIES: usize = 3;
     const TORN_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+    fn seed_latest_local_hlc(engine: &UniSyncEngine, guard: &mut LinuxRemoteRevisionGuard) {
+        let self_id = engine.device_id();
+        let filter = SearchFilter {
+            limit: 25,
+            ..Default::default()
+        };
+        if let Ok(items) = engine.search(&filter) {
+            for rec in items {
+                if rec.origin_device_id == self_id {
+                    guard.note_local_capture(rec.updated_hlc);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn evaluate_engine_remote_policy(
+        engine: &UniSyncEngine,
+        record: &PasteRecord,
+    ) -> RemotePastePolicyDecision {
+        if is_attachment_record(record) {
+            if engine.can_auto_download_clipboard(record) {
+                RemotePastePolicyDecision::ApplyToClipboard
+            } else {
+                let reason = match engine.clipboard_download_policy().effective.mode {
+                    ClipboardDownloadMode::Off => "policy_off",
+                    ClipboardDownloadMode::TextOnly => "policy_text_only_forbids_attachments",
+                    ClipboardDownloadMode::SizeLimit => "policy_attachment_exceeds_size_limit",
+                };
+                RemotePastePolicyDecision::HistoryOnly { reason }
+            }
+        } else if engine.clipboard_download_policy().effective.allows_text() {
+            RemotePastePolicyDecision::ApplyToClipboard
+        } else {
+            RemotePastePolicyDecision::HistoryOnly {
+                reason: "policy_off",
+            }
+        }
+    }
+
+    /// Probes the current Linux clipboard non-destructively (across Wayland live & X11 fallback)
+    /// to detect any unpolled local user copy before applying a passive remote paste.
+    async fn probe_live_clipboard_fingerprint(
+        privacy_policy: &Arc<RwLock<PrivacyPolicyConfig>>,
+    ) -> Option<[u8; 32]> {
+        let policy = privacy_policy.read().expect("linux privacy lock").clone();
+        tokio::task::spawn_blocking(move || {
+            read_clipboard_snapshot(&policy)
+                .ok()
+                .flatten()
+                .and_then(|snap| snap.fingerprint())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 
     /// Complete multi-format Linux clipboard snapshot returned by X11/Wayland capture.
     #[derive(Debug, Clone, Default)]
@@ -340,10 +404,14 @@ mod platform {
         staging_root: &PathBuf,
         record: &PasteRecord,
         plain_text_only: bool,
-        eager_files: bool,
+        is_passive_remote: bool,
     ) -> Result<Option<PreparedLinuxWrite>, LinuxPlatformError> {
+        if is_passive_remote && !evaluate_engine_remote_policy(engine, record).should_apply() {
+            return Ok(None);
+        }
+
         if !plain_text_only && record.primary_type == PasteType::File {
-            let blob_ref = record
+            let _blob_ref = record
                 .representations
                 .iter()
                 .find(|r| r.rep_type == PasteType::File)
@@ -354,15 +422,6 @@ mod platform {
                         record.id
                     ))
                 })?;
-
-            if !eager_files && blob_ref.total_size_bytes > PASSIVE_REMOTE_FILE_STAGE_MAX_BYTES {
-                debug!(
-                    item_id = %record.id,
-                    size_bytes = blob_ref.total_size_bytes,
-                    "skipping passive Linux clipboard staging for large remote file; available on demand"
-                );
-                return Ok(None);
-            }
 
             let staging_dir = staging_root.join(record.id.to_string());
             let paths = engine.stage_file_bundle(record, &staging_dir).await?;
@@ -443,6 +502,7 @@ mod platform {
 
     async fn dispatch_snapshot_to_engine(
         engine: &Arc<UniSyncEngine>,
+        revision_guard: &Arc<Mutex<LinuxRemoteRevisionGuard>>,
         snapshot: LinuxClipboardSnapshot,
     ) {
         let res = if !snapshot.files.is_empty() {
@@ -473,8 +533,17 @@ mod platform {
             return;
         };
 
-        if let Err(e) = res {
-            debug!("linux capture skipped: {e}");
+        match res {
+            Ok(Some(captured)) => {
+                revision_guard
+                    .lock()
+                    .expect("linux revision guard lock")
+                    .note_local_capture(captured.updated_hlc);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                debug!("linux capture skipped: {e}");
+            }
         }
     }
 
@@ -483,6 +552,7 @@ mod platform {
     async fn run_monitor_loop(
         engine: Arc<UniSyncEngine>,
         privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
+        revision_guard: Arc<Mutex<LinuxRemoteRevisionGuard>>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let mut monitor_state = LinuxMonitorState::new();
@@ -497,9 +567,10 @@ mod platform {
         let (capture_tx, mut capture_rx) =
             tokio::sync::mpsc::channel::<LinuxClipboardSnapshot>(64);
         let capture_engine = engine.clone();
+        let capture_guard = revision_guard.clone();
         let capture_worker = tokio::spawn(async move {
             while let Some(snapshot) = capture_rx.recv().await {
-                dispatch_snapshot_to_engine(&capture_engine, snapshot).await;
+                dispatch_snapshot_to_engine(&capture_engine, &capture_guard, snapshot).await;
             }
         });
         info!(
@@ -584,6 +655,12 @@ mod platform {
                     if recovered {
                         info!("linux clipboard monitor recovered");
                     }
+                    if let Some(hash) = payload.fingerprint() {
+                        revision_guard
+                            .lock()
+                            .expect("linux revision guard lock")
+                            .note_local_snapshot_observed(hash);
+                    }
                     if capture_tx.try_send(payload).is_err() {
                         warn!("linux clipboard capture queue full or closed; dropping new snapshot");
                     }
@@ -641,6 +718,8 @@ mod platform {
     async fn run_remote_paste_applier(
         engine: Arc<UniSyncEngine>,
         staging_root: PathBuf,
+        privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
+        revision_guard: Arc<Mutex<LinuxRemoteRevisionGuard>>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let mut events = engine.subscribe();
@@ -649,16 +728,96 @@ mod platform {
                 _ = shutdown_rx.changed() => break,
                 ev = events.recv() => {
                     match ev {
+                        Ok(EngineEvent::LocalPasteCaptured(local_rec)) => {
+                            revision_guard
+                                .lock()
+                                .expect("linux revision guard lock")
+                                .note_local_capture(local_rec.updated_hlc);
+                        }
                         Ok(EngineEvent::RemotePasteReceived(record)) => {
-                            match prepare_record_write(&engine, &staging_root, &record, false, false).await {
+                            // 1. Local clipboard revision check FIRST (before collecting text or
+                            //    pulling any remote image/file bytes) across Wayland & X11 fallback.
+                            let live_hash_before = probe_live_clipboard_fingerprint(&privacy_policy).await;
+                            let baseline_gen = match revision_guard
+                                .lock()
+                                .expect("linux revision guard lock")
+                                .can_accept_remote_paste(live_hash_before, record.created_hlc)
+                            {
+                                Ok(baseline) => baseline,
+                                Err(reason) => {
+                                    debug!(
+                                        item_id = %record.id,
+                                        reason,
+                                        "skipped automatic Linux remote paste due to newer local clipboard revision"
+                                    );
+                                    continue;
+                                }
+                            };
+
+                            // 2. Receiving-device policy check BEFORE pulling remote images or
+                            //    staging/applying remote files.
+                            if let RemotePastePolicyDecision::HistoryOnly { reason } =
+                                evaluate_engine_remote_policy(&engine, &record)
+                            {
+                                debug!(
+                                    item_id = %record.id,
+                                    primary_type = ?record.primary_type,
+                                    reason,
+                                    "kept remote clipboard item in history only under current Linux policy"
+                                );
+                                continue;
+                            }
+
+                            match prepare_record_write(
+                                &engine,
+                                &staging_root,
+                                &record,
+                                false,
+                                true,
+                            )
+                            .await
+                            {
                                 Ok(Some(prepared)) => {
+                                    // 3. Final guard right BEFORE destructive Wayland/X11 clipboard write.
+                                    if !evaluate_engine_remote_policy(&engine, &record).should_apply() {
+                                        debug!(
+                                            item_id = %record.id,
+                                            "aborted Linux remote paste before write after policy changed"
+                                        );
+                                        continue;
+                                    }
+                                    let live_hash_commit =
+                                        probe_live_clipboard_fingerprint(&privacy_policy).await;
+                                    if let Err(reason) = revision_guard
+                                        .lock()
+                                        .expect("linux revision guard lock")
+                                        .can_commit_remote_paste(
+                                            baseline_gen,
+                                            live_hash_commit,
+                                            record.created_hlc,
+                                        )
+                                    {
+                                        debug!(
+                                            item_id = %record.id,
+                                            reason,
+                                            "aborted Linux remote paste before write due to newer local clipboard revision"
+                                        );
+                                        continue;
+                                    }
+
+                                    let written_hashes = fingerprints_for_prepared(&prepared);
                                     engine.note_clipboard_materialized(&record, false);
                                     let origin = record.id.to_string();
                                     let write_res = tokio::task::spawn_blocking(move || {
                                         apply_prepared_write_blocking(&prepared, &origin)
                                     }).await;
                                     match write_res {
-                                        Ok(Ok(())) => {}
+                                        Ok(Ok(())) => {
+                                            revision_guard
+                                                .lock()
+                                                .expect("linux revision guard lock")
+                                                .note_self_write(written_hashes, Some(record.created_hlc));
+                                        }
                                         Ok(Err(err)) => {
                                             warn!(item_id = %record.id, error = %err, "failed applying remote paste to Linux clipboard");
                                         }
@@ -686,13 +845,15 @@ mod platform {
     /// Mirrors `WindowsClipboardService` and `MacosClipboardService`:
     /// - Captures Files (`text/uri-list` / `x-special/gnome-copied-files`), Images
     ///   (PNG/JPEG/BMP/TIFF), HTML/RTF, and UTF-8 Plain Text/URLs/Code/Colors.
-    /// - Applies incoming remote records asynchronously while preserving exact types and bytes.
+    /// - Applies incoming remote records asynchronously while enforcing receiving-device
+    ///   download policy and local clipboard revision guards across Wayland and X11 fallback.
     /// - Eliminates echo loops via `application/x-unisync-origin` (X11), `SelfWriteTracker`
     ///   content fingerprints (X11 + Wayland), and `UniSyncEngine::note_clipboard_materialized`.
     pub struct LinuxClipboardService {
         engine: Arc<UniSyncEngine>,
         staging_root: PathBuf,
         privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
+        revision_guard: Arc<Mutex<LinuxRemoteRevisionGuard>>,
         shutdown_tx: watch::Sender<bool>,
         _monitor_task: JoinHandle<()>,
         _applier_task: JoinHandle<()>,
@@ -715,15 +876,21 @@ mod platform {
             engine.register_staging_root(&staging_root);
 
             let privacy_policy = Arc::new(RwLock::new(initial_policy));
+            let mut initial_guard = LinuxRemoteRevisionGuard::new();
+            seed_latest_local_hlc(&engine, &mut initial_guard);
+            let revision_guard = Arc::new(Mutex::new(initial_guard));
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let monitor_task = tokio::spawn(run_monitor_loop(
                 engine.clone(),
                 privacy_policy.clone(),
+                revision_guard.clone(),
                 shutdown_rx.clone(),
             ));
             let applier_task = tokio::spawn(run_remote_paste_applier(
                 engine.clone(),
                 staging_root.clone(),
+                privacy_policy.clone(),
+                revision_guard.clone(),
                 shutdown_rx,
             ));
 
@@ -731,6 +898,7 @@ mod platform {
                 engine,
                 staging_root,
                 privacy_policy,
+                revision_guard,
                 shutdown_tx,
                 _monitor_task: monitor_task,
                 _applier_task: applier_task,
@@ -744,6 +912,7 @@ mod platform {
 
         /// Fetches/stages and validates any payload BEFORE touching the OS clipboard, then
         /// writes the typed representations to X11/Wayland and awaits completion.
+        /// Explicit manual action: never blocked by automatic download policy.
         pub async fn write_record_and_wait(
             &self,
             record: PasteRecord,
@@ -754,21 +923,31 @@ mod platform {
                 &self.staging_root,
                 &record,
                 plain_text_only,
-                true,
+                false,
             )
             .await?
             .ok_or_else(|| {
                 LinuxPlatformError::InvalidPayload("nothing writable in clipboard record".into())
             })?;
 
+            let written_hashes = fingerprints_for_prepared(&prepared);
             self.engine
                 .note_clipboard_materialized(&record, plain_text_only);
             let origin = record.id.to_string();
-            tokio::task::spawn_blocking(move || apply_prepared_write_blocking(&prepared, &origin))
-                .await
-                .map_err(|e| {
-                    LinuxPlatformError::ActionFailed(format!("clipboard write task failed: {e}"))
-                })?
+            let res = tokio::task::spawn_blocking(move || {
+                apply_prepared_write_blocking(&prepared, &origin)
+            })
+            .await
+            .map_err(|e| {
+                LinuxPlatformError::ActionFailed(format!("clipboard write task failed: {e}"))
+            })?;
+            if res.is_ok() {
+                self.revision_guard
+                    .lock()
+                    .expect("linux revision guard lock")
+                    .note_self_write(written_hashes, None);
+            }
+            res
         }
 
         pub fn staging_root(&self) -> &PathBuf {
@@ -786,9 +965,10 @@ mod platform {
     pub fn spawn_linux_clipboard_monitor(engine: Arc<UniSyncEngine>) -> JoinHandle<()> {
         let (_tx, rx) = watch::channel(false);
         let policy = Arc::new(RwLock::new(PrivacyPolicyConfig::default_enabled()));
+        let guard = Arc::new(Mutex::new(LinuxRemoteRevisionGuard::new()));
         tokio::spawn(async move {
             let _keep_tx = _tx;
-            run_monitor_loop(engine, policy, rx).await;
+            run_monitor_loop(engine, policy, guard, rx).await;
         })
     }
 

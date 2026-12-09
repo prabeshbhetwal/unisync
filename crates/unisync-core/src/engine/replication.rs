@@ -8,9 +8,20 @@ const DIRECT_PAGE: u32 = 32;
 const MAILBOX_PAGE: u32 = 8;
 
 impl UniSyncEngine {
+    /// Active peers that acknowledged the current local clipboard revision.
+    pub fn clipboard_delivery_acks(&self, item: Uuid) -> Result<Vec<DeviceId>, EngineError> {
+        let (circle, _) = self.circle_id_and_epoch()?;
+        Ok(self.storage.clipboard_delivery_acks(circle, item)?
+            .into_iter().filter(|peer| self.replica_peer(*peer).is_some()).collect())
+    }
+
     /// Transport calls this on both sides after authenticating and registering the link.
     pub(super) async fn on_peer_ready(self: &Arc<Self>, peer_id: DeviceId) {
         self.resume_peer_transfers(peer_id);
+        if let Err(error) = self.storage.wake_clipboard_downloads() {
+            warn!("could not wake clipboard downloads: {error}");
+        }
+        self.reset_clipboard_policy_exchange(peer_id);
         self.legacy_replica_peers
             .lock()
             .expect("legacy replicas")
@@ -28,7 +39,7 @@ impl UniSyncEngine {
         Some((circle.circle_id(), circle.find_member(&id)?.clone()))
     }
 
-    async fn replica_exchange(
+    pub(super) async fn replica_exchange(
         link: &ActivePeerLink,
         engine: &Self,
         msg: &WireMessage,
@@ -164,6 +175,10 @@ impl UniSyncEngine {
     pub(super) async fn deliver_replica_pages(&self) {
         let peers: Vec<_> = self.peer_links.read().await.keys().copied().collect();
         for peer in peers {
+            let link = self.peer_links.read().await.get(&peer).cloned();
+            if let (Some(link), Some((circle, _))) = (link, self.replica_peer(peer)) {
+                self.exchange_clipboard_rule(&link, circle).await;
+            }
             self.deliver_replica_page(peer).await;
         }
     }
@@ -265,7 +280,6 @@ impl UniSyncEngine {
         if let Some((record, applied_live)) = changed {
             self.clock.observe(record.updated_hlc);
             let event = if applied_live {
-                self.note_clipboard_materialized(&record, false);
                 EngineEvent::RemotePasteReceived(record)
             } else {
                 EngineEvent::RemoteHistoryUpdated(record)
@@ -349,6 +363,16 @@ impl UniSyncEngine {
                                         break;
                                     }
                                 }
+                                Ok(WireMessage::ClipboardDownloadPolicyExchange {
+                                    circle_id, update: Some(rule),
+                                }) if circle_id == circle => {
+                                    if let Err(error) = self.accept_clipboard_rule(circle, rule) {
+                                        if matches!(error, EngineError::Storage(_)) {
+                                            break;
+                                        }
+                                        debug!("mailbox clipboard download rule rejected: {error}");
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -368,6 +392,23 @@ impl UniSyncEngine {
             }
             let route =
                 relay.checkpoint_key(&hex::encode(compute_relay_routing_tag(outgoing, epoch)));
+            if let Ok(Some(rule)) = self.shared_clipboard_rule(circle) {
+                let key = format!("clipboard-download/mailbox/{route}");
+                let now = now_unix_ms();
+                let last = self.storage.read_config(&key).ok().flatten()
+                    .and_then(|value| serde_json::from_str::<(unisync_protocol::HlcTimestamp, u64)>(&value).ok());
+                if !last.is_some_and(|(revision, posted)| {
+                    revision == rule.revision && now.saturating_sub(posted) < 12 * 60 * 60 * 1_000
+                }) {
+                    let revision = rule.revision;
+                    let message = WireMessage::ClipboardDownloadPolicyExchange { circle_id: circle, update: Some(rule) };
+                    if relay.upload_message(outgoing, epoch, &outgoing_key, &message, 86_400).await.is_ok() {
+                        if let Ok(value) = serde_json::to_string(&(revision, now)) {
+                            let _ = self.storage.write_config(&key, &value);
+                        }
+                    }
+                }
+            }
             let Ok(page) = self.storage.pending_mailbox_replicas(
                 circle,
                 id,

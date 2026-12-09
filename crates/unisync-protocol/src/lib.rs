@@ -6,11 +6,13 @@
 //! wire framing shared across all platforms and transports.
 
 pub mod circle;
+pub mod clipboard_download;
 pub mod pairing;
 pub mod types;
 pub mod wire;
 
 pub use circle::*;
+pub use clipboard_download::*;
 pub use pairing::*;
 pub use types::*;
 pub use wire::*;

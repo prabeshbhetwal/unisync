@@ -405,7 +405,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
             .len()
     };
     assert_eq!(pending(recipient, PlatformKind::Linux), receiver_ids.len());
-    sender.configure_relay(Some(url), Some(TOKEN.into()));
+    sender.configure_relay(Some(url.clone()), Some(TOKEN.into()));
     eventually(
         "sender reads reverse-mailbox acknowledgments after its restart",
         || async { (pending(recipient, PlatformKind::Linux) == 0).then_some(()) },
@@ -416,9 +416,32 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         public_ids.len()
     );
     assert!(sender.connected_peers().await.is_empty());
+
+    receiver.configure_relay(None, None);
+    let shared = ClipboardDownloadPolicy {
+        mode: ClipboardDownloadMode::SizeLimit,
+        limit_bytes: 100 * 1024 * 1024,
+    };
+    sender.set_clipboard_download_policy(shared, true).unwrap();
+    eventually("shared download rule is durably queued for the offline recipient", || async {
+        let messages = read_mailbox(&http, &receiver_tag).await;
+        messages.into_iter().any(|entry| {
+            matches!(
+                open_relay_envelope(receiver_route, &receiver_key, &entry.envelope),
+                Ok(WireMessage::ClipboardDownloadPolicyExchange { update: Some(rule), .. })
+                    if rule.policy == shared
+            )
+        }).then_some(())
+    }).await;
     sender.shutdown();
-    receiver.shutdown();
     drop(sender);
+
+    receiver.configure_relay(Some(url), Some(TOKEN.into()));
+    eventually("recipient adopts the shared rule while the sender remains offline", || async {
+        (receiver.clipboard_download_policy().effective == shared).then_some(())
+    }).await;
+    assert!(receiver.connected_peers().await.is_empty());
+    receiver.shutdown();
     let reopened = Storage::open(
         sender_config.data_dir.join("unisync.db"),
         sender_identity.db_master_key(),

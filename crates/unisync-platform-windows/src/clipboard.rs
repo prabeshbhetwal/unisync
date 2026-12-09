@@ -4,6 +4,9 @@ use crate::media::{
     prepare_windows_image_write, select_capture_kind, trim_rtf_nul_padding, CaptureSelection,
     CapturedImagePayload, PreparedTextWrite, PreparedWindowsImageWrite,
 };
+use crate::remote_policy::{
+    evaluate_engine_remote_clipboard_policy, RemotePastePolicyDecision, WindowsRemoteRevisionState,
+};
 use crate::retry::{
     AttemptOutcome, NextRetryStep, WindowsRevisionTracker, DEFAULT_INITIAL_COALESCE,
     DEFAULT_MAX_SAME_REV_RETRIES,
@@ -17,11 +20,13 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, Notify};
 use tracing::{debug, info, warn};
-use unisync_core::{ClipboardProbe, EngineEvent, UniSyncEngine, ORIGIN_MARKER_WINDOWS};
+use unisync_core::{
+    ClipboardProbe, EngineEvent, SearchFilter, UniSyncEngine, ORIGIN_MARKER_WINDOWS,
+};
 use unisync_protocol::{PasteRecord, PasteType, PlatformKind};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
@@ -98,11 +103,19 @@ pub struct ClipboardWriteRequest {
     pub plain_text_only: bool,
 }
 
+/// Guard metadata carried by passive remote writes so `apply_prepared_write_now` can verify
+/// policy and local OS clipboard sequence atomically inside `OpenClipboard` before `EmptyClipboard`.
+#[derive(Debug, Clone, Copy)]
+struct PassiveRemoteGuard {
+    baseline_seq: u32,
+}
+
 /// Prepared write queued to the hidden HWND owner thread to update the Windows OS clipboard.
 struct QueuedWrite {
     record: PasteRecord,
     plain_text_only: bool,
     prepared: PreparedClipboardWrite,
+    passive_remote: Option<PassiveRemoteGuard>,
     completion: Option<oneshot::Sender<Result<(), PlatformError>>>,
 }
 
@@ -111,6 +124,7 @@ struct QueuedWrite {
 struct DelayedFileOffer {
     record: PasteRecord,
     staging_dir: PathBuf,
+    is_passive_remote: bool,
 }
 
 struct SharedHookState {
@@ -119,9 +133,84 @@ struct SharedHookState {
     write_queue: Mutex<VecDeque<QueuedWrite>>,
     delayed_offer: Mutex<Option<DelayedFileOffer>>,
     revision_tracker: Mutex<WindowsRevisionTracker>,
+    remote_revision: Mutex<WindowsRemoteRevisionState>,
     capture_wake: Arc<Notify>,
     stop_flag: AtomicBool,
     staging_root: PathBuf,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn seed_latest_local_hlc(engine: &UniSyncEngine, rev: &mut WindowsRemoteRevisionState) {
+    let self_id = engine.device_id();
+    let filter = SearchFilter {
+        limit: 25,
+        ..Default::default()
+    };
+    if let Ok(items) = engine.search(&filter) {
+        for rec in items {
+            if rec.origin_device_id == self_id {
+                rev.note_local_capture(rec.updated_hlc);
+                break;
+            }
+        }
+    }
+}
+
+fn evaluate_engine_remote_policy(
+    state: &SharedHookState,
+    record: &PasteRecord,
+) -> RemotePastePolicyDecision {
+    evaluate_engine_remote_clipboard_policy(&state.engine, record)
+}
+
+fn check_passive_remote_accept(
+    state: &SharedHookState,
+    record: &PasteRecord,
+) -> Result<u32, &'static str> {
+    let baseline_seq = unsafe { GetClipboardSequenceNumber() };
+    let has_origin = unsafe { IsClipboardFormatAvailable(formats().origin) != 0 };
+    let (committed_seq, has_pending_or_in_flight) = {
+        let tracker = state.revision_tracker.lock().expect("revision tracker lock");
+        (tracker.committed_seq(), tracker.has_pending_or_in_flight())
+    };
+    let rev = state.remote_revision.lock().expect("remote revision lock");
+    rev.can_accept_remote_paste(
+        baseline_seq,
+        committed_seq,
+        has_pending_or_in_flight,
+        has_origin,
+        record.created_hlc,
+    )?;
+    Ok(baseline_seq)
+}
+
+fn check_passive_remote_commit(
+    state: &SharedHookState,
+    baseline_seq: u32,
+    record: &PasteRecord,
+) -> Result<(), &'static str> {
+    let current_seq = unsafe { GetClipboardSequenceNumber() };
+    let (last_self_write_seq, has_pending_or_in_flight) = {
+        let tracker = state.revision_tracker.lock().expect("revision tracker lock");
+        (
+            tracker.last_self_write_seq(),
+            tracker.has_pending_or_in_flight(),
+        )
+    };
+    let rev = state.remote_revision.lock().expect("remote revision lock");
+    rev.can_commit_remote_paste(
+        baseline_seq,
+        current_seq,
+        last_self_write_seq,
+        has_pending_or_in_flight,
+        record.created_hlc,
+    )
 }
 
 struct HwndSlot {
@@ -160,9 +249,9 @@ pub struct WindowsClipboardService {
 }
 
 impl WindowsClipboardService {
-    /// Starts the Win32 `AddClipboardFormatListener` message loop and subscribes to `engine`
-    /// so incoming remote clipboard records are automatically written to the Windows OS clipboard
-    /// (with delayed `CF_HDROP` lazy rendering for remote files!).
+    /// Starts the Win32 `AddClipboardFormatListener` message loop and subscribes to `engine`,
+    /// enforcing the engine's live receiving-device clipboard download policy and local revision
+    /// guards on all passive remote arrivals.
     pub fn start(
         engine: Arc<UniSyncEngine>,
         staging_root: PathBuf,
@@ -171,6 +260,9 @@ impl WindowsClipboardService {
         engine.register_staging_root(&staging_root);
         let runtime = Handle::current();
         let initial_seq = unsafe { GetClipboardSequenceNumber() };
+
+        let mut initial_rev = WindowsRemoteRevisionState::new();
+        seed_latest_local_hlc(&engine, &mut initial_rev);
 
         let shared = Arc::new(SharedHookState {
             engine: engine.clone(),
@@ -181,6 +273,7 @@ impl WindowsClipboardService {
                 initial_seq,
                 DEFAULT_MAX_SAME_REV_RETRIES,
             )),
+            remote_revision: Mutex::new(initial_rev),
             capture_wake: Arc::new(Notify::new()),
             stop_flag: AtomicBool::new(false),
             staging_root,
@@ -207,8 +300,8 @@ impl WindowsClipboardService {
             });
         }
 
-        // Subscribe to incoming remote pastes and forward them onto the HWND thread
-        // (files remain lazy delayed CF_HDROP; remote images decode off the HWND thread)
+        // Subscribe to incoming remote pastes and forward eligible items onto the HWND thread
+        // ONLY after local sequence/revision checks and receiving-device policy checks pass.
         let mut events = engine.subscribe();
         let sub_shared = shared.clone();
         runtime.spawn(async move {
@@ -217,13 +310,67 @@ impl WindowsClipboardService {
                     break;
                 }
                 match events.recv().await {
+                    Ok(EngineEvent::LocalPasteCaptured(local_rec)) => {
+                        sub_shared
+                            .remote_revision
+                            .lock()
+                            .expect("remote revision lock")
+                            .note_local_capture(local_rec.updated_hlc);
+                    }
                     Ok(EngineEvent::RemotePasteReceived(record)) => {
-                        match prepare_clipboard_write_async(&sub_shared, &record, false, false)
+                        // 1. Local sequence/revision check FIRST (before any size-gate text
+                        //    collection, image blob pull, or delayed file preparation).
+                        let baseline_seq = match check_passive_remote_accept(&sub_shared, &record) {
+                            Ok(seq) => seq,
+                            Err(reason) => {
+                                debug!(
+                                    item_id = %record.id,
+                                    reason,
+                                    "skipped automatic remote Windows paste due to newer local clipboard revision"
+                                );
+                                continue;
+                            }
+                        };
+
+                        // 2. Receiving-device policy check BEFORE pulling any remote image or
+                        //    registering delayed CF_HDROP.
+                        if let RemotePastePolicyDecision::HistoryOnly { reason } =
+                            evaluate_engine_remote_policy(&sub_shared, &record)
+                        {
+                            debug!(
+                                item_id = %record.id,
+                                primary_type = ?record.primary_type,
+                                reason,
+                                "kept remote clipboard item in history only under current Windows policy"
+                            );
+                            continue;
+                        }
+
+                        match prepare_clipboard_write_async(&sub_shared, &record, false, false, true)
                             .await
                         {
                             Ok(prepared) => {
                                 if sub_shared.stop_flag.load(Ordering::Relaxed) {
                                     break;
+                                }
+                                if !evaluate_engine_remote_policy(&sub_shared, &record)
+                                    .should_apply()
+                                {
+                                    debug!(
+                                        item_id = %record.id,
+                                        "dropped prepared remote Windows paste after policy changed"
+                                    );
+                                    continue;
+                                }
+                                if let Err(reason) =
+                                    check_passive_remote_commit(&sub_shared, baseline_seq, &record)
+                                {
+                                    debug!(
+                                        item_id = %record.id,
+                                        reason,
+                                        "dropped prepared remote Windows paste before queueing due to newer local revision"
+                                    );
+                                    continue;
                                 }
                                 sub_shared
                                     .write_queue
@@ -233,6 +380,7 @@ impl WindowsClipboardService {
                                         record,
                                         plain_text_only: false,
                                         prepared,
+                                        passive_remote: Some(PassiveRemoteGuard { baseline_seq }),
                                         completion: None,
                                     });
                                 unsafe {
@@ -332,7 +480,7 @@ impl WindowsClipboardService {
                 }
                 return;
             }
-            match prepare_clipboard_write_async(&shared, &record, plain_text_only, eager_files)
+            match prepare_clipboard_write_async(&shared, &record, plain_text_only, eager_files, false)
                 .await
             {
                 Ok(prepared) => {
@@ -352,6 +500,7 @@ impl WindowsClipboardService {
                             record,
                             plain_text_only,
                             prepared,
+                            passive_remote: None,
                             completion,
                         });
                     unsafe {
@@ -668,7 +817,14 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                     snapshot,
                     final_seq,
                 }) => {
-                    dispatch_captured_snapshot(&state.engine, snapshot).await;
+                    if let Some(captured) = dispatch_captured_snapshot(&state.engine, snapshot).await
+                    {
+                        state
+                            .remote_revision
+                            .lock()
+                            .expect("remote revision lock")
+                            .note_local_capture(captured.updated_hlc);
+                    }
                     state
                         .revision_tracker
                         .lock()
@@ -677,6 +833,13 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                     break;
                 }
                 Ok(SnapshotReadResult::IgnoredOrEmpty { final_seq }) => {
+                    if unsafe { IsClipboardFormatAvailable(fmts.origin) } == 0 {
+                        state
+                            .remote_revision
+                            .lock()
+                            .expect("remote revision lock")
+                            .note_ignored_local_change(now_unix_ms());
+                    }
                     state
                         .revision_tracker
                         .lock()
@@ -742,7 +905,10 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
     }
 }
 
-async fn dispatch_captured_snapshot(engine: &Arc<UniSyncEngine>, snap: CapturedSnapshot) {
+async fn dispatch_captured_snapshot(
+    engine: &Arc<UniSyncEngine>,
+    snap: CapturedSnapshot,
+) -> Option<PasteRecord> {
     let selection = select_capture_kind(
         !snap.files.is_empty(),
         snap.image.as_ref().map(|i| i.mime_type.as_str()),
@@ -752,12 +918,14 @@ async fn dispatch_captured_snapshot(engine: &Arc<UniSyncEngine>, snap: CapturedS
     );
 
     match selection {
-        CaptureSelection::Files => {
-            let _ = engine.capture_local_files(snap.files, &snap.probe).await;
-        }
+        CaptureSelection::Files => engine
+            .capture_local_files(snap.files, &snap.probe)
+            .await
+            .ok()
+            .flatten(),
         CaptureSelection::Image => {
             if let Some(img) = snap.image {
-                let _ = engine
+                engine
                     .capture_local_image(
                         img.bytes,
                         img.mime_type,
@@ -766,16 +934,22 @@ async fn dispatch_captured_snapshot(engine: &Arc<UniSyncEngine>, snap: CapturedS
                         None,
                         &snap.probe,
                     )
-                    .await;
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
             }
         }
         CaptureSelection::RichText => {
             let text = snap.text.unwrap_or_default();
-            let _ = engine
+            engine
                 .capture_local_text(text, snap.html, snap.rtf, &snap.probe)
-                .await;
+                .await
+                .ok()
+                .flatten()
         }
-        CaptureSelection::Empty => {}
+        CaptureSelection::Empty => None,
     }
 }
 
@@ -1153,9 +1327,17 @@ fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
             record,
             plain_text_only,
             prepared,
+            passive_remote,
             completion,
         } = req;
-        let res = apply_prepared_write_now(hwnd, state, &record, plain_text_only, prepared);
+        let res = apply_prepared_write_now(
+            hwnd,
+            state,
+            &record,
+            plain_text_only,
+            prepared,
+            passive_remote,
+        );
         if let Err(ref e) = res {
             warn!("failed writing remote/history item to Windows clipboard: {e}");
         }
@@ -1180,7 +1362,14 @@ async fn prepare_clipboard_write_async(
     rec: &PasteRecord,
     plain_text_only: bool,
     eager_files: bool,
+    is_passive_remote: bool,
 ) -> Result<PreparedClipboardWrite, PlatformError> {
+    if is_passive_remote && !evaluate_engine_remote_policy(state, rec).should_apply() {
+        return Err(PlatformError::Other(
+            "remote clipboard policy forbids automatic download/apply".into(),
+        ));
+    }
+
     // File record: passive remote arrivals keep delayed CF_HDROP so zero bytes transfer until Ctrl+V;
     // explicit user Copy/Auto-paste eagerly stages the verified file bundle so failures report
     // accurately and Auto-paste never races delayed rendering.
@@ -1208,6 +1397,7 @@ async fn prepare_clipboard_write_async(
         return Ok(PreparedClipboardWrite::DelayedFile(DelayedFileOffer {
             record: rec.clone(),
             staging_dir,
+            is_passive_remote,
         }));
     }
 
@@ -1264,10 +1454,55 @@ fn apply_prepared_write_now(
     record: &PasteRecord,
     plain_text_only: bool,
     prepared: PreparedClipboardWrite,
+    passive_remote: Option<PassiveRemoteGuard>,
 ) -> Result<(), PlatformError> {
+    if let Some(guard) = passive_remote {
+        if let RemotePastePolicyDecision::HistoryOnly { reason } =
+            evaluate_engine_remote_policy(state, record)
+        {
+            debug!(
+                item_id = %record.id,
+                reason,
+                "aborted passive Windows clipboard write before OpenClipboard due to policy"
+            );
+            return Ok(());
+        }
+        if let Err(reason) = check_passive_remote_commit(state, guard.baseline_seq, record) {
+            debug!(
+                item_id = %record.id,
+                reason,
+                "aborted passive Windows clipboard write before OpenClipboard due to newer local revision"
+            );
+            return Ok(());
+        }
+    }
+
     open_clipboard_with_retry(hwnd)?;
     {
         let _guard = ClipboardCloseGuard;
+
+        // Atomic final guard inside OpenClipboard BEFORE EmptyClipboard() so no other app can
+        // race a local copy between our sequence check and clearing the clipboard.
+        if let Some(guard) = passive_remote {
+            if let RemotePastePolicyDecision::HistoryOnly { reason } =
+                evaluate_engine_remote_policy(state, record)
+            {
+                debug!(
+                    item_id = %record.id,
+                    reason,
+                    "aborted passive Windows clipboard write before EmptyClipboard due to policy"
+                );
+                return Ok(());
+            }
+            if let Err(reason) = check_passive_remote_commit(state, guard.baseline_seq, record) {
+                debug!(
+                    item_id = %record.id,
+                    reason,
+                    "aborted passive Windows clipboard write before EmptyClipboard due to newer local revision"
+                );
+                return Ok(());
+            }
+        }
 
         unsafe {
             EmptyClipboard();
@@ -1328,6 +1563,13 @@ fn apply_prepared_write_now(
             .lock()
             .expect("revision tracker lock")
             .mark_self_write(unsafe { GetClipboardSequenceNumber() });
+        if passive_remote.is_some() {
+            state
+                .remote_revision
+                .lock()
+                .expect("remote revision lock")
+                .note_remote_applied(record.created_hlc);
+        }
         state
             .engine
             .note_clipboard_materialized(record, plain_text_only);
@@ -1343,6 +1585,16 @@ fn fulfill_delayed_hdrop(state: &SharedHookState) {
     let Some(offer) = offer else {
         return;
     };
+
+    if offer.is_passive_remote
+        && !evaluate_engine_remote_policy(state, &offer.record).should_apply()
+    {
+        debug!(
+            item_id = %offer.record.id,
+            "skipped delayed CF_HDROP pull because current Windows policy forbids it"
+        );
+        return;
+    }
 
     let paths = match state.runtime.block_on(
         state
@@ -1450,6 +1702,7 @@ mod tests {
                 1,
                 DEFAULT_MAX_SAME_REV_RETRIES,
             )),
+            remote_revision: Mutex::new(WindowsRemoteRevisionState::new()),
             capture_wake: Arc::new(Notify::new()),
             stop_flag: AtomicBool::new(false),
             staging_root,
@@ -1540,7 +1793,8 @@ mod tests {
             expires_at_ms: None,
             relay_seen: Vec::new(),
         };
-        let fetch_res = prepare_clipboard_write_async(&state, &missing_blob_rec, false, true).await;
+        let fetch_res =
+            prepare_clipboard_write_async(&state, &missing_blob_rec, false, true, false).await;
         assert!(
             fetch_res.is_err(),
             "missing remote blob must fail before EmptyClipboard"
@@ -1575,7 +1829,8 @@ mod tests {
             expires_at_ms: None,
             relay_seen: Vec::new(),
         };
-        let decode_res = prepare_clipboard_write_async(&state, &corrupt_rec, false, true).await;
+        let decode_res =
+            prepare_clipboard_write_async(&state, &corrupt_rec, false, true, false).await;
         assert!(
             decode_res.is_err(),
             "corrupt image must fail decode before EmptyClipboard"
@@ -1620,9 +1875,10 @@ mod tests {
             expires_at_ms: None,
             relay_seen: Vec::new(),
         };
-        let prepared = prepare_clipboard_write_async(&state, &valid_tiff_rec, false, true)
-            .await
-            .expect("valid TIFF blob should prepare cleanly");
+        let prepared =
+            prepare_clipboard_write_async(&state, &valid_tiff_rec, false, true, false)
+                .await
+                .expect("valid TIFF blob should prepare cleanly");
         match prepared {
             PreparedClipboardWrite::Image(img) => {
                 assert_eq!(img.tiff_bytes.as_deref(), Some(tiff_bytes.as_slice()));
@@ -1704,13 +1960,15 @@ mod tests {
         };
 
         // Passive remote write keeps lazy delayed CF_HDROP without eagerly pulling bytes
-        let passive = prepare_clipboard_write_async(&state, &missing_file_rec, false, false)
-            .await
-            .expect("passive remote file should prepare DelayedFile");
+        let passive =
+            prepare_clipboard_write_async(&state, &missing_file_rec, false, false, true)
+                .await
+                .expect("passive remote file should prepare DelayedFile");
         assert!(matches!(passive, PreparedClipboardWrite::DelayedFile(_)));
 
         // Explicit eager write (desktop Copy / Auto-paste) MUST fail if the file cannot be staged
-        let eager_missing = prepare_clipboard_write_async(&state, &missing_file_rec, false, true).await;
+        let eager_missing =
+            prepare_clipboard_write_async(&state, &missing_file_rec, false, true, false).await;
         assert!(
             eager_missing.is_err(),
             "explicit file write must report failure when remote blob is unavailable"
@@ -1732,9 +1990,10 @@ mod tests {
             .storage()
             .insert_or_merge_paste(&cached_rec, &[], false)
             .expect("persist cached file record in storage");
-        let eager_ok = prepare_clipboard_write_async(&state, &cached_rec, false, true)
-            .await
-            .expect("cached file should prepare EagerFiles");
+        let eager_ok =
+            prepare_clipboard_write_async(&state, &cached_rec, false, true, false)
+                .await
+                .expect("cached file should prepare EagerFiles");
         match eager_ok {
             PreparedClipboardWrite::EagerFiles(paths) => {
                 assert_eq!(paths.len(), 1);
@@ -2199,5 +2458,272 @@ mod tests {
         let _ = owner_thread.join();
         svc.stop();
         engine.shutdown();
+    }
+
+    fn write_plain_text_without_origin(text: &str) -> Result<u32, PlatformError> {
+        open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(500))?;
+        let _guard = ClipboardCloseGuard;
+        unsafe {
+            EmptyClipboard();
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+        set_global_bytes(CF_UNICODETEXT as u32, &bytes)?;
+        Ok(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    fn read_plain_text_now() -> Result<Option<String>, PlatformError> {
+        open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(500))?;
+        let _guard = ClipboardCloseGuard;
+        Ok(read_unicode_text())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_windows_remote_paste_respects_policy_modes_size_cap_local_revision_and_manual_copy()
+    {
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            eprintln!("skipping native Win32 policy test: desktop clipboard unavailable");
+            return;
+        };
+
+        let sender_dir = tempdir().unwrap();
+        let receiver_dir = tempdir().unwrap();
+        let sender = start_isolated_engine(sender_dir.path()).await;
+        let receiver = start_isolated_engine(receiver_dir.path()).await;
+        let mut rx_events = receiver.subscribe();
+
+        let pin = sender
+            .start_pairing_acceptor(unisync_protocol::PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap();
+        receiver
+            .pair_with_pin(sender.local_quic_addr(), &pin)
+            .await
+            .expect("pair isolated engines");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        use unisync_core::{ClipboardDownloadMode, ClipboardDownloadPolicy};
+        let off = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::Off,
+            limit_bytes: 0,
+        };
+        let text_only = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::TextOnly,
+            limit_bytes: 0,
+        };
+        let cap_128 = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::SizeLimit,
+            limit_bytes: 128,
+        };
+
+        let initial_sentinel = "UniSync QA local sentinel — must not be overwritten";
+        write_plain_text_without_origin(initial_sentinel).expect("seed local sentinel");
+
+        receiver
+            .set_clipboard_download_policy(off, false)
+            .expect("set receiver policy Off");
+        let receiver_svc =
+            WindowsClipboardService::start(receiver.clone(), receiver_dir.path().join("staging"))
+                .expect("start receiver service in Off mode");
+
+        // 1. Policy Off: remote text arrives in history ONLY, OS clipboard stays untouched
+        let off_text = "QA remote text while Off";
+        let sent_off = sender
+            .capture_local_text(off_text.into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("capture off text");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::RemotePasteReceived(rec)) = rx_events.recv().await {
+                    if rec.id == sent_off.id {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("receiver received remote text in Off mode");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(initial_sentinel),
+            "Off mode must NEVER overwrite local OS clipboard"
+        );
+
+        // Explicit manual write_record_and_wait MUST still work even while policy is Off!
+        receiver_svc
+            .write_record_and_wait(sent_off.clone(), true)
+            .await
+            .expect("manual write must succeed even when auto policy is Off");
+        assert_eq!(read_plain_text_now().unwrap().as_deref(), Some(off_text));
+
+        // 2. Policy TextOnly: remote text auto-applies, but remote image & file NEVER pull or apply
+        receiver
+            .set_clipboard_download_policy(text_only, false)
+            .expect("set receiver policy TextOnly");
+        let text_only_msg = "QA remote text in TextOnly mode";
+        let sent_text_only = sender
+            .capture_local_text(text_only_msg.into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("capture text_only msg");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if read_plain_text_now().ok().flatten().as_deref() == Some(text_only_msg) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("TextOnly mode must auto-apply remote text when no newer local copy exists");
+
+        // Remote image under TextOnly -> history only, ZERO blob pull, clipboard remains text_only_msg
+        let png_bytes = encode_rgb(ImageFormat::Png);
+        let sent_img = sender
+            .capture_local_image(
+                png_bytes.clone(),
+                "image/png".into(),
+                Some(4),
+                Some(3),
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .expect("capture remote image");
+        let img_hash = sent_img.representations[0].blob_ref.as_ref().unwrap().blob_hash;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::RemotePasteReceived(rec)) = rx_events.recv().await {
+                    if rec.id == sent_img.id {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("receiver received remote image metadata");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !receiver.blob_store().has_blob(&img_hash),
+            "TextOnly policy must NEVER auto-pull remote image blob"
+        );
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(text_only_msg),
+            "TextOnly policy must NEVER clobber clipboard on remote image arrival"
+        );
+
+        // Remote file under TextOnly -> history only, ZERO CF_HDROP applied
+        let sample_file = sender_dir.path().join("qa-policy-sample.txt");
+        std::fs::write(&sample_file, vec![b'A'; 256]).unwrap();
+        let sent_file = sender
+            .capture_local_files(vec![sample_file.clone()], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("capture remote file");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::RemotePasteReceived(rec)) = rx_events.recv().await {
+                    if rec.id == sent_file.id {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("receiver received remote file metadata");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) },
+            0,
+            "TextOnly policy must NEVER apply CF_HDROP to Windows clipboard"
+        );
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(text_only_msg)
+        );
+
+        // 3. Policy SizeLimit(128 bytes): 256-byte file stays blocked; 40-byte file applies CF_HDROP
+        receiver
+            .set_clipboard_download_policy(cap_128, false)
+            .expect("set receiver policy SizeLimit(128)");
+        let large_file = sender_dir.path().join("over-cap.txt");
+        std::fs::write(&large_file, vec![b'B'; 256]).unwrap();
+        let sent_large = sender
+            .capture_local_files(vec![large_file], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("capture over-cap file");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::RemotePasteReceived(rec)) = rx_events.recv().await {
+                    if rec.id == sent_large.id {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("receiver received over-cap file metadata");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) },
+            0,
+            "Over-limit file must NEVER apply CF_HDROP to Windows clipboard"
+        );
+
+        let small_file = sender_dir.path().join("under-cap.txt");
+        std::fs::write(&small_file, b"small 40-byte file fits inside 128B cap").unwrap();
+        let sent_small = sender
+            .capture_local_files(vec![small_file], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("capture under-cap file");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if unsafe {
+                    IsClipboardFormatAvailable(formats().origin) != 0
+                        && IsClipboardFormatAvailable(CF_HDROP as u32) != 0
+                } {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Under-limit file should apply delayed CF_HDROP to Windows clipboard");
+        assert_eq!(sent_small.primary_type, PasteType::File);
+
+        // 4. Newer local copy guard: if local clipboard sequence moved before/while passive write
+        //    commits, apply_prepared_write_now MUST abort before EmptyClipboard()!
+        let newer_local = "User's newer local Win32 clipboard copy";
+        let local_seq = write_plain_text_without_origin(newer_local).expect("write local copy");
+        let stale_baseline_seq = local_seq.wrapping_sub(1);
+        let prepared_text = prepare_text_write(&sent_text_only, false).unwrap();
+        apply_prepared_write_now(
+            receiver_svc.hwnd as HWND,
+            &receiver_svc.shared,
+            &sent_text_only,
+            false,
+            PreparedClipboardWrite::Text(prepared_text),
+            Some(PassiveRemoteGuard {
+                baseline_seq: stale_baseline_seq,
+            }),
+        )
+        .expect("guarded passive write returns Ok without clobbering");
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(newer_local),
+            "Newer local OS clipboard sequence MUST NOT be clobbered by stale passive remote write"
+        );
+
+        receiver_svc.stop();
+        sender.shutdown();
+        receiver.shutdown();
     }
 }

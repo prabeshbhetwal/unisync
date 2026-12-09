@@ -260,8 +260,10 @@ jobs:
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
-      - name: Typecheck iOS SwiftUI App Sources
-        run: xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios17.0-simulator apps/ios/UniSyncIOS/*.swift
+      - name: Typecheck iOS SwiftUI App & Share Extension Sources
+        run: |
+          xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios17.0-simulator apps/ios/UniSyncShared/*.swift apps/ios/UniSyncIOS/*.swift
+          xcrun --sdk iphonesimulator swiftc -typecheck -application-extension -target arm64-apple-ios17.0-simulator apps/ios/UniSyncShared/*.swift apps/ios/UniSyncShareExtension/*.swift
       - name: Derive Sparkle SUPublicEDKey for iOS C-ABI
         env:
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
@@ -290,9 +292,9 @@ jobs:
             -library target/aarch64-apple-ios/release/libunisync_ffi.a -headers ios-stage/headers \
             -library target/aarch64-apple-ios-sim/release/libunisync_ffi.a -headers ios-stage/headers \
             -output ios-stage/UniSyncFFI.xcframework
-          cp -R apps/ios/UniSyncIOS apps/ios/UniSyncUITests apps/ios/UniSync.xcodeproj ios-stage/
-          cp apps/ios/UniSyncInfo.plist apps/ios/README.md ios-stage/
-      - name: Link the native app for iOS and iOS Simulator
+          cp -R apps/ios/UniSyncShared apps/ios/UniSyncIOS apps/ios/UniSyncShareExtension apps/ios/UniSyncSharedTests apps/ios/UniSyncUITests apps/ios/UniSync.xcodeproj ios-stage/
+          cp apps/ios/UniSyncInfo.plist apps/ios/UniSync.entitlements apps/ios/UniSyncShareExtensionInfo.plist apps/ios/UniSyncShareExtension.entitlements apps/ios/README.md ios-stage/
+      - name: Link the native app & Share Extension for iOS and iOS Simulator
         run: |
           for destination in 'generic/platform=iOS' 'generic/platform=iOS Simulator'; do
             xcodebuild -project ios-stage/UniSync.xcodeproj -scheme UniSync \
@@ -303,7 +305,7 @@ jobs:
         run: |
           cp apps/ios/test-simulator.sh ios-stage/
           cd ios-stage
-          zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncIOS UniSyncUITests UniSync.xcodeproj UniSyncInfo.plist README.md test-simulator.sh
+          zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncShared UniSyncIOS UniSyncShareExtension UniSyncSharedTests UniSyncUITests UniSync.xcodeproj UniSyncInfo.plist UniSync.entitlements UniSyncShareExtensionInfo.plist UniSyncShareExtension.entitlements README.md test-simulator.sh
       - uses: actions/upload-artifact@v4
         with:
           name: unisync-ios-xcframework

@@ -2,7 +2,6 @@ package org.unisync.android.ui.components
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Accessibility
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Bolt
@@ -89,7 +88,6 @@ object UniSyncIcons {
     val Qr: ImageVector get() = Icons.Rounded.QrCode2
     val PinCode: ImageVector get() = Icons.Rounded.Pin
     val Keyboard: ImageVector get() = Icons.Rounded.Keyboard
-    val Accessibility: ImageVector get() = Icons.Rounded.Accessibility
     val Notifications: ImageVector get() = Icons.Rounded.Notifications
     val Phone: ImageVector get() = Icons.Rounded.PhoneAndroid
     val Computer: ImageVector get() = Icons.Rounded.Computer

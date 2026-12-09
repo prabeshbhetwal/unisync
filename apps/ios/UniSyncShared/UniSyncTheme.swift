@@ -333,7 +333,8 @@ enum AccentPalette: String, CaseIterable, Identifiable {
     private let defaults: UserDefaults
     @Published var mode: ThemeMode { didSet { defaults.set(mode.rawValue, forKey: "appearance.mode") } }
     @Published var accent: AccentPalette { didSet { defaults.set(accent.rawValue, forKey: "appearance.accent") } }
-    init(defaults: UserDefaults = UserDefaults(suiteName: "group.org.unisync.shared") ?? .standard) {
+    init(defaults: UserDefaults = UniSyncSharedContainer.sharedDefaults()) {
+        UniSyncSharedContainer.migrateLegacyAppearanceDefaultsIfNeeded(shared: defaults)
         self.defaults = defaults
         mode = ThemeMode(rawValue: defaults.string(forKey: "appearance.mode") ?? "") ?? .system
         accent = AccentPalette(rawValue: defaults.string(forKey: "appearance.accent") ?? "") ?? .indigo

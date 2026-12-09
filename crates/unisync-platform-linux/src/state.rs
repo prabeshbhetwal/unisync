@@ -8,6 +8,250 @@ use crate::DisplayBackend;
 use std::ffi::OsStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use unisync_protocol::{
+    ClipboardDownloadMode, ClipboardDownloadPolicy, HlcTimestamp, PasteRecord,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemotePastePolicyDecision {
+    ApplyToClipboard,
+    HistoryOnly { reason: &'static str },
+}
+
+impl RemotePastePolicyDecision {
+    pub fn should_apply(self) -> bool {
+        matches!(self, Self::ApplyToClipboard)
+    }
+}
+
+/// Returns `true` when `record` carries a binary media/file attachment (as opposed to ordinary
+/// text, link, rich text, or color).
+pub fn is_attachment_record(record: &PasteRecord) -> bool {
+    record.primary_type.is_media_or_file()
+        || record
+            .representations
+            .iter()
+            .any(|rep| rep.rep_type.is_media_or_file() || rep.blob_ref.is_some())
+}
+
+/// Computes the total attachment bytes for a copied clipboard record, or `None` for ordinary
+/// text/link/rich-text/color items with no binary media/file attachments.
+pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
+    if !is_attachment_record(record) {
+        return None;
+    }
+
+    let mut total = 0u64;
+    for rep in &record.representations {
+        if rep.rep_type.is_media_or_file() || rep.blob_ref.is_some() {
+            let rep_bytes = if let Some(bref) = &rep.blob_ref {
+                let manifest_sum = bref
+                    .file_manifest
+                    .iter()
+                    .filter(|entry| !entry.is_dir)
+                    .fold(0u64, |acc, entry| acc.saturating_add(entry.size_bytes));
+                bref.total_size_bytes.max(manifest_sum)
+            } else {
+                rep.inline_data
+                    .as_ref()
+                    .map(|bytes| bytes.len() as u64)
+                    .unwrap_or(0)
+                    .max(rep.size_bytes)
+            };
+            total = total.saturating_add(rep_bytes);
+        }
+    }
+
+    Some(total.max(record.total_size_bytes))
+}
+
+/// Evaluates whether `record` may be automatically downloaded and applied to the Linux X11 or
+/// Wayland clipboard under `policy` on this receiving device.
+pub fn evaluate_remote_clipboard_policy(
+    policy: ClipboardDownloadPolicy,
+    record: &PasteRecord,
+) -> RemotePastePolicyDecision {
+    if !policy.is_valid() {
+        return RemotePastePolicyDecision::HistoryOnly {
+            reason: "policy_invalid",
+        };
+    }
+    match record_attachment_bytes(record) {
+        None => {
+            if policy.allows_text() {
+                RemotePastePolicyDecision::ApplyToClipboard
+            } else {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_off",
+                }
+            }
+        }
+        Some(attachment_bytes) => {
+            if policy.allows_attachment(attachment_bytes) {
+                RemotePastePolicyDecision::ApplyToClipboard
+            } else if policy.mode == ClipboardDownloadMode::Off {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_off",
+                }
+            } else if policy.mode == ClipboardDownloadMode::TextOnly {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_text_only_forbids_attachments",
+                }
+            } else {
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "policy_attachment_exceeds_size_limit",
+                }
+            }
+        }
+    }
+}
+
+/// Shared local-revision guard coordinating the Linux monitor loop and remote paste applier
+/// across both Wayland and X11 fallback paths so remote pastes never clobber a newer local copy.
+#[derive(Debug, Default, Clone)]
+pub struct LinuxRemoteRevisionGuard {
+    local_generation: u64,
+    last_observed_hash: Option<[u8; 32]>,
+    last_self_write_hashes: Vec<[u8; 32]>,
+    latest_local_hlc: Option<HlcTimestamp>,
+    last_applied_remote_hlc: Option<HlcTimestamp>,
+    last_ignored_local_change_ms: Option<u64>,
+}
+
+impl LinuxRemoteRevisionGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn local_generation(&self) -> u64 {
+        self.local_generation
+    }
+
+    /// Seeds the initial clipboard fingerprint observed at monitor startup without marking a new
+    /// local user copy generation.
+    pub fn seed_initial_hash(&mut self, hash: [u8; 32]) {
+        if self.last_observed_hash.is_none() {
+            self.last_observed_hash = Some(hash);
+        }
+    }
+
+    /// Records a genuine new local clipboard snapshot observed by the monitor or live probe.
+    pub fn note_local_snapshot_observed(&mut self, hash: [u8; 32]) {
+        if self.last_observed_hash != Some(hash) && !self.last_self_write_hashes.contains(&hash) {
+            self.local_generation = self.local_generation.wrapping_add(1);
+            self.last_observed_hash = Some(hash);
+            self.last_self_write_hashes.clear();
+        }
+    }
+
+    /// Records the HLC of a newly captured local clipboard item.
+    pub fn note_local_capture(&mut self, hlc: HlcTimestamp) {
+        if self.latest_local_hlc.is_none_or(|prev| hlc > prev) {
+            self.latest_local_hlc = Some(hlc);
+        }
+    }
+
+    /// Records a local clipboard change ignored by privacy policy (e.g. concealed password).
+    pub fn note_ignored_local_change(&mut self, observed_at_ms: u64) {
+        self.local_generation = self.local_generation.wrapping_add(1);
+        self.last_self_write_hashes.clear();
+        if self
+            .last_ignored_local_change_ms
+            .is_none_or(|prev| observed_at_ms > prev)
+        {
+            self.last_ignored_local_change_ms = Some(observed_at_ms);
+        }
+    }
+
+    /// Records UniSync's own clipboard write so subsequent live probes recognize it as our own
+    /// write rather than an unpolled local user copy.
+    pub fn note_self_write(
+        &mut self,
+        hashes: Vec<[u8; 32]>,
+        applied_remote_hlc: Option<HlcTimestamp>,
+    ) {
+        if let Some(&first) = hashes.first() {
+            self.last_observed_hash = Some(first);
+        }
+        self.last_self_write_hashes = hashes;
+        if let Some(hlc) = applied_remote_hlc {
+            if self.last_applied_remote_hlc.is_none_or(|prev| hlc > prev) {
+                self.last_applied_remote_hlc = Some(hlc);
+            }
+        }
+    }
+
+    fn is_unpolled_local_hash(&self, live_hash: [u8; 32]) -> bool {
+        self.last_observed_hash.is_some_and(|known| known != live_hash)
+            && !self.last_self_write_hashes.contains(&live_hash)
+    }
+
+    /// Pre-prepare check executed BEFORE collecting remote text or pulling remote blobs.
+    pub fn can_accept_remote_paste(
+        &mut self,
+        live_clipboard_hash: Option<[u8; 32]>,
+        record_hlc: HlcTimestamp,
+    ) -> Result<u64, &'static str> {
+        if let Some(live_hash) = live_clipboard_hash {
+            if self.last_observed_hash.is_none() && self.last_self_write_hashes.is_empty() {
+                self.last_observed_hash = Some(live_hash);
+            } else if self.is_unpolled_local_hash(live_hash) {
+                self.note_local_snapshot_observed(live_hash);
+                return Err("newer_unpolled_local_clipboard_content");
+            }
+        }
+        if self.latest_local_hlc.is_some_and(|local| local > record_hlc) {
+            return Err("newer_local_paste_exists");
+        }
+        if self
+            .last_ignored_local_change_ms
+            .is_some_and(|ignored_ms| record_hlc.physical_ms < ignored_ms)
+        {
+            return Err("newer_ignored_local_clipboard_change");
+        }
+        if self
+            .last_applied_remote_hlc
+            .is_some_and(|applied| applied > record_hlc)
+        {
+            return Err("newer_remote_paste_already_applied");
+        }
+        Ok(self.local_generation)
+    }
+
+    /// Final guard executed right BEFORE destructive X11/Wayland clipboard writes.
+    pub fn can_commit_remote_paste(
+        &mut self,
+        baseline_generation: u64,
+        live_clipboard_hash: Option<[u8; 32]>,
+        record_hlc: HlcTimestamp,
+    ) -> Result<(), &'static str> {
+        if self.local_generation != baseline_generation {
+            return Err("local_clipboard_changed_before_write");
+        }
+        if let Some(live_hash) = live_clipboard_hash {
+            if self.is_unpolled_local_hash(live_hash) {
+                self.note_local_snapshot_observed(live_hash);
+                return Err("newer_unpolled_local_clipboard_content");
+            }
+        }
+        if self.latest_local_hlc.is_some_and(|local| local > record_hlc) {
+            return Err("newer_local_paste_exists");
+        }
+        if self
+            .last_ignored_local_change_ms
+            .is_some_and(|ignored_ms| record_hlc.physical_ms < ignored_ms)
+        {
+            return Err("newer_ignored_local_clipboard_change");
+        }
+        if self
+            .last_applied_remote_hlc
+            .is_some_and(|applied| applied > record_hlc)
+        {
+            return Err("newer_remote_paste_already_applied");
+        }
+        Ok(())
+    }
+}
 
 pub const NORMAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const MIN_RECOVERY_BACKOFF: Duration = Duration::from_millis(500);
@@ -549,5 +793,135 @@ mod tests {
             detect_display_backend_from_env(Some(OsStr::new("")), Some(OsStr::new(""))),
             None
         );
+    }
+
+    #[test]
+    fn linux_remote_policy_and_revision_guard_enforce_limits_and_preserve_newer_local_copy() {
+        use unisync_protocol::{
+            BlobRef, DeviceId, FileEntry, PasteRepresentation, PasteType, PlatformKind,
+        };
+        use uuid::Uuid;
+
+        const MIB: u64 = 1024 * 1024;
+        let off = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::Off,
+            limit_bytes: 0,
+        };
+        let text_only = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::TextOnly,
+            limit_bytes: 0,
+        };
+        let linux_default = ClipboardDownloadPolicy::for_platform(PlatformKind::Linux);
+        assert_eq!(
+            linux_default,
+            ClipboardDownloadPolicy {
+                mode: ClipboardDownloadMode::SizeLimit,
+                limit_bytes: 25 * MIB,
+            }
+        );
+
+        let dev_remote = DeviceId::from_ed25519_pub(&[2u8; 32]);
+        let dev_local = DeviceId::from_ed25519_pub(&[1u8; 32]);
+        let make_rec = |ms: u64, pt: PasteType, bytes: u64| PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev_remote,
+            created_hlc: HlcTimestamp::new(ms, 0, dev_remote),
+            updated_hlc: HlcTimestamp::new(ms, 0, dev_remote),
+            primary_type: pt,
+            content_hash: [4; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: pt,
+                mime_type: if pt == PasteType::Image {
+                    "image/png".into()
+                } else {
+                    "text/plain".into()
+                },
+                inline_data: (!pt.is_media_or_file()).then(|| b"hello linux".to_vec()),
+                blob_ref: pt.is_media_or_file().then(|| BlobRef {
+                    blob_hash: [4; 32],
+                    total_size_bytes: bytes,
+                    file_name: Some("doc.pdf".into()),
+                    image_width: None,
+                    image_height: None,
+                    thumbnail_bytes: None,
+                    file_manifest: if pt == PasteType::File {
+                        vec![FileEntry {
+                            relative_path: "doc.pdf".into(),
+                            size_bytes: bytes,
+                            blake3: [4; 32],
+                            is_dir: false,
+                            unix_mode: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                size_bytes: bytes,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: bytes,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+
+        let text = make_rec(2000, PasteType::Text, 11);
+        let file_25m = make_rec(2001, PasteType::File, 25 * MIB);
+        let file_over = make_rec(2002, PasteType::File, 25 * MIB + 1);
+        let img_small = make_rec(2003, PasteType::Image, 1024);
+
+        assert!(!evaluate_remote_clipboard_policy(off, &text).should_apply());
+        assert!(evaluate_remote_clipboard_policy(text_only, &text).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(text_only, &img_small).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(text_only, &file_25m).should_apply());
+        assert!(evaluate_remote_clipboard_policy(linux_default, &file_25m).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(linux_default, &file_over).should_apply());
+
+        // Revision guard: unpolled local clipboard change blocks before prepare & before write
+        let mut guard = LinuxRemoteRevisionGuard::new();
+        let initial_hash = *blake3::hash(b"initial").as_bytes();
+        let local_new_hash = *blake3::hash(b"user copied locally").as_bytes();
+        let remote_hash = *blake3::hash(b"remote text").as_bytes();
+
+        guard.seed_initial_hash(initial_hash);
+        let gen0 = guard
+            .can_accept_remote_paste(Some(initial_hash), HlcTimestamp::new(3000, 0, dev_remote))
+            .expect("unchanged clipboard accepts remote paste");
+
+        // User copies locally mid-flight (before monitor polled it) -> commit MUST abort!
+        assert!(guard
+            .can_commit_remote_paste(gen0, Some(local_new_hash), HlcTimestamp::new(3000, 0, dev_remote))
+            .is_err());
+
+        // Monitor captures that local copy at HLC 4000 -> older remote HLC 3500 blocked
+        guard.note_local_capture(HlcTimestamp::new(4000, 0, dev_local));
+        assert!(guard
+            .can_accept_remote_paste(Some(local_new_hash), HlcTimestamp::new(3500, 0, dev_remote))
+            .is_err());
+
+        // Newer remote HLC 5000 accepted and applied
+        let gen1 = guard
+            .can_accept_remote_paste(Some(local_new_hash), HlcTimestamp::new(5000, 0, dev_remote))
+            .expect("newer remote HLC accepted");
+        assert!(guard
+            .can_commit_remote_paste(gen1, Some(local_new_hash), HlcTimestamp::new(5000, 0, dev_remote))
+            .is_ok());
+        guard.note_self_write(vec![remote_hash], Some(HlcTimestamp::new(5000, 0, dev_remote)));
+
+        // Subsequent remote HLC 6000 sees our own self-write hash -> NOT treated as local user edit
+        let gen2 = guard
+            .can_accept_remote_paste(Some(remote_hash), HlcTimestamp::new(6000, 0, dev_remote))
+            .expect("self-written hash allows newer remote paste");
+        assert!(guard
+            .can_commit_remote_paste(gen2, Some(remote_hash), HlcTimestamp::new(6000, 0, dev_remote))
+            .is_ok());
     }
 }

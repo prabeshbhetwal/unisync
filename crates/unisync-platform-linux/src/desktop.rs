@@ -236,8 +236,16 @@ pub fn set_autostart(enabled: bool, exec_path: &str) -> Result<PathBuf, LinuxPla
     let desktop_file = dir.join("unisync.desktop");
     if enabled {
         std::fs::create_dir_all(&dir)?;
+        let exec_trimmed = exec_path.trim();
+        let exec_cmd = if exec_trimmed.ends_with("--minimized") {
+            exec_trimmed.to_string()
+        } else if exec_trimmed.contains(' ') && !exec_trimmed.starts_with('"') {
+            format!("\"{exec_trimmed}\" --minimized")
+        } else {
+            format!("{exec_trimmed} --minimized")
+        };
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=UniSync\nComment=Free E2EE Universal Clipboard\nExec={exec_path}\nX-GNOME-Autostart-enabled=true\n"
+            "[Desktop Entry]\nType=Application\nName=UniSync\nComment=Free E2EE Universal Clipboard\nExec={exec_cmd}\nX-GNOME-Autostart-enabled=true\n"
         );
         std::fs::write(&desktop_file, content)?;
     } else if desktop_file.exists() {

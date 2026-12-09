@@ -1000,6 +1000,73 @@
   gap: var(--us-space-2);
 }
 
+.ws-policy-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--us-space-1_5);
+  padding: var(--us-space-2_5, 10px) var(--us-space-3);
+  border-radius: var(--us-radius-md);
+  background: var(--us-surface-base);
+  border: var(--hairline);
+}
+
+.ws-policy-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--us-space-2);
+}
+
+.ws-policy-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--us-space-2);
+  padding: var(--us-space-2) var(--us-space-3);
+  border-radius: var(--us-radius-md);
+  background: var(--us-surface-base);
+  border: var(--control-border);
+  cursor: pointer;
+  transition:
+    background-color var(--us-time-fast, 120ms) ease,
+    border-color var(--us-time-fast, 120ms) ease;
+}
+
+.ws-policy-option input[type="radio"] {
+  margin-top: 3px;
+  flex: none;
+  accent-color: var(--us-accent-solid);
+}
+
+.ws-policy-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ws-policy-option.is-selected {
+  background: var(--us-accent-subtle);
+  border-color: var(--us-accent-solid);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ws-policy-option:hover {
+    border-color: var(--us-border-strong);
+  }
+}
+
+.ws-policy-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--us-space-1_5);
+}
+
+.ws-policy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--us-space-2);
+  align-items: center;
+}
+
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
   .ws-spin {

@@ -13,7 +13,6 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,19 +23,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon as MaterialIcon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,8 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.unisync.android.R
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.service.UniSyncQuickTileService
@@ -63,8 +57,6 @@ import org.unisync.android.ui.state.readCaptureLayers
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
-
-private enum class Layer { SERVICE, IME }
 
 private fun openSettings(context: Context, action: String) {
     val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -105,22 +97,16 @@ fun CaptureScreen(
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var tick by remember { mutableIntStateOf(0) }
-    var showA11yDisclosure by remember { mutableStateOf(false) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { tick++ }
     val layers: CaptureLayers = remember(tick, prefs.tileRequested) { readCaptureLayers(context, prefs.tileRequested) }
     val coverage = layers.coverage()
+    val engineState by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
+    val serviceRunning = engineState == UniSyncForegroundService.EngineState.READY
+    val serviceStarting = engineState == UniSyncForegroundService.EngineState.STARTING
 
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        UniSyncForegroundService.start(context)
-        scope.launch { delay(700); tick++ }
-    }
-
-    val recommended: Layer? = when {
-        !layers.serviceRunning -> Layer.SERVICE
-        coverage == CaptureCoverage.BASIC -> Layer.IME
-        else -> null
+        if (!UniSyncForegroundService.start(context)) actions.message("Couldn't start background sync")
     }
 
     LazyColumn(
@@ -137,7 +123,7 @@ fun CaptureScreen(
             val (style, icon) = when (coverage) {
                 CaptureCoverage.KEYBOARD -> PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
                 CaptureCoverage.SHORTCUTS -> PillStyle.INFO to UniSyncIcons.CheckCircle
-                CaptureCoverage.BASIC -> PillStyle.WARNING to UniSyncIcons.Warning
+                CaptureCoverage.BASIC -> PillStyle.INFO to UniSyncIcons.CheckCircle
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -173,25 +159,28 @@ fun CaptureScreen(
         item {
             CaptureLayerCard(
                 icon = UniSyncIcons.Notifications,
-                title = "Foreground service",
-                description = "Keeps sync running. Incoming text goes to your clipboard. Open the Clipboard tab to use incoming files and images.",
-                statusText = if (layers.serviceRunning) "Active" else "Stopped",
-                statusStyle = if (layers.serviceRunning) PillStyle.SUCCESS else PillStyle.WARNING,
-                statusIcon = if (layers.serviceRunning) UniSyncIcons.CheckCircle else UniSyncIcons.Warning,
-                actionLabel = if (layers.serviceRunning) "Stop" else "Start",
-                recommended = recommended == Layer.SERVICE,
+                title = "Background sync",
+                description = "Keeps your history syncing when you minimise UniSync or dismiss it from Recents. " +
+                    "Android may pause sync in the background. After a Force stop in Android Settings, open UniSync to resume.",
+                statusText = when (engineState) {
+                    UniSyncForegroundService.EngineState.READY -> "Active"
+                    UniSyncForegroundService.EngineState.STARTING -> "Starting…"
+                    UniSyncForegroundService.EngineState.FAILED -> "Couldn't start"
+                    UniSyncForegroundService.EngineState.STOPPED -> "Stopped"
+                },
+                statusStyle = if (serviceRunning) PillStyle.SUCCESS else PillStyle.NEUTRAL,
+                statusIcon = if (serviceRunning) UniSyncIcons.CheckCircle else null,
+                actionLabel = if (serviceRunning || serviceStarting) "Stop" else "Start",
                 onAction = {
-                    if (layers.serviceRunning) {
-                        context.stopService(Intent(context, UniSyncForegroundService::class.java))
-                        scope.launch { delay(500); tick++ }
+                    if (serviceRunning || serviceStarting) {
+                        UniSyncForegroundService.stop(context)
                     } else if (Build.VERSION.SDK_INT >= 33 &&
                         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
                         PackageManager.PERMISSION_GRANTED
                     ) {
                         notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    } else {
-                        UniSyncForegroundService.start(context)
-                        scope.launch { delay(700); tick++ }
+                    } else if (!UniSyncForegroundService.start(context)) {
+                        actions.message("Couldn't start background sync")
                     }
                 }
             )
@@ -215,16 +204,15 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Keyboard,
                 title = "UniSync Clipboard Keyboard",
-                description = "When selected as your keyboard, it can read the clipboard. Pasting attachments requires a compatible app.",
+                description = "Optional. Select it as the default keyboard for automatic capture and incoming text Paste while UniSync is in the background. Pasting attachments requires a compatible app.",
                 statusText = when {
                     !ime.imeEnabled -> "Not enabled"
                     !ime.imeDefault -> "Enabled · not default"
-                    else -> "Enabled"
+                    else -> "Selected"
                 },
                 statusStyle = if (ime.imeEnabled) PillStyle.SUCCESS else PillStyle.NEUTRAL,
                 statusIcon = if (ime.imeEnabled) UniSyncIcons.CheckCircle else null,
                 actionLabel = if (ime.imeEnabled && !ime.imeDefault) "Switch keyboard" else "Open keyboard settings",
-                recommended = recommended == Layer.IME,
                 onAction = {
                     if (ime.imeEnabled && !ime.imeDefault) {
                         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -236,41 +224,5 @@ fun CaptureScreen(
             )
         }
 
-        item {
-            CaptureLayerCard(
-                icon = UniSyncIcons.Accessibility,
-                title = "Accessibility capture",
-                description = "Detects some Copy actions and opens a brief capture window. Use Share → UniSync if an app’s Copy action goes undetected.",
-                statusText = if (layers.accessibilityOn) "On" else "Off",
-                statusStyle = if (layers.accessibilityOn) PillStyle.SUCCESS else PillStyle.NEUTRAL,
-                statusIcon = if (layers.accessibilityOn) UniSyncIcons.CheckCircle else null,
-                actionLabel = "Open accessibility settings",
-                onAction = { showA11yDisclosure = true }
-            )
-        }
-
-    }
-
-    if (showA11yDisclosure) {
-        AlertDialog(
-            onDismissRequest = { showA11yDisclosure = false },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            title = { Text("Accessibility access") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("UniSync checks supported click and notification labels for Copy actions and opens a window to read the clipboard.")
-                    Text("UniSync skips clips marked sensitive. You can turn Accessibility capture off in Android Settings.")
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showA11yDisclosure = false
-                    openSettings(context, Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                }) { Text("Continue", color = c.accent.fg) }
-            },
-            dismissButton = { TextButton(onClick = { showA11yDisclosure = false }) { Text("Not now") } }
-        )
     }
 }

@@ -23,6 +23,7 @@ struct PasteDetailSheet: View {
     private var liveItem: PasteItem { store.items.first { $0.id == item.id } ?? item }
     private var available: Bool { liveItem.cached || !attachments.isEmpty || imageBytes != nil }
     private var editing: Bool { !store.nativeMode && !attachment }
+    private var activeError: String? { errorText ?? store.itemErrors[item.id] }
 
     var body: some View {
         NavigationStack {
@@ -43,24 +44,33 @@ struct PasteDetailSheet: View {
                         textContent
                     }
                     if attachment {
-                        Label(available ? "On this device" : "Download from source device",
+                        Label(available ? "On this device" : availabilityLabel,
                               systemImage: available ? "internaldrive" : "icloud.and.arrow.down")
+                        if liveItem.keptOffline {
+                            Label("Kept offline", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.tint)
+                                .accessibilityIdentifier("detail.keptOfflineBadge")
+                        }
                         if let bytes = item.byteSize {
                             LabeledContent("Size", value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
                         }
                     }
                 } footer: {
-                    if attachment && !available {
-                        Text("Keep the source device online while UniSync retrieves the original.")
+                    if attachment {
+                        Text(attachmentFooterText)
                     }
                 }
 
                 if attachment {
                     Section("Actions") {
+                        if !available {
+                            Button("Download", systemImage: "arrow.down.circle") { operation = .download }
+                        }
+                        if !liveItem.keptOffline {
+                            Button("Keep Offline", systemImage: "arrow.down.to.line.circle") { operation = .keepOffline }
+                                .accessibilityIdentifier("detail.keepOffline")
+                        }
                         if item.type == .file {
-                            if !available {
-                                Button("Download", systemImage: "arrow.down.circle") { operation = .download }
-                            }
                             Button("Open", systemImage: "doc.text.magnifyingglass") { operation = .open }
                         } else {
                             Button("View Actual Size", systemImage: "arrow.up.left.and.arrow.down.right") { operation = .viewImage }
@@ -68,7 +78,7 @@ struct PasteDetailSheet: View {
                         }
                         Button("Save to Files", systemImage: "folder") { operation = .save }
                         Button("Share", systemImage: "square.and.arrow.up") { operation = .share }
-                    }.disabled(operation != nil)
+                    }.disabled(operation != nil || store.keepingOfflineIDs.contains(item.id))
                 }
                 if let recognition {
                     Section("Extracted text") {
@@ -79,8 +89,14 @@ struct PasteDetailSheet: View {
                         }
                     }
                 }
-                if let operation { ProgressView(operation.progressLabel) }
-                if let errorText { Text(errorText).foregroundStyle(.red).accessibilityLabel("Error: \(errorText)") }
+                if let operation {
+                    ProgressView(operation.progressLabel)
+                } else if store.keepingOfflineIDs.contains(item.id) {
+                    ProgressView("Saving for offline use…")
+                }
+                if let activeError {
+                    Text(activeError).foregroundStyle(.red).accessibilityLabel("Error: \(activeError)")
+                }
                 if !store.nativeMode { tagsSection }
                 Section {
                     Button("Copy \(item.type.title)", systemImage: "doc.on.doc") {
@@ -143,6 +159,34 @@ struct PasteDetailSheet: View {
         }
     }
 
+    private var availabilityLabel: String {
+        if store.canAutoDownload(liveItem) {
+            return store.circle.onlineCount > 0 ? "Waiting to download…" : "Waiting for \(item.sourceDevice)"
+        }
+        return "Download from source device"
+    }
+
+    private var attachmentFooterText: String {
+        if liveItem.keptOffline {
+            return "Kept persistently in UniSync's offline cache on this device."
+        }
+        if available {
+            return "Cached on this device. Choose Keep Offline to protect it from automatic cache cleanup."
+        }
+        let policy = store.clipboardPolicyState.effective
+        if !store.canAutoDownload(liveItem) {
+            switch policy.mode {
+            case .off:
+                return "Automatic clipboard download is off. Use Download or Keep Offline to retrieve the original from \(item.sourceDevice)."
+            case .textOnly:
+                return "Clipboard sync is set to text and links only. Use Download or Keep Offline to retrieve this attachment."
+            case .sizeLimit:
+                return "This item exceeds your \(ClipboardDownloadPolicy.formatLimit(policy.limitBytes)) auto-download limit. Keep \(item.sourceDevice) online and tap Download or Keep Offline."
+            }
+        }
+        return "Keep \(item.sourceDevice) online while UniSync retrieves the original."
+    }
+
     @ViewBuilder private var textContent: some View {
         if item.type == .color, let color = ParsedColor(fullText ?? item.text) {
             RoundedRectangle(cornerRadius: 12).fill(color.color).frame(height: 96)
@@ -188,6 +232,9 @@ struct PasteDetailSheet: View {
             let text = try await store.fullText(item)
             try Task.checkCancellation()
             fullText = text
+        case .keepOffline:
+            try await store.keepItemOffline(liveItem)
+            try Task.checkCancellation()
         case .viewImage, .recognise:
             let data: Data
             if let imageBytes { data = imageBytes }
@@ -227,10 +274,11 @@ struct PasteDetailSheet: View {
 }
 
 private enum DetailAction {
-    case readText, viewImage, recognise, download, open, save, share
+    case readText, keepOffline, viewImage, recognise, download, open, save, share
     var progressLabel: String {
         switch self {
         case .readText: "Loading full text…"
+        case .keepOffline: "Saving for offline use…"
         case .viewImage: "Loading original image…"
         case .recognise: "Extracting text…"
         default: "Preparing files…"

@@ -1,10 +1,7 @@
 import Foundation
-#if canImport(UIKit)
-import UIKit
-#endif
 
-// The native C ABI is available when the XCFramework is linked as UniSyncFFI.
-#if canImport(UniSyncFFI)
+// The native C ABI is available when the XCFramework is linked into the target (`UNISYNC_FFI_LINKED`).
+#if UNISYNC_FFI_LINKED && canImport(UniSyncFFI)
 import UniSyncFFI
 #endif
 
@@ -12,7 +9,7 @@ enum NativeEvent {
     case changed, remotePaste(UUID), pairingCompleted
 }
 
-#if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+#if UNISYNC_FFI_LINKED
 private typealias NativeEventCallback = @convention(c) (UInt8, UnsafePointer<CChar>?) -> Void
 
 private let receiveNativeEvent: NativeEventCallback = { kind, itemID in
@@ -28,7 +25,7 @@ private let receiveNativeEvent: NativeEventCallback = { kind, itemID in
 }
 #endif
 
-#if canImport(UniSyncFFI)
+#if UNISYNC_FFI_LINKED && canImport(UniSyncFFI)
 private let c_start = unisync_ffi_start_ios_with_events
 private let c_stop = unisync_ffi_stop_engine
 private let c_status = unisync_ffi_get_status
@@ -54,6 +51,11 @@ private let c_decline_transfer = unisync_ffi_decline_transfer
 private let c_cancel_transfer = unisync_ffi_cancel_transfer
 private let c_configure_transfers = unisync_ffi_configure_transfers
 private let c_check_for_updates = unisync_ffi_check_for_updates
+private let c_get_clipboard_download_policy = unisync_ios_get_clipboard_download_policy
+private let c_set_clipboard_download_policy = unisync_ios_set_clipboard_download_policy
+private let c_keep_clipboard_item_offline = unisync_ios_keep_clipboard_item_offline
+private let c_rebase_clipboard_paths = unisync_ios_rebase_clipboard_paths
+private let c_clipboard_delivery_status = unisync_ios_clipboard_delivery_status
 private let c_free = unisync_ffi_free_string
 #elseif UNISYNC_FFI_LINKED
 @_silgen_name("unisync_ffi_start_ios_with_events") private func c_start(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16, _ callback: NativeEventCallback) -> UnsafeMutablePointer<CChar>?
@@ -81,6 +83,11 @@ private let c_free = unisync_ffi_free_string
 @_silgen_name("unisync_ffi_cancel_transfer") private func c_cancel_transfer(_ transferId: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_configure_transfers") private func c_configure_transfers(_ autoAccept: Bool, _ downloadDir: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_check_for_updates") private func c_check_for_updates(_ feedUrl: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ios_get_clipboard_download_policy") private func c_get_clipboard_download_policy() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ios_set_clipboard_download_policy") private func c_set_clipboard_download_policy(_ mode: UnsafePointer<CChar>, _ limitBytes: UInt64, _ applyToCircle: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ios_keep_clipboard_item_offline") private func c_keep_clipboard_item_offline(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ios_rebase_clipboard_paths") private func c_rebase_clipboard_paths(_ oldDir: UnsafePointer<CChar>, _ sharedDir: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ios_clipboard_delivery_status") private func c_clipboard_delivery_status(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_free_string") private func c_free(_ ptr: UnsafeMutablePointer<CChar>?)
 #endif
 
@@ -89,7 +96,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     @MainActor static var onEvent: ((NativeEvent) -> Void)?
     private init() {}
 
-    #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+    #if UNISYNC_FFI_LINKED
     private func take(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
         guard let ptr else { return #"{"ok":false,"error":"null FFI response"}"# }
         defer { c_free(ptr) }
@@ -98,7 +105,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     #endif
 
     public var available: Bool {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         true
         #else
         false
@@ -106,7 +113,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func start(dataDir: String, deviceName: String) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return dataDir.withCString { dir in
             deviceName.withCString { take(c_start(dir, $0, 0, receiveNativeEvent)) }
         }
@@ -116,7 +123,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func stop() -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return take(c_stop())
         #else
         return unavailable
@@ -124,7 +131,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func refreshConnectivity() -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return take(c_refresh_connectivity())
         #else
         return unavailable
@@ -132,7 +139,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func status() -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return take(c_status())
         #else
         return unavailable
@@ -140,7 +147,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func search(query: String? = nil, pinnedOnly: Bool = false, limit: UInt32 = 50) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         if let query { return query.withCString { take(c_search($0, pinnedOnly, limit)) } }
         return take(c_search(nil, pinnedOnly, limit))
         #else
@@ -149,7 +156,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     func capture(_ text: NativeTextInput) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return withJSON(text) { take(c_capture_text($0)) }
         #else
         return unavailable
@@ -157,7 +164,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     func capture(image: Data, metadata: NativeImageInput) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return withJSON(metadata) { json in
             image.withUnsafeBytes { buffer in
                 take(c_capture_image(buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count, json))
@@ -169,7 +176,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     func capture(files: NativeFilesInput) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return withJSON(files) { take(c_capture_files($0)) }
         #else
         return unavailable
@@ -177,13 +184,13 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     func cleanupClipboardImports() {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         _ = take(c_cleanup_imports())
         #endif
     }
 
     func itemText(_ id: UUID) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.uuidString.withCString { take(c_item_text($0)) }
         #else
         return unavailable
@@ -191,7 +198,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     func materialize(_ id: UUID, to url: URL) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.uuidString.withCString { itemID in url.path.withCString { take(c_materialize(itemID, $0)) } }
         #else
         return unavailable
@@ -199,15 +206,63 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     func setPinned(_ id: UUID, pinned: Bool) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.uuidString.withCString { take(c_pin($0, pinned)) }
         #else
         return unavailable
         #endif
     }
 
+    // MARK: - Clipboard Download Policy & Persistent Keep Offline
+
+    public func clipboardDownloadPolicy() -> String {
+        #if UNISYNC_FFI_LINKED
+        return take(c_get_clipboard_download_policy())
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func setClipboardDownloadPolicy(mode: String, limitBytes: UInt64, applyToCircle: Bool) -> String {
+        #if UNISYNC_FFI_LINKED
+        return mode.withCString { take(c_set_clipboard_download_policy($0, limitBytes, applyToCircle)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func keepClipboardItemOffline(_ id: UUID) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_keep_clipboard_item_offline($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func rebaseClipboardPaths(oldDir: String, sharedDir: String) -> String {
+        #if UNISYNC_FFI_LINKED
+        return oldDir.withCString { oldPtr in
+            sharedDir.withCString { sharedPtr in
+                take(c_rebase_clipboard_paths(oldPtr, sharedPtr))
+            }
+        }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func clipboardDeliveryStatus(_ id: UUID) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_clipboard_delivery_status($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    // MARK: - Pairing
+
     func offerPin() -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return take(c_offer_pin())
         #else
         return unavailable
@@ -215,20 +270,20 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     func cancelPin() {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         c_cancel_pin()
         #endif
     }
 
     func joinPin(address: String, pin: String) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return address.withCString { target in pin.withCString { take(c_join_pin(target, $0)) } }
         #else
         return unavailable
         #endif
     }
 
-    #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+    #if UNISYNC_FFI_LINKED
     private func withJSON<Value: Encodable>(_ value: Value, perform: (UnsafePointer<CChar>) -> String) -> String {
         guard let data = try? JSONEncoder().encode(value) else {
             return #"{"ok":false,"error":"Could not encode clipboard data."}"#
@@ -238,7 +293,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     #endif
 
     public func pairWithQr(_ uri: String) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return uri.withCString { take(c_pair($0)) }
         #else
         return unavailable
@@ -246,7 +301,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func requestNearbyPairing(_ id: String) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.withCString { take(c_request_nearby($0)) }
         #else
         return unavailable
@@ -254,7 +309,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func respondToNearbyPairing(_ id: String, approve: Bool) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.withCString { take(c_respond_nearby($0, approve)) }
         #else
         return unavailable
@@ -264,7 +319,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     // MARK: - Unlimited-Size Direct File Transfer (SendAnywhere / LocalSend)
 
     public func sendFiles(toPeerId peerId: String, filePaths: [String], note: String? = nil) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         let jsonData = (try? JSONSerialization.data(withJSONObject: filePaths)) ?? Data("[]".utf8)
         let pathsJson = String(data: jsonData, encoding: .utf8) ?? "[]"
         return peerId.withCString { pPtr in
@@ -281,7 +336,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func listTransfers() -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return take(c_list_transfers())
         #else
         return unavailable
@@ -289,7 +344,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func acceptTransfer(id: String, saveDir: String? = nil) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.withCString { idPtr in
             if let saveDir {
                 return saveDir.withCString { take(c_accept_transfer(idPtr, $0)) }
@@ -302,7 +357,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func declineTransfer(id: String, reason: String? = nil) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.withCString { idPtr in
             if let reason {
                 return reason.withCString { take(c_decline_transfer(idPtr, $0)) }
@@ -315,7 +370,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func cancelTransfer(id: String, reason: String? = nil) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         return id.withCString { idPtr in
             if let reason {
                 return reason.withCString { take(c_cancel_transfer(idPtr, $0)) }
@@ -328,7 +383,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     public func configureTransfers(autoAccept: Bool, downloadDir: String? = nil) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         if let downloadDir {
             return downloadDir.withCString { take(c_configure_transfers(autoAccept, $0)) }
         }
@@ -341,24 +396,13 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     // MARK: - Sparkle 2.0 Appcast Update Check
 
     public func checkForUpdates(feedUrl: String? = nil) -> String {
-        #if canImport(UniSyncFFI) || UNISYNC_FFI_LINKED
+        #if UNISYNC_FFI_LINKED
         if let feedUrl {
             return feedUrl.withCString { take(c_check_for_updates($0)) }
         }
         return take(c_check_for_updates(nil))
         #else
         return unavailable
-        #endif
-    }
-
-    /// Opens the latest verified release / TestFlight / AltStore update link on iOS.
-    public func openUpdateUrl(_ urlString: String) {
-        #if canImport(UIKit)
-        guard let url = URL(string: urlString),
-              url.scheme == "https" || url.scheme == "itms-beta" else { return }
-        DispatchQueue.main.async {
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
-        }
         #endif
     }
 
