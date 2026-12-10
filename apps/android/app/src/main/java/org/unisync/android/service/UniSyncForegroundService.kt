@@ -20,6 +20,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -346,7 +347,22 @@ class UniSyncForegroundService : Service() {
                     val dataDir = profileDirectory(this@UniSyncForegroundService)
                     val deviceName = UniSyncPrefs.deviceName(this@UniSyncForegroundService)
                     val started = runCatching {
-                        dataDir.isDirectory && UniSyncBridge.start(dataDir.absolutePath, deviceName).optBoolean("ok")
+                        if (!dataDir.isDirectory) {
+                            Log.e(LOG_TAG, "Profile directory missing: ${dataDir.absolutePath}")
+                            false
+                        } else {
+                            val res = UniSyncBridge.start(dataDir.absolutePath, deviceName)
+                            val ok = res.optBoolean("ok")
+                            if (!ok) {
+                                Log.e(
+                                    LOG_TAG,
+                                    "UniSyncBridge.start failed: ${res.optString("error", res.toString())}"
+                                )
+                            }
+                            ok
+                        }
+                    }.onFailure { err ->
+                        Log.e(LOG_TAG, "UniSyncBridge.start threw exception", err)
                     }.getOrDefault(false)
                     if (started) {
                         applyPersistedEngineSettings()
@@ -572,6 +588,7 @@ class UniSyncForegroundService : Service() {
                 engineState.first { it == EngineState.READY || it == EngineState.FAILED } == EngineState.READY
             } == true
 
+        private const val LOG_TAG = "UniSyncForegroundService"
         private const val CHANNEL_ID = "unisync_sync_channel"
         private const val NOTIFICATION_ID = 14129
         private const val PAIRING_CHANNEL_ID = "unisync_pairing_requests"

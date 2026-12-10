@@ -123,9 +123,7 @@ struct CirclePairingView: View {
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Circle")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
-                }
+                e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
             }
             .refreshable { store.refresh() }
             .sheet(isPresented: $showingOffer) {

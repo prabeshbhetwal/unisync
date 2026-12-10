@@ -6,17 +6,14 @@ import UIKit
 @main struct UniSyncApp: App {
     @StateObject private var appearance = UniSyncAppearance()
     @StateObject private var store = UniSyncStore()
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
-            let effectiveScheme = appearance.effectiveScheme(for: scheme)
             RootTabView()
                 .environmentObject(appearance)
                 .environmentObject(store)
                 .preferredColorScheme(appearance.colorScheme)
-                .tint(appearance.accent.solid(for: effectiveScheme))
                 .onOpenURL { url in
                     store.handleIncomingURL(url)
                 }

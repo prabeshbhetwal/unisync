@@ -30,6 +30,7 @@ struct RootTabView: View {
                 .tag(3)
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+        .tint(appearance.accent.fg(for: effectiveScheme))
         .onChange(of: store.requestedTab) { _, target in
             guard let target else { return }
             tab = target
@@ -87,6 +88,7 @@ struct RootTabView: View {
                 onboardingComplete = true
                 if pair { tab = 2 }
             }
+            .tint(appearance.accent.fg(for: effectiveScheme))
         }
         .onChange(of: store.message, initial: true) { _, message in
             alertMessage = message

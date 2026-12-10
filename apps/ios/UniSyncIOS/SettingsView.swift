@@ -40,6 +40,8 @@ struct SettingsView: View {
                     Picker("Theme", selection: $appearance.mode) {
                         ForEach(ThemeMode.allCases) { Text($0.rawValue.capitalized).tag($0) }
                     }
+                    .tint(appearance.accent.fg(for: effectiveScheme))
+                    .id("themePicker-\(appearance.accent.rawValue)-\(effectiveScheme)")
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Accent color").font(.subheadline)
                         AccentPicker()
@@ -198,9 +200,7 @@ struct SettingsView: View {
             .contentMargins(.horizontal, 16, for: .scrollContent)
             .navigationTitle("Settings")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
-                }
+                e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
             }
             .onAppear {
                 syncDraftFromStore(force: !initializedDraft)
@@ -233,6 +233,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .tint(appearance.accent.solid(for: effectiveScheme))
             .accessibilityIdentifier("settings.automaticClipboardSync")
 
             VStack(alignment: .leading, spacing: 6) {
@@ -266,6 +267,8 @@ struct SettingsView: View {
                     Text(mode.title).tag(mode)
                 }
             }
+            .tint(appearance.accent.fg(for: effectiveScheme))
+            .id("policyPicker-\(appearance.accent.rawValue)-\(effectiveScheme)")
             .accessibilityIdentifier("settings.policy.modePicker")
             .onChange(of: draftMode) { _, newMode in
                 if initializedDraft {

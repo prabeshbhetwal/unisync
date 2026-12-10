@@ -68,7 +68,9 @@ struct E2EEStatusChip: View {
                 Text(status.label)
                     .font(.caption.weight(.medium).monospacedDigit())
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 10)
             .frame(minHeight: 32)
             .foregroundStyle(UniSyncTokens.color("e2ee.\(status.style).fg", effectiveScheme))
@@ -77,6 +79,7 @@ struct E2EEStatusChip: View {
             .frame(minWidth: 44, minHeight: 44)
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityIdentifier(accessibilityID ?? "")
         .accessibilityLabel(accessibilityDescription)
         .popover(isPresented: $showingHelp) {
@@ -109,6 +112,24 @@ struct E2EEStatusChip: View {
         }
         .padding()
         .frame(idealWidth: 300, maxWidth: 360, alignment: .leading)
+    }
+}
+
+@ToolbarContentBuilder
+func e2eeToolbarItem(
+    placement: ToolbarItemPlacement,
+    status: CircleStatus,
+    accessibilityID: String? = "app.encryptionHelp"
+) -> some ToolbarContent {
+    if #available(iOS 26.0, *) {
+        ToolbarItem(placement: placement) {
+            E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+        }
+        .sharedBackgroundVisibility(.hidden)
+    } else {
+        ToolbarItem(placement: placement) {
+            E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+        }
     }
 }
 

@@ -157,9 +157,7 @@ struct SendFilesView: View {
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Send Files")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
-                }
+                e2eeToolbarItem(placement: .topBarLeading, status: store.circle, accessibilityID: nil)
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showingOptions = true

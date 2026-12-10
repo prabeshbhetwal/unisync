@@ -64,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -482,7 +483,15 @@ private fun MainScaffold(
                                         contentDescription = null
                                     )
                                 },
-                                label = { Text(item.label, style = MaterialTheme.typography.labelMedium) },
+                                label = {
+                                    Text(
+                                        item.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = c.accent.fg,
                                     selectedTextColor = c.accent.fg,
@@ -529,7 +538,15 @@ private fun MainScaffold(
                                     contentDescription = null
                                 )
                             },
-                            label = { Text(item.label, style = MaterialTheme.typography.labelMedium) },
+                            label = {
+                                Text(
+                                    item.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             colors = NavigationRailItemDefaults.colors(
                                 selectedIconColor = c.accent.fg,
                                 selectedTextColor = c.accent.fg,
@@ -636,7 +653,8 @@ private fun UniSyncTopBar(
                 style = MaterialTheme.typography.titleLarge,
                 color = c.text.primary,
                 modifier = Modifier.weight(1f),
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             E2eeStatusChip(model = chip, onClick = onChipClick)
             UniSyncIconButton(

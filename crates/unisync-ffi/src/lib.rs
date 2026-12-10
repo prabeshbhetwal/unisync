@@ -2637,12 +2637,24 @@ mod android_jni {
             let j_in = env
                 .byte_array_from_slice(input)
                 .map_err(|e| CryptoError::Vault(format!("JNI byte array allocation failed: {e}")))?;
-            let call = env.call_method(
-                self.vault.as_obj(),
-                method,
-                "([B)[B",
-                &[JValue::Object(&j_in)],
-            );
+            // Kotlin `object AndroidKeystoreVault` compiles `@JvmStatic` methods as
+            // `public static final` only (no instance method). Prefer static dispatch on the
+            // vault's class when available and fall back to instance dispatch for custom objects.
+            let cls = env.get_object_class(self.vault.as_obj()).map_err(|e| {
+                clear_jni_exception(&mut env);
+                CryptoError::Vault(format!("AndroidKeystoreVault class lookup failed: {e}"))
+            })?;
+            let call = if env.get_static_method_id(&cls, method, "([B)[B").is_ok() {
+                env.call_static_method(&cls, method, "([B)[B", &[JValue::Object(&j_in)])
+            } else {
+                clear_jni_exception(&mut env);
+                env.call_method(
+                    self.vault.as_obj(),
+                    method,
+                    "([B)[B",
+                    &[JValue::Object(&j_in)],
+                )
+            };
             let out_val = match call {
                 Ok(v) => v,
                 Err(e) => {
