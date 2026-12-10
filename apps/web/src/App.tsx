@@ -759,7 +759,7 @@ export default function App() {
           aria-label="Show navigation"
           aria-expanded={nav}
         >
-          <Menu />
+          <Menu aria-hidden="true" />
         </button>
         <div className="brand">
           <img src="./icon.svg" alt="" />
@@ -803,7 +803,7 @@ export default function App() {
                 notify("Relay locked.");
               }}
             >
-              <LockKeyhole />
+              <LockKeyhole aria-hidden="true" />
             </button>
           )}
           <button
@@ -815,7 +815,7 @@ export default function App() {
             aria-expanded={palette}
             onClick={() => setPalette(!palette)}
           >
-            <Palette />
+            <Palette aria-hidden="true" />
           </button>
         </div>
         {palette && (

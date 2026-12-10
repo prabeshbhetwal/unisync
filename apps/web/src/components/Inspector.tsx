@@ -74,7 +74,7 @@ export function Inspector({
           aria-label="Close inspector"
           title="Close inspector (Esc)"
         >
-          <X />
+          <X aria-hidden="true" />
         </button>
       </div>
       {!item ? (
@@ -176,12 +176,17 @@ export function Inspector({
                     <b>{name}</b>
                     {value}
                     <span
+                      aria-hidden="true"
                       className={
                         "icon-morph" +
                         (copiedKey === "fmt-" + name ? " is-copied" : "")
                       }
                     >
-                      {copiedKey === "fmt-" + name ? <Check /> : <Copy />}
+                      {copiedKey === "fmt-" + name ? (
+                        <Check aria-hidden="true" />
+                      ) : (
+                        <Copy aria-hidden="true" />
+                      )}
                     </span>
                   </button>
                 ))}
@@ -207,11 +212,16 @@ export function Inspector({
                 }}
               >
                 <span
+                  aria-hidden="true"
                   className={
                     "icon-morph" + (copiedKey === "main" ? " is-copied" : "")
                   }
                 >
-                  {copiedKey === "main" ? <Check /> : <Copy />}
+                  {copiedKey === "main" ? (
+                    <Check aria-hidden="true" />
+                  ) : (
+                    <Copy aria-hidden="true" />
+                  )}
                 </span>
                 {copiedKey === "main" ? "Copied" : "Copy"}
               </button>
@@ -300,7 +310,7 @@ export function Inspector({
                 aria-label="Add tag"
                 disabled={!tag.trim()}
               >
-                <Plus />
+                <Plus aria-hidden="true" />
               </button>
             </form>
             {tagHint && <small role="status">{tagHint}</small>}

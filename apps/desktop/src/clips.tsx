@@ -179,7 +179,7 @@ const RichPreview = memo(function RichPreview({ htmlContent, previewText }: { ht
 
 function CopyIconMorph({ copied, size = 15 }: { copied: boolean; size?: number }) {
   return <span className={"icon-morph" + (copied ? " is-copied" : "")} aria-hidden="true">
-    {copied ? <Check size={size} /> : <Copy size={size} />}
+    {copied ? <Check size={size} aria-hidden="true" /> : <Copy size={size} aria-hidden="true" />}
   </span>;
 }
 
