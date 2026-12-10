@@ -94,7 +94,7 @@ object UniSyncPalettes {
         text = TextTokens(
             primary = c(0x17191E),
             secondary = c(0x4B505B),
-            tertiary = c(0x666B77),
+            tertiary = c(0x5D626E),
             disabled = c(0xA9ACB3),
             inverse = c(0xFFFFFF)
         ),
@@ -133,7 +133,7 @@ object UniSyncPalettes {
         code = CodeTokens(
             bg = c(0xF7F6F2),
             fg = c(0x23262D),
-            comment = c(0x6E7380),
+            comment = c(0x626773),
             keyword = c(0x6A2FD8),
             string = c(0x0A704F),
             number = c(0x9A4B04),
