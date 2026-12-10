@@ -17,7 +17,7 @@ enum SharedNativeCapture {
     /// Keep raw in-memory image captures bounded so Share Extensions stay well below iOS's ~120 MB jetsam limit.
     private static let maxInMemoryImageBytes: Int64 = 16 * 1024 * 1024
 
-    static func decode<T: Decodable>(_ json: String) throws -> T {
+    static func decode<T: Decodable & Sendable>(_ json: String) throws -> T {
         let result = try JSONDecoder().decode(NativeResult<T>.self, from: Data(json.utf8))
         guard result.ok, let value = result.data else {
             throw SharedBridgeError(message: result.error ?? "Unexpected native response")

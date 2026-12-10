@@ -6,8 +6,12 @@ import SwiftUI
 struct ShareSheetView: View {
     let incoming: PasteItem
     let onSave: (PasteItem) -> Void
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
     @State private var item: PasteItem
     @State private var tag = ""
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     init(incoming: PasteItem, onSave: @escaping (PasteItem) -> Void) {
         self.incoming = incoming
@@ -34,13 +38,16 @@ struct ShareSheetView: View {
                             if !value.isEmpty && !item.tags.contains(value) { item.tags.append(value) }
                             tag = ""
                         }
-                        .frame(minHeight: 44)
+                        .frame(minWidth: 44, minHeight: 44)
                     }
                 }
-                Button("Share to UniSync") { onSave(item) }
-                    .buttonStyle(.borderedProminent)
-                    .frame(minHeight: 44)
+                Section {
+                    Button("Share to UniSync") { onSave(item) }
+                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+                }
             }
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("UniSync")
         }
     }

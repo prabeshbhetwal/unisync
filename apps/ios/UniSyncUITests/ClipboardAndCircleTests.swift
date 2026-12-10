@@ -16,7 +16,7 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         let paste = app.buttons["clipboard.paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
-        XCTAssertTrue(paste.isEnabled)
+        waitForEnabled(paste, timeout: 10)
         paste.tap()
 
         let clip = app.staticTexts[fixture]
@@ -65,33 +65,47 @@ final class ClipboardAndCircleTests: XCTestCase {
     @MainActor
     func testAutomaticClipboardSyncCanBeDisabledWithoutDisablingManualPaste() {
         let app = launchApp()
-        app.tabBars.buttons["Settings"].tap()
+        let settingsTab = app.tabBars.buttons["Settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 10))
+        settingsTab.tap()
+
         let setting = app.switches["settings.automaticClipboardSync"].firstMatch
-        XCTAssertTrue(setting.waitForExistence(timeout: 5))
-        let switchControl = setting.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.5))
-        if setting.value as? String != "1" { switchControl.tap() }
-        XCTAssertEqual(setting.value as? String, "1")
-        switchControl.tap()
-        XCTAssertEqual(setting.value as? String, "0")
+        scrollToHittable(setting, in: app)
+        if setting.value as? String != "1" {
+            tapSwitchControl(setting)
+            waitForSwitchValue(setting, expected: "1", timeout: 5)
+        }
+        tapSwitchControl(setting)
+        waitForSwitchValue(setting, expected: "0", timeout: 5)
+
+        // Press Home and settle briefly so cfprefsd flushes UserDefaults and SQLite WAL checkpoints cleanly.
+        XCUIDevice.shared.press(.home)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.0))
 
         app.terminate()
         app.launch()
-        app.tabBars.buttons["Settings"].tap()
-        XCTAssertTrue(setting.waitForExistence(timeout: 5))
-        XCTAssertEqual(setting.value as? String, "0")
+        let relaunchedSettings = app.tabBars.buttons["Settings"]
+        XCTAssertTrue(relaunchedSettings.waitForExistence(timeout: 10))
+        relaunchedSettings.tap()
+        let relaunchedSetting = app.switches["settings.automaticClipboardSync"].firstMatch
+        scrollToHittable(relaunchedSetting, in: app)
+        waitForSwitchValue(relaunchedSetting, expected: "0", timeout: 5)
 
-        app.tabBars.buttons["Clipboard"].tap()
+        let clipboardTab = app.tabBars.buttons["Clipboard"]
+        XCTAssertTrue(clipboardTab.waitForExistence(timeout: 10))
+        clipboardTab.tap()
         let fixture = "Manual paste while automatic sync is off " + UUID().uuidString
         UIPasteboard.general.string = fixture
         let paste = app.buttons["clipboard.paste"]
-        XCTAssertTrue(paste.waitForExistence(timeout: 5))
+        XCTAssertTrue(paste.waitForExistence(timeout: 10))
+        waitForEnabled(paste, timeout: 10)
         paste.tap()
         XCTAssertTrue(app.staticTexts[fixture].waitForExistence(timeout: 10))
 
-        app.tabBars.buttons["Settings"].tap()
-        XCTAssertTrue(setting.waitForExistence(timeout: 5))
-        switchControl.tap()
-        XCTAssertEqual(setting.value as? String, "1")
+        relaunchedSettings.tap()
+        scrollToHittable(relaunchedSetting, in: app)
+        tapSwitchControl(relaunchedSetting)
+        waitForSwitchValue(relaunchedSetting, expected: "1", timeout: 5)
     }
 
     @MainActor
@@ -99,13 +113,18 @@ final class ClipboardAndCircleTests: XCTestCase {
         let sampleText = "BLUE OCEAN"
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        let bounds = CGRect(x: 0, y: 0, width: 1600, height: 500)
+        let canvasSize = CGSize(width: 1600, height: 500)
+        let bounds = CGRect(origin: .zero, size: canvasSize)
+        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+        let bgColor = UIColor.systemBackground.resolvedColor(with: lightTraits)
+        let fgColor = UIColor.label.resolvedColor(with: lightTraits)
         let png = UIGraphicsImageRenderer(size: bounds.size, format: format).pngData { context in
-            UIColor.white.setFill()
+            bgColor.setFill()
             context.fill(bounds)
+            let renderFont = UIFont.preferredFont(forTextStyle: .largeTitle).withSize(96)
             (sampleText as NSString).draw(at: CGPoint(x: 100, y: 100), withAttributes: [
-                .font: UIFont.systemFont(ofSize: 96, weight: .semibold),
-                .foregroundColor: UIColor.black,
+                .font: renderFont,
+                .foregroundColor: fgColor,
             ])
         }
         UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
@@ -113,7 +132,7 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         let paste = app.buttons["clipboard.paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
-        XCTAssertTrue(paste.isEnabled)
+        waitForEnabled(paste, timeout: 10)
         paste.tap()
         let library = app.buttons["clipboard.libraryView"]
         library.tap()
@@ -215,6 +234,42 @@ final class ClipboardAndCircleTests: XCTestCase {
         }
         XCTAssertTrue(app.staticTexts["On this device"].firstMatch.waitForExistence(timeout: 10)
                       || app.buttons["Done"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    private func scrollToHittable(_ element: XCUIElement, in app: XCUIApplication, maxSwipes: Int = 5) {
+        if !element.exists {
+            _ = element.waitForExistence(timeout: 5)
+        }
+        for _ in 0..<maxSwipes where !element.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(element.waitForExistence(timeout: 5))
+        XCTAssertTrue(element.isHittable)
+    }
+
+    @MainActor
+    private func tapSwitchControl(_ setting: XCUIElement) {
+        let innerSwitch = setting.switches.firstMatch
+        if innerSwitch.exists && innerSwitch.isHittable {
+            innerSwitch.tap()
+        } else {
+            setting.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
+        }
+    }
+
+    @MainActor
+    private func waitForSwitchValue(_ element: XCUIElement, expected: String, timeout: TimeInterval) {
+        let predicate = NSPredicate(format: "value == %@", expected)
+        expectation(for: predicate, evaluatedWith: element)
+        waitForExpectations(timeout: timeout)
+    }
+
+    @MainActor
+    private func waitForEnabled(_ element: XCUIElement, timeout: TimeInterval) {
+        let predicate = NSPredicate(format: "isEnabled == true")
+        expectation(for: predicate, evaluatedWith: element)
+        waitForExpectations(timeout: timeout)
     }
 
     @MainActor

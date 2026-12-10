@@ -5,6 +5,7 @@ pub type LazyFileProvideFn =
     extern "C" fn(token: u64, out_path_ptr: *mut *mut u8, out_path_len: *mut usize) -> i32;
 pub type LazyFileFreePathFn = extern "C" fn(path_ptr: *mut u8, path_len: usize);
 pub type LazyFileReleaseFn = extern "C" fn(token: u64);
+pub type WakeCallbackFn = extern "C" fn(context: *mut c_void);
 
 extern "C" {
     pub fn unisync_macos_free_buffer(ptr: *mut u8, len: usize);
@@ -13,11 +14,13 @@ extern "C" {
     pub fn unisync_macos_pb_probe(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     pub fn unisync_macos_pb_read_snapshot(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
 
-    pub fn unisync_macos_pb_write_text(
+    pub fn unisync_macos_pb_write_text_with_url(
         origin_ptr: *const u8,
         origin_len: usize,
         plain_ptr: *const u8,
         plain_len: usize,
+        url_ptr: *const u8,
+        url_len: usize,
         html_ptr: *const u8,
         html_len: usize,
         rtf_ptr: *const u8,
@@ -55,7 +58,21 @@ extern "C" {
     pub fn unisync_macos_make_window_non_activating(window_ptr: *mut c_void) -> i32;
     pub fn unisync_macos_get_cursor_pos(out_x: *mut f64, out_y: *mut f64) -> i32;
     pub fn unisync_macos_is_accessibility_trusted(prompt: bool) -> bool;
+    pub fn unisync_macos_remember_frontmost_app() -> i32;
+    pub fn unisync_macos_deactivate_and_activate_previous() -> i32;
+    pub fn unisync_macos_resolve_paste_keycode() -> u16;
     pub fn unisync_macos_simulate_paste_cmd_v() -> i32;
+
+    pub fn unisync_macos_begin_background_activity(
+        reason_ptr: *const u8,
+        reason_len: usize,
+    ) -> *mut c_void;
+    pub fn unisync_macos_end_background_activity(handle: *mut c_void);
+    pub fn unisync_macos_register_wake_observer(
+        callback: WakeCallbackFn,
+        context: *mut c_void,
+    ) -> *mut c_void;
+    pub fn unisync_macos_unregister_wake_observer(handle: *mut c_void);
 
     pub fn unisync_macos_keychain_set(
         service_ptr: *const u8,

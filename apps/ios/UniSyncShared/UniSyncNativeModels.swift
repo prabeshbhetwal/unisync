@@ -1,13 +1,13 @@
 import Foundation
 
 // JSON envelopes and records emitted by crates/unisync-ffi's C ABI.
-struct NativeResult<Value: Decodable>: Decodable {
+struct NativeResult<Value: Decodable & Sendable>: Decodable, Sendable {
     let ok: Bool
     let data: Value?
     let error: String?
 }
 
-struct NativeRecord: Decodable {
+struct NativeRecord: Decodable, Sendable {
     let id: UUID
     let origin_device_id: String?
     let origin_device_name: String
@@ -16,6 +16,7 @@ struct NativeRecord: Decodable {
     let preview_text: String
     let source_app_name: String?
     let is_code_snippet: Bool
+    let code_language: String?
     let is_pinned: Bool
     let tags: [String]
     let total_size_bytes: Int
@@ -24,6 +25,9 @@ struct NativeRecord: Decodable {
     let blob_cached: Bool
     let kept_offline: Bool?
     let mime_type: String?
+    let ocr_text: String?
+    let image_width: Int?
+    let image_height: Int?
 
     var item: PasteItem {
         let type: PasteContentType
@@ -51,12 +55,16 @@ struct NativeRecord: Decodable {
             byteSize: total_size_bytes,
             data: thumbnail_b64.flatMap { Data(base64Encoded: $0) },
             fileName: file_name,
-            mimeType: mime_type
+            mimeType: mime_type,
+            codeLanguage: code_language,
+            ocrText: ocr_text,
+            imageWidth: image_width,
+            imageHeight: image_height
         )
     }
 }
 
-struct NativePeer: Decodable {
+struct NativePeer: Decodable, Sendable {
     let device_id: String
     let device_name: String
     let platform: String
@@ -94,13 +102,14 @@ struct NativePeer: Decodable {
     }
 }
 
-struct NativeStatus: Decodable {
+struct NativeStatus: Decodable, Sendable {
     let device_id: String?
     let circle_id: String?
     let circle_epoch: Int
     let peers: [NativePeer]
     let nearby_unpaired: [NativeNearbyDevice]?
     let nearby_pairing: NativeNearbyPairing?
+    let relay_configured: Bool?
 }
 
 struct NativeNearbyDevice: Decodable, Identifiable, Sendable {
@@ -120,21 +129,21 @@ struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     var id: String { request_id }
 }
 
-struct NativeNearbyPairingResult: Decodable { let peer_name: String }
-struct NativeNearbyPairingDecision: Decodable { let responded: Bool }
-struct NativeCapture: Decodable {
+struct NativeNearbyPairingResult: Decodable, Sendable { let peer_name: String }
+struct NativeNearbyPairingDecision: Decodable, Sendable { let responded: Bool }
+struct NativeCapture: Decodable, Sendable {
     let id: UUID?
     let suppressed: Bool?
 }
-struct NativePair: Decodable { let peer_name: String; let peer_id: String }
-struct NativeStart: Decodable { let already_running: Bool? }
-struct NativeKeepOfflineResult: Decodable {
+struct NativePair: Decodable, Sendable { let peer_name: String; let peer_id: String }
+struct NativeStart: Decodable, Sendable { let already_running: Bool? }
+struct NativeKeepOfflineResult: Decodable, Sendable {
     let kept_offline: Bool
 }
-struct NativeRebasePathsResult: Decodable {
+struct NativeRebasePathsResult: Decodable, Sendable {
     let rebased: Int
 }
-struct NativeClipboardDeliveryStatus: Decodable {
+struct NativeClipboardDeliveryStatus: Decodable, Sendable {
     let acknowledged_device_ids: [String]
 }
 
@@ -162,27 +171,33 @@ struct NativeItemText: Decodable, Sendable {
     let rtf_b64: Data?
 }
 
-struct NativeAttachments: Decodable {
+struct NativeAttachments: Decodable, Sendable {
     let path: String?
     let paths: [String]?
 }
 
-struct NativePinUpdate: Decodable {
+struct NativePinUpdate: Decodable, Sendable {
     let pinned: Bool
     let changed: Bool
 }
 
-struct NativePinOffer: Decodable {
+struct NativePinOffer: Decodable, Sendable {
     let pin: String
     let address: String
     let expires_at_ms: Double
+    let qr_uri: String?
 
     var session: PairingSession {
-        PairingSession(pin: pin, uri: "", expiresAt: Date(timeIntervalSince1970: expires_at_ms / 1000), address: address)
+        PairingSession(
+            pin: pin,
+            uri: qr_uri ?? "",
+            expiresAt: Date(timeIntervalSince1970: expires_at_ms / 1000),
+            address: address
+        )
     }
 }
 
-struct NativeFileTransfer: Decodable, Identifiable, Equatable {
+struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
     let transfer_id: String
     let direction: String
     let peer_device_id: String
@@ -199,7 +214,7 @@ struct NativeFileTransfer: Decodable, Identifiable, Equatable {
     var id: String { transfer_id }
 }
 
-struct NativeUpdateCheck: Decodable {
+struct NativeUpdateCheck: Decodable, Sendable {
     let current_version: String
     let latest_version: String
     let update_available: Bool

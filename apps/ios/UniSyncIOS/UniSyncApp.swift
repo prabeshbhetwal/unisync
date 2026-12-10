@@ -11,11 +11,15 @@ import UIKit
 
     var body: some Scene {
         WindowGroup {
+            let effectiveScheme = appearance.effectiveScheme(for: scheme)
             RootTabView()
                 .environmentObject(appearance)
                 .environmentObject(store)
                 .preferredColorScheme(appearance.colorScheme)
-                .tint(appearance.accent.solid(for: appearance.colorScheme ?? scheme))
+                .tint(appearance.accent.solid(for: effectiveScheme))
+                .onOpenURL { url in
+                    store.handleIncomingURL(url)
+                }
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     store.handleScenePhase(phase)
                 }

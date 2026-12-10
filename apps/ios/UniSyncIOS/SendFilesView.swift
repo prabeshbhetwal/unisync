@@ -2,7 +2,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SendFilesView: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedPeerID: String?
     @State private var files: [TransferDraftFile] = []
     @State private var note = ""
@@ -11,8 +14,8 @@ struct SendFilesView: View {
     @State private var dropTargeted = false
     @State private var sending = false
     @State private var errorMessage: String?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var recipient: CirclePeer? { store.circle.peers.first { $0.id == selectedPeerID } }
 
     var body: some View {
@@ -24,6 +27,7 @@ struct SendFilesView: View {
                             SharedQueueEntryRow(entry: entry)
                         }
                     }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
                 Section("Recipient") {
                     if store.circle.peers.isEmpty {
@@ -32,25 +36,38 @@ struct SendFilesView: View {
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], alignment: .leading, spacing: 12) {
                             ForEach(store.circle.peers) { peer in recipientButton(peer) }
-                        }.padding(.vertical, 6)
+                        }
+                        .padding(.vertical, 6)
                     }
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(sending)
+
                 Section("Files") {
                     Button { pickingFiles = true } label: {
                         VStack(spacing: 8) {
                             Image(systemName: dropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
                                 .font(.largeTitle)
-                            Text(dropTargeted ? "Drop to add files" : "Choose or drop files").font(.headline)
+                                .accessibilityHidden(true)
+                            Text(dropTargeted ? "Drop to add files" : "Choose or drop files")
+                                .font(.headline)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 96).padding(8)
-                        .background(.tint.opacity(dropTargeted ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 14))
+                        .frame(maxWidth: .infinity, minHeight: 96)
+                        .padding(8)
+                        .background(
+                            appearance.accent.color(dropTargeted ? "subtleHover" : "subtle", for: effectiveScheme),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
                         .overlay {
-                            RoundedRectangle(cornerRadius: 14)
-                                .strokeBorder(.tint.opacity(dropTargeted ? 1 : 0.45), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(
+                                    appearance.accent.color(dropTargeted ? "solid" : "border", for: effectiveScheme),
+                                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 5])
+                                )
                         }
                     }
-                    .buttonStyle(.plain).foregroundStyle(.tint)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(appearance.accent.color("fg", for: effectiveScheme))
                     .accessibilityIdentifier("send.chooseFiles")
                     .accessibilityHint("Opens the Files picker. You can also drop documents here.")
                     .dropDestination(for: TransferDraftFile.self) { dropped, _ in
@@ -59,17 +76,23 @@ struct SendFilesView: View {
                         return true
                     } isTargeted: { dropTargeted = $0 }
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: dropTargeted)
+
                     ForEach(files) { file in
                         HStack {
                             Label(file.url.lastPathComponent, systemImage: "doc").lineLimit(2)
                             Spacer()
                             Button("Remove \(file.url.lastPathComponent)", systemImage: "minus.circle") {
                                 files.removeAll { $0.id == file.id }
-                            }.labelStyle(.iconOnly).buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .frame(minWidth: 44, minHeight: 44)
                         }
                     }
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(sending)
+
                 if !files.isEmpty {
                     Section {
                         TextField("Optional note", text: $note, axis: .vertical).disabled(sending)
@@ -78,15 +101,32 @@ struct SendFilesView: View {
                             sending = true
                             Task { await send(to: recipient) }
                         } label: {
-                            if sending { ProgressView("Starting transfer…") }
-                            else { Label(sendLabel, systemImage: "paperplane.fill") }
+                            if sending {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .tint(appearance.accent.onSolid(for: effectiveScheme))
+                                    Text("Starting transfer…")
+                                }
+                                .frame(maxWidth: .infinity)
+                            } else {
+                                Label(sendLabel, systemImage: "paperplane.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
+                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                         .disabled(recipient == nil || !store.nativeReady || sending)
                     }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
+
                 if let errorMessage {
-                    Text(errorMessage).foregroundStyle(.red)
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
+
                 if !store.interruptedTransfers.isEmpty {
                     Section {
                         ForEach(store.interruptedTransfers) { interrupted in
@@ -97,7 +137,9 @@ struct SendFilesView: View {
                     } footer: {
                         Text("iOS suspends peer-to-peer sockets when UniSync leaves the foreground. Re-send any unfinished files while keeping UniSync open.")
                     }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
+
                 if !store.transfers.isEmpty {
                     Section {
                         ForEach(store.transfers) { TransferRow(transfer: $0) }
@@ -108,12 +150,23 @@ struct SendFilesView: View {
                             Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
                         }
                     }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Send Files")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Transfer Settings", systemImage: "slider.horizontal.3") { showingOptions = true }
+                    Button {
+                        showingOptions = true
+                    } label: {
+                        Label("Transfer Settings", systemImage: "slider.horizontal.3")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
                 }
             }
             .onChange(of: store.circle.peers.map(\.id), initial: true) { _, _ in
@@ -124,7 +177,10 @@ struct SendFilesView: View {
             .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls): add(urls.map { TransferDraftFile(url: $0) })
-                case .failure(let error): if (error as NSError).code != NSUserCancelledError { errorMessage = error.localizedDescription }
+                case .failure(let error):
+                    if (error as NSError).code != NSUserCancelledError {
+                        errorMessage = error.localizedDescription
+                    }
                 }
             }
             .sheet(isPresented: $showingOptions) {
@@ -132,14 +188,25 @@ struct SendFilesView: View {
                     Form {
                         Section("Receiving") {
                             Toggle("Auto-accept from trusted Circle", isOn: Binding(
-                                get: { store.autoAcceptTransfers }, set: { store.setAutoAcceptTransfers($0) }))
-                                .disabled(!store.nativeReady)
+                                get: { store.autoAcceptTransfers },
+                                set: { store.setAutoAcceptTransfers($0) }
+                            ))
+                            .disabled(!store.nativeReady)
                         }
                     }
-                    .navigationTitle("Transfer settings").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingOptions = false } } }
+                    .scrollContentBackground(.hidden)
+                    .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+                    .navigationTitle("Transfer settings")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingOptions = false }
+                        }
+                    }
                 }
-                .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
             }
         }
     }
@@ -156,18 +223,48 @@ struct SendFilesView: View {
             VStack(spacing: 5) {
                 ZStack(alignment: .bottomTrailing) {
                     Text(initials.isEmpty ? "?" : initials.uppercased())
-                        .font(.headline).foregroundStyle(selected ? Color.accentColor : Color.primary)
+                        .font(.headline)
+                        .foregroundStyle(
+                            selected
+                                ? appearance.accent.color("fg", for: effectiveScheme)
+                                : UniSyncTokens.color("text.primary", effectiveScheme)
+                        )
                         .frame(width: 50, height: 50)
-                        .background(.tint.opacity(selected ? 0.16 : 0.06), in: Circle())
-                        .overlay { if selected { Circle().strokeBorder(.tint, lineWidth: 2) } }
-                    if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, .tint) }
+                        .background(
+                            selected
+                                ? appearance.accent.color("subtle", for: effectiveScheme)
+                                : UniSyncTokens.color("surface.overlay", effectiveScheme),
+                            in: Circle()
+                        )
+                        .overlay {
+                            if selected {
+                                Circle().strokeBorder(appearance.accent.solid(for: effectiveScheme), lineWidth: 2)
+                            }
+                        }
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(
+                                appearance.accent.onSolid(for: effectiveScheme),
+                                appearance.accent.solid(for: effectiveScheme)
+                            )
+                            .accessibilityHidden(true)
+                    }
                 }
-                Text(peer.name).font(.subheadline.weight(selected ? .semibold : .regular)).multilineTextAlignment(.center)
-                Text(peer.badgeTier.title).font(.caption).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity).contentShape(Rectangle())
+                Text(peer.name)
+                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                    .multilineTextAlignment(.center)
+                Text(peer.badgeTier.title)
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(peer.name), \(peer.badgeTier.title)").accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel("\(peer.name), \(peer.badgeTier.title)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func add(_ selection: [TransferDraftFile]) {
@@ -187,8 +284,12 @@ struct SendFilesView: View {
 }
 
 private struct InterruptedTransferRow: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     let record: InterruptedTransferRecord
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -198,10 +299,10 @@ private struct InterruptedTransferRow: View {
                 Spacer()
                 Label("Interrupted", systemImage: "pause.circle.fill")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
             }
             Text("\(record.completedFiles) of \(record.totalFiles) \(record.totalFiles == 1 ? "file" : "files") · \(ByteCountFormatter.string(fromByteCount: record.transferredBytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: record.totalBytes, countStyle: .file))")
-                .font(.caption)
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             Text(record.reason)
                 .font(.footnote)
@@ -209,35 +310,52 @@ private struct InterruptedTransferRow: View {
             Button("Dismiss") {
                 store.dismissInterruptedTransfer(record.id)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .frame(minHeight: 44)
+            .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
         }
         .padding(.vertical, 4)
     }
 }
 
 private struct TransferRow: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     let transfer: NativeFileTransfer
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("\(transfer.direction == "outgoing" ? "To" : "From") \(transfer.peer_device_name)").font(.headline)
+            Text("\(transfer.direction == "outgoing" ? "To" : "From") \(transfer.peer_device_name)")
+                .font(.headline)
             Text("\(transfer.status.capitalized) · \(transfer.total_files) \(transfer.total_files == 1 ? "file" : "files")")
             Text("\(ByteCountFormatter.string(fromByteCount: transfer.transferred_bytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: transfer.total_bytes, countStyle: .file))")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
             if transfer.status == "transferring" || transfer.status == "completed" {
                 let ratio = transfer.total_bytes > 0 ? Double(transfer.transferred_bytes) / Double(transfer.total_bytes) : (transfer.status == "completed" ? 1.0 : 0.0)
                 ProgressView(value: min(max(ratio, 0), 1))
             }
-            if let error = transfer.error, !error.isEmpty { Text(error).font(.footnote).foregroundStyle(.red) }
-            if transfer.direction == "incoming" && transfer.status == "offered" {
-                Button("Accept") { store.acceptTransfer(transfer.id) }.buttonStyle(.borderedProminent)
-                Button("Decline", role: .destructive) { store.declineTransfer(transfer.id) }.buttonStyle(.bordered)
-            } else if transfer.status == "transferring" || (transfer.direction == "outgoing" && transfer.status == "offered") {
-                Button("Cancel transfer", role: .destructive) { store.cancelTransfer(transfer.id) }.buttonStyle(.bordered)
+            if let error = transfer.error, !error.isEmpty {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
             }
-        }.padding(.vertical, 4)
+            if transfer.direction == "incoming" && transfer.status == "offered" {
+                HStack(spacing: 10) {
+                    Button("Accept") { store.acceptTransfer(transfer.id) }
+                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
+                    Button("Decline", role: .destructive) { store.declineTransfer(transfer.id) }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
+                }
+            } else if transfer.status == "transferring" || (transfer.direction == "outgoing" && transfer.status == "offered") {
+                Button("Cancel transfer", role: .destructive) { store.cancelTransfer(transfer.id) }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 44)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -277,7 +395,6 @@ private struct TransferDraftFile: Identifiable, Transferable {
     }
 
     static var transferRepresentation: some TransferRepresentation {
-        // A file URL is a reference; copy its target rather than writing the URL bytes as a document.
         DataRepresentation(importedContentType: .fileURL) { data in
             guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else { throw URLError(.badURL) }
             return try TransferDraftFile(copying: url)
