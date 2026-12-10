@@ -554,7 +554,12 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
     }
 
     if plain_paste_only {
-        if let Some(text) = resp.data.get("preview").and_then(|v| v.as_str()) {
+        if let Some(text) = resp
+            .data
+            .get("text")
+            .and_then(|v| v.as_str())
+            .or_else(|| resp.data.get("preview").and_then(|v| v.as_str()))
+        {
             print!("{text}");
             return Ok(());
         }

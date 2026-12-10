@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Semaphore};
 use tracing::warn;
 use unisync_core::{
-    ClipboardProbe, HlcClock, PlatformSecretVault, SearchFilter, Storage, UniSyncEngine,
+    BlobStore, ClipboardProbe, HlcClock, PlatformSecretVault, SearchFilter, Storage, UniSyncEngine,
 };
 use unisync_protocol::{PasteRecord, PasteRepresentation, PasteType};
 use uuid::Uuid;
@@ -65,16 +65,17 @@ pub struct JsonRpcError {
     pub message: String,
 }
 
+struct StandaloneMcpBackend {
+    storage: Storage,
+    blob_store: Option<BlobStore>,
+    clock: HlcClock,
+    device_id: unisync_protocol::DeviceId,
+    data_dir: Option<PathBuf>,
+}
+
 enum McpBackend {
-    Embedded {
-        engine: Arc<UniSyncEngine>,
-    },
-    Standalone {
-        storage: Storage,
-        clock: HlcClock,
-        device_id: unisync_protocol::DeviceId,
-        data_dir: Option<PathBuf>,
-    },
+    Embedded { engine: Arc<UniSyncEngine> },
+    Standalone(Box<StandaloneMcpBackend>),
 }
 
 /// Core MCP handler backed either by a live `UniSyncEngine` (embedded in Desktop) or
@@ -99,28 +100,37 @@ impl McpHandler {
         let identity = vault.load_or_create_identity()?;
         let device_id = identity.device_id();
         let storage = Storage::open(data_dir.join("unisync.db"), identity.db_master_key())?;
+        let blob_store = BlobStore::new(data_dir.join("blobs"), *identity.blob_master_key())?;
         let clock = storage.restored_clock(device_id)?;
         Ok(Self {
-            backend: McpBackend::Standalone {
+            backend: McpBackend::Standalone(Box::new(StandaloneMcpBackend {
                 storage,
+                blob_store: Some(blob_store),
                 clock,
                 device_id,
                 data_dir: Some(data_dir.to_path_buf()),
-            },
+            })),
         })
     }
 
     fn storage(&self) -> &Storage {
         match &self.backend {
             McpBackend::Embedded { engine } => engine.storage(),
-            McpBackend::Standalone { storage, .. } => storage,
+            McpBackend::Standalone(s) => &s.storage,
+        }
+    }
+
+    fn blob_store(&self) -> Option<&BlobStore> {
+        match &self.backend {
+            McpBackend::Embedded { engine } => Some(engine.blob_store()),
+            McpBackend::Standalone(s) => s.blob_store.as_ref(),
         }
     }
 
     fn device_id(&self) -> unisync_protocol::DeviceId {
         match &self.backend {
             McpBackend::Embedded { engine } => engine.device_id(),
-            McpBackend::Standalone { device_id, .. } => *device_id,
+            McpBackend::Standalone(s) => s.device_id,
         }
     }
 
@@ -193,11 +203,14 @@ impl McpHandler {
             let result = self.tool_add_to_clipboard_async(&args).await;
             return wrap_tool_result(id, result);
         }
+        if name == "get_paste_item" {
+            let result = self.tool_get_paste_item_async(&args).await;
+            return wrap_tool_result(id, result);
+        }
 
         let handler = self.clone();
         let result = tokio::task::spawn_blocking(move || match name.as_str() {
             "search_clipboard" => handler.tool_search_clipboard(&args),
-            "get_paste_item" => handler.tool_get_paste_item(&args),
             "list_tags" => handler.tool_list_tags(),
             "clipboard_stats" => handler.tool_clipboard_stats(),
             other => Err(format!("unknown tool: {other}")),
@@ -253,39 +266,105 @@ impl McpHandler {
     }
 
     fn tool_get_paste_item(&self, args: &Value) -> Result<Value, String> {
-        let id_str = args
-            .get("item_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing item_id".to_string())?;
-        let id = Uuid::parse_str(id_str).map_err(|e| e.to_string())?;
-        let rec = self
+        let id = parse_item_id(args)?;
+        let mut rec = self
             .storage()
             .get_item(id)
             .map_err(|e| e.to_string())?
             .filter(|r| !r.is_deleted)
             .ok_or_else(|| "item not found".to_string())?;
-        let html = rec
-            .representations
-            .iter()
-            .find(|r| r.rep_type == PasteType::Html)
-            .and_then(|r| r.inline_data.as_ref())
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(|s| s.to_string());
-        Ok(json!({
-            "id": rec.id.to_string(),
-            "primary_type": format!("{:?}", rec.primary_type),
-            "text": rec.plain_text_preview(),
-            "html": html,
-            "pinned": rec.is_pinned,
-            "tags": rec.tags,
-            "ocr_text": rec.ocr_text,
-            "source_app": rec.source_app_name,
-            "is_code_snippet": rec.is_code_snippet,
-            "code_language": rec.code_language,
-            "size_bytes": rec.total_size_bytes,
-            "created_ms": rec.created_hlc.physical_ms,
-            "updated_ms": rec.updated_hlc.physical_ms,
-        }))
+        if let Some(store) = self.blob_store() {
+            let _ = hydrate_record_from_blob_store(store, &mut rec);
+        }
+        Ok(format_paste_item_json(&rec))
+    }
+
+    async fn tool_get_paste_item_async(
+        self: &Arc<Self>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let id = parse_item_id(args)?;
+        let handler = self.clone();
+        let mut rec = tokio::task::spawn_blocking(move || {
+            handler
+                .storage()
+                .get_item(id)
+                .map_err(|e| e.to_string())?
+                .filter(|r| !r.is_deleted)
+                .ok_or_else(|| "item not found".to_string())
+        })
+        .await
+        .map_err(|e| format!("internal task error: {e}"))??;
+
+        match &self.backend {
+            McpBackend::Embedded { engine } => {
+                let item_id = rec.id;
+                let origin = Some(rec.origin_device_id);
+                for rep in &mut rec.representations {
+                    if !is_hydratable_text_rep(rep.rep_type) {
+                        continue;
+                    }
+                    let Some(bref) = rep.blob_ref.as_ref() else {
+                        continue;
+                    };
+                    if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+                        continue;
+                    }
+                    match engine.load_representation_bytes(item_id, rep, origin).await {
+                        Ok(bytes) => rep.inline_data = Some(bytes),
+                        Err(err) => {
+                            warn!(
+                                item_id = %item_id,
+                                rep_type = ?rep.rep_type,
+                                "failed hydrating spilled MCP representation: {err}"
+                            );
+                        }
+                    }
+                }
+            }
+            McpBackend::Standalone(standalone) => {
+                let missing_remote = if let Some(store) = standalone.blob_store.clone() {
+                    let (hydrated_rec, any_missing) = tokio::task::spawn_blocking(move || {
+                        let any_missing = hydrate_record_from_blob_store(&store, &mut rec);
+                        (rec, any_missing)
+                    })
+                    .await
+                    .map_err(|e| format!("internal task error: {e}"))?;
+                    rec = hydrated_rec;
+                    any_missing
+                } else {
+                    rec.representations.iter().any(|rep| {
+                        is_hydratable_text_rep(rep.rep_type)
+                            && rep.blob_ref.as_ref().is_some_and(|b| {
+                                b.total_size_bytes <= unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64
+                            })
+                    })
+                };
+
+                if missing_remote {
+                    if let Some(dir) = standalone
+                        .data_dir
+                        .as_deref()
+                        .filter(|d| d.join("cli-endpoint.json").is_file())
+                    {
+                        if let Ok(resp) = unisync_cli::transact(
+                            dir,
+                            unisync_cli::IpcRequest::GetPaste {
+                                id: Some(rec.id.to_string()),
+                            },
+                        )
+                        .await
+                        {
+                            if resp.ok {
+                                apply_ipc_hydrated_fields(&mut rec, &resp.data);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(format_paste_item_json(&rec))
     }
 
     fn tool_list_tags(&self) -> Result<Value, String> {
@@ -343,10 +422,13 @@ impl McpHandler {
                     None => Err("clipboard item was suppressed by policy".into()),
                 }
             }
-            McpBackend::Standalone {
-                data_dir: Some(dir),
-                ..
-            } if sync_to_circle && dir.join("cli-endpoint.json").is_file() => {
+            McpBackend::Standalone(s)
+                if sync_to_circle
+                    && s.data_dir
+                        .as_deref()
+                        .is_some_and(|dir| dir.join("cli-endpoint.json").is_file()) =>
+            {
+                let dir = s.data_dir.as_deref().expect("checked above");
                 let resp = unisync_cli::transact(
                     dir,
                     unisync_cli::IpcRequest::AddClipboardText {
@@ -385,7 +467,7 @@ impl McpHandler {
                 .restored_clock(device_id)
                 .map_err(|e| e.to_string())?
                 .tick(),
-            McpBackend::Standalone { clock, .. } => clock.tick(),
+            McpBackend::Standalone(s) => s.clock.tick(),
         };
         let rec = PasteRecord {
             id: Uuid::now_v7(),
@@ -437,6 +519,106 @@ impl McpHandler {
             "size_bytes": size,
         }))
     }
+}
+
+fn parse_item_id(args: &Value) -> Result<Uuid, String> {
+    let id_str = args
+        .get("item_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing item_id".to_string())?;
+    Uuid::parse_str(id_str).map_err(|e| e.to_string())
+}
+
+fn is_hydratable_text_rep(rep_type: PasteType) -> bool {
+    matches!(
+        rep_type,
+        PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+    )
+}
+
+/// Hydrates any locally-stored spilled text/HTML/RTF representations from `BlobStore`.
+/// Returns `true` if at least one spilled text representation was not present locally.
+fn hydrate_record_from_blob_store(store: &BlobStore, rec: &mut PasteRecord) -> bool {
+    let mut any_missing = false;
+    for rep in &mut rec.representations {
+        if !is_hydratable_text_rep(rep.rep_type) {
+            continue;
+        }
+        let Some(bref) = rep.blob_ref.as_ref() else {
+            continue;
+        };
+        if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+            continue;
+        }
+        match store.get_bytes(&bref.blob_hash) {
+            Ok(bytes) => rep.inline_data = Some(bytes),
+            Err(_) => any_missing = true,
+        }
+    }
+    any_missing
+}
+
+fn apply_ipc_hydrated_fields(rec: &mut PasteRecord, data: &Value) {
+    if let Some(text) = data.get("text").and_then(|v| v.as_str()) {
+        if let Some(rep) = rec.representations.iter_mut().find(|r| {
+            matches!(
+                r.rep_type,
+                PasteType::Text | PasteType::Url | PasteType::Color
+            )
+        }) {
+            rep.inline_data = Some(text.as_bytes().to_vec());
+        }
+    }
+    if let Some(html) = data.get("html").and_then(|v| v.as_str()) {
+        if let Some(rep) = rec
+            .representations
+            .iter_mut()
+            .find(|r| r.rep_type == PasteType::Html)
+        {
+            rep.inline_data = Some(html.as_bytes().to_vec());
+        }
+    }
+    if let Some(rtf) = data.get("rtf").and_then(|v| v.as_str()) {
+        if let Some(rep) = rec
+            .representations
+            .iter_mut()
+            .find(|r| r.rep_type == PasteType::Rtf)
+        {
+            rep.inline_data = Some(rtf.as_bytes().to_vec());
+        }
+    }
+}
+
+fn format_paste_item_json(rec: &PasteRecord) -> Value {
+    let html = rec
+        .representations
+        .iter()
+        .find(|r| r.rep_type == PasteType::Html)
+        .and_then(|r| r.inline_data.as_ref())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(|s| s.to_string());
+    let rtf = rec
+        .representations
+        .iter()
+        .find(|r| r.rep_type == PasteType::Rtf)
+        .and_then(|r| r.inline_data.as_ref())
+        .map(|b| String::from_utf8_lossy(b).into_owned());
+    json!({
+        "id": rec.id.to_string(),
+        "primary_type": format!("{:?}", rec.primary_type),
+        "text": rec.plain_text_preview(),
+        "html": html,
+        "rtf": rtf,
+        "pinned": rec.is_pinned,
+        "tags": rec.tags,
+        "ocr_text": rec.ocr_text,
+        "source_app": rec.source_app_name,
+        "is_code_snippet": rec.is_code_snippet,
+        "code_language": rec.code_language,
+        "size_bytes": rec.total_size_bytes,
+        "created_ms": rec.created_hlc.physical_ms,
+        "updated_ms": rec.updated_hlc.physical_ms,
+    })
 }
 
 fn parse_add_args(args: &Value) -> Result<(String, Vec<String>, bool), String> {
@@ -1154,12 +1336,13 @@ mod tests {
         storage.save_circle_snapshot(circle.snapshot()).unwrap();
         let clock = storage.restored_clock(device_id).unwrap();
         let handler = McpHandler {
-            backend: McpBackend::Standalone {
+            backend: McpBackend::Standalone(Box::new(StandaloneMcpBackend {
                 storage,
+                blob_store: None,
                 clock,
                 device_id,
                 data_dir: None,
-            },
+            })),
         };
         let private = handler
             .tool_add_to_clipboard_local(&json!({ "text": "same" }))
@@ -1314,5 +1497,82 @@ mod tests {
         assert!(search_txt.contains("UniSync authenticated MCP snippet"));
 
         srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn get_paste_item_hydrates_spilled_text_html_and_rtf_in_embedded_and_standalone_modes() {
+        let dir = tempdir().unwrap();
+        let mut cfg = unisync_core::EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "MCP-Spill".into(),
+            unisync_protocol::PlatformKind::Windows,
+        );
+        cfg.bind_addr = ([127, 0, 0, 1], 0).into();
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+
+        let large_text = format!("MCP-TEXT-{}-END", "t".repeat(85 * 1024));
+        let large_html = format!("<div>MCP-HTML-{}-END</div>", "h".repeat(70 * 1024));
+        let large_rtf = format!(r"{{\rtf1 MCP-RTF-{}-END}}", "r".repeat(70 * 1024));
+        let saved = engine
+            .capture_local_text(
+                large_text.clone(),
+                Some(large_html.clone()),
+                Some(large_rtf.clone().into_bytes()),
+                &ClipboardProbe::default(),
+            )
+            .await
+            .expect("capture spilled")
+            .expect("saved");
+
+        // Embedded MCP handler (async + sync)
+        let embedded = Arc::new(McpHandler::with_engine(engine.clone()));
+        let req_json = json!({
+            "name": "get_paste_item",
+            "arguments": { "item_id": saved.id.to_string() }
+        });
+        let emb_async = embedded
+            .handle_request_async(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/call".into(),
+                params: req_json.clone(),
+            })
+            .await
+            .unwrap();
+        let emb_body: Value =
+            serde_json::from_str(emb_async.result.unwrap()["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(emb_body["text"].as_str(), Some(large_text.as_str()));
+        assert_eq!(emb_body["html"].as_str(), Some(large_html.as_str()));
+        assert_eq!(emb_body["rtf"].as_str(), Some(large_rtf.as_str()));
+
+        let emb_sync = embedded
+            .tool_get_paste_item(&json!({ "item_id": saved.id.to_string() }))
+            .unwrap();
+        assert_eq!(emb_sync["text"].as_str(), Some(large_text.as_str()));
+        assert_eq!(emb_sync["html"].as_str(), Some(large_html.as_str()));
+        assert_eq!(emb_sync["rtf"].as_str(), Some(large_rtf.as_str()));
+
+        // Standalone MCP handler reading encrypted SQLCipher + BlobStore directly
+        let standalone = Arc::new(McpHandler::open(dir.path()).unwrap());
+        let st_async = standalone
+            .handle_request_async(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: "tools/call".into(),
+                params: req_json,
+            })
+            .await
+            .unwrap();
+        let st_body: Value =
+            serde_json::from_str(st_async.result.unwrap()["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(st_body["text"].as_str(), Some(large_text.as_str()));
+        assert_eq!(st_body["html"].as_str(), Some(large_html.as_str()));
+        assert_eq!(st_body["rtf"].as_str(), Some(large_rtf.as_str()));
+
+        engine.shutdown();
     }
 }

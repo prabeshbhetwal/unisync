@@ -38,6 +38,33 @@ impl IrohTransport {
         Ok(Self { endpoint })
     }
 
+    /// Cancellable variant of [`Self::bind`] that closes any newly bound endpoint cleanly if
+    /// shutdown fires while waiting for `endpoint.online()`.
+    pub(crate) async fn bind_cancellable(
+        identity: &DeviceIdentity,
+        stop: &mut tokio::sync::broadcast::Receiver<()>,
+    ) -> Result<Option<Self>, NetworkError> {
+        let secret = SecretKey::from_bytes(&identity.ed25519_secret_bytes());
+        let bind_fut = Endpoint::builder(presets::N0)
+            .secret_key(secret)
+            .alpns(vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()])
+            .bind();
+        let endpoint = tokio::select! {
+            _ = stop.recv() => return Ok(None),
+            res = bind_fut => res.map_err(|e| NetworkError::Quic(e.to_string()))?,
+        };
+        let cancelled = tokio::select! {
+            _ = stop.recv() => true,
+            _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()) => false,
+        };
+        if cancelled {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), endpoint.close())
+                .await;
+            return Ok(None);
+        }
+        Ok(Some(Self { endpoint }))
+    }
+
     /// Returns the string-encoded `EndpointId` advertised in QR codes, mDNS TXT, and Circle profiles.
     pub fn node_id_string(&self) -> String {
         self.endpoint.id().to_string()

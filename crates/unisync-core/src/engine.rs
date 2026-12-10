@@ -444,6 +444,8 @@ type LinkGeneration = (bool, usize);
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
     boot_id: Uuid,
+    #[cfg(feature = "iroh-transport")]
+    runtime: tokio::runtime::Handle,
     config: RwLock<EngineConfig>,
     identity: DeviceIdentity,
     clock: HlcClock,
@@ -575,6 +577,8 @@ impl UniSyncEngine {
 
         let engine = Arc::new(Self {
             boot_id: Uuid::new_v4(),
+            #[cfg(feature = "iroh-transport")]
+            runtime: tokio::runtime::Handle::current(),
             config: RwLock::new(config.clone()),
             identity,
             clock,
@@ -867,15 +871,39 @@ impl UniSyncEngine {
     }
 
     /// Shuts down mDNS, QUIC, and background workers gracefully.
+    #[cfg(feature = "iroh-transport")]
+    fn close_iroh_transport(&self, transport: Arc<IrohTransport>) {
+        let close_fut = async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                transport.endpoint().close(),
+            )
+            .await;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Err(_) => {
+                // Non-Tokio caller (e.g. Tauri UI thread or FFI): block cleanly on the
+                // engine's runtime so `Endpoint::close()` completes before process exit.
+                self.runtime.block_on(close_fut);
+            }
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| handle.block_on(close_fut));
+            }
+            Ok(handle) => {
+                handle.spawn(close_fut);
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
         self.transfers.stop();
         self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
         #[cfg(feature = "iroh-transport")]
         if let Some(transport) = self.iroh.write().expect("iroh lock").take() {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move { transport.endpoint().close().await; });
-            }
+            self.close_iroh_transport(transport);
         }
         if let Some(mdns) = self.mdns.lock().expect("mdns lock").take() {
             mdns.shutdown();
@@ -5798,5 +5826,31 @@ mod pairing_rotation_tests {
 
         restarted.shutdown();
         sender.shutdown();
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_closes_iroh_endpoint_cleanly_from_non_tokio_thread() {
+        let dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "IrohShutdownNode");
+        cfg.enable_iroh = true;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let transport = engine.iroh.read().expect("iroh lock").clone();
+        if let Some(transport) = transport {
+            assert!(!transport.endpoint().is_closed());
+            // Invoke shutdown from a plain OS thread (matching Tauri's main UI thread / FFI).
+            let engine_for_thread = engine.clone();
+            std::thread::spawn(move || {
+                engine_for_thread.shutdown();
+            })
+            .join()
+            .expect("shutdown thread panicked");
+            assert!(
+                transport.endpoint().is_closed(),
+                "iroh::Endpoint must be closed before shutdown() returns"
+            );
+        } else {
+            engine.shutdown();
+        }
     }
 }

@@ -417,12 +417,17 @@ impl UniSyncEngine {
             let endpoint = match existing {
                 Some(endpoint) => endpoint,
                 None => {
-                    let result = tokio::select! { _ = stop.recv() => return, result = IrohTransport::bind(&self.identity) => result };
-                    match result {
-                        Ok(transport) => {
+                    match IrohTransport::bind_cancellable(&self.identity, &mut stop).await {
+                        Ok(Some(transport)) => {
                             let endpoint = Arc::new(transport);
                             let mut slot = self.iroh.write().expect("iroh lock");
                             if self.connectivity.stopped.load(Ordering::Acquire) {
+                                drop(slot);
+                                let _ = timeout(
+                                    Duration::from_millis(1500),
+                                    endpoint.endpoint().close(),
+                                )
+                                .await;
                                 return;
                             }
                             *slot = Some(endpoint.clone());
@@ -432,6 +437,7 @@ impl UniSyncEngine {
                             self.connectivity.wake.notify_one();
                             endpoint
                         }
+                        Ok(None) => return,
                         Err(error) => {
                             debug!("iroh unavailable: {error}");
                             tokio::select! { _ = stop.recv() => return, _ = sleep(Duration::from_secs(15)) => continue }
@@ -441,7 +447,11 @@ impl UniSyncEngine {
             };
             loop {
                 tokio::select! {
-                    _ = stop.recv() => return,
+                    _ = stop.recv() => {
+                        self.iroh.write().expect("iroh lock").take();
+                        let _ = timeout(Duration::from_millis(1500), endpoint.endpoint().close()).await;
+                        return;
+                    }
                     incoming = endpoint.endpoint().accept() => {
                         let Some(incoming) = incoming else { break; };
                         let engine = self.clone();
@@ -455,6 +465,7 @@ impl UniSyncEngine {
             }
             self.iroh.write().expect("iroh lock").take();
             if self.connectivity.stopped.load(Ordering::Acquire) {
+                let _ = timeout(Duration::from_millis(1500), endpoint.endpoint().close()).await;
                 return;
             }
         }

@@ -1056,12 +1056,34 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(item_id) else {
             return err_str("invalid item_id");
         };
-        match with_engine(|engine| {
-            let rec = match engine.storage().get_item(id) {
+        on_runtime(move |engine| async move {
+            let mut rec = match engine.storage().get_item(id) {
                 Ok(Some(rec)) if !rec.is_deleted => rec,
                 Ok(_) => return err_str("item not found"),
                 Err(error) => return err_str(error.to_string()),
             };
+            let origin = Some(rec.origin_device_id);
+            for rep in &mut rec.representations {
+                if !matches!(
+                    rep.rep_type,
+                    PasteType::Text
+                        | PasteType::Url
+                        | PasteType::Color
+                        | PasteType::Html
+                        | PasteType::Rtf
+                ) {
+                    continue;
+                }
+                let Some(bref) = rep.blob_ref.as_ref() else {
+                    continue;
+                };
+                if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+                    continue;
+                }
+                if let Ok(bytes) = engine.load_representation_bytes(id, rep, origin).await {
+                    rep.inline_data = Some(bytes);
+                }
+            }
             let inline = |kind| {
                 rec.representations
                     .iter()
@@ -1077,10 +1099,8 @@ pub mod core_bridge {
                 return err_str("item has no text representation");
             }
             ok_str(serde_json::json!({ "text": plain, "html": html, "rtf_b64": rtf }))
-        }) {
-            Ok(resp) => resp,
-            Err(e) => err_str(e),
-        }
+        })
+        .unwrap_or_else(err_str)
     }
 
     // -------------------------------------------------------------------------
@@ -3262,6 +3282,22 @@ mod clipboard_tests {
         assert_eq!(full["text"], original_text);
         assert_eq!(full["html"], html);
         assert_eq!(full["rtf_b64"], rtf);
+
+        // Spilled >64 KiB text/HTML/RTF representations must hydrate in full via unisync_ffi_item_text.
+        let spilled_text = format!("FFI-SPILLED-{}", "z".repeat(80 * 1024));
+        let spilled_html = format!("<p>{}</p>", "h".repeat(70 * 1024));
+        let spilled_rtf = B64.encode(format!(r"{{\rtf1 {}}}", "r".repeat(70 * 1024)).as_bytes());
+        let spilled = capture_text(
+            &spilled_text,
+            Some(&spilled_html),
+            Some(&spilled_rtf),
+            &["public.html", "public.rtf"],
+        );
+        let spilled_id = CString::new(spilled["id"].as_str().unwrap()).unwrap();
+        let spilled_full = data(take(unsafe { unisync_ffi_item_text(spilled_id.as_ptr()) }));
+        assert_eq!(spilled_full["text"], spilled_text);
+        assert_eq!(spilled_full["html"], spilled_html);
+        assert_eq!(spilled_full["rtf_b64"], spilled_rtf);
         assert_eq!(
             capture_text("https://example.test/ios", None, None, &["public.url"])["primary_type"],
             "Url"

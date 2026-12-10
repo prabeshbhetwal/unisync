@@ -25,7 +25,7 @@ use unisync_core::{ClipboardProbe, SearchFilter, UniSyncEngine};
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
-use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteType};
+use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType};
 use uuid::Uuid;
 
 /// Hard cap on a single incoming IPC request line (8 MiB).
@@ -210,6 +210,47 @@ async fn write_ipc_resp(
     let mut json = serde_json::to_string(&resp).unwrap_or_default();
     json.push('\n');
     w.write_all(json.as_bytes()).await
+}
+
+fn is_hydratable_text_rep(rep_type: PasteType) -> bool {
+    matches!(
+        rep_type,
+        PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+    )
+}
+
+async fn hydrate_text_representations(engine: &Arc<UniSyncEngine>, rec: &mut PasteRecord) {
+    let item_id = rec.id;
+    let origin = Some(rec.origin_device_id);
+    for rep in &mut rec.representations {
+        if !is_hydratable_text_rep(rep.rep_type) {
+            continue;
+        }
+        let Some(bref) = rep.blob_ref.as_ref() else {
+            continue;
+        };
+        if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+            warn!(
+                item_id = %item_id,
+                rep_type = ?rep.rep_type,
+                bytes = bref.total_size_bytes,
+                "skipping spilled text representation exceeding inline hydration cap"
+            );
+            continue;
+        }
+        match engine.load_representation_bytes(item_id, rep, origin).await {
+            Ok(bytes) => {
+                rep.inline_data = Some(bytes);
+            }
+            Err(err) => {
+                warn!(
+                    item_id = %item_id,
+                    rep_type = ?rep.rep_type,
+                    "failed hydrating spilled representation: {err}"
+                );
+            }
+        }
+    }
 }
 
 fn cli_member(member: &DeviceProfile) -> MemberView {
@@ -490,15 +531,45 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                     .and_then(|mut v| v.pop())
             };
             match rec_opt {
-                Some(r) => ok_json(serde_json::json!({
-                    "id": r.id.to_string(),
-                    "type": format!("{:?}", r.primary_type),
-                    "preview": r.plain_text_preview().unwrap_or_default(),
-                    "pinned": r.is_pinned,
-                    "tags": r.tags,
-                    "size_bytes": r.total_size_bytes,
-                    "is_file": r.primary_type == PasteType::File,
-                })),
+                Some(mut r) => {
+                    hydrate_text_representations(&engine, &mut r).await;
+                    let text = [PasteType::Text, PasteType::Url, PasteType::Color]
+                        .into_iter()
+                        .find_map(|kind| {
+                            r.representations
+                                .iter()
+                                .find(|rep| rep.rep_type == kind)
+                                .and_then(|rep| rep.inline_data.as_deref())
+                                .and_then(|b| std::str::from_utf8(b).ok())
+                                .map(str::to_owned)
+                        });
+                    let html = r
+                        .representations
+                        .iter()
+                        .find(|rep| rep.rep_type == PasteType::Html)
+                        .and_then(|rep| rep.inline_data.as_deref())
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(str::to_owned);
+                    let rtf = r
+                        .representations
+                        .iter()
+                        .find(|rep| rep.rep_type == PasteType::Rtf)
+                        .and_then(|rep| rep.inline_data.as_deref())
+                        .map(|b| String::from_utf8_lossy(b).into_owned());
+                    let preview = r.plain_text_preview().unwrap_or_default();
+                    ok_json(serde_json::json!({
+                        "id": r.id.to_string(),
+                        "type": format!("{:?}", r.primary_type),
+                        "preview": preview,
+                        "text": text,
+                        "html": html,
+                        "rtf": rtf,
+                        "pinned": r.is_pinned,
+                        "tags": r.tags,
+                        "size_bytes": r.total_size_bytes,
+                        "is_file": r.primary_type == PasteType::File,
+                    }))
+                }
                 None => err_resp("no clipboard item found"),
             }
         }
@@ -1184,6 +1255,74 @@ mod tests {
 
         drop(ipc);
         assert!(!endpoint_file_path(&dir).exists());
+        engine.shutdown();
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_paste_hydrates_spilled_text_html_and_rtf() {
+        let dir = std::env::temp_dir().join(format!(
+            "unisync-owner-ipc-spilled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let owner = unisync_presence::try_acquire_data_dir(&dir, "desktop").unwrap();
+        let mut cfg = EngineConfig::default_for(dir.clone(), "Desk".into(), PlatformKind::Windows);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let ipc = serve_owner_ipc(engine.clone(), &dir).await.expect("ipc");
+
+        // Create >64 KiB plain text, HTML, and RTF so every representation spills to BlobStore.
+        let large_text = format!("TEXT-START-{}-TEXT-END", "x".repeat(85 * 1024));
+        let large_html = format!("<p>HTML-START-{}-HTML-END</p>", "h".repeat(70 * 1024));
+        let large_rtf = format!(r"{{\rtf1 RTF-START-{}-RTF-END}}", "r".repeat(70 * 1024));
+        let saved = engine
+            .capture_local_text(
+                large_text.clone(),
+                Some(large_html.clone()),
+                Some(large_rtf.clone().into_bytes()),
+                &ClipboardProbe::default(),
+            )
+            .await
+            .expect("capture spilled text")
+            .expect("record saved");
+
+        // Confirm raw SQLCipher record carries spilled BlobRefs and truncated 8 KiB preview.
+        let stored = engine.storage().get_item(saved.id).unwrap().unwrap();
+        assert!(
+            stored.plain_text_preview().unwrap().len() <= 8 * 1024,
+            "expected raw stored preview to be truncated to <= 8 KiB"
+        );
+        assert!(stored
+            .representations
+            .iter()
+            .filter(|rep| is_hydratable_text_rep(rep.rep_type))
+            .all(|rep| rep.blob_ref.is_some()));
+
+        // IpcRequest::GetPaste must hydrate the full bytes of text, HTML, and RTF.
+        let resp = transact(
+            &dir,
+            IpcRequest::GetPaste {
+                id: Some(saved.id.to_string()),
+            },
+        )
+        .await
+        .expect("get spilled paste");
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.data["preview"].as_str(), Some(large_text.as_str()));
+        assert_eq!(resp.data["text"].as_str(), Some(large_text.as_str()));
+        assert_eq!(resp.data["html"].as_str(), Some(large_html.as_str()));
+        assert_eq!(resp.data["rtf"].as_str(), Some(large_rtf.as_str()));
+
+        drop(ipc);
         engine.shutdown();
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
