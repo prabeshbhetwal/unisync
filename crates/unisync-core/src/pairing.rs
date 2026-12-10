@@ -12,6 +12,7 @@ use unisync_protocol::{
     EncryptedInitiatorBundle, PairingCommit, PairingIntent, PairingMode, PairingOffer,
     PairingProof, PAIRING_CIPHERSUITE, PROTOCOL_VERSION,
 };
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -127,6 +128,7 @@ impl PairingGuard {
     }
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct PairingSessionKeys {
     transcript_hash: [u8; 32],
     k_confirm_init: [u8; 32],
@@ -135,16 +137,18 @@ struct PairingSessionKeys {
     k_receipt: [u8; 32],
 }
 
-fn compute_transcript_hash(
+struct TranscriptInputs<'a> {
     mode: PairingMode,
-    session_id: &[u8; 16],
-    initiator_nonce: &[u8; 16],
-    acceptor_nonce: &[u8; 16],
+    session_id: &'a [u8; 16],
+    initiator_nonce: &'a [u8; 16],
+    acceptor_nonce: &'a [u8; 16],
     initiator_device_id: DeviceId,
     acceptor_device_id: DeviceId,
-    pake_msg_a: &[u8],
-    pake_msg_b: &[u8],
-) -> [u8; 32] {
+    pake_msg_a: &'a [u8],
+    pake_msg_b: &'a [u8],
+}
+
+fn compute_transcript_hash(inputs: TranscriptInputs<'_>) -> [u8; 32] {
     let mut h = Sha256::new();
     let write_lp = |hasher: &mut Sha256, bytes: &[u8]| {
         hasher.update((bytes.len() as u32).to_be_bytes());
@@ -152,17 +156,17 @@ fn compute_transcript_hash(
     };
     write_lp(&mut h, PAIRING_CIPHERSUITE.as_bytes());
     h.update(PROTOCOL_VERSION.to_be_bytes());
-    h.update([match mode {
+    h.update([match inputs.mode {
         PairingMode::Pin6 => 1u8,
         PairingMode::QrSecret => 2u8,
     }]);
-    write_lp(&mut h, session_id);
-    write_lp(&mut h, initiator_nonce);
-    write_lp(&mut h, acceptor_nonce);
-    write_lp(&mut h, &initiator_device_id.0);
-    write_lp(&mut h, &acceptor_device_id.0);
-    write_lp(&mut h, pake_msg_a);
-    write_lp(&mut h, pake_msg_b);
+    write_lp(&mut h, inputs.session_id);
+    write_lp(&mut h, inputs.initiator_nonce);
+    write_lp(&mut h, inputs.acceptor_nonce);
+    write_lp(&mut h, &inputs.initiator_device_id.0);
+    write_lp(&mut h, &inputs.acceptor_device_id.0);
+    write_lp(&mut h, inputs.pake_msg_a);
+    write_lp(&mut h, inputs.pake_msg_b);
     let digest = h.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
@@ -269,20 +273,22 @@ impl PairingInitiator {
             .spake
             .take()
             .ok_or_else(|| PairingError::Spake2("already consumed".into()))?;
-        let shared = spake
-            .finish(&offer.pake_msg_b)
-            .map_err(|e| PairingError::Spake2(format!("{e:?}")))?;
-
-        let transcript_hash = compute_transcript_hash(
-            self.mode,
-            &self.session_id,
-            &self.initiator_nonce,
-            &offer.acceptor_nonce,
-            self.identity.device_id(),
-            offer.acceptor_device_id,
-            &self.pake_msg_a,
-            &offer.pake_msg_b,
+        let shared = Zeroizing::new(
+            spake
+                .finish(&offer.pake_msg_b)
+                .map_err(|e| PairingError::Spake2(format!("{e:?}")))?,
         );
+
+        let transcript_hash = compute_transcript_hash(TranscriptInputs {
+            mode: self.mode,
+            session_id: &self.session_id,
+            initiator_nonce: &self.initiator_nonce,
+            acceptor_nonce: &offer.acceptor_nonce,
+            initiator_device_id: self.identity.device_id(),
+            acceptor_device_id: offer.acceptor_device_id,
+            pake_msg_a: &self.pake_msg_a,
+            pake_msg_b: &offer.pake_msg_b,
+        });
         let keys = derive_session_keys(&shared, transcript_hash)?;
 
         // 1. Verify acceptor's key confirmation HMAC before trusting anything
@@ -291,11 +297,11 @@ impl PairingInitiator {
         verify_hmac_ct(&expected_acc_confirm, &offer.confirm_acceptor)?;
 
         // 2. Decrypt acceptor identity bundle under `k_handshake_aead` (AAD = transcript_hash)
-        let plain_bundle = chacha_open(
+        let plain_bundle = Zeroizing::new(chacha_open(
             &keys.k_handshake_aead,
             &keys.transcript_hash,
             &offer.encrypted_acceptor_bundle,
-        )?;
+        )?);
         let bundle: EncryptedAcceptorBundle = ciborium::from_reader(plain_bundle.as_slice())
             .map_err(|e| PairingError::Serialization(e.to_string()))?;
 
@@ -322,8 +328,8 @@ impl PairingInitiator {
             profile: self.profile.clone(),
             identity_signature: self.identity.sign(&init_sign_msg).to_vec(),
         };
-        let mut plain_init = Vec::new();
-        ciborium::into_writer(&init_bundle, &mut plain_init)
+        let mut plain_init = Zeroizing::new(Vec::new());
+        ciborium::into_writer(&init_bundle, &mut *plain_init)
             .map_err(|e| PairingError::Serialization(e.to_string()))?;
         let encrypted_initiator_bundle =
             chacha_seal(&keys.k_handshake_aead, &keys.transcript_hash, &plain_init)?;
@@ -374,23 +380,42 @@ impl PairingInitiator {
         let expected_receipt = hmac_tag(&keys.k_receipt, b"commit-receipt", &keys.transcript_hash);
         verify_hmac_ct(&expected_receipt, &commit.commit_receipt)?;
 
-        let plain_commit = chacha_open(
+        let plain_commit = Zeroizing::new(chacha_open(
             &keys.k_handshake_aead,
             &keys.transcript_hash,
             &commit.encrypted_commit_bundle,
-        )?;
+        )?);
         let bundle: EncryptedCommitBundle = ciborium::from_reader(plain_commit.as_slice())
             .map_err(|e| PairingError::Serialization(e.to_string()))?;
 
         let circle = CircleManager::from_verified_snapshot(bundle.circle_snapshot)?;
-        if !circle.is_active_member(&self.identity.device_id()) {
+        if circle.key_status() == crate::circle::KeyStatus::Stale {
+            return Err(PairingError::IdentityMismatch(
+                "joined circle snapshot carries a stale key".into(),
+            ));
+        }
+        let Some(own_member) = circle.find_member(&self.identity.device_id()) else {
             return Err(PairingError::IdentityMismatch(
                 "joined circle does not include this device".into(),
             ));
+        };
+        if own_member.ed25519_pub != self.identity.ed25519_public_bytes()
+            || own_member.x25519_pub != self.identity.x25519_public_bytes()
+        {
+            return Err(PairingError::IdentityMismatch(
+                "joined circle member keys do not match this device".into(),
+            ));
         }
-        if !circle.is_active_member(&acceptor_profile.device_id) {
+        let Some(acc_member) = circle.find_member(&acceptor_profile.device_id) else {
             return Err(PairingError::IdentityMismatch(
                 "joined circle does not include acceptor".into(),
+            ));
+        };
+        if acc_member.ed25519_pub != acceptor_profile.ed25519_pub
+            || acc_member.x25519_pub != acceptor_profile.x25519_pub
+        {
+            return Err(PairingError::IdentityMismatch(
+                "joined circle acceptor keys do not match authenticated acceptor".into(),
             ));
         }
         Ok((circle, acceptor_profile))
@@ -435,23 +460,23 @@ impl PairingAcceptor {
             &Identity::new(b"unisync-acceptor-v1"),
         );
         let shared = match spake.finish(&intent.pake_msg_a) {
-            Ok(s) => s,
+            Ok(s) => Zeroizing::new(s),
             Err(e) => {
                 guard.record_failure();
                 return Err(PairingError::Spake2(format!("{e:?}")));
             }
         };
 
-        let transcript_hash = compute_transcript_hash(
-            intent.mode,
-            &intent.session_id,
-            &intent.initiator_nonce,
-            &acceptor_nonce,
-            intent.initiator_device_id,
-            identity.device_id(),
-            &intent.pake_msg_a,
-            &pake_msg_b,
-        );
+        let transcript_hash = compute_transcript_hash(TranscriptInputs {
+            mode: intent.mode,
+            session_id: &intent.session_id,
+            initiator_nonce: &intent.initiator_nonce,
+            acceptor_nonce: &acceptor_nonce,
+            initiator_device_id: intent.initiator_device_id,
+            acceptor_device_id: identity.device_id(),
+            pake_msg_a: &intent.pake_msg_a,
+            pake_msg_b: &pake_msg_b,
+        });
         let keys = derive_session_keys(&shared, transcript_hash)?;
 
         let mut acc_sign_msg = b"unisync-pair-acceptor-v1".to_vec();
@@ -460,8 +485,8 @@ impl PairingAcceptor {
             profile,
             identity_signature: identity.sign(&acc_sign_msg).to_vec(),
         };
-        let mut plain_acc = Vec::new();
-        ciborium::into_writer(&acc_bundle, &mut plain_acc)
+        let mut plain_acc = Zeroizing::new(Vec::new());
+        ciborium::into_writer(&acc_bundle, &mut *plain_acc)
             .map_err(|e| PairingError::Serialization(e.to_string()))?;
         let encrypted_acceptor_bundle =
             chacha_seal(&keys.k_handshake_aead, &keys.transcript_hash, &plain_acc)?;
@@ -534,11 +559,11 @@ impl PairingAcceptor {
         );
         verify_hmac_ct(&expected_init_confirm, &proof.confirm_initiator)?;
 
-        let plain_init = chacha_open(
+        let plain_init = Zeroizing::new(chacha_open(
             &self.keys.k_handshake_aead,
             &self.keys.transcript_hash,
             &proof.encrypted_initiator_bundle,
-        )?;
+        )?);
         let bundle: EncryptedInitiatorBundle = ciborium::from_reader(plain_init.as_slice())
             .map_err(|e| PairingError::Serialization(e.to_string()))?;
 
@@ -565,8 +590,8 @@ impl PairingAcceptor {
         let commit_bundle = EncryptedCommitBundle {
             circle_snapshot: circle.snapshot().clone(),
         };
-        let mut plain_commit = Vec::new();
-        ciborium::into_writer(&commit_bundle, &mut plain_commit)
+        let mut plain_commit = Zeroizing::new(Vec::new());
+        ciborium::into_writer(&commit_bundle, &mut *plain_commit)
             .map_err(|e| PairingError::Serialization(e.to_string()))?;
         let encrypted_commit_bundle = chacha_seal(
             &self.keys.k_handshake_aead,
@@ -714,6 +739,7 @@ impl AcceptorSessionTable {
         guard: &mut PairingGuard,
         intent: &PairingIntent,
     ) -> Result<PairingOffer, PairingError> {
+        self.prune_with_guard(now_ms, guard);
         if let Some(replayed) = self.lookup_intent(now_ms, intent) {
             return replayed;
         }
@@ -755,6 +781,36 @@ impl AcceptorSessionTable {
     where
         F: FnOnce(&DeviceIdentity, &DeviceProfile) -> Result<CircleManager, PairingError>,
     {
+        self.handle_proof_inner(None, proof, guard, commit_fn)
+    }
+
+    /// Time-aware variant of [`handle_proof`] that prunes expired sessions and refuses fresh
+    /// commits once an uncommitted session's credential has expired (while still allowing
+    /// already-committed sessions to replay their cached commit during `PAIRING_REPLAY_GRACE_MS`).
+    pub fn handle_proof_at<F>(
+        &mut self,
+        now_ms: u64,
+        proof: &PairingProof,
+        guard: &mut PairingGuard,
+        commit_fn: F,
+    ) -> Result<ProofOutcome, PairingError>
+    where
+        F: FnOnce(&DeviceIdentity, &DeviceProfile) -> Result<CircleManager, PairingError>,
+    {
+        self.prune_with_guard(now_ms, guard);
+        self.handle_proof_inner(Some(now_ms), proof, guard, commit_fn)
+    }
+
+    fn handle_proof_inner<F>(
+        &mut self,
+        now_ms: Option<u64>,
+        proof: &PairingProof,
+        guard: &mut PairingGuard,
+        commit_fn: F,
+    ) -> Result<ProofOutcome, PairingError>
+    where
+        F: FnOnce(&DeviceIdentity, &DeviceProfile) -> Result<CircleManager, PairingError>,
+    {
         let digest = frame_digest(proof)?;
         let entry = self
             .sessions
@@ -774,7 +830,18 @@ impl AcceptorSessionTable {
                 return Err(PairingError::SessionMismatch);
             }
             AcceptorSessionState::Failed => return Err(PairingError::CredentialConsumed),
-            AcceptorSessionState::Offered => {}
+            AcceptorSessionState::Offered => {
+                if let Some(now) = now_ms {
+                    if now > entry.expires_at_ms {
+                        if !entry.failure_recorded {
+                            entry.failure_recorded = true;
+                            guard.record_failure();
+                        }
+                        entry.state = AcceptorSessionState::Failed;
+                        return Err(PairingError::CredentialConsumed);
+                    }
+                }
+            }
         }
         let profile = match entry.acceptor.verify_proof_inner(proof) {
             Ok(p) => p,
@@ -1264,5 +1331,69 @@ mod tests {
             .prune_with_guard(EXPIRES + PAIRING_REPLAY_GRACE_MS + 1, &mut acc.guard);
         assert!(!acc.table.knows(&session.session_id()));
         assert_eq!(acc.guard.failures(), 1);
+    }
+
+    #[test]
+    fn stale_circle_key_and_expired_uncommitted_proof_are_rejected() {
+        // 1. Expired uncommitted credential is rejected by handle_proof_at.
+        let mut acc = AcceptorSide::new();
+        let peer_id = DeviceIdentity::generate();
+        let peer_prof = profile(&peer_id, "LatePeer", PlatformKind::Linux);
+        let mut session = PairingInitiatorSession::start(
+            peer_id.clone(),
+            peer_prof,
+            PairingMode::Pin6,
+            b"654321",
+        );
+        let offer = acc.intent(session.intent(), b"654321").unwrap();
+        let proof = session.handle_offer(&offer).unwrap();
+        let circle = &mut acc.circle;
+        let expired = acc.table.handle_proof_at(
+            EXPIRES + 1,
+            &proof,
+            &mut acc.guard,
+            |identity, joined| {
+                let mut next = circle.clone();
+                next.add_member(identity, joined.clone())?;
+                Ok(next)
+            },
+        );
+        assert!(matches!(expired, Err(PairingError::CredentialConsumed)));
+
+        // 2. Initiator rejects a Commit carrying a Stale circle key (key_epoch_hash mismatch).
+        let mut acc2 = AcceptorSide::new();
+        let other = DeviceIdentity::generate();
+        let other_prof = profile(&other, "Other", PlatformKind::Windows);
+        acc2.circle.add_member(&acc2.id, other_prof).unwrap();
+        let mut stale_circle = CircleManager::from_verified_snapshot(acc2.circle.snapshot().clone()).unwrap();
+        let (revoke_ep, _) = acc2
+            .circle
+            .revoke_member(&acc2.id, other.device_id(), "rotated")
+            .unwrap();
+        stale_circle.apply_remote_epoch(revoke_ep).unwrap();
+        assert_eq!(stale_circle.key_status(), crate::circle::KeyStatus::Stale);
+
+        let joiner = DeviceIdentity::generate();
+        let joiner_prof = profile(&joiner, "Joiner", PlatformKind::Android);
+        let mut s2 = PairingInitiatorSession::start(
+            joiner.clone(),
+            joiner_prof,
+            PairingMode::Pin6,
+            b"777888",
+        );
+        let offer2 = acc2.intent(s2.intent(), b"777888").unwrap();
+        let proof2 = s2.handle_offer(&offer2).unwrap();
+        let outcome = acc2
+            .table
+            .handle_proof_at(NOW + 10, &proof2, &mut acc2.guard, |identity, joined| {
+                let mut next = stale_circle.clone();
+                next.add_member(identity, joined.clone())?;
+                Ok(next)
+            })
+            .unwrap();
+        assert!(
+            s2.handle_commit(&outcome.commit).is_err(),
+            "initiator must reject a commit with a stale circle secret key"
+        );
     }
 }

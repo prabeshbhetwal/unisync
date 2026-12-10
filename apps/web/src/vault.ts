@@ -11,14 +11,24 @@ interface Vault extends DBSchema {
   config: { key: string; value: CryptoKey | boolean };
   clips: { key: string; value: Sealed };
 }
-const db = openDB<Vault>("unisync-workspace", 1, {
-  upgrade(database) {
-    database.createObjectStore("config");
-    database.createObjectStore("clips", { keyPath: "id" });
-  },
-});
+let dbPromise: ReturnType<typeof openDB<Vault>> | undefined;
+function getDb() {
+  if (!dbPromise) {
+    dbPromise = openDB<Vault>("unisync-workspace", 1, {
+      upgrade(database) {
+        database.createObjectStore("config");
+        database.createObjectStore("clips", { keyPath: "id" });
+      },
+    }).catch((err) => {
+      dbPromise = undefined;
+      throw err;
+    });
+  }
+  return dbPromise;
+}
+
 async function initialize() {
-  const store = await db;
+  const store = await getDb();
   const existing = await store.get("config", "key");
   if (existing && typeof existing !== "boolean") return existing;
   const key = await crypto.subtle.generateKey(
@@ -55,6 +65,7 @@ async function initialize() {
   await tx.done;
   return key;
 }
+
 async function seal(item: Clip, key: CryptoKey): Promise<Sealed> {
   const { blob, ...meta } = item;
   const payload = blob
@@ -72,13 +83,29 @@ async function seal(item: Clip, key: CryptoKey): Promise<Sealed> {
   );
   return { id: item.id, iv, data };
 }
+
 let initialized: Promise<CryptoKey> | undefined;
-const key = () => (initialized ??= initialize());
-export async function loadClips(): Promise<Clip[]> {
+const key = () => {
+  if (!initialized) {
+    initialized = initialize().catch((err) => {
+      // Never cache a rejected initialization promise.
+      initialized = undefined;
+      throw err;
+    });
+  }
+  return initialized;
+};
+
+export interface LoadedVault {
+  clips: Clip[];
+  corrupted: number;
+}
+
+export async function loadClips(): Promise<LoadedVault> {
   const localKey = await key();
-  const rows = await (await db).getAll("clips");
-  return Promise.all(
-    rows.map(async (row) => {
+  const rows = await (await getDb()).getAll("clips");
+  const settled = await Promise.allSettled(
+    rows.map(async (row): Promise<Clip> => {
       const decrypted = await crypto.subtle.decrypt(
         {
           name: "AES-GCM",
@@ -94,16 +121,37 @@ export async function loadClips(): Promise<Clip[]> {
         : meta;
     }),
   );
+  const clips: Clip[] = [];
+  let corrupted = 0;
+  for (const result of settled) {
+    if (result.status === "fulfilled") clips.push(result.value);
+    else corrupted += 1;
+  }
+  return { clips, corrupted };
 }
+
 export async function saveClips(items: Clip[]) {
+  if (!items.length) return;
   const localKey = await key();
   const rows = await Promise.all(items.map((item) => seal(item, localKey)));
-  const tx = (await db).transaction("clips", "readwrite");
+  const tx = (await getDb()).transaction("clips", "readwrite");
   for (const row of rows) await tx.store.put(row);
   await tx.done;
 }
+
 export async function purge(ids: string[]) {
-  const tx = (await db).transaction("clips", "readwrite");
+  if (!ids.length) return;
+  const tx = (await getDb()).transaction("clips", "readwrite");
   for (const id of ids) await tx.store.delete(id);
   await tx.done;
+}
+
+export async function resetVault(): Promise<LoadedVault> {
+  const store = await getDb();
+  const tx = store.transaction(["config", "clips"], "readwrite");
+  await tx.objectStore("clips").clear();
+  await tx.objectStore("config").clear();
+  await tx.done;
+  initialized = undefined;
+  return loadClips();
 }

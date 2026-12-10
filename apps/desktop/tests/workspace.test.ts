@@ -3,8 +3,10 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ClipCard, Inspector, type ClipActions } from "../src/clips";
+import { ClipCard, colorContrast, Inspector, type ClipActions } from "../src/clips";
+import { computeRangeSelection } from "../src/history";
 import {
+  applyPinInputEdit,
   bestLocalAddress,
   buildClipboardPolicy,
   CircleHub,
@@ -417,6 +419,59 @@ describe("workspace pure helpers", () => {
       ),
     ).toBe(true);
   });
+
+  test("applyPinInputEdit handles click-and-type overwrite, non-digits, deletion, and 6-digit paste", () => {
+    expect(applyPinInputEdit("", 0, "4")).toEqual({ nextValue: "4", nextFocus: 1 });
+    // Clicking filled slot 1 ('2') and typing '9' replaces slot 1 without overwriting slot 2 ('3')
+    expect(applyPinInputEdit("123456", 1, "29")).toEqual({ nextValue: "193456", nextFocus: 2 });
+    expect(applyPinInputEdit("123456", 1, "92")).toEqual({ nextValue: "193456", nextFocus: 2 });
+    // Typing a letter into a filled box keeps the existing digit intact
+    expect(applyPinInputEdit("123456", 2, "a")).toEqual({ nextValue: "123456", nextFocus: 2 });
+    // Clearing a slot preserves remaining digits
+    expect(applyPinInputEdit("123456", 5, "")).toEqual({ nextValue: "12345", nextFocus: 5 });
+    // Pasting a full 6-digit PIN populates all slots cleanly
+    expect(applyPinInputEdit("12", 2, "654321")).toEqual({ nextValue: "654321", nextFocus: 5 });
+  });
+
+  test("computeRangeSelection builds forward/reverse spans and supports shrinking against baseSelection", () => {
+    const items = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+    // Forward span from a to c
+    expect(computeRangeSelection({ items, anchorId: "a", targetId: "c", baseSelection: [] })).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
+    // Shrinking back from c to b against empty base drops c cleanly
+    expect(computeRangeSelection({ items, anchorId: "a", targetId: "b", baseSelection: [] })).toEqual([
+      "a",
+      "b",
+    ]);
+    // Reverse span from d to b preserves anchor-first order
+    expect(computeRangeSelection({ items, anchorId: "d", targetId: "b", baseSelection: [] })).toEqual([
+      "d",
+      "c",
+      "b",
+    ]);
+    // Preserves pre-existing base selection outside the span
+    expect(computeRangeSelection({ items, anchorId: "b", targetId: "c", baseSelection: ["d"] })).toEqual([
+      "d",
+      "b",
+      "c",
+    ]);
+  });
+
+  test("colorContrast returns accurate WCAG 2.2 ratios and grades", () => {
+    const black = colorContrast({ hex: "#000000", r: 0, g: 0, b: 0, a: 255 });
+    expect(black.vsWhite).toBeCloseTo(21, 1);
+    expect(black.whiteGrade).toBe("AAA");
+    expect(black.blackGrade).toBe("Fail");
+
+    const white = colorContrast({ hex: "#FFFFFF", r: 255, g: 255, b: 255, a: 255 });
+    expect(white.vsWhite).toBe(1);
+    expect(white.whiteGrade).toBe("Fail");
+    expect(white.vsBlack).toBeGreaterThan(19);
+    expect(white.blackGrade).toBe("AAA");
+  });
 });
 
 describe("workspace SSR regressions", () => {
@@ -528,6 +583,7 @@ describe("workspace SSR regressions", () => {
     expect(html).toContain("ws-settings-page");
     expect(html).toContain("ws-settings-columns");
     expect(html).toContain("Appearance");
+    expect(html).toContain('<span data-text="Dark">Dark</span>');
     expect(html).toContain("Automatic paste &amp; downloads");
     expect(html).toContain("Use on this device");
     expect(html).toContain("Apply to all paired devices");
@@ -694,6 +750,146 @@ describe("workspace SSR regressions", () => {
     expect(html).toContain("Pair with Alpha Pad?");
     expect(html).toContain("ws-pairing-code-boxes");
     expect(html).toContain("Approval window expires in");
+  });
+
+  test("Settings surfaces relay token status, paused sync banner, hotkey warning, and Wayland privacy note", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(Settings, {
+        status: makeStatus({
+          automatic_clipboard_sync: false,
+          relay_url: "https://relay.example.invalid",
+          relay_token_configured: true,
+          hotkey_registered: false,
+          wayland_exclusion_limited: true,
+        }),
+        appearance: defaultAppearance,
+        changeAppearance: () => {},
+        updateInfo: null,
+        updateProgress: null,
+        checkingUpdate: false,
+        installingUpdate: false,
+        onCheckUpdates: async () => {},
+        onInstallUpdate: async () => {},
+        run: noopRun,
+        notify: noopNotify,
+        removeUnpinned: () => {},
+      }),
+    );
+    expect(html).toContain("Clear token");
+    expect(html).toContain("Automatic clipboard sync is turned off");
+    expect(html).toContain("Enable automatic sync");
+    expect(html).toContain("couldn’t be registered");
+    expect(html).toContain("Wayland");
+  });
+
+  test("ClipCard prevents URL domain spoofing, disables broken file/image HTML5 drag, and Inspector exposes plugins & color contrast", () => {
+    const urlItem = makeClip({
+      id: "clip-url-1",
+      primary_type: "Url",
+      preview_text: "https://real-domain.example/docs/auth",
+      url_title: "Fake Bank Login — verify now",
+      file_name: null,
+      file_entries: [],
+      mime_type: null,
+      total_size_bytes: 38,
+    });
+    const urlHtml = renderToStaticMarkup(
+      React.createElement(ClipCard, {
+        item: urlItem,
+        selfId: "dev-self",
+        active: false,
+        sequence: 0,
+        fresh: false,
+        now: Date.now(),
+        onSelect: () => {},
+        onToggle: () => {},
+        actions: noopClipActions,
+        onOcr: () => {},
+        dragItems: [],
+      }),
+    );
+    expect(urlHtml).toContain("clip-card-hit");
+    expect(urlHtml).toContain('draggable="true"');
+    expect(urlHtml.indexOf("real-domain.example")).toBeGreaterThan(-1);
+    expect(urlHtml.indexOf("Fake Bank Login")).toBeGreaterThan(urlHtml.indexOf("real-domain.example"));
+
+    const fileHtml = renderToStaticMarkup(
+      React.createElement(ClipCard, {
+        item: makeClip({ primary_type: "File" }),
+        selfId: "dev-self",
+        active: false,
+        sequence: 0,
+        fresh: false,
+        now: Date.now(),
+        onSelect: () => {},
+        onToggle: () => {},
+        actions: noopClipActions,
+        onOcr: () => {},
+        dragItems: [],
+      }),
+    );
+    expect(fileHtml).toContain('draggable="false"');
+
+    const colorItem = makeClip({
+      id: "clip-color-1",
+      primary_type: "Color",
+      preview_text: "#4F46E5",
+      color_info: { hex: "#4F46E5", r: 79, g: 70, b: 229, a: 255 },
+      file_name: null,
+      file_entries: [],
+      mime_type: null,
+      total_size_bytes: 7,
+    });
+    const inspectorHtml = renderToStaticMarkup(
+      React.createElement(Inspector, {
+        item: colorItem,
+        actions: noopClipActions,
+        onClose: () => {},
+        startAction: null,
+        nativeClipboard: true,
+        plugins: [
+          {
+            id: "fmt-color",
+            name: "Token Formatter",
+            version: "1.0.0",
+            description: "Formats colors",
+            supported_types: ["Color"],
+            approved: true,
+            needs_reapproval: false,
+          },
+        ],
+      }),
+    );
+    expect(inspectorHtml).toContain('aria-label="Contrast ratios"');
+    expect(inspectorHtml).toContain("vs White");
+    expect(inspectorHtml).toContain("vs Dark");
+    expect(inspectorHtml).toContain("Token Formatter");
+  });
+
+  test("design/tokens.json maintains WCAG AA >= 4.5:1 contrast for light tertiary text and code comments", () => {
+    const tokens = JSON.parse(
+      readFileSync(resolve(import.meta.dir, "../../../design/tokens.json"), "utf8"),
+    );
+    const parseHex = (hex: string) => {
+      const clean = hex.replace("#", "");
+      return [0, 2, 4].map(i => parseInt(clean.slice(i, i + 2), 16));
+    };
+    const lum = (hex: string) => {
+      const [r, g, b] = parseHex(hex).map(v => {
+        const x = v / 255;
+        return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (a: string, b: string) => {
+      const la = lum(a);
+      const lb = lum(b);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    };
+    expect(contrast(tokens.color.light.text.tertiary, tokens.color.light.surface.sunken)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.light.code.comment, tokens.color.light.code.bg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.text.tertiary, tokens.color.dark.surface.base)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.code.comment, tokens.color.dark.code.bg)).toBeGreaterThanOrEqual(4.5);
   });
 
   test("workspace.css respects tokens, container queries, reduced motion, and avoids transition: all", () => {

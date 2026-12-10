@@ -84,6 +84,10 @@ pub enum WireMessage {
         /// Session this peer currently serves. Nil means none; absent means legacy negotiation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         incumbent: Option<Uuid>,
+        /// Per-process ephemeral boot ID so parallel dials from the same process are never
+        /// mistaken for an abrupt restart abandoning an incumbent session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_id: Option<Uuid>,
         circle_id: CircleId,
         circle_epoch: u64,
     },

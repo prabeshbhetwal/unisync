@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Check, Monitor, Moon, Sun } from "lucide-react";
 import type { Accent, Appearance, Theme } from "./types";
 
@@ -12,8 +12,27 @@ const accents: Accent[] = ["indigo", "teal", "sky", "violet", "emerald", "amber"
 export const capitalize = (value: string) => value[0]?.toUpperCase() + value.slice(1);
 
 export function useAppearance({ theme, accent, density }: Appearance) {
+  const initialized = useRef(false);
   useEffect(() => {
-    Object.assign(document.documentElement.dataset, { theme, accent, density });
+    const root = document.documentElement;
+    if (!initialized.current) {
+      initialized.current = true;
+      Object.assign(root.dataset, { theme, accent, density });
+      return;
+    }
+    root.classList.add("theme-switching");
+    Object.assign(root.dataset, { theme, accent, density });
+    let frame2 = 0;
+    const frame1 = window.requestAnimationFrame(() => {
+      frame2 = window.requestAnimationFrame(() => {
+        root.classList.remove("theme-switching");
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(frame1);
+      window.cancelAnimationFrame(frame2);
+      root.classList.remove("theme-switching");
+    };
   }, [theme, accent, density]);
 }
 
@@ -27,17 +46,17 @@ export function AppearanceControls({ value, change, compact }: {
       <span>Theme</span>
       <div className="segments" role="group" aria-label="Theme">
         {themes.map(({ value: theme, name, Icon }) =>
-          <button key={theme} aria-pressed={value.theme === theme} onClick={() => change({ ...value, theme })}>
-            <Icon size={14} />{name}
+          <button key={theme} type="button" aria-pressed={value.theme === theme} onClick={() => change({ ...value, theme })}>
+            <Icon size={14} aria-hidden="true" /><span data-text={name}>{name}</span>
           </button>)}
       </div>
     </div>
     <div className="setting-row">
       <span>Accent color</span>
       <div className="swatches" role="group" aria-label="Accent color">
-        {accents.map(accent => <button key={accent} className="swatch-choice" aria-pressed={value.accent === accent}
+        {accents.map(accent => <button key={accent} type="button" className="swatch-choice" aria-pressed={value.accent === accent}
           onClick={() => change({ ...value, accent })} data-swatch={accent}>
-          <span className="accent-dot">{value.accent === accent && <Check size={14} />}</span>
+          <span className="accent-dot">{value.accent === accent && <Check size={14} aria-hidden="true" />}</span>
           <span>{capitalize(accent)}</span>
         </button>)}
       </div>
@@ -45,10 +64,12 @@ export function AppearanceControls({ value, change, compact }: {
     {!compact && <div className="setting-row">
       <span>Density</span>
       <div className="segments" role="group" aria-label="Density">
-        {(["comfortable", "compact"] as const).map(density =>
-          <button key={density} aria-pressed={value.density === density} onClick={() => change({ ...value, density })}>
-            {capitalize(density)}
-          </button>)}
+        {(["comfortable", "compact"] as const).map(density => {
+          const label = capitalize(density);
+          return <button key={density} type="button" aria-pressed={value.density === density} onClick={() => change({ ...value, density })}>
+            <span data-text={label}>{label}</span>
+          </button>;
+        })}
       </div>
     </div>}
   </div>;

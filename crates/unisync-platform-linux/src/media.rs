@@ -188,15 +188,19 @@ pub fn decode_html_bytes(raw: &[u8]) -> Option<String> {
     }
     let decoded = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .take_while(|&u| u != 0)
             .collect();
         String::from_utf16(&units).ok()?
     } else if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .take_while(|&u| u != 0)
             .collect();
         String::from_utf16(&units).ok()?
@@ -473,6 +477,26 @@ pub enum LinuxSnapshotDisposition {
     IgnoreEmpty,
 }
 
+/// Returns true when text/HTML/RTF already guarantees `LinuxCaptureSelection::RichText`
+/// regardless of whether a companion bitmap is advertised (avoiding expensive X11 INCR or
+/// Wayland `wl-paste` image transfers for LibreOffice/browser rich-text selections).
+pub fn text_preempts_linux_image(
+    plain_text: Option<&str>,
+    html: Option<&str>,
+    has_rtf: bool,
+) -> bool {
+    let has_plain = plain_text.is_some_and(|s| !s.is_empty());
+    let has_html = html.is_some_and(|s| !s.trim().is_empty());
+    let has_rich = has_html || has_rtf;
+    if !has_rich {
+        return false;
+    }
+    if !has_plain && !has_rtf && html.is_some_and(is_image_wrapper_html) {
+        return false;
+    }
+    true
+}
+
 /// Chooses the highest-fidelity representation when a Linux clipboard carries multiple formats.
 ///
 /// Mirrors macOS (`select_macos_capture_kind`) and Windows (`select_capture_kind`):
@@ -621,8 +645,10 @@ pub fn fingerprint_rich_text(
         hasher.update(&u64::MAX.to_le_bytes());
     }
     if let Some(h) = html {
-        hasher.update(&(h.len() as u64).to_le_bytes());
-        hasher.update(h.as_bytes());
+        // Strip leading UTF-8 BOM so outbound HTML matches `decode_html_bytes` readback on Wayland.
+        let clean_h = h.strip_prefix('\u{FEFF}').unwrap_or(h);
+        hasher.update(&(clean_h.len() as u64).to_le_bytes());
+        hasher.update(clean_h.as_bytes());
     } else {
         hasher.update(&u64::MAX.to_le_bytes());
     }
@@ -825,6 +851,20 @@ mod tests {
                 false,
             ),
             LinuxCaptureSelection::RichText
+        );
+        assert!(text_preempts_linux_image(
+            Some("Quarterly Summary"),
+            Some("<h1>Quarterly Summary</h1>"),
+            false
+        ));
+        assert!(!text_preempts_linux_image(
+            None,
+            Some("<img src=\"https://example.com/a.png\"/>"),
+            false
+        ));
+        assert_eq!(
+            fingerprint_rich_text(None, Some("\u{FEFF}<b>Hi</b>"), None),
+            fingerprint_rich_text(None, Some("<b>Hi</b>"), None)
         );
     }
 

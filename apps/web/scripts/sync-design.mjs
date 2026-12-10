@@ -16,8 +16,10 @@ const blocks = [
 ];
 for (const mode of ["light", "dark"]) {
   const variables = declarations(tokens.color[mode]);
-  for (const [name, palette] of Object.entries(tokens.accent.palettes))
+  for (const [name, palette] of Object.entries(tokens.accent.palettes)) {
     variables.push("  --swatch-" + name + ": " + palette[mode].solid + ";");
+    variables.push("  --swatch-on-" + name + ": " + palette[mode].onSolid + ";");
+  }
   variables.push(
     ...declarations(
       Object.fromEntries(

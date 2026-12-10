@@ -8,10 +8,11 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   SPARKLE_VERSION: "2.7.0"
+  SPARKLE_SHA256: "09fed60cca507d2dc542c86c22e525598af5483954a5c66366ce039647ec88e9"
 
 jobs:
   rust-test:
@@ -24,12 +25,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux desktop headers
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+      - name: Run Clippy lints across workspace crates
+        run: cargo clippy --workspace --exclude unisync-desktop --all-targets -- -D warnings
       - name: Run workspace unit & E2E tests
         run: cargo test --workspace --exclude unisync-desktop
       - name: Test native Linux clipboard formats on X11 and Wayland
@@ -82,6 +87,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
       - name: Install Linux Tauri dependencies
@@ -102,43 +109,73 @@ jobs:
               /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $PUBKEY" apps/desktop/src-tauri/Info.plist
             fi
           else
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "SPARKLE_ED_PRIVATE_KEY is required for tagged releases" >&2
+              exit 1
+            fi
             echo "UNISYNC_SPARKLE_PUBLIC_ED_KEY=" >> "$GITHUB_ENV"
           fi
-      - name: Build Frontend, Tauri Bundle & CLI Binaries
+      - name: Typecheck, Test & Build Desktop Frontend, Tauri Bundle & CLI Binaries
         working-directory: apps/desktop
+        shell: bash
         run: |
-          bun install --frozen-lockfile || bun install
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun test
           bun run build
+          cargo clippy -p unisync-desktop --all-targets -- -D warnings
+          cargo test -p unisync-desktop
           if [ "${{ runner.os }}" = "macOS" ]; then
             bunx tauri build --bundles app --verbose
           else
             bunx tauri build --verbose
           fi
           cargo build --release -p unisync-cli -p unisync-mcp -p unisync-relay
-        shell: bash
-      - name: Embed Sparkle 2 Framework & Package macOS Archive + DMG
+      - name: Embed Verified Sparkle 2 Framework & Package macOS Archive + DMG
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           mkdir -p dist-macos
           curl -fsSL "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz" -o sparkle.tar.xz
+          echo "${SPARKLE_SHA256}  sparkle.tar.xz" | shasum -a 256 -c -
           mkdir -p sparkle-dist
           tar -xf sparkle.tar.xz -C sparkle-dist
           APP_BUNDLE=$(find target/release/bundle/macos -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -n "$APP_BUNDLE" ]; then
-            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-              TAG_VERSION="${GITHUB_REF_NAME#v}"
-              /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${TAG_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
-              /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${TAG_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
-            fi
-            mkdir -p "$APP_BUNDLE/Contents/Frameworks"
-            ditto sparkle-dist/Sparkle.framework "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
-            install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/unisync-desktop" 2>/dev/null || true
-            # Re-sign bundle (ad-hoc unless Developer ID is configured) so Apple Silicon AMFI accepts the modified rpath & embedded framework
-            codesign --force --deep --sign "${APPLE_SIGNING_IDENTITY:--}" "$APP_BUNDLE"
-            tar -czf "dist-macos/UniSync-macos-aarch64.app.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
-            hdiutil create -volname "UniSync" -srcfolder "$APP_BUNDLE" -ov -format UDZO "dist-macos/UniSync-macos-aarch64.dmg"
+          if [ -z "$APP_BUNDLE" ]; then
+            echo "No macOS .app bundle found under target/release/bundle/macos" >&2
+            exit 1
           fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${TAG_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${TAG_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
+          fi
+          mkdir -p "$APP_BUNDLE/Contents/Frameworks"
+          ditto sparkle-dist/Sparkle.framework "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
+          install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/unisync-desktop" 2>/dev/null || true
+
+          # Sign Sparkle 2 nested components inside-out (never use deprecated `codesign --deep`)
+          SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
+          SIGN_ARGS=(--force --sign "$SIGN_ID")
+          if [ "$SIGN_ID" != "-" ]; then
+            SIGN_ARGS+=(--options runtime --timestamp)
+          fi
+          SPARKLE_FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
+          if [ -d "$SPARKLE_FW/Versions/B/XPCServices" ]; then
+            for xpc in "$SPARKLE_FW/Versions/B/XPCServices"/*.xpc; do
+              [ -d "$xpc" ] && codesign "${SIGN_ARGS[@]}" "$xpc"
+            done
+          fi
+          [ -f "$SPARKLE_FW/Versions/B/Autoupdate" ] && codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Autoupdate"
+          [ -d "$SPARKLE_FW/Versions/B/Updater.app" ] && codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Updater.app"
+          codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW"
+          codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
+          codesign --verify --strict --verbose=2 "$APP_BUNDLE"
+
+          tar -czf "dist-macos/UniSync-macos-aarch64.app.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+          hdiutil create -volname "UniSync" -srcfolder "$APP_BUNDLE" -ov -format UDZO "dist-macos/UniSync-macos-aarch64.dmg"
       - name: Collect Release Artifacts
         shell: bash
         run: |
@@ -162,7 +199,7 @@ jobs:
           path: release-out/*
 
   android-apk:
-    name: Build Android arm64 APK (16 KB Page-Aligned + Sparkle)
+    name: Build Android Multi-ABI APK (16 KB Page-Aligned + Sparkle)
     needs: rust-test
     runs-on: ubuntu-latest
     steps:
@@ -171,6 +208,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Run Android static audit
+        run: node apps/android/tools/static-audit.mjs
       - name: Install Android NDK 27 & SDK 35
         shell: bash
         run: |
@@ -197,10 +236,36 @@ jobs:
           if [ -n "$SPARKLE_ED_PRIVATE_KEY" ]; then
             PUBKEY=$(cargo run --release -p unisync-cli -- update pubkey)
             echo "UNISYNC_SPARKLE_PUBLIC_ED_KEY=$PUBKEY" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "SPARKLE_ED_PRIVATE_KEY is required for tagged releases" >&2
+            exit 1
           fi
-      - name: Cross-compile libunisync_ffi.so
-        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build -p unisync-ffi --release
-      - name: Assemble Android APK
+      - name: Cross-compile, strip & verify 16 KB alignment for libunisync_ffi.so
+        env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build -p unisync-ffi --release
+          # Remove any stray native libraries and strip debug symbols from shipped .so binaries
+          find apps/android/app/src/main/jniLibs -name 'libiroh*.so' -delete
+          LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          find apps/android/app/src/main/jniLibs -name '*.so' -exec "$LLVM_BIN/llvm-strip" --strip-unneeded {} +
+          # Verify 16 KB (0x4000) ELF LOAD segment alignment on 64-bit ABIs
+          for abi in arm64-v8a x86_64; do
+            so="apps/android/app/src/main/jniLibs/${abi}/libunisync_ffi.so"
+            python3 - "$LLVM_BIN/llvm-readelf" "$so" <<'PY'
+          import subprocess, sys
+          readelf, so = sys.argv[1], sys.argv[2]
+          out = subprocess.check_output([readelf, "-lW", so], text=True)
+          loads = [line.split() for line in out.splitlines() if line.strip().startswith("LOAD")]
+          if not loads:
+              sys.exit(f"No ELF LOAD segments found in {so}")
+          bad = [cols for cols in loads if int(cols[-1], 0) < 16384]
+          if bad:
+              sys.exit(f"16 KB alignment check failed for {so}: {bad}")
+          PY
+          done
+      - name: Test & Assemble Android APK
         working-directory: apps/android
         env:
           ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
@@ -209,6 +274,7 @@ jobs:
           UNISYNC_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest
           mkdir -p out-apk
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -229,10 +295,13 @@ jobs:
               echo "A debug signing certificate cannot be used for an Android release" >&2
               exit 1
             fi
+            "$ANDROID_HOME/build-tools/35.0.1/zipalign" -c -P 16 -v 4 "$APK" >/dev/null
             cp "$APK" "out-apk/UniSync-${TAG_VER}-android.apk"
           else
-            ./gradlew assembleDebug
-            cp app/build/outputs/apk/debug/app-debug.apk "out-apk/UniSync-android.apk"
+            ./gradlew --no-daemon assembleDebug
+            APK=app/build/outputs/apk/debug/app-debug.apk
+            "$ANDROID_HOME/build-tools/35.0.1/zipalign" -c -P 16 -v 4 "$APK" >/dev/null
+            cp "$APK" "out-apk/UniSync-android.apk"
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -253,8 +322,15 @@ jobs:
             'any(.runtimes[]; .identifier == $id and .isAvailable)' > /dev/null; then
             xcodebuild -downloadPlatform iOS -buildVersion "$simulator_version"
           fi
-          simulator_id=$(xcrun simctl create 'UniSync CI iPhone' \
-            com.apple.CoreSimulator.SimDeviceType.iPhone-16 "$runtime_id")
+          device_type=$(xcrun simctl list devicetypes --json | jq -r '
+            (.devicetypes | map(.identifier) | map(select(. == "com.apple.CoreSimulator.SimDeviceType.iPhone-16")) | .[0])
+            // (.devicetypes | map(.identifier) | map(select(startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-"))) | last)
+          ')
+          if [ -z "$device_type" ] || [ "$device_type" = "null" ]; then
+            echo "No iPhone simulator device type available" >&2
+            exit 1
+          fi
+          simulator_id=$(xcrun simctl create 'UniSync CI iPhone' "$device_type" "$runtime_id")
           echo "UNISYNC_QA_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -271,6 +347,9 @@ jobs:
           if [ -n "$SPARKLE_ED_PRIVATE_KEY" ]; then
             PUBKEY=$(cargo run --release -p unisync-cli -- update pubkey)
             echo "UNISYNC_SPARKLE_PUBLIC_ED_KEY=$PUBKEY" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "SPARKLE_ED_PRIVATE_KEY is required for tagged releases" >&2
+            exit 1
           fi
       - name: Cross-compile libunisync_ffi.a for iOS & Simulator
         env:
@@ -315,38 +394,44 @@ jobs:
           cargo build --locked --release -p unisync-cli
           UNISYNC_QA_RESULT_PATH="$PWD/ios-test-results.xcresult" bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$(pwd)/target/release/unisync"
       - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'pull_request'
+        if: failure()
         with:
-          name: unisync-ios-ui-test-results
+          name: ci-ios-ui-test-results
           path: ios-test-results.xcresult
           if-no-files-found: ignore
 
   browser-extension:
-    name: Package MV3 Browser Extension
+    name: Verify & Package MV3 Browser Extension
     needs: rust-test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Zip MV3 extension
+      - name: Syntax-check extension scripts and zip MV3 extension
         run: |
+          for js in apps/extension/*.js; do
+            node --check "$js"
+          done
           mkdir -p ext-dist
-          (cd apps/extension && zip -r ../../ext-dist/unisync-browser-extension.zip .)
+          (cd apps/extension && zip -r ../../ext-dist/unisync-browser-extension.zip . -x "*.DS_Store")
       - uses: actions/upload-artifact@v4
         with:
           name: unisync-browser-extension
           path: ext-dist/*.zip
 
   web-companion:
-    name: Build & Package Web Companion
+    name: Test & Package Web Companion + Cloudflare Worker Relay
     needs: rust-test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - name: Test & build Web Companion
+      - name: Test Cloudflare Worker relay
+        run: bun test crates/unisync-relay/cloudflare/worker.test.ts
+      - name: Typecheck, test & build Web Companion
         working-directory: apps/web
         run: |
-          bun install --frozen-lockfile || bun install
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
           bun test
           bun run build
           mkdir -p ../../web-dist
@@ -359,6 +444,8 @@ jobs:
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [desktop-release, android-apk, ios-xcframework, browser-extension, web-companion]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -366,11 +453,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/download-artifact@v4
         with:
+          pattern: unisync-*
           path: dist
       - name: Flatten release artifacts & generate signed Sparkle 2.0 appcast.xml
         env:
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
         run: |
+          : "${SPARKLE_ED_PRIVATE_KEY:?Configure SPARKLE_ED_PRIVATE_KEY secret before publishing a tagged release}"
           mkdir -p publish-files
           find dist -type f -exec cp {} publish-files/ \;
           TAG_NAME="${GITHUB_REF_NAME}"
@@ -383,6 +472,10 @@ jobs:
             --dist-dir publish-files \
             --out publish-files/appcast.xml \
             --notes "UniSync ${TAG_NAME} — Signed Sparkle 2.0 multi-platform update"
+          if ! grep -q 'sparkle:edSignature=' publish-files/appcast.xml; then
+            echo "Generated appcast.xml is missing Ed25519 signatures" >&2
+            exit 1
+          fi
       - name: Create $0 GitHub Release with Sparkle Appcast
         uses: softprops/action-gh-release@v2
         with:

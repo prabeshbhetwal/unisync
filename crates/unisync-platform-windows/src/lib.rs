@@ -46,6 +46,9 @@ pub enum PlatformError {
 #[cfg(windows)]
 pub use clipboard::{normalize_hdrop_paths, ClipboardWriteRequest, WindowsClipboardService};
 #[cfg(windows)]
-pub use input::{get_cursor_screen_pos, make_hwnd_non_activating, simulate_paste_ctrl_v};
+pub use input::{
+    get_cursor_screen_pos, get_foreground_hwnd, is_foreground_window_elevated,
+    make_hwnd_non_activating, restore_foreground_hwnd, simulate_paste_ctrl_v,
+};
 #[cfg(windows)]
 pub use system::{recognize_text_from_image_bytes, set_autostart};

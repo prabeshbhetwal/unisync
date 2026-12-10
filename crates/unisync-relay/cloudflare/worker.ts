@@ -96,6 +96,8 @@ export interface Env {
   /** Optional legacy KV namespace retained read-only for pre-upgrade data compatibility. */
   MAILBOX?: MailboxKV;
   RELAY_TOKEN?: string;
+  /** Optional comma-separated allowed CORS origins (exact origins or `*`). */
+  ALLOWED_ORIGINS?: string;
 }
 
 export interface RelayEnvelope {
@@ -147,9 +149,11 @@ const ENVELOPE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const TAG_HEX_RE = /^[0-9a-f]{64}$/i;
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
-function declaredExpiresAtMs(e: RelayEnvelope): number {
-  return e.created_at_ms + e.ttl_secs * 1000;
+function declaredExpiresAtMs(e: RelayEnvelope, maxTtlSecs: number = MAX_TTL_SECS): number {
+  const clampedTtl = Math.min(maxTtlSecs, Math.ceil(e.ttl_secs));
+  return e.created_at_ms + clampedTtl * 1000;
 }
 
 function isByteArray(value: unknown, exactLength?: number): value is number[] {
@@ -247,12 +251,14 @@ function parseLegacyKeyMetadata(meta: unknown): LegacyEnvelopeKeyMetadata | null
 
 function unwrapStoredValue(
   raw: unknown,
+  maxTtlSecs: number = MAX_TTL_SECS,
 ): { envelope: RelayEnvelope; expiresAtMs: number; sequence?: number } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (obj.v === 2 && typeof obj.expires_at_ms === "number" && Number.isFinite(obj.expires_at_ms)) {
     const validated = validateEnvelope(obj.envelope);
     if (typeof validated === "string") return null;
+    validated.ttl_secs = Math.min(maxTtlSecs, Math.ceil(validated.ttl_secs));
     return {
       envelope: validated,
       expiresAtMs: obj.expires_at_ms,
@@ -261,7 +267,8 @@ function unwrapStoredValue(
   }
   const validated = validateEnvelope(raw);
   if (typeof validated === "string") return null;
-  return { envelope: validated, expiresAtMs: declaredExpiresAtMs(validated) };
+  validated.ttl_secs = Math.min(maxTtlSecs, Math.ceil(validated.ttl_secs));
+  return { envelope: validated, expiresAtMs: declaredExpiresAtMs(validated, maxTtlSecs) };
 }
 
 function parseNonNegativeIntParam(raw: string | null, defaultValue: number): number | null {
@@ -276,11 +283,76 @@ function toHex(bytes: number[]): string {
   return bytes.map((b) => (b & 0xff).toString(16).padStart(2, "0")).join("");
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
+function resolveCorsOrigin(req: Request, env: Env): string | null {
+  const configured = env.ALLOWED_ORIGINS;
+  if (!configured) return null;
+  const allowed = configured
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (allowed.length === 0) return null;
+  if (allowed.includes("*")) return "*";
+  const reqOrigin = req.headers.get("origin");
+  if (!reqOrigin) return null;
+  return allowed.includes(reqOrigin) ? reqOrigin : null;
+}
+
+function jsonResponse(body: unknown, status = 200, corsOrigin: string | null = null): Response {
+  const headers: Record<string, string> = {
+    "content-type": "application/json; charset=utf-8",
+  };
+  if (corsOrigin) {
+    headers["access-control-allow-origin"] = corsOrigin;
+    headers["vary"] = "Origin";
+  }
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function withCors(res: Response, corsOrigin: string | null): Response {
+  if (!corsOrigin) return res;
+  const headers = new Headers(res.headers);
+  headers.set("access-control-allow-origin", corsOrigin);
+  headers.set("vary", "Origin");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+async function readBoundedText(req: Request, maxBytes: number): Promise<string | null> {
+  const clHeader = req.headers.get("content-length");
+  if (clHeader !== null) {
+    const declared = Number(clHeader.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return null;
+    }
+  }
+  if (!req.body) {
+    return "";
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return textDecoder.decode(combined);
 }
 
 async function isAuthorized(req: Request, env: Env): Promise<boolean> {
@@ -378,6 +450,7 @@ async function readLegacyKvArrayEntries(
   tagHex: string,
   now: number,
   sinceMs: number,
+  maxTtlSecs: number = MAX_TTL_SECS,
 ): Promise<RelayEnvelope[]> {
   const legacyRaw = await kv.get<unknown>(`tag:${tagHex}`, "json");
   if (!Array.isArray(legacyRaw)) return [];
@@ -386,7 +459,8 @@ async function readLegacyKvArrayEntries(
     const validated = validateEnvelope(item);
     if (typeof validated === "string") continue;
     if (toHex(validated.circle_routing_tag) !== tagHex) continue;
-    if (declaredExpiresAtMs(validated) > now && validated.created_at_ms >= sinceMs) {
+    validated.ttl_secs = Math.min(maxTtlSecs, Math.ceil(validated.ttl_secs));
+    if (declaredExpiresAtMs(validated, maxTtlSecs) > now && validated.created_at_ms >= sinceMs) {
       results.push(validated);
     }
   }
@@ -423,6 +497,12 @@ export class MailboxDurableObject {
 
   private async ensureLegacyKvSeeded(tagHex: string, now: number): Promise<void> {
     if (this.migrationChecked) return;
+    if (!this.env.MAILBOX) {
+      // No legacy KV binding attached: never perform a storage write on read-only GETs;
+      // handleInsert persists `meta:state` with `kv_migrated: true` on the first write.
+      this.migrationChecked = true;
+      return;
+    }
     if (!this.migrationPromise) {
       this.migrationPromise = this.state.blockConcurrencyWhile(async () => {
         const current = await this.state.storage.get<StoredDoState>(DO_STATE_KEY);
@@ -431,19 +511,6 @@ export class MailboxDurableObject {
           return;
         }
         if (!this.env.MAILBOX) {
-          if (!current) {
-            await this.state.storage.put<StoredDoState>(DO_STATE_KEY, {
-              v: 1,
-              last_sequence: 0,
-              kv_migrated: true,
-            });
-          } else {
-            await this.state.storage.put<StoredDoState>(DO_STATE_KEY, {
-              v: 1,
-              last_sequence: current.last_sequence,
-              kv_migrated: true,
-            });
-          }
           this.migrationChecked = true;
           return;
         }
@@ -724,24 +791,45 @@ export class MailboxDurableObject {
     const now = this.nowFn();
     await this.ensureLegacyKvSeeded(tagHex, now);
 
-    const { entries, nextAlarmMs, deletedExpired } = await this.state.storage.transaction(
-      async (txn) => {
-        const all = await txn.list<StoredEnvelopeRecord>({ prefix: DO_SEQ_PREFIX });
+    const { entries, nextAlarmMs, deletedExpired, scannedAll } =
+      await this.state.storage.transaction(async (txn) => {
         const expiredKeys: string[] = [];
         const matched: MailboxEntry[] = [];
         let minExpiry: number | null = null;
+        let cursor = afterSeq > 0 ? seqStorageKey(afterSeq) : undefined;
+        const pageSize = Math.min(this.maxEnvelopesPerTag, Math.max(limit, 8));
+        let exhausted = false;
 
-        for (const [key, rec] of all) {
-          if (rec.expires_at_ms <= now) {
-            expiredKeys.push(key, idStorageKey(rec.envelope.envelope_id));
-            continue;
+        while (matched.length < limit) {
+          const page = await txn.list<StoredEnvelopeRecord>({
+            prefix: DO_SEQ_PREFIX,
+            startAfter: cursor,
+            limit: pageSize,
+          });
+          if (page.size === 0) {
+            exhausted = true;
+            break;
           }
-          if (minExpiry === null || rec.expires_at_ms < minExpiry) {
-            minExpiry = rec.expires_at_ms;
+
+          let lastKey: string | undefined;
+          for (const [key, rec] of page) {
+            lastKey = key;
+            if (rec.expires_at_ms <= now) {
+              expiredKeys.push(key, idStorageKey(rec.envelope.envelope_id));
+              continue;
+            }
+            if (minExpiry === null || rec.expires_at_ms < minExpiry) {
+              minExpiry = rec.expires_at_ms;
+            }
+            if (rec.sequence > afterSeq && matched.length < limit) {
+              matched.push({ sequence: rec.sequence, envelope: rec.envelope });
+            }
           }
-          if (rec.sequence > afterSeq && matched.length < limit) {
-            matched.push({ sequence: rec.sequence, envelope: rec.envelope });
+          if (page.size < pageSize || !lastKey) {
+            exhausted = true;
+            break;
           }
+          cursor = lastKey;
         }
 
         if (expiredKeys.length > 0) {
@@ -751,12 +839,19 @@ export class MailboxDurableObject {
           entries: matched,
           nextAlarmMs: minExpiry,
           deletedExpired: expiredKeys.length > 0,
+          scannedAll: afterSeq === 0 && exhausted,
         };
-      },
-    );
+      });
 
     if (deletedExpired) {
-      await this.scheduleNextAlarm(nextAlarmMs);
+      if (nextAlarmMs !== null) {
+        const existing = this.state.storage.getAlarm ? await this.state.storage.getAlarm() : null;
+        if (existing === null || nextAlarmMs < existing || scannedAll) {
+          await this.scheduleNextAlarm(nextAlarmMs);
+        }
+      } else if (scannedAll) {
+        await this.scheduleNextAlarm(null);
+      }
     }
 
     return jsonResponse(entries, 200);
@@ -868,97 +963,131 @@ export function createHandler(options: WorkerOptions = {}) {
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
       const url = new URL(request.url);
+      const corsOrigin = resolveCorsOrigin(request, env);
 
-      if (request.method === "GET" && (url.pathname === "/healthz" || url.pathname === "/health")) {
-        return jsonResponse({
-          ok: true,
-          service: "unisync-relay-cf",
-          zero_knowledge: true,
-          storage: "durable-object-sqlite",
-          sequenced_mailboxes: true,
-          legacy_kv_attached: Boolean(env.MAILBOX),
+      if (request.method === "OPTIONS") {
+        if (!corsOrigin) {
+          return jsonResponse({ error: "origin not allowed" }, 403);
+        }
+        return new Response(null, {
+          status: 204,
+          headers: {
+            "access-control-allow-origin": corsOrigin,
+            "access-control-allow-methods": "GET, POST, OPTIONS",
+            "access-control-allow-headers": "Authorization, Content-Type",
+            "access-control-max-age": "600",
+            vary: "Origin",
+          },
         });
       }
 
+      if (request.method === "GET" && (url.pathname === "/healthz" || url.pathname === "/health")) {
+        return jsonResponse(
+          {
+            ok: true,
+            service: "unisync-relay-cf",
+            zero_knowledge: true,
+            storage: "durable-object-sqlite",
+            sequenced_mailboxes: true,
+            legacy_kv_attached: Boolean(env.MAILBOX),
+          },
+          200,
+          corsOrigin,
+        );
+      }
+
       if (!(await isAuthorized(request, env))) {
-        return jsonResponse({ error: "unauthorized" }, 401);
+        return jsonResponse({ error: "unauthorized" }, 401, corsOrigin);
       }
 
       if (request.method === "POST" && url.pathname === "/v1/envelopes") {
         if (maxEnvelopesPerTag <= 0) {
-          return jsonResponse({ error: "relay capacity reached" }, 429);
+          return jsonResponse({ error: "relay capacity reached" }, 429, corsOrigin);
         }
-        const raw = await request.text();
-        if (textEncoder.encode(raw).byteLength > MAX_BODY_BYTES) {
-          return jsonResponse({ error: "payload too large" }, 413);
+        const raw = await readBoundedText(request, MAX_BODY_BYTES);
+        if (raw === null) {
+          return jsonResponse({ error: "payload too large" }, 413, corsOrigin);
         }
         let parsed: unknown;
         try {
           parsed = JSON.parse(raw);
         } catch {
-          return jsonResponse({ error: "invalid JSON" }, 400);
+          return jsonResponse({ error: "invalid JSON" }, 400, corsOrigin);
         }
         const validated = validateEnvelope(parsed);
         if (typeof validated === "string") {
-          return jsonResponse({ error: validated }, 400);
+          return jsonResponse({ error: validated }, 400, corsOrigin);
         }
 
         const now = nowFn();
         const clampedTtlSecs = Math.min(maxTtlSecs, Math.ceil(validated.ttl_secs));
         validated.ttl_secs = clampedTtlSecs;
         const effectiveExpiresAtMs = Math.min(
-          declaredExpiresAtMs(validated),
+          declaredExpiresAtMs(validated, maxTtlSecs),
           now + maxTtlSecs * 1000,
         );
         if (effectiveExpiresAtMs <= now) {
-          return jsonResponse({ error: "envelope already expired" }, 400);
+          return jsonResponse({ error: "envelope already expired" }, 400, corsOrigin);
         }
 
         const tagHex = toHex(validated.circle_routing_tag);
         const stub = getMailboxStub(env, tagHex);
         if (!stub) {
-          return jsonResponse({ error: "MAILBOX_DO durable object binding required" }, 503);
+          return jsonResponse(
+            { error: "MAILBOX_DO durable object binding required" },
+            503,
+            corsOrigin,
+          );
         }
 
-        return stub.fetch(`https://mailbox.internal/internal/tags/${tagHex}/envelopes`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(validated),
-        });
+        const res = await stub.fetch(
+          `https://mailbox.internal/internal/tags/${tagHex}/envelopes`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(validated),
+          },
+        );
+        return withCors(res, corsOrigin);
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/v1/mailboxes/")) {
         const tagHexRaw = url.pathname.slice("/v1/mailboxes/".length);
         if (!TAG_HEX_RE.test(tagHexRaw)) {
-          return jsonResponse({ error: "invalid routing tag hex" }, 400);
+          return jsonResponse({ error: "invalid routing tag hex" }, 400, corsOrigin);
         }
         const afterSeq = parseNonNegativeIntParam(url.searchParams.get("after_seq"), 0);
         if (afterSeq === null) {
-          return jsonResponse({ error: "invalid after_seq" }, 400);
+          return jsonResponse({ error: "invalid after_seq" }, 400, corsOrigin);
         }
         const defaultLimit = Math.max(1, maxEnvelopesPerTag);
         const rawLimit = parseNonNegativeIntParam(url.searchParams.get("limit"), defaultLimit);
         if (rawLimit === null || rawLimit <= 0) {
-          return jsonResponse({ error: "invalid limit" }, 400);
+          return jsonResponse({ error: "invalid limit" }, 400, corsOrigin);
         }
         const limit = Math.min(rawLimit, defaultLimit);
         const tagHex = tagHexRaw.toLowerCase();
 
         const stub = getMailboxStub(env, tagHex);
         if (!stub) {
-          return jsonResponse({ error: "MAILBOX_DO durable object binding required" }, 503);
+          return jsonResponse(
+            { error: "MAILBOX_DO durable object binding required" },
+            503,
+            corsOrigin,
+          );
         }
 
-        return stub.fetch(
+        const res = await stub.fetch(
           `https://mailbox.internal/internal/tags/${tagHex}/mailbox?after_seq=${afterSeq}&limit=${limit}`,
           { method: "GET" },
         );
+        return withCors(res, corsOrigin);
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/v1/envelopes/")) {
         const tagHexRaw = url.pathname.slice("/v1/envelopes/".length);
         if (!TAG_HEX_RE.test(tagHexRaw)) {
-          return jsonResponse({ error: "invalid routing tag hex" }, 400);
+          return jsonResponse({ error: "invalid routing tag hex" }, 400, corsOrigin);
         }
         const tagHex = tagHexRaw.toLowerCase();
         const sinceRaw = Number(url.searchParams.get("since_ms") ?? "0");
@@ -967,7 +1096,11 @@ export function createHandler(options: WorkerOptions = {}) {
 
         const stub = getMailboxStub(env, tagHex);
         if (!stub && !env.MAILBOX) {
-          return jsonResponse({ error: "MAILBOX_DO durable object binding required" }, 503);
+          return jsonResponse(
+            { error: "MAILBOX_DO durable object binding required" },
+            503,
+            corsOrigin,
+          );
         }
 
         const [doRes, legacyArrayEnvelopes] = await Promise.all([
@@ -978,12 +1111,12 @@ export function createHandler(options: WorkerOptions = {}) {
               )
             : Promise.resolve(null),
           env.MAILBOX
-            ? readLegacyKvArrayEntries(env.MAILBOX, tagHex, now, sinceMs)
+            ? readLegacyKvArrayEntries(env.MAILBOX, tagHex, now, sinceMs, maxTtlSecs)
             : Promise.resolve([] as RelayEnvelope[]),
         ]);
 
         if (doRes && !doRes.ok) {
-          return doRes;
+          return withCors(doRes, corsOrigin);
         }
         const doEnvelopes = doRes ? ((await doRes.json()) as RelayEnvelope[]) : [];
 
@@ -1011,10 +1144,10 @@ export function createHandler(options: WorkerOptions = {}) {
             a.created_at_ms - b.created_at_ms ||
             a.envelope_id.localeCompare(b.envelope_id),
         );
-        return jsonResponse(active, 200);
+        return jsonResponse(active, 200, corsOrigin);
       }
 
-      return jsonResponse({ error: "not found" }, 404);
+      return jsonResponse({ error: "not found" }, 404, corsOrigin);
     },
   };
 }

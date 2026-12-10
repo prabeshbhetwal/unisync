@@ -195,7 +195,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
             .unwrap();
     }
     let circle = membership.circle_id();
-    let epoch = membership.current_epoch();
+    let epoch = membership.rotation_epoch().body.epoch;
     let (receiver_route, receiver_key) = mailbox_key(
         &sender_identity,
         circle,

@@ -1041,4 +1041,93 @@ describe("Cloudflare Durable Object zero-knowledge mailbox worker", () => {
     expect(nextRes.status).toBe(202);
     expect(((await nextRes.json()) as { sequence: number }).sequence).toBe(81);
   });
+
+  test("read-only GET does not write DO state, streaming body cutoff rejects >2 MiB, and CORS preflight works", async () => {
+    const now = 1_760_000_000_000;
+    const cluster = createTestCluster({ now: () => now, maxEnvelopesPerTag: 32 });
+    const worker = cluster.spawnIsolate();
+    const corsEnv: Env = {
+      ...cluster.env,
+      ALLOWED_ORIGINS: "https://app.unisync.org,http://localhost:5173",
+    };
+
+    // 1. Read-only GET on a fresh tag writes ZERO keys to Durable Object storage
+    const freshTag = "a".repeat(64);
+    const emptyRes = await worker.fetch(
+      getMailboxReq(freshTag, { afterSeq: 0, limit: 8 }),
+      corsEnv,
+    );
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual([]);
+    const freshStorage = cluster.mailboxDo.storages.get(freshTag);
+    expect(freshStorage?.data.size ?? 0).toBe(0);
+
+    // 2. CORS preflight accepts allowlisted origin and rejects unknown origin
+    const okOpt = await worker.fetch(
+      new Request("https://relay.example/v1/envelopes", {
+        method: "OPTIONS",
+        headers: { origin: "https://app.unisync.org" },
+      }),
+      corsEnv,
+    );
+    expect(okOpt.status).toBe(204);
+    expect(okOpt.headers.get("access-control-allow-origin")).toBe("https://app.unisync.org");
+
+    const badOpt = await worker.fetch(
+      new Request("https://relay.example/v1/envelopes", {
+        method: "OPTIONS",
+        headers: { origin: "https://evil.example" },
+      }),
+      corsEnv,
+    );
+    expect(badOpt.status).toBe(403);
+
+    // 3. Oversized streaming POST (>2 MiB) is rejected with 413 via bounded reader
+    const hugeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(512 * 1024);
+        for (let i = 0; i < 6; i++) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const tooLarge = await worker.fetch(
+      new Request("https://relay.example/v1/envelopes", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://app.unisync.org" },
+        body: hugeStream,
+      }),
+      corsEnv,
+    );
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.headers.get("access-control-allow-origin")).toBe("https://app.unisync.org");
+  });
+
+  test("partial after_seq=0 limit=1 scan deleting expired head never pushes back earlier later-page alarm", async () => {
+    let now = 1_765_000_000_000;
+    const cluster = createTestCluster({ now: () => now, maxEnvelopesPerTag: 32 });
+    const worker = cluster.spawnIsolate();
+
+    // Seq 1: expires at T+5s; Seq 2..9: expire at T+1000s; Seq 10: expires at T+10s
+    expect((await worker.fetch(postReq(makeEnvelope({ created_at_ms: now, ttl_secs: 5 })), cluster.env)).status).toBe(202);
+    for (let i = 0; i < 8; i++) {
+      expect(
+        (await worker.fetch(postReq(makeEnvelope({ created_at_ms: now + i + 1, ttl_secs: 1000 })), cluster.env)).status,
+      ).toBe(202);
+    }
+    const seq10Expiry = now + 10_000;
+    expect((await worker.fetch(postReq(makeEnvelope({ created_at_ms: now + 20, ttl_secs: 10 })), cluster.env)).status).toBe(202);
+
+    // Advance past Seq 1 expiry (T+6s) and set existing alarm to Seq 10's T+10s expiry
+    now += 6_000;
+    const storage = cluster.mailboxDo.storages.get(TAG_HEX)!;
+    storage.alarmAtMs = seq10Expiry;
+
+    // Partial scan (`after_seq=0&limit=1`) reads only page 1 (seqs 1..8), deletes expired seq 1,
+    // returns seq 2, and MUST NOT overwrite the earlier seq 10 alarm (T+10s) with T+1000s!
+    const page1 = await worker.fetch(getMailboxReq(TAG_HEX, { afterSeq: 0, limit: 1 }), cluster.env);
+    expect(page1.status).toBe(200);
+    const items = (await page1.json()) as MailboxEntry[];
+    expect(items.map((e) => e.sequence)).toEqual([2]);
+    expect(storage.alarmAtMs).toBe(seq10Expiry);
+  });
 });

@@ -5,6 +5,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unisync_protocol::PasteRecord;
+use zeroize::Zeroizing;
 
 /// Magic header for encrypted UniSync backup files (`.unisync-backup`).
 pub const BACKUP_MAGIC: &[u8; 8] = b"UNISYNC1";
@@ -39,14 +40,17 @@ pub struct BackupArchive {
     pub blobs: Vec<BackupBlob>,
 }
 
-fn derive_backup_key(passphrase: &str, salt: &[u8; 16]) -> Result<[u8; 32], BackupError> {
+fn derive_backup_key(
+    passphrase: &str,
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, BackupError> {
     // OWASP-aligned Argon2id parameters (64 MiB, 3 iterations, 1 lane) — fast (~120 ms) yet strong.
     let params = Params::new(64 * 1024, 3, 1, Some(32))
         .map_err(|e| BackupError::Kdf(e.to_string()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
         .map_err(|e| BackupError::Kdf(e.to_string()))?;
     Ok(key)
 }
@@ -65,8 +69,8 @@ pub fn export_encrypted_backup(
     OsRng.fill_bytes(&mut salt);
     let key = derive_backup_key(passphrase, &salt)?;
 
-    let mut plain = Vec::new();
-    ciborium::into_writer(archive, &mut plain)
+    let mut plain = Zeroizing::new(Vec::new());
+    ciborium::into_writer(archive, &mut *plain)
         .map_err(|e| BackupError::Serialization(e.to_string()))?;
 
     let mut aad = Vec::with_capacity(8 + 16);
@@ -101,9 +105,13 @@ pub fn import_encrypted_backup(
     aad.extend_from_slice(BACKUP_MAGIC);
     aad.extend_from_slice(&salt);
 
-    let plain = xchacha_open(&key, &nonce, &aad, ct)?;
+    let plain = Zeroizing::new(xchacha_open(&key, &nonce, &aad, ct)?);
     let archive: BackupArchive = ciborium::from_reader(plain.as_slice())
         .map_err(|e| BackupError::Serialization(e.to_string()))?;
+
+    if archive.schema_version != 1 {
+        return Err(BackupError::InvalidFormat);
+    }
 
     // Validate all item paths and blob BLAKE3 digests
     for item in &archive.items {

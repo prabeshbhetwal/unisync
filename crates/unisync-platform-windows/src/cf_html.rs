@@ -3,10 +3,14 @@
 //! Windows browsers and Office apps exchange HTML over the clipboard wrapped in a
 //! `Version:0.9` header with byte offsets (`StartHTML`, `EndHTML`, `StartFragment`, `EndFragment`).
 
+const MAX_CF_HTML_HEADER_SCAN_BYTES: usize = 8192;
+const MAX_CF_HTML_HEADER_LINES: usize = 64;
+
 /// Extracts the clean HTML fragment (or full HTML) from raw Windows `HTML Format` bytes.
 ///
 /// Tolerates Win32 `GlobalSize` trailing NUL or garbage padding past `EndHTML`/`EndFragment`,
-/// negative/zero placeholder offsets (e.g. `StartFragment:-1`), and multi-byte UTF-8 fragments.
+/// long `SourceURL:` headers (up to 8 KiB), case-insensitive header keys, negative/zero
+/// placeholder offsets (e.g. `StartFragment:-1`), and multi-byte UTF-8 fragments.
 pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -14,22 +18,38 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
 
     // Parse header using lossy UTF-8 so trailing non-UTF-8 heap padding after EndHTML
     // never prevents slicing valid UTF-8 fragment bytes.
-    let header_scan_len = raw.len().min(1024);
+    let header_scan_len = raw.len().min(MAX_CF_HTML_HEADER_SCAN_BYTES);
     let header_text = String::from_utf8_lossy(&raw[..header_scan_len]);
     let mut start_frag: Option<usize> = None;
     let mut end_frag: Option<usize> = None;
     let mut start_html: Option<usize> = None;
     let mut end_html: Option<usize> = None;
+    let mut saw_cf_header = false;
 
-    for line in header_text.lines().take(16) {
-        if let Some(v) = line.strip_prefix("StartFragment:") {
-            start_frag = v.trim().parse().ok();
-        } else if let Some(v) = line.strip_prefix("EndFragment:") {
-            end_frag = v.trim().parse().ok();
-        } else if let Some(v) = line.strip_prefix("StartHTML:") {
-            start_html = v.trim().parse().ok();
-        } else if let Some(v) = line.strip_prefix("EndHTML:") {
-            end_html = v.trim().parse().ok();
+    for line in header_text.lines().take(MAX_CF_HTML_HEADER_LINES) {
+        let trimmed = line.trim();
+        if trimmed.starts_with('<') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("Version") {
+            saw_cf_header = true;
+        } else if key.eq_ignore_ascii_case("StartFragment") {
+            saw_cf_header = true;
+            start_frag = val.parse().ok();
+        } else if key.eq_ignore_ascii_case("EndFragment") {
+            saw_cf_header = true;
+            end_frag = val.parse().ok();
+        } else if key.eq_ignore_ascii_case("StartHTML") {
+            saw_cf_header = true;
+            start_html = val.parse().ok();
+        } else if key.eq_ignore_ascii_case("EndHTML") {
+            saw_cf_header = true;
+            end_html = val.parse().ok();
         }
     }
 
@@ -69,6 +89,14 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
             return Some(text[start..e].to_string());
         }
     }
+
+    // Never leak raw CF_HTML metadata headers (`Version:0.9\r\nStartHTML:...`) as HTML content.
+    if saw_cf_header {
+        let markup_start = text.find('<')?;
+        let candidate = text[markup_start..].trim();
+        return (!candidate.is_empty()).then(|| candidate.to_string());
+    }
+
     let trimmed = text.trim();
     if trimmed.is_empty() {
         None
@@ -77,8 +105,30 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
     }
 }
 
+/// Extracts inner `<body>` markup if `fragment` is already wrapped in a full `<html>...<body>...</body></html>`
+/// document (e.g. captured from macOS/Linux `text/html`), avoiding double-nested documents.
+fn normalize_fragment_for_cf_html(fragment: &str) -> &str {
+    let lower = fragment.to_ascii_lowercase();
+    if !lower.contains("<html") {
+        return fragment;
+    }
+    if let Some(body_open) = lower.find("<body") {
+        if let Some(rel_end) = lower[body_open..].find('>') {
+            let content_start = body_open + rel_end + 1;
+            if let Some(body_close) = lower[content_start..].rfind("</body>") {
+                let inner = &fragment[content_start..content_start + body_close];
+                if !inner.is_empty() {
+                    return inner;
+                }
+            }
+        }
+    }
+    fragment
+}
+
 /// Wraps an HTML fragment in a valid Windows `CF_HTML` (`Version:0.9`) payload with exact byte offsets.
 pub fn build_cf_html(fragment: &str) -> Vec<u8> {
+    let inner = normalize_fragment_for_cf_html(fragment);
     let prefix = "<html><body>\r\n<!--StartFragment-->";
     let suffix = "<!--EndFragment-->\r\n</body></html>";
 
@@ -89,7 +139,7 @@ pub fn build_cf_html(fragment: &str) -> Vec<u8> {
     );
     let start_html = header_placeholder.len();
     let start_fragment = start_html + prefix.len();
-    let end_fragment = start_fragment + fragment.len();
+    let end_fragment = start_fragment + inner.len();
     let end_html = end_fragment + suffix.len();
 
     let header = format!(
@@ -98,7 +148,7 @@ pub fn build_cf_html(fragment: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(end_html + 1);
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(prefix.as_bytes());
-    out.extend_from_slice(fragment.as_bytes());
+    out.extend_from_slice(inner.as_bytes());
     out.extend_from_slice(suffix.as_bytes());
     out.push(0); // NUL terminator expected by legacy Win32 consumers
     out
@@ -131,5 +181,46 @@ mod tests {
         let raw = b"Version:0.9\r\nStartHTML:-1\r\nEndHTML:-1\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n<html><body><!--StartFragment--><span>Fallback</span><!--EndFragment--></body></html>\0\0";
         let parsed = parse_cf_html(raw).expect("fallback to StartFragment markers");
         assert_eq!(parsed, "<span>Fallback</span>");
+    }
+
+    #[test]
+    fn cf_html_handles_long_source_url_header_beyond_1024_bytes() {
+        let long_url = format!("https://docs.example.com/document/d/{}", "a".repeat(1600));
+        let prefix = "<html><body><!--StartFragment-->";
+        let frag = "<strong>Long SourceURL Works</strong>";
+        let suffix = "<!--EndFragment--></body></html>";
+        let header_placeholder = format!(
+            "Version:0.9\r\nSourceURL:{long_url}\r\nstarthtml:{:010}\r\nendhtml:{:010}\r\nstartfragment:{:010}\r\nendfragment:{:010}\r\n",
+            0, 0, 0, 0
+        );
+        let start_html = header_placeholder.len();
+        let start_fragment = start_html + prefix.len();
+        let end_fragment = start_fragment + frag.len();
+        let end_html = end_fragment + suffix.len();
+        let raw = format!(
+            "Version:0.9\r\nSourceURL:{long_url}\r\nstarthtml:{start_html:010}\r\nendhtml:{end_html:010}\r\nstartfragment:{start_fragment:010}\r\nendfragment:{end_fragment:010}\r\n{prefix}{frag}{suffix}\0"
+        );
+        assert_eq!(parse_cf_html(raw.as_bytes()).as_deref(), Some(frag));
+    }
+
+    #[test]
+    fn cf_html_never_leaks_raw_headers_when_offsets_invalid() {
+        let header_only = b"Version:0.9\r\nStartHTML:999999\r\nEndHTML:999999\r\nStartFragment:0\r\nEndFragment:0\r\n";
+        assert_eq!(parse_cf_html(header_only), None);
+
+        let broken_offsets_with_html = b"Version:0.9\r\nStartHTML:999999\r\nEndHTML:999999\r\n<div>Actual HTML</div>";
+        assert_eq!(
+            parse_cf_html(broken_offsets_with_html).as_deref(),
+            Some("<div>Actual HTML</div>")
+        );
+    }
+
+    #[test]
+    fn build_cf_html_avoids_double_wrapping_full_html_documents() {
+        let full_doc = "<html><head><meta charset=\"utf-8\"></head><body class=\"doc\"><p>From macOS</p></body></html>";
+        let cf = build_cf_html(full_doc);
+        let text = std::str::from_utf8(&cf[..cf.len() - 1]).expect("utf8");
+        assert_eq!(text.matches("<html").count(), 1);
+        assert_eq!(parse_cf_html(&cf).as_deref(), Some("<p>From macOS</p>"));
     }
 }

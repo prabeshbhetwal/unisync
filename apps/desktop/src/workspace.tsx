@@ -442,13 +442,15 @@ export function Modal({ title, description, confirm, cancel, action = "Confirm" 
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    dialog.current?.showModal();
+    const el = dialog.current;
+    if (el && !el.open) el.showModal();
+    return () => { if (el?.open) el.close(); };
   }, []);
   return <dialog ref={dialog} className="confirm-dialog" onCancel={event => { event.preventDefault(); cancel(); }}
     aria-labelledby="confirm-title" aria-describedby="confirm-description">
     <h2 id="confirm-title">{title}</h2><p id="confirm-description">{description}</p>
-    <div className="row end"><button className="button secondary" autoFocus onClick={cancel}>Cancel</button>
-      <button className="button danger" onClick={confirm}>{action}</button></div>
+    <div className="row end"><button type="button" className="button secondary" autoFocus onClick={cancel}>Cancel</button>
+      <button type="button" className="button danger" onClick={confirm}>{action}</button></div>
   </dialog>;
 }
 
@@ -456,11 +458,20 @@ export function PairingRequest({ prompt, run }: { prompt: NearbyPairingPrompt; r
   const dialog = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const mounted = useRef(true);
   const remainingSecs = prompt.expires_at_ms
     ? Math.max(0, Math.ceil((prompt.expires_at_ms - now) / 1000))
     : null;
 
-  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => {
+    mounted.current = true;
+    const el = dialog.current;
+    if (el && !el.open) el.showModal();
+    return () => {
+      mounted.current = false;
+      if (el?.open) el.close();
+    };
+  }, []);
 
   useEffect(() => {
     if (!prompt.expires_at_ms) return;
@@ -471,7 +482,10 @@ export function PairingRequest({ prompt, run }: { prompt: NearbyPairingPrompt; r
   async function respond(approve: boolean) {
     setBusy(true);
     const accepted = await run(() => api.respondToNearbyPairing(prompt.request_id, approve));
-    if (!accepted) setBusy(false);
+    if (mounted.current && !accepted) setBusy(false);
+    else if (mounted.current) {
+      window.setTimeout(() => { if (mounted.current) setBusy(false); }, 3000);
+    }
   }
 
   const digits = prompt.verification_code.replace(/\s+/g, "").split("");
@@ -487,8 +501,8 @@ export function PairingRequest({ prompt, run }: { prompt: NearbyPairingPrompt; r
       <p><small>{remainingSecs > 0 ? `Approval window expires in ${formatCountdown(remainingSecs)}` : "Approval window expired."}</small></p>
     )}
     <div className="row end">
-      <button className="button secondary" autoFocus disabled={busy} onClick={() => void respond(false)}>Deny</button>
-      <button className="button primary" disabled={busy || remainingSecs === 0} onClick={() => void respond(true)}>Approve</button>
+      <button type="button" className="button secondary" autoFocus disabled={busy} onClick={() => void respond(false)}>Deny</button>
+      <button type="button" className="button primary" disabled={busy || remainingSecs === 0} onClick={() => void respond(true)}>Approve</button>
     </div>
   </dialog>;
 }
@@ -517,35 +531,87 @@ function Section({
   </section>;
 }
 
-function PinInput({ value, setValue, first }: { value: string; setValue: (value: string) => void; first: React.RefObject<HTMLInputElement | null> }) {
+export function applyPinInputEdit(
+  currentValue: string,
+  index: number,
+  rawInput: string,
+): { nextValue: string; nextFocus: number } {
+  const slots = currentValue.padEnd(6, " ").slice(0, 6).split("");
+  const prevDigit = slots[index]?.trim() ?? "";
+  if (rawInput === "") {
+    slots[index] = " ";
+    return { nextValue: slots.join("").trimEnd(), nextFocus: index };
+  }
+  const digits = rawInput.replace(/\D/g, "");
+  if (!digits) {
+    // Ignore non-digit characters without wiping an existing digit.
+    return { nextValue: currentValue, nextFocus: index };
+  }
+  if (digits.length === 1) {
+    slots[index] = digits;
+    return { nextValue: slots.join("").trimEnd(), nextFocus: Math.min(5, index + 1) };
+  }
+  if (digits.length === 2 && prevDigit) {
+    // User clicked a filled box (caret after/before digit) and typed 1 new digit.
+    const typed = digits[0] === prevDigit ? digits[1] : digits[0];
+    slots[index] = typed;
+    return { nextValue: slots.join("").trimEnd(), nextFocus: Math.min(5, index + 1) };
+  }
+  const start = digits.length >= 6 ? 0 : index;
+  digits.slice(0, 6 - start).split("").forEach((digit, relative) => {
+    slots[start + relative] = digit;
+  });
+  return {
+    nextValue: slots.join("").trimEnd(),
+    nextFocus: Math.min(5, start + digits.length),
+  };
+}
+
+function PinInput({
+  value,
+  setValue,
+  first,
+  shake,
+}: {
+  value: string;
+  setValue: (value: string) => void;
+  first: React.RefObject<HTMLInputElement | null>;
+  shake?: boolean;
+}) {
   const group = useRef<HTMLDivElement>(null);
   const focus = (index: number) => group.current?.querySelectorAll("input")[Math.min(Math.max(index, 0), 5)]?.focus();
-  const replace = (index: number, text: string) => {
-    const next = value.padEnd(6, " ").split("");
-    text.slice(0, 6 - index).split("").forEach((digit, relative) => { next[index + relative] = digit; });
-    setValue(next.join("").trimEnd());
-    focus(index + text.length);
-  };
   const paste = (event: ClipboardEvent<HTMLInputElement>, index: number) => {
     const digits = event.clipboardData.getData("text").replace(/\D/g, "").slice(0, 6);
-    if (digits) { event.preventDefault(); replace(digits.length === 6 ? 0 : index, digits); }
+    if (digits) {
+      event.preventDefault();
+      const { nextValue, nextFocus } = applyPinInputEdit(value, digits.length === 6 ? 0 : index, digits);
+      setValue(nextValue);
+      focus(nextFocus);
+    }
   };
-  return <div className="pin-boxes" ref={group} role="group" aria-label="Six-digit pairing PIN" dir="ltr">
+  return <div className={"pin-boxes" + (shake ? " ws-shake" : "")} ref={group} role="group" aria-label="Six-digit pairing PIN" dir="ltr">
     {Array.from({ length: 6 }, (_, index) => <input type="text" inputMode="numeric"
       key={index} ref={index === 0 ? first : undefined} value={value[index]?.trim() ?? ""}
       autoComplete={index === 0 ? "one-time-code" : "off"} aria-label={"PIN digit " + (index + 1)}
-      onFocus={event => event.target.select()} onPaste={event => paste(event, index)}
+      onFocus={event => event.target.select()}
+      onMouseUp={event => { event.preventDefault(); event.currentTarget.select(); }}
+      onPaste={event => paste(event, index)}
       onChange={event => {
-        const digits = event.target.value.replace(/\D/g, "");
-        if (digits) replace(digits.length === 6 ? 0 : index, digits);
-        else setValue((value.slice(0, index) + " " + value.slice(index + 1)).trimEnd());
+        const { nextValue, nextFocus } = applyPinInputEdit(value, index, event.target.value);
+        if (nextValue !== value) setValue(nextValue);
+        if (nextFocus !== index) focus(nextFocus);
       }}
       onKeyDown={event => {
         if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
           event.preventDefault();
           focus(index + (event.key === "ArrowLeft" ? -1 : 1));
         }
-        if (event.key === "Backspace" && !value[index]?.trim()) focus(index - 1);
+        if (event.key === "Backspace" && !value[index]?.trim() && index > 0) {
+          event.preventDefault();
+          const { nextValue } = applyPinInputEdit(value, index - 1, "");
+          setValue(nextValue);
+          focus(index - 1);
+        }
       }} />)}
   </div>;
 }
@@ -572,10 +638,12 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
 
   const [addr, setAddr] = useState("");
   const [pin, setPin] = useState("");
+  const [pinShake, setPinShake] = useState(false);
   const [joinMode, setJoinMode] = useState<"qr" | "pin">("pin");
   const [uri, setUri] = useState("");
   const [busy, setBusy] = useState(false);
   const [revoke, setRevoke] = useState<PeerDto | null>(null);
+  const pinShakeTimer = useRef(0);
 
   const pairSection = useRef<HTMLDivElement>(null);
   const joinSection = useRef<HTMLDivElement>(null);
@@ -585,9 +653,11 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
   const offerModeRef = useRef<"QrSecret" | "Pin6">(offerMode);
   const mountedRef = useRef(true);
   const docVisibleRef = useRef(docVisible);
+  const pausedAfterJoinRef = useRef(pausedAfterJoin);
 
   offerModeRef.current = offerMode;
   docVisibleRef.current = docVisible;
+  pausedAfterJoinRef.current = pausedAfterJoin;
 
   const { copiedKey, copyWithFeedback } = useCopiedFeedback();
 
@@ -604,9 +674,9 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
     return () => {
       mountedRef.current = false;
       offerSeq.current += 1;
-      if (offerModeRef.current === "Pin6") {
-        void api.cancelPairingAcceptor("Pin6").catch(() => {});
-      }
+      window.clearTimeout(pinShakeTimer.current);
+      // Disarm any active pairing acceptor (PIN or QR) when navigating away from Circle.
+      void api.cancelPairingAcceptor(null).catch(() => {});
     };
   }, []);
 
@@ -678,32 +748,35 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
   useEffect(() => {
     if (status.peers.length > joined.current) {
       offerSeq.current += 1;
+      pausedAfterJoinRef.current = true;
       setOffer(null);
       setOfferError(null);
       setLockedOut(false);
-      if (offerModeRef.current === "Pin6") {
-        setPausedAfterJoin(true);
-      }
+      setPausedAfterJoin(true);
     }
     joined.current = status.peers.length;
   }, [status.peers.length]);
 
   const issueOffer = useCallback(async (mode: "QrSecret" | "Pin6") => {
     const seq = ++offerSeq.current;
+    pausedAfterJoinRef.current = false;
     setOfferLoading(true);
     setOfferError(null);
     if (mode === "QrSecret") setQr("");
     try {
       const issuedAt = Date.now();
       const next = await api.startPairingAcceptor(mode);
-      const stale =
+      const abandoned =
         !mountedRef.current ||
-        seq !== offerSeq.current ||
         offerModeRef.current !== mode ||
+        pausedAfterJoinRef.current ||
         (mode === "Pin6" && !docVisibleRef.current);
-      if (stale) {
-        if (mode === "Pin6") {
-          void api.cancelPairingAcceptor("Pin6").catch(() => {});
+      const superseded = seq !== offerSeq.current;
+      if (abandoned || superseded) {
+        // Disarm an orphaned acceptor (Pin6 or QrSecret) when abandoned,
+        // but never cancel when superseded by a newer same-mode offer.
+        if (abandoned) {
+          void api.cancelPairingAcceptor(mode).catch(() => {});
         }
         return;
       }
@@ -720,7 +793,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
     } catch (error) {
       if (!mountedRef.current || seq !== offerSeq.current) return;
       const message = String(error);
-      const isLocked = /locked out/i.test(message);
+      const isLocked = /locked out|lockout|too many failed/i.test(message);
       setLockedOut(isLocked);
       setOfferError(message);
       setOffer(null);
@@ -734,22 +807,23 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
 
   const selectOfferMode = useCallback((nextMode: "QrSecret" | "Pin6") => {
     if (nextMode === offerModeRef.current) {
-      if (nextMode === "Pin6" && (pausedAfterJoin || offerError || !offer)) {
+      if (nextMode === "Pin6" && !offerLoading && (pausedAfterJoin || offerError || !offer)) {
         setPausedAfterJoin(false);
         setOfferError(null);
         void issueOffer("Pin6");
       }
       return;
     }
+    const prevMode = offerModeRef.current;
     offerSeq.current += 1;
-    if (offerModeRef.current === "Pin6") {
-      void api.cancelPairingAcceptor("Pin6").catch(() => {});
-    }
+    offerModeRef.current = nextMode;
+    pausedAfterJoinRef.current = false;
+    void api.cancelPairingAcceptor(prevMode).catch(() => {});
     setOfferMode(nextMode);
     setOffer(null);
     setOfferError(null);
     setPausedAfterJoin(false);
-  }, [issueOffer, offer, offerError, pausedAfterJoin]);
+  }, [issueOffer, offer, offerError, offerLoading, pausedAfterJoin]);
 
   // PIN auto-reveal when PIN tab is selected and active; disarm immediately when hidden.
   useEffect(() => {
@@ -810,7 +884,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
 
   async function join() {
     setBusy(true);
-    await run(async () => {
+    const ok = await run(async () => {
       const name =
         joinMode === "pin"
           ? await api.pairWithPin(addr.trim(), pin)
@@ -820,10 +894,15 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
       setAddr("");
       notify("Device paired", name);
     });
+    if (!ok && joinMode === "pin") {
+      setPinShake(true);
+      window.clearTimeout(pinShakeTimer.current);
+      pinShakeTimer.current = window.setTimeout(() => setPinShake(false), 380);
+    }
     setBusy(false);
   }
 
-  const pinOfferActive = offer?.mode === "Pin6" && Boolean(offer.pin6);
+  const pinOfferActive = offer?.mode === "Pin6" && Boolean(offer.pin6) && expiry > 0;
   const qrOfferActive = offer?.mode === "QrSecret" && expiry > 0;
   const progressFraction = offerTotalSecs > 0 ? Math.max(0, Math.min(1, expiry / offerTotalSecs)) : 0;
 
@@ -1058,7 +1137,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
                   </div>
 
                   <div className="row wrap-row">
-                    {offer?.pin6 && (
+                    {pinOfferActive && offer?.pin6 && (
                       <button
                         type="button"
                         className="button primary"
@@ -1085,6 +1164,12 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
 
           {offerMode === "QrSecret" && !lockedOut && (
             <div className="ws-pair-offer">
+              {pausedAfterJoin && !qrOfferActive && (
+                <div className="ws-pin-panel" role="status">
+                  <strong>Device paired with your Circle</strong>
+                  <small>Your new device has joined. Generate a new QR code if you want to pair another device.</small>
+                </div>
+              )}
               {qrOfferActive && offer && (
                 <div className="ws-qr-stage ws-reveal">
                   {qr && (
@@ -1214,7 +1299,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
                     placeholder="IP address and port"
                   />
                 </label>
-                <PinInput value={pin} setValue={setPin} first={first} />
+                <PinInput value={pin} setValue={setPin} first={first} shake={pinShake} />
               </> : <label>
                 Pairing link
                 <input
@@ -1360,6 +1445,8 @@ export function SendFilesPage({
   const [stagedPaths, setStagedPaths] = useState<string[]>([]);
   const [note, setNote] = useState("");
   const [sending, setSending] = useState(false);
+  const [sendErrors, setSendErrors] = useState<{ peerId: string; peerName: string; error: string }[]>([]);
+  const [busyTransfers, setBusyTransfers] = useState<Record<string, boolean>>({});
   const [localNativeDrag, setLocalNativeDrag] = useState(false);
   const [webDragActive, setWebDragActive] = useState(false);
   const webDragDepth = useRef(0);
@@ -1521,27 +1608,44 @@ export function SendFilesPage({
       return;
     }
     setSending(true);
+    setSendErrors([]);
+    const sentPeers = [...selectedPeers];
+    const sentPaths = [...stagedPaths];
+    const sentNote = note;
     try {
-      const results = await api.sendFiles(selectedPeers, stagedPaths, note.trim() || null);
+      const results = await api.sendFiles(sentPeers, sentPaths, sentNote.trim() || null);
       const failed = results.filter(result => result.error);
-      notify(
-        "File transfer offers",
-        results
-          .map(result => {
-            const name =
-              recipients.find(p => p.device_id === result.peer_device_id)?.device_name ??
-              result.peer_device_id;
-            return name + " — " + (result.error ?? "offered");
-          })
-          .join("\n"),
-      );
+      const succeeded = results.length - failed.length;
       if (failed.length) {
-        setSelectedPeers(current =>
-          current === recipientSelection ? failed.map(result => result.peer_device_id) : current,
+        const errors = failed.map(result => ({
+          peerId: result.peer_device_id,
+          peerName:
+            recipients.find(p => p.device_id === result.peer_device_id)?.device_name ??
+            result.peer_device_id,
+          error: result.error!,
+        }));
+        setSendErrors(errors);
+        notify(
+          succeeded > 0
+            ? `Offered to ${succeeded}, ${failed.length} failed`
+            : `Couldn’t reach ${failed.length === 1 ? errors[0].peerName : failed.length + " devices"}`,
+          errors.map(item => `${item.peerName}: ${item.error}`).join(" · "),
         );
+        const failedIds = failed.map(result => result.peer_device_id);
+        setSelectedPeers(current => {
+          const cur = current ?? [];
+          const unchanged = cur.length === sentPeers.length && cur.every((id, idx) => id === sentPeers[idx]);
+          return unchanged ? failedIds : cur;
+        });
       } else {
-        setStagedPaths(current => current.filter(path => !stagedPaths.includes(path)));
-        setNote(current => current === note ? "" : current);
+        notify(
+          "Transfer offer sent",
+          results
+            .map(result => recipients.find(p => p.device_id === result.peer_device_id)?.device_name ?? result.peer_device_id)
+            .join(", "),
+        );
+        setStagedPaths(current => current.filter(path => !sentPaths.includes(path)));
+        setNote(current => (current === sentNote ? "" : current));
       }
     } catch (error) {
       notify("Couldn’t send files", String(error));
@@ -1550,15 +1654,31 @@ export function SendFilesPage({
     }
   }
 
-  async function acceptIntoFolder(transferId: string) {
+  async function withTransferBusy(transferId: string, action: () => Promise<unknown>) {
+    if (busyTransfers[transferId]) return;
+    setBusyTransfers(prev => ({ ...prev, [transferId]: true }));
     try {
-      const dir = await open({ directory: true, multiple: false });
-      if (typeof dir === "string") {
-        await run(() => api.acceptTransfer(transferId, dir), "Receiving files…");
-      }
-    } catch (error) {
-      notify("Couldn’t choose folder", String(error));
+      await action();
+    } finally {
+      setBusyTransfers(prev => {
+        const next = { ...prev };
+        delete next[transferId];
+        return next;
+      });
     }
+  }
+
+  async function acceptIntoFolder(transferId: string) {
+    await withTransferBusy(transferId, async () => {
+      try {
+        const dir = await open({ directory: true, multiple: false });
+        if (typeof dir === "string") {
+          await run(() => api.acceptTransfer(transferId, dir), "Receiving files…");
+        }
+      } catch (error) {
+        notify("Couldn’t choose folder", String(error));
+      }
+    });
   }
 
   const finishedCount = transfers.filter(t =>
@@ -1751,6 +1871,23 @@ export function SendFilesPage({
             </button>
           </div>
         </div>
+        {sendErrors.length > 0 && (
+          <div className="ws-send-errors" role="alert">
+            <div className="setting-row">
+              <strong>Some devices couldn’t be reached</strong>
+              <button type="button" className="icon-button" aria-label="Dismiss transfer errors" onClick={() => setSendErrors([])}>
+                <X size={14} />
+              </button>
+            </div>
+            <ul className="ws-error-list">
+              {sendErrors.map(item => (
+                <li key={item.peerId}>
+                  <strong>{item.peerName}:</strong> <span>{item.error}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </section>
 
       <Section
@@ -1780,6 +1917,29 @@ export function SendFilesPage({
                     ? 100
                     : 0;
               const firstSaved = t.saved_paths[0] ?? t.save_dir;
+              const transferBusy = Boolean(busyTransfers[t.transfer_id]);
+              const statusLabel =
+                t.status === "completed"
+                  ? "Completed"
+                  : t.status === "transferring"
+                    ? "Transferring"
+                    : t.status === "offered"
+                      ? "Offered"
+                      : t.status === "declined"
+                        ? "Declined"
+                        : t.status === "cancelled"
+                          ? "Cancelled"
+                          : "Failed";
+              const statusPillClass =
+                t.status === "completed"
+                  ? "cached"
+                  : t.status === "transferring"
+                    ? "accent-pill"
+                    : t.status === "offered"
+                      ? "lazy"
+                      : t.status === "failed"
+                        ? "danger-pill"
+                        : "paused";
               return <div className="ws-transfer-card" key={t.transfer_id}>
                 <div className="setting-row">
                   <div className="overflow">
@@ -1792,17 +1952,8 @@ export function SendFilesPage({
                       {t.note ? ` · “${t.note}”` : ""}
                     </small>
                   </div>
-                  <span
-                    className={
-                      "pill " +
-                      (t.status === "completed"
-                        ? "cached"
-                        : t.status === "transferring"
-                          ? "accent-pill"
-                          : "")
-                    }
-                  >
-                    {t.status}
+                  <span className={"pill " + statusPillClass}>
+                    {statusLabel}
                   </span>
                 </div>
                 {(t.status === "transferring" || t.status === "completed") && (
@@ -1827,13 +1978,15 @@ export function SendFilesPage({
                     <button
                       type="button"
                       className="button primary"
-                      onClick={() => void run(() => api.acceptTransfer(t.transfer_id))}
+                      disabled={transferBusy}
+                      onClick={() => void withTransferBusy(t.transfer_id, () => run(() => api.acceptTransfer(t.transfer_id)))}
                     >
-                      Accept
+                      {transferBusy ? "Working…" : "Accept"}
                     </button>
                     <button
                       type="button"
                       className="button secondary"
+                      disabled={transferBusy}
                       onClick={() => void acceptIntoFolder(t.transfer_id)}
                     >
                       Save to…
@@ -1841,7 +1994,8 @@ export function SendFilesPage({
                     <button
                       type="button"
                       className="button ghost danger-text"
-                      onClick={() => void run(() => api.declineTransfer(t.transfer_id, "Declined"))}
+                      disabled={transferBusy}
+                      onClick={() => void withTransferBusy(t.transfer_id, () => run(() => api.declineTransfer(t.transfer_id, "Declined")))}
                     >
                       Decline
                     </button>
@@ -1850,11 +2004,12 @@ export function SendFilesPage({
                     <button
                       type="button"
                       className="button ghost danger-text"
+                      disabled={transferBusy}
                       onClick={() =>
-                        void run(() => api.cancelTransfer(t.transfer_id, "Cancelled by user"))
+                        void withTransferBusy(t.transfer_id, () => run(() => api.cancelTransfer(t.transfer_id, "Cancelled by user")))
                       }
                     >
-                      Cancel
+                      {transferBusy ? "Cancelling…" : "Cancel"}
                     </button>
                   )}
                   {t.status === "completed" && firstSaved && <>
@@ -1894,6 +2049,20 @@ const settingsAnchors = [
   ["settings-data", "Data & Backup"],
 ] as const;
 
+function passphraseStrength(passphrase: string): { label: string; level: "weak" | "good" | "strong" } | null {
+  const trimmed = passphrase.trim();
+  if (!trimmed) return null;
+  let score = 0;
+  if (trimmed.length >= 10) score += 1;
+  if (trimmed.length >= 14) score += 1;
+  if (/[a-z]/.test(trimmed) && /[A-Z]/.test(trimmed)) score += 1;
+  if (/\d/.test(trimmed)) score += 1;
+  if (/[^a-zA-Z0-9\s]/.test(trimmed)) score += 1;
+  if (trimmed.length < 8 || score <= 1) return { label: "Weak passphrase (use 12+ characters)", level: "weak" };
+  if (score <= 3) return { label: "Good passphrase", level: "good" };
+  return { label: "Strong passphrase", level: "strong" };
+}
+
 export function Settings({
   status,
   appearance,
@@ -1904,6 +2073,10 @@ export function Settings({
   installingUpdate,
   onCheckUpdates,
   onInstallUpdate,
+  focusSection,
+  onFocusSectionHandled,
+  plugins: sharedPlugins,
+  onRefreshPlugins,
   run,
   notify,
   removeUnpinned,
@@ -1917,6 +2090,10 @@ export function Settings({
   installingUpdate: boolean;
   onCheckUpdates: (feedOverride?: string, interactiveNative?: boolean) => Promise<void>;
   onInstallUpdate: (feedOverride?: string) => Promise<void>;
+  focusSection?: string | null;
+  onFocusSectionHandled?: () => void;
+  plugins?: PluginDto[];
+  onRefreshPlugins?: () => Promise<void>;
   run: Run;
   notify: Notify;
   removeUnpinned: () => void;
@@ -1927,12 +2104,15 @@ export function Settings({
   const [ttlDays, setTtlDays] = useState(String(status.media_ttl_days));
   const [maxMb, setMaxMb] = useState(String(status.max_storage_mb));
   const [excluded, setExcluded] = useState("");
+  const [excludedHint, setExcludedHint] = useState("");
   const [relay, setRelay] = useState(status.relay_url ?? "");
   const [token, setToken] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [importPath, setImportPath] = useState("");
-  const [plugins, setPlugins] = useState<PluginDto[]>([]);
+  const [localPlugins, setLocalPlugins] = useState<PluginDto[]>([]);
+  const [refreshingPlugins, setRefreshingPlugins] = useState(false);
   const [busy, setBusy] = useState(false);
+  const plugins = sharedPlugins ?? localPlugins;
 
   const policyState: ClipboardDownloadPolicyState = status.clipboard_download_policy ?? {
     local: {
@@ -1972,9 +2152,36 @@ export function Settings({
   useEffect(() => { setDeviceName(status.device_name); }, [status.device_name]);
   useEffect(() => { setHotkeyVal(status.hotkey); }, [status.hotkey]);
   useEffect(() => { setFeedUrl(status.sparkle_feed_url); }, [status.sparkle_feed_url]);
+  useEffect(() => { setTtlDays(String(status.media_ttl_days)); }, [status.media_ttl_days]);
+  useEffect(() => { setMaxMb(String(status.max_storage_mb)); }, [status.max_storage_mb]);
+  useEffect(() => { setRelay(status.relay_url ?? ""); }, [status.relay_url]);
+
   useEffect(() => {
-    void api.listPlugins().then(setPlugins, () => {});
-  }, [status.device_id]);
+    if (!focusSection) return;
+    window.requestAnimationFrame(() => {
+      scrollToElement(document.getElementById(focusSection));
+      onFocusSectionHandled?.();
+    });
+  }, [focusSection, onFocusSectionHandled]);
+
+  const reloadPlugins = useCallback(async () => {
+    setRefreshingPlugins(true);
+    try {
+      if (onRefreshPlugins) {
+        await onRefreshPlugins();
+      } else {
+        setLocalPlugins(await api.listPlugins());
+      }
+    } catch { /* Non-fatal */ }
+    finally {
+      setRefreshingPlugins(false);
+    }
+  }, [onRefreshPlugins]);
+
+  useEffect(() => {
+    if (sharedPlugins !== undefined) return;
+    void api.listPlugins().then(setLocalPlugins, () => {});
+  }, [status.device_id, sharedPlugins]);
 
   async function saveClipboardPolicy(applyToCircle: boolean) {
     const built = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib);
@@ -1985,26 +2192,35 @@ export function Settings({
     setPolicyError("");
     setPolicySavingTarget(applyToCircle ? "circle" : "local");
     try {
-      await run(
-        () => api.setClipboardDownloadPolicy(built.policy!, applyToCircle),
+      await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
+      notify(
         applyToCircle
           ? "Clipboard rule applied to all paired devices"
           : "Clipboard rule updated on this device",
       );
+      await run(async () => {});
     } catch (error) {
-      setPolicyError(String(error));
+      const message = String(error);
+      setPolicyError(message);
+      notify("Couldn’t save clipboard rule", message);
     } finally {
       setPolicySavingTarget(null);
     }
   }
 
   const draftBuilt = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib);
+  const policyDirty =
+    !draftBuilt.policy || !clipboardPoliciesEqual(draftBuilt.policy, policyState.effective);
   const selectedPresetMib =
     draftPolicyMode === "size_limit" && draftBuilt.policy
       ? draftBuilt.policy.limit_bytes / MIB_BYTES
       : null;
 
   async function backup(importing: boolean) {
+    if (!passphrase.trim()) {
+      notify("Enter a backup passphrase first");
+      return;
+    }
     setBusy(true);
     try {
       const filters = [{ name: "UniSync backup", extensions: ["unisync"] }];
@@ -2013,7 +2229,10 @@ export function Settings({
         if (typeof source === "string") setImportPath(source);
       } else {
         const destination = await save({ defaultPath: "unisync-backup.unisync", filters });
-        if (destination) await run(() => api.exportBackup(destination, passphrase), "Encrypted backup saved");
+        if (destination) {
+          const ok = await run(() => api.exportBackup(destination, passphrase), "Encrypted backup saved");
+          if (ok) setPassphrase("");
+        }
       }
     } catch (error) {
       notify("Couldn’t open backup dialog", String(error));
@@ -2022,6 +2241,7 @@ export function Settings({
     }
   }
 
+  const strength = passphraseStrength(passphrase);
   const dlPct =
     updateProgress && updateProgress.total_bytes > 0
       ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
@@ -2032,7 +2252,7 @@ export function Settings({
       <div className="page-title">
         <div>
           <h1>Settings</h1>
-          <p>Make UniSync work the way you do across half and full windows.</p>
+          <p>Configure sync rules, appearance, shortcuts, and encrypted storage.</p>
         </div>
         <span className="pill">v{status.app_version}</span>
       </div>
@@ -2060,11 +2280,27 @@ export function Settings({
             title="Automatic paste & downloads"
             icon={<Settings2 size={17} />}
             headerRight={
-              <span className={policyState.uses_shared ? "pill accent-pill" : "pill"}>
-                {policyState.uses_shared ? "Shared rule" : "This device"}
-              </span>
+              <>
+                {policyDirty && <span className="pill paused">Unsaved changes</span>}
+                <span className={policyState.uses_shared ? "pill accent-pill" : "pill"}>
+                  {policyState.uses_shared ? "Shared rule" : "This device"}
+                </span>
+              </>
             }
           >
+            {!status.automatic_clipboard_sync && (
+              <div className="ws-lockout-card" role="status">
+                <strong>Automatic clipboard sync is turned off</strong>
+                <small>Incoming clips are saved to history, but automatic clipboard updates and auto-downloads stay paused on this device until Automatic clipboard sync is enabled in Device &amp; Sync.</small>
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => void run(() => api.setAutomaticClipboardSync(true), "Automatic clipboard sync enabled")}
+                >
+                  Enable automatic sync
+                </button>
+              </div>
+            )}
             <div className="ws-policy-summary">
               <div className="setting-row">
                 <strong>Effective on this device</strong>
@@ -2246,12 +2482,16 @@ export function Settings({
             </label>
             <form className="stack" onSubmit={event => {
               event.preventDefault();
-              if (relay.trim() && !/^https?:\/\//i.test(relay.trim())) {
+              const cleanUrl = relay.trim();
+              if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
                 notify("Enter an HTTP or HTTPS relay address");
                 return;
               }
-              void run(() => api.configureRelay(relay.trim() || null, token.trim() || null), "Relay settings saved")
-                .then(ok => { if (ok) setToken(""); });
+              const nextToken = token.trim();
+              void run(
+                () => api.configureRelay(cleanUrl || null, nextToken || null, false),
+                cleanUrl ? "Relay settings saved" : "Relay cleared",
+              ).then(ok => { if (ok) setToken(""); });
             }}>
               <div className="ws-field-grid">
                 <label>
@@ -2259,13 +2499,37 @@ export function Settings({
                   <input value={relay} onChange={event => setRelay(event.target.value)} placeholder="https://relay.example.com" />
                 </label>
                 <label>
-                  Relay token
-                  <input type="password" autoComplete="off" value={token} onChange={event => setToken(event.target.value)} />
+                  <span>
+                    Relay token {status.relay_token_configured ? <span className="pill cached" style={{ marginInlineStart: 6 }}>Saved</span> : null}
+                  </span>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={token}
+                    placeholder={status.relay_token_configured ? "Leave blank to keep saved token" : "Optional bearer token"}
+                    onChange={event => setToken(event.target.value)}
+                  />
                 </label>
               </div>
-              <div className="setting-row">
-                <small>The relay only sees encrypted data.</small>
-                <button className="button secondary">Save relay</button>
+              <div className="setting-row wrap-row">
+                <small>The relay only sees encrypted data. Leaving the token blank preserves your saved token.</small>
+                <div className="row">
+                  {status.relay_token_configured && (
+                    <button
+                      type="button"
+                      className="button ghost danger-text"
+                      onClick={() =>
+                        void run(
+                          () => api.configureRelay(status.relay_url, null, true),
+                          "Saved relay token cleared",
+                        )
+                      }
+                    >
+                      Clear token
+                    </button>
+                  )}
+                  <button className="button secondary" type="submit">Save relay</button>
+                </div>
               </div>
             </form>
             <details>
@@ -2324,6 +2588,9 @@ export function Settings({
             </div>
             <div className="stack">
               <strong>Ignored apps</strong>
+              {status.wayland_exclusion_limited && (
+                <small>On Wayland, source-app identification is restricted by the compositor, so per-app exclusions may not match every window.</small>
+              )}
               <div className="pills wrap-row">
                 {status.excluded_apps.map(app => (
                   <button
@@ -2342,21 +2609,27 @@ export function Settings({
               <form className="row" onSubmit={event => {
                 event.preventDefault();
                 const name = excluded.trim();
-                if (!name || status.excluded_apps.some(existing => existing.toLowerCase() === name.toLowerCase())) return;
+                if (!name) return;
+                if (status.excluded_apps.some(existing => existing.toLowerCase() === name.toLowerCase())) {
+                  setExcludedHint(`“${name}” is already ignored.`);
+                  return;
+                }
+                setExcludedHint("");
                 void run(() => api.setExcludedApps([...status.excluded_apps, name])).then(ok => {
                   if (ok) setExcluded("");
                 });
               }}>
                 <input
                   value={excluded}
-                  onChange={event => setExcluded(event.target.value)}
+                  onChange={event => { setExcluded(event.target.value); if (excludedHint) setExcludedHint(""); }}
                   placeholder="App name"
                   aria-label="App to ignore"
                 />
-                <button className="button secondary" disabled={!excluded.trim()}>
+                <button className="button secondary" type="submit" disabled={!excluded.trim()}>
                   <Plus size={14} />Ignore
                 </button>
               </form>
+              {excludedHint && <small role="status">{excludedHint}</small>}
             </div>
           </Section>
         </div>
@@ -2385,7 +2658,12 @@ export function Settings({
             </label>
             <form className="stack" onSubmit={e => {
               e.preventDefault();
-              void run(() => api.setUpdatePrefs(status.auto_check_updates, feedUrl.trim()), "Update feed saved");
+              const cleanFeed = feedUrl.trim();
+              if (!/^https?:\/\//i.test(cleanFeed)) {
+                notify("Enter a valid HTTPS or HTTP Appcast feed URL");
+                return;
+              }
+              void run(() => api.setUpdatePrefs(status.auto_check_updates, cleanFeed), "Update feed saved");
             }}>
               <label>
                 Sparkle Appcast feed URL
@@ -2449,6 +2727,11 @@ export function Settings({
               <input value={hotkeyVal} onChange={e => setHotkeyVal(e.target.value)} aria-label="Global toggle shortcut" />
               <button className="button secondary" type="submit">Apply</button>
             </form>
+            {status.hotkey_registered === false && (
+              <small className="danger-text" role="alert">
+                This global shortcut couldn’t be registered (another app may already use it). Try a different combination.
+              </small>
+            )}
             <details>
               <summary>All shortcuts</summary>
               <dl className="shortcuts">
@@ -2505,9 +2788,15 @@ export function Settings({
               </div>
             )}
             <div className="stack">
-              <div className="row"><Puzzle size={14} /><strong>External Script Plugins ({plugins.length})</strong></div>
+              <div className="setting-row">
+                <div className="row"><Puzzle size={14} aria-hidden="true" /><strong>External Script Plugins ({plugins.length})</strong></div>
+                <button type="button" className="button ghost" disabled={refreshingPlugins} onClick={() => void reloadPlugins()}>
+                  <RefreshCw size={13} className={refreshingPlugins ? "ws-spin" : undefined} aria-hidden="true" />
+                  {refreshingPlugins ? "Refreshing…" : "Refresh"}
+                </button>
+              </div>
               {plugins.length === 0 ? (
-                <small>Drop plugin manifests into your UniSync plugins folder to extend clipboard actions.</small>
+                <small>Drop plugin manifests into your UniSync plugins folder, then click Refresh to approve and run them from the clip inspector.</small>
               ) : (
                 plugins.map(p => (
                   <div className="setting-row" key={p.id}>
@@ -2517,7 +2806,7 @@ export function Settings({
                         type="button"
                         className="button ghost danger-text"
                         onClick={() =>
-                          void run(() => api.revokePlugin(p.id).then(() => api.listPlugins().then(setPlugins)))
+                          void run(() => api.revokePlugin(p.id).then(() => reloadPlugins()))
                         }
                       >
                         Revoke
@@ -2528,7 +2817,7 @@ export function Settings({
                         className="button secondary"
                         onClick={() =>
                           void run(() =>
-                            api.approvePlugin(p.id, p.version).then(() => api.listPlugins().then(setPlugins)),
+                            api.approvePlugin(p.id, p.version).then(() => reloadPlugins()),
                           )
                         }
                       >
@@ -2554,8 +2843,14 @@ export function Settings({
             </label>
             <form className="ws-retention-form" onSubmit={e => {
               e.preventDefault();
+              const parsedDays = Number(ttlDays);
+              const parsedMb = Number(maxMb);
+              const days = Number.isFinite(parsedDays) ? Math.max(1, Math.min(365, Math.round(parsedDays))) : 7;
+              const mb = Number.isFinite(parsedMb) ? Math.max(128, Math.min(102_400, Math.round(parsedMb))) : 2048;
+              setTtlDays(String(days));
+              setMaxMb(String(mb));
               void run(
-                () => api.setRetentionPolicy(Number(ttlDays) || 7, Number(maxMb) || 2048),
+                () => api.setRetentionPolicy(days, mb),
                 "Retention policy saved",
               );
             }}>
@@ -2585,11 +2880,17 @@ export function Settings({
                   onChange={event => setPassphrase(event.target.value)}
                 />
               </label>
+              {strength && (
+                <div className={"ws-passphrase-meter is-" + strength.level} role="status">
+                  <span className="ws-passphrase-bar" aria-hidden="true"><i /></span>
+                  <small>{strength.label}</small>
+                </div>
+              )}
               <div className="row wrap-row">
                 <button
                   type="button"
                   className="button secondary"
-                  disabled={busy || !passphrase}
+                  disabled={busy || !passphrase.trim()}
                   onClick={() => void backup(false)}
                 >
                   <Download size={15} />Export backup
@@ -2597,7 +2898,7 @@ export function Settings({
                 <button
                   type="button"
                   className="button secondary"
-                  disabled={busy || !passphrase}
+                  disabled={busy || !passphrase.trim()}
                   onClick={() => void backup(true)}
                 >
                   <Upload size={15} />Import backup
@@ -2616,8 +2917,13 @@ export function Settings({
         action="Import backup" cancel={() => setImportPath("")}
         confirm={() => {
           const path = importPath;
+          const secret = passphrase;
           setImportPath("");
-          void run(async () => notify("Backup imported", (await api.importBackup(path, passphrase)) + " clips added"));
+          void run(async () => {
+            const added = await api.importBackup(path, secret);
+            notify("Backup imported", added + " clips added");
+            setPassphrase("");
+          });
         }} />}
     </div>
   </main>;

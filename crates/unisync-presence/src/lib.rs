@@ -92,10 +92,22 @@ pub struct PresenceSnapshot {
     pub nearby_unpaired: Vec<NearbyDevice>,
 }
 
-/// Formats `ip` and `port` when `ip` parses. Link-local and garbage strings
-/// are dropped so the UI never offers an address the engine cannot dial.
+/// Formats `ip` and `port` when `ip` parses and is dialable. Link-local, unspecified,
+/// multicast, port-0, and garbage strings are dropped so the UI never offers an address
+/// the engine cannot dial.
 pub fn format_socket(ip: &str, port: u16) -> Option<String> {
-    let ip: IpAddr = ip.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let ip: IpAddr = ip.trim().parse().ok()?;
+    if ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(v4) if v4.is_link_local() => return None,
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => return None,
+        _ => {}
+    }
     Some(SocketAddr::new(ip, port).to_string())
 }
 
@@ -115,10 +127,13 @@ pub fn assemble_presence(
         .iter()
         .map(|(id, tier)| (id.as_str(), tier.as_str()))
         .collect();
-    let discovered_map: HashMap<&str, &DiscoveredView> = discovered
-        .iter()
-        .map(|peer| (peer.device_id.as_str(), peer))
-        .collect();
+    let mut discovered_map: HashMap<&str, DiscoveredView> = HashMap::new();
+    for peer in discovered {
+        discovered_map
+            .entry(peer.device_id.as_str())
+            .and_modify(|existing| merge_discovered_view(existing, peer))
+            .or_insert_with(|| peer.clone());
+    }
     let member_ids: HashSet<&str> = members
         .iter()
         .map(|member| member.device_id.as_str())
@@ -136,7 +151,7 @@ pub fn assemble_presence(
                     .map(|tier| (*tier).to_string())
             };
             let connected_now = is_self || transport_tier.is_some();
-            let seen = discovered_map.get(member.device_id.as_str()).copied();
+            let seen = discovered_map.get(member.device_id.as_str());
             let seen_on_lan = !is_self && !connected_now && seen.is_some();
             let direct_lookup_ready = !is_self
                 && (!member.endpoints.is_empty()
@@ -194,15 +209,29 @@ pub fn assemble_presence(
     }
 }
 
-/// Discovery rows that are not this device and not already in the circle.
+/// Discovery rows that are not this device and not already in the circle (deduplicated by device_id).
 pub fn unpaired_nearby(
     self_id: &str,
     member_ids: &HashSet<&str>,
     discovered: &[DiscoveredView],
 ) -> Vec<NearbyDevice> {
-    discovered
-        .iter()
-        .filter(|peer| peer.device_id != self_id && !member_ids.contains(peer.device_id.as_str()))
+    let mut order: Vec<&str> = Vec::new();
+    let mut merged: HashMap<&str, DiscoveredView> = HashMap::new();
+    for peer in discovered {
+        if peer.device_id == self_id || member_ids.contains(peer.device_id.as_str()) {
+            continue;
+        }
+        merged
+            .entry(peer.device_id.as_str())
+            .and_modify(|existing| merge_discovered_view(existing, peer))
+            .or_insert_with(|| {
+                order.push(peer.device_id.as_str());
+                peer.clone()
+            });
+    }
+    order
+        .into_iter()
+        .filter_map(|id| merged.remove(id))
         .filter_map(|peer| {
             let addr = peer
                 .addr
@@ -210,15 +239,33 @@ pub fn unpaired_nearby(
                 .filter(|value| !value.is_empty())
                 .or_else(|| nonempty(peer.iroh_node_id.clone()))?;
             Some(NearbyDevice {
-                device_id: peer.device_id.clone(),
-                device_name: peer.device_name.clone(),
-                platform: peer.platform.clone(),
+                device_id: peer.device_id,
+                device_name: peer.device_name,
+                platform: peer.platform,
                 addr,
-                iroh_node_id: nonempty(peer.iroh_node_id.clone()),
+                iroh_node_id: nonempty(peer.iroh_node_id),
                 supports_nearby_pairing: peer.supports_nearby_pairing,
             })
         })
         .collect()
+}
+
+fn merge_discovered_view(existing: &mut DiscoveredView, incoming: &DiscoveredView) {
+    if existing.addr.as_deref().is_none_or(str::is_empty) {
+        if let Some(addr) = incoming.addr.as_ref().filter(|s| !s.is_empty()) {
+            existing.addr = Some(addr.clone());
+        }
+    }
+    if existing.iroh_node_id.as_deref().is_none_or(str::is_empty) {
+        if let Some(iroh) = incoming.iroh_node_id.as_ref().filter(|s| !s.is_empty()) {
+            existing.iroh_node_id = Some(iroh.clone());
+        }
+    }
+    existing.has_direct_endpoint |= incoming.has_direct_endpoint;
+    existing.supports_nearby_pairing |= incoming.supports_nearby_pairing;
+    if existing.device_name.is_empty() && !incoming.device_name.is_empty() {
+        existing.device_name = incoming.device_name.clone();
+    }
 }
 
 /// Splits `peer_diagnostics.last_error` into direct and iroh close reasons.
@@ -265,7 +312,7 @@ fn parse_labeled(raw: &str) -> (Option<String>, Option<String>) {
     let mut direct = Vec::new();
     let mut iroh = Vec::new();
     let mut any_label = false;
-    for part in raw.split(|ch: char| ch == ';' || ch == '\n' || ch == '|') {
+    for part in raw.split([';', '\n', '|']) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -390,11 +437,13 @@ pub fn try_acquire_data_dir(data_dir: &Path, role: &str) -> Result<DataDirGuard,
 
 impl Drop for DataDirGuard {
     fn drop(&mut self) {
-        if let Ok(file) = self.file.get_mut() {
-            let _ = file.unlock();
-        }
+        // Remove owner metadata BEFORE releasing the exclusive lock so a subsequent
+        // acquirer cannot race with our cleanup.
         if owner_file_matches(&self.owner_path, &self.role) {
             let _ = std::fs::remove_file(&self.owner_path);
+        }
+        if let Ok(file) = self.file.get_mut() {
+            let _ = file.unlock();
         }
     }
 }
@@ -685,11 +734,43 @@ mod tests {
     }
 
     #[test]
-    fn format_socket_rejects_garbage() {
+    fn format_socket_rejects_garbage_link_local_unspecified_and_port_zero() {
         assert_eq!(
             format_socket("192.168.1.2", 14129).as_deref(),
             Some("192.168.1.2:14129")
         );
+        assert_eq!(
+            format_socket("2001:db8::1", 14129).as_deref(),
+            Some("[2001:db8::1]:14129")
+        );
         assert_eq!(format_socket("not-an-ip", 1), None);
+        assert_eq!(format_socket("192.168.1.2", 0), None);
+        assert_eq!(format_socket("0.0.0.0", 14129), None);
+        assert_eq!(format_socket("::", 14129), None);
+        assert_eq!(format_socket("169.254.10.20", 14129), None);
+        assert_eq!(format_socket("fe80::1", 14129), None);
+        assert_eq!(format_socket("224.0.0.251", 14129), None);
+    }
+
+    #[test]
+    fn duplicate_discovered_views_merge_without_duplicate_nearby_rows() {
+        let members = vec![member("self", &[], None), member("paired", &[], None)];
+        let discovered = vec![
+            discovered("nearby", Some("192.168.1.20:14129"), true, None),
+            discovered("nearby", None, false, Some("node-nearby")),
+            discovered("paired", Some("192.168.1.21:14129"), true, None),
+            discovered("paired", None, false, Some("node-paired")),
+        ];
+        let snap = assemble_presence("self", &members, &[], &discovered, &HashMap::new());
+        assert_eq!(snap.nearby_unpaired.len(), 1);
+        assert_eq!(snap.nearby_unpaired[0].addr, "192.168.1.20:14129");
+        assert_eq!(
+            snap.nearby_unpaired[0].iroh_node_id.as_deref(),
+            Some("node-nearby")
+        );
+        let paired = snap.peers.iter().find(|p| p.device_id == "paired").unwrap();
+        assert!(paired.direct_lookup_ready);
+        assert!(paired.iroh_lookup_ready);
+        assert_eq!(paired.iroh_node_id.as_deref(), Some("node-paired"));
     }
 }

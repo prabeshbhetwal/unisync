@@ -1,4 +1,3 @@
-use super::live::{LIVE_OFFER_TTL_MS, LIVE_RETRY_MS};
 use super::{decode, record_ack, Storage, StorageError};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use unisync_protocol::{CircleId, DeviceId, PasteRecord};
@@ -12,16 +11,11 @@ pub(super) fn enqueue_browser_offer(
     item: Uuid,
     capture: Uuid,
     relay_key: Option<&str>,
-    has_live_peers: bool,
+    _has_live_peers: bool,
     now: i64,
 ) -> Result<(), StorageError> {
     let Some(relay_key) = relay_key else {
         return Ok(());
-    };
-    let delay = if has_live_peers {
-        LIVE_OFFER_TTL_MS + LIVE_RETRY_MS
-    } else {
-        0
     };
     tx.execute(
         "INSERT INTO browser_relay_offer VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -29,7 +23,7 @@ pub(super) fn enqueue_browser_offer(
             item.to_string(),
             capture.to_string(),
             relay_key,
-            now + delay,
+            now,
             now + BROWSER_OFFER_TTL_MS
         ],
     )?;
@@ -57,11 +51,7 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM browser_relay_offer WHERE item_id = ?1
-             AND EXISTS (SELECT 1 FROM replica_state WHERE item_id = ?1 AND digest = ?2)",
-            params![item.to_string(), digest.as_slice()],
-        )?;
+        // Preserve `browser_relay_offer` for Web Companion even after native peers ACK.
         record_ack(&tx, peer, item, digest)?;
         tx.commit()?;
         Ok(())

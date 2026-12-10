@@ -68,7 +68,7 @@ impl Storage {
         let record: PasteRecord = decode(&raw)?;
         // v0.2.0 stored no audience. Only already-paired peers that know the exact
         // random item ID and blob hash may fetch. This path never advertises metadata.
-        Ok(record.representations.iter().any(|rep| {
+        let inline_match = record.representations.iter().any(|rep| {
             rep.blob_ref.as_ref().is_some_and(|blob| {
                 &blob.blob_hash == hash
                     || blob
@@ -76,6 +76,16 @@ impl Storage {
                         .iter()
                         .any(|file| !file.is_dir && &file.blake3 == hash)
             })
-        }))
+        });
+        if inline_match {
+            return Ok(true);
+        }
+        // Also authorize child blobs belonging to a spilled multi-file manifest for this item.
+        let in_manifest_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM manifest_hashes WHERE item_id = ?1 AND blob_hash = ?2)",
+            params![item.to_string(), hash.as_slice()],
+            |r| r.get(0),
+        )?;
+        Ok(in_manifest_table)
     }
 }

@@ -8,6 +8,8 @@ description = "Optional Tier 4 zero-knowledge offline mailbox relay for UniSync 
 
 [dependencies]
 unisync-protocol.workspace = true
+blake3.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
@@ -20,6 +22,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 unisync-core = { path = "../unisync-core" }
-blake3.workspace = true
 tempfile.workspace = true
 reqwest.workspace = true

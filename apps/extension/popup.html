@@ -9,26 +9,42 @@
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
+    <div id="sr-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
     <header>
       <img src="icons/icon.svg" alt="" /><strong>UniSync</strong
       ><span id="status" class="status">Local only</span
-      ><button
-        id="appearance"
-        title="Appearance"
-        aria-label="Appearance"
-        aria-expanded="false"
-      >
-        ◐
-      </button>
+      ><div class="header-controls">
+        <button
+          id="appearance"
+          type="button"
+          title="Appearance"
+          aria-label="Appearance"
+          aria-expanded="false"
+        >
+          ◐
+        </button>
+        <button
+          id="open-options"
+          type="button"
+          title="Extension settings"
+          aria-label="Extension settings"
+        >
+          ⚙
+        </button>
+      </div>
     </header>
-    <div id="update-banner" hidden style="padding: 6px 12px; font-size: 12px; border-bottom: 1px solid var(--us-border-subtle);">
+    <div id="update-banner" hidden class="update-banner">
       <span id="update-banner-text">Update available</span>
-      <a id="update-download-link" href="#" target="_blank" rel="noreferrer" style="margin-left: 8px;">Download</a>
+      <a id="update-download-link" href="#" target="_blank" rel="noreferrer">Download</a>
     </div>
-    <section id="preferences" hidden>
+    <div id="vault-recovery" hidden class="vault-recovery" role="alert">
+      <p id="vault-recovery-text">Encrypted browser vault could not be unlocked.</p>
+      <button id="reset-vault" type="button">Reset encrypted vault</button>
+    </div>
+    <section id="preferences" hidden role="dialog" aria-label="Appearance settings">
       <div class="section-head">
         <h2>Appearance</h2>
-        <button id="close-appearance" aria-label="Close appearance">×</button>
+        <button id="close-appearance" type="button" aria-label="Close appearance">×</button>
       </div>
       <label
         >Theme
@@ -39,15 +55,15 @@
         </select></label
       >
       <h3>Accent color</h3>
-      <div id="accents"></div>
+      <div id="accents" role="group" aria-label="Accent color"></div>
     </section>
     <main>
       <div class="heading">
         <h1>Clipboard history</h1>
-        <button id="capture" class="primary">⚡ Capture clipboard</button>
+        <button id="capture" type="button" class="primary">⚡ Capture</button>
       </div>
       <p id="handoff" hidden>
-        Desktop app is syncing. Capture uses the desktop bridge when available.
+        Desktop app is syncing — extension capture hands off to UniSync Desktop.
       </p>
       <label class="search"
         ><span aria-hidden="true">⌕</span
@@ -62,14 +78,16 @@
       <nav id="filters" aria-label="Filter clipboard"></nav>
       <ul id="list" aria-label="Clipboard history"></ul>
     </main>
-    <div id="toast" aria-live="polite"></div>
-    <div id="undo-bar" hidden><span></span><button id="undo">Undo</button></div>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <div id="undo-bar" hidden>
+      <span></span>
+      <button id="undo" type="button">Undo</button>
+    </div>
     <footer>
-      <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span
+      <span><kbd>↑</kbd><kbd>↓</kbd> Move</span
       ><span><kbd>↵</kbd> Copy</span><span><kbd>P</kbd> Pin</span
       ><button id="check-updates" type="button" title="Check Sparkle Appcast for extension updates">Updates</button
-      ><label for="import-file" tabindex="0" role="button" id="choose-file"
-        >Add file</label
+      ><button id="choose-file" type="button">Add file</button
       ><input id="import-file" type="file" multiple hidden />
     </footer>
     <script type="module" src="popup.js"></script>

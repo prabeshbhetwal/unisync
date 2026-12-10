@@ -1,18 +1,76 @@
 //! Linux desktop native integration helpers:
-//! - Native Open / Reveal (`org.freedesktop.FileManager1.ShowItems` + `xdg-open` error reporting)
-//! - Auto-paste keystroke simulation (`xdotool` on X11, `wtype` on Wayland)
-//! - Local Tesseract OCR (`OMP_THREAD_LIMIT=1` for low-latency recognition)
-//! - XDG `.desktop` autostart management
+//! - Native Open / Reveal (`org.freedesktop.FileManager1.ShowItems` + `xdg-open` error reporting
+//!   with detached stderr-draining reaper so launched GUI apps never die from `SIGPIPE` or become zombies)
+//! - Auto-paste keystroke simulation (`xdotool` on X11, `wtype` on Wayland) with bounded timeouts
+//! - Local Tesseract OCR (`OMP_THREAD_LIMIT=1`) with bounded timeout
+//! - XDG `.desktop` autostart management with proper Exec escaping
 
 use crate::media::format_single_file_uri;
+use crate::state::{escape_xdg_desktop_exec, resolve_xdg_autostart_dir};
 use crate::{detect_display_backend, DisplayBackend, LinuxPlatformError};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const XDG_OPEN_GRACE: Duration = Duration::from_millis(450);
+const PASTE_SIM_TIMEOUT: Duration = Duration::from_secs(5);
+const TESSERACT_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn wait_child_with_timeout(
+    mut child: Child,
+    timeout: Duration,
+    tool_name: &str,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), LinuxPlatformError> {
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(LinuxPlatformError::ActionFailed(format!(
+                        "{tool_name} timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
 
 fn launch_xdg_open(target: &OsStr) -> Result<(), LinuxPlatformError> {
     let mut child = Command::new("xdg-open")
@@ -31,17 +89,44 @@ fn launch_xdg_open(target: &OsStr) -> Result<(), LinuxPlatformError> {
             }
         })?;
 
+    // Drain stderr continuously in a helper thread and keep the read-end open until EOF even
+    // after XDG_OPEN_GRACE, so GUI apps inheriting stderr never receive SIGPIPE and exit cleanly.
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        let capture = stderr_buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut buf) = capture.lock() {
+                            if buf.len() < 8192 {
+                                let room = 8192 - buf.len();
+                                buf.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     let deadline = Instant::now() + XDG_OPEN_GRACE;
     loop {
         match child.try_wait()? {
             Some(status) => {
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
                 if status.success() {
                     return Ok(());
                 }
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
+                let raw = stderr_buf
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&raw);
                 let detail = stderr.trim();
                 return Err(LinuxPlatformError::ActionFailed(if detail.is_empty() {
                     format!("Linux couldn’t open this item (xdg-open exited with {status})")
@@ -51,7 +136,16 @@ fn launch_xdg_open(target: &OsStr) -> Result<(), LinuxPlatformError> {
             }
             None => {
                 if Instant::now() >= deadline {
-                    // Handler launched and remained running interactively; detach cleanly.
+                    // Handler launched and remained running interactively: reap in background so
+                    // we never leak `<defunct>` zombies or drop stderr causing SIGPIPE.
+                    let _ = std::thread::Builder::new()
+                        .name("unisync-xdg-reaper".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                            if let Some(h) = stderr_reader {
+                                let _ = h.join();
+                            }
+                        });
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -115,13 +209,16 @@ pub fn open_url_in_os(url: &str) -> Result<(), LinuxPlatformError> {
     launch_xdg_open(OsStr::new(url))
 }
 
-/// Simulates `Ctrl+V` on Linux (`xdotool` on X11, `wtype` on Wayland).
+/// Simulates `Ctrl+V` on Linux (`xdotool` on X11, `wtype` on Wayland) with bounded timeouts.
 pub fn simulate_paste_ctrl_v() -> Result<(), LinuxPlatformError> {
     match detect_display_backend() {
         DisplayBackend::X11 => {
-            let output = Command::new("xdotool")
+            let child = Command::new("xdotool")
                 .args(["key", "--clearmodifiers", "ctrl+v"])
-                .output()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .map_err(|e| {
                     if e.kind() == ErrorKind::NotFound {
                         LinuxPlatformError::ActionFailed(
@@ -131,36 +228,47 @@ pub fn simulate_paste_ctrl_v() -> Result<(), LinuxPlatformError> {
                         LinuxPlatformError::Io(e)
                     }
                 })?;
-            if output.status.success() {
+            let (status, _stdout, stderr) =
+                wait_child_with_timeout(child, PASTE_SIM_TIMEOUT, "xdotool")?;
+            if status.success() {
                 Ok(())
             } else {
-                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let err = String::from_utf8_lossy(&stderr).trim().to_string();
                 Err(LinuxPlatformError::ActionFailed(if err.is_empty() {
-                    format!("xdotool paste failed ({})", output.status)
+                    format!("xdotool paste failed ({status})")
                 } else {
                     err
                 }))
             }
         }
         DisplayBackend::Wayland => {
-            let output = Command::new("wtype")
-                .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
-                .output()
+            // Explicitly release shift/alt/logo before injecting ctrl+v so global hotkeys
+            // never accidentally trigger Ctrl+Shift+V inside the target Wayland app.
+            let child = Command::new("wtype")
+                .args([
+                    "-m", "shift", "-m", "alt", "-m", "logo", "-M", "ctrl", "-k", "v", "-m", "ctrl",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .map_err(|e| {
                     if e.kind() == ErrorKind::NotFound {
                         LinuxPlatformError::ActionFailed(
-                            "Automatic paste on Wayland requires wtype (or press Ctrl+V).".into(),
+                            "Automatic paste on Wayland requires wtype on wlroots compositors (or press Ctrl+V).".into(),
                         )
                     } else {
                         LinuxPlatformError::Io(e)
                     }
                 })?;
-            if output.status.success() {
+            let (status, _stdout, stderr) =
+                wait_child_with_timeout(child, PASTE_SIM_TIMEOUT, "wtype")?;
+            if status.success() {
                 Ok(())
             } else {
-                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let err = String::from_utf8_lossy(&stderr).trim().to_string();
                 Err(LinuxPlatformError::ActionFailed(if err.is_empty() {
-                    format!("wtype paste failed ({})", output.status)
+                    format!("wtype paste failed ({status}) — press Ctrl+V manually on GNOME/KDE Wayland")
                 } else {
                     err
                 }))
@@ -172,7 +280,7 @@ pub fn simulate_paste_ctrl_v() -> Result<(), LinuxPlatformError> {
 /// Extracts text from raw image bytes using local Tesseract OCR.
 ///
 /// Sets `OMP_THREAD_LIMIT=1` to avoid OpenMP thread-pool contention on multi-core Linux CPUs,
-/// preserves diagnostic stderr messages, and tolerates `BrokenPipe` when Tesseract exits early.
+/// enforces a 20s timeout, preserves diagnostic stderr messages, and tolerates `BrokenPipe`.
 pub fn recognize_text_from_image_bytes(bytes: &[u8]) -> Result<String, LinuxPlatformError> {
     if bytes.is_empty() {
         return Err(LinuxPlatformError::ActionFailed(
@@ -203,16 +311,17 @@ pub fn recognize_text_from_image_bytes(bytes: &[u8]) -> Result<String, LinuxPlat
         None
     };
 
-    let output = child.wait_with_output()?;
+    let (status, stdout, stderr) =
+        wait_child_with_timeout(child, TESSERACT_TIMEOUT, "tesseract")?;
     if let Some(handle) = write_handle {
         if let Ok(Err(err)) = handle.join() {
-            if err.kind() != ErrorKind::BrokenPipe && output.status.success() {
+            if err.kind() != ErrorKind::BrokenPipe && status.success() {
                 return Err(LinuxPlatformError::Io(err));
             }
         }
     }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(LinuxPlatformError::ActionFailed(if stderr.is_empty() {
             "Tesseract could not read this image".into()
         } else {
@@ -220,30 +329,20 @@ pub fn recognize_text_from_image_bytes(bytes: &[u8]) -> Result<String, LinuxPlat
         }));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 /// Enables or disables XDG login autostart (`~/.config/autostart/unisync.desktop`).
 pub fn set_autostart(enabled: bool, exec_path: &str) -> Result<PathBuf, LinuxPlatformError> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            PathBuf::from(home).join(".config")
-        });
-    let dir = base.join("autostart");
+    let dir = resolve_xdg_autostart_dir(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(|msg| LinuxPlatformError::ActionFailed(msg.into()))?;
     let desktop_file = dir.join("unisync.desktop");
     if enabled {
         std::fs::create_dir_all(&dir)?;
-        let exec_trimmed = exec_path.trim();
-        let exec_cmd = if exec_trimmed.ends_with("--minimized") {
-            exec_trimmed.to_string()
-        } else if exec_trimmed.contains(' ') && !exec_trimmed.starts_with('"') {
-            format!("\"{exec_trimmed}\" --minimized")
-        } else {
-            format!("{exec_trimmed} --minimized")
-        };
+        let exec_cmd = escape_xdg_desktop_exec(exec_path);
         let content = format!(
             "[Desktop Entry]\nType=Application\nName=UniSync\nComment=Free E2EE Universal Clipboard\nExec={exec_cmd}\nX-GNOME-Autostart-enabled=true\n"
         );

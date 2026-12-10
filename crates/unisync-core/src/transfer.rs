@@ -20,14 +20,14 @@ use crate::storage::{transfers::TransferJournal, StorageError};
 use crate::iroh_transport::{read_iroh_message, write_iroh_message};
 use crate::network::{read_wire_message, write_wire_message, NetworkError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use unisync_protocol::{
     validate_relative_path, DeviceId, TransferFileEntry, TransferResumeOffset, WireMessage,
     STREAM_CHUNK_SIZE,
@@ -238,6 +238,7 @@ struct InstallReceipt {
 pub(crate) struct TransferEntryState {
     record: TransferRecord,
     pub cancel_flag: Arc<AtomicBool>,
+    pub cancel_notify: Arc<Notify>,
     pub started_at: Instant,
     pub receive_lock: Arc<tokio::sync::Mutex<()>>,
     pub response_tx: Option<oneshot::Sender<OfferDecision>>,
@@ -264,6 +265,7 @@ impl TransferEntryState {
                 record.snapshot.status,
                 TransferStatus::Cancelled | TransferStatus::Declined
             ))),
+            cancel_notify: Arc::new(Notify::new()),
             record,
             started_at: Instant::now(),
             receive_lock: Default::default(),
@@ -273,6 +275,14 @@ impl TransferEntryState {
         }
     }
 }
+
+pub(crate) type CancelHandle = (Arc<AtomicBool>, Arc<Notify>);
+pub(crate) type RecoveredTransferWorker = (
+    TransferSnapshot,
+    Arc<AtomicBool>,
+    Arc<Notify>,
+    oneshot::Receiver<OfferDecision>,
+);
 
 /// Thread-safe registry of active, pending, and recent direct file transfers.
 pub struct FileTransferStore {
@@ -319,7 +329,7 @@ impl FileTransferStore {
             .filter(|e| self.authorized(e))
             .map(|e| e.snapshot.clone())
             .collect();
-        list.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        list.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         list
     }
 
@@ -355,20 +365,11 @@ impl FileTransferStore {
     fn insert(
         &self,
         snapshot: TransferSnapshot,
-        local_sources: HashMap<u32, PathBuf>,
+        mut local_sources: HashMap<u32, PathBuf>,
         response_tx: Option<oneshot::Sender<OfferDecision>>,
-    ) -> Result<Option<Arc<AtomicBool>>, StorageError> {
-        let mut map = self.transfers.write().expect("transfers");
-        let std::collections::hash_map::Entry::Vacant(slot) = map.entry(snapshot.transfer_id)
-        else {
-            return Ok(None);
-        };
-        let scope = self
-            .journal
-            .as_ref()
-            .and_then(|j| j.scope(snapshot.peer_device_id));
+    ) -> Result<Option<CancelHandle>, StorageError> {
+        // Resolve filesystem canonical paths & source stamps OUTSIDE the write lock.
         let mut source_stamps = HashMap::new();
-        let mut local_sources = local_sources;
         for (index, path) in &mut local_sources {
             *path = path
                 .canonicalize()
@@ -379,6 +380,16 @@ impl FileTransferStore {
                 .map_err(|e| StorageError::Corrupt(format!("transfer source: {e}")))?;
             source_stamps.insert(*index, stamp);
         }
+        let scope = self
+            .journal
+            .as_ref()
+            .and_then(|j| j.scope(snapshot.peer_device_id));
+
+        let mut map = self.transfers.write().expect("transfers");
+        let std::collections::hash_map::Entry::Vacant(slot) = map.entry(snapshot.transfer_id)
+        else {
+            return Ok(None);
+        };
         let record = TransferRecord {
             scope,
             snapshot,
@@ -393,7 +404,11 @@ impl FileTransferStore {
         self.save(&record)?;
         let mut state = TransferEntryState::from_record(record);
         state.response_tx = response_tx;
-        Ok(Some(slot.insert(state).cancel_flag.clone()))
+        let inserted = slot.insert(state);
+        Ok(Some((
+            inserted.cancel_flag.clone(),
+            inserted.cancel_notify.clone(),
+        )))
     }
 
     pub(crate) fn insert_outgoing(
@@ -401,7 +416,7 @@ impl FileTransferStore {
         snapshot: TransferSnapshot,
         sources: HashMap<u32, PathBuf>,
         tx: oneshot::Sender<OfferDecision>,
-    ) -> Result<Arc<AtomicBool>, StorageError> {
+    ) -> Result<(Arc<AtomicBool>, Arc<Notify>), StorageError> {
         self.insert(snapshot, sources, Some(tx))?
             .ok_or_else(|| StorageError::Corrupt("duplicate transfer ID".into()))
     }
@@ -449,6 +464,14 @@ impl FileTransferStore {
             .map(|e| e.cancel_flag.clone())
     }
 
+    pub(crate) fn cancel_notify(&self, id: Uuid) -> Option<Arc<Notify>> {
+        self.transfers
+            .read()
+            .expect("transfers lock")
+            .get(&id)
+            .map(|e| e.cancel_notify.clone())
+    }
+
     pub(crate) fn mark_cancelled(
         &self,
         id: Uuid,
@@ -474,6 +497,7 @@ impl FileTransferStore {
         entry.record = next;
         entry.restart_worker = false;
         entry.cancel_flag.store(true, Ordering::Release);
+        entry.cancel_notify.notify_waiters();
         entry.record.discard_parts();
         if let Some(tx) = entry.response_tx.take() {
             let _ = tx.send(OfferDecision {
@@ -521,6 +545,42 @@ impl FileTransferStore {
     }
 }
 
+/// Disambiguates colliding top-level filenames or folder names case-insensitively
+/// (e.g., `/a/report.pdf` and `/b/report.pdf` become `report.pdf` and `report (2).pdf`).
+pub(crate) fn disambiguate_root_name(
+    base: &str,
+    is_dir: bool,
+    used_lower: &mut HashSet<String>,
+) -> String {
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base.to_string();
+    }
+    let (stem, ext) = if is_dir {
+        (base.to_string(), None)
+    } else {
+        let p = Path::new(base);
+        let s = p
+            .file_stem()
+            .map(|v| v.to_string_lossy().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| base.to_string());
+        let e = p.extension().map(|v| v.to_string_lossy().to_string());
+        (s, e)
+    };
+    for n in 2u32..10_000 {
+        let candidate = match &ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    let fallback = format!("{stem}-{}", Uuid::now_v7());
+    used_lower.insert(fallback.to_ascii_lowercase());
+    fallback
+}
+
 /// Recursively collects files and folders into validated [`TransferFileEntry`] items
 /// WITHOUT reading/hashing file bytes (so even a 100 GB file starts transferring in < 1 ms!).
 pub fn collect_transfer_entries(
@@ -528,6 +588,7 @@ pub fn collect_transfer_entries(
 ) -> std::io::Result<(Vec<TransferFileEntry>, HashMap<u32, PathBuf>, u64)> {
     let mut entries = Vec::new();
     let mut source_map = HashMap::new();
+    let mut used_roots = HashSet::new();
     let mut total_bytes = 0u64;
     let mut next_index = 0u32;
 
@@ -535,7 +596,7 @@ pub fn collect_transfer_entries(
         if !root_path.exists() {
             continue;
         }
-        let root_name = root_path
+        let raw_root_name = root_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .filter(|s| !s.is_empty() && s != "." && s != "..")
@@ -544,9 +605,10 @@ pub fn collect_transfer_entries(
         if root_path.is_file() {
             let meta = std::fs::metadata(root_path)?;
             let size = meta.len();
-            if validate_relative_path(&root_name).is_err() {
+            if validate_relative_path(&raw_root_name).is_err() {
                 continue;
             }
+            let root_name = disambiguate_root_name(&raw_root_name, false, &mut used_roots);
             let idx = next_index;
             next_index += 1;
             entries.push(TransferFileEntry {
@@ -560,6 +622,10 @@ pub fn collect_transfer_entries(
             source_map.insert(idx, root_path.clone());
             total_bytes = total_bytes.saturating_add(size);
         } else if root_path.is_dir() {
+            if validate_relative_path(&raw_root_name).is_err() {
+                continue;
+            }
+            let root_name = disambiguate_root_name(&raw_root_name, true, &mut used_roots);
             walk_directory_recursive(
                 root_path,
                 &root_name,
@@ -676,8 +742,38 @@ pub fn resolve_collision_safe_path(save_dir: &Path, relative_path: &str) -> Resu
     Ok(parent.join(format!("{stem}-{}", Uuid::now_v7())))
 }
 
+pub(crate) struct StreamOpenParams<'a> {
+    pub transfer_id: Uuid,
+    pub file_index: u32,
+    pub local_path: &'a Path,
+    pub start_offset: u64,
+    pub resume_ready: bool,
+    pub cancel_flag: &'a AtomicBool,
+    pub cancel_notify: Option<&'a Notify>,
+}
+
+async fn wait_cancelled(cancel_flag: &AtomicBool, cancel_notify: Option<&Notify>) {
+    if cancel_flag.load(Ordering::Acquire) {
+        return;
+    }
+    match cancel_notify {
+        Some(notify) => loop {
+            let notified = notify.notified();
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Streams a single local file of ANY size over a dedicated QUIC/iroh bidirectional stream
 /// in 256 KiB chunks with on-the-fly BLAKE3 hashing, live progress callback, and instant cancel.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_send_file<F>(
     send: &mut PeerSendStream,
     recv: &mut PeerRecvStream,
@@ -697,13 +793,16 @@ where
     stream_open_file(
         send,
         recv,
-        transfer_id,
-        file_index,
-        local_path,
         file,
-        start_offset,
-        false,
-        cancel_flag,
+        StreamOpenParams {
+            transfer_id,
+            file_index,
+            local_path,
+            start_offset,
+            resume_ready: false,
+            cancel_flag,
+            cancel_notify: None,
+        },
         &mut on_chunk_sent,
     )
     .await
@@ -712,15 +811,20 @@ where
 pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     send: &mut PeerSendStream,
     recv: &mut PeerRecvStream,
-    transfer_id: Uuid,
-    file_index: u32,
-    local_path: &Path,
     mut file: File,
-    start_offset: u64,
-    resume_ready: bool,
-    cancel_flag: &AtomicBool,
+    params: StreamOpenParams<'_>,
     mut on_chunk_sent: F,
 ) -> Result<(), String> {
+    let StreamOpenParams {
+        transfer_id,
+        file_index,
+        local_path,
+        start_offset,
+        resume_ready,
+        cancel_flag,
+        cancel_notify,
+    } = params;
+
     let total_size = file
         .metadata()
         .await
@@ -736,37 +840,52 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     hash_prefix(&mut file, offset, &mut hasher, &mut buf, cancel_flag, None).await?;
 
     let wait_for_resume_ready = resume_ready && offset > 0;
-    send.write_wire(&WireMessage::FileTransferStreamOpen {
+    let open_msg = WireMessage::FileTransferStreamOpen {
         transfer_id,
         file_index,
         start_offset: offset,
         expected_remaining_bytes: remaining,
         wait_for_resume_ready,
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    };
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+        res = send.write_wire(&open_msg) => res.map_err(|e| e.to_string())?,
+    }
 
     if wait_for_resume_ready {
         let mut previous = 0;
         loop {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Acquire) {
                 return Err("transfer cancelled".into());
             }
-            match recv.read_wire().await.map_err(|e| e.to_string())? {
+            let reply = tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+                res = recv.read_wire() => res.map_err(|e| e.to_string())?,
+            };
+            match reply {
                 Some(WireMessage::FileTransferResumeReady {
                     transfer_id: id,
                     file_index: index,
                     verified_bytes,
                     ready,
-                }) if id == transfer_id && index == file_index
-                    && verified_bytes > previous && verified_bytes <= offset
+                }) if id == transfer_id
+                    && index == file_index
+                    && verified_bytes > previous
+                    && verified_bytes <= offset
                     && ready == (verified_bytes == offset) =>
                 {
-                    if ready { break; }
+                    if ready {
+                        break;
+                    }
                     previous = verified_bytes;
                 }
-                Some(WireMessage::FileTransferAck { ok: false, error, .. }) => {
-                    return Err(error.unwrap_or_else(|| "receiver rejected the resume prefix".into()));
+                Some(WireMessage::FileTransferAck {
+                    ok: false, error, ..
+                }) => {
+                    return Err(error
+                        .unwrap_or_else(|| "receiver rejected the resume prefix".into()));
                 }
                 _ => return Err("invalid file resume progress".into()),
             }
@@ -775,7 +894,7 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
     let mut sent_for_file = offset;
 
     loop {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Acquire) {
             return Err("transfer cancelled".into());
         }
         let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
@@ -784,30 +903,43 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
         }
         hasher.update(&buf[..n]);
         let len_be = (n as u32).to_be_bytes();
-        send.write_all(&len_be).await.map_err(|e| e.to_string())?;
-        send.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+            res = async {
+                send.write_all(&len_be).await?;
+                send.write_all(&buf[..n]).await
+            } => res.map_err(|e| e.to_string())?,
+        }
         sent_for_file += n as u64;
         on_chunk_sent(sent_for_file);
     }
 
     // Stream end sentinel (`0u32`) + trailing BLAKE3 digest frame
-    send.write_all(&0u32.to_be_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-
     let blake3_hash = *hasher.finalize().as_bytes();
-    send.write_wire(&WireMessage::FileTransferFileComplete {
+    let complete_msg = WireMessage::FileTransferFileComplete {
         transfer_id,
         file_index,
         blake3_hash,
         full_file_hash: true,
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    };
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+        res = async {
+            send.write_all(&0u32.to_be_bytes()).await?;
+            send.write_wire(&complete_msg).await
+        } => res.map_err(|e| e.to_string())?,
+    }
     send.finish().await;
 
     // Wait for receiver's verified BLAKE3 ACK on the same bidirectional stream
-    match recv.read_wire().await.map_err(|e| e.to_string())? {
+    let ack = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+        res = recv.read_wire() => res.map_err(|e| e.to_string())?,
+    };
+    match ack {
         Some(WireMessage::FileTransferAck {
             transfer_id: id,
             file_index: Some(index),
@@ -871,9 +1003,29 @@ async fn hash_prefix(
     Ok(())
 }
 
+pub(crate) struct ReceivePartParams<'a> {
+    pub transfer_id: Uuid,
+    pub file_index: u32,
+    pub relative_path: &'a str,
+    pub part_path: &'a Path,
+    pub start_offset: u64,
+    pub expected_remaining_bytes: u64,
+    pub unix_mode: Option<u32>,
+    pub cancel_flag: &'a AtomicBool,
+    pub cancel_notify: Option<&'a Notify>,
+    pub wait_for_resume_ready: bool,
+}
+
+/// Strips execute, setuid/setgid/sticky, and group/world write bits from received file permissions.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn sanitize_received_unix_mode(mode: u32) -> u32 {
+    (mode & 0o644) | 0o600
+}
+
 /// Receives a single file of ANY size from a dedicated QUIC/iroh bidirectional stream directly
 /// to disk in constant RAM, verifies its streaming BLAKE3-256 digest, atomically commits it to
 /// its collision-safe final path, and sends `FileTransferAck`.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_recv_file<F>(
     send: &mut PeerSendStream,
     recv: &mut PeerRecvStream,
@@ -905,18 +1057,22 @@ where
     if let Err(error) = receive_file_part(
         send,
         recv,
-        transfer_id,
-        file_index,
-        relative_path,
-        &part_path,
-        start_offset,
-        expected_remaining_bytes,
-        unix_mode,
-        cancel_flag,
-        false,
+        ReceivePartParams {
+            transfer_id,
+            file_index,
+            relative_path,
+            part_path: &part_path,
+            start_offset,
+            expected_remaining_bytes,
+            unix_mode,
+            cancel_flag,
+            cancel_notify: None,
+            wait_for_resume_ready: false,
+        },
         &mut on_chunk_recv,
     )
-    .await {
+    .await
+    {
         if cancel_flag.load(Ordering::Acquire) {
             let _ = fs::remove_file(&part_path).await;
         }
@@ -941,20 +1097,42 @@ pub(crate) async fn ack_file(send: &mut PeerSendStream, transfer_id: Uuid, file_
     send.finish().await;
 }
 
+pub(crate) async fn nack_file(
+    send: &mut PeerSendStream,
+    transfer_id: Uuid,
+    file_index: u32,
+    error: String,
+) {
+    let _ = send
+        .write_wire(&WireMessage::FileTransferAck {
+            transfer_id,
+            file_index: Some(file_index),
+            ok: false,
+            error: Some(error),
+        })
+        .await;
+    send.finish().await;
+}
+
 pub(crate) async fn receive_file_part<F: FnMut(u64)>(
     send: &mut PeerSendStream,
     recv: &mut PeerRecvStream,
-    transfer_id: Uuid,
-    file_index: u32,
-    relative_path: &str,
-    part_path: &Path,
-    start_offset: u64,
-    expected_remaining_bytes: u64,
-    unix_mode: Option<u32>,
-    cancel_flag: &AtomicBool,
-    wait_for_resume_ready: bool,
+    params: ReceivePartParams<'_>,
     mut on_chunk_recv: F,
 ) -> Result<[u8; 32], String> {
+    let ReceivePartParams {
+        transfer_id,
+        file_index,
+        relative_path,
+        part_path,
+        start_offset,
+        expected_remaining_bytes,
+        unix_mode,
+        cancel_flag,
+        cancel_notify,
+        wait_for_resume_ready,
+    } = params;
+
     if cancel_flag.load(Ordering::Acquire) {
         return Err("transfer cancelled".into());
     }
@@ -969,13 +1147,17 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&part_path)
+            .open(part_path)
             .await
             .map_err(|e| e.to_string())?;
         if file.metadata().await.map_err(|e| e.to_string())?.len() != start_offset {
             return Err("resume prefix length changed".into());
         }
-        let progress = wait_for_resume_ready.then_some(ResumeProgress { send, transfer_id, file_index });
+        let progress = wait_for_resume_ready.then_some(ResumeProgress {
+            send,
+            transfer_id,
+            file_index,
+        });
         hash_prefix(&mut file, start_offset, &mut hasher, &mut buf, cancel_flag, progress).await?;
         file
     } else {
@@ -989,26 +1171,36 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
 
     let recv_res: Result<[u8; 32], String> = async {
         loop {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Acquire) {
                 return Err("transfer cancelled".into());
             }
             let mut len_buf = [0u8; 4];
-            recv.read_exact(&mut len_buf)
-                .await
-                .map_err(|e| format!("stream read header failed: {e}"))?;
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+                res = recv.read_exact(&mut len_buf) => {
+                    res.map_err(|e| format!("stream read header failed: {e}"))?;
+                }
+            }
             let chunk_len = u32::from_be_bytes(len_buf) as usize;
             if chunk_len == 0 {
                 break;
             }
-            if chunk_len > STREAM_CHUNK_SIZE || chunk_len as u64 > expected_remaining_bytes - received_in_stream {
+            if chunk_len > STREAM_CHUNK_SIZE
+                || chunk_len as u64 > expected_remaining_bytes - received_in_stream
+            {
                 return Err(format!("chunk too large: {chunk_len}"));
             }
             if buf.len() < chunk_len {
                 buf.resize(chunk_len, 0);
             }
-            recv.read_exact(&mut buf[..chunk_len])
-                .await
-                .map_err(|e| format!("stream read payload failed: {e}"))?;
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+                res = recv.read_exact(&mut buf[..chunk_len]) => {
+                    res.map_err(|e| format!("stream read payload failed: {e}"))?;
+                }
+            }
             hasher.update(&buf[..chunk_len]);
             file.write_all(&buf[..chunk_len])
                 .await
@@ -1026,7 +1218,12 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
             ));
         }
 
-        match recv.read_wire().await.map_err(|e| e.to_string())? {
+        let trailing = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
+            res = recv.read_wire() => res.map_err(|e| e.to_string())?,
+        };
+        match trailing {
             Some(WireMessage::FileTransferFileComplete {
                 transfer_id: tid,
                 file_index: fidx,
@@ -1043,43 +1240,28 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
     let expected_hash = match recv_res {
         Ok(h) => h,
         Err(err) => {
-            let _ = send
-                .write_wire(&WireMessage::FileTransferAck {
-                    transfer_id,
-                    file_index: Some(file_index),
-                    ok: false,
-                    error: Some(err.clone()),
-                })
-                .await;
-            send.finish().await;
+            nack_file(send, transfer_id, file_index, err.clone()).await;
             return Err(err);
         }
     };
 
     let actual_hash = *hasher.finalize().as_bytes();
     if actual_hash != expected_hash {
-        let _ = fs::remove_file(&part_path).await;
+        let _ = fs::remove_file(part_path).await;
         let err = format!(
             "BLAKE3 integrity verification failed for {relative_path} (expected {}, got {})",
             hex::encode(expected_hash),
             hex::encode(actual_hash)
         );
-        let _ = send
-            .write_wire(&WireMessage::FileTransferAck {
-                transfer_id,
-                file_index: Some(file_index),
-                ok: false,
-                error: Some(err.clone()),
-            })
-            .await;
-        send.finish().await;
+        nack_file(send, transfer_id, file_index, err.clone()).await;
         return Err(err);
     }
 
     #[cfg(unix)]
     if let Some(mode) = unix_mode {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(mode));
+        let safe_mode = sanitize_received_unix_mode(mode);
+        let _ = std::fs::set_permissions(part_path, std::fs::Permissions::from_mode(safe_mode));
     }
     #[cfg(not(unix))]
     let _ = unix_mode;
@@ -1097,7 +1279,7 @@ pub fn compute_speed_and_eta(
     let bytes_per_sec = transferred.saturating_mul(1000) / elapsed_ms;
     let remaining = total.saturating_sub(transferred);
     let eta = if bytes_per_sec > 0 && remaining > 0 {
-        Some((remaining + bytes_per_sec - 1) / bytes_per_sec)
+        Some(remaining.div_ceil(bytes_per_sec))
     } else if remaining == 0 {
         Some(0)
     } else {
@@ -1141,4 +1323,153 @@ fn file_unix_mode(meta: &std::fs::Metadata) -> Option<u32> {
 #[cfg(not(unix))]
 fn file_unix_mode(_meta: &std::fs::Metadata) -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sanitize_unix_mode_strips_exec_special_and_write_bits() {
+        assert_eq!(sanitize_received_unix_mode(0o4777), 0o644);
+        assert_eq!(sanitize_received_unix_mode(0o2755), 0o644);
+        assert_eq!(sanitize_received_unix_mode(0o1777), 0o644);
+        assert_eq!(sanitize_received_unix_mode(0o755), 0o644);
+        assert_eq!(sanitize_received_unix_mode(0o600), 0o600);
+        assert_eq!(sanitize_received_unix_mode(0o000), 0o600);
+        assert_eq!(sanitize_received_unix_mode(0o640), 0o640);
+    }
+
+    #[test]
+    fn collect_entries_disambiguates_colliding_root_basenames() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(a.join("shared")).unwrap();
+        std::fs::create_dir_all(b.join("shared")).unwrap();
+        let file_a = a.join("doc.txt");
+        let file_b = b.join("doc.txt");
+        std::fs::write(&file_a, b"first").unwrap();
+        std::fs::write(&file_b, b"second").unwrap();
+        std::fs::write(a.join("shared/inner.txt"), b"inner-a").unwrap();
+        std::fs::write(b.join("shared/inner.txt"), b"inner-b").unwrap();
+
+        let (entries, sources, total_bytes) = collect_transfer_entries(&[
+            file_a,
+            file_b,
+            a.join("shared"),
+            b.join("shared"),
+        ])
+        .unwrap();
+
+        let file_rels: Vec<&str> = entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.relative_path.as_str())
+            .collect();
+        assert_eq!(file_rels.len(), 4);
+        assert_eq!(sources.len(), 4);
+        assert_eq!(total_bytes, (b"first".len() + b"second".len() + b"inner-a".len() + b"inner-b".len()) as u64);
+        let unique: HashSet<&str> = file_rels.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "duplicate relative paths: {file_rels:?}");
+        assert!(unique.contains("doc.txt"));
+        assert!(unique.contains("doc (2).txt"));
+        assert!(unique.contains("shared/inner.txt"));
+        assert!(unique.contains("shared (2)/inner.txt"));
+    }
+
+    #[test]
+    fn mark_cancelled_discards_temp_part_files_and_prepare_retry_rearms_failed_outgoing() {
+        let dir = tempdir().unwrap();
+        let save_dir = dir.path().canonicalize().unwrap();
+        let store = FileTransferStore::new(save_dir.clone(), true);
+
+        // Incoming transfer cancellation discards .unisync-part temp files.
+        let in_id = Uuid::new_v4();
+        let peer_id = DeviceId::from_ed25519_pub(&[7u8; 32]);
+        let in_snap = TransferSnapshot {
+            transfer_id: in_id,
+            direction: TransferDirection::Incoming,
+            peer_device_id: peer_id,
+            peer_device_name: "Peer".into(),
+            entries: vec![TransferFileEntry {
+                file_index: 0,
+                relative_path: "secret.bin".into(),
+                size_bytes: 1024,
+                is_dir: false,
+                mime_type: None,
+                unix_mode: None,
+            }],
+            total_files: 1,
+            completed_files: 0,
+            total_bytes: 1024,
+            transferred_bytes: 0,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            current_file: None,
+            status: TransferStatus::Offered,
+            note: None,
+            save_dir: None,
+            saved_paths: Vec::new(),
+            error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        assert!(store.insert_incoming(in_snap).unwrap());
+        store
+            .decide_incoming(in_id, Some(save_dir.clone()), None)
+            .unwrap();
+        let part_path = {
+            let map = store.transfers.read().unwrap();
+            let entry = map.get(&in_id).unwrap();
+            let key = entry.partial_key.unwrap();
+            save_dir.join(format!(".unisync-part-{key}-0.tmp"))
+        };
+        std::fs::write(&part_path, b"partial-data").unwrap();
+        assert!(part_path.exists());
+        store.mark_cancelled(in_id, Some("revoked".into()));
+        assert!(!part_path.exists(), "part file must be deleted on cancel");
+
+        // Failed outgoing transfer can be re-armed via prepare_retry.
+        let src_file = save_dir.join("outbound.txt");
+        std::fs::write(&src_file, b"hello").unwrap();
+        let out_id = Uuid::new_v4();
+        let out_snap = TransferSnapshot {
+            transfer_id: out_id,
+            direction: TransferDirection::Outgoing,
+            peer_device_id: peer_id,
+            peer_device_name: "Peer".into(),
+            entries: vec![TransferFileEntry {
+                file_index: 0,
+                relative_path: "outbound.txt".into(),
+                size_bytes: 5,
+                is_dir: false,
+                mime_type: None,
+                unix_mode: None,
+            }],
+            total_files: 1,
+            completed_files: 0,
+            total_bytes: 5,
+            transferred_bytes: 0,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            current_file: None,
+            status: TransferStatus::Failed,
+            note: None,
+            save_dir: None,
+            saved_paths: Vec::new(),
+            error: Some("network drop".into()),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let (tx, _rx) = oneshot::channel();
+        let mut sources = HashMap::new();
+        sources.insert(0, src_file);
+        store.insert_outgoing(out_snap, sources, tx).unwrap();
+        let (retried, cancel_flag, _notify, _rx2) = store.prepare_retry(out_id).unwrap();
+        assert_eq!(retried.status, TransferStatus::Offered);
+        assert!(retried.error.is_none());
+        assert!(!cancel_flag.load(Ordering::Acquire));
+    }
 }
