@@ -30,8 +30,10 @@ use unisync_core::{
     check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key,
     ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, CryptoError, EngineConfig,
     EngineEvent, PlatformSecretVault, SearchFilter, SecretVault, StoredSecrets, TransferSnapshot,
-    UniSyncEngine, UpdateTarget, DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
+    UniSyncEngine, UpdateTarget, DEFAULT_SPARKLE_FEED_URL,
 };
+#[cfg(not(test))]
+use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
@@ -604,12 +606,20 @@ fn forward_events(
     });
 }
 
+/// Worker stack size for `low_memory` (iOS Share Extension) Tokio runtimes.
+/// Stack pages are lazily committed by the OS, so 1 MiB release / 2 MiB debug keeps
+/// physical RSS low while preventing stack overflows in deep `iroh`/`rustls`/`quinn` frames.
+#[cfg(debug_assertions)]
+const LOW_MEMORY_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(debug_assertions))]
+const LOW_MEMORY_WORKER_STACK_BYTES: usize = 1024 * 1024;
+
 fn build_runtime(low_memory: bool) -> std::io::Result<Runtime> {
     if low_memory {
         Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(4)
-            .thread_stack_size(512 * 1024)
+            .thread_stack_size(LOW_MEMORY_WORKER_STACK_BYTES)
             .thread_name("unisync-ext")
             .enable_all()
             .build()
@@ -750,10 +760,22 @@ pub mod core_bridge {
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
         let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
-        cfg.bind_addr = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            if port == 0 { DEFAULT_QUIC_PORT } else { port },
-        );
+        #[cfg(not(test))]
+        {
+            cfg.bind_addr = SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                if port == 0 { DEFAULT_QUIC_PORT } else { port },
+            );
+        }
+        #[cfg(test)]
+        {
+            // Keep FFI unit tests isolated from host UDP 14129, LAN mDNS, and public iroh DERP
+            // relays so parallel test runs never contend on ports or stall teardown.
+            cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            cfg.enable_mdns = false;
+            cfg.enable_iroh = false;
+            cfg.url_previews_enabled = false;
+        }
         let registered_vault = REGISTERED_SECRET_VAULT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -767,7 +789,10 @@ pub mod core_bridge {
 
         let engine = match rt.block_on(UniSyncEngine::start(cfg)) {
             Ok(e) => e,
-            Err(e) => return err_str(format!("engine start failed: {e}")),
+            Err(e) => {
+                rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                return err_str(format!("engine start failed: {e}"));
+            }
         };
 
         let callbacks = Arc::new(Mutex::new(EventCallbacks {
@@ -797,14 +822,18 @@ pub mod core_bridge {
             guard.take()
         };
         if let Some(mr) = taken {
-            mr.engine.shutdown();
-            // Avoid Tokio panic if stop_engine is ever called from inside an async context.
+            let MobileRuntime { rt, engine, .. } = mr;
+            engine.shutdown();
+            drop(engine);
+            // Bound runtime teardown so stalled blocking DNS/OS threads never hang stop_engine()
+            // indefinitely, and offload if called from inside an async context to avoid Tokio panic.
+            let teardown = std::time::Duration::from_secs(2);
             if tokio::runtime::Handle::try_current().is_ok() {
                 let _ = std::thread::Builder::new()
                     .name("unisync-rt-drop".into())
-                    .spawn(move || drop(mr.rt));
+                    .spawn(move || rt.shutdown_timeout(teardown));
             } else {
-                drop(mr.rt);
+                rt.shutdown_timeout(teardown);
             }
         }
         ok_str(serde_json::json!({ "stopped": true }))
@@ -3555,10 +3584,16 @@ mod clipboard_tests {
             "Prabesh iPhone"
         );
 
-        let relay_c = CString::new("https://relay.example.org").unwrap();
+        let relay_c = CString::new("http://127.0.0.1:1").unwrap();
         assert_eq!(
             data(take(unsafe {
                 unisync_ffi_configure_relay(relay_c.as_ptr(), std::ptr::null())
+            }))["updated"],
+            true
+        );
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_configure_relay(std::ptr::null(), std::ptr::null())
             }))["updated"],
             true
         );
