@@ -160,7 +160,7 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
 .paused { color: var(--us-e2ee-attention-fg); background: var(--us-e2ee-attention-bg); border-color: var(--us-e2ee-attention-border); }
 .danger-pill {
   color: var(--us-status-danger-fg);
-  background: color-mix(in srgb, var(--us-status-danger-solid) 16%, var(--us-surface-raised));
+  background: color-mix(in srgb, var(--us-status-danger-solid) 10%, var(--us-surface-raised));
   border-color: color-mix(in srgb, var(--us-status-danger-solid) 45%, var(--us-surface-raised));
 }
 .type-text { color: var(--us-content-type-text); }
@@ -232,7 +232,9 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
   background: var(--us-accent-subtle); color: var(--us-accent-fg); border-inline-start-color: var(--us-accent-solid);
   font-weight: 600;
 }
-.nav-item small { opacity: .86; }
+.nav-item small { color: var(--us-text-tertiary); }
+.nav-item:hover small { color: var(--us-text-secondary); }
+.nav-item[aria-current] small, .nav-item[aria-pressed="true"] small { color: inherit; }
 .circle-summary {
   margin-top: auto; display: flex; align-items: center; gap: var(--us-space-2); border: var(--control-border);
   padding: var(--us-space-2); border-radius: var(--us-radius-lg); min-height: 48px; text-align: start;

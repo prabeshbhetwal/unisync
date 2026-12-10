@@ -408,7 +408,7 @@ kbd {
 }
 .card:hover .slot-hint,
 .card.selected .slot-hint {
-  opacity: 0.85;
+  opacity: 1;
 }
 .actions {
   position: relative;

@@ -34,7 +34,7 @@
   --transport-meshVpn: #0A66A8;
   --transport-p2p: #6A3FD0;
   --transport-relay: #9A5300;
-  --transport-offline: #666B77;
+  --transport-offline: #5D626E;
   --contentType-text: #4B505B;
   --contentType-code: #0A6F80;
   --contentType-url: #0A66A8;
@@ -181,7 +181,7 @@
   --border-strong: #3A4252;
   --text-primary: #ECEFF5;
   --text-secondary: #A8B0BF;
-  --text-tertiary: #8C95A6;
+  --text-tertiary: #9099AA;
   --text-disabled: #4E5666;
   --text-inverse: #0B0D12;
   --scrim: #030508B8;
@@ -203,7 +203,7 @@
   --transport-meshVpn: #6BC0FA;
   --transport-p2p: #B49CFF;
   --transport-relay: #F7C25A;
-  --transport-offline: #8C95A6;
+  --transport-offline: #9099AA;
   --contentType-text: #A8B0BF;
   --contentType-code: #5CD3E8;
   --contentType-url: #6BC0FA;

@@ -887,8 +887,12 @@ describe("workspace SSR regressions", () => {
       return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
     };
     expect(contrast(tokens.color.light.text.tertiary, tokens.color.light.surface.sunken)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.light.transport.offline, tokens.color.light.surface.sunken)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(tokens.color.light.code.comment, tokens.color.light.code.bg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(tokens.color.dark.text.tertiary, tokens.color.dark.surface.base)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.text.tertiary, tokens.color.dark.surface.floating)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.text.tertiary, tokens.accent.palettes.amber.dark.subtle)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.transport.offline, tokens.accent.palettes.amber.dark.subtle)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.transport.offline, tokens.accent.palettes.teal.dark.subtle)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(tokens.color.dark.code.comment, tokens.color.dark.code.bg)).toBeGreaterThanOrEqual(4.5);
   });
 
