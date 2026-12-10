@@ -328,6 +328,20 @@ enum AccentPalette: String, CaseIterable, Identifiable, Sendable {
     }
     func solid(for scheme: ColorScheme) -> Color { color("solid", for: scheme) }
     func onSolid(for scheme: ColorScheme) -> Color { color("onSolid", for: scheme) }
+    func fg(for scheme: ColorScheme) -> Color { color("fg", for: scheme) }
+
+    /// Contrast-safe fill color for Apple system controls that always render white labels over
+    /// `.tint` (such as SwiftUI's `PasteButton`), preserving >= 4.5:1 contrast across all 6 accents.
+    func whiteTextFill(for scheme: ColorScheme) -> Color {
+        if scheme == .dark {
+            let onSolidHex = UniSyncTokens.accents[rawValue]?["dark"]?["onSolid"]?.uppercased()
+            if onSolidHex == "#FFFFFF" {
+                return solid(for: .dark)
+            }
+            return solid(for: .light)
+        }
+        return solid(for: .light)
+    }
 }
 
 /// WCAG AA contrast-verified primary button style using `accent.solid` and `accent.onSolid`

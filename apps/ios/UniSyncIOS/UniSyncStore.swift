@@ -2057,7 +2057,14 @@ private enum ClipboardFiles {
             return .file(staged, formats: formats)
         }
         if let advertised = types.first(where: { $0.conforms(to: .image) }) {
-            let bytes = try await data(provider, as: advertised.identifier)
+            let bytes: Data
+            if let loaded = try? await data(provider, as: advertised.identifier), !loaded.isEmpty {
+                bytes = loaded
+            } else if let image = try? await loadUIImage(provider), let png = image.pngData(), !png.isEmpty {
+                bytes = png
+            } else {
+                throw NativeError(message: "Cannot load representation of type \(advertised.identifier)")
+            }
             guard !bytes.isEmpty,
                   let mime = (imageType(bytes) ?? advertised).preferredMIMEType else {
                 throw NativeError(message: "The clipboard image format could not be identified.")
@@ -2074,6 +2081,8 @@ private enum ClipboardFiles {
             return .text(NativeTextInput(text: url.absoluteString, html: nil, rtf: nil, formats: formats))
         }
         let hasText = provider.canLoadObject(ofClass: NSString.self)
+            || provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
         if let fileType = types.first(where: {
             $0.conforms(to: .directory)
                 || ($0.conforms(to: .data) && !$0.conforms(to: .text) && (!hasText || provider.suggestedName != nil))
@@ -2083,18 +2092,29 @@ private enum ClipboardFiles {
             return .file(try await loadFile(provider, as: fileType, into: directory), formats: formats)
         }
         let htmlData = provider.hasItemConformingToTypeIdentifier(UTType.html.identifier)
-            ? try await data(provider, as: UTType.html.identifier) : nil
+            ? try? await data(provider, as: UTType.html.identifier) : nil
         let rtf = provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier)
-            ? try await data(provider, as: UTType.rtf.identifier) : nil
+            ? try? await data(provider, as: UTType.rtf.identifier) : nil
         let html = htmlData.flatMap { String(data: $0, encoding: .utf8) }
-        let text: String
-        if hasText {
-            text = try await loadString(provider)
-        } else if let rtf {
-            text = plainTextFromRTF(rtf) ?? ""
-        } else {
-            text = html?.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression) ?? ""
+        var resolvedText: String?
+        if provider.canLoadObject(ofClass: NSString.self) {
+            resolvedText = try? await loadString(provider)
         }
+        if resolvedText == nil, provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) {
+            resolvedText = (try? await data(provider, as: UTType.utf8PlainText.identifier))
+                .flatMap { String(data: $0, encoding: .utf8) }
+        }
+        if resolvedText == nil, provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            resolvedText = (try? await data(provider, as: UTType.plainText.identifier))
+                .flatMap { String(data: $0, encoding: .utf8) }
+        }
+        if resolvedText == nil, let rtf {
+            resolvedText = plainTextFromRTF(rtf)
+        }
+        if resolvedText == nil, let html {
+            resolvedText = html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        }
+        let text = resolvedText ?? ""
         guard !text.isEmpty || html != nil || rtf != nil else { return nil }
         return .text(NativeTextInput(text: text, html: html, rtf: rtf, formats: formats))
     }
@@ -2166,6 +2186,15 @@ private enum ClipboardFiles {
             provider.loadObject(ofClass: NSString.self) { object, error in
                 if let text = object as? String { continuation.resume(returning: text) }
                 else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard text is unavailable.")) }
+            }
+        }
+    }
+
+    private static func loadUIImage(_ provider: NSItemProvider) async throws -> UIImage {
+        try await withCheckedThrowingContinuation { continuation in
+            provider.loadObject(ofClass: UIImage.self) { object, error in
+                if let image = object as? UIImage { continuation.resume(returning: image) }
+                else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard image is unavailable.")) }
             }
         }
     }

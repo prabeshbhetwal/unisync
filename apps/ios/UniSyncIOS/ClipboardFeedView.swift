@@ -137,7 +137,7 @@ struct ClipboardFeedView: View {
                 selecting = false
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { E2EEStatusChip(status: store.circle) }
+                e2eeToolbarItem(placement: .topBarLeading, status: store.circle)
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if selecting {
                         if selectedHasOfflineCandidate {
@@ -170,6 +170,7 @@ struct ClipboardFeedView: View {
                         PasteButton(supportedContentTypes: [.item]) { providers in
                             store.captureFromPasteboard(providers)
                         }
+                        .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
                         .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
                         .accessibilityIdentifier("clipboard.paste")
                         .labelStyle(.titleAndIcon)
