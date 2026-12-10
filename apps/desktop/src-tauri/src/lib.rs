@@ -70,7 +70,8 @@ use unisync_platform_macos::{
     recognize_text_thoroughly, remember_frontmost_app, set_autostart as mac_set_autostart,
     simulate_paste_cmd_v, start_native_sparkle,
     write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
-    write_record_to_pasteboard as mac_write_record, MacosClipboardService,
+    write_record_to_pasteboard_with_staging as mac_write_record_with_staging,
+    MacosClipboardService,
 };
 
 #[cfg(target_os = "linux")]
@@ -845,7 +846,7 @@ impl AppState {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             } else {
-                mac_write_record(&self.engine, &rec)
+                mac_write_record_with_staging(&self.engine, &rec, self.data_dir.join("staging"))
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -3380,11 +3381,16 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             let mac_clipboard_service = {
+                let staging = data_dir.join("staging");
                 let eng_clone = engine.clone();
                 let automatic_sync = prefs.automatic_clipboard_sync;
                 let mac_policy = init_policy.clone();
                 match tauri::async_runtime::block_on(async move {
-                    MacosClipboardService::start_with_automatic_sync(eng_clone, automatic_sync)
+                    MacosClipboardService::start_with_staging_and_automatic_sync(
+                        eng_clone,
+                        staging,
+                        automatic_sync,
+                    )
                 }) {
                     Ok(svc) => {
                         svc.set_privacy_policy(mac_policy);
@@ -3666,6 +3672,64 @@ pub fn run() {
             }
 
             app.manage(app_state.clone());
+
+            // Graceful Unix signal handling (SIGTERM from launchd/systemd/kill, SIGINT from Ctrl+C)
+            // so shutdown_app_services checkpoints SQLite WAL, closes iroh, and removes IPC/owner files.
+            #[cfg(unix)]
+            {
+                let sig_handle = handle.clone();
+                let sig_task = tauri::async_runtime::spawn(async move {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut sigterm = match signal(SignalKind::terminate()) {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            warn!("failed registering SIGTERM handler: {err}");
+                            None
+                        }
+                    };
+                    let mut sigint = match signal(SignalKind::interrupt()) {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            warn!("failed registering SIGINT handler: {err}");
+                            None
+                        }
+                    };
+                    if sigterm.is_none() && sigint.is_none() {
+                        return;
+                    }
+                    let received = tokio::select! {
+                        Some(_) = async {
+                            match sigterm.as_mut() {
+                                Some(s) => s.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => "SIGTERM",
+                        Some(_) = async {
+                            match sigint.as_mut() {
+                                Some(s) => s.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => "SIGINT",
+                        else => return,
+                    };
+                    info!("received {received}; initiating graceful UniSync Desktop shutdown");
+                    let exit_handle = sig_handle.clone();
+                    if sig_handle
+                        .run_on_main_thread(move || {
+                            shutdown_app_services(&exit_handle);
+                            exit_handle.exit(0);
+                        })
+                        .is_err()
+                    {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            shutdown_app_services(&sig_handle);
+                            sig_handle.exit(0);
+                        })
+                        .await;
+                    }
+                });
+                lock_unpoisoned(&app_state.background_tasks).push(sig_task);
+            }
 
             // Register global shortcut (`Ctrl+Shift+V` / `Cmd+Shift+V`)
             let hotkey_ok = match app.global_shortcut().register(prefs.hotkey.as_str()) {

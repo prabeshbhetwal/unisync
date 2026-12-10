@@ -981,6 +981,15 @@ impl MacosClipboardService {
         Self::start_service(engine, staging_root, true)
     }
 
+    /// Starts the clipboard service with an explicit staging directory and automatic sync setting.
+    pub fn start_with_staging_and_automatic_sync(
+        engine: Arc<UniSyncEngine>,
+        staging_root: PathBuf,
+        enabled: bool,
+    ) -> Result<Self, PlatformError> {
+        Self::start_service(engine, staging_root, enabled)
+    }
+
     fn start_service(
         engine: Arc<UniSyncEngine>,
         staging_root: PathBuf,
