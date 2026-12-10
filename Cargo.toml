@@ -4,6 +4,7 @@ members = [
     "crates/unisync-sqlcipher",
     "crates/unisync-protocol",
     "crates/unisync-core",
+    "crates/unisync-desktop-clipboard",
     "crates/unisync-platform-windows",
     "crates/unisync-platform-macos",
     "crates/unisync-platform-linux",
@@ -17,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/prabeshbhetwal/unisync"

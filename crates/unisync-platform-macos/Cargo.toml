@@ -11,6 +11,7 @@ unisync-protocol = { path = "../unisync-protocol" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unisync-core = { path = "../unisync-core" }
+unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 tokio = { version = "1.43", features = ["full"] }
 thiserror = "2.0"
 tracing = "0.1"

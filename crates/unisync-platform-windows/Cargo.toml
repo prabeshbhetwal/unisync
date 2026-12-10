@@ -7,6 +7,7 @@ description = "Native Win32 clipboard listener (WM_CLIPBOARDUPDATE), delayed CF_
 
 [dependencies]
 unisync-core = { path = "../unisync-core" }
+unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 unisync-protocol = { path = "../unisync-protocol" }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "tiff"] }
 tokio = { version = "1.43", features = ["full"] }

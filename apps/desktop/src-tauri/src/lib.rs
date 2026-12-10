@@ -122,6 +122,7 @@ struct DesktopPrefs {
     local_only_delete: bool,
     autostart: bool,
     capture_enabled: bool,
+    automatic_clipboard_sync: bool,
     excluded_apps: Vec<String>,
     relay_url: Option<String>,
     relay_token: Option<String>,
@@ -164,6 +165,7 @@ impl Default for DesktopPrefs {
             local_only_delete: false,
             autostart: false,
             capture_enabled: true,
+            automatic_clipboard_sync: true,
             excluded_apps: Vec::new(),
             relay_url: None,
             relay_token: None,
@@ -442,6 +444,7 @@ struct StatusDto {
     quic_addr: String,
     iroh_node_id: Option<String>,
     capture_enabled: bool,
+    automatic_clipboard_sync: bool,
     setup_completed: bool,
     hotkey: String,
     local_only_delete: bool,
@@ -512,7 +515,11 @@ impl AppState {
     fn persist_prefs(&self) -> Result<(), String> {
         let _writer = self.prefs_writer.lock().expect("prefs writer");
         let prefs = self.prefs.read().expect("prefs lock");
-        let json = serde_json::to_vec_pretty(&*prefs).map_err(|e| e.to_string())?;
+        self.write_prefs(&prefs)
+    }
+
+    fn write_prefs(&self, prefs: &DesktopPrefs) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
         let temp = self.data_dir.join("desktop_prefs.json.tmp");
         std::fs::write(&temp, json).map_err(|e| e.to_string())?;
         std::fs::rename(temp, self.data_dir.join("desktop_prefs.json")).map_err(|e| e.to_string())
@@ -592,6 +599,7 @@ impl AppState {
             quic_addr: self.engine.local_quic_addr().to_string(),
             iroh_node_id: self.engine.iroh_node_id(),
             capture_enabled: prefs.setup_completed && prefs.capture_enabled,
+            automatic_clipboard_sync: prefs.automatic_clipboard_sync,
             setup_completed: prefs.setup_completed,
             hotkey: prefs.hotkey,
             local_only_delete: prefs.local_only_delete,
@@ -2317,6 +2325,44 @@ fn set_capture_enabled(app: AppHandle, state: State<'_, Arc<AppState>>, enabled:
 }
 
 #[tauri::command]
+fn set_automatic_clipboard_sync(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    {
+        let _writer = state.prefs_writer.lock().expect("prefs writer");
+        let mut prefs = state.prefs.write().expect("prefs lock");
+        if prefs.automatic_clipboard_sync == enabled {
+            return Ok(());
+        }
+        let mut updated = prefs.clone();
+        updated.automatic_clipboard_sync = enabled;
+        state.write_prefs(&updated)?;
+        #[cfg(windows)]
+        if let Some(service) = state.clipboard.lock().expect("clipboard lock").as_ref() {
+            service.set_automatic_sync(enabled);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(service) = state.mac_clipboard.lock().expect("mac clip lock").as_ref() {
+            service.set_automatic_sync(enabled);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(service) = state
+            .linux_clipboard
+            .lock()
+            .expect("linux clip lock")
+            .as_ref()
+        {
+            service.set_automatic_sync(enabled);
+        }
+        *prefs = updated;
+    }
+    let _ = app.emit("unisync://changed", ());
+    Ok(())
+}
+
+#[tauri::command]
 fn set_hotkey(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -2591,8 +2637,9 @@ pub fn run() {
             let clipboard_service = {
                 let staging = data_dir.join("staging");
                 let eng_clone = engine.clone();
+                let automatic_sync = prefs.automatic_clipboard_sync;
                 match tauri::async_runtime::block_on(async move {
-                    WindowsClipboardService::start(eng_clone, staging)
+                    WindowsClipboardService::start_with_automatic_sync(eng_clone, staging, automatic_sync)
                 }) {
                     Ok(svc) => Some(svc),
                     Err(e) => {
@@ -2605,8 +2652,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             let mac_clipboard_service = {
                 let eng_clone = engine.clone();
+                let automatic_sync = prefs.automatic_clipboard_sync;
                 match tauri::async_runtime::block_on(async move {
-                    MacosClipboardService::start(eng_clone)
+                    MacosClipboardService::start_with_automatic_sync(eng_clone, automatic_sync)
                 }) {
                     Ok(svc) => Some(Arc::new(svc)),
                     Err(e) => {
@@ -2620,13 +2668,14 @@ pub fn run() {
             let linux_clipboard_service = {
                 let staging = data_dir.join("staging");
                 let eng_clone = engine.clone();
+                let automatic_sync = prefs.automatic_clipboard_sync;
                 let init_policy = PrivacyPolicyConfig {
                     capture_enabled: prefs.setup_completed && prefs.capture_enabled,
                     excluded_app_ids: Vec::new(),
                     excluded_app_substrings: prefs.excluded_apps.clone(),
                 };
                 match tauri::async_runtime::block_on(async move {
-                    LinuxClipboardService::start_with_policy(eng_clone, staging, init_policy)
+                    LinuxClipboardService::start_with_automatic_sync(eng_clone, staging, init_policy, automatic_sync)
                 }) {
                     Ok(svc) => Some(Arc::new(svc)),
                     Err(e) => {
@@ -2904,6 +2953,7 @@ pub fn run() {
             complete_setup,
             set_device_name,
             set_capture_enabled,
+            set_automatic_clipboard_sync,
             set_hotkey,
             set_local_only_delete,
             set_url_previews_enabled,
@@ -2958,6 +3008,28 @@ mod tests {
     use super::*;
     use unisync_core::ClipboardDownloadMode;
     use unisync_protocol::BlobRef;
+
+    #[test]
+    fn automatic_clipboard_sync_defaults_on_and_persists_independently() {
+        let mut prefs: DesktopPrefs = serde_json::from_value(serde_json::json!({
+            "setup_completed": true,
+            "capture_enabled": false,
+            "remote_arrivals": false,
+            "excluded_apps": ["Private app"]
+        }))
+        .expect("read older desktop preferences");
+        assert!(prefs.automatic_clipboard_sync);
+        prefs.automatic_clipboard_sync = false;
+
+        let stored = serde_json::to_vec(&prefs).expect("save desktop preferences");
+        let reopened: DesktopPrefs =
+            serde_json::from_slice(&stored).expect("reopen desktop preferences");
+        assert!(!reopened.automatic_clipboard_sync);
+        assert!(!reopened.capture_enabled);
+        assert!(!reopened.remote_arrivals);
+        assert!(reopened.setup_completed);
+        assert_eq!(reopened.excluded_apps, ["Private app"]);
+    }
 
     async fn test_engine(name: &str, platform: PlatformKind) -> (tempfile::TempDir, Arc<UniSyncEngine>) {
         let dir = tempfile::tempdir().expect("tempdir");

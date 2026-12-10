@@ -20,6 +20,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
 }
 
 @MainActor final class UniSyncStore: ObservableObject {
+    private static let automaticClipboardSyncKey = "unisync.automaticClipboardSync"
+
+    private struct RemoteArrival: Equatable {
+        let id: UUID
+        let automaticPasteGeneration: Int?
+    }
+
     @Published var items: [PasteItem] = []
     @Published var circle = CircleStatus()
     @Published private(set) var nearbyDevices: [NativeNearbyDevice] = []
@@ -35,7 +42,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     @Published var pendingDeletes: [PendingDeleteToast] = []
     @Published var arrival: ArrivalToast?
     @Published var message: String?
-    @Published var autoCapture = false
+    @Published var automaticClipboardSync: Bool {
+        didSet {
+            guard automaticClipboardSync != oldValue else { return }
+            UserDefaults.standard.set(automaticClipboardSync, forKey: Self.automaticClipboardSyncKey)
+            automaticPasteGeneration += 1
+        }
+    }
     @Published var transfers: [NativeFileTransfer] = []
     @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = []
     @Published var autoAcceptTransfers = true
@@ -61,7 +74,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     private var startEngineTask: Task<Void, Never>?
     private var suspendTask: Task<Void, Never>?
     private var queueDrainTask: Task<Void, Never>?
-    private var pendingArrivalID: UUID?
+    private var pendingArrival: RemoteArrival?
+    private var automaticPasteGeneration = 0
     private var lastAutoAppliedRemoteID: UUID?
     private var pairingExpiration: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
@@ -100,6 +114,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     }
 
     init() {
+        self.automaticClipboardSync = UserDefaults.standard.object(forKey: Self.automaticClipboardSyncKey) as? Bool ?? true
         let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
         self.profileResolution = resolution
         self.profileDirectory = resolution.directory
@@ -256,7 +271,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             copyTask?.cancel()
             eventRefresh?.cancel()
             eventRefresh = nil
-            pendingArrivalID = nil
+            pendingArrival = nil
         case .background:
             appActive = false
             handleDidEnterBackground()
@@ -283,7 +298,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             copyTask?.cancel()
             eventRefresh?.cancel()
             eventRefresh = nil
-            pendingArrivalID = nil
+            pendingArrival = nil
             publishRuntimeSnapshot(active: false)
         }
     }
@@ -299,7 +314,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         copyTask?.cancel()
         eventRefresh?.cancel()
         eventRefresh = nil
-        pendingArrivalID = nil
+        pendingArrival = nil
         presencePoll?.cancel()
         presencePoll = nil
         publishRuntimeSnapshot(active: false)
@@ -439,7 +454,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         refreshTask = Task { [weak self] in
             while let self, self.refreshPending {
                 self.refreshPending = false
-                let arrivalID = self.pendingArrivalID
+                let arrival = self.pendingArrival
                 self.statusGeneration += 1
                 let statusGen = self.statusGeneration
                 let responses = await Task.detached {
@@ -467,11 +482,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
                     let records: [NativeRecord] = try Self.decode(responses.0)
                     let items = records.map(\.item)
                     if items != self.items { self.items = items }
-                    if self.appActive, let arrivalID,
-                       let item = items.first(where: { $0.id == arrivalID }) {
+                    if self.appActive, let arrival, self.pendingArrival == arrival,
+                       let item = items.first(where: { $0.id == arrival.id }) {
                         self.arrival = ArrivalToast(item: item)
-                        if self.pendingArrivalID == arrivalID { self.pendingArrivalID = nil }
-                        self.maybeAutoApplyRemotePaste(item)
+                        self.pendingArrival = nil
+                        if let generation = arrival.automaticPasteGeneration {
+                            self.maybeAutoApplyRemotePaste(item, generation: generation)
+                        }
                     }
                 } catch {
                     self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
@@ -560,12 +577,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
 
     /// Applies an incoming remote text/link item to `UIPasteboard.general` ONLY when current policy allows text paste
     /// and no newer local clipboard revision exists. Never auto-pulls full images or applies files if forbidden.
-    private func maybeAutoApplyRemotePaste(_ item: PasteItem) {
+    private func maybeAutoApplyRemotePaste(_ item: PasteItem, generation: Int) {
         #if canImport(UIKit)
-        guard appActive else { return }
+        guard canAutoApplyRemotePaste(generation: generation) else { return }
         if let localDeviceID, let origin = item.originDeviceId, origin == localDeviceID { return }
-        let policy = clipboardPolicyState.effective
-        guard policy.allowsAutoTextPaste else { return }
         // Never auto-pull a full image or apply a file/image to system clipboard on arrival.
         guard item.type != .file, item.type != .image else { return }
         guard lastAutoAppliedRemoteID != item.id else { return }
@@ -587,17 +602,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         copyTask = Task { [weak self] in
             guard let self else { return }
             do {
-                guard self.appActive, self.clipboardPolicyState.effective.allowsAutoTextPaste else { return }
-                let nowCount = UIPasteboard.general.changeCount
-                if let observed = self.lastObservedPasteboardChangeCount,
-                   nowCount != observed,
-                   nowCount != self.ownPasteboardChange {
-                    self.lastObservedPasteboardChangeCount = nowCount
-                    self.localClipboardChangedAt = Date()
-                    return
-                }
-                try await self.writeClipboard(item, plainText: false)
-                self.lastObservedPasteboardChangeCount = UIPasteboard.general.changeCount
+                guard self.canAutoApplyRemotePaste(generation: generation) else { return }
+                try await self.writeClipboard(item, plainText: false, canWriteText: {
+                    guard self.canAutoApplyRemotePaste(generation: generation) else { return false }
+                    let unchanged = UIPasteboard.general.changeCount == currentCount
+                    if !unchanged { self.observePasteboardRevisionOnForeground() }
+                    return unchanged
+                })
             } catch is CancellationError {
                 return
             } catch {
@@ -605,6 +616,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             }
         }
         #endif
+    }
+
+    private func canAutoApplyRemotePaste(generation: Int) -> Bool {
+        appActive && automaticClipboardSync && generation == automaticPasteGeneration
+            && clipboardPolicyState.effective.allowsAutoTextPaste
     }
 
     func keepItemOffline(_ item: PasteItem) async throws {
@@ -680,7 +696,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     private func receive(_ event: NativeEvent) {
         switch event {
         case .pairingCompleted: cancelPairing()
-        case .remotePaste(let id): if appActive { pendingArrivalID = id }
+        case .remotePaste(let id):
+            if appActive {
+                pendingArrival = RemoteArrival(
+                    id: id,
+                    automaticPasteGeneration: automaticClipboardSync ? automaticPasteGeneration : nil
+                )
+            }
         case .changed: break
         }
         guard appActive, nativeReady, eventRefresh == nil else { return }
@@ -1128,7 +1150,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         }
     }
 
-    private func writeClipboard(_ item: PasteItem, plainText: Bool) async throws {
+    private func writeClipboard(
+        _ item: PasteItem,
+        plainText: Bool,
+        canWriteText: () -> Bool = { true }
+    ) async throws {
         let pasteboard = UIPasteboard.general
         switch item.type {
         case .file:
@@ -1158,6 +1184,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             }
             guard values.count > 1 else { throw NativeError(message: "No text representation is available.") }
             try Task.checkCancellation()
+            guard canWriteText() else { return }
             pasteboard.setItems([values], options: [.localOnly: true])
         }
         ownPasteboardChange = pasteboard.changeCount

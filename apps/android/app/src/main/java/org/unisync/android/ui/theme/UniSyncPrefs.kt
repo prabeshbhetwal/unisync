@@ -47,6 +47,7 @@ object UniSyncPrefs {
     const val KEY_THEME_MODE = "themeMode"
     const val KEY_ACCENT = "accent"
     const val KEY_ONBOARDING_DONE = "onboardingDone"
+    const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
     const val KEY_AUTO_CAPTURE_ON_OPEN = "autoCaptureOnOpen"
     const val KEY_LOCAL_ONLY_DELETES = "localOnlyDeletes"
     const val KEY_RELAY_URL = "relayUrl"
@@ -74,6 +75,20 @@ object UniSyncPrefs {
 
     fun setOnboardingDone(context: Context, done: Boolean) {
         prefs(context).edit().putBoolean(KEY_ONBOARDING_DONE, done).apply()
+    }
+
+    fun automaticClipboardSync(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTOMATIC_CLIPBOARD_SYNC, true)
+
+    fun setAutomaticClipboardSync(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTOMATIC_CLIPBOARD_SYNC, enabled).apply()
+    }
+
+    fun autoCaptureOnOpen(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_CAPTURE_ON_OPEN, true)
+
+    fun setAutoCaptureOnOpen(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_CAPTURE_ON_OPEN, enabled).apply()
     }
 
     fun getBoolean(context: Context, key: String, default: Boolean): Boolean =
@@ -113,9 +128,9 @@ class UniSyncPrefsState(private val appContext: Context) {
         private set
     var onboardingDone by mutableStateOf(UniSyncPrefs.onboardingDone(appContext))
         private set
-    var autoCaptureOnOpen by mutableStateOf(
-        UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)
-    )
+    var automaticClipboardSync by mutableStateOf(UniSyncPrefs.automaticClipboardSync(appContext))
+        private set
+    var autoCaptureOnOpen by mutableStateOf(UniSyncPrefs.autoCaptureOnOpen(appContext))
         private set
     var localOnlyDeletes by mutableStateOf(
         UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_LOCAL_ONLY_DELETES, false)
@@ -145,9 +160,14 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.setOnboardingDone(appContext, done)
     }
 
+    fun updateAutomaticClipboardSync(value: Boolean) {
+        automaticClipboardSync = value
+        UniSyncPrefs.setAutomaticClipboardSync(appContext, value)
+    }
+
     fun updateAutoCaptureOnOpen(value: Boolean) {
         autoCaptureOnOpen = value
-        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, value)
+        UniSyncPrefs.setAutoCaptureOnOpen(appContext, value)
     }
 
     fun updateLocalOnlyDeletes(value: Boolean) {

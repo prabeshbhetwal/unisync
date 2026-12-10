@@ -120,10 +120,18 @@ fun CaptureScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
     ) {
         item {
-            val (style, icon) = when (coverage) {
+            val (style, icon) = if (!prefs.automaticClipboardSync) {
+                PillStyle.NEUTRAL to null
+            } else when (coverage) {
                 CaptureCoverage.KEYBOARD -> PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
                 CaptureCoverage.SHORTCUTS -> PillStyle.INFO to UniSyncIcons.CheckCircle
                 CaptureCoverage.BASIC -> PillStyle.INFO to UniSyncIcons.CheckCircle
+            }
+            val coverageLabel = if (prefs.automaticClipboardSync) coverage.label else "Automatic sync off"
+            val coverageExplanation = if (prefs.automaticClipboardSync) {
+                coverage.explanation
+            } else {
+                "Automatic capture and automatic Paste are off on this device. Use Share, the Quick Settings tile, or Grab current clipboard now to sync manually."
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -133,10 +141,10 @@ fun CaptureScreen(
                         color = c.text.primary,
                         modifier = Modifier.weight(1f)
                     )
-                    UniSyncPill(coverage.label, style = style, icon = icon)
+                    UniSyncPill(coverageLabel, style = style, icon = icon)
                 }
                 Text(
-                    coverage.explanation,
+                    coverageExplanation,
                     style = MaterialTheme.typography.bodySmall,
                     color = c.text.secondary,
                     modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
@@ -190,7 +198,7 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Capture,
                 title = "Quick Settings tile",
-                description = "Tap “Sync Clipboard” to open a focused capture window for the current clipboard.",
+                description = "Tap “Sync Clipboard” to capture the current clipboard and return to your app.",
                 statusText = if (layers.tileAdded) "Added" else "Not added",
                 statusStyle = if (layers.tileAdded) PillStyle.SUCCESS else PillStyle.NEUTRAL,
                 statusIcon = if (layers.tileAdded) UniSyncIcons.CheckCircle else null,

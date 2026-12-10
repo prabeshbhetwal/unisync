@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -29,6 +30,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -102,8 +104,32 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item {
+            SettingsGroup("Clipboard sync", UniSyncIcons.Clipboard) {
+                SettingRow(
+                    title = "Automatic clipboard sync",
+                    subtitle = if (prefs.automaticClipboardSync) {
+                        "Automatically captures copies when Android allows it and prepares incoming text for Paste on this device."
+                    } else {
+                        "Off on this device. Paired history, attachment download rules, Share, Quick Settings, and manual actions stay available."
+                    },
+                    modifier = Modifier.fillMaxWidth().toggleable(
+                        value = prefs.automaticClipboardSync,
+                        role = Role.Switch,
+                        onValueChange = prefs::updateAutomaticClipboardSync
+                    ),
+                    trailing = {
+                        UniSyncSwitch(
+                            checked = prefs.automaticClipboardSync,
+                            onCheckedChange = null
+                        )
+                    }
+                )
+            }
+        }
+
+        item {
             SettingsGroup("Clipboard downloads", UniSyncIcons.Lazy) {
-                ClipboardDownloadControls()
+                ClipboardDownloadControls(automaticClipboardSync = prefs.automaticClipboardSync)
             }
         }
 
@@ -211,8 +237,18 @@ fun SettingsScreen(
             SettingsGroup("Privacy", UniSyncIcons.Privacy) {
                 SettingRow(
                     title = "Capture clipboard when UniSync opens",
-                    subtitle = "Reads your clipboard when UniSync opens or is in focus.",
-                    trailing = { UniSyncSwitch(prefs.autoCaptureOnOpen, prefs::updateAutoCaptureOnOpen) }
+                    subtitle = if (prefs.automaticClipboardSync) {
+                        "Reads your clipboard when UniSync opens or is in focus."
+                    } else {
+                        "Paused while Automatic clipboard sync is off on this device."
+                    },
+                    trailing = {
+                        UniSyncSwitch(
+                            checked = prefs.autoCaptureOnOpen,
+                            onCheckedChange = prefs::updateAutoCaptureOnOpen,
+                            enabled = prefs.automaticClipboardSync
+                        )
+                    }
                 )
                 SettingsDivider()
                 SettingRow(

@@ -74,6 +74,7 @@ function makeStatus(overrides: Partial<StatusDto> = {}): StatusDto {
     quic_addr: "0.0.0.0:51820",
     iroh_node_id: "iroh-synthetic-node-987654",
     capture_enabled: true,
+    automatic_clipboard_sync: true,
     setup_completed: true,
     hotkey: "CmdOrCtrl+Shift+V",
     local_only_delete: false,
@@ -534,6 +535,7 @@ describe("workspace SSR regressions", () => {
     expect(html).toContain("Text and links only");
     expect(html).toContain("Text + attachments up to limit");
     expect(html).toContain("Device &amp; Sync");
+    expect(html).toContain('aria-label="Automatic clipboard sync" checked=""');
     expect(html).toContain("Privacy &amp; ignored apps");
     expect(html).toContain("Software Updates (Sparkle)");
     expect(html).toContain("Keyboard shortcuts");
