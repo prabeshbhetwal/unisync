@@ -97,11 +97,17 @@ fun SettingRow(
 
 /** M3 `Switch` colored from tokens: on = `accent.solid`. */
 @Composable
-fun UniSyncSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: Boolean = true) {
+fun UniSyncSwitch(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)?,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier
+) {
     val c = UniSyncTheme.colors
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
+        modifier = modifier,
         enabled = enabled,
         colors = SwitchDefaults.colors(
             checkedThumbColor = c.accent.onSolid,
@@ -112,7 +118,10 @@ fun UniSyncSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabl
             uncheckedBorderColor = c.border.default,
             disabledCheckedThumbColor = c.accent.onSolid.copy(alpha = 0.7f),
             disabledCheckedTrackColor = c.accent.solid.copy(alpha = 0.45f),
-            disabledCheckedBorderColor = c.accent.solid.copy(alpha = 0.45f)
+            disabledCheckedBorderColor = c.accent.solid.copy(alpha = 0.45f),
+            disabledUncheckedThumbColor = c.text.tertiary.copy(alpha = 0.45f),
+            disabledUncheckedTrackColor = c.surface.overlay.copy(alpha = 0.6f),
+            disabledUncheckedBorderColor = c.border.default.copy(alpha = 0.45f)
         )
     )
 }

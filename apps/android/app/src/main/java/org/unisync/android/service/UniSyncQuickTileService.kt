@@ -1,11 +1,22 @@
 package org.unisync.android.service
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import org.unisync.android.ui.ClipboardGrabActivity
+
+internal fun quickTileCaptureIntent(context: Context): Intent =
+    Intent(context, ClipboardGrabActivity::class.java).apply {
+        addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                Intent.FLAG_ACTIVITY_NO_ANIMATION
+        )
+    }
 
 /**
  * Layer 1b: Android Quick Settings Tile ("Sync Clipboard") — one tap from the
@@ -24,9 +35,7 @@ class UniSyncQuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val intent = Intent(this, ClipboardGrabActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-        }
+        val intent = quickTileCaptureIntent(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(
                 this,

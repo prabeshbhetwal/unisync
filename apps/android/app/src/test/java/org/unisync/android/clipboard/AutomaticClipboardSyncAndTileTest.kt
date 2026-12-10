@@ -1,0 +1,341 @@
+package org.unisync.android.clipboard
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.os.Looper
+import android.os.PersistableBundle
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
+import org.robolectric.util.ReflectionHelpers
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.service.quickTileCaptureIntent
+import org.unisync.android.ui.ClipboardGrabActivity
+import org.unisync.android.ui.MainActivity
+import org.unisync.android.ui.theme.UniSyncPrefs
+import org.unisync.android.ui.theme.UniSyncPrefsState
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AutomaticClipboardSyncAndTileTest {
+    private val context: Context get() = RuntimeEnvironment.getApplication()
+    private val clipboard: ClipboardManager get() = clipboardManager(context)
+
+    @After
+    fun resetState() {
+        UniSyncForegroundService.profileDirectory(context).deleteRecursively()
+        UniSyncPrefs.prefs(context).edit().clear().commit()
+    }
+
+    @Test
+    fun automaticClipboardSyncDefaultsOnAndPreservesExistingOpenCapturePreference() {
+        assertTrue(UniSyncPrefs.automaticClipboardSync(context))
+        assertTrue(UniSyncPrefs.autoCaptureOnOpen(context))
+        assertTrue(
+            canAutoCaptureOnFocus(
+                UniSyncPrefs.automaticClipboardSync(context),
+                UniSyncPrefs.autoCaptureOnOpen(context)
+            )
+        )
+
+        // Simulate an upgraded device that had already opted out of open-capture before this release.
+        UniSyncPrefs.prefs(context).edit()
+            .remove(UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC)
+            .putBoolean(UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, false)
+            .commit()
+
+        val upgraded = UniSyncPrefsState(context)
+        assertTrue(upgraded.automaticClipboardSync)
+        assertFalse(upgraded.autoCaptureOnOpen)
+        assertFalse(canAutoCaptureOnFocus(upgraded.automaticClipboardSync, upgraded.autoCaptureOnOpen))
+
+        // Toggling per-device automatic sync off and back on must not clobber the stored open-capture opt-out.
+        upgraded.updateAutomaticClipboardSync(false)
+        assertFalse(UniSyncPrefs.automaticClipboardSync(context))
+        assertFalse(UniSyncPrefs.autoCaptureOnOpen(context))
+
+        val reloadedOff = UniSyncPrefsState(context)
+        assertFalse(reloadedOff.automaticClipboardSync)
+        assertFalse(reloadedOff.autoCaptureOnOpen)
+
+        reloadedOff.updateAutomaticClipboardSync(true)
+        assertTrue(UniSyncPrefs.automaticClipboardSync(context))
+        assertFalse(UniSyncPrefs.autoCaptureOnOpen(context))
+        assertFalse(canAutoCaptureOnFocus(reloadedOff.automaticClipboardSync, reloadedOff.autoCaptureOnOpen))
+    }
+
+    @Test
+    fun offGatesAllAutomaticCapturePathsWhileKeepingExplicitCapture() {
+        assertFalse(canAutoCaptureOnFocus(automaticSync = false, autoCaptureOnOpen = true))
+        assertFalse(canAutoCaptureOnFocus(automaticSync = false, autoCaptureOnOpen = false))
+        assertFalse(canAutoCaptureOnFocus(automaticSync = true, autoCaptureOnOpen = false))
+        assertTrue(canAutoCaptureOnFocus(automaticSync = true, autoCaptureOnOpen = true))
+
+        assertFalse(canAutoCaptureLegacy(automaticSync = false))
+        assertTrue(canAutoCaptureLegacy(automaticSync = true))
+
+        assertFalse(canAutoCaptureFromDefaultIme(automaticSync = false, explicit = false))
+        assertTrue(canAutoCaptureFromDefaultIme(automaticSync = false, explicit = true))
+        assertTrue(canAutoCaptureFromDefaultIme(automaticSync = true, explicit = false))
+        assertTrue(canAutoCaptureFromDefaultIme(automaticSync = true, explicit = true))
+    }
+
+    @Test
+    fun remotePasteArrivingWhileOffIsIgnoredAndDoesNotApplyAfterReenabling() = runBlocking {
+        setLocalClipboard("Local text", revision = 10)
+        val queue = IncomingPasteQueue()
+
+        val whileOff = queue.onRemotePaste(
+            item = textItem("id-while-off", "Remote while off", createdMs = 20),
+            nowMs = 20,
+            automaticSyncEnabled = false,
+            accessVersion = 1L
+        )
+        assertNull(whileOff)
+        assertNull(queue.pending.value)
+
+        queue.onAutomaticSyncChanged(true)
+        assertNull(queue.pending.value)
+        assertEquals("Local text", clipboard.primaryClip?.getItemAt(0)?.text)
+
+        val whileOn = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-after-on", "Remote after re-enable", createdMs = 30),
+                nowMs = 30,
+                automaticSyncEnabled = true,
+                accessVersion = 1L
+            )
+        )
+        val applied = queue.processPending(
+            entry = whileOn,
+            currentAccessVersion = 1L,
+            automaticSyncEnabled = { true },
+            allowsTextPaste = { true },
+            canInspectClipboard = { true },
+            apply = { item, revision, allowEmpty -> context.applyIncomingClipboard(item, revision, allowEmpty) }
+        )
+        assertTrue(applied)
+        assertNull(queue.pending.value)
+        assertEquals("Remote after re-enable", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun queuedRemotePasteIsDroppedWhenAutomaticSyncTurnsOffBeforeOrDuringInspection() = runBlocking {
+        setLocalClipboard("Keep local", revision = 10)
+        val queue = IncomingPasteQueue()
+
+        // Case A: queued while backgrounded & ON, then automatic sync is turned OFF before focus returns.
+        val deferred = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-queued", "Queued remote", createdMs = 20),
+                nowMs = 20,
+                automaticSyncEnabled = true,
+                accessVersion = null
+            )
+        )
+        assertEquals(deferred, queue.pending.value)
+
+        queue.onAutomaticSyncChanged(false)
+        assertNull(queue.pending.value)
+        queue.onAutomaticSyncChanged(true)
+        assertNull(queue.pending.value)
+        assertEquals("Keep local", clipboard.primaryClip?.getItemAt(0)?.text)
+
+        // Case B: automatic sync flips OFF while the async download policy check is running.
+        val inFlight = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-inflight", "In-flight remote", createdMs = 30),
+                nowMs = 30,
+                automaticSyncEnabled = true,
+                accessVersion = 2L
+            )
+        )
+        var autoSync = true
+        var applyCalls = 0
+        val processed = queue.processPending(
+            entry = inFlight,
+            currentAccessVersion = 2L,
+            automaticSyncEnabled = { autoSync },
+            allowsTextPaste = {
+                autoSync = false
+                true
+            },
+            canInspectClipboard = { true },
+            apply = { _, _, _ -> applyCalls++ }
+        )
+        assertFalse(processed)
+        assertEquals(0, applyCalls)
+        assertNull(queue.pending.value)
+        assertEquals("Keep local", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun newerLocalCopyStillWinsOverDeferredRemotePasteWhenAutomaticSyncIsOn() = runBlocking {
+        val queue = IncomingPasteQueue()
+        val deferred = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-older-remote", "Older remote", createdMs = 50),
+                nowMs = 50,
+                automaticSyncEnabled = true,
+                accessVersion = null
+            )
+        )
+
+        // Focus is unavailable initially; pending remains queued.
+        assertFalse(
+            queue.processPending(
+                entry = deferred,
+                currentAccessVersion = 1L,
+                automaticSyncEnabled = { true },
+                allowsTextPaste = { true },
+                canInspectClipboard = { false },
+                apply = { item, revision, allowEmpty -> context.applyIncomingClipboard(item, revision, allowEmpty) }
+            )
+        )
+        assertEquals(deferred, queue.pending.value)
+
+        // User copies newer local text before returning to UniSync.
+        setLocalClipboard("Newer local text", revision = 80)
+        assertTrue(
+            queue.processPending(
+                entry = deferred,
+                currentAccessVersion = 2L,
+                automaticSyncEnabled = { true },
+                allowsTextPaste = { true },
+                canInspectClipboard = { true },
+                apply = { item, revision, allowEmpty -> context.applyIncomingClipboard(item, revision, allowEmpty) }
+            )
+        )
+        assertNull(queue.pending.value)
+        assertEquals("Newer local text", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun downloadPolicyOffStillBlocksAutomaticPasteWhenAutomaticSyncIsOn() = runBlocking {
+        setLocalClipboard("Keep local", revision = 10)
+        val queue = IncomingPasteQueue()
+        val entry = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-policy-off", "Blocked by download policy", createdMs = 30),
+                nowMs = 30,
+                automaticSyncEnabled = true,
+                accessVersion = 1L
+            )
+        )
+        var applyCalls = 0
+        val applied = queue.processPending(
+            entry = entry,
+            currentAccessVersion = 1L,
+            automaticSyncEnabled = { true },
+            allowsTextPaste = { false },
+            canInspectClipboard = { true },
+            apply = { _, _, _ -> applyCalls++ }
+        )
+        assertFalse(applied)
+        assertEquals(0, applyCalls)
+        assertNull(queue.pending.value)
+        assertEquals("Keep local", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun clipboardGrabActivityManifestAndTileIntentUseIsolatedTransientTask() {
+        val info = context.packageManager.getActivityInfo(
+            ComponentName(context, ClipboardGrabActivity::class.java),
+            0
+        )
+        assertFalse(info.exported)
+        assertNotEquals(context.packageName, info.taskAffinity)
+        assertTrue(info.taskAffinity.isNullOrEmpty())
+        assertEquals(ActivityInfo.LAUNCH_SINGLE_INSTANCE, info.launchMode)
+        assertTrue(info.flags and ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS != 0)
+        assertTrue(info.flags and ActivityInfo.FLAG_NO_HISTORY != 0)
+
+        val tileIntent = quickTileCaptureIntent(context)
+        assertEquals(ClipboardGrabActivity::class.java.name, tileIntent.component?.className)
+        assertTrue(tileIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+        assertTrue(tileIntent.flags and Intent.FLAG_ACTIVITY_CLEAR_TASK != 0)
+        assertTrue(tileIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS != 0)
+        assertTrue(tileIntent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION != 0)
+    }
+
+    @Test
+    fun tileCaptureOnSetUpDeviceFinishesWithoutStartingMainActivityOnSkippedClip() {
+        assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
+        UniSyncPrefs.setAutomaticClipboardSync(context, false)
+
+        // Sensitive clip is immediately skipped without touching MainActivity.
+        clipboard.setPrimaryClip(ClipData.newPlainText("Fixture app", "Sensitive clip").apply {
+            description.extras = PersistableBundle().apply { putBoolean(SENSITIVE_EXTRA, true) }
+        })
+        val controller = Robolectric.buildActivity(ClipboardGrabActivity::class.java)
+            .create().start().resume().visible()
+        assertFalse(controller.get().isFinishing)
+        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity)
+
+        controller.windowFocusChanged(true)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity)
+        assertTrue(controller.get().isFinishing)
+        assertEquals(CaptureResult.SKIPPED.message, ShadowToast.getTextOfLatestToast())
+    }
+
+    @Test
+    fun tileCaptureOpensMainActivityInOwnTaskOnlyWhenProfileNotSetUp() {
+        UniSyncForegroundService.profileDirectory(context).deleteRecursively()
+
+        val controller = Robolectric.buildActivity(ClipboardGrabActivity::class.java).create()
+        val launched = shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity
+
+        assertNotNull(launched)
+        assertEquals(MainActivity::class.java.name, launched.component?.className)
+        assertTrue(launched.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+        assertTrue(launched.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP != 0)
+        assertTrue(controller.get().isFinishing)
+    }
+
+    private fun setLocalClipboard(text: String, revision: Long) {
+        clipboard.setPrimaryClip(ClipData.newPlainText("Other app", text))
+        ReflectionHelpers.callInstanceMethod<Void>(
+            clipboard.primaryClipDescription,
+            "setTimestamp",
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, revision)
+        )
+    }
+
+    private fun textItem(id: String, text: String, createdMs: Long) = PasteItem(
+        id = id,
+        originDeviceId = "peer-1",
+        originDeviceName = "Synthetic Mac",
+        updatedMs = createdMs,
+        primaryType = "Text",
+        previewText = text,
+        sourceAppName = null,
+        isCodeSnippet = false,
+        codeLanguage = null,
+        isPinned = false,
+        tags = emptyList(),
+        totalSizeBytes = text.length.toLong(),
+        fileName = null,
+        blobCached = true,
+        createdMs = createdMs
+    )
+}
