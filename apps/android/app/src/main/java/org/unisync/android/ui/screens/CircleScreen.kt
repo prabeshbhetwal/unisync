@@ -9,21 +9,29 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,10 +50,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.NearbyPairingPrompt
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.PillStyle
@@ -59,6 +70,7 @@ import org.unisync.android.ui.state.lookupLine
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.state.tier
 import org.unisync.android.ui.theme.UniSyncCaption
+import org.unisync.android.ui.theme.UniSyncPin
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
@@ -68,14 +80,46 @@ fun CircleScreen(
     status: EngineStatus?,
     actions: ClipActions,
     active: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState()
 ) {
     val scope = rememberCoroutineScope()
     var requesting by remember { mutableStateOf(false) }
+    var showScanner by rememberSaveable { mutableStateOf(false) }
     val shownNearby = remember { mutableSetOf<String>() }
     val nearby = status?.nearby.orEmpty()
+
+    if (showScanner) {
+        QrScannerScreen(
+            onScanned = { scannedUri ->
+                showScanner = false
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching { UniSyncBridge.pairWithQr(scannedUri) }.getOrNull()
+                    }
+                    if (res?.optBoolean("ok", false) == true) {
+                        actions.confirmFeedback()
+                        actions.message("Joined your Circle")
+                    } else {
+                        actions.rejectFeedback()
+                        actions.message(
+                            res?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
+                                ?: "Couldn't pair with that QR code."
+                        )
+                    }
+                }
+            },
+            onDismiss = { showScanner = false },
+            modifier = modifier
+        )
+        return
+    }
+
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        state = listState,
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(
             start = UniSyncSpacing.screen,
             end = UniSyncSpacing.screen,
@@ -107,37 +151,122 @@ fun CircleScreen(
                 }
             }
             Row(
-                modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = arrival.value },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { alpha = arrival.value },
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(peer.name)
-                    Text(platformLabel(peer.platform), style = MaterialTheme.typography.bodySmall)
+                    Text(peer.name, style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        platformLabel(peer.platform),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = UniSyncTheme.colors.text.secondary
+                    )
                 }
-                TextButton(enabled = !requesting && status?.nearbyPairing == null, onClick = {
-                    requesting = true
-                    scope.launch {
-                        val result = withContext(Dispatchers.IO) {
-                            runCatching { UniSyncBridge.requestNearbyPairing(peer.deviceId) }.getOrNull()
+                TextButton(
+                    enabled = !requesting && status?.nearbyPairing == null,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = {
+                        requesting = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.requestNearbyPairing(peer.deviceId) }.getOrNull()
+                            }
+                            requesting = false
+                            val ok = result?.optBoolean("ok") == true
+                            if (ok) actions.confirmFeedback() else actions.rejectFeedback()
+                            actions.message(
+                                if (ok) "Device paired"
+                                else result?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
+                                    ?: "Pairing request failed"
+                            )
                         }
-                        requesting = false
-                        actions.message(
-                            if (result?.optBoolean("ok") == true) "Device paired"
-                            else result?.optString("error") ?: "Pairing request failed"
-                        )
                     }
-                }) { Text("Pair") }
+                ) { Text("Pair") }
             }
         }
         status?.nearbyPairing?.takeUnless { it.incoming }?.let { prompt ->
-            item {
-                Text("Waiting for ${prompt.deviceName}. Match this code on both devices · ${prompt.code}")
+            item(key = "outgoing-pairing-${prompt.requestId}") {
+                OutgoingNearbyPairingCard(prompt = prompt, actions = actions)
             }
         }
         item { CircleHeaderCard(status, actions) }
         item { DevicesSection(status, actions) }
         item(key = "add-device") { AddDeviceCard(status, actions, active = active) }
-        item { JoinCircleCard(actions) }
+        item { JoinCircleCard(actions = actions, onOpenScanner = { showScanner = true }) }
+    }
+}
+
+@Composable
+private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: ClipActions) {
+    val c = UniSyncTheme.colors
+    val scope = rememberCoroutineScope()
+    var cancelling by remember(prompt.requestId) { mutableStateOf(false) }
+
+    UniSyncCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = c.accent.subtleOnCanvas,
+        borderColor = c.accent.border
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = c.accent.fg
+            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Waiting for ${prompt.deviceName}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = c.text.primary
+                )
+                Text(
+                    "${platformLabel(prompt.platform)} · Confirm both devices show the same code",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.text.secondary
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .padding(top = 12.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(c.surface.sunken)
+                .padding(vertical = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = prompt.code,
+                style = UniSyncPin.copy(fontSize = 28.sp, letterSpacing = 4.sp),
+                color = c.text.primary
+            )
+        }
+        Spacer(Modifier.size(8.dp))
+        OutlinedButton(
+            enabled = !cancelling,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            onClick = {
+                cancelling = true
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve = false) }
+                    }
+                    cancelling = false
+                    actions.message("Pairing request cancelled")
+                }
+            }
+        ) {
+            Text(if (cancelling) "Cancelling…" else "Cancel request", color = c.text.primary)
+        }
     }
 }
 
@@ -168,11 +297,12 @@ private fun CircleHeaderCard(status: EngineStatus?, actions: ClipActions) {
         )
         val circleId = status?.circleId.orEmpty()
         if (circleId.isNotEmpty()) {
+            // Use text.secondary (never text.tertiary) on accent.subtleOnCanvas per DESIGN.md §14.1 WCAG AA.
             Text(
                 text = "Circle ${circleId.take(12)}",
                 style = UniSyncCaption,
                 fontFamily = FontFamily.Monospace,
-                color = c.text.tertiary,
+                color = c.text.secondary,
                 modifier = Modifier.padding(top = 8.dp)
             )
         }
@@ -183,13 +313,14 @@ private fun CircleHeaderCard(status: EngineStatus?, actions: ClipActions) {
                     text = "QUIC $addr",
                     style = UniSyncCaption,
                     fontFamily = FontFamily.Monospace,
-                    color = c.text.tertiary,
+                    color = c.text.secondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
                 UniSyncIconButton(UniSyncIcons.Copy, "Copy listen address", onClick = {
                     copyPlainText(context, "UniSync address", addr)
+                    actions.confirmFeedback()
                     actions.message("Address copied")
                 })
             }
@@ -326,6 +457,7 @@ private fun DeviceRow(peer: PeerInfo, actions: ClipActions) {
                         scope.launch(Dispatchers.IO) {
                             val ok = runCatching { UniSyncBridge.revokeDevice(peer.deviceId).optBoolean("ok", true) }
                                 .getOrDefault(false)
+                            if (ok) actions.confirmFeedback() else actions.rejectFeedback()
                             actions.message(if (ok) "$name revoked" else "Couldn't revoke $name")
                         }
                     },

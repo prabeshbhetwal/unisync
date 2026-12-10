@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -57,7 +58,7 @@ fun CaptureLayerCard(
             onClick = onAction,
             modifier = Modifier
                 .padding(start = 52.dp)
-                .height(48.dp),
+                .heightIn(min = 48.dp),
             colors = if (recommended) {
                 ButtonDefaults.filledTonalButtonColors(containerColor = c.accent.subtle, contentColor = c.accent.fg)
             } else {

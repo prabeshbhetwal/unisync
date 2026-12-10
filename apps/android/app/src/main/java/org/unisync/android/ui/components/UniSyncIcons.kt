@@ -1,10 +1,17 @@
 package org.unisync.android.ui.components
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -18,8 +25,11 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FormatPaint
 import androidx.compose.material.icons.rounded.Gavel
@@ -40,6 +50,7 @@ import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -57,10 +68,15 @@ import androidx.compose.ui.graphics.vector.ImageVector
  */
 object UniSyncIcons {
     val Clipboard: ImageVector get() = Icons.Rounded.ContentPaste
+    val ClipboardOutlined: ImageVector get() = Icons.Outlined.ContentPaste
     val Copy: ImageVector get() = Icons.Rounded.ContentCopy
     val Circle: ImageVector get() = Icons.Rounded.Devices
+    val CircleOutlined: ImageVector get() = Icons.Outlined.Devices
     val Capture: ImageVector get() = Icons.Rounded.Bolt
+    val CaptureOutlined: ImageVector get() = Icons.Outlined.Bolt
     val Settings: ImageVector get() = Icons.Rounded.Settings
+    val SettingsOutlined: ImageVector get() = Icons.Outlined.Settings
+    val SendOutlined: ImageVector get() = Icons.Outlined.Share
     val E2eeOnline: ImageVector get() = Icons.Rounded.VerifiedUser
     val LocalOnly: ImageVector get() = Icons.Rounded.Lock
     val ShieldIdle: ImageVector get() = Icons.Rounded.Shield
@@ -76,6 +92,7 @@ object UniSyncIcons {
     val TypeColor: ImageVector get() = Icons.Rounded.Palette
     val Lazy: ImageVector get() = Icons.Rounded.CloudDownload
     val Cached: ImageVector get() = Icons.Rounded.OfflinePin
+    val Ocr: ImageVector get() = Icons.Rounded.DocumentScanner
     val Pin: ImageVector get() = Icons.Rounded.PushPin
     val Tag: ImageVector get() = Icons.Rounded.LocalOffer
     val Delete: ImageVector get() = Icons.Rounded.Delete
@@ -84,8 +101,13 @@ object UniSyncIcons {
     val Check: ImageVector get() = Icons.Rounded.Check
     val CheckCircle: ImageVector get() = Icons.Rounded.CheckCircle
     val Close: ImageVector get() = Icons.Rounded.Close
+    val ArrowBack: ImageVector get() = Icons.AutoMirrored.Rounded.ArrowBack
     val Search: ImageVector get() = Icons.Rounded.Search
     val Qr: ImageVector get() = Icons.Rounded.QrCode2
+    val QrScanner: ImageVector get() = Icons.Rounded.QrCodeScanner
+    val Camera: ImageVector get() = Icons.Rounded.CameraAlt
+    val FlashOn: ImageVector get() = Icons.Rounded.FlashOn
+    val FlashOff: ImageVector get() = Icons.Rounded.FlashOff
     val PinCode: ImageVector get() = Icons.Rounded.Pin
     val Keyboard: ImageVector get() = Icons.Rounded.Keyboard
     val Notifications: ImageVector get() = Icons.Rounded.Notifications

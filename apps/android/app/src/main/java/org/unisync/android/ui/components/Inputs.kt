@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,7 +31,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import org.unisync.android.ui.theme.UniSyncTheme
 
-/** Outlined-field colors: `sunken` fill, `border.default` → `accent.border` on focus. */
+/**
+ * Outlined-field colors: `sunken` fill, `border.default` → `accent.solid` on focus.
+ * Uses `text.secondary` for unfocused labels and placeholders on `surface.sunken` so light
+ * mode comfortably exceeds WCAG 2.2 AA (>= 6.7:1) per DESIGN.md §14.1.
+ */
 @Composable
 fun uniSyncFieldColors(): TextFieldColors {
     val c = UniSyncTheme.colors
@@ -44,13 +48,13 @@ fun uniSyncFieldColors(): TextFieldColors {
         focusedBorderColor = c.accent.solid,
         unfocusedBorderColor = c.border.default,
         focusedLabelColor = c.accent.fg,
-        unfocusedLabelColor = c.text.tertiary,
-        focusedPlaceholderColor = c.text.tertiary,
-        unfocusedPlaceholderColor = c.text.tertiary
+        unfocusedLabelColor = c.text.secondary,
+        focusedPlaceholderColor = c.text.secondary,
+        unfocusedPlaceholderColor = c.text.secondary
     )
 }
 
-/** Docked search field — height 48, `surface.sunken`, leading search glyph, trailing clear. */
+/** Docked search field — min height 48 dp (scales at 200% font size), `surface.sunken`. */
 @Composable
 fun UniSyncSearchField(
     value: String,
@@ -70,21 +74,21 @@ fun UniSyncSearchField(
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(c.surface.sunken)
             .border(1.dp, if (focused) c.accent.solid else c.border.default, shape)
             .onFocusChanged { focused = it.isFocused },
         decorationBox = { inner ->
             Row(
-                modifier = Modifier.padding(start = 12.dp),
+                modifier = Modifier.padding(start = 12.dp, end = if (value.isEmpty()) 12.dp else 0.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
                     UniSyncIcons.Search,
                     contentDescription = null,
-                    tint = c.text.tertiary,
+                    tint = c.text.secondary,
                     modifier = Modifier.size(20.dp)
                 )
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
@@ -92,7 +96,7 @@ fun UniSyncSearchField(
                         Text(
                             text = placeholder,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = c.text.tertiary,
+                            color = c.text.secondary,
                             maxLines = 1
                         )
                     }

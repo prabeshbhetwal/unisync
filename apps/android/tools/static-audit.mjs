@@ -221,7 +221,8 @@ const KOTLIN_DEFAULT_TYPES = new Set([
   "Synchronized", "JvmStatic", "JvmField", "ByteArray", "IntArray", "Function", "Lazy", "StringBuilder", "Locale",
   "UnsatisfiedLinkError", "NoSuchElementException", "IllegalStateException", "IllegalArgumentException", "Void",
   "ArrayList", "HashMap", "MutableCollection", "Sequence", "CharRange", "IntRange", "Annotation", "SuppressWarnings", "Override",
-  "Error", "StackOverflowError", "Object", "Class", "Iterator", "ClosedRange", "START_STICKY", "START_NOT_STICKY"
+  "Error", "StackOverflowError", "Object", "Class", "Iterator", "ClosedRange", "START_STICKY", "START_NOT_STICKY",
+  "JvmOverloads", "JvmName", "BuildConfig", "SuppressLint"
 ]);
 
 // Compose / Android symbols that are easy to forget to import: symbol -> import FQN (any listed one satisfies).
@@ -309,7 +310,11 @@ for (const info of files.values()) {
 
   // 1) every import of an in-repo symbol must exist
   for (const { fq } of imports) {
-    if (fq.startsWith("org.unisync.android.") && !fq.startsWith("org.unisync.android.R")) {
+    if (
+      fq.startsWith("org.unisync.android.") &&
+      !fq.startsWith("org.unisync.android.R") &&
+      fq !== "org.unisync.android.BuildConfig"
+    ) {
       const pk = fq.slice(0, fq.lastIndexOf("."));
       const name = fq.slice(fq.lastIndexOf(".") + 1);
       const found = [...(declByPkg.get(pk)?.values() ?? [])].some((d) => d.name === name);
@@ -523,6 +528,37 @@ for (const f of walk(join(resDir), ".xml")) {
   if (/<vector/.test(s) && /<(defs|filter|mask|clipPath|linearGradient)\b/.test(s.replace(/<aapt:attr[\s\S]*?<\/aapt:attr>/g, ""))) err(f, "unsupported SVG tag in VectorDrawable");
 }
 
+// ───────────────────────── ProGuard + JNI parity ─────────────────────────
+const proguardFile = join(androidRoot, "app/proguard-rules.pro");
+if (!existsSync(proguardFile)) {
+  err(proguardFile, "missing app/proguard-rules.pro for R8 release builds");
+}
+
+let jniChecked = 0;
+const ffiRustFile = join(repoRoot, "crates/unisync-ffi/src/lib.rs");
+if (existsSync(ffiRustFile)) {
+  const rustSrc = readFileSync(ffiRustFile, "utf8");
+  const kotlinExternals = new Set();
+  for (const m of bridgeSrc.matchAll(/\bexternal\s+fun\s+(\w+)\s*\(/g)) {
+    kotlinExternals.add(m[1]);
+  }
+  const rustJni = new Set();
+  for (const m of rustSrc.matchAll(/\bJava_org_unisync_android_nativebridge_UniSyncBridge_(\w+)\s*\(/g)) {
+    rustJni.add(m[1]);
+  }
+  jniChecked = kotlinExternals.size;
+  for (const fn of kotlinExternals) {
+    if (!rustJni.has(fn)) {
+      warn(bridgeFile, `JNI external fun '${fn}' has no matching Rust symbol in crates/unisync-ffi/src/lib.rs`);
+    }
+  }
+  for (const fn of rustJni) {
+    if (!kotlinExternals.has(fn)) {
+      warn(bridgeFile, `Rust JNI symbol '${fn}' in crates/unisync-ffi/src/lib.rs has no Kotlin external fun`);
+    }
+  }
+}
+
 // ───────────────────────── Report ─────────────────────────
 const kt = [...files.values()];
 console.log(`Kotlin files: ${kt.length}  (lines: ${kt.map((i) => i.lines).reduce((a, b) => a + b, 0)})`);
@@ -532,6 +568,7 @@ for (const i of kt.sort((a, b) => b.lines - a.lines)) {
 console.log(`XML files parsed: ${xmlFiles.length}`);
 console.log(`Palette color tokens verified against tokens.json: ${paletteCount} (distinct ${tokenBag.size})`);
 console.log(`UniSyncBridge call sites checked: ${bridgeCalls}`);
+console.log(`JNI external fun parity checked against unisync-ffi: ${jniChecked}`);
 console.log(`Warnings: ${warnings.length}`);
 for (const w of warnings) console.log(`  warn: ${w}`);
 console.log(`Errors: ${errors.length}`);

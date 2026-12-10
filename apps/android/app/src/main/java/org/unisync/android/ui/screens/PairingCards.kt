@@ -10,15 +10,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -28,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,13 +39,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -71,6 +75,8 @@ import org.unisync.android.ui.state.copyPlainText
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncTheme
 
+private const val DEFAULT_QR_TTL_SECS = 180
+
 private enum class AddMode(val label: String) { QR("QR code"), PIN("6-digit PIN") }
 
 // A PIN session disarms before another PIN session or QR request can issue an offer.
@@ -81,6 +87,13 @@ private fun JSONObject.errorText(fallback: String): String =
 
 private fun JSONObject.nonBlankString(key: String): String? =
     optString(key).takeIf { it.isNotBlank() && it != "null" }
+
+private fun formatCountdown(seconds: Int): String {
+    val clamped = seconds.coerceAtLeast(0)
+    val mins = clamped / 60
+    val secs = clamped % 60
+    return "$mins:${secs.toString().padStart(2, '0')}"
+}
 
 private data class PinOffer(
     val pin: String,
@@ -103,7 +116,7 @@ private fun PrimaryPillButton(
         enabled = enabled && !busy,
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp),
+            .heightIn(min = 48.dp),
         shape = CircleShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = c.accent.solid,
@@ -122,7 +135,7 @@ private fun PrimaryPillButton(
     }
 }
 
-/** Add device: generate a SPAKE2 6-digit PIN or a `unisync://pair/v1/…` QR link and wait. */
+/** Add device: generate a SPAKE2 6-digit PIN or a `unisync://pair/v1/…` QR link with live expiry countdown. */
 @Composable
 internal fun AddDeviceCard(status: EngineStatus?, actions: ClipActions, active: Boolean) {
     val c = UniSyncTheme.colors
@@ -130,8 +143,27 @@ internal fun AddDeviceCard(status: EngineStatus?, actions: ClipActions, active: 
     val scope = rememberCoroutineScope()
     var mode by rememberSaveable { mutableStateOf(AddMode.QR) }
     var qrUri by remember { mutableStateOf<String?>(null) }
+    var qrExpiresAtMs by remember { mutableLongStateOf(0L) }
+    var qrTotalSecs by remember { mutableIntStateOf(DEFAULT_QR_TTL_SECS) }
+    var qrSecondsLeft by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var qrRequest by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(qrUri, qrExpiresAtMs) {
+        if (qrUri == null || qrExpiresAtMs <= 0L) {
+            qrSecondsLeft = 0
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            val remaining = qrExpiresAtMs - System.currentTimeMillis()
+            if (remaining <= 0L) {
+                qrSecondsLeft = 0
+                break
+            }
+            qrSecondsLeft = ((remaining + 999L) / 1_000L).toInt()
+            delay(minOf(remaining, 1_000L))
+        }
+    }
 
     fun generateQr() {
         if (busy) return
@@ -141,10 +173,18 @@ internal fun AddDeviceCard(status: EngineStatus?, actions: ClipActions, active: 
                 val res = pairingOffers.withLock {
                     withContext(Dispatchers.IO) { runCatching { UniSyncBridge.startPairing(qrMode = true) }.getOrNull() }
                 }
-                val uri = res?.optJSONObject("data")?.nonBlankString("qr_uri")
+                val data = res?.optJSONObject("data")
+                val uri = data?.nonBlankString("qr_uri")
                 if (res?.optBoolean("ok") != true || uri == null) {
+                    actions.rejectFeedback()
                     actions.message(res?.errorText("Pairing engine isn't ready yet") ?: "Pairing engine isn't ready yet")
                 } else {
+                    val now = System.currentTimeMillis()
+                    val exp = data.optLong("expires_at_ms").takeIf { it > now }
+                        ?: (now + DEFAULT_QR_TTL_SECS * 1_000L)
+                    qrTotalSecs = (((exp - now) + 999L) / 1_000L).toInt().coerceAtLeast(1)
+                    qrExpiresAtMs = exp
+                    qrSecondsLeft = qrTotalSecs
                     qrUri = uri
                 }
             } finally {
@@ -172,6 +212,7 @@ internal fun AddDeviceCard(status: EngineStatus?, actions: ClipActions, active: 
                 if (it == AddMode.PIN) {
                     qrRequest?.cancel()
                     qrUri = null
+                    qrExpiresAtMs = 0L
                 }
                 mode = it
             },
@@ -187,28 +228,63 @@ internal fun AddDeviceCard(status: EngineStatus?, actions: ClipActions, active: 
             if (uri == null) {
                 PrimaryPillButton("Show QR code", onClick = ::generateQr, busy = busy)
             } else {
+                val expired = qrExpiresAtMs > 0L && qrSecondsLeft <= 0
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                    QrCodeCard(content = uri)
-                    Text(
-                        uri,
-                        style = UniSyncCaption,
-                        fontFamily = FontFamily.Monospace,
-                        color = c.text.tertiary,
-                        maxLines = 3,
-                        modifier = Modifier.padding(top = 12.dp)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-                        OutlinedButton(onClick = {
-                            copyPlainText(context, "UniSync pairing link", uri)
-                            actions.message("Pairing link copied")
-                        }, modifier = Modifier.height(48.dp)) {
-                            Icon(UniSyncIcons.Copy, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.size(8.dp))
-                            Text("Copy link")
+                    if (!expired) {
+                        QrCodeCard(content = uri)
+                        Spacer(Modifier.height(12.dp))
+                        LinearProgressIndicator(
+                            progress = { (qrSecondsLeft.toFloat() / qrTotalSecs.toFloat()).coerceIn(0f, 1f) },
+                            color = c.accent.solid,
+                            trackColor = c.surface.overlay,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(CircleShape)
+                        )
+                        Text(
+                            text = "Expires in ${formatCountdown(qrSecondsLeft)}",
+                            style = UniSyncCaption,
+                            color = c.text.secondary,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                        Text(
+                            uri,
+                            style = UniSyncCaption,
+                            fontFamily = FontFamily.Monospace,
+                            color = c.text.tertiary,
+                            maxLines = 3,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    copyPlainText(context, "UniSync pairing link", uri)
+                                    actions.confirmFeedback()
+                                    actions.message("Pairing link copied")
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Icon(UniSyncIcons.Copy, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.size(8.dp))
+                                Text("Copy link")
+                            }
+                            TextButton(
+                                onClick = ::generateQr,
+                                enabled = !busy,
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text("New code", color = c.accent.fg)
+                            }
                         }
-                        TextButton(onClick = ::generateQr, enabled = !busy, modifier = Modifier.height(48.dp)) {
-                            Text("New code", color = c.accent.fg)
-                        }
+                    } else {
+                        Text(
+                            "QR code expired. Generate a fresh code to pair.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.text.secondary,
+                            modifier = Modifier.padding(bottom = 12.dp)
+                        )
+                        PrimaryPillButton("Generate new QR", onClick = ::generateQr, busy = busy)
                     }
                 }
             }
@@ -223,19 +299,31 @@ private fun PinPairing(status: EngineStatus?, actions: ClipActions, active: Bool
     val context = LocalContext.current
     val window = LocalWindowInfo.current
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val peers = status?.peers?.filterNot { it.isSelf }?.mapTo(ArrayList()) { it.deviceId }
-    var initialPeers by rememberSaveable { mutableStateOf(peers) }
-    LaunchedEffect(peers) {
-        if (initialPeers == null) initialPeers = peers
+    val peerIds: List<String>? = status?.peers?.filterNot { it.isSelf }?.map { it.deviceId }
+    // Store immutable serialized baseline peer IDs in rememberSaveable (avoids MutableCollectionMutableState).
+    var initialPeersSerialized by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(peerIds) {
+        if (initialPeersSerialized == null && peerIds != null) {
+            initialPeersSerialized = peerIds.joinToString("\n")
+        }
     }
-    val joined = initialPeers?.let { initial -> peers?.any { it !in initial } } == true
+    val initialPeerSet: Set<String>? = remember(initialPeersSerialized) {
+        initialPeersSerialized?.let { raw ->
+            if (raw.isEmpty()) emptySet() else raw.split('\n').toSet()
+        }
+    }
+    val joined = initialPeerSet?.let { initial -> peerIds?.any { it !in initial } } == true
+    LaunchedEffect(joined) {
+        if (joined) actions.confirmFeedback()
+    }
+
     var onScreen by remember { mutableStateOf(false) }
     var generation by remember { mutableIntStateOf(0) }
     var offer by remember { mutableStateOf<PinOffer?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var secondsLeft by remember { mutableIntStateOf(0) }
     val visible = active && onScreen && window.isWindowFocused && lifecycleState == Lifecycle.State.RESUMED
-    val shouldIssue = visible && initialPeers != null && !joined
+    val shouldIssue = visible && initialPeerSet != null && !joined
 
     LaunchedEffect(shouldIssue, generation) {
         if (!shouldIssue) return@LaunchedEffect
@@ -277,26 +365,28 @@ private fun PinPairing(status: EngineStatus?, actions: ClipActions, active: Bool
     fun newPin() {
         offer = null
         error = null
-        initialPeers = peers
+        initialPeersSerialized = peerIds?.joinToString("\n")
         generation += 1
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth().onGloballyPositioned {
-            val bounds = it.boundsInWindow()
-            onScreen = bounds.width > 0 && bounds.height > 0
-        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned {
+                val bounds = it.boundsInWindow()
+                onScreen = bounds.width > 0 && bounds.height > 0
+            },
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         val shown = offer?.takeIf { shouldIssue }
         when {
             joined -> {
                 Text("Device joined. PIN rotation has stopped.", style = UniSyncCaption, color = c.text.secondary)
-                TextButton(onClick = ::newPin) { Text("New PIN") }
+                TextButton(onClick = ::newPin, modifier = Modifier.heightIn(min = 48.dp)) { Text("New PIN") }
             }
             error != null -> {
                 Text(error.orEmpty(), style = UniSyncCaption, color = c.text.secondary)
-                TextButton(onClick = ::newPin) { Text("Try again") }
+                TextButton(onClick = ::newPin, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
             }
             shown == null -> Text("Preparing PIN…", style = UniSyncCaption, color = c.text.secondary)
             else -> {
@@ -312,28 +402,39 @@ private fun PinPairing(status: EngineStatus?, actions: ClipActions, active: Bool
                     Text("Connect to Wi-Fi or use Nearby to pair.", style = UniSyncCaption, color = c.text.secondary)
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        if (offer === shown && System.currentTimeMillis() < shown.expiresAtMs) {
-                            copyPlainText(context, "UniSync PIN", shown.pin)
-                            actions.message("PIN copied")
-                        }
-                    }) { Text("Copy PIN") }
+                    OutlinedButton(
+                        onClick = {
+                            if (offer === shown && System.currentTimeMillis() < shown.expiresAtMs) {
+                                copyPlainText(context, "UniSync PIN", shown.pin)
+                                actions.confirmFeedback()
+                                actions.message("PIN copied")
+                            }
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Copy PIN") }
                     if (address != null) {
-                        OutlinedButton(onClick = {
-                            copyPlainText(context, "UniSync address", address)
-                            actions.message("$addressLabel copied")
-                        }) { Text(if (shown.listenAddress != null) "Copy address" else "Copy device ID") }
+                        OutlinedButton(
+                            onClick = {
+                                copyPlainText(context, "UniSync address", address)
+                                actions.confirmFeedback()
+                                actions.message("$addressLabel copied")
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text(if (shown.listenAddress != null) "Copy address" else "Copy device ID") }
                     }
-                    TextButton(onClick = ::newPin) { Text("New PIN") }
+                    TextButton(onClick = ::newPin, modifier = Modifier.heightIn(min = 48.dp)) { Text("New PIN") }
                 }
             }
         }
     }
 }
 
-/** Join a circle: 6-digit PIN + Host:Port / iroh NodeId, or paste a `unisync://pair/v1/…` link. */
+/** Join a circle: scan QR via CameraX, enter 6-digit PIN + Host:Port / iroh NodeId, or paste link. */
 @Composable
-internal fun JoinCircleCard(actions: ClipActions) {
+internal fun JoinCircleCard(
+    actions: ClipActions,
+    onOpenScanner: (() -> Unit)? = null
+) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -349,11 +450,39 @@ internal fun JoinCircleCard(actions: ClipActions) {
             Text("Join a Circle", style = MaterialTheme.typography.titleSmall, color = c.text.primary)
         }
         Text(
-            "Enter the PIN shown on your Mac, Windows or Linux device and its address.",
+            "Scan a QR code from your Mac, Windows or Linux device, or enter its 6-digit PIN and address.",
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary,
             modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
         )
+        if (onOpenScanner != null) {
+            Button(
+                onClick = onOpenScanner,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = c.accent.solid,
+                    contentColor = c.accent.onSolid
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+            ) {
+                Icon(UniSyncIcons.QrScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(8.dp))
+                Text("Scan QR code")
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                HorizontalDivider(color = c.border.subtle, modifier = Modifier.weight(1f))
+                Text("or enter PIN", style = UniSyncCaption, color = c.text.secondary)
+                HorizontalDivider(color = c.border.subtle, modifier = Modifier.weight(1f))
+            }
+        }
         PinInput(value = pin, onValueChange = { pin = it })
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(
@@ -380,8 +509,10 @@ internal fun JoinCircleCard(actions: ClipActions) {
                     if (res?.optBoolean("ok", false) == true) {
                         pin = ""
                         addr = ""
+                        actions.confirmFeedback()
                         actions.message("Paired — device joined your Circle")
                     } else {
+                        actions.rejectFeedback()
                         actions.message(res?.errorText("Pairing failed. Check the PIN and address.") ?: "Pairing failed. Check the PIN and address.")
                     }
                 }
@@ -396,7 +527,7 @@ internal fun JoinCircleCard(actions: ClipActions) {
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             HorizontalDivider(color = c.border.subtle, modifier = Modifier.weight(1f))
-            Text("or", style = UniSyncCaption, color = c.text.tertiary)
+            Text("or paste link", style = UniSyncCaption, color = c.text.secondary)
             HorizontalDivider(color = c.border.subtle, modifier = Modifier.weight(1f))
         }
 
@@ -409,11 +540,14 @@ internal fun JoinCircleCard(actions: ClipActions) {
             colors = uniSyncFieldColors(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             trailingIcon = {
-                TextButton(onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val pasted = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                    if (!pasted.isNullOrBlank()) uri = pasted.trim()
-                }) { Text("Paste", color = c.accent.fg) }
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val pasted = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                        if (!pasted.isNullOrBlank()) uri = pasted.trim()
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) { Text("Paste", color = c.accent.fg) }
             },
             modifier = Modifier.fillMaxWidth()
         )
@@ -431,8 +565,10 @@ internal fun JoinCircleCard(actions: ClipActions) {
                     busyUri = false
                     if (res?.optBoolean("ok", false) == true) {
                         uri = ""
+                        actions.confirmFeedback()
                         actions.message("Joined your Circle")
                     } else {
+                        actions.rejectFeedback()
                         actions.message(res?.errorText("Couldn't join with that link.") ?: "Couldn't join with that link.")
                     }
                 }

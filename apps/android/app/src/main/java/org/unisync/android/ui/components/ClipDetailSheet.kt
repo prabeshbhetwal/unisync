@@ -1,5 +1,7 @@
 package org.unisync.android.ui.components
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -9,8 +11,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,7 +26,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
-import org.unisync.android.ui.state.AttachmentRequest
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -40,24 +44,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.absoluteTime
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.parseColorClip
+import org.unisync.android.ui.state.rememberFullImageBitmap
 import org.unisync.android.ui.state.textStats
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncCode
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
 
-/** WCAG-ish contrast ratio of [color] against white and black → `AA ✓` readouts. */
+/** WCAG contrast ratio of [a] against [b] → `AA ✓` readouts. */
 private fun contrastRatio(a: Color, b: Color): Double {
     val la = a.luminance().toDouble() + 0.05
     val lb = b.luminance().toDouble() + 0.05
@@ -70,12 +80,13 @@ private fun CopyChipRow(label: String, value: String, onCopy: (String) -> Unit) 
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(c.surface.overlay)
             .padding(start = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(label, style = UniSyncCaption, color = c.text.tertiary, modifier = Modifier.padding(end = 12.dp))
+        Text(label, style = UniSyncCaption, color = c.text.secondary, modifier = Modifier.padding(end = 12.dp))
         Text(
             value,
             fontFamily = FontFamily.Monospace,
@@ -97,6 +108,7 @@ private fun DetailBody(
     onCopyValue: (String) -> Unit
 ) {
     val c = UniSyncTheme.colors
+    val context = LocalContext.current
     val text = item.displayText()
     if (editing) {
         OutlinedTextField(
@@ -125,13 +137,15 @@ private fun DetailBody(
                         CopyChipRow("RGB", parsed.rgb, onCopyValue)
                     }
                 }
+                CopyChipRow("HSL", parsed.hsl, onCopyValue)
+                CopyChipRow("Alpha", parsed.alpha, onCopyValue)
                 val onWhite = contrastRatio(parsed.color, Color.White)
                 val onBlack = contrastRatio(parsed.color, Color.Black)
                 Text(
                     text = "vs white ${String.format(Locale.ROOT, "%.1f", onWhite)}:1 ${if (onWhite >= 4.5) "AA ✓" else "—"}" +
                         "  ·  vs black ${String.format(Locale.ROOT, "%.1f", onBlack)}:1 ${if (onBlack >= 4.5) "AA ✓" else "—"}",
                     style = UniSyncCaption,
-                    color = c.text.tertiary
+                    color = c.text.secondary
                 )
             }
         }
@@ -155,22 +169,85 @@ private fun DetailBody(
         }
 
         ClipKind.IMAGE -> {
+            val fullImage = rememberFullImageBitmap(context, item)
+            val shape = RoundedCornerShape(12.dp)
+            val checkerLight = c.surface.overlay
+            val checkerDark = c.surface.raised
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(180.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(c.surface.overlay)
-                    .border(1.dp, c.border.subtle, RoundedCornerShape(8.dp)),
+                    .heightIn(min = 180.dp, max = 320.dp)
+                    .clip(shape)
+                    .border(1.dp, c.border.subtle, shape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(UniSyncIcons.TypeImage, null, tint = c.contentType.image, modifier = Modifier.size(56.dp))
+                // 8 dp checkerboard canvas so transparent PNGs remain crisp in light & dark themes.
+                Canvas(Modifier.matchParentSize()) {
+                    val cell = 8.dp.toPx()
+                    val cols = (size.width / cell).toInt() + 1
+                    val rows = (size.height / cell).toInt() + 1
+                    for (r in 0 until rows) {
+                        for (col in 0 until cols) {
+                            drawRect(
+                                color = if ((r + col) % 2 == 0) checkerLight else checkerDark,
+                                topLeft = Offset(col * cell, r * cell),
+                                size = Size(cell, cell)
+                            )
+                        }
+                    }
+                }
+                if (fullImage != null) {
+                    Image(
+                        bitmap = fullImage,
+                        contentDescription = item.fileName ?: "Image preview",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .heightIn(min = 180.dp, max = 320.dp)
+                    )
+                } else {
+                    Icon(UniSyncIcons.TypeImage, null, tint = c.contentType.image, modifier = Modifier.size(56.dp))
+                }
             }
-            Text(
-                text = listOfNotNull(item.fileName, formatBytes(item.totalSizeBytes)).joinToString(" · "),
-                style = UniSyncCaption,
-                color = c.text.tertiary
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = listOfNotNull(item.fileName, formatBytes(item.totalSizeBytes)).joinToString(" · "),
+                    style = UniSyncCaption,
+                    color = c.text.secondary,
+                    modifier = Modifier.weight(1f)
+                )
+                if (item.blobCached) {
+                    UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
+                } else {
+                    UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
+                }
+            }
+            if (!item.ocrText.isNullOrBlank()) {
+                UniSyncCard(modifier = Modifier.fillMaxWidth(), containerColor = c.surface.raised) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(UniSyncIcons.Ocr, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
+                        Text(
+                            "Extracted text",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = c.text.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { onCopyValue(item.ocrText) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Copy text", color = c.accent.fg) }
+                    }
+                    SelectionContainer {
+                        Text(item.ocrText, style = MaterialTheme.typography.bodyMedium, color = c.text.primary)
+                    }
+                }
+            }
         }
 
         ClipKind.FILE -> {
@@ -186,10 +263,12 @@ private fun DetailBody(
                     UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
             }
-
         }
 
         else -> {
+            if (kind == ClipKind.URL && !item.urlTitle.isNullOrBlank()) {
+                Text(item.urlTitle, style = MaterialTheme.typography.titleSmall, color = c.text.primary)
+            }
             SelectionContainer {
                 Text(text, style = MaterialTheme.typography.bodyLarge, color = c.text.primary)
             }
@@ -200,7 +279,7 @@ private fun DetailBody(
                 Text(
                     "Link previews are off — UniSync never contacts sites unless you enable previews.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = c.text.tertiary
+                    color = c.text.secondary
                 )
             }
         }
@@ -209,8 +288,7 @@ private fun DetailBody(
 
 /**
  * Detail / edit sheet — `ModalBottomSheet` with 28 dp top radius (DESIGN.md §10.3).
- * Text-like clips can be edited inline; saving stores the edit as a new clip (the engine
- * bridge exposes capture, not in-place edit).
+ * Text-like clips can be edited inline; rich/code clips include "Copy as plain text".
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -219,6 +297,7 @@ fun ClipDetailSheet(
     thisDeviceId: String?,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
+    onCopyPlain: () -> Unit,
     onShare: () -> Unit,
     onOpen: () -> Unit,
     onSave: () -> Unit,
@@ -232,6 +311,7 @@ fun ClipDetailSheet(
     val c = UniSyncTheme.colors
     val kind = item.kind()
     val editable = kind == ClipKind.TEXT || kind == ClipKind.CODE || kind == ClipKind.RICH || kind == ClipKind.URL
+    val supportsPlainCopy = !item.isAttachment && (item.clipboardHtml != null || kind == ClipKind.RICH || kind == ClipKind.CODE)
     var editing by remember { mutableStateOf(false) }
     var draft by remember(item.id) { mutableStateOf(item.displayText()) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -249,6 +329,7 @@ fun ClipDetailSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .navigationBarsPadding(),
@@ -305,7 +386,7 @@ fun ClipDetailSheet(
                         enabled = draft.isNotBlank() && draft != item.displayText(),
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp),
+                            .heightIn(min = 48.dp),
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = c.accent.solid,
@@ -317,7 +398,7 @@ fun ClipDetailSheet(
                             editing = false
                             draft = item.displayText()
                         },
-                        modifier = Modifier.height(48.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                         shape = CircleShape
                     ) { Text("Cancel") }
                 }
@@ -326,7 +407,7 @@ fun ClipDetailSheet(
                     onClick = onCopy,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .heightIn(min = 48.dp),
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = c.accent.solid,
@@ -337,12 +418,25 @@ fun ClipDetailSheet(
                     Spacer(Modifier.size(8.dp))
                     Text(if (item.isAttachment) "Copy ${kind.label.lowercase()}" else "Copy")
                 }
+                if (supportsPlainCopy) {
+                    OutlinedButton(
+                        onClick = onCopyPlain,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        shape = CircleShape
+                    ) {
+                        Icon(UniSyncIcons.TypeText, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(8.dp))
+                        Text("Copy as plain text", color = c.text.primary)
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = onShare,
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp),
+                            .heightIn(min = 48.dp),
                         shape = CircleShape
                     ) {
                         Icon(UniSyncIcons.Share, null, modifier = Modifier.size(18.dp))
@@ -350,10 +444,22 @@ fun ClipDetailSheet(
                         Text("Share")
                     }
                     if (item.isAttachment) {
-                        OutlinedButton(onClick = onOpen, modifier = Modifier.weight(1f).height(48.dp)) {
+                        OutlinedButton(
+                            onClick = onOpen,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = CircleShape
+                        ) {
                             Text("Open")
                         }
-                        OutlinedButton(onClick = onSave, modifier = Modifier.weight(1f).height(48.dp)) {
+                        OutlinedButton(
+                            onClick = onSave,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = CircleShape
+                        ) {
                             Text("Save as")
                         }
                     } else if (editable) {
@@ -361,7 +467,7 @@ fun ClipDetailSheet(
                             onClick = { editing = true },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp),
+                                .heightIn(min = 48.dp),
                             shape = CircleShape
                         ) {
                             Icon(UniSyncIcons.Edit, null, modifier = Modifier.size(18.dp))
@@ -388,13 +494,15 @@ fun ClipDetailSheet(
                         if (!item.blobCached) {
                             TextButton(
                                 enabled = attachmentRequest == null,
-                                onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
+                                onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) },
+                                modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Download now") }
                         }
                         if (!item.keptOffline) {
                             TextButton(
                                 enabled = attachmentRequest == null,
-                                onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) }
+                                onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) },
+                                modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Keep offline") }
                         }
                     }
@@ -403,7 +511,7 @@ fun ClipDetailSheet(
                     onClick = onDelete,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                 ) {
                     Icon(UniSyncIcons.Delete, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))

@@ -5,15 +5,20 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
@@ -25,21 +30,22 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.unisync.android.nativebridge.PasteItem
-import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.canAutoCaptureFromDefaultIme
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.copyAttachments
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.state.ClipKind
+import org.unisync.android.ui.state.ImageThumbnailCache
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
-import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
+import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.relativeTime
@@ -48,11 +54,12 @@ import org.unisync.android.ui.theme.UniSyncExtendedColors
 import org.unisync.android.ui.theme.UniSyncPrefs
 
 /**
- * Layer 2: Built-in UniSync Clipboard Keyboard (IME), restyled with the Encrypted Precision
+ * Layer 2: Built-in UniSync Clipboard Switcher Keyboard (IME), restyled with the Encrypted Precision
  * tokens and the user's Dark/Light + accent choice (`UniSyncPrefs`).
  *
- * Android allows the current default IME to read the clipboard. Attachment insertion also
- * requires the focused editor to advertise support for that MIME type.
+ * Designed as a fast secondary clipboard-picker keyboard: switch to it from any text field to browse
+ * and paste your Circle history (or Grab the current clipboard), then tap `⌨` to return in one tap
+ * to your typing keyboard.
  */
 class UniSyncImeService : InputMethodService() {
 
@@ -113,6 +120,22 @@ class UniSyncImeService : InputMethodService() {
         super.onDestroy()
     }
 
+    private fun returnToPreviousKeyboard() {
+        val switched = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { switchToPreviousInputMethod() }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!switched) {
+            showKeyboardPicker()
+        }
+    }
+
+    private fun showKeyboardPicker() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showInputMethodPicker()
+    }
+
     private fun buildRoot(c: UniSyncExtendedColors): View {
         colors = c
         val ripple = c.accent.ring.argb()
@@ -120,20 +143,26 @@ class UniSyncImeService : InputMethodService() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(c.surface.base.argb())
         }
+        // Respect bottom gesture-bar / navigation bar insets so cards aren't hidden behind system bars.
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, navBottom)
+            insets
+        }
         root.addView(hairline(c.border.subtle.argb()))
 
-        // Header (44 dp): mark · UniSync · E2EE status · Grab · keyboard switcher
+        // Header: mark · UniSync · E2EE status · Grab · 1-tap previous keyboard switcher
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(6), dp(8), dp(6))
+            setPadding(dp(12), dp(4), dp(8), dp(4))
         }
         header.addView(MarkView(this, c.brand.from.argb(), c.brand.via.argb(), c.brand.to.argb()).apply {
             layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
         })
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), 0, 0, 0)
+            setPadding(dp(10), 0, dp(8), 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(imeLabel("UniSync", 15f, c.text.primary.argb(), bold = true))
@@ -149,10 +178,14 @@ class UniSyncImeService : InputMethodService() {
         )
         header.addView(
             pillButton("⌨", c.text.primary.argb(), c.surface.overlay.argb(), c.border.default.argb(), ripple) {
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.showInputMethodPicker()
+                returnToPreviousKeyboard()
             }.apply {
-                contentDescription = "Switch keyboard"
+                minWidth = dp(48)
+                contentDescription = "Return to previous keyboard. Long-press to choose keyboard."
+                setOnLongClickListener {
+                    showKeyboardPicker()
+                    true
+                }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -161,10 +194,10 @@ class UniSyncImeService : InputMethodService() {
         )
         root.addView(header)
 
-        // Filter chips: Recent · Pinned
+        // Filter chips: Recent · Pinned (>= 48 dp touch height)
         val chips = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(2), dp(12), dp(8))
+            setPadding(dp(12), dp(2), dp(12), dp(6))
         }
         chipRow = chips
         rebuildChips(c)
@@ -194,37 +227,51 @@ class UniSyncImeService : InputMethodService() {
         listOf("Recent" to false, "Pinned" to true).forEach { (text, pinned) ->
             val selected = showPinned == pinned
             val chip = imeLabel(
-                text, 12f,
+                text, 13f,
                 if (selected) c.accent.fg.argb() else c.text.secondary.argb(),
                 bold = selected
             ).apply {
                 gravity = Gravity.CENTER
-                minHeight = dp(32)
-                setPadding(dp(14), 0, dp(14), 0)
+                minHeight = dp(48)
+                minWidth = dp(48)
+                setPadding(dp(16), dp(8), dp(16), dp(8))
                 background = rippleBg(
                     if (selected) c.accent.subtle.argb() else c.surface.overlay.argb(),
-                    8f,
+                    10f,
                     if (selected) c.accent.border.argb() else c.border.default.argb(),
                     c.accent.ring.argb()
                 )
                 isClickable = true
-                contentDescription = "$text clips"
+                isFocusable = true
+                contentDescription = "$text clips" + if (selected) ", selected" else ""
                 setOnClickListener {
                     showPinned = pinned
                     rebuildChips(c)
                     refreshItems()
                 }
             }
-            row.addView(chip, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(8) })
+            row.addView(
+                chip,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8) }
+            )
         }
     }
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
         if (!canAutoCaptureFromDefaultIme(UniSyncPrefs.automaticClipboardSync(this), explicit = announce)) return
-        if (!isUniSyncKeyboardDefault(this)) return
+        if (!isUniSyncKeyboardDefault(this)) {
+            if (announce) {
+                Toast.makeText(
+                    this,
+                    "Switch to UniSync Clipboard Keyboard to grab, or use the Quick Settings tile.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            return
+        }
         if (!UniSyncForegroundService.profileDirectory(this).isDirectory) {
             if (announce) Toast.makeText(this, CaptureResult.UNAVAILABLE.message, Toast.LENGTH_SHORT).show()
             return
@@ -290,11 +337,14 @@ class UniSyncImeService : InputMethodService() {
         refreshJob = scope.launch {
             if (!UniSyncForegroundService.awaitEngine()) return@launch
             val (status, items) = withContext(Dispatchers.IO) {
-                val s = runCatching { UniSyncBridge.getStatus() }.getOrNull()
+                val s = UniSyncBridge.status.value ?: runCatching { UniSyncBridge.getStatus() }.getOrNull()
                 val list = runCatching { UniSyncBridge.searchItems("", showPinned, 30) }.getOrDefault(emptyList())
                 s to list
             }
-            val chip = buildE2eeChip(status, syncing = false, relayConfigured = false)
+            val relayActive = UniSyncBridge.relayConfigured.value ||
+                status?.relayConfigured == true ||
+                UniSyncPrefs.relayActive(this@UniSyncImeService)
+            val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
             e2eeLabel?.text = chip.label
             renderItems(c, items)
         }
@@ -306,8 +356,8 @@ class UniSyncImeService : InputMethodService() {
         if (items.isEmpty()) {
             container.addView(
                 imeLabel(
-                    if (showPinned) "No pinned clips yet." else "Use Grab to add the current clipboard.",
-                    13f, c.text.tertiary.argb()
+                    if (showPinned) "No pinned clips yet." else "Tap Grab to add the current clipboard.",
+                    13f, c.text.secondary.argb()
                 ).apply { setPadding(dp(4), dp(24), dp(4), dp(24)) }
             )
             return
@@ -321,6 +371,7 @@ class UniSyncImeService : InputMethodService() {
         val text = item.displayText()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            minimumHeight = dp(48)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = rippleBg(c.surface.raised.argb(), 12f, c.border.subtle.argb(), c.accent.ring.argb())
             isClickable = true
@@ -334,15 +385,25 @@ class UniSyncImeService : InputMethodService() {
                 if (item.isAttachment) pasteAttachment(item)
                 else currentInputConnection?.commitText(item.previewText, 1)
             }
-            // Long-press = pin / unpin
+            // Long-press = pin / unpin (await JNI completion before refreshing UI).
             setOnLongClickListener {
-                scope.launch(Dispatchers.IO) { runCatching { UniSyncBridge.setPinned(item.id, !item.isPinned) } }
-                Toast.makeText(
-                    this@UniSyncImeService,
-                    if (item.isPinned) "Unpinned" else "Pinned",
-                    Toast.LENGTH_SHORT
-                ).show()
-                refreshItems()
+                val nextPinned = !item.isPinned
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching { UniSyncBridge.setPinned(item.id, nextPinned).optBoolean("ok", true) }
+                            .getOrDefault(false)
+                    }
+                    Toast.makeText(
+                        this@UniSyncImeService,
+                        when {
+                            !ok -> "Couldn't update pin"
+                            nextPinned -> "Pinned"
+                            else -> "Unpinned"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshItems()
+                }
                 true
             }
         }
@@ -386,10 +447,7 @@ class UniSyncImeService : InputMethodService() {
                     addView(imeLabel(parsed?.hex ?: text.trim(), 14f, c.text.primary.argb(), mono = true))
                 }
             }
-            ClipKind.IMAGE -> imeLabel(
-                listOfNotNull(item.fileName ?: "Image", formatBytes(item.totalSizeBytes)).joinToString(" · "),
-                13f, c.text.secondary.argb()
-            )
+            ClipKind.IMAGE -> buildImageBody(c, item)
             ClipKind.FILE -> imeLabel(
                 listOfNotNull(
                     middleTruncate(item.fileName ?: text, 32),
@@ -403,5 +461,40 @@ class UniSyncImeService : InputMethodService() {
         body.setPadding(body.paddingLeft, body.paddingTop + dp(6), body.paddingRight, body.paddingBottom)
         card.addView(body)
         return card
+    }
+
+    private fun buildImageBody(c: UniSyncExtendedColors, item: PasteItem): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        if (!item.thumbnailB64.isNullOrBlank()) {
+            val thumbView = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = roundedBg(c.surface.overlay.argb(), 8f, c.border.subtle.argb())
+                clipToOutline = true
+                outlineProvider = ViewOutlineProvider.BACKGROUND
+                contentDescription = item.fileName ?: "Image thumbnail"
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(10) }
+            }
+            row.addView(thumbView)
+            scope.launch {
+                val bmp = ImageThumbnailCache.decodeThumbnail(item.id, item.thumbnailB64)
+                if (bmp != null && !bmp.isRecycled) {
+                    thumbView.setImageBitmap(bmp)
+                }
+            }
+        }
+        val subtitle = listOfNotNull(
+            item.fileName ?: "Image",
+            formatBytes(item.totalSizeBytes),
+            if (item.blobCached) "On device" else "Download needed"
+        ).joinToString(" · ")
+        row.addView(
+            imeLabel(subtitle, 13f, c.text.secondary.argb()).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        return row
     }
 }

@@ -1,16 +1,20 @@
 package org.unisync.android.ui
 
+import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
-import android.content.ClipboardManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
+import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
@@ -31,13 +35,16 @@ import org.unisync.android.ui.theme.resolveDarkTheme
  */
 class MainActivity : ComponentActivity() {
     private var profileReady by mutableStateOf(false)
+    private var requestedTab by mutableStateOf<String?>(null)
     private val migration by viewModels<AndroidMigrationModel>()
     private var resumed = false
     private var emptyReadRetry: Job? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureWhileFocused() }
 
+    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedTab = intent?.getStringExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)
         startProfile()
 
         clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
@@ -45,6 +52,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             val prefs = rememberUniSyncPrefsState()
             val dark = resolveDarkTheme(prefs.themeMode)
+            val windowSizeClass = calculateWindowSizeClass(this)
+            var showMigration by rememberSaveable { mutableStateOf(false) }
+
             // Edge-to-edge with transparent bars; icon contrast follows the in-app theme.
             DisposableEffect(dark) {
                 enableEdgeToEdge(
@@ -53,13 +63,43 @@ class MainActivity : ComponentActivity() {
                 )
                 onDispose { }
             }
-            if (profileReady) {
-                UniSyncApp(prefs)
-            } else {
+
+            if (showMigration && !profileReady) {
                 UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
-                    AndroidMigrationScreen(model = migration, onReady = ::startProfile)
+                    AndroidMigrationScreen(
+                        model = migration,
+                        onReady = {
+                            showMigration = false
+                            prefs.updateOnboardingDone(true)
+                            startProfile()
+                        },
+                        onBack = { showMigration = false }
+                    )
                 }
+            } else {
+                UniSyncApp(
+                    prefs = prefs,
+                    widthSizeClass = windowSizeClass.widthSizeClass,
+                    profileReady = profileReady,
+                    requestedTab = requestedTab,
+                    onConsumeRequestedTab = { requestedTab = null },
+                    onEnsureProfile = {
+                        if (!profileReady) {
+                            migration.startFresh(this)
+                            startProfile()
+                        }
+                    },
+                    onOpenMigration = if (!profileReady) ({ showMigration = true }) else null
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)?.let { tab ->
+            requestedTab = tab
         }
     }
 

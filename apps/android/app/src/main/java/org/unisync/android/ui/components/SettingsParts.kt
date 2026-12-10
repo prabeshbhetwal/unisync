@@ -8,13 +8,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -25,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -100,8 +107,8 @@ fun SettingRow(
 fun UniSyncSwitch(
     checked: Boolean,
     onCheckedChange: ((Boolean) -> Unit)?,
-    enabled: Boolean = true,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val c = UniSyncTheme.colors
     Switch(
@@ -128,19 +135,28 @@ fun UniSyncSwitch(
 
 /**
  * Accent picker: 6 circular swatches (`solid` of the current mode) with a 2 dp ring and a check
- * on the selected one, caption label beneath. Changing it re-themes the whole app live.
+ * on the selected one, caption label beneath. Every swatch guarantees >= 48x48 dp touch target
+ * and wraps gracefully at 200% font scale.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AccentPicker(selected: AccentName, onSelect: (AccentName) -> Unit, modifier: Modifier = Modifier) {
     val c = UniSyncTheme.colors
-    Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    FlowRow(
+        modifier = modifier
+            .fillMaxWidth()
+            .selectableGroup(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         AccentName.entries.forEach { name ->
             val tokens = UniSyncPalettes.accent(name, c.isDark)
             val isSelected = name == selected
             Column(
                 modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable(role = Role.RadioButton) { onSelect(name) }
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelect(name) }
                     .padding(horizontal = 4.dp, vertical = 4.dp)
                     .semantics { contentDescription = "${name.label} accent" + if (isSelected) ", selected" else "" },
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -148,13 +164,13 @@ fun AccentPicker(selected: AccentName, onSelect: (AccentName) -> Unit, modifier:
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .border(
-                            BorderStroke(2.dp, if (isSelected) tokens.ring else androidx.compose.ui.graphics.Color.Transparent),
+                            BorderStroke(2.dp, if (isSelected) tokens.ring else Color.Transparent),
                             CircleShape
                         )
-                        .padding(4.dp)
+                        .padding(6.dp)
                         .clip(CircleShape)
                         .background(tokens.solid),
                     contentAlignment = Alignment.Center
@@ -171,7 +187,7 @@ fun AccentPicker(selected: AccentName, onSelect: (AccentName) -> Unit, modifier:
                 Text(
                     text = name.label,
                     style = UniSyncCaption,
-                    color = if (isSelected) c.text.primary else c.text.tertiary
+                    color = if (isSelected) c.text.primary else c.text.secondary
                 )
             }
         }

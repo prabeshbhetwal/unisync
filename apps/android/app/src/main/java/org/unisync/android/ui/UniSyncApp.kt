@@ -1,23 +1,29 @@
 package org.unisync.android.ui
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -28,18 +34,25 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,15 +65,18 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.LocalAttachment
 import org.unisync.android.clipboard.saveAttachment
-import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.E2eeStatusChip
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
@@ -75,12 +91,14 @@ import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.ClipFilter
 import org.unisync.android.ui.state.FileAction
 import org.unisync.android.ui.state.PendingDeletes
+import org.unisync.android.ui.state.UniSyncHaptics
 import org.unisync.android.ui.state.buildE2eeChip
+import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
-/** Bottom-navigation destinations (Clipboard · Send · Circle · Capture · Settings). */
+/** Top-level destinations (Clipboard · Send · Circle · Capture · Settings) with filled & outlined icons. */
 enum class AppTab(val label: String) {
     CLIPBOARD("Clipboard"),
     SEND("Send"),
@@ -88,7 +106,7 @@ enum class AppTab(val label: String) {
     CAPTURE("Capture"),
     SETTINGS("Settings");
 
-    val icon: ImageVector
+    val selectedIcon: ImageVector
         get() = when (this) {
             CLIPBOARD -> UniSyncIcons.Clipboard
             SEND -> UniSyncIcons.Share
@@ -96,28 +114,63 @@ enum class AppTab(val label: String) {
             CAPTURE -> UniSyncIcons.Capture
             SETTINGS -> UniSyncIcons.Settings
         }
+
+    val unselectedIcon: ImageVector
+        get() = when (this) {
+            CLIPBOARD -> UniSyncIcons.ClipboardOutlined
+            SEND -> UniSyncIcons.SendOutlined
+            CIRCLE -> UniSyncIcons.CircleOutlined
+            CAPTURE -> UniSyncIcons.CaptureOutlined
+            SETTINGS -> UniSyncIcons.SettingsOutlined
+        }
 }
 
-/** Root composable: theme + onboarding gate + 4-tab scaffold. */
+/** Root composable: theme + onboarding gate + adaptive 5-destination scaffold. */
 @Composable
-fun UniSyncApp(prefs: UniSyncPrefsState) {
+fun UniSyncApp(
+    prefs: UniSyncPrefsState,
+    widthSizeClass: WindowWidthSizeClass = WindowWidthSizeClass.Compact,
+    profileReady: Boolean = true,
+    requestedTab: String? = null,
+    onConsumeRequestedTab: () -> Unit = {},
+    onEnsureProfile: () -> Unit = {},
+    onOpenMigration: (() -> Unit)? = null
+) {
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
-        var tabOrdinal by rememberSaveable { mutableStateOf(AppTab.CLIPBOARD.ordinal) }
-        if (!prefs.onboardingDone) {
+        var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
+
+        LaunchedEffect(requestedTab) {
+            when (requestedTab) {
+                UniSyncForegroundService.TAB_SEND -> {
+                    tabOrdinal = AppTab.SEND.ordinal
+                    onConsumeRequestedTab()
+                }
+                UniSyncForegroundService.TAB_CIRCLE -> {
+                    tabOrdinal = AppTab.CIRCLE.ordinal
+                    onConsumeRequestedTab()
+                }
+            }
+        }
+
+        if (!profileReady || !prefs.onboardingDone) {
             OnboardingScreen(
                 prefs = prefs,
                 onStartLocal = {
+                    onEnsureProfile()
                     tabOrdinal = AppTab.CLIPBOARD.ordinal
                     prefs.updateOnboardingDone(true)
                 },
                 onPairDevice = {
+                    onEnsureProfile()
                     tabOrdinal = AppTab.CIRCLE.ordinal
                     prefs.updateOnboardingDone(true)
-                }
+                },
+                onOpenMigration = onOpenMigration
             )
         } else {
             MainScaffold(
                 prefs = prefs,
+                widthSizeClass = widthSizeClass,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal }
             )
@@ -126,7 +179,12 @@ fun UniSyncApp(prefs: UniSyncPrefsState) {
 }
 
 @Composable
-private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (AppTab) -> Unit) {
+private fun MainScaffold(
+    prefs: UniSyncPrefsState,
+    widthSizeClass: WindowWidthSizeClass,
+    tab: AppTab,
+    onTabChange: (AppTab) -> Unit
+) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val view = LocalView.current
@@ -136,6 +194,36 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
     var showEncryption by rememberSaveable { mutableStateOf(false) }
     var fileChoices by remember { mutableStateOf<List<LocalAttachment>>(emptyList()) }
     var choiceAction by remember { mutableStateOf(FileAction.OPEN) }
+
+    val clipboardListState = rememberLazyListState()
+    val sendListState = rememberLazyListState()
+    val circleListState = rememberLazyListState()
+    val captureListState = rememberLazyListState()
+    val settingsListState = rememberLazyListState()
+
+    fun listStateFor(target: AppTab): LazyListState = when (target) {
+        AppTab.CLIPBOARD -> clipboardListState
+        AppTab.SEND -> sendListState
+        AppTab.CIRCLE -> circleListState
+        AppTab.CAPTURE -> captureListState
+        AppTab.SETTINGS -> settingsListState
+    }
+
+    val activeListState = listStateFor(tab)
+    val isScrolled by remember(activeListState) {
+        derivedStateOf {
+            activeListState.firstVisibleItemIndex > 0 || activeListState.firstVisibleItemScrollOffset > 0
+        }
+    }
+
+    fun selectOrScrollTop(target: AppTab) {
+        if (target == tab) {
+            scope.launch { listStateFor(target).animateScrollToItem(0) }
+        } else {
+            onTabChange(target)
+        }
+    }
+
     val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val path = toSave
         toSave = null
@@ -143,12 +231,14 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
             result.data?.data?.let { target ->
                 scope.launch {
                     val saved = context.saveAttachment(path, target)
+                    if (saved) UniSyncHaptics.confirm(view) else UniSyncHaptics.reject(view)
                     snackbar.currentSnackbarData?.dismiss()
                     snackbar.showSnackbar(if (saved) "File saved" else "Couldn't save this file")
                 }
             }
         }
     }
+
     fun chooseDestination(file: LocalAttachment) {
         toSave = file.file.path
         try {
@@ -162,8 +252,17 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
             throw e
         }
     }
+
     val actions = remember(context, view, scope, snackbar, prefs, savePicker) {
-        ClipActions(context, scope, snackbar, prefs, view::hasWindowFocus) { files, action ->
+        ClipActions(
+            context = context,
+            scope = scope,
+            snackbar = snackbar,
+            prefs = prefs,
+            hasWindowFocus = view::hasWindowFocus,
+            hapticConfirm = { UniSyncHaptics.confirm(view) },
+            hapticReject = { UniSyncHaptics.reject(view) }
+        ) { files, action ->
             if (files.size == 1 && action == FileAction.SAVE) chooseDestination(files.first())
             else {
                 fileChoices = files
@@ -171,18 +270,26 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
             }
         }
     }
+
     if (fileChoices.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = { fileChoices = emptyList() },
+            containerColor = c.surface.floating,
+            titleContentColor = c.text.primary,
+            textContentColor = c.text.secondary,
+            shape = RoundedCornerShape(16.dp),
             title = { Text(if (choiceAction == FileAction.SAVE) "Choose a file to save" else "Choose a file to open") },
             text = {
                 LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
                     items(fileChoices.size) { index ->
                         val file = fileChoices[index]
-                        TextButton(onClick = {
-                            fileChoices = emptyList()
-                            actions.performFileAction(listOf(file), choiceAction)
-                        }) { Text(file.file.name) }
+                        TextButton(
+                            onClick = {
+                                fileChoices = emptyList()
+                                actions.performFileAction(listOf(file), choiceAction)
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text(file.file.name, color = c.text.primary) }
                     }
                 }
             },
@@ -191,14 +298,25 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
     }
 
     val stateVersion by UniSyncBridge.stateVersion.collectAsState()
+    val status by UniSyncBridge.status.collectAsState()
+    val bridgeRelayActive by UniSyncBridge.relayConfigured.collectAsState()
     val pending by PendingDeletes.pending.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
-    var filterOrdinal by rememberSaveable { mutableStateOf(ClipFilter.ALL.ordinal) }
+    var filterOrdinal by rememberSaveable { mutableIntStateOf(ClipFilter.ALL.ordinal) }
     val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
-    var status by remember { mutableStateOf<EngineStatus?>(null) }
     var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
     var syncing by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    // Predictive Back: clear active search/filter first, then return to Clipboard from other tabs.
+    BackHandler(enabled = tab != AppTab.CLIPBOARD || query.isNotEmpty() || filter != ClipFilter.ALL) {
+        if (tab == AppTab.CLIPBOARD) {
+            if (query.isNotEmpty()) query = ""
+            else if (filter != ClipFilter.ALL) filterOrdinal = ClipFilter.ALL.ordinal
+        } else {
+            onTabChange(AppTab.CLIPBOARD)
+        }
+    }
 
     status?.nearbyPairing?.takeIf { it.incoming }?.let { prompt ->
         var responding by remember(prompt.requestId) { mutableStateOf(false) }
@@ -208,51 +326,87 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
                 val result = withContext(Dispatchers.IO) {
                     runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve) }.getOrNull()
                 }
-                if (result?.optBoolean("ok") != true) {
+                if (result?.optBoolean("ok") == true) {
+                    if (approve) actions.confirmFeedback() else actions.rejectFeedback()
+                } else {
                     responding = false
+                    actions.rejectFeedback()
                     actions.message(result?.optString("error") ?: "Pairing request expired")
                 }
             }
         }
         AlertDialog(
             onDismissRequest = { if (!responding) respond(false) },
+            containerColor = c.surface.floating,
+            titleContentColor = c.text.primary,
+            textContentColor = c.text.secondary,
+            shape = RoundedCornerShape(16.dp),
             title = { Text("Pair with ${prompt.deviceName}?") },
             text = { Text("${prompt.platform} · Confirm the requesting device shows code ${prompt.code}.") },
-            confirmButton = { TextButton(enabled = !responding, onClick = { respond(true) }) { Text("Approve") } },
-            dismissButton = { TextButton(enabled = !responding, onClick = { respond(false) }) { Text("Deny") } }
+            confirmButton = {
+                TextButton(enabled = !responding, onClick = { respond(true) }) {
+                    Text("Approve", color = c.accent.fg)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !responding, onClick = { respond(false) }) {
+                    Text("Deny", color = c.status.danger.fg)
+                }
+            }
         )
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        scope.launch {
-            val fresh = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.refreshConnectivity() }
-                runCatching { UniSyncBridge.getStatus() }.getOrNull()
-            }
-            if (fresh != null) status = fresh
+        scope.launch(Dispatchers.IO) {
+            runCatching { UniSyncBridge.refreshConnectivity() }
         }
     }
 
     LaunchedEffect(stateVersion, query) {
         if (query.isNotEmpty()) delay(120) // search debounce
-        val loaded = withContext(Dispatchers.IO) {
-            val s = runCatching { UniSyncBridge.getStatus() }.getOrNull()
-            val list = runCatching { UniSyncBridge.searchItems(query, false, 200) }.getOrDefault(emptyList())
-            s to list
+        items = withContext(Dispatchers.IO) {
+            runCatching { UniSyncBridge.searchItems(query, false, 200) }.getOrDefault(emptyList())
         }
-        status = loaded.first
-        items = loaded.second
     }
 
-    // Presence can go stale when an engine event is dropped. Re-read status on a short interval
-    // without reloading the clipboard list.
+    // Gentle periodic presence refresh via shared debounced UniSyncBridge status flow.
     LaunchedEffect(Unit) {
+        UniSyncBridge.refreshStatus(force = true)
         while (true) {
-            delay(4_000)
-            val fresh = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.getStatus() }.getOrNull()
+            delay(5_000)
+            UniSyncBridge.refreshStatus(force = true)
+        }
+    }
+
+    // Remote arrival Snackbars (DESIGN.md §8.6): coalesce rapid bursts and offer one-tap Copy.
+    LaunchedEffect(Unit) {
+        val batch = mutableListOf<PasteItem>()
+        var flushJob: Job? = null
+        UniSyncBridge.remotePastes.collect { item ->
+            batch.add(item)
+            flushJob?.cancel()
+            flushJob = launch {
+                delay(450)
+                val snapshot = batch.toList()
+                batch.clear()
+                if (snapshot.isEmpty()) return@launch
+                val latest = snapshot.last()
+                val device = latest.originDeviceName.ifBlank { "Paired device" }
+                val message = if (snapshot.size == 1) {
+                    "↓ From $device · ${latest.kind().label}"
+                } else {
+                    "↓ ${snapshot.size} items from $device"
+                }
+                snackbar.currentSnackbarData?.dismiss()
+                val res = snackbar.showSnackbar(
+                    message = message,
+                    actionLabel = "Copy",
+                    duration = SnackbarDuration.Short
+                )
+                if (res == SnackbarResult.ActionPerformed) {
+                    actions.copy(latest)
+                }
             }
-            if (fresh != null) status = fresh
         }
     }
 
@@ -273,11 +427,16 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
         }
     }
 
-    val chip = buildE2eeChip(status, syncing, prefs.relayUrl.isNotBlank())
+    val relayConfigured = bridgeRelayActive || status?.relayConfigured == true || prefs.relayActive
+    val chip = buildE2eeChip(status, syncing, relayConfigured)
     if (showEncryption && status?.nearbyPairing?.incoming != true && fileChoices.isEmpty()) {
         AlertDialog(
             onDismissRequest = { showEncryption = false },
-            icon = { Icon(UniSyncIcons.E2eeOnline, contentDescription = null) },
+            containerColor = c.surface.floating,
+            titleContentColor = c.text.primary,
+            textContentColor = c.text.secondary,
+            shape = RoundedCornerShape(16.dp),
+            icon = { Icon(UniSyncIcons.E2eeOnline, contentDescription = null, tint = c.accent.fg) },
             title = { Text("End-to-end encryption") },
             text = {
                 Column(
@@ -292,36 +451,47 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
             confirmButton = { TextButton(onClick = { showEncryption = false }) { Text("Done") } }
         )
     }
+
     val visibleItems = items.filter { it.id !in pending && filter.matches(it) }
     val secondsLeft = pending.values.maxOrNull()?.let { ((it - nowMs) / 1000L).toInt() } ?: 0
+    val useRail = widthSizeClass != WindowWidthSizeClass.Compact
 
     Scaffold(
         containerColor = c.surface.canvas,
         topBar = {
             UniSyncTopBar(
                 chip = chip,
+                scrolled = isScrolled,
                 onChipClick = { showEncryption = true },
                 onCaptureNow = actions::captureNow
             )
         },
         bottomBar = {
-            Column {
-                HorizontalDivider(color = c.border.subtle)
-                NavigationBar(containerColor = c.surface.base, tonalElevation = 0.dp) {
-                    AppTab.entries.forEach { item ->
-                        NavigationBarItem(
-                            selected = item == tab,
-                            onClick = { onTabChange(item) },
-                            icon = { Icon(item.icon, contentDescription = null) },
-                            label = { Text(item.label, style = MaterialTheme.typography.labelMedium) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = c.accent.fg,
-                                selectedTextColor = c.accent.fg,
-                                indicatorColor = c.accent.subtle,
-                                unselectedIconColor = c.text.secondary,
-                                unselectedTextColor = c.text.secondary
+            if (!useRail) {
+                Column {
+                    HorizontalDivider(color = c.border.subtle)
+                    NavigationBar(containerColor = c.surface.base, tonalElevation = 0.dp) {
+                        AppTab.entries.forEach { item ->
+                            val selected = item == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { selectOrScrollTop(item) },
+                                icon = {
+                                    Icon(
+                                        if (selected) item.selectedIcon else item.unselectedIcon,
+                                        contentDescription = null
+                                    )
+                                },
+                                label = { Text(item.label, style = MaterialTheme.typography.labelMedium) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = c.accent.fg,
+                                    selectedTextColor = c.accent.fg,
+                                    indicatorColor = c.accent.subtle,
+                                    unselectedIconColor = c.text.secondary,
+                                    unselectedTextColor = c.text.secondary
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
@@ -338,69 +508,146 @@ private fun MainScaffold(prefs: UniSyncPrefsState, tab: AppTab, onTabChange: (Ap
             }
         }
     ) { padding ->
-        Crossfade(
-            targetState = tab,
-            animationSpec = tween(180),
+        Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
-            label = "tab"
-        ) { current ->
-            when (current) {
-                AppTab.CLIPBOARD -> ClipboardScreen(
-                    items = visibleItems,
-                    status = status,
-                    query = query,
-                    onQueryChange = { query = it },
-                    filter = filter,
-                    onFilterChange = { filterOrdinal = it.ordinal },
-                    pendingRemovalCount = pending.size,
-                    pendingSecondsLeft = secondsLeft,
-                    nowMs = nowMs,
-                    actions = actions,
-                    onUndoRemovals = PendingDeletes::undoAll
-                )
-                AppTab.SEND -> SendFilesScreen(status = status, actions = actions)
-                AppTab.CIRCLE -> CircleScreen(status = status, actions = actions, active = tab == AppTab.CIRCLE)
-                AppTab.CAPTURE -> CaptureScreen(prefs = prefs, actions = actions)
-                AppTab.SETTINGS -> SettingsScreen(prefs = prefs, status = status, actions = actions)
+                .padding(padding)
+        ) {
+            if (useRail) {
+                NavigationRail(
+                    containerColor = c.surface.base,
+                    modifier = Modifier.fillMaxHeight()
+                ) {
+                    AppTab.entries.forEach { item ->
+                        val selected = item == tab
+                        NavigationRailItem(
+                            selected = selected,
+                            onClick = { selectOrScrollTop(item) },
+                            icon = {
+                                Icon(
+                                    if (selected) item.selectedIcon else item.unselectedIcon,
+                                    contentDescription = null
+                                )
+                            },
+                            label = { Text(item.label, style = MaterialTheme.typography.labelMedium) },
+                            colors = NavigationRailItemDefaults.colors(
+                                selectedIconColor = c.accent.fg,
+                                selectedTextColor = c.accent.fg,
+                                indicatorColor = c.accent.subtle,
+                                unselectedIconColor = c.text.secondary,
+                                unselectedTextColor = c.text.secondary
+                            )
+                        )
+                    }
+                }
+                VerticalDivider(color = c.border.subtle)
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Crossfade(
+                    targetState = tab,
+                    animationSpec = tween(if (ValueAnimator.areAnimatorsEnabled()) 180 else 0),
+                    modifier = Modifier
+                        .widthIn(max = 840.dp)
+                        .fillMaxSize(),
+                    label = "tab"
+                ) { current ->
+                    when (current) {
+                        AppTab.CLIPBOARD -> ClipboardScreen(
+                            items = visibleItems,
+                            status = status,
+                            query = query,
+                            onQueryChange = { query = it },
+                            filter = filter,
+                            onFilterChange = { filterOrdinal = it.ordinal },
+                            pendingRemovalCount = pending.size,
+                            pendingSecondsLeft = secondsLeft,
+                            nowMs = nowMs,
+                            actions = actions,
+                            onUndoRemovals = PendingDeletes::undoAll,
+                            listState = clipboardListState
+                        )
+                        AppTab.SEND -> SendFilesScreen(
+                            prefs = prefs,
+                            status = status,
+                            actions = actions,
+                            listState = sendListState
+                        )
+                        AppTab.CIRCLE -> CircleScreen(
+                            status = status,
+                            actions = actions,
+                            active = tab == AppTab.CIRCLE,
+                            listState = circleListState
+                        )
+                        AppTab.CAPTURE -> CaptureScreen(
+                            prefs = prefs,
+                            actions = actions,
+                            listState = captureListState
+                        )
+                        AppTab.SETTINGS -> SettingsScreen(
+                            prefs = prefs,
+                            status = status,
+                            actions = actions,
+                            listState = settingsListState
+                        )
+                    }
+                }
             }
         }
     }
 }
 
-/** Top app bar (64 dp, `surface.canvas`): brand mark · UniSync · E2EE chip · Capture now. */
+/**
+ * Scroll-reactive top app bar (min 64 dp for 200% font scaling):
+ * transitions smoothly from `surface.canvas` to `surface.base` with bottom hairline when scrolled.
+ */
 @Composable
 private fun UniSyncTopBar(
     chip: org.unisync.android.ui.state.E2eeChipModel,
+    scrolled: Boolean,
     onChipClick: () -> Unit,
     onCaptureNow: () -> Unit
 ) {
     val c = UniSyncTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(c.surface.canvas)
-            .statusBarsPadding()
-            .height(64.dp)
-            .padding(start = UniSyncSpacing.screen, end = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        UniSyncMark(size = 32.dp)
-        Text(
-            "UniSync",
-            style = MaterialTheme.typography.titleLarge,
-            color = c.text.primary,
-            modifier = Modifier.weight(1f),
-            maxLines = 1
-        )
-        E2eeStatusChip(model = chip, onClick = onChipClick)
-        UniSyncIconButton(
-            icon = UniSyncIcons.Capture,
-            contentDescription = "Capture now",
-            onClick = onCaptureNow,
-            tint = c.accent.fg
-        )
+    val targetBg = if (scrolled) c.surface.base else c.surface.canvas
+    val bgColor by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = tween(if (ValueAnimator.areAnimatorsEnabled()) 180 else 0),
+        label = "topbar-bg"
+    )
+    Column(modifier = Modifier.background(bgColor)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .heightIn(min = 64.dp)
+                .padding(start = UniSyncSpacing.screen, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            UniSyncMark(size = 32.dp)
+            Text(
+                "UniSync",
+                style = MaterialTheme.typography.titleLarge,
+                color = c.text.primary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1
+            )
+            E2eeStatusChip(model = chip, onClick = onChipClick)
+            UniSyncIconButton(
+                icon = UniSyncIcons.Capture,
+                contentDescription = "Capture now",
+                onClick = onCaptureNow,
+                tint = c.accent.fg
+            )
+        }
+        if (scrolled) {
+            HorizontalDivider(color = c.border.subtle)
+        }
     }
 }
