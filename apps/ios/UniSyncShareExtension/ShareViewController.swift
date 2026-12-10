@@ -444,8 +444,16 @@ final class ShareExtensionModel: ObservableObject {
         profileDir: URL,
         bridge: UniSyncIOSBridge
     ) async -> ShareOutcomeKind {
-        let peerName = entry.targetPeerName ?? "your paired device"
-        guard let peerID = entry.targetPeerId, !peerID.isEmpty else {
+        guard let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
+            return .queued(
+                title: "Queued for UniSync",
+                detail: "Saved in the UniSync queue and awaiting handoff."
+            )
+        }
+
+        let peerName = claimed.targetPeerName ?? "your paired device"
+        guard let peerID = claimed.targetPeerId, !peerID.isEmpty else {
+            SharedImportQueue.requeueInterrupted(id: claimed.id)
             return .queued(
                 title: "Queued for UniSync",
                 detail: "Saved in the durable queue. Open UniSync to pick a recipient."
@@ -454,8 +462,9 @@ final class ShareExtensionModel: ObservableObject {
 
         let stagedFiles: [URL]
         do {
-            stagedFiles = try SharedNativeCapture.resolveDirectTransferFiles(for: entry)
+            stagedFiles = try SharedNativeCapture.resolveDirectTransferFiles(for: claimed)
         } catch {
+            SharedImportQueue.requeueInterrupted(id: claimed.id)
             return .queued(
                 title: "Queued for \(peerName)",
                 detail: "Saved in the queue, but the staged files could not be prepared: \(error.localizedDescription)"
@@ -467,13 +476,14 @@ final class ShareExtensionModel: ObservableObject {
         let transferResponse = bridge.sendFiles(
             toPeerId: peerID,
             filePaths: stagedFiles.map(\.path),
-            note: entry.note
+            note: claimed.note
         )
         let startedTransfer: NativeFileTransfer
         do {
             startedTransfer = try SharedNativeCapture.decode(transferResponse)
         } catch {
-            // Peer unreachable or offline: keep entry durably queued for main app handoff.
+            // Peer unreachable or offline: requeue entry durably for main app handoff.
+            SharedImportQueue.requeueInterrupted(id: claimed.id)
             return .queued(
                 title: "Queued for \(peerName)",
                 detail: "Could not reach \(peerName) from the Share Sheet (\(error.localizedDescription)). Open UniSync when \(peerName) is online to send."
@@ -486,19 +496,20 @@ final class ShareExtensionModel: ObservableObject {
                let current = list.first(where: { $0.id == startedTransfer.id }) {
                 switch current.status {
                 case "completed":
-                    SharedImportQueue.markCompleted(id: entry.id)
+                    SharedImportQueue.markCompleted(id: claimed.id)
                     return .delivered(
                         title: "Delivered to \(peerName)",
                         detail: "Sent \(current.total_files) \(current.total_files == 1 ? "file" : "files") directly to \(peerName)."
                     )
                 case "declined":
-                    SharedImportQueue.markFailed(id: entry.id, message: "\(peerName) declined the transfer.")
+                    SharedImportQueue.markFailed(id: claimed.id, message: "\(peerName) declined the transfer.")
                     return .queued(
                         title: "Transfer Declined",
                         detail: "\(peerName) declined the transfer. You can retry or discard it in UniSync."
                     )
                 case "failed", "cancelled":
                     let reason = current.error ?? "Transfer did not finish."
+                    SharedImportQueue.requeueInterrupted(id: claimed.id)
                     return .queued(
                         title: "Queued for \(peerName)",
                         detail: "\(reason) Saved in the queue so you can retry from UniSync."
@@ -511,8 +522,9 @@ final class ShareExtensionModel: ObservableObject {
         }
 
         // Extension time budget expired while offered/transferring: cancel transient extension session
-        // cleanly and preserve the durable queue entry so the host app can complete delivery truthfully.
+        // cleanly and requeue the durable entry so the host app can complete delivery truthfully.
         _ = bridge.cancelTransfer(id: startedTransfer.id, reason: "Extension time limit reached; queued for UniSync app")
+        SharedImportQueue.requeueInterrupted(id: claimed.id)
         return .queued(
             title: "Queued for \(peerName)",
             detail: "The transfer did not finish within the Share Sheet's brief execution window. Open UniSync and keep it open to complete delivery to \(peerName)."
@@ -535,9 +547,14 @@ private struct ShareExtensionRootView: View {
     let onFinish: () -> Void
     @Environment(\.colorScheme) private var scheme
 
+    private var effectiveScheme: ColorScheme {
+        appearance.effectiveScheme(for: scheme)
+    }
+
     var body: some View {
         NavigationStack {
             content
+                .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
                 .navigationTitle("UniSync")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -556,7 +573,7 @@ private struct ShareExtensionRootView: View {
                 }
         }
         .preferredColorScheme(appearance.colorScheme)
-        .tint(appearance.accent.solid(for: appearance.colorScheme ?? scheme))
+        .tint(appearance.accent.solid(for: effectiveScheme))
     }
 
     @ViewBuilder
@@ -579,7 +596,7 @@ private struct ShareExtensionRootView: View {
             VStack(spacing: 16) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.largeTitle)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                     .accessibilityHidden(true)
                 Text("Could Not Share to UniSync")
                     .font(.headline)
@@ -588,9 +605,7 @@ private struct ShareExtensionRootView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Button("Close", action: onCancel)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .frame(minHeight: 44)
+                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -620,8 +635,11 @@ private struct ShareExtensionRootView: View {
 
         return VStack(spacing: 16) {
             Image(systemName: isDelivered ? "checkmark.circle.fill" : "clock.badge.checkmark")
-                .font(.system(size: 48))
-                .foregroundStyle(isDelivered ? Color.green : Color.orange)
+                .font(.largeTitle)
+                .imageScale(.large)
+                .foregroundStyle(
+                    UniSyncTokens.color(isDelivered ? "status.success.fg" : "status.warning.fg", effectiveScheme)
+                )
                 .accessibilityHidden(true)
             Text(title)
                 .font(.title3.weight(.semibold))
@@ -631,9 +649,7 @@ private struct ShareExtensionRootView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button("Done", action: onFinish)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .frame(minHeight: 44)
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -737,9 +753,12 @@ private struct ShareExtensionRootView: View {
                     } icon: {
                         Image(systemName: model.hasSharedProfile ? "antenna.radiowaves.left.and.right" : "clock.badge.checkmark")
                             .foregroundStyle(.tint)
+                            .accessibilityHidden(true)
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .disabled(isSending)
 
             VStack(spacing: 8) {
@@ -749,26 +768,26 @@ private struct ShareExtensionRootView: View {
                     if isSending {
                         HStack(spacing: 8) {
                             ProgressView()
+                                .tint(appearance.accent.onSolid(for: effectiveScheme))
                             Text(sendingLabel)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity)
                     } else {
                         Label(
                             primaryActionTitle,
                             systemImage: model.destination == .directTransfer ? "paperplane.fill" : "square.and.arrow.up.on.square.fill"
                         )
                         .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                 .disabled(isSending || model.items.isEmpty || (model.destination == .directTransfer && model.selectedPeer == nil))
                 .accessibilityIdentifier("shareExtension.submit")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(.bar)
+            .background(UniSyncTokens.color("surface.base", effectiveScheme))
         }
     }
 

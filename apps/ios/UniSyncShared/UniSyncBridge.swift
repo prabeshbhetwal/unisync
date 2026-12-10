@@ -5,7 +5,7 @@ import Foundation
 import UniSyncFFI
 #endif
 
-enum NativeEvent {
+enum NativeEvent: Sendable {
     case changed, remotePaste(UUID), pairingCompleted
 }
 
@@ -393,6 +393,78 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #endif
     }
 
+    // MARK: - Wave 2 Native FFI Hooks (guarded until Wave 2 UniSyncFFI.xcframework rebuild)
+
+    public var wave2MutationsSupported: Bool {
+        #if UNISYNC_FFI_LINKED && UNISYNC_FFI_WAVE2
+        true
+        #else
+        false
+        #endif
+    }
+
+    public func deleteItem(_ id: UUID) -> String {
+        #if UNISYNC_FFI_LINKED && UNISYNC_FFI_WAVE2
+        return id.uuidString.withCString { take(unisync_ffi_delete_item($0)) }
+        #else
+        return wave2Pending
+        #endif
+    }
+
+    public func restoreItem(_ id: UUID) -> String {
+        #if UNISYNC_FFI_LINKED && UNISYNC_FFI_WAVE2
+        return id.uuidString.withCString { take(unisync_ffi_restore_item($0)) }
+        #else
+        return wave2Pending
+        #endif
+    }
+
+    public func editText(_ id: UUID, newText: String) -> String {
+        #if UNISYNC_FFI_LINKED && UNISYNC_FFI_WAVE2
+        return id.uuidString.withCString { idPtr in
+            newText.withCString { textPtr in take(unisync_ffi_edit_text(idPtr, textPtr)) }
+        }
+        #else
+        return wave2Pending
+        #endif
+    }
+
+    public func setTags(_ id: UUID, tags: [String]) -> String {
+        #if UNISYNC_FFI_LINKED && UNISYNC_FFI_WAVE2
+        let jsonData = (try? JSONSerialization.data(withJSONObject: tags)) ?? Data("[]".utf8)
+        let tagsJson = String(data: jsonData, encoding: .utf8) ?? "[]"
+        return id.uuidString.withCString { idPtr in
+            tagsJson.withCString { tagsPtr in take(unisync_ffi_set_tags(idPtr, tagsPtr)) }
+        }
+        #else
+        return wave2Pending
+        #endif
+    }
+
+    public func revokeDevice(_ deviceId: String) -> String {
+        #if UNISYNC_FFI_LINKED && UNISYNC_FFI_WAVE2
+        return deviceId.withCString { take(unisync_ffi_revoke_device($0)) }
+        #else
+        return wave2Pending
+        #endif
+    }
+
+    public func configureRelay(url: String?, token: String?) -> String {
+        #if UNISYNC_FFI_LINKED && UNISYNC_FFI_WAVE2
+        let call: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> String = { u, t in
+            self.take(unisync_ffi_configure_relay(u, t))
+        }
+        switch (url, token) {
+        case (let u?, let t?): return u.withCString { uPtr in t.withCString { tPtr in call(uPtr, tPtr) } }
+        case (let u?, nil): return u.withCString { call($0, nil) }
+        case (nil, let t?): return t.withCString { call(nil, $0) }
+        case (nil, nil): return call(nil, nil)
+        }
+        #else
+        return wave2Pending
+        #endif
+    }
+
     // MARK: - Sparkle 2.0 Appcast Update Check
 
     public func checkForUpdates(feedUrl: String? = nil) -> String {
@@ -407,4 +479,5 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     }
 
     private var unavailable: String { #"{"ok":false,"error":"Native engine unavailable"}"# }
+    private var wave2Pending: String { #"{"ok":false,"error":"This action requires the updated native library."}"# }
 }

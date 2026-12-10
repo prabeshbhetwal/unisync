@@ -56,14 +56,12 @@ pub fn set_autostart_in_dir(
 
     fs::create_dir_all(agents_dir)?;
 
-    let program_args: Vec<String> = if app_path.extension().and_then(|e| e.to_str()) == Some("app")
-        && app_path.is_dir()
-    {
+    let program_args: Vec<String> = if let Some(bundle_path) = enclosing_app_bundle(app_path) {
         vec![
             "/usr/bin/open".to_string(),
             "-g".to_string(),
             "-a".to_string(),
-            app_str.into_owned(),
+            bundle_path.to_string_lossy().into_owned(),
             "--args".to_string(),
             "--minimized".to_string(),
         ]
@@ -101,6 +99,19 @@ pub fn set_autostart_in_dir(
     fs::write(&tmp_path, plist.as_bytes())?;
     fs::rename(&tmp_path, &plist_path)?;
     Ok(())
+}
+
+fn enclosing_app_bundle(app_path: &Path) -> Option<&Path> {
+    for ancestor in app_path.ancestors() {
+        let is_app_ext = ancestor
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        if is_app_ext && !ancestor.is_file() {
+            return Some(ancestor);
+        }
+    }
+    None
 }
 
 fn xml_escape(s: &str) -> String {

@@ -90,12 +90,14 @@ public enum SharedItemExtractor {
         // 1. Explicit file URLs (Files app, Documents, Mail attachments, dragged folders)
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             if let url = try? await loadURL(provider, fileOnly: true), url.isFileURL {
+                let suggestedName = provider.suggestedName
+                let preferredType = types.first(where: { !$0.conforms(to: .fileURL) })
                 return try await Task.detached(priority: .userInitiated) {
                     try stageExistingFile(
                         at: url,
                         into: filesDirectory,
-                        suggestedName: provider.suggestedName,
-                        preferredType: types.first(where: { !$0.conforms(to: .fileURL) }),
+                        suggestedName: suggestedName,
+                        preferredType: preferredType,
                         formats: formatIDs
                     )
                 }.value
@@ -154,11 +156,12 @@ public enum SharedItemExtractor {
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             if let url = try? await loadURL(provider, fileOnly: false) {
                 if url.isFileURL {
+                    let suggestedName = provider.suggestedName
                     return try await Task.detached(priority: .userInitiated) {
                         try stageExistingFile(
                             at: url,
                             into: filesDirectory,
-                            suggestedName: provider.suggestedName,
+                            suggestedName: suggestedName,
                             preferredType: nil,
                             formats: formatIDs
                         )

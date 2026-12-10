@@ -6,7 +6,7 @@ use std::ffi::c_void;
 /// popover never steals keyboard focus from the active target application.
 ///
 /// Applies `.nonactivatingPanel`, floating window level, cross-space collection behavior,
-/// and safely invokes `_setPreventsActivation:` if supported by AppKit.
+/// and standard `NSPanel` non-activating settings (`isFloatingPanel` + `becomesKeyOnlyIfNeeded`).
 ///
 /// # Safety
 /// `ns_window_ptr` must be a valid Objective-C `NSWindow*` (or `NSPanel*`) pointer.
@@ -27,7 +27,7 @@ pub unsafe fn make_window_non_activating(ns_window_ptr: *mut c_void) -> Result<(
 }
 
 /// Returns the current global cursor position `(x, y)` in screen points (top-left display
-/// origin via CoreGraphics `CGEvent`, falling back to `NSEvent.mouseLocation`).
+/// origin via CoreGraphics `CGEvent`, falling back to flipped `NSEvent.mouseLocation`).
 pub fn get_cursor_screen_pos() -> (f64, f64) {
     let mut x = 0.0f64;
     let mut y = 0.0f64;
@@ -45,9 +45,27 @@ pub fn is_accessibility_trusted(prompt: bool) -> bool {
     unsafe { ffi::unisync_macos_is_accessibility_trusted(prompt) }
 }
 
+/// Records the currently frontmost external `NSRunningApplication` so auto-paste can restore
+/// focus to it before posting `Cmd+V`. Returns `true` if a non-self frontmost app was recorded.
+pub fn remember_frontmost_app() -> bool {
+    unsafe { ffi::unisync_macos_remember_frontmost_app() == 0 }
+}
+
+/// Deactivates UniSync (or reactivates the previously remembered `NSRunningApplication`)
+/// before synthesizing `Cmd+V`. Returns `true` if focus was handed back.
+pub fn deactivate_and_restore_previous_app() -> bool {
+    unsafe { ffi::unisync_macos_deactivate_and_activate_previous() == 0 }
+}
+
+/// Resolves the hardware virtual keycode for `"v"` under the active macOS keyboard layout
+/// (`TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate`), falling back to `kVK_ANSI_V`.
+pub fn resolve_paste_keycode() -> u16 {
+    unsafe { ffi::unisync_macos_resolve_paste_keycode() }
+}
+
 /// Synthesizes `Cmd+V` into the frontmost application using `CGEventSource(.combinedSessionState)`
-/// with ONLY `CGEventFlags.maskCommand` on virtual keycode `9` (`V`), never injecting synthetic
-/// Command modifier key down/up events.
+/// with ONLY `CGEventFlags.maskCommand` on the dynamically resolved `"v"` virtual keycode,
+/// deactivating UniSync / restoring the previous application first if UniSync is frontmost.
 pub fn simulate_paste_cmd_v() -> Result<(), PlatformError> {
     let status = unsafe { ffi::unisync_macos_simulate_paste_cmd_v() };
     match status {

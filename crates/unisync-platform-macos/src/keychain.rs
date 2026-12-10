@@ -1,4 +1,7 @@
 use crate::ffi;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use unisync_core::{CryptoError, DeviceIdentity, SecretVault, StoredSecrets};
 use zeroize::Zeroize;
 
@@ -79,6 +82,73 @@ impl KeychainSecretVault {
             )))
         }
     }
+
+    /// Performs a one-time, crash-safe migration from a legacy plaintext `identity.vault` file
+    /// into macOS Keychain, then overwrites and deletes the legacy file.
+    ///
+    /// Returns `Ok(true)` if secrets were migrated from `legacy_path` into Keychain, or
+    /// `Ok(false)` if `legacy_path` did not exist or Keychain already held an identity
+    /// (in which case any lingering `legacy_path` file is still scrubbed and removed).
+    pub fn migrate_from_file(&self, legacy_path: &Path) -> Result<bool, CryptoError> {
+        if !legacy_path.exists() {
+            return Ok(false);
+        }
+
+        if self.load_secrets()?.is_some() {
+            secure_erase_file(legacy_path).map_err(|e| {
+                CryptoError::Vault(format!(
+                    "failed to remove legacy vault {}: {e}",
+                    legacy_path.display()
+                ))
+            })?;
+            return Ok(false);
+        }
+
+        let mut raw = fs::read(legacy_path).map_err(|e| {
+            CryptoError::Vault(format!(
+                "failed to read legacy vault {}: {e}",
+                legacy_path.display()
+            ))
+        })?;
+        let secrets_res: Result<StoredSecrets, CryptoError> =
+            ciborium::from_reader(raw.as_slice())
+                .map_err(|e| CryptoError::Serialization(e.to_string()));
+        raw.zeroize();
+        let secrets = secrets_res?;
+
+        self.save_secrets(&secrets)?;
+        secure_erase_file(legacy_path).map_err(|e| {
+            CryptoError::Vault(format!(
+                "secrets migrated to Keychain, but failed to erase legacy vault {}: {e}",
+                legacy_path.display()
+            ))
+        })?;
+        Ok(true)
+    }
+}
+
+fn secure_erase_file(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len() as usize;
+        if len > 0 {
+            if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+                let zeros = vec![0u8; len.min(64 * 1024)];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len());
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk;
+                }
+                let _ = file.sync_all();
+            }
+        }
+    }
+    fs::remove_file(path)
 }
 
 impl SecretVault for KeychainSecretVault {

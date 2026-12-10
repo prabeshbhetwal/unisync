@@ -5,7 +5,8 @@
 //! run everywhere without touching `NSPasteboard.general`.
 
 use unisync_protocol::{
-    ClipboardDownloadMode, ClipboardDownloadPolicy, HlcTimestamp, PasteRecord,
+    validate_relative_path, ClipboardDownloadMode, ClipboardDownloadPolicy, FileEntry,
+    HlcTimestamp, PasteRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,14 +238,18 @@ pub fn decode_html_bytes(raw: &[u8]) -> Option<String> {
     }
     let decoded = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|&u| u != 0)
             .collect();
         String::from_utf16(&units).ok()?
     } else if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .take_while(|&u| u != 0)
             .collect();
@@ -429,10 +434,43 @@ pub fn advertised_has_capturable_payload(advertised_formats: &[String]) -> bool 
                 | "NeXT TIFF v4.0 pasteboard type"
                 | "com.microsoft.bmp"
                 | "public.bmp"
+                | "public.heic"
+                | "public.heif"
+                | "org.webmproject.webp"
+                | "com.compuserve.gif"
                 | "public.file-url"
                 | "NSFilenamesPboardType"
         )
     })
+}
+
+/// Groups a `file_manifest` into ordered top-level roots (`(root_name, entries)`) while
+/// preserving directory entries (including empty directories) and validating every relative path.
+pub fn group_manifest_by_top_level_roots(
+    entries: &[FileEntry],
+) -> Result<Vec<(String, Vec<FileEntry>)>, String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: std::collections::HashMap<String, Vec<FileEntry>> =
+        std::collections::HashMap::new();
+
+    for entry in entries {
+        validate_relative_path(&entry.relative_path)?;
+        let root = entry
+            .relative_path
+            .split('/')
+            .next()
+            .ok_or_else(|| "empty manifest relative path".to_string())?
+            .to_string();
+        if !grouped.contains_key(&root) {
+            order.push(root.clone());
+        }
+        grouped.entry(root).or_default().push(entry.clone());
+    }
+
+    Ok(order
+        .into_iter()
+        .filter_map(|root| grouped.remove(&root).map(|items| (root, items)))
+        .collect())
 }
 
 /// Default bounded same-revision retry limit on transient pasteboard contention.
@@ -493,6 +531,17 @@ impl MacosPollerState {
 
     pub fn record_ignored(&mut self, change_count: i64) {
         self.committed_change_count = change_count;
+        self.pending_retry = None;
+    }
+
+    /// Re-baselines the poller's `committed_change_count` when automatic clipboard sync is
+    /// enabled or resumed, without stamping a wall-clock `last_ignored_local_change_ms` watermark
+    /// that would falsely reject remote pastes from peers with slightly skewed clocks.
+    pub fn record_baseline(&mut self, change_count: i64) {
+        self.committed_change_count = change_count;
+        if self.last_self_write_change_count != Some(change_count) {
+            self.last_self_write_change_count = None;
+        }
         self.pending_retry = None;
     }
 
@@ -1116,5 +1165,90 @@ mod tests {
         assert!(poller
             .can_commit_remote_paste(11, 12, HlcTimestamp::new(6000, 0, dev_remote))
             .is_ok());
+    }
+
+    #[test]
+    fn poller_baseline_does_not_block_behind_skewed_remote_peer() {
+        use unisync_protocol::DeviceId;
+
+        let dev_remote = DeviceId::from_ed25519_pub(&[9u8; 32]);
+        let mut poller = MacosPollerState::new(-1, 3);
+        // Re-enabling automatic sync baselines changeCount=42 without wall-clock watermark
+        poller.record_baseline(42);
+        assert!(!poller.should_poll(42));
+        // A remote peer whose clock is 10 seconds behind local time is still accepted
+        assert!(poller
+            .can_accept_remote_paste(42, HlcTimestamp::new(1_000, 0, dev_remote))
+            .is_ok());
+        assert!(poller
+            .can_commit_remote_paste(42, 42, HlcTimestamp::new(1_000, 0, dev_remote))
+            .is_ok());
+    }
+
+    #[test]
+    fn groups_manifest_preserving_directory_hierarchy_and_empty_dirs() {
+        let manifest = vec![
+            FileEntry {
+                relative_path: "project".into(),
+                size_bytes: 0,
+                blake3: [0; 32],
+                is_dir: true,
+                unix_mode: None,
+            },
+            FileEntry {
+                relative_path: "project/src/lib.rs".into(),
+                size_bytes: 120,
+                blake3: [1; 32],
+                is_dir: false,
+                unix_mode: Some(0o644),
+            },
+            FileEntry {
+                relative_path: "project/empty_subdir".into(),
+                size_bytes: 0,
+                blake3: [0; 32],
+                is_dir: true,
+                unix_mode: None,
+            },
+            FileEntry {
+                relative_path: "README.md".into(),
+                size_bytes: 42,
+                blake3: [2; 32],
+                is_dir: false,
+                unix_mode: None,
+            },
+        ];
+
+        let roots = group_manifest_by_top_level_roots(&manifest).expect("group roots");
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].0, "project");
+        assert_eq!(roots[0].1.len(), 3);
+        assert!(roots[0]
+            .1
+            .iter()
+            .any(|e| e.relative_path == "project/empty_subdir" && e.is_dir));
+        assert_eq!(roots[1].0, "README.md");
+        assert_eq!(roots[1].1.len(), 1);
+
+        // Single empty directory bundle is preserved cleanly
+        let empty_only = vec![FileEntry {
+            relative_path: "empty-folder".into(),
+            size_bytes: 0,
+            blake3: [0; 32],
+            is_dir: true,
+            unix_mode: None,
+        }];
+        let empty_roots = group_manifest_by_top_level_roots(&empty_only).expect("empty dir root");
+        assert_eq!(empty_roots.len(), 1);
+        assert_eq!(empty_roots[0].0, "empty-folder");
+
+        // HEIC/WebP/GIF advertised UTIs are recognized as capturable payloads
+        for uti in [
+            "public.heic",
+            "public.heif",
+            "org.webmproject.webp",
+            "com.compuserve.gif",
+        ] {
+            assert!(advertised_has_capturable_payload(&[uti.to_string()]));
+        }
     }
 }
