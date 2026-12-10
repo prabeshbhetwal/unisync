@@ -104,6 +104,7 @@ struct NativePeer: Decodable, Sendable {
 
 struct NativeStatus: Decodable, Sendable {
     let device_id: String?
+    let device_name: String?
     let circle_id: String?
     let circle_epoch: Int
     let peers: [NativePeer]
@@ -179,6 +180,47 @@ struct NativeAttachments: Decodable, Sendable {
 struct NativePinUpdate: Decodable, Sendable {
     let pinned: Bool
     let changed: Bool
+}
+
+struct NativeDeleteResult: Decodable, Sendable {
+    let deleted: Bool
+}
+
+struct NativeRestoreResult: Decodable, Sendable {
+    let restored: Bool
+}
+
+struct NativeEditTextResult: Decodable, Sendable {
+    let edited: Bool
+}
+
+struct NativeUpdatedResult: Decodable, Sendable {
+    let updated: Bool
+}
+
+struct NativeDeviceNameResult: Decodable, Sendable {
+    let device_name: String
+}
+
+struct NativeRevokeResult: Decodable, Sendable {
+    let revoked: String
+}
+
+struct NativeStartPairingResult: Decodable, Sendable {
+    let pin6: String?
+    let qr_uri: String?
+    let expires_at_ms: Double
+    let listen_addr: String?
+    let iroh_node_id: String?
+
+    var session: PairingSession {
+        PairingSession(
+            pin: pin6 ?? "",
+            uri: qr_uri ?? "",
+            expiresAt: Date(timeIntervalSince1970: expires_at_ms / 1000),
+            address: listen_addr ?? iroh_node_id
+        )
+    }
 }
 
 struct NativePinOffer: Decodable, Sendable {

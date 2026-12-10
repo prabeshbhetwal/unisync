@@ -74,9 +74,10 @@ pub use autostart::{
 pub use clipboard::{
     clean_staging_item, current_change_count, default_staging_root, fulfill_lazy_file_token,
     probe_pasteboard, read_pasteboard_snapshot, register_lazy_remote_files,
-    write_image_with_origin, write_record_to_pasteboard, write_record_to_pasteboard_with_staging,
-    write_text_with_origin, write_text_with_origin_and_url, CapturedImage, LazyFileRegistration,
-    MacosClipboardService, PasteboardBackupGuard, PasteboardProbeResult, PasteboardSnapshot,
+    write_image_with_origin, write_record_plain_text_to_pasteboard, write_record_to_pasteboard,
+    write_record_to_pasteboard_with_staging, write_text_with_origin,
+    write_text_with_origin_and_url, CapturedImage, LazyFileRegistration, MacosClipboardService,
+    PasteboardBackupGuard, PasteboardProbeResult, PasteboardSnapshot,
 };
 #[cfg(target_os = "macos")]
 pub use keychain::KeychainSecretVault;

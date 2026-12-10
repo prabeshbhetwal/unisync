@@ -10,6 +10,7 @@ struct CirclePairingView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingOffer = false
+    @State private var peerToRevoke: CirclePeer?
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
@@ -78,9 +79,21 @@ struct CirclePairingView: View {
                     }
                     ForEach(store.circle.peers) { peer in
                         DisclosureGroup {
-                            Text(peer.diagnosticsLine)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(peer.diagnosticsLine)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                Button(role: .destructive) {
+                                    peerToRevoke = peer
+                                } label: {
+                                    Label("Revoke Device", systemImage: "person.badge.minus")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(minHeight: 44)
+                                .disabled(store.nativeMode && !store.nativeReady)
+                                .accessibilityIdentifier("circle.revoke.\(peer.deviceId)")
+                            }
+                            .padding(.top, 4)
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(peer.name)
@@ -119,6 +132,26 @@ struct CirclePairingView: View {
                 PairingOfferView()
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
+            }
+            .confirmationDialog(
+                "Revoke \(peerToRevoke?.name ?? "Device")?",
+                isPresented: Binding(
+                    get: { peerToRevoke != nil },
+                    set: { if !$0 { peerToRevoke = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let peer = peerToRevoke {
+                    Button("Revoke Device", role: .destructive) {
+                        store.revokeDevice(peer)
+                        peerToRevoke = nil
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    peerToRevoke = nil
+                }
+            } message: {
+                Text("This device will be removed from your Signed Device Circle and the Circle encryption epoch key will rotate immediately.")
             }
         }
     }
@@ -265,11 +298,14 @@ private struct JoinCircleView: View {
 }
 
 private struct PairingOfferView: View {
+    private enum OfferMethod: Hashable { case pin, qr }
+
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @State private var method: OfferMethod = .pin
     @State private var visible = false
     @State private var startingPeers: Set<String> = []
     @State private var joined = false
@@ -279,48 +315,92 @@ private struct PairingOfferView: View {
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var active: Bool { visible && scenePhase == .active && store.nativeReady && !joined }
 
+    private func startCurrentOffer() {
+        switch method {
+        case .pin: store.offerPairing()
+        case .qr: store.offerQrPairing()
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if !joined {
+                    Section {
+                        Picker("Pairing method", selection: $method) {
+                            Text("6-digit PIN").tag(OfferMethod.pin)
+                            Text("QR Code").tag(OfferMethod.qr)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
                 if joined {
                     Label("Device paired", systemImage: "checkmark.shield")
                         .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
                         .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 } else if active, let offer = store.pairingSession {
-                    if let payload = offer.qrPayload {
-                        Section("Scan QR code") {
-                            HStack {
-                                Spacer()
-                                QRCodeCardView(payload: payload)
-                                Spacer()
+                    if method == .pin {
+                        Section("6-digit PIN") {
+                            pinRow(offer)
+                        }
+                        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        addressSection(offer)
+                            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        if let payload = offer.qrPayload {
+                            Section("Scan QR code") {
+                                HStack {
+                                    Spacer()
+                                    QRCodeCardView(payload: payload)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 8)
                             }
-                            .padding(.vertical, 8)
+                            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        }
+                    } else {
+                        if let payload = offer.qrPayload {
+                            Section("Scan QR code") {
+                                HStack {
+                                    Spacer()
+                                    QRCodeCardView(payload: payload)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 8)
+                                Button(copied == "qr" ? "Pairing Link Copied" : "Copy Pairing Link", systemImage: "doc.on.doc") {
+                                    copy(payload, field: "qr", offer: offer)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        }
+                        Section("Expiration") {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                let seconds = max(0, Int(ceil(offer.expiresAt.timeIntervalSince(context.date))))
+                                Text(seconds > 0 ? "Expires in \(seconds)s" : "Preparing a fresh QR code…")
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                     }
-                    Section("6-digit PIN") {
-                        pinRow(offer)
-                    }
-                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-                    addressSection(offer)
-                        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 } else if active && !store.offeringPairing {
                     Section {
                         if let message = store.message { Text(message).foregroundStyle(.secondary) }
-                        Button("Try Again", systemImage: "arrow.clockwise") { store.offerPairing() }
+                        Button("Try Again", systemImage: "arrow.clockwise") { startCurrentOffer() }
                             .frame(minHeight: 44)
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 } else if active {
                     Section {
-                        ProgressView("Preparing PIN…")
+                        ProgressView(method == .pin ? "Preparing PIN…" : "Preparing QR code…")
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
             }
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .navigationTitle("6-digit PIN")
+            .navigationTitle(method == .pin ? "6-digit PIN" : "Pairing QR Code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -345,11 +425,16 @@ private struct PairingOfferView: View {
                 boostBrightnessForQR()
             }
         }
+        .onChange(of: method) { _, _ in
+            copied = nil
+            store.cancelPairing()
+            if active { startCurrentOffer() }
+        }
         .task(id: active) {
             copied = nil
             guard active else { store.cancelPairing(); return }
             await Task.yield()
-            if active && !Task.isCancelled { store.offerPairing() }
+            if active && !Task.isCancelled { startCurrentOffer() }
         }
         .onChange(of: store.circle.peers.map(\.id)) { _, peers in
             if !Set(peers).isSubset(of: startingPeers) {
@@ -359,7 +444,7 @@ private struct PairingOfferView: View {
         }
         .onChange(of: store.pairingSession?.expiresAt) { old, current in
             copied = nil
-            if active, current == nil, let old, old <= Date() { store.offerPairing() }
+            if active, current == nil, let old, old <= Date() { startCurrentOffer() }
         }
     }
 
@@ -428,7 +513,7 @@ private struct PairingOfferView: View {
         } header: {
             Text("Connection address")
         } footer: {
-            Text("Enter this address and the current PIN on the other device, or scan the QR code above.")
+            Text("Enter this address and the current PIN on the other device, or scan the QR code below.")
         }
     }
 

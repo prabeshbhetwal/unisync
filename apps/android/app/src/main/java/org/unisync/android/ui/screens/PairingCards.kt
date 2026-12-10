@@ -503,7 +503,7 @@ internal fun JoinCircleCard(
                 scope.launch {
                     busyPin = true
                     val res = withContext(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.pairWithPin(addr.trim(), pin.trim()) }.getOrNull()
+                        runCatching { UniSyncBridge.pairWithPinAuto(addr.trim(), pin.trim()) }.getOrNull()
                     }
                     busyPin = false
                     if (res?.optBoolean("ok", false) == true) {

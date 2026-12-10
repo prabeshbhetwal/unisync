@@ -59,9 +59,8 @@ struct ClipboardFeedView: View {
                                 .tint(UniSyncTokens.color("status.warning.solid", effectiveScheme))
                         }
                         .swipeActions {
-                            if !store.nativeMode {
-                                Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
-                            }
+                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                .disabled(store.nativeMode && !store.nativeReady)
                         }
                         .contextMenu {
                             Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
@@ -77,9 +76,8 @@ struct ClipboardFeedView: View {
                             Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
                             Button("Show Details", systemImage: "info.circle") { detail = item }
                             pinButton(item)
-                            if !store.nativeMode {
-                                Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
-                            }
+                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                .disabled(store.nativeMode && !store.nativeReady)
                         }
                     }
                 } header: {

@@ -27,7 +27,13 @@ struct PasteDetailSheet: View {
     private var attachment: Bool { item.type == .file || item.type == .image }
     private var liveItem: PasteItem { store.items.first { $0.id == item.id } ?? item }
     private var available: Bool { liveItem.cached || !attachments.isEmpty || imageBytes != nil }
-    private var editing: Bool { !store.nativeMode && !attachment }
+    private var editing: Bool { !attachment && (!store.nativeMode || fullText != nil) }
+    private var hasUnsavedChanges: Bool {
+        let originalText = fullText ?? liveItem.text
+        let textChanged = editing && item.text != originalText
+        let tagsChanged = item.tags != liveItem.tags
+        return textChanged || tagsChanged
+    }
     private var activeError: String? { errorText ?? store.itemErrors[item.id] }
 
     var body: some View {
@@ -148,10 +154,8 @@ struct PasteDetailSheet: View {
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
-                if !store.nativeMode {
-                    tagsSection
-                        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-                }
+                tagsSection
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
                 Section {
                     Button {
@@ -172,9 +176,11 @@ struct PasteDetailSheet: View {
                     Button((store.nativeMode ? liveItem.pinned : item.pinned) ? "Unpin" : "Pin", systemImage: "pin") {
                         if store.nativeMode { store.togglePin(liveItem) } else { item.pinned.toggle() }
                     }
-                    if !store.nativeMode {
-                        Button("Remove", role: .destructive) { store.delete(item); dismiss() }
+                    Button("Remove", systemImage: "trash", role: .destructive) {
+                        store.delete(liveItem)
+                        dismiss()
                     }
+                    .disabled(store.nativeMode && !store.nativeReady)
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
@@ -191,12 +197,14 @@ struct PasteDetailSheet: View {
             .navigationTitle("\(item.type.title) details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !store.nativeMode {
+                if hasUnsavedChanges || !store.nativeMode {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(store.nativeMode ? "Done" : "Save") {
-                        if !store.nativeMode { store.update(item) }
+                    Button(hasUnsavedChanges || !store.nativeMode ? "Save" : "Done") {
+                        if hasUnsavedChanges || !store.nativeMode {
+                            store.update(item, originalText: fullText ?? liveItem.text)
+                        }
                         dismiss()
                     }
                 }
@@ -321,6 +329,7 @@ struct PasteDetailSheet: View {
             let text = try await store.fullText(item)
             try Task.checkCancellation()
             fullText = text
+            item.text = text
         case .keepOffline:
             try await store.keepItemOffline(liveItem)
             try Task.checkCancellation()
@@ -336,6 +345,9 @@ struct PasteDetailSheet: View {
                 let text = try await Task.detached(priority: .userInitiated) { try ClipboardImageOCR.recognise(data) }.value
                 try Task.checkCancellation()
                 recognition = text
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    store.saveOcrText(for: item.id, text: text)
+                }
             } else {
                 guard let image = UIImage(data: data) else { throw ClipboardImageError.unreadable }
                 original = image

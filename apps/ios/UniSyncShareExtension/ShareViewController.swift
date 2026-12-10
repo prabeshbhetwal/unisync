@@ -193,7 +193,10 @@ final class ShareExtensionModel: ObservableObject {
             ? .directTransfer : .clipboard
         let peer = chosenDestination == .directTransfer ? selectedPeer : nil
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        let deviceName = UIDevice.current.name
+        let savedName = UniSyncSharedContainer.sharedDefaults()
+            .string(forKey: "unisync.deviceName")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = (savedName?.isEmpty == false ? savedName : nil) ?? UIDevice.current.name
 
         let entry = SharedQueueEntry(
             id: entryID,
@@ -302,6 +305,7 @@ final class ShareExtensionModel: ObservableObject {
             }
 
             do {
+                _ = bridge.registerSharedKeychainVault()
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profileDir),
                    !receipt.referencesRebased {
                     let rebaseResponse = bridge.rebaseClipboardPaths(
@@ -312,7 +316,11 @@ final class ShareExtensionModel: ObservableObject {
                         UniSyncSharedContainer.markMigrationReferencesRebased(in: profileDir)
                     }
                 }
-                let startResponse = bridge.start(dataDir: profileDir.path, deviceName: deviceName)
+                let startResponse = bridge.start(
+                    dataDir: profileDir.path,
+                    deviceName: deviceName,
+                    lowMemory: true
+                )
                 let _: NativeStart = try SharedNativeCapture.decode(startResponse)
                 engineStarted = true
             } catch {

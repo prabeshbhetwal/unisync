@@ -10,6 +10,9 @@ struct SettingsView: View {
     @State private var exactNonWholeLimitBytes: UInt64?
     @State private var initializedDraft = false
     @State private var hasUnsavedPolicyEdits = false
+    @State private var deviceNameDraft = ""
+    @State private var relayURLDraft = ""
+    @State private var relayTokenDraft = ""
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
@@ -92,7 +95,7 @@ struct SettingsView: View {
                 Section("Privacy & Security") {
                     E2EEStatusChip(status: store.circle, accessibilityID: nil)
                     Label {
-                        Text("Clipboard database, encryption keys, and offline cache are excluded from iCloud backups.")
+                        Text("Device keys are protected in the Apple Keychain (ThisDeviceOnly), and clipboard storage is excluded from iCloud backups.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } icon: {
@@ -104,6 +107,52 @@ struct SettingsView: View {
                         Text("Local preview mode keeps clipboard items in memory for this session.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                    }
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
+                Section("Device & Offline Relay") {
+                    HStack(spacing: 12) {
+                        TextField("Device name", text: $deviceNameDraft)
+                            .textInputAutocapitalization(.words)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                store.setDeviceName(deviceNameDraft)
+                            }
+                        Button("Save") {
+                            store.setDeviceName(deviceNameDraft)
+                        }
+                        .frame(minHeight: 44)
+                        .disabled(
+                            deviceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || deviceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines) == store.deviceName
+                        )
+                    }
+
+                    TextField("Offline relay URL (optional)", text: $relayURLDraft)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField(
+                        store.hasRelayToken ? "Access token saved in Keychain" : "Relay access token (optional)",
+                        text: $relayTokenDraft
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    HStack(spacing: 12) {
+                        Button("Save Relay") {
+                            store.configureRelay(url: relayURLDraft, token: relayTokenDraft)
+                            relayTokenDraft = ""
+                        }
+                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+                        if !store.relayURL.isEmpty || store.hasRelayToken {
+                            Button("Clear", role: .destructive) {
+                                relayURLDraft = ""
+                                relayTokenDraft = ""
+                                store.configureRelay(url: "", token: nil)
+                            }
+                            .frame(minHeight: 44)
+                        }
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -155,7 +204,15 @@ struct SettingsView: View {
             }
             .onAppear {
                 syncDraftFromStore(force: !initializedDraft)
+                if deviceNameDraft.isEmpty { deviceNameDraft = store.deviceName }
+                if relayURLDraft.isEmpty { relayURLDraft = store.relayURL }
                 store.refreshClipboardPolicy()
+            }
+            .onChange(of: store.deviceName) { _, newName in
+                deviceNameDraft = newName
+            }
+            .onChange(of: store.relayURL) { _, newURL in
+                relayURLDraft = newURL
             }
             .onChange(of: store.clipboardPolicyState) { _, _ in
                 // Preserve any unsaved local edits if a remote refresh arrives while the user is adjusting rules.

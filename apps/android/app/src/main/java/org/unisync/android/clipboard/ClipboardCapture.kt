@@ -313,9 +313,13 @@ internal object ClipboardCapture {
             if (attachment != null &&
                 (attachment.mimeType.startsWith("image/") || attachment.mimeType == "application/octet-stream")
             ) {
-                val image = desktopImageBytes(attachment.file)
-                if (image != null) {
-                    return engineResult(listOf(UniSyncBridge.captureImage(image.first, image.second, source)))
+                // Pass staged file path straight to Rust (`nativeCaptureImageFile`) to avoid
+                // allocating a duplicate multi-megabyte ByteArray on the JVM heap.
+                val imageMime = desktopImageMimeForFile(attachment.file)
+                if (imageMime != null) {
+                    return engineResult(
+                        listOf(UniSyncBridge.captureImageFile(attachment.file.absolutePath, imageMime, source))
+                    )
                 }
             }
             // If JNI fails after committing, let maintenance check the persisted
@@ -378,12 +382,17 @@ internal object ClipboardCapture {
     }
 }
 
-/** Leave unsupported images on the file path so their original data and animation survive. */
-internal fun desktopImageBytes(file: File): Pair<ByteArray, String>? {
+/** Inspects only the 16-byte image header without loading the full image into the JVM heap. */
+internal fun desktopImageMimeForFile(file: File): String? {
     if (file.length() !in 1..MAX_IMAGE_BYTES) return null
     val header = ByteArray(16)
     val count = file.inputStream().use { it.read(header) }
-    val mime = desktopImageMime(header.copyOf(count.coerceAtLeast(0))) ?: return null
+    return desktopImageMime(header.copyOf(count.coerceAtLeast(0)))
+}
+
+/** Leave unsupported images on the file path so their original data and animation survive. */
+internal fun desktopImageBytes(file: File): Pair<ByteArray, String>? {
+    val mime = desktopImageMimeForFile(file) ?: return null
     return file.readBytes() to mime
 }
 

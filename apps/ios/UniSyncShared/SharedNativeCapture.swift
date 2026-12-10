@@ -133,6 +133,15 @@ enum SharedNativeCapture {
             if let id = captured.id { capturedItemIDs.append(id) }
         }
 
+        let cleanTags = entry.tags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanTags.isEmpty {
+            for itemID in capturedItemIDs {
+                _ = bridge.setTags(itemID, tags: cleanTags)
+            }
+        }
+
         return CaptureBatchResult(
             capturedItemIDs: capturedItemIDs,
             hasBinaryAttachments: hasBinaryAttachments

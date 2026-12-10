@@ -73,6 +73,16 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var itemErrors: [UUID: String] = [:]
     @Published private(set) var sharedQueueEntries: [SharedQueueEntry] = []
     @Published private(set) var profileResolution: ProfileResolution
+    @Published private(set) var deviceName: String
+    @Published private(set) var relayURL: String
+    @Published private(set) var hasRelayToken: Bool
+
+    private nonisolated static let deviceNameKey = "unisync.deviceName"
+    private nonisolated static let relayURLKey = "unisync.relayURL"
+    private nonisolated static let relayTokenVault = SharedKeychainVault(
+        service: SharedKeychainVault.defaultService,
+        account: "offline-relay-token-v1"
+    )
 
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var arrivalDismissTask: Task<Void, Never>?
@@ -143,6 +153,15 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         UniSyncSharedContainer.migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(shared: defaults)
         self.sharedDefaults = defaults
         self.automaticClipboardSync = defaults.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey) as? Bool ?? true
+        #if canImport(UIKit)
+        let defaultName = UIDevice.current.name
+        #else
+        let defaultName = "iOS device"
+        #endif
+        let storedName = defaults.string(forKey: Self.deviceNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.deviceName = (storedName?.isEmpty == false ? storedName : nil) ?? defaultName
+        self.relayURL = defaults.string(forKey: Self.relayURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.hasRelayToken = ((try? Self.relayTokenVault.load())?.isEmpty == false)
         let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
         self.profileResolution = resolution
         self.profileDirectory = resolution.directory
@@ -288,11 +307,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             return
         }
 
-        #if canImport(UIKit)
-        let deviceName = UIDevice.current.name
-        #else
-        let deviceName = "iOS device"
-        #endif
+        let activeDeviceName = deviceName
+        let savedRelayURL = relayURL
         let transferRoot = cacheDirectory.appending(path: "transfer-staging", directoryHint: .isDirectory)
 
         startEngineTask?.cancel()
@@ -326,6 +342,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     }
 
                     let bridge = UniSyncIOSBridge.shared
+                    _ = bridge.registerSharedKeychainVault()
                     // Before starting the engine, rebase legacy SQLCipher file references once while DataDirOwnerLock is held.
                     if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory),
                        !receipt.referencesRebased {
@@ -338,9 +355,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         }
                     }
 
-                    let response = bridge.start(dataDir: directory.path, deviceName: deviceName)
+                    let response = bridge.start(dataDir: directory.path, deviceName: activeDeviceName)
                     do {
                         let startResult: NativeStart = try Self.decode(response)
+                        if !savedRelayURL.isEmpty {
+                            let storedToken: String?
+                            if var rawToken = try? Self.relayTokenVault.load(), !rawToken.isEmpty {
+                                defer { SharedKeychainVault.zeroize(&rawToken) }
+                                storedToken = String(data: rawToken, encoding: .utf8)
+                            } else {
+                                storedToken = nil
+                            }
+                            _ = bridge.configureRelay(url: savedRelayURL, token: storedToken)
+                        }
                         UniSyncSharedContainer.hardenProfileDirectory(directory)
                         if startResult.already_running != true {
                             bridge.cleanupClipboardImports()
@@ -884,8 +911,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if let id = status.device_id, !id.isEmpty {
             localDeviceID = id
         }
+        if let name = status.device_name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            deviceName = name
+        }
         let remotePeers = status.peers.filter { !$0.is_self }.map(\.peer)
-        relayConfigured = status.relay_configured ?? false
+        relayConfigured = status.relay_configured ?? !relayURL.isEmpty
         let viaRelay = relayConfigured || remotePeers.contains { $0.online && $0.transportTier == .relay }
         circle = CircleStatus(
             peers: remotePeers,
@@ -1249,6 +1279,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         } catch { message = "Could not show a PIN: \(error.localizedDescription)" }
     }
 
+    func offerQrPairing() {
+        guard nativeReady, appActive, !offeringPairing, !joiningPairing else { return }
+        cancelPairing()
+        offeringPairing = true
+        defer { offeringPairing = false }
+        do {
+            let result: NativeStartPairingResult = try Self.decode(bridge.startPairing(qrMode: true))
+            let session = result.session
+            pairingSession = session
+            pairingExpiration = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, session.expiresAt.timeIntervalSinceNow)))
+                guard !Task.isCancelled else { return }
+                self?.cancelPairing()
+            }
+        } catch { message = "Could not create a pairing QR code: \(error.localizedDescription)" }
+    }
+
     func cancelPairing() {
         pairingExpiration?.cancel()
         pairingExpiration = nil
@@ -1502,13 +1549,223 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
-    func update(_ item: PasteItem) {
-        guard !nativeMode else { return }
-        if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item }
+    func update(_ item: PasteItem, originalText: String? = nil) {
+        let existing = items.first { $0.id == item.id }
+        let isAttachment = item.type == .file || item.type == .image
+        let cleanTags = item.tags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var normalized = item
+        normalized.tags = cleanTags
+
+        guard nativeMode else {
+            if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = normalized }
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+
+        let textChanged = !isAttachment && (originalText.map { $0 != normalized.text } ?? (existing?.text != normalized.text))
+        let tagsChanged = existing?.tags != cleanTags
+        guard textChanged || tagsChanged else { return }
+
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index] = normalized
+        }
+        let itemID = normalized.id
+        let nextText = normalized.text
+        Task { [weak self] in
+            let outcome: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    if textChanged {
+                        let _: NativeEditTextResult = try Self.decode(
+                            UniSyncIOSBridge.shared.editText(itemID, newText: nextText)
+                        )
+                    }
+                    if tagsChanged {
+                        let _: NativeUpdatedResult = try Self.decode(
+                            UniSyncIOSBridge.shared.setTags(itemID, tags: cleanTags)
+                        )
+                    }
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            switch outcome {
+            case .success:
+                self.hapticSuccessCount += 1
+                self.refresh()
+            case .failure(let error):
+                self.message = "Could not save changes: \(error.localizedDescription)"
+                self.refresh()
+            }
+        }
+    }
+
+    func saveOcrText(for itemID: UUID, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let index = items.firstIndex(where: { $0.id == itemID }) {
+            items[index].ocrText = trimmed
+        }
+        guard nativeMode, nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .utility) {
+                UniSyncIOSBridge.shared.setOcrText(itemID, ocrText: trimmed)
+            }.value
+            guard let self else { return }
+            if (try? Self.decode(response) as NativeUpdatedResult) != nil {
+                self.refresh()
+            }
+        }
+    }
+
+    func setDeviceName(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        deviceName = trimmed
+        sharedDefaults.set(trimmed, forKey: Self.deviceNameKey)
+        guard nativeMode else {
+            hapticSuccessCount += 1
+            showToast("Device name updated", symbol: "checkmark.circle.fill", kind: .success)
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.setDeviceName(trimmed)
+            }.value
+            guard let self else { return }
+            do {
+                let updated: NativeDeviceNameResult = try Self.decode(response)
+                self.deviceName = updated.device_name
+                self.sharedDefaults.set(updated.device_name, forKey: Self.deviceNameKey)
+                self.hapticSuccessCount += 1
+                self.showToast("Device name updated", symbol: "checkmark.circle.fill", kind: .success)
+                self.refreshPresence()
+            } catch {
+                self.message = "Could not update device name: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func revokeDevice(_ peer: CirclePeer) {
+        guard nativeMode else {
+            circle.peers.removeAll { $0.deviceId == peer.deviceId }
+            hapticWarningCount += 1
+            showToast("Revoked \(peer.name)", symbol: "person.badge.minus", kind: .info)
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        let targetID = peer.deviceId
+        let targetName = peer.name
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.revokeDevice(targetID, reason: "Revoked from iOS")
+            }.value
+            guard let self else { return }
+            do {
+                let _: NativeRevokeResult = try Self.decode(response)
+                self.hapticWarningCount += 1
+                self.showToast("Revoked \(targetName)", symbol: "checkmark.shield.fill", kind: .success)
+                self.refresh()
+            } catch {
+                self.message = "Could not revoke \(targetName): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func configureRelay(url: String, token: String?) {
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanURL.isEmpty {
+            guard let parsed = URL(string: cleanURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  parsed.host != nil else {
+                message = "Enter a valid http:// or https:// relay URL."
+                return
+            }
+        }
+
+        let effectiveToken: String?
+        if cleanURL.isEmpty {
+            try? Self.relayTokenVault.delete()
+            hasRelayToken = false
+            effectiveToken = nil
+        } else if !cleanToken.isEmpty {
+            do {
+                var raw = Data(cleanToken.utf8)
+                defer { SharedKeychainVault.zeroize(&raw) }
+                try Self.relayTokenVault.save(raw)
+                hasRelayToken = true
+            } catch {
+                // Keep in-memory token for this session even if Keychain is unavailable in an unsigned build.
+            }
+            effectiveToken = cleanToken
+        } else if var stored = try? Self.relayTokenVault.load(), !stored.isEmpty {
+            defer { SharedKeychainVault.zeroize(&stored) }
+            effectiveToken = String(data: stored, encoding: .utf8)
+            hasRelayToken = true
+        } else {
+            effectiveToken = nil
+            hasRelayToken = false
+        }
+
+        relayURL = cleanURL
+        sharedDefaults.set(cleanURL, forKey: Self.relayURLKey)
+
+        guard nativeMode else {
+            relayConfigured = !cleanURL.isEmpty
+            circle.viaRelay = relayConfigured
+            hapticSuccessCount += 1
+            showToast(cleanURL.isEmpty ? "Offline relay cleared" : "Offline relay saved", symbol: "checkmark.circle.fill", kind: .success)
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.configureRelay(
+                    url: cleanURL.isEmpty ? nil : cleanURL,
+                    token: effectiveToken
+                )
+            }.value
+            guard let self else { return }
+            do {
+                let _: NativeUpdatedResult = try Self.decode(response)
+                self.relayConfigured = !cleanURL.isEmpty
+                self.hapticSuccessCount += 1
+                self.showToast(
+                    cleanURL.isEmpty ? "Offline relay cleared" : "Offline relay saved",
+                    symbol: "checkmark.circle.fill",
+                    kind: .success
+                )
+                self.refreshPresence()
+            } catch {
+                self.message = "Could not configure relay: \(error.localizedDescription)"
+            }
+        }
     }
 
     func delete(_ item: PasteItem) {
-        guard !nativeMode, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard !nativeMode || nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items.remove(at: index)
         selected.removeAll { $0 == item.id }
         let toast = PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60))
@@ -1533,6 +1790,31 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }
             self.deleteTasks[item.id] = nil
         }
+
+        if nativeMode {
+            let itemID = item.id
+            Task { [weak self] in
+                let response = await Task.detached(priority: .userInitiated) {
+                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: false)
+                }.value
+                guard let self else { return }
+                do {
+                    let _: NativeDeleteResult = try Self.decode(response)
+                    self.refresh()
+                } catch {
+                    self.deleteTasks[itemID]?.cancel()
+                    self.deleteTasks[itemID] = nil
+                    self.pendingDeletes.removeAll { $0.item.id == itemID }
+                    if self.visibleDeleteToast?.id == toast.id {
+                        self.dismissDeleteToast()
+                    }
+                    if !self.items.contains(where: { $0.id == itemID }) {
+                        self.items.insert(item, at: min(index, self.items.count))
+                    }
+                    self.message = "Could not delete item: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func undo(_ deletion: PendingDeleteToast) {
@@ -1542,9 +1824,30 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if visibleDeleteToast?.id == deletion.id {
             dismissDeleteToast()
         }
-        items.insert(deletion.item, at: min(deletion.index, items.count))
-        hapticSuccessCount += 1
-        showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
+        if !items.contains(where: { $0.id == deletion.item.id }) {
+            items.insert(deletion.item, at: min(deletion.index, items.count))
+        }
+        guard nativeMode else {
+            hapticSuccessCount += 1
+            showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
+            return
+        }
+        let itemID = deletion.item.id
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.restoreItem(itemID)
+            }.value
+            guard let self else { return }
+            do {
+                let _: NativeRestoreResult = try Self.decode(response)
+                self.hapticSuccessCount += 1
+                self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
+                self.refresh()
+            } catch {
+                self.message = "Could not restore item: \(error.localizedDescription)"
+                self.refresh()
+            }
+        }
     }
 
     func toggleSelection(_ id: UUID) {

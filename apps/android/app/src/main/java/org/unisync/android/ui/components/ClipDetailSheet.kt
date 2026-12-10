@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,7 +53,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.absoluteTime
@@ -101,6 +105,7 @@ private fun CopyChipRow(label: String, value: String, onCopy: (String) -> Unit) 
 @Composable
 private fun DetailBody(
     item: PasteItem,
+    resolvedText: String,
     kind: ClipKind,
     editing: Boolean,
     draft: String,
@@ -109,7 +114,7 @@ private fun DetailBody(
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
-    val text = item.displayText()
+    val text = resolvedText
     if (editing) {
         OutlinedTextField(
             value = draft,
@@ -313,9 +318,27 @@ fun ClipDetailSheet(
     val editable = kind == ClipKind.TEXT || kind == ClipKind.CODE || kind == ClipKind.RICH || kind == ClipKind.URL
     val supportsPlainCopy = !item.isAttachment && (item.clipboardHtml != null || kind == ClipKind.RICH || kind == ClipKind.CODE)
     var editing by remember { mutableStateOf(false) }
-    var draft by remember(item.id) { mutableStateOf(item.displayText()) }
+    var fullText by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
+    var draft by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
+
+    LaunchedEffect(item.id, item.updatedMs) {
+        if (!item.isAttachment) {
+            val previewBytes = item.previewText.encodeToByteArray().size.toLong()
+            if (item.totalSizeBytes > previewBytes) {
+                val hydrated = withContext(Dispatchers.IO) {
+                    runCatching { UniSyncBridge.itemText(item.id)?.text }.getOrNull()
+                }
+                if (!hydrated.isNullOrEmpty()) {
+                    fullText = hydrated
+                    if (!editing) {
+                        draft = hydrated
+                    }
+                }
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -359,6 +382,7 @@ fun ClipDetailSheet(
 
             DetailBody(
                 item = item,
+                resolvedText = fullText,
                 kind = kind,
                 editing = editing,
                 draft = draft,
@@ -383,7 +407,7 @@ fun ClipDetailSheet(
                             onSaveEdit(draft)
                             editing = false
                         },
-                        enabled = draft.isNotBlank() && draft != item.displayText(),
+                        enabled = draft.isNotBlank() && draft != fullText,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),
@@ -392,11 +416,11 @@ fun ClipDetailSheet(
                             containerColor = c.accent.solid,
                             contentColor = c.accent.onSolid
                         )
-                    ) { Text("Save as new clip") }
+                    ) { Text("Save changes") }
                     OutlinedButton(
                         onClick = {
                             editing = false
-                            draft = item.displayText()
+                            draft = fullText
                         },
                         modifier = Modifier.heightIn(min = 48.dp),
                         shape = CircleShape

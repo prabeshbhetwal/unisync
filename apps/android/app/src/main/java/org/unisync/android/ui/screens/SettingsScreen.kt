@@ -118,7 +118,7 @@ fun SettingsScreen(
             title = { Text("Device name") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Shown to other devices in your Signed Device Circle. Applies next time sync restarts.")
+                    Text("Shown to other devices in your Signed Device Circle.")
                     OutlinedTextField(
                         value = deviceNameDraft,
                         onValueChange = { deviceNameDraft = it },
@@ -134,10 +134,16 @@ fun SettingsScreen(
                 TextButton(
                     enabled = deviceNameDraft.isNotBlank(),
                     onClick = {
-                        prefs.updateDeviceName(deviceNameDraft)
+                        val clean = deviceNameDraft.trim()
+                        prefs.updateDeviceName(clean)
                         editingDeviceName = false
-                        actions.confirmFeedback()
-                        actions.message("Device name saved")
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.setDeviceName(clean) }
+                            }
+                            actions.confirmFeedback()
+                            actions.message("Device name updated")
+                        }
                     }
                 ) { Text("Save", color = c.accent.fg) }
             },
