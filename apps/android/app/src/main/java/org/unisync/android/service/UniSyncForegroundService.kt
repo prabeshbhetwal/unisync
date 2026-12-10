@@ -6,14 +6,23 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,20 +44,26 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.IncomingPasteQueue
+import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.applyIncomingClipboard
 import org.unisync.android.clipboard.canAutoCaptureLegacy
 import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.clipboard.receivedFilesDirectory
+import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.MainActivity
+import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Persistent foreground service keeping the Rust E2EE UniSync engine alive on Android.
  *
- * Incoming text can be prepared for Paste when the clipboard revision is readable.
- * The engine handles attachment prefetch. Android uses files in explicit clip actions.
+ * Manages Wi-Fi-only MulticastLock power hygiene, network & Doze reconnect callbacks,
+ * persisted relay & transfer auto-accept restoration, dynamic status notifications with
+ * Capture / Stop actions, and incoming pairing / file-transfer alerts.
  */
 class UniSyncForegroundService : Service() {
 
@@ -56,14 +71,25 @@ class UniSyncForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var promoted = false
+    private val destroyed = AtomicBoolean(false)
+    private val multicastGuard = Any()
     private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile
+    private var isOnWifi = false
+    @Volatile
+    private var screenInteractive = true
+    private var networkCallbackRegistered = false
+    private var receiverRegistered = false
+    private var reconnectDebounceJob: Job? = null
     private var engineJob: Job? = null
     private val incomingPasteQueue = IncomingPasteQueue()
+
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC) {
             incomingPasteQueue.onAutomaticSyncChanged(UniSyncPrefs.automaticClipboardSync(this))
         }
     }
+
     private val legacyClipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (!canAutoCaptureLegacy(UniSyncPrefs.automaticClipboardSync(this))) return@OnPrimaryClipChangedListener
         val (clip, _) = ClipboardCapture.read(this)
@@ -75,11 +101,54 @@ class UniSyncForegroundService : Service() {
         }
     }
 
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            refreshWifiState()
+            scheduleConnectivityRefresh()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            isOnWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            updateMulticastLock()
+            scheduleConnectivityRefresh()
+        }
+
+        override fun onLost(network: Network) {
+            refreshWifiState()
+        }
+    }
+
+    private val systemStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    val pm = getSystemService(PowerManager::class.java)
+                    if (pm != null && !pm.isDeviceIdleMode) {
+                        scheduleConnectivityRefresh()
+                    }
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive = false
+                    updateMulticastLock()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    screenInteractive = true
+                    refreshWifiState()
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
-        ensureNotificationChannel()
+        ensureNotificationChannels()
         promoted = runCatching {
-            startForeground(NOTIFICATION_ID, buildStatusNotification("Encrypted sync with paired devices"))
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildStatusNotification("Starting encrypted sync…"),
+                foregroundServiceType()
+            )
         }.isSuccess
         if (!promoted) {
             mutableEngineState.value = EngineState.FAILED
@@ -87,13 +156,33 @@ class UniSyncForegroundService : Service() {
             return
         }
 
-        // Acquire Wi-Fi multicast lock so Rust mDNS LAN discovery sees Mac & Windows peers
+        screenInteractive = runCatching {
+            getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        }.getOrDefault(true)
+
+        // Prepare Wi-Fi MulticastLock (acquired strictly while active network has TRANSPORT_WIFI and screen is on).
         runCatching {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             multicastLock = wifi.createMulticastLock("UniSyncMdnsLock").apply {
-                setReferenceCounted(true)
-                acquire()
+                setReferenceCounted(false)
             }
+        }
+        refreshWifiState()
+
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            cm?.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = cm != null
+        }
+
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            ContextCompat.registerReceiver(this, systemStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            receiverRegistered = true
         }
 
         UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
@@ -139,46 +228,123 @@ class UniSyncForegroundService : Service() {
                 )
             }
         }
+
+        // Dynamically update the ongoing foreground status notification from shared debounced status flow.
         scope.launch {
             val notifications = getSystemService(NotificationManager::class.java)
-            UniSyncBridge.stateVersion.map {
-                runCatching { UniSyncBridge.getStatus()?.nearbyPairing?.takeIf { it.incoming } }.getOrNull()
-            }.distinctUntilChanged().collect { prompt ->
-                if (prompt == null) {
-                    notifications.cancel(PAIRING_NOTIFICATION_ID)
+            combine(UniSyncBridge.status, UniSyncBridge.relayConfigured, engineState) { status, relay, state ->
+                formatNotificationText(status, relay || UniSyncPrefs.relayActive(this@UniSyncForegroundService), state)
+            }.distinctUntilChanged().collect { text ->
+                if (!destroyed.get() && promoted) {
+                    runCatching { notifications.notify(NOTIFICATION_ID, buildStatusNotification(text)) }
+                }
+            }
+        }
+
+        // Observe incoming nearby pairing requests from shared debounced status flow.
+        scope.launch {
+            val notifications = getSystemService(NotificationManager::class.java)
+            UniSyncBridge.status
+                .map { it?.nearbyPairing?.takeIf { prompt -> prompt.incoming } }
+                .distinctUntilChanged()
+                .collect { prompt ->
+                    if (prompt == null) {
+                        notifications.cancel(PAIRING_NOTIFICATION_ID)
+                    } else {
+                        val openApp = PendingIntent.getActivity(
+                            this@UniSyncForegroundService,
+                            PAIRING_NOTIFICATION_ID,
+                            Intent(this@UniSyncForegroundService, MainActivity::class.java).apply {
+                                putExtra(EXTRA_OPEN_TAB, TAB_CIRCLE)
+                            },
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                        )
+                        val notification = NotificationCompat.Builder(this@UniSyncForegroundService, PAIRING_CHANNEL_ID)
+                            .setSmallIcon(R.drawable.ic_stat_unisync)
+                            .setContentTitle("UniSync pairing request")
+                            .setContentText("${prompt.deviceName} wants to pair. Open UniSync to respond.")
+                            .setContentIntent(openApp)
+                            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                            .setAutoCancel(true)
+                            .build()
+                        runCatching { notifications.notify(PAIRING_NOTIFICATION_ID, notification) }
+                    }
+                }
+        }
+
+        // Observe incoming file transfer offers & clean up completed send-stage directories.
+        scope.launch {
+            val notifications = getSystemService(NotificationManager::class.java)
+            UniSyncBridge.stateVersion.collectLatest {
+                if (engineState.value != EngineState.READY) return@collectLatest
+                delay(200)
+                val transfers = runCatching { UniSyncBridge.listTransfers() }.getOrDefault(emptyList())
+                SendStageManager.cleanupCompletedTransfers(this@UniSyncForegroundService, transfers)
+                val incomingOffers = transfers.filter { it.direction == "incoming" && it.status == "offered" }
+                if (incomingOffers.isEmpty() || mainHasClipboardFocus.get()) {
+                    notifications.cancel(TRANSFER_NOTIFICATION_ID)
                 } else {
-                    val openApp = PendingIntent.getActivity(
-                        this@UniSyncForegroundService, PAIRING_NOTIFICATION_ID,
-                        Intent(this@UniSyncForegroundService, MainActivity::class.java),
+                    val first = incomingOffers.first()
+                    val title = if (incomingOffers.size == 1) {
+                        "Incoming file from ${first.peerDeviceName}"
+                    } else {
+                        "${incomingOffers.size} incoming file transfers"
+                    }
+                    val body = if (incomingOffers.size == 1) {
+                        "${first.totalFiles} file(s) waiting for your approval"
+                    } else {
+                        "Open UniSync Send tab to accept or decline"
+                    }
+                    val openSend = PendingIntent.getActivity(
+                        this@UniSyncForegroundService,
+                        TRANSFER_NOTIFICATION_ID,
+                        Intent(this@UniSyncForegroundService, MainActivity::class.java).apply {
+                            putExtra(EXTRA_OPEN_TAB, TAB_SEND)
+                        },
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                     )
-                    val notification = NotificationCompat.Builder(this@UniSyncForegroundService, PAIRING_CHANNEL_ID)
+                    val notification = NotificationCompat.Builder(this@UniSyncForegroundService, TRANSFERS_CHANNEL_ID)
                         .setSmallIcon(R.drawable.ic_stat_unisync)
-                        .setContentTitle("UniSync pairing request")
-                        .setContentText("${prompt.deviceName} wants to pair. Open UniSync to respond.")
-                        .setContentIntent(openApp)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setContentIntent(openSend)
                         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                         .setAutoCancel(true)
                         .build()
-                    runCatching { notifications.notify(PAIRING_NOTIFICATION_ID, notification) }
+                    runCatching { notifications.notify(TRANSFER_NOTIFICATION_ID, notification) }
                 }
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stoppedByUser.set(true)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!promoted) return START_NOT_STICKY
         if (engineJob?.isActive != true) {
             mutableEngineState.value = EngineState.STARTING
             engineJob = scope.launch(Dispatchers.Main.immediate) {
                 val ready = withContext(nativeLifecycleDispatcher) {
                     val dataDir = profileDirectory(this@UniSyncForegroundService)
-                    val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-                    runCatching { dataDir.isDirectory && UniSyncBridge.start(dataDir.absolutePath, deviceName).optBoolean("ok") }
-                        .getOrDefault(false)
+                    val deviceName = UniSyncPrefs.deviceName(this@UniSyncForegroundService)
+                    val started = runCatching {
+                        dataDir.isDirectory && UniSyncBridge.start(dataDir.absolutePath, deviceName).optBoolean("ok")
+                    }.getOrDefault(false)
+                    if (started) {
+                        applyPersistedEngineSettings()
+                    }
+                    started
                 }
-                mutableEngineState.value = if (ready) EngineState.READY else EngineState.FAILED
-                while (ready && isActive) {
+                if (!ready) {
+                    mutableEngineState.value = EngineState.FAILED
+                    stopSelf()
+                    return@launch
+                }
+                mutableEngineState.value = EngineState.READY
+                while (isActive) {
                     runCatching { ClipboardCapture.cleanupImports() }
                     delay(5 * 60 * 1_000L)
                 }
@@ -187,51 +353,167 @@ class UniSyncForegroundService : Service() {
         return START_STICKY
     }
 
+    private fun applyPersistedEngineSettings() {
+        runCatching { SendStageManager.cleanupOrphanedOnStartup(this) }
+
+        val savedRelayUrl = UniSyncPrefs.relayUrl(this)
+        if (savedRelayUrl.isNotBlank()) {
+            val token = UniSyncPrefs.relayToken(this)
+            val ok = runCatching {
+                UniSyncBridge.configureRelay(savedRelayUrl, token).optBoolean("ok", false)
+            }.getOrDefault(false)
+            UniSyncPrefs.setRelayActive(this, ok)
+        } else {
+            UniSyncPrefs.setRelayActive(this, false)
+        }
+
+        val autoAccept = UniSyncPrefs.autoAcceptTransfers(this)
+        val downloadDir = receivedFilesDirectory(this).apply { mkdirs() }.absolutePath
+        runCatching { UniSyncBridge.configureTransfers(autoAccept, downloadDir) }
+    }
+
     override fun onDestroy() {
+        destroyed.set(true)
+        if (networkCallbackRegistered) {
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
+            }
+            networkCallbackRegistered = false
+        }
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(systemStateReceiver) }
+            receiverRegistered = false
+        }
         UniSyncPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             clipboardManager(this).removePrimaryClipChangedListener(legacyClipboardListener)
         }
         scope.cancel()
-        if (promoted) mutableEngineState.value = EngineState.STOPPED
-        runCatching {
-            if (multicastLock?.isHeld == true) multicastLock?.release()
+        if (promoted && mutableEngineState.value != EngineState.FAILED) {
+            mutableEngineState.value = EngineState.STOPPED
         }
+        releaseMulticastLock()
         if (engineJob != null) nativeCleanupScope.launch { runCatching { UniSyncBridge.stop() } }
-        getSystemService(NotificationManager::class.java).cancel(PAIRING_NOTIFICATION_ID)
+        getSystemService(NotificationManager::class.java)?.apply {
+            cancel(PAIRING_NOTIFICATION_ID)
+            cancel(TRANSFER_NOTIFICATION_ID)
+        }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun refreshWifiState() {
+        val hasWifi = runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }.getOrDefault(false)
+        isOnWifi = hasWifi
+        updateMulticastLock()
+    }
+
+    private fun updateMulticastLock() {
+        synchronized(multicastGuard) {
+            val lock = multicastLock ?: return
+            val shouldHold = isOnWifi && screenInteractive && !destroyed.get()
+            runCatching {
+                if (shouldHold && !lock.isHeld) {
+                    lock.acquire()
+                } else if (!shouldHold && lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        synchronized(multicastGuard) {
+            runCatching {
+                if (multicastLock?.isHeld == true) multicastLock?.release()
+            }
+        }
+    }
+
+    private fun scheduleConnectivityRefresh() {
+        if (engineState.value != EngineState.READY) return
+        reconnectDebounceJob?.cancel()
+        reconnectDebounceJob = scope.launch {
+            delay(350)
+            if (engineState.value == EngineState.READY) {
+                runCatching { UniSyncBridge.refreshConnectivity() }
+            }
+        }
+    }
+
     private fun canInspectClipboard(): Boolean =
         !getSystemService(KeyguardManager::class.java).isDeviceLocked &&
-            (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || mainHasClipboardFocus || isUniSyncKeyboardDefault(this))
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || mainHasClipboardFocus.get() || isUniSyncKeyboardDefault(this))
 
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "UniSync Background Sync",
-                NotificationManager.IMPORTANCE_MIN
-            ).apply {
-                description = "Keeps end-to-end encrypted clipboard sync active"
-                setShowBadge(false)
-            }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
-            nm.createNotificationChannel(NotificationChannel(
-                PAIRING_CHANNEL_ID, "UniSync pairing requests", NotificationManager.IMPORTANCE_DEFAULT
-            ))
+    private fun foregroundServiceType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        } else {
+            0
+        }
+
+    private fun ensureNotificationChannels() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val syncChannel = NotificationChannel(
+            CHANNEL_ID,
+            "UniSync Background Sync",
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            description = "Keeps end-to-end encrypted clipboard sync active"
+            setShowBadge(false)
+        }
+        val pairingChannel = NotificationChannel(
+            PAIRING_CHANNEL_ID,
+            "UniSync pairing requests",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "Alerts when a nearby device requests to join your Circle"
+        }
+        val transferChannel = NotificationChannel(
+            TRANSFERS_CHANNEL_ID,
+            "UniSync file transfers",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "Incoming direct file transfer offers and share progress"
+        }
+        nm.createNotificationChannel(syncChannel)
+        nm.createNotificationChannel(pairingChannel)
+        nm.createNotificationChannel(transferChannel)
+    }
+
+    private fun formatNotificationText(status: EngineStatus?, relayActive: Boolean, state: EngineState): String {
+        if (state == EngineState.STARTING) return "Starting encrypted sync…"
+        if (state == EngineState.FAILED) return "Encrypted sync couldn't start"
+        val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
+        return when (chip.label) {
+            "Local only" -> "Local only · pair a device in Circle to sync"
+            else -> "${chip.label} · encrypted clipboard sync"
         }
     }
 
     private fun buildStatusNotification(text: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
-        val pi = PendingIntent.getActivity(
+        val openPi = PendingIntent.getActivity(
             this,
             0,
             openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val capturePi = PendingIntent.getActivity(
+            this,
+            CAPTURE_ACTION_REQUEST_CODE,
+            quickTileCaptureIntent(this),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPi = PendingIntent.getService(
+            this,
+            STOP_ACTION_REQUEST_CODE,
+            Intent(this, UniSyncForegroundService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -239,22 +521,30 @@ class UniSyncForegroundService : Service() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_stat_unisync)
             .setOngoing(true)
-            .setContentIntent(pi)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPi)
+            .addAction(0, "Capture", capturePi)
+            .addAction(0, "Stop", stopPi)
             .build()
     }
 
     companion object {
+        const val ACTION_STOP = "org.unisync.android.action.STOP_SERVICE"
+        const val EXTRA_OPEN_TAB = "org.unisync.android.extra.OPEN_TAB"
+        const val TAB_SEND = "send"
+        const val TAB_CIRCLE = "circle"
+        const val TRANSFERS_CHANNEL_ID = "unisync_file_transfers"
+
         private val nativeLifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)
         private val nativeCleanupScope = CoroutineScope(SupervisorJob() + nativeLifecycleDispatcher)
         private val mutableEngineState = MutableStateFlow(EngineState.STOPPED)
         internal val engineState = mutableEngineState.asStateFlow()
         private val clipboardAccessVersion = MutableStateFlow(0L)
-        private var mainHasClipboardFocus = false
-        private var stoppedByUser = false
+        private val mainHasClipboardFocus = AtomicBoolean(false)
+        private val stoppedByUser = AtomicBoolean(false)
 
         internal fun reportMainClipboardFocus(hasFocus: Boolean) {
-            if (mainHasClipboardFocus == hasFocus) return
-            mainHasClipboardFocus = hasFocus
+            if (!mainHasClipboardFocus.compareAndSet(!hasFocus, hasFocus)) return
             clipboardAccessChanged()
         }
 
@@ -271,21 +561,24 @@ class UniSyncForegroundService : Service() {
         private const val NOTIFICATION_ID = 14129
         private const val PAIRING_CHANNEL_ID = "unisync_pairing_requests"
         private const val PAIRING_NOTIFICATION_ID = 14130
+        private const val TRANSFER_NOTIFICATION_ID = 14131
+        private const val CAPTURE_ACTION_REQUEST_CODE = 14132
+        private const val STOP_ACTION_REQUEST_CODE = 14133
 
         fun profileDirectory(context: Context): File = context.filesDir.resolve("unisync-data")
 
         fun hasProfile(context: Context): Boolean = profileDirectory(context).isDirectory
 
         fun start(context: Context): Boolean {
-            stoppedByUser = false
+            stoppedByUser.set(false)
             return requestStart(context)
         }
 
         internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
-            if (explicit) start(context) else !stoppedByUser && requestStart(context)
+            if (explicit) start(context) else !stoppedByUser.get() && requestStart(context)
 
         internal fun stop(context: Context) {
-            stoppedByUser = true
+            stoppedByUser.set(true)
             context.stopService(Intent(context, UniSyncForegroundService::class.java))
         }
 

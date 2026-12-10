@@ -6,7 +6,12 @@ import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import androidx.core.service.quicksettings.PendingIntentActivityWrapper
+import androidx.core.service.quicksettings.TileServiceCompat
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.ClipboardGrabActivity
+import org.unisync.android.ui.state.buildE2eeChip
+import org.unisync.android.ui.theme.UniSyncPrefs
 
 internal fun quickTileCaptureIntent(context: Context): Intent =
     Intent(context, ClipboardGrabActivity::class.java).apply {
@@ -26,27 +31,48 @@ class UniSyncQuickTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        qsTile?.apply {
-            state = Tile.STATE_ACTIVE
-            label = "Sync Clipboard"
-            updateTile()
+        refreshTileState()
+    }
+
+    private fun refreshTileState() {
+        val tile = qsTile ?: return
+        val hasProfile = UniSyncForegroundService.hasProfile(this)
+        val engineState = UniSyncForegroundService.engineState.value
+        val active = hasProfile && engineState == UniSyncForegroundService.EngineState.READY
+        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.label = "Sync Clipboard"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = when {
+                !hasProfile -> "Set up UniSync"
+                engineState == UniSyncForegroundService.EngineState.READY -> {
+                    val status = UniSyncBridge.status.value
+                    val relay = UniSyncBridge.relayConfigured.value || UniSyncPrefs.relayActive(this)
+                    buildE2eeChip(status, syncing = false, relayConfigured = relay).label
+                }
+                engineState == UniSyncForegroundService.EngineState.STARTING -> "Starting…"
+                else -> "Tap to capture"
+            }
         }
+        tile.updateTile()
     }
 
     override fun onClick() {
         super.onClick()
-        val intent = quickTileCaptureIntent(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pi = PendingIntent.getActivity(
+        val launchGrab = {
+            val intent = quickTileCaptureIntent(this)
+            val wrapper = PendingIntentActivityWrapper(
                 this,
                 0,
                 intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                PendingIntent.FLAG_UPDATE_CURRENT,
+                false
             )
-            startActivityAndCollapse(pi)
+            TileServiceCompat.startActivityAndCollapse(this, wrapper)
+        }
+        if (isLocked) {
+            unlockAndRun(launchGrab)
         } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
+            launchGrab()
         }
     }
 }

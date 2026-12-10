@@ -2,15 +2,16 @@ package org.unisync.android.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -28,8 +29,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,6 +49,7 @@ import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.openUrl
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.relativeTime
+import org.unisync.android.ui.state.rememberThumbnailBitmap
 import org.unisync.android.ui.state.urlDomain
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncCode
@@ -107,7 +112,7 @@ fun ColorSwatch(color: Color, modifier: Modifier = Modifier, size: Dp = 28.dp) {
 }
 
 @Composable
-private fun CardBody(item: PasteItem, kind: ClipKind) {
+private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val text = item.displayText()
@@ -117,6 +122,7 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .semantics(mergeDescendants = true) { contentDescription = descriptionLabel }
                     .clip(RoundedCornerShape(8.dp))
                     .background(c.code.bg)
                     .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -138,8 +144,14 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
 
         ClipKind.URL -> {
             val url = text.trim()
+            // Keep the Open link icon button OUTSIDE mergeDescendants so TalkBack can focus & activate it directly.
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics(mergeDescendants = true) { contentDescription = descriptionLabel },
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -164,6 +176,15 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
                         color = c.text.secondary,
                         maxLines = 1
                     )
+                    if (!item.urlTitle.isNullOrBlank()) {
+                        Text(
+                            text = item.urlTitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = c.text.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 UniSyncIconButton(
                     icon = UniSyncIcons.Open,
@@ -175,22 +196,42 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
         }
 
         ClipKind.IMAGE -> {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val thumb = rememberThumbnailBitmap(item.id, item.thumbnailB64)
+            val shape = RoundedCornerShape(8.dp)
+            Column(
+                modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = descriptionLabel },
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(112.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .height(140.dp)
+                        .clip(shape)
                         .background(c.surface.overlay)
-                        .border(1.dp, c.border.subtle, RoundedCornerShape(8.dp)),
+                        .border(1.dp, if (c.isDark) c.highlight else c.border.subtle, shape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        UniSyncIcons.TypeImage,
-                        contentDescription = null,
-                        tint = c.contentType.image,
-                        modifier = Modifier.size(40.dp)
-                    )
+                    if (thumb != null) {
+                        Image(
+                            bitmap = thumb,
+                            contentDescription = item.fileName ?: "Image preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        // Subtle 1 dp inset frame for crisp edge separation on dark obsidian cards.
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .border(1.dp, if (c.isDark) c.highlight else c.border.subtle, shape)
+                        )
+                    } else {
+                        Icon(
+                            UniSyncIcons.TypeImage,
+                            contentDescription = null,
+                            tint = c.contentType.image,
+                            modifier = Modifier.size(40.dp)
+                        )
+                    }
                 }
                 Text(
                     text = listOfNotNull(item.fileName, formatBytes(item.totalSizeBytes)).joinToString(" · "),
@@ -199,11 +240,27 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (!item.ocrText.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(UniSyncIcons.Ocr, null, tint = c.text.secondary, modifier = Modifier.size(14.dp))
+                        Text(
+                            text = item.ocrText.replace('\n', ' '),
+                            style = UniSyncCaption,
+                            color = c.text.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
 
         ClipKind.FILE -> {
             Row(
+                modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = descriptionLabel },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -227,6 +284,7 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
         ClipKind.COLOR -> {
             val parsed: ParsedColor? = remember(text) { parseColorClip(text) }
             Row(
+                modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = descriptionLabel },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -251,7 +309,8 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = c.text.primary,
                 maxLines = if (kind == ClipKind.RICH) 3 else 4,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = descriptionLabel }
             )
         }
     }
@@ -259,7 +318,9 @@ private fun CardBody(item: PasteItem, kind: ClipKind) {
 
 private fun imageFormat(item: PasteItem): String {
     val ext = item.fileName?.substringAfterLast('.', "")?.uppercase(Locale.ROOT).orEmpty()
-    return if (ext.isNotEmpty() && ext.length <= 4) ext else "IMG"
+    if (ext.isNotEmpty() && ext.length <= 4) return ext
+    val mimeExt = item.mimeType?.substringAfter('/', "")?.uppercase(Locale.ROOT).orEmpty()
+    return if (mimeExt.isNotEmpty() && mimeExt.length <= 4) mimeExt else "IMG"
 }
 
 /** Format / availability pills shown under the body. */
@@ -284,8 +345,24 @@ private fun CardPills(item: PasteItem, kind: ClipKind) {
                 } else {
                     UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
+                if (item.keptOffline) {
+                    UniSyncPill("Kept offline", style = PillStyle.SUCCESS)
+                }
             }
-            ClipKind.IMAGE -> UniSyncPill(imageFormat(item))
+            ClipKind.IMAGE -> {
+                UniSyncPill(imageFormat(item))
+                if (item.blobCached) {
+                    UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
+                } else {
+                    UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
+                }
+                if (item.keptOffline) {
+                    UniSyncPill("Kept offline", style = PillStyle.SUCCESS)
+                }
+                if (!item.ocrText.isNullOrBlank()) {
+                    UniSyncPill("OCR", style = PillStyle.ACCENT, icon = UniSyncIcons.Ocr)
+                }
+            }
             else -> Unit
         }
         item.tags.take(3).forEach { UniSyncPill(it, uppercase = false) }
@@ -294,7 +371,7 @@ private fun CardPills(item: PasteItem, kind: ClipKind) {
 
 /**
  * List card for any of the 7 content types (DESIGN.md §7.1): meta row · body · pills · actions.
- * Tap = copy, long-press = detail sheet.
+ * Tap = copy, long-press or `⋯` = detail sheet, with full TalkBack customActions.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -310,6 +387,7 @@ fun ClipCard(
     modifier: Modifier = Modifier
 ) {
     val c = UniSyncTheme.colors
+    val context = LocalContext.current
     val kind = item.kind()
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
     val time = relativeTime(item.updatedMs, nowMs)
@@ -321,17 +399,30 @@ fun ClipCard(
         append(", ").append(time).append(". ").append(summary).append('.')
         if (item.isPinned) append(" Pinned.")
     }
+    val accessibilityActions = buildList {
+        add(CustomAccessibilityAction("Copy") { onCopy(); true })
+        add(CustomAccessibilityAction("Details") { onOpenDetail(); true })
+        add(CustomAccessibilityAction(if (item.isPinned) "Unpin" else "Pin") { onTogglePin(); true })
+        add(CustomAccessibilityAction("Share") { onShare(); true })
+        if (kind == ClipKind.URL) {
+            add(CustomAccessibilityAction("Open link") { openUrl(context, item.displayText().trim()); true })
+        }
+        add(CustomAccessibilityAction("Remove") { onDelete(); true })
+    }
+
     UniSyncCard(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { customActions = accessibilityActions },
         containerColor = c.surface.raised,
         onClick = onCopy,
         onLongClick = onOpenDetail
     ) {
-        Column(
-            modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = label },
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Icon(kindIcon(kind), contentDescription = null, tint = kindTint(kind), modifier = Modifier.size(16.dp))
                 Text(
                     text = item.sourceAppName ?: kind.label,
@@ -352,7 +443,7 @@ fun ClipCard(
                 }
                 Text(text = time, style = UniSyncCaption, color = c.text.tertiary)
             }
-            CardBody(item, kind)
+            CardBody(item, kind, descriptionLabel = label)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { CardPills(item, kind) }
@@ -364,6 +455,7 @@ fun ClipCard(
             )
             UniSyncIconButton(UniSyncIcons.Copy, "Copy", onCopy)
             UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
+            UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
             UniSyncIconButton(UniSyncIcons.Delete, "Remove", onDelete, tint = c.status.danger.fg)
         }
     }

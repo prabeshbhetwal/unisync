@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -16,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,7 +69,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
     var limitDraft by rememberSaveable { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
-    var retry by remember { mutableStateOf(0) }
+    var retry by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(version, engine, retry) {
         if (engine != UniSyncForegroundService.EngineState.READY) {
@@ -87,7 +89,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                 color = c.text.secondary
             )
             if (engine == UniSyncForegroundService.EngineState.READY) {
-                OutlinedButton(onClick = { retry++ }) { Text("Retry") }
+                OutlinedButton(onClick = { retry++ }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Retry") }
             }
         }
         return
@@ -125,15 +127,19 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
         Column(Modifier.selectableGroup()) {
             ClipboardDownloadMode.entries.forEach { option ->
                 Row(
-                    modifier = Modifier.fillMaxWidth().selectable(
-                        selected = mode == option,
-                        onClick = {
-                            modeDraft = option
-                            feedback = null
-                        },
-                        enabled = !saving,
-                        role = Role.RadioButton
-                    ).padding(vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .selectable(
+                            selected = mode == option,
+                            onClick = {
+                                modeDraft = option
+                                feedback = null
+                            },
+                            enabled = !saving,
+                            role = Role.RadioButton
+                        )
+                        .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -182,12 +188,16 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
             OutlinedButton(
                 onClick = { save(applyToCircle = false) },
                 enabled = policy != null && !saving,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
             ) { Text("Use on this device", textAlign = TextAlign.Center) }
             OutlinedButton(
                 onClick = { save(applyToCircle = true) },
                 enabled = policy != null && !saving,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
             ) { Text("Apply to all paired devices", textAlign = TextAlign.Center) }
         }
         (if (saving) "Saving rule…" else feedback)?.let {

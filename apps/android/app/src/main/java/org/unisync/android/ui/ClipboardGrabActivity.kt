@@ -8,6 +8,8 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
@@ -17,6 +19,7 @@ import org.unisync.android.service.UniSyncForegroundService
 class ClipboardGrabActivity : ComponentActivity() {
 
     private var handled = false
+    private var timeoutJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,12 +38,23 @@ class ClipboardGrabActivity : ComponentActivity() {
         // Warm up the background engine while the shade collapses. If Android defers foreground
         // service start until window focus, onWindowFocusChanged retries without opening MainActivity.
         UniSyncForegroundService.start(this)
+
+        // Failsafe timer: if Android never delivers window focus (e.g. lockscreen or shade edge case),
+        // dismiss the invisible transient activity so it never stays stuck blocking touches.
+        timeoutJob = lifecycleScope.launch {
+            delay(focusTimeoutMs)
+            if (!handled && !isFinishing) {
+                handled = true
+                finishTransient()
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus || handled) return
         handled = true
+        timeoutJob?.cancel()
         lifecycleScope.launch {
             try {
                 if (!hasWindowFocus()) return@launch
@@ -69,6 +83,7 @@ class ClipboardGrabActivity : ComponentActivity() {
     }
 
     private fun finishTransient() {
+        timeoutJob?.cancel()
         if (!isFinishing) finishAndRemoveTask()
         disableTransition(open = false)
     }
@@ -84,5 +99,12 @@ class ClipboardGrabActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             overridePendingTransition(0, 0)
         }
+    }
+
+    companion object {
+        internal const val DEFAULT_FOCUS_TIMEOUT_MS = 3_000L
+
+        @Volatile
+        internal var focusTimeoutMs: Long = DEFAULT_FOCUS_TIMEOUT_MS
     }
 }

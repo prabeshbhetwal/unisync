@@ -18,9 +18,12 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.security.MessageDigest
 
 internal data class ClipText(val text: String, val html: String? = null)
 
@@ -29,7 +32,8 @@ internal data class CapturePayload(
     val text: List<ClipText>,
     val advertisedTypes: List<String>,
     val timestamp: Long = 0,
-    val sensitive: Boolean = false
+    val sensitive: Boolean = false,
+    val contentHash: String = ""
 )
 
 internal enum class CaptureResult(val message: String) {
@@ -55,6 +59,87 @@ internal fun ClipDescription.shouldSkipCapture(): Boolean =
 private fun ClipDescription.types(): List<String> =
     (0 until mimeTypeCount).map(::getMimeType)
 
+internal fun computePayloadHash(attachments: List<Uri>, text: List<ClipText>): String {
+    if (attachments.isEmpty() && text.isEmpty()) return ""
+    val digest = MessageDigest.getInstance("SHA-256")
+    for (uri in attachments) {
+        digest.update("U:".toByteArray(StandardCharsets.UTF_8))
+        digest.update(uri.toString().toByteArray(StandardCharsets.UTF_8))
+        digest.update(0)
+    }
+    for (entry in text) {
+        digest.update("T:".toByteArray(StandardCharsets.UTF_8))
+        digest.update(entry.text.toByteArray(StandardCharsets.UTF_8))
+        digest.update(0)
+        if (!entry.html.isNullOrEmpty()) {
+            digest.update("H:".toByteArray(StandardCharsets.UTF_8))
+            digest.update(entry.html.toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+internal fun computeClipHash(clip: ClipData): String {
+    val payload = capturePayload(clip)
+    return payload.contentHash
+}
+
+/**
+ * Tracks Samsung One UI (and similar OEM) clipboards that report `ClipDescription.timestamp == 0`.
+ * Records the first monotonic timestamp when a given zero-timestamp clip content hash was observed
+ * so incoming remote pastes can safely compare recency instead of being permanently blocked.
+ */
+internal object ZeroTimestampTracker {
+    private val lock = Any()
+    private val observedAtByHash = LruCache<String, Long>(32)
+
+    fun resetForTesting() {
+        synchronized(lock) {
+            observedAtByHash.evictAll()
+        }
+    }
+
+    fun observeIfNew(context: Context, contentHash: String, nowMs: Long = System.currentTimeMillis()): Long {
+        if (contentHash.isEmpty()) return 0L
+        synchronized(lock) {
+            observedAtByHash.get(contentHash)?.let { return it }
+            val persistedHash = UniSyncPrefs.lastObservedZeroTsHash(context)
+            val persistedMs = UniSyncPrefs.lastObservedZeroTsMs(context)
+            if (persistedHash == contentHash && persistedMs > 0L) {
+                observedAtByHash.put(contentHash, persistedMs)
+                return persistedMs
+            }
+            observedAtByHash.put(contentHash, nowMs)
+            UniSyncPrefs.setLastObservedZeroTs(context, contentHash, nowMs)
+            return nowMs
+        }
+    }
+
+    fun firstObservedMs(
+        context: Context,
+        contentHash: String,
+        nowMs: Long = System.currentTimeMillis(),
+        recordIfMissing: Boolean
+    ): Long? {
+        if (contentHash.isEmpty()) return null
+        synchronized(lock) {
+            observedAtByHash.get(contentHash)?.let { return it }
+            val persistedHash = UniSyncPrefs.lastObservedZeroTsHash(context)
+            val persistedMs = UniSyncPrefs.lastObservedZeroTsMs(context)
+            if (persistedHash == contentHash && persistedMs > 0L) {
+                observedAtByHash.put(contentHash, persistedMs)
+                return persistedMs
+            }
+            if (recordIfMissing) {
+                observedAtByHash.put(contentHash, nowMs)
+                UniSyncPrefs.setLastObservedZeroTs(context, contentHash, nowMs)
+            }
+            return null
+        }
+    }
+}
+
 internal fun capturePayload(
     clip: ClipData?,
     sharedUris: List<Uri> = emptyList(),
@@ -77,13 +162,18 @@ internal fun capturePayload(
     }
     val attachments = uris.filterNot { it.isWebLink() }.distinct()
     val links = sharedUris.filter { it.isWebLink() }.map { ClipText(it.toString()) }
-    return CapturePayload(
-        attachments,
-        if (attachments.isEmpty()) (texts + links).filter { it.text.isNotBlank() }
+    val finalText = if (attachments.isEmpty()) {
+        (texts + links).filter { it.text.isNotBlank() }
             .groupBy { it.text }.values.map { variants -> variants.firstOrNull { it.html != null } ?: variants.first() }
-        else emptyList(),
-        (listOfNotNull(declaredType) + clip?.description?.types().orEmpty()).distinct(),
-        timestamp
+    } else {
+        emptyList()
+    }
+    return CapturePayload(
+        attachments = attachments,
+        text = finalText,
+        advertisedTypes = (listOfNotNull(declaredType) + clip?.description?.types().orEmpty()).distinct(),
+        timestamp = timestamp,
+        contentHash = computePayloadHash(attachments, finalText)
     )
 }
 
@@ -111,25 +201,62 @@ internal object ClipboardCapture {
     private val captureLock = Mutex()
     private val capturedRevisions = LruCache<Long, Unit>(32)
 
-    private fun alreadyCaptured(timestamp: Long): Boolean =
-        timestamp > 0 && capturedRevisions.get(timestamp) != null
+    internal fun resetCacheForTesting() {
+        capturedRevisions.evictAll()
+        ZeroTimestampTracker.resetForTesting()
+    }
+
+    private fun alreadyCapturedByTimestamp(context: Context, timestamp: Long): Boolean {
+        if (timestamp <= 0L) return false
+        return capturedRevisions.get(timestamp) != null ||
+            UniSyncPrefs.lastCapturedTimestamp(context) == timestamp
+    }
+
+    private fun alreadyCapturedPayload(context: Context, payload: CapturePayload): Boolean {
+        if (alreadyCapturedByTimestamp(context, payload.timestamp)) return true
+        // Samsung One UI fallback: when timestamp == 0, deduplicate against the last persisted hash.
+        if (payload.timestamp <= 0L && payload.contentHash.isNotEmpty()) {
+            val savedTs = UniSyncPrefs.lastCapturedTimestamp(context)
+            val savedHash = UniSyncPrefs.lastCapturedHash(context)
+            if (savedTs == 0L && savedHash == payload.contentHash) return true
+        }
+        return false
+    }
+
+    internal fun recordCaptured(context: Context, timestamp: Long, contentHash: String) {
+        if (timestamp > 0L) {
+            capturedRevisions.put(timestamp, Unit)
+        }
+        UniSyncPrefs.setLastCaptured(context, timestamp.coerceAtLeast(0L), contentHash)
+    }
 
     suspend fun cleanupImports() = withContext(Dispatchers.IO) {
         captureLock.withLock { UniSyncBridge.cleanupClipboardImports() }
     }
 
-    /** Read on the focus/IME callback. Provider and engine I/O happen off the main thread. */
+    /**
+     * Read on the focus/IME callback. Provider and engine I/O happen off the main thread.
+     * Checks persisted timestamp BEFORE calling `manager.primaryClip` to avoid cold-start
+     * Android 12–15 "UniSync pasted from…" privacy toast spam.
+     */
     fun read(context: Context): Pair<CapturePayload?, CaptureResult> {
         return runCatching {
             val manager = clipboardManager(context)
             val description = manager.primaryClipDescription ?: return null to CaptureResult.EMPTY
             if (description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
-            if (alreadyCaptured(description.timestamp)) {
+            if (alreadyCapturedByTimestamp(context, description.timestamp)) {
                 return null to CaptureResult.ALREADY_CAPTURED
             }
             val clip = manager.primaryClip ?: return null to CaptureResult.EMPTY
             if (clip.description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
-            capturePayload(clip, timestamp = clip.description.timestamp) to CaptureResult.EMPTY
+            val payload = capturePayload(clip, timestamp = clip.description.timestamp)
+            if (payload.timestamp <= 0L && payload.contentHash.isNotEmpty()) {
+                ZeroTimestampTracker.observeIfNew(context, payload.contentHash)
+                if (alreadyCapturedPayload(context, payload)) {
+                    return null to CaptureResult.ALREADY_CAPTURED
+                }
+            }
+            payload to CaptureResult.EMPTY
         }.getOrDefault(null to CaptureResult.EMPTY)
     }
 
@@ -149,7 +276,7 @@ internal object ClipboardCapture {
             if (payload.attachments.isEmpty() && payload.text.isEmpty()) return@withContext CaptureResult.EMPTY
             if (!UniSyncForegroundService.awaitEngine()) return@withContext CaptureResult.UNAVAILABLE
             captureLock.withLock {
-                if (alreadyCaptured(payload.timestamp)) {
+                if (alreadyCapturedPayload(context, payload)) {
                     return@withLock CaptureResult.ALREADY_CAPTURED
                 }
                 val result = try {
@@ -163,8 +290,8 @@ internal object ClipboardCapture {
                 } catch (_: Exception) {
                     CaptureResult.FAILED
                 }
-                if (payload.timestamp > 0 && (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED)) {
-                    capturedRevisions.put(payload.timestamp, Unit)
+                if (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED) {
+                    recordCaptured(context, payload.timestamp, payload.contentHash)
                 }
                 result
             }
@@ -214,8 +341,10 @@ internal object ClipboardCapture {
         val resolver = context.contentResolver
         // Only Android-granted content URIs are accepted from other apps.
         require(uri.scheme == "content" && uri.authority?.substringAfter('@') != fileProviderAuthority(context))
-        val name = runCatching { resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null } }.getOrNull()
+        val name = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull()
         val providerType = runCatching { resolver.getType(uri) }.getOrNull()
         val offered = runCatching { resolver.getStreamTypes(uri, "*/*").orEmpty().mapNotNull(::concreteMime) }
             .getOrDefault(emptyList())

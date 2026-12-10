@@ -11,6 +11,7 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -18,6 +19,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import org.unisync.android.ui.theme.AccentName
+import org.unisync.android.ui.theme.UniSyncPalettes
 
 /** Compose token color -> `@ColorInt` for the View-based keyboard. */
 internal fun Color.argb(): Int = toArgb()
@@ -62,7 +65,7 @@ internal fun Context.imeLabel(
     }
 }
 
-/** 36 dp-tall pill button (min 48 dp touch target is provided by the surrounding padding). */
+/** Pill button meeting Android's 48 dp minimum touch target height. */
 internal fun Context.pillButton(
     text: String,
     textColor: Int,
@@ -72,9 +75,10 @@ internal fun Context.pillButton(
     onClick: () -> Unit
 ): TextView = imeLabel(text, 13f, textColor, bold = true).apply {
     gravity = Gravity.CENTER
-    minHeight = dp(36)
-    setPadding(dp(14), 0, dp(14), 0)
-    background = rippleBg(fill, 18f, stroke, ripple)
+    minHeight = dp(48)
+    minWidth = dp(48)
+    setPadding(dp(16), dp(8), dp(16), dp(8))
+    background = rippleBg(fill, 24f, stroke, ripple)
     isClickable = true
     isFocusable = true
     contentDescription = text
@@ -87,18 +91,27 @@ internal fun Context.hairline(color: Int): View = View(this).apply {
 }
 
 /** The "Linked Clipboards" mark (assets/icon.svg, 512 grid) drawn with the Android canvas. */
-internal class MarkView(
+internal class MarkView @JvmOverloads constructor(
     context: Context,
-    from: Int,
-    via: Int,
-    to: Int
-) : View(context) {
-    private val gradient = LinearGradient(
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr) {
+
+    constructor(context: Context, from: Int, via: Int, to: Int) : this(context) {
+        setBrandColors(from, via, to)
+    }
+
+    private var gradient: LinearGradient = UniSyncPalettes.extended(dark = true, accentName = AccentName.INDIGO).brand.let { b ->
+        buildGradient(b.from.argb(), b.via.argb(), b.to.argb())
+    }
+
+    private fun buildGradient(from: Int, via: Int, to: Int): LinearGradient = LinearGradient(
         56f, 40f, 456f, 472f,
         intArrayOf(from, via, to),
         floatArrayOf(0f, 0.5f, 1f),
         Shader.TileMode.CLAMP
     )
+
     private val tile = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = gradient }
     private val white = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFFFFFF.toInt()
@@ -113,6 +126,14 @@ internal class MarkView(
         strokeJoin = Paint.Join.ROUND
         shader = gradient
     }
+
+    fun setBrandColors(from: Int, via: Int, to: Int) {
+        gradient = buildGradient(from, via, to)
+        tile.shader = gradient
+        gap.shader = gradient
+        invalidate()
+    }
+
     private val cardA = RectF(128f, 122f, 304f, 330f)
     private val cardB = RectF(208f, 186f, 384f, 394f)
     private val clip = RectF(172f, 94f, 260f, 146f)
