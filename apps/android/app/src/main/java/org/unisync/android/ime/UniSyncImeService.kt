@@ -30,6 +30,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
+import org.unisync.android.clipboard.canAutoCaptureFromDefaultIme
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.service.UniSyncForegroundService
@@ -222,6 +223,7 @@ class UniSyncImeService : InputMethodService() {
     }
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
+        if (!canAutoCaptureFromDefaultIme(UniSyncPrefs.automaticClipboardSync(this), explicit = announce)) return
         if (!isUniSyncKeyboardDefault(this)) return
         if (!UniSyncForegroundService.profileDirectory(this).isDirectory) {
             if (announce) Toast.makeText(this, CaptureResult.UNAVAILABLE.message, Toast.LENGTH_SHORT).show()
@@ -230,6 +232,11 @@ class UniSyncImeService : InputMethodService() {
         val (clip, readResult) = ClipboardCapture.read(this)
         if (clip == null && !announce) return
         scope.launch {
+            if (!canAutoCaptureFromDefaultIme(
+                    UniSyncPrefs.automaticClipboardSync(this@UniSyncImeService),
+                    explicit = announce
+                )
+            ) return@launch
             val result = when {
                 clip == null -> readResult
                 !UniSyncForegroundService.startFromDefaultKeyboard(this@UniSyncImeService, explicit = announce) ->

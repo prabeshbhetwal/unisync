@@ -17,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.canAutoCaptureOnFocus
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefs
@@ -101,7 +102,10 @@ class MainActivity : ComponentActivity() {
 
     private fun canAutoCapture(): Boolean =
         resumed && hasWindowFocus() && profileReady &&
-            UniSyncPrefs.getBoolean(this, UniSyncPrefs.KEY_AUTO_CAPTURE_ON_OPEN, true)
+            canAutoCaptureOnFocus(
+                automaticSync = UniSyncPrefs.automaticClipboardSync(this),
+                autoCaptureOnOpen = UniSyncPrefs.autoCaptureOnOpen(this)
+            )
 
     private fun captureWhileFocused() {
         if (!canAutoCapture()) return
@@ -111,11 +115,14 @@ class MainActivity : ComponentActivity() {
             if (emptyReadRetry?.isActive == true) return
             emptyReadRetry = lifecycleScope.launch {
                 val (retry, _) = ClipboardCapture.retryEmptyRead(this@MainActivity, initial, ::canAutoCapture)
-                if (retry != null) ClipboardCapture.capture(this@MainActivity, retry, "Android clipboard")
+                if (retry != null && canAutoCapture()) {
+                    ClipboardCapture.capture(this@MainActivity, retry, "Android clipboard")
+                }
             }
         } else {
             emptyReadRetry?.cancel()
             if (clip != null) lifecycleScope.launch {
+                if (!canAutoCapture()) return@launch
                 ClipboardCapture.capture(this@MainActivity, clip, "Android clipboard")
             }
         }

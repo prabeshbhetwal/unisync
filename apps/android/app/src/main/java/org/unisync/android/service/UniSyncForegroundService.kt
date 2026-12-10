@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -33,13 +34,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.IncomingPasteQueue
 import org.unisync.android.clipboard.applyIncomingClipboard
-import org.unisync.android.clipboard.canPasteAsText
+import org.unisync.android.clipboard.canAutoCaptureLegacy
 import org.unisync.android.clipboard.clipboardManager
-import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
+import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
 
 /**
@@ -51,17 +53,26 @@ import java.io.File
 class UniSyncForegroundService : Service() {
 
     internal enum class EngineState { STOPPED, STARTING, READY, FAILED }
-    private data class PendingPaste(val item: PasteItem, val revision: Long, val accessAtArrival: Long?)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var promoted = false
     private var multicastLock: WifiManager.MulticastLock? = null
     private var engineJob: Job? = null
-    private val pendingPaste = MutableStateFlow<PendingPaste?>(null)
-    private var newestRemote: PendingPaste? = null
+    private val incomingPasteQueue = IncomingPasteQueue()
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC) {
+            incomingPasteQueue.onAutomaticSyncChanged(UniSyncPrefs.automaticClipboardSync(this))
+        }
+    }
     private val legacyClipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (!canAutoCaptureLegacy(UniSyncPrefs.automaticClipboardSync(this))) return@OnPrimaryClipChangedListener
         val (clip, _) = ClipboardCapture.read(this)
-        if (clip != null) scope.launch { ClipboardCapture.capture(this@UniSyncForegroundService, clip, "Android") }
+        if (clip != null) scope.launch {
+            if (!canAutoCaptureLegacy(UniSyncPrefs.automaticClipboardSync(this@UniSyncForegroundService))) {
+                return@launch
+            }
+            ClipboardCapture.capture(this@UniSyncForegroundService, clip, "Android")
+        }
     }
 
     override fun onCreate() {
@@ -85,37 +96,47 @@ class UniSyncForegroundService : Service() {
             }
         }
 
+        UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             clipboardManager(this).addPrimaryClipChangedListener(legacyClipboardListener)
         }
 
         scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
-                if (!item.canPasteAsText || item.createdMs <= 0) return@collect
-                val revision = minOf(item.createdMs, System.currentTimeMillis())
-                val newest = newestRemote
-                if (newest != null && (item.id == newest.item.id || revision < newest.revision)) return@collect
-                val pending = PendingPaste(
-                    item, revision, clipboardAccessVersion.value.takeIf { canInspectClipboard() }
+                incomingPasteQueue.onRemotePaste(
+                    item = item,
+                    nowMs = System.currentTimeMillis(),
+                    automaticSyncEnabled = UniSyncPrefs.automaticClipboardSync(this@UniSyncForegroundService),
+                    accessVersion = clipboardAccessVersion.value.takeIf { canInspectClipboard() }
                 )
-                newestRemote = pending
-                pendingPaste.value = pending
             }
         }
         scope.launch(Dispatchers.Main.immediate) {
-            combine(pendingPaste, clipboardAccessVersion, engineState, UniSyncBridge.stateVersion) { pending, access, state, _ ->
+            combine(
+                incomingPasteQueue.pending,
+                clipboardAccessVersion,
+                engineState,
+                UniSyncBridge.stateVersion
+            ) { pending, access, state, _ ->
                 pending?.takeIf { state == EngineState.READY } to access
             }.collectLatest { (pending, access) ->
                 if (pending == null) return@collectLatest
-                val allowsText = withContext(Dispatchers.IO) {
-                    runCatching { UniSyncBridge.clipboardDownloadPolicy().effective.allowsTextPaste }.getOrDefault(false)
-                }
-                if (pendingPaste.value !== pending) return@collectLatest
-                if (allowsText) {
-                    if (!canInspectClipboard()) return@collectLatest
-                    runCatching { applyIncomingClipboard(pending.item, pending.revision, pending.accessAtArrival == access) }
-                }
-                pendingPaste.value = null
+                incomingPasteQueue.processPending(
+                    entry = pending,
+                    currentAccessVersion = access,
+                    automaticSyncEnabled = { UniSyncPrefs.automaticClipboardSync(this@UniSyncForegroundService) },
+                    allowsTextPaste = {
+                        withContext(Dispatchers.IO) {
+                            runCatching { UniSyncBridge.clipboardDownloadPolicy().effective.allowsTextPaste }
+                                .getOrDefault(false)
+                        }
+                    },
+                    canInspectClipboard = ::canInspectClipboard,
+                    apply = { item, revision, allowEmpty ->
+                        runCatching { applyIncomingClipboard(item, revision, allowEmpty) }
+                    }
+                )
             }
         }
         scope.launch {
@@ -167,6 +188,7 @@ class UniSyncForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        UniSyncPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             clipboardManager(this).removePrimaryClipChangedListener(legacyClipboardListener)
         }
@@ -251,6 +273,8 @@ class UniSyncForegroundService : Service() {
         private const val PAIRING_NOTIFICATION_ID = 14130
 
         fun profileDirectory(context: Context): File = context.filesDir.resolve("unisync-data")
+
+        fun hasProfile(context: Context): Boolean = profileDirectory(context).isDirectory
 
         fun start(context: Context): Boolean {
             stoppedByUser = false

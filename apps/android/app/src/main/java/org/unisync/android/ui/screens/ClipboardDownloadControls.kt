@@ -57,7 +57,7 @@ private fun ClipboardDownloadPolicy.label(): String =
     else mode.label
 
 @Composable
-internal fun ClipboardDownloadControls() {
+internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
     val c = UniSyncTheme.colors
     val scope = rememberCoroutineScope()
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
@@ -169,7 +169,11 @@ internal fun ClipboardDownloadControls() {
         )
         if (mode != ClipboardDownloadMode.OFF) {
             Text(
-                "With your usual keyboard, Android 10 and later let UniSync check your clipboard while the app is in focus.",
+                if (automaticClipboardSync) {
+                    "With your usual keyboard, Android 10 and later let UniSync check your clipboard while the app is in focus."
+                } else {
+                    "Automatic clipboard sync is off on this device. Attachment download rules still apply, while automatic Paste is paused."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = c.text.secondary
             )
