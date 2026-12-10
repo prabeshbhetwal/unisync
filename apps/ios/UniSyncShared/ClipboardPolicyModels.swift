@@ -29,14 +29,18 @@ public enum ClipboardDownloadMode: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
-    public var descriptionText: String {
+    public func descriptionText(automaticClipboardSync: Bool) -> String {
         switch self {
         case .off:
             return "Syncs clipboard history only. Nothing is auto-downloaded or applied to this device's clipboard."
         case .textOnly:
-            return "Applies incoming text and links to the clipboard when there is no newer local copy. Attachments stay manual."
+            return automaticClipboardSync
+                ? "Prepares incoming text and links for Paste when there is no newer local copy. Attachments stay manual."
+                : "Attachments stay manual. Use the history to copy incoming items."
         case .sizeLimit:
-            return "Auto-downloads eligible attachments up to the limit and applies incoming text when there is no newer local copy."
+            return automaticClipboardSync
+                ? "Auto-downloads attachments up to the limit and prepares incoming text for Paste when there is no newer local copy."
+                : "Auto-downloads attachments up to the limit. Use the history to copy incoming items."
         }
     }
 

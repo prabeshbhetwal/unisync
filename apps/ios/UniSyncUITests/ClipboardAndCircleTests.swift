@@ -63,6 +63,38 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    func testAutomaticClipboardSyncCanBeDisabledWithoutDisablingManualPaste() {
+        let app = launchApp()
+        app.tabBars.buttons["Settings"].tap()
+        let setting = app.switches["settings.automaticClipboardSync"].firstMatch
+        XCTAssertTrue(setting.waitForExistence(timeout: 5))
+        let switchControl = setting.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.5))
+        if setting.value as? String != "1" { switchControl.tap() }
+        XCTAssertEqual(setting.value as? String, "1")
+        switchControl.tap()
+        XCTAssertEqual(setting.value as? String, "0")
+
+        app.terminate()
+        app.launch()
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(setting.waitForExistence(timeout: 5))
+        XCTAssertEqual(setting.value as? String, "0")
+
+        app.tabBars.buttons["Clipboard"].tap()
+        let fixture = "Manual paste while automatic sync is off " + UUID().uuidString
+        UIPasteboard.general.string = fixture
+        let paste = app.buttons["clipboard.paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5))
+        paste.tap()
+        XCTAssertTrue(app.staticTexts[fixture].waitForExistence(timeout: 10))
+
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(setting.waitForExistence(timeout: 5))
+        switchControl.tap()
+        XCTAssertEqual(setting.value as? String, "1")
+    }
+
+    @MainActor
     func testImagePasteOpensViewerAndExtractsText() {
         let sampleText = "BLUE OCEAN"
         let format = UIGraphicsImageRendererFormat()

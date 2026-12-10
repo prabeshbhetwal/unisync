@@ -125,6 +125,16 @@ struct SettingsView: View {
     private var clipboardAndSyncSection: some View {
         let state = store.clipboardPolicyState
         Section {
+            Toggle(isOn: $store.automaticClipboardSync) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Automatic clipboard sync")
+                    Text("Prepare incoming text for Paste while UniSync is open.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("settings.automaticClipboardSync")
+
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline) {
                     Label("Active on this device", systemImage: state.effective.mode.symbol)
@@ -156,7 +166,7 @@ struct SettingsView: View {
             }
             .padding(.vertical, 4)
 
-            Picker("Automatic clipboard sync", selection: $draftMode) {
+            Picker("Clipboard download rule", selection: $draftMode) {
                 ForEach(ClipboardDownloadMode.allCases) { mode in
                     Text(mode.title).tag(mode)
                 }
@@ -168,7 +178,7 @@ struct SettingsView: View {
                 }
             }
 
-            Text(draftMode.descriptionText)
+            Text(draftMode.descriptionText(automaticClipboardSync: store.automaticClipboardSync))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
