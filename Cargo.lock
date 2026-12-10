@@ -6665,6 +6665,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "unisync-desktop-clipboard"
+version = "0.4.0"
+dependencies = [
+ "tokio",
+ "unisync-core",
+]
+
+[[package]]
 name = "unisync-ffi"
 version = "0.4.0"
 dependencies = [
@@ -6715,6 +6723,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unisync-core",
+ "unisync-desktop-clipboard",
  "unisync-protocol",
  "uuid",
  "x11rb",
@@ -6736,6 +6745,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unisync-core",
+ "unisync-desktop-clipboard",
  "unisync-protocol",
  "uuid",
  "zeroize",
@@ -6752,6 +6762,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unisync-core",
+ "unisync-desktop-clipboard",
  "unisync-protocol",
  "uuid",
  "windows-sys 0.59.0",

@@ -203,6 +203,7 @@ export interface StatusDto extends Appearance {
   quic_addr: string;
   iroh_node_id: string | null;
   capture_enabled: boolean;
+  automatic_clipboard_sync: boolean;
   setup_completed: boolean;
   hotkey: string;
   local_only_delete: boolean;
