@@ -9,6 +9,17 @@
 extern "C" {
 #endif
 
+// Hardware Keychain secret vault callbacks for iOS (load/save raw CBOR secret bytes).
+// load_cb returns: 0 = found (*out_ptr/*out_len populated, freed via free_cb), 1 = not found, <0 = error.
+// save_cb returns: 0 = saved, <0 = error.
+// Passing NULL for all three callbacks clears any previously registered Keychain vault.
+typedef int32_t (*unisync_keychain_load_cb)(uint8_t **out_ptr, size_t *out_len);
+typedef int32_t (*unisync_keychain_save_cb)(const uint8_t *data, size_t len);
+typedef void (*unisync_keychain_free_cb)(uint8_t *ptr, size_t len);
+char *unisync_ffi_register_keychain_vault(unisync_keychain_load_cb load_cb,
+                                          unisync_keychain_save_cb save_cb,
+                                          unisync_keychain_free_cb free_cb);
+
 // Returned JSON strings belong to the caller. Release them with unisync_ffi_free_string.
 char *unisync_ffi_start_engine(const char *data_dir, const char *device_name);
 char *unisync_ffi_start_ios(const char *data_dir, const char *device_name, uint16_t port);

@@ -51,20 +51,37 @@ class ClipActions internal constructor(
         }
     }
 
+    private suspend fun hydrateText(item: PasteItem): Pair<String, String?> {
+        val previewBytes = item.previewText.encodeToByteArray().size.toLong()
+        if (item.totalSizeBytes <= previewBytes && item.clipboardHtml == null) {
+            return item.previewText to item.clipboardHtml
+        }
+        val hydrated = withContext(Dispatchers.IO) {
+            runCatching { UniSyncBridge.itemText(item.id) }.getOrNull()
+        }
+        return (hydrated?.text ?: item.previewText) to (hydrated?.html ?: item.clipboardHtml)
+    }
+
     fun copy(item: PasteItem) {
         if (item.isAttachment) {
             withAttachments(item) { performFileAction(it, FileAction.COPY) }
         } else {
-            val ok = runCatching { context.writeTextClip("UniSync", item.previewText, item.clipboardHtml) }.isSuccess
-            if (ok) hapticConfirm() else hapticReject()
-            message(if (ok) "Copied" else "Couldn't copy this clip")
+            scope.launch {
+                val (fullText, fullHtml) = hydrateText(item)
+                val ok = runCatching { context.writeTextClip("UniSync", fullText, fullHtml) }.isSuccess
+                if (ok) hapticConfirm() else hapticReject()
+                message(if (ok) "Copied" else "Couldn't copy this clip")
+            }
         }
     }
 
     fun copyAsPlainText(item: PasteItem) {
-        val ok = runCatching { context.writeTextClip("UniSync", item.previewText, html = null) }.isSuccess
-        if (ok) hapticConfirm() else hapticReject()
-        message(if (ok) "Copied as plain text" else "Couldn't copy this clip")
+        scope.launch {
+            val (fullText, _) = hydrateText(item)
+            val ok = runCatching { context.writeTextClip("UniSync", fullText, html = null) }.isSuccess
+            if (ok) hapticConfirm() else hapticReject()
+            message(if (ok) "Copied as plain text" else "Couldn't copy this clip")
+        }
     }
 
     fun copyValue(value: String) {
@@ -83,9 +100,14 @@ class ClipActions internal constructor(
     fun share(item: PasteItem) {
         if (item.isAttachment) {
             withAttachments(item) { performFileAction(it, FileAction.SHARE) }
-        } else if (runCatching { shareText(context, item.previewText) }.isFailure) {
-            hapticReject()
-            message("Couldn't share this clip")
+        } else {
+            scope.launch {
+                val (fullText, _) = hydrateText(item)
+                if (runCatching { shareText(context, fullText) }.isFailure) {
+                    hapticReject()
+                    message("Couldn't share this clip")
+                }
+            }
         }
     }
 
@@ -107,6 +129,18 @@ class ClipActions internal constructor(
         }
     }
 
+    fun editClip(item: PasteItem, newText: String) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    UniSyncBridge.editText(item.id, newText).optBoolean("ok", false)
+                }.getOrDefault(false)
+            }
+            if (ok) hapticConfirm() else hapticReject()
+            message(if (ok) "Clip updated" else "Couldn't save edit")
+        }
+    }
+
     fun saveEditAsNew(text: String) {
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
@@ -116,6 +150,19 @@ class ClipActions internal constructor(
             }
             if (ok) hapticConfirm() else hapticReject()
             message(if (ok) "Saved as new clip" else "Couldn't save edit")
+        }
+    }
+
+    fun updateTags(item: PasteItem, tags: List<String>) {
+        val clean = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    UniSyncBridge.setTags(item.id, clean).optBoolean("ok", false)
+                }.getOrDefault(false)
+            }
+            if (ok) hapticConfirm() else hapticReject()
+            if (!ok) message("Couldn't update tags")
         }
     }
 

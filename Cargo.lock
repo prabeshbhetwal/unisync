@@ -6650,6 +6650,7 @@ version = "0.4.1"
 dependencies = [
  "android_logger",
  "base64 0.22.1",
+ "ciborium",
  "hex",
  "jni 0.21.1",
  "serde",

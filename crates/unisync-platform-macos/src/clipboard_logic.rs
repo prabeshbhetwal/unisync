@@ -22,13 +22,13 @@ impl RemotePastePolicyDecision {
 }
 
 /// Returns `true` when `record` carries a binary media/file attachment (as opposed to ordinary
-/// text, link, rich text, or color).
+/// text, link, rich text, or color — including >64 KiB text/HTML/RTF spilled into `BlobStore`).
 pub fn is_attachment_record(record: &PasteRecord) -> bool {
     record.primary_type.is_media_or_file()
         || record
             .representations
             .iter()
-            .any(|rep| rep.rep_type.is_media_or_file() || rep.blob_ref.is_some())
+            .any(|rep| rep.rep_type.is_media_or_file())
 }
 
 /// Computes the total attachment bytes for a copied clipboard record, or `None` for ordinary
@@ -40,7 +40,7 @@ pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
 
     let mut total = 0u64;
     for rep in &record.representations {
-        if rep.rep_type.is_media_or_file() || rep.blob_ref.is_some() {
+        if rep.rep_type.is_media_or_file() {
             let rep_bytes = if let Some(bref) = &rep.blob_ref {
                 let manifest_sum = bref
                     .file_manifest
@@ -1140,6 +1140,58 @@ mod tests {
         assert!(!evaluate_remote_clipboard_policy(text_only, &file_small).should_apply());
         assert!(evaluate_remote_clipboard_policy(mac_default, &img_50m).should_apply());
         assert!(!evaluate_remote_clipboard_policy(mac_default, &img_over).should_apply());
+
+        // >64 KiB spilled Text/HTML/RTF carries a BlobRef + 8 KiB inline preview but is NOT a
+        // binary attachment — it must auto-sync under both TextOnly and tight SizeLimit policies.
+        let spilled_len = 80 * 1024u64;
+        let spilled_text = PasteRecord {
+            representations: vec![
+                PasteRepresentation {
+                    rep_type: PasteType::Text,
+                    mime_type: "text/plain; charset=utf-8".into(),
+                    inline_data: Some(vec![b'a'; 8192]),
+                    blob_ref: Some(BlobRef {
+                        blob_hash: [9; 32],
+                        total_size_bytes: spilled_len,
+                        file_name: None,
+                        image_width: None,
+                        image_height: None,
+                        thumbnail_bytes: None,
+                        file_manifest: Vec::new(),
+                    }),
+                    size_bytes: spilled_len,
+                },
+                PasteRepresentation {
+                    rep_type: PasteType::Html,
+                    mime_type: "text/html; charset=utf-8".into(),
+                    inline_data: Some(vec![b'b'; 8192]),
+                    blob_ref: Some(BlobRef {
+                        blob_hash: [10; 32],
+                        total_size_bytes: spilled_len,
+                        file_name: None,
+                        image_width: None,
+                        image_height: None,
+                        thumbnail_bytes: None,
+                        file_manifest: Vec::new(),
+                    }),
+                    size_bytes: spilled_len,
+                },
+            ],
+            total_size_bytes: spilled_len * 2,
+            ..make_rec(3004, PasteType::Text, spilled_len)
+        };
+        assert!(
+            !is_attachment_record(&spilled_text),
+            "spilled >64 KiB text/HTML must not be classified as a binary attachment"
+        );
+        assert_eq!(record_attachment_bytes(&spilled_text), None);
+        assert!(evaluate_remote_clipboard_policy(text_only, &spilled_text).should_apply());
+        let tiny_limit = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::SizeLimit,
+            limit_bytes: 1024,
+        };
+        assert!(evaluate_remote_clipboard_policy(tiny_limit, &spilled_text).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(off, &spilled_text).should_apply());
 
         // Revision guard checks
         let mut poller = MacosPollerState::new(10, 3);

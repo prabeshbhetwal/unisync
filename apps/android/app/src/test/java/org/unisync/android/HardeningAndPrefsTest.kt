@@ -111,6 +111,9 @@ class HardeningAndPrefsTest {
             assertFalse(encA.copyOfRange(1, 13).contentEquals(encB.copyOfRange(1, 13)))
             assertArrayEquals(plain, AndroidKeystoreVault.decrypt(encA))
             assertArrayEquals(plain, AndroidKeystoreVault.decrypt(encB))
+            // JNI protect/unprotect aliases roundtrip cleanly too
+            val protectedBlob = AndroidKeystoreVault.protect(plain)
+            assertArrayEquals(plain, AndroidKeystoreVault.unprotect(protectedBlob))
         }
         assertTrue(AndroidKeystoreVault.hasKey())
 

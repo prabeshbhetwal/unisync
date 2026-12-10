@@ -211,19 +211,34 @@ class UniSyncForegroundService : Service() {
                 pending?.takeIf { state == EngineState.READY } to access
             }.collectLatest { (pending, access) ->
                 if (pending == null) return@collectLatest
+                var hydratedItem = pending.item
                 incomingPasteQueue.processPending(
                     entry = pending,
                     currentAccessVersion = access,
                     automaticSyncEnabled = { UniSyncPrefs.automaticClipboardSync(this@UniSyncForegroundService) },
                     allowsTextPaste = {
                         withContext(Dispatchers.IO) {
-                            runCatching { UniSyncBridge.clipboardDownloadPolicy().effective.allowsTextPaste }
-                                .getOrDefault(false)
+                            val allowed = runCatching {
+                                UniSyncBridge.clipboardDownloadPolicy().effective.allowsTextPaste
+                            }.getOrDefault(false)
+                            if (allowed) {
+                                val previewBytes = pending.item.previewText.encodeToByteArray().size.toLong()
+                                if (pending.item.totalSizeBytes > previewBytes) {
+                                    val full = runCatching { UniSyncBridge.itemText(pending.item.id) }.getOrNull()
+                                    if (full != null) {
+                                        hydratedItem = pending.item.copy(
+                                            previewText = full.text ?: pending.item.previewText,
+                                            clipboardHtml = full.html ?: pending.item.clipboardHtml
+                                        )
+                                    }
+                                }
+                            }
+                            allowed
                         }
                     },
                     canInspectClipboard = ::canInspectClipboard,
-                    apply = { item, revision, allowEmpty ->
-                        runCatching { applyIncomingClipboard(item, revision, allowEmpty) }
+                    apply = { _, revision, allowEmpty ->
+                        runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty) }
                     }
                 )
             }

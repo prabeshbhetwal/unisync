@@ -126,6 +126,20 @@ object AndroidKeystoreVault {
     }
 
     /**
+     * JNI-friendly hardware protection entrypoint called by Rust `nativeRegisterKeystoreVault`.
+     * Seals [plaintext] under the AndroidKeyStore AES-256-GCM master wrapping key.
+     */
+    @JvmStatic
+    fun protect(plaintext: ByteArray): ByteArray = encrypt(plaintext, DEFAULT_ALIAS)
+
+    /**
+     * JNI-friendly hardware unprotection entrypoint called by Rust `nativeRegisterKeystoreVault`.
+     * Authenticates and decrypts [blob] sealed by [protect].
+     */
+    @JvmStatic
+    fun unprotect(blob: ByteArray): ByteArray = decrypt(blob, DEFAULT_ALIAS)
+
+    /**
      * Encrypts [plaintext] using AES-256-GCM with a freshly generated 12-byte IV.
      * Format: `0x01 || IV(12) || ciphertext || tag(16)`.
      */

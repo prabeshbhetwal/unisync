@@ -65,11 +65,12 @@ use unisync_platform_windows::{
 
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
-    check_native_sparkle_updates, is_native_sparkle_available,
-    recognize_text_from_image_bytes as mac_vision_ocr, recognize_text_thoroughly,
-    set_autostart as mac_set_autostart,
-    simulate_paste_cmd_v, start_native_sparkle, write_record_to_pasteboard as mac_write_record,
-    write_text_with_origin as mac_write_text_plain, MacosClipboardService,
+    check_native_sparkle_updates, deactivate_and_restore_previous_app, is_accessibility_trusted,
+    is_native_sparkle_available, recognize_text_from_image_bytes as mac_vision_ocr,
+    recognize_text_thoroughly, remember_frontmost_app, set_autostart as mac_set_autostart,
+    simulate_paste_cmd_v, start_native_sparkle,
+    write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
+    write_record_to_pasteboard as mac_write_record, MacosClipboardService,
 };
 
 #[cfg(target_os = "linux")]
@@ -226,7 +227,7 @@ fn detect_os_device_name() -> String {
                 }
             }
         }
-        return std::env::var("HOSTNAME").unwrap_or_else(|_| "UniSync Mac".to_string());
+        std::env::var("HOSTNAME").unwrap_or_else(|_| "UniSync Mac".to_string())
     }
     #[cfg(windows)]
     {
@@ -623,11 +624,15 @@ impl AppState {
         if let Some(svc) = lock_unpoisoned(&self.clipboard).as_ref() {
             svc.set_privacy_policy(policy.clone());
         }
+        #[cfg(target_os = "macos")]
+        if let Some(svc) = lock_unpoisoned(&self.mac_clipboard).as_ref() {
+            svc.set_privacy_policy(policy.clone());
+        }
         #[cfg(target_os = "linux")]
         if let Some(svc) = lock_unpoisoned(&self.linux_clipboard).as_ref() {
             svc.set_privacy_policy(policy);
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = policy;
     }
 
@@ -835,10 +840,8 @@ impl AppState {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             } else if plain_text_only {
-                let plain = rec
-                    .plain_text_preview()
-                    .ok_or("No plain text is available")?;
-                mac_write_text_plain(&rec.id.to_string(), Some(&plain), None, None)
+                mac_write_record_plain_text(&self.engine, &rec)
+                    .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             } else {
@@ -916,6 +919,8 @@ fn show_standard_window(app: &AppHandle, reset_geometry: bool, page: Option<&str
     };
     #[cfg(windows)]
     remember_external_foreground_window(app, &win);
+    #[cfg(target_os = "macos")]
+    let _ = remember_frontmost_app();
 
     if reset_geometry {
         let _ = win.set_size(LogicalSize::new(1040.0, 720.0));
@@ -1737,8 +1742,19 @@ async fn send_paste_keystroke(target_hwnd: isize) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let _ = target_hwnd;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        simulate_paste_cmd_v().map_err(|e| e.to_string())
+        tokio::task::spawn_blocking(|| {
+            if !is_accessibility_trusted(true) {
+                return Err(
+                    "Accessibility permission is required for macOS auto-paste. Grant access to UniSync in System Settings → Privacy & Security → Accessibility, then try again."
+                        .to_string(),
+                );
+            }
+            let _ = deactivate_and_restore_previous_app();
+            std::thread::sleep(Duration::from_millis(80));
+            simulate_paste_cmd_v().map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     #[cfg(target_os = "linux")]
     {
@@ -2525,10 +2541,8 @@ async fn download_and_install_update(
     feed_url_override: Option<String>,
 ) -> Result<String, String> {
     #[cfg(target_os = "macos")]
-    if is_native_sparkle_available() {
-        if check_native_sparkle_updates() {
-            return Ok("Opened native macOS Sparkle 2 updater".into());
-        }
+    if is_native_sparkle_available() && check_native_sparkle_updates() {
+        return Ok("Opened native macOS Sparkle 2 updater".into());
     }
 
     let feed_url = feed_url_override
@@ -3368,10 +3382,14 @@ pub fn run() {
             let mac_clipboard_service = {
                 let eng_clone = engine.clone();
                 let automatic_sync = prefs.automatic_clipboard_sync;
+                let mac_policy = init_policy.clone();
                 match tauri::async_runtime::block_on(async move {
                     MacosClipboardService::start_with_automatic_sync(eng_clone, automatic_sync)
                 }) {
-                    Ok(svc) => Some(Arc::new(svc)),
+                    Ok(svc) => {
+                        svc.set_privacy_policy(mac_policy);
+                        Some(Arc::new(svc))
+                    }
                     Err(e) => {
                         warn!("MacosClipboardService failed to start: {e}");
                         None
@@ -3400,7 +3418,7 @@ pub fn run() {
                     }
                 }
             };
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             let _ = init_policy;
 
             let wake_handle = handle.clone();
@@ -3847,6 +3865,10 @@ pub fn run() {
                     remember_external_foreground_window(app, &win);
                 }
             }
+            #[cfg(target_os = "macos")]
+            WindowEvent::Focused(false) => {
+                let _ = remember_frontmost_app();
+            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
@@ -3925,12 +3947,10 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
-                has_visible_windows,
+                has_visible_windows: false,
                 ..
             } => {
-                if !has_visible_windows {
-                    show_standard_window(app, false, None);
-                }
+                show_standard_window(app, false, None);
             }
             _ => {}
         });

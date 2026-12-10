@@ -30,6 +30,7 @@ public enum SharedExtractionError: LocalizedError, Sendable {
 /// media items stream directly into the shared App Group staging directory instead of loading
 /// entire payloads into the Share Extension's ~120 MB memory budget.
 public enum SharedItemExtractor {
+    @MainActor
     public static func extract(
         from extensionItems: [NSExtensionItem],
         stagingFilesDirectory: URL
@@ -80,6 +81,7 @@ public enum SharedItemExtractor {
         return results
     }
 
+    @MainActor
     public static func extractProvider(
         _ provider: NSItemProvider,
         into filesDirectory: URL
@@ -468,6 +470,7 @@ public enum SharedItemExtractor {
 
     // MARK: - NSItemProvider async adapters
 
+    @MainActor
     private static func loadData(_ provider: NSItemProvider, as identifier: String) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             provider.loadDataRepresentation(forTypeIdentifier: identifier) { bytes, error in
@@ -480,6 +483,7 @@ public enum SharedItemExtractor {
         }
     }
 
+    @MainActor
     private static func loadURL(_ provider: NSItemProvider, fileOnly: Bool) async throws -> URL {
         let typeID = fileOnly ? UTType.fileURL.identifier : UTType.url.identifier
         if provider.canLoadObject(ofClass: NSURL.self) {
@@ -510,6 +514,7 @@ public enum SharedItemExtractor {
         }
     }
 
+    @MainActor
     private static func loadString(_ provider: NSItemProvider) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             provider.loadObject(ofClass: NSString.self) { object, error in
@@ -522,6 +527,7 @@ public enum SharedItemExtractor {
         }
     }
 
+    @MainActor
     private static func loadUIImage(_ provider: NSItemProvider) async throws -> UIImage {
         try await withCheckedThrowingContinuation { continuation in
             provider.loadObject(ofClass: UIImage.self) { object, error in
@@ -534,6 +540,7 @@ public enum SharedItemExtractor {
         }
     }
 
+    @MainActor
     private static func loadFileCopy(_ provider: NSItemProvider, as type: UTType, into directory: URL) async throws -> URL {
         let name = provider.suggestedName
         let ext = type.preferredFilenameExtension

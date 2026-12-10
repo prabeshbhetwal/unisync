@@ -640,6 +640,94 @@ extern "C" fn lazy_file_release_trampoline(token: u64) {
 // High-Level PasteRecord -> NSPasteboard Writer
 // -----------------------------------------------------------------------------
 
+async fn extract_hydrated_text_parts(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    plain_text_only: bool,
+) -> Result<(Option<String>, Option<String>, Option<String>, Option<Vec<u8>>), PlatformError> {
+    let mut plain: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut html: Option<String> = None;
+    let mut rtf: Option<Vec<u8>> = None;
+
+    for rep in &record.representations {
+        if plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf) {
+            continue;
+        }
+        if !matches!(
+            rep.rep_type,
+            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+        ) {
+            continue;
+        }
+        // Hydrate spilled (>64 KiB) representations from BlobStore / peer even when
+        // `inline_data` holds the 8 KiB preview.
+        let bytes = if rep.blob_ref.is_some() {
+            engine
+                .load_representation_bytes(record.id, rep, Some(record.origin_device_id))
+                .await?
+        } else if let Some(inline) = &rep.inline_data {
+            inline.clone()
+        } else {
+            continue;
+        };
+
+        match rep.rep_type {
+            PasteType::Url => {
+                if let Ok(s) = String::from_utf8(bytes) {
+                    if url.is_none() && !s.trim().is_empty() {
+                        url = Some(s.trim().to_string());
+                    }
+                    if plain.is_none() {
+                        plain = Some(s);
+                    }
+                }
+            }
+            PasteType::Text | PasteType::Color if plain.is_none() => {
+                plain = String::from_utf8(bytes).ok();
+            }
+            PasteType::Html if html.is_none() => {
+                html = String::from_utf8(bytes).ok();
+            }
+            PasteType::Rtf if rtf.is_none() => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                if end > 0 {
+                    rtf = Some(bytes[..end].to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if plain.is_none() && url.is_none() && html.is_none() && rtf.is_none() {
+        plain = record.plain_text_preview();
+    }
+    if !plain_text_only && record.primary_type == PasteType::Url && url.is_none() {
+        url = plain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    Ok((plain, url, html, rtf))
+}
+
+/// Writes only the hydrated plain-text representation of `record` onto `NSPasteboard.general`,
+/// hydrating spilled (>64 KiB) text via `engine.load_representation_bytes(...)` when needed.
+pub async fn write_record_plain_text_to_pasteboard(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+) -> Result<i64, PlatformError> {
+    let (plain, _, _, _) = extract_hydrated_text_parts(engine, record, true).await?;
+    let plain = plain.ok_or_else(|| {
+        PlatformError::InvalidArgument("No plain text is available".into())
+    })?;
+    let cc = write_text_with_origin(&record.id.to_string(), Some(&plain), None, None)?;
+    engine.note_clipboard_materialized(record, true);
+    Ok(cc)
+}
+
 /// Writes a `PasteRecord` (text/HTML/RTF/URL/Color, image, or lazy remote file)
 /// onto `NSPasteboard.general` with the `com.unisync.origin` self-write marker.
 pub async fn write_record_to_pasteboard(
@@ -670,22 +758,14 @@ pub async fn write_record_to_pasteboard_with_staging(
                     PlatformError::InvalidArgument("image record missing image representation".into())
                 })?;
 
-            let bytes = if let Some(inline) = &img_rep.inline_data {
-                inline.clone()
-            } else if let Some(bref) = &img_rep.blob_ref {
-                engine
-                    .pull_remote_blob(
-                        record.id,
-                        bref.blob_hash,
-                        bref.total_size_bytes,
-                        Some(record.origin_device_id),
-                    )
-                    .await?
-            } else {
+            if img_rep.blob_ref.is_none() && img_rep.inline_data.is_none() {
                 return Err(PlatformError::InvalidArgument(
                     "image representation has neither inline_data nor blob_ref".into(),
                 ));
-            };
+            }
+            let bytes = engine
+                .load_representation_bytes(record.id, img_rep, Some(record.origin_device_id))
+                .await?;
 
             let origin_clone = origin_tag.clone();
             let mime_clone = img_rep.mime_type.clone();
@@ -696,52 +776,8 @@ pub async fn write_record_to_pasteboard_with_staging(
             .map_err(|e| PlatformError::Pasteboard(format!("image write task failed: {e}")))?
         }
         PasteType::Text | PasteType::Url | PasteType::Html | PasteType::Rtf | PasteType::Color => {
-            let mut plain: Option<String> = None;
-            let mut url: Option<String> = None;
-            let mut html: Option<String> = None;
-            let mut rtf: Option<Vec<u8>> = None;
-
-            for rep in &record.representations {
-                let Some(bytes) = &rep.inline_data else {
-                    continue;
-                };
-                match rep.rep_type {
-                    PasteType::Url => {
-                        if let Ok(s) = String::from_utf8(bytes.clone()) {
-                            if url.is_none() && !s.trim().is_empty() {
-                                url = Some(s.trim().to_string());
-                            }
-                            if plain.is_none() {
-                                plain = Some(s);
-                            }
-                        }
-                    }
-                    PasteType::Text | PasteType::Color if plain.is_none() => {
-                        plain = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Html if html.is_none() => {
-                        html = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Rtf if rtf.is_none() => {
-                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                        if end > 0 {
-                            rtf = Some(bytes[..end].to_vec());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if plain.is_none() && url.is_none() && html.is_none() && rtf.is_none() {
-                plain = record.plain_text_preview();
-            }
-            if record.primary_type == PasteType::Url && url.is_none() {
-                url = plain
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-            }
+            let (plain, url, html, rtf) =
+                extract_hydrated_text_parts(engine, record, false).await?;
 
             write_text_with_origin_and_url(
                 &origin_tag,
@@ -954,7 +990,7 @@ impl MacosClipboardService {
         let (shutdown_tx, shutdown_rx_poll) = watch::channel(false);
         let shutdown_rx_remote = shutdown_tx.subscribe();
         let automatic_sync = Arc::new(AutomaticClipboardSync::new(engine.clone(), enabled));
-        let privacy_policy = Arc::new(RwLock::new(PrivacyPolicyConfig::default_enabled()));
+        let privacy_policy = Arc::new(RwLock::new(engine.privacy_config()));
         let activity_guard = BackgroundActivityGuard::begin("UniSync background clipboard sync");
         let wake_observer = WakeObserverGuard::register(&engine);
 
@@ -1045,12 +1081,7 @@ impl MacosClipboardService {
         plain_text_only: bool,
     ) -> Result<i64, PlatformError> {
         let change_count = if plain_text_only {
-            let plain = record.plain_text_preview().ok_or_else(|| {
-                PlatformError::InvalidArgument("No plain text is available".into())
-            })?;
-            let cc = write_text_with_origin(&record.id.to_string(), Some(&plain), None, None)?;
-            self.engine.note_clipboard_materialized(record, true);
-            cc
+            write_record_plain_text_to_pasteboard(&self.engine, record).await?
         } else {
             write_record_to_pasteboard_with_staging(
                 &self.engine,
@@ -1449,22 +1480,14 @@ async fn prepare_passive_macos_remote_write(
                     )
                 })?;
 
-            let bytes = if let Some(inline) = &img_rep.inline_data {
-                inline.clone()
-            } else if let Some(bref) = &img_rep.blob_ref {
-                engine
-                    .pull_remote_blob(
-                        record.id,
-                        bref.blob_hash,
-                        bref.total_size_bytes,
-                        Some(record.origin_device_id),
-                    )
-                    .await?
-            } else {
+            if img_rep.blob_ref.is_none() && img_rep.inline_data.is_none() {
                 return Err(PlatformError::InvalidArgument(
                     "image representation has neither inline_data nor blob_ref".into(),
                 ));
-            };
+            }
+            let bytes = engine
+                .load_representation_bytes(record.id, img_rep, Some(record.origin_device_id))
+                .await?;
 
             let mime = img_rep.mime_type.clone();
             let validated_bytes = tokio::task::spawn_blocking(move || {
@@ -1481,52 +1504,8 @@ async fn prepare_passive_macos_remote_write(
             })
         }
         PasteType::Text | PasteType::Url | PasteType::Html | PasteType::Rtf | PasteType::Color => {
-            let mut plain: Option<String> = None;
-            let mut url: Option<String> = None;
-            let mut html: Option<String> = None;
-            let mut rtf: Option<Vec<u8>> = None;
-
-            for rep in &record.representations {
-                let Some(bytes) = &rep.inline_data else {
-                    continue;
-                };
-                match rep.rep_type {
-                    PasteType::Url => {
-                        if let Ok(s) = String::from_utf8(bytes.clone()) {
-                            if url.is_none() && !s.trim().is_empty() {
-                                url = Some(s.trim().to_string());
-                            }
-                            if plain.is_none() {
-                                plain = Some(s);
-                            }
-                        }
-                    }
-                    PasteType::Text | PasteType::Color if plain.is_none() => {
-                        plain = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Html if html.is_none() => {
-                        html = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Rtf if rtf.is_none() => {
-                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                        if end > 0 {
-                            rtf = Some(bytes[..end].to_vec());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if plain.is_none() && url.is_none() && html.is_none() && rtf.is_none() {
-                plain = record.plain_text_preview();
-            }
-            if record.primary_type == PasteType::Url && url.is_none() {
-                url = plain
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-            }
+            let (plain, url, html, rtf) =
+                extract_hydrated_text_parts(engine, record, false).await?;
 
             Ok(PreparedMacosRemoteWrite::Text {
                 plain,

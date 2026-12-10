@@ -22,15 +22,15 @@ use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tokio::runtime::{Builder, Runtime};
 use unisync_core::engine::{DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS};
 use unisync_core::{
     check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key,
-    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, EngineConfig, EngineEvent,
-    SearchFilter, SecretVault, TransferSnapshot, UniSyncEngine, UpdateTarget, DEFAULT_QUIC_PORT,
-    DEFAULT_SPARKLE_FEED_URL,
+    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, CryptoError, EngineConfig,
+    EngineEvent, PlatformSecretVault, SearchFilter, SecretVault, StoredSecrets, TransferSnapshot,
+    UniSyncEngine, UpdateTarget, DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
@@ -39,13 +39,21 @@ use unisync_protocol::{
     DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, PlatformKind,
 };
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum image payload accepted across FFI in a single call (64 MiB).
 const MAX_FFI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum serialized secret vault payload accepted across FFI callbacks (64 KiB).
+const MAX_VAULT_BYTES: usize = 64 * 1024;
+/// Magic header distinguishing hardware-wrapped vault files from legacy plaintext CBOR files.
+const WRAPPED_VAULT_MAGIC: &[u8; 8] = b"USKV1\0\0\0";
 
 type RemotePasteCb = Arc<dyn Fn(String) + Send + Sync>;
 type StateChangeCb = Arc<dyn Fn() + Send + Sync>;
 type IosEventCallback = extern "C" fn(kind: u8, item_id: *const c_char);
+type KeychainLoadCallback = unsafe extern "C" fn(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+type KeychainSaveCallback = unsafe extern "C" fn(data: *const u8, len: usize) -> i32;
+type KeychainFreeCallback = unsafe extern "C" fn(ptr: *mut u8, len: usize);
 
 const IOS_EVENT_CHANGED: u8 = 0;
 const IOS_EVENT_REMOTE_PASTE: u8 = 1;
@@ -97,6 +105,229 @@ pub fn register_secret_vault(vault: Option<Arc<dyn SecretVault>>) {
     *REGISTERED_SECRET_VAULT
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = vault;
+}
+
+/// Hardware-backed symmetric key wrapper (e.g. AndroidKeyStore AES-256-GCM) used by
+/// [`WrappedFileSecretVault`] to seal `StoredSecrets` at rest.
+pub trait VaultCipher: Send + Sync {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError>;
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError>;
+}
+
+/// Overwrites an on-disk secret file with zeros, syncs, and unlinks it.
+fn secure_erase_file(path: &Path) {
+    use std::io::Write;
+    if !path.is_file() {
+        return;
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len() as usize;
+        if len > 0 {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+                let zeros = vec![0u8; len.min(64 * 1024)];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len());
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk;
+                }
+                let _ = file.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Performs a one-time, verified migration from a legacy plaintext `<data_dir>/identity.vault`
+/// into `vault`, scrubbing the legacy plaintext file only after `vault.load_secrets()` confirms
+/// persistence.
+fn migrate_legacy_identity_vault(
+    legacy_path: &Path,
+    vault: &dyn SecretVault,
+) -> Result<bool, CryptoError> {
+    if !legacy_path.is_file() {
+        return Ok(false);
+    }
+    if vault.load_secrets()?.is_some() {
+        secure_erase_file(legacy_path);
+        return Ok(false);
+    }
+    let legacy = PlatformSecretVault::new(legacy_path);
+    let Some(secrets) = legacy.load_secrets()? else {
+        return Ok(false);
+    };
+    vault.save_secrets(&secrets)?;
+    if vault.load_secrets()?.is_none() {
+        return Err(CryptoError::Vault(
+            "secret vault verification read returned empty after migration".into(),
+        ));
+    }
+    secure_erase_file(legacy_path);
+    Ok(true)
+}
+
+/// File-backed [`SecretVault`] whose payload is authenticated and encrypted by a platform
+/// hardware cipher (`AndroidKeystoreVault.protect`/`unprotect`), with automatic one-time
+/// migration from legacy plaintext `identity.vault`.
+pub struct WrappedFileSecretVault {
+    sealed_path: PathBuf,
+    legacy_path: PathBuf,
+    cipher: Arc<dyn VaultCipher>,
+}
+
+impl WrappedFileSecretVault {
+    pub fn new(sealed_path: PathBuf, legacy_path: PathBuf, cipher: Arc<dyn VaultCipher>) -> Self {
+        Self {
+            sealed_path,
+            legacy_path,
+            cipher,
+        }
+    }
+
+    fn read_sealed(&self) -> Result<StoredSecrets, CryptoError> {
+        let raw = std::fs::read(&self.sealed_path).map_err(|e| CryptoError::Vault(e.to_string()))?;
+        if raw.len() <= WRAPPED_VAULT_MAGIC.len() || &raw[..WRAPPED_VAULT_MAGIC.len()] != WRAPPED_VAULT_MAGIC {
+            return Err(CryptoError::Vault(
+                "sealed identity vault has an invalid header".into(),
+            ));
+        }
+        let plain = Zeroizing::new(self.cipher.unprotect(&raw[WRAPPED_VAULT_MAGIC.len()..])?);
+        ciborium::from_reader(plain.as_slice()).map_err(|e| CryptoError::Serialization(e.to_string()))
+    }
+}
+
+impl SecretVault for WrappedFileSecretVault {
+    fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
+        if self.sealed_path.is_file() {
+            let secrets = self.read_sealed()?;
+            if self.legacy_path.is_file() {
+                secure_erase_file(&self.legacy_path);
+            }
+            return Ok(Some(secrets));
+        }
+        if self.legacy_path.is_file() {
+            let legacy = PlatformSecretVault::new(&self.legacy_path);
+            if let Some(secrets) = legacy.load_secrets()? {
+                self.save_secrets(&secrets)?;
+                // Confirm the hardware-sealed file decrypts cleanly before erasing legacy plaintext.
+                let verified = self.read_sealed()?;
+                secure_erase_file(&self.legacy_path);
+                return Ok(Some(verified));
+            }
+        }
+        Ok(None)
+    }
+
+    fn save_secrets(&self, secrets: &StoredSecrets) -> Result<(), CryptoError> {
+        use std::io::Write;
+        if let Some(parent) = self.sealed_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CryptoError::Vault(e.to_string()))?;
+        }
+        let mut plain = Zeroizing::new(Vec::new());
+        ciborium::into_writer(secrets, &mut *plain)
+            .map_err(|e| CryptoError::Serialization(e.to_string()))?;
+        let wrapped = self.cipher.protect(&plain)?;
+        drop(plain);
+
+        let mut payload = Vec::with_capacity(WRAPPED_VAULT_MAGIC.len() + wrapped.len());
+        payload.extend_from_slice(WRAPPED_VAULT_MAGIC);
+        payload.extend_from_slice(&wrapped);
+
+        let base_name = self
+            .sealed_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("identity.vault.sealed");
+        let tmp = self
+            .sealed_path
+            .with_file_name(format!(".{base_name}.{}.tmp", Uuid::new_v4()));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = opts.open(&tmp)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(e.to_string()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.sealed_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(e.to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// C-ABI callback-backed [`SecretVault`] bridging iOS `SharedKeychainVault` into `UniSyncEngine`.
+struct CKeychainSecretVault {
+    load_cb: KeychainLoadCallback,
+    save_cb: KeychainSaveCallback,
+    free_cb: KeychainFreeCallback,
+}
+
+impl SecretVault for CKeychainSecretVault {
+    fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let status = unsafe { (self.load_cb)(&mut out_ptr, &mut out_len) };
+        if status == 1 {
+            if !out_ptr.is_null() {
+                unsafe { (self.free_cb)(out_ptr, out_len) };
+            }
+            return Ok(None);
+        }
+        if status != 0 {
+            if !out_ptr.is_null() {
+                unsafe { (self.free_cb)(out_ptr, out_len) };
+            }
+            return Err(CryptoError::Vault(format!(
+                "keychain load callback failed (status {status})"
+            )));
+        }
+        if out_ptr.is_null() || out_len == 0 || out_len > MAX_VAULT_BYTES {
+            if !out_ptr.is_null() {
+                unsafe { (self.free_cb)(out_ptr, out_len) };
+            }
+            return Err(CryptoError::Vault(
+                "keychain load callback returned an invalid buffer".into(),
+            ));
+        }
+        let raw = unsafe {
+            let slice = std::slice::from_raw_parts_mut(out_ptr, out_len);
+            let copied = Zeroizing::new(slice.to_vec());
+            slice.zeroize();
+            (self.free_cb)(out_ptr, out_len);
+            copied
+        };
+        let secrets: StoredSecrets = ciborium::from_reader(raw.as_slice())
+            .map_err(|e| CryptoError::Serialization(e.to_string()))?;
+        Ok(Some(secrets))
+    }
+
+    fn save_secrets(&self, secrets: &StoredSecrets) -> Result<(), CryptoError> {
+        let mut plain = Zeroizing::new(Vec::new());
+        ciborium::into_writer(secrets, &mut *plain)
+            .map_err(|e| CryptoError::Serialization(e.to_string()))?;
+        let status = unsafe { (self.save_cb)(plain.as_ptr(), plain.len()) };
+        if status != 0 {
+            return Err(CryptoError::Vault(format!(
+                "keychain save callback failed (status {status})"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -170,6 +401,8 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "url_title": rec.url_title,
         "total_size_bytes": rec.total_size_bytes,
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
+        "image_width": blob_ref.and_then(|b| b.image_width),
+        "image_height": blob_ref.and_then(|b| b.image_height),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
         "blob_cached": blob_ref.map(|b| engine.bundle_available(b)).unwrap_or(true),
     });
@@ -515,15 +748,22 @@ pub mod core_bridge {
         };
         let ios_clipboard_imports =
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
+        let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
         cfg.bind_addr = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             if port == 0 { DEFAULT_QUIC_PORT } else { port },
         );
-        cfg.secret_vault = REGISTERED_SECRET_VAULT
+        let registered_vault = REGISTERED_SECRET_VAULT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if let Some(ref vault) = registered_vault {
+            if let Err(err) = migrate_legacy_identity_vault(&legacy_vault_path, vault.as_ref()) {
+                tracing::warn!("legacy identity.vault migration skipped/failed: {err}");
+            }
+        }
+        cfg.secret_vault = registered_vault;
 
         let engine = match rt.block_on(UniSyncEngine::start(cfg)) {
             Ok(e) => e,
@@ -1566,6 +1806,35 @@ pub unsafe extern "C" fn unisync_ffi_free_string(ptr: *mut c_char) {
     });
 }
 
+/// Registers (or clears when all callbacks are NULL) a hardware Keychain [`SecretVault`]
+/// backed by C-ABI load/save/free callbacks (used by iOS `SharedKeychainVault`).
+///
+/// # Safety
+/// Every non-null callback pointer must remain valid until `unisync_ffi_stop_engine` completes
+/// or a subsequent call replaces/clears the registered vault.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_register_keychain_vault(
+    load_cb: Option<KeychainLoadCallback>,
+    save_cb: Option<KeychainSaveCallback>,
+    free_cb: Option<KeychainFreeCallback>,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| match (load_cb, save_cb, free_cb) {
+        (None, None, None) => {
+            register_secret_vault(None);
+            ok_str(serde_json::json!({ "registered": false }))
+        }
+        (Some(load_cb), Some(save_cb), Some(free_cb)) => {
+            register_secret_vault(Some(Arc::new(CKeychainSecretVault {
+                load_cb,
+                save_cb,
+                free_cb,
+            })));
+            ok_str(serde_json::json!({ "registered": true }))
+        }
+        _ => err_str("all keychain vault callbacks (load, save, free) must be provided"),
+    }))
+}
+
 /// Starts the iOS engine on the default QUIC port.
 ///
 /// # Safety
@@ -2318,12 +2587,86 @@ pub unsafe extern "C" fn unisync_ffi_check_for_updates(feed_url: *const c_char) 
 
 #[cfg(target_os = "android")]
 mod android_jni {
-    use super::{core_bridge, err_str, ffi_guard, ffi_void_guard, lock_slot, ok_str};
+    use super::{
+        core_bridge, err_str, ffi_guard, ffi_void_guard, lock_slot, ok_str, register_secret_vault,
+        VaultCipher, WrappedFileSecretVault,
+    };
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
     use jni::sys::{jboolean, jint, jlong, jstring};
-    use jni::JNIEnv;
+    use jni::{JNIEnv, JavaVM};
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use unisync_core::CryptoError;
     use unisync_protocol::PlatformKind;
+
+    struct AndroidKeystoreCipher {
+        vm: Arc<JavaVM>,
+        vault: Arc<GlobalRef>,
+    }
+
+    impl AndroidKeystoreCipher {
+        fn invoke_bytes(&self, method: &str, input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            let mut env = self
+                .vm
+                .attach_current_thread()
+                .map_err(|e| CryptoError::Vault(format!("JNI attach failed: {e}")))?;
+            let j_in = env
+                .byte_array_from_slice(input)
+                .map_err(|e| CryptoError::Vault(format!("JNI byte array allocation failed: {e}")))?;
+            let call = env.call_method(
+                self.vault.as_obj(),
+                method,
+                "([B)[B",
+                &[JValue::Object(&j_in)],
+            );
+            let out_val = match call {
+                Ok(v) => v,
+                Err(e) => {
+                    clear_jni_exception(&mut env);
+                    return Err(CryptoError::Vault(format!(
+                        "AndroidKeystoreVault.{method} failed: {e}"
+                    )));
+                }
+            };
+            let out_obj = match out_val.l() {
+                Ok(o) => o,
+                Err(e) => {
+                    clear_jni_exception(&mut env);
+                    return Err(CryptoError::Vault(format!(
+                        "AndroidKeystoreVault.{method} invalid return: {e}"
+                    )));
+                }
+            };
+            if out_obj.is_null() {
+                clear_jni_exception(&mut env);
+                return Err(CryptoError::Vault(format!(
+                    "AndroidKeystoreVault.{method} returned null"
+                )));
+            }
+            let out_arr = JByteArray::from(out_obj);
+            let bytes = match env.convert_byte_array(out_arr) {
+                Ok(b) => b,
+                Err(e) => {
+                    clear_jni_exception(&mut env);
+                    return Err(CryptoError::Vault(format!(
+                        "AndroidKeystoreVault.{method} byte conversion failed: {e}"
+                    )));
+                }
+            };
+            clear_jni_exception(&mut env);
+            Ok(bytes)
+        }
+    }
+
+    impl VaultCipher for AndroidKeystoreCipher {
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            self.invoke_bytes("protect", plaintext)
+        }
+
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            self.invoke_bytes("unprotect", ciphertext)
+        }
+    }
 
     fn clear_jni_exception(env: &mut JNIEnv) {
         if env.exception_check().unwrap_or(false) {
@@ -2365,6 +2708,42 @@ mod android_jni {
             })
             .map(|j| j.into_raw())
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRegisterKeystoreVault(
+        mut env: JNIEnv,
+        _class: JClass,
+        data_dir: JString,
+        vault_obj: JObject,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            if vault_obj.is_null() {
+                register_secret_vault(None);
+                return ok_str(serde_json::json!({ "registered": false }));
+            }
+            let dir = get_str(&mut env, data_dir);
+            if dir.trim().is_empty() {
+                return err_str("data_dir must not be empty");
+            }
+            let (Ok(vm), Ok(gref)) = (env.get_java_vm(), env.new_global_ref(vault_obj)) else {
+                clear_jni_exception(&mut env);
+                return err_str("failed capturing AndroidKeystoreVault JNI reference");
+            };
+            let cipher: Arc<dyn VaultCipher> = Arc::new(AndroidKeystoreCipher {
+                vm: Arc::new(vm),
+                vault: Arc::new(gref),
+            });
+            let root = PathBuf::from(dir);
+            let wrapped = WrappedFileSecretVault::new(
+                root.join("identity.vault.sealed"),
+                root.join("identity.vault"),
+                cipher,
+            );
+            register_secret_vault(Some(Arc::new(wrapped)));
+            ok_str(serde_json::json!({ "registered": true }))
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -3538,5 +3917,172 @@ mod clipboard_tests {
         assert!(!owned.exists());
         assert_eq!(std::fs::read(user_file).unwrap(), b"user fixture");
         assert!(unrelated.join("keep.bin").is_file());
+    }
+
+    #[test]
+    fn keychain_c_abi_vault_migrates_legacy_identity_and_hydrates_80kib_text() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static KEYCHAIN_MEM: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+        *KEYCHAIN_MEM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        unsafe extern "C" fn mock_load(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
+            let guard = KEYCHAIN_MEM.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(bytes) = guard.as_ref() else {
+                return 1;
+            };
+            let mut boxed = bytes.clone().into_boxed_slice();
+            let len = boxed.len();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            *out_ptr = ptr;
+            *out_len = len;
+            0
+        }
+
+        unsafe extern "C" fn mock_save(ptr: *const u8, len: usize) -> i32 {
+            if ptr.is_null() || len == 0 {
+                return -1;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+            *KEYCHAIN_MEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+            0
+        }
+
+        unsafe extern "C" fn mock_free(ptr: *mut u8, len: usize) {
+            if !ptr.is_null() {
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+                let _ = Box::from_raw(slice_ptr);
+            }
+        }
+
+        struct ClearVault;
+        impl Drop for ClearVault {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = take(unisync_ffi_register_keychain_vault(None, None, None));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("ios-vault-profile");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        // Seed a legacy plaintext identity.vault before registering Keychain callbacks.
+        let legacy_path = profile.join("identity.vault");
+        let legacy_id = PlatformSecretVault::new(&legacy_path)
+            .load_or_create_identity()
+            .unwrap();
+        assert!(legacy_path.is_file());
+
+        // Partial callback set must be rejected explicitly.
+        let bad: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_register_keychain_vault(Some(mock_load), None, None)
+        }))
+        .unwrap();
+        assert_eq!(bad["ok"], false);
+
+        // Register all 3 callbacks and start engine -> must migrate legacy file into Keychain and erase it.
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_register_keychain_vault(
+                    Some(mock_load),
+                    Some(mock_save),
+                    Some(mock_free),
+                )
+            }))["registered"],
+            true
+        );
+        let _clear_vault = ClearVault;
+
+        let prof_c = CString::new(profile.to_str().unwrap()).unwrap();
+        let name_c = CString::new("iPhone Vault").unwrap();
+        let started = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }));
+        let _stop = StopEngine;
+
+        assert_eq!(started["device_id"], legacy_id.device_id().to_hex());
+        assert!(
+            !legacy_path.exists(),
+            "legacy plaintext identity.vault must be securely erased after Keychain migration"
+        );
+        assert!(
+            KEYCHAIN_MEM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "Keychain callback must hold migrated secrets"
+        );
+
+        // Capture an 80 KiB spilled text + HTML clip and verify unisync_ffi_item_text hydrates all 80 KiB!
+        let large_text = format!("HEAD-{}-TAIL", "Z".repeat(80 * 1024));
+        let large_html = format!("<div>{large_text}</div>");
+        let input_c = CString::new(
+            serde_json::json!({
+                "text": large_text,
+                "html": large_html,
+                "formats": ["public.utf8-plain-text", "public.html"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let captured = data(take(unsafe { unisync_ffi_capture_ios_text(input_c.as_ptr()) }));
+        let id_c = CString::new(captured["id"].as_str().unwrap()).unwrap();
+        let hydrated = data(take(unsafe { unisync_ffi_item_text(id_c.as_ptr()) }));
+        assert_eq!(hydrated["text"].as_str(), Some(large_text.as_str()));
+        assert_eq!(hydrated["html"].as_str(), Some(large_html.as_str()));
+
+        // Stop and restart with no identity.vault on disk -> must reload exact same identity from Keychain!
+        let _ = take(unisync_ffi_stop_engine());
+        let restarted = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }));
+        assert_eq!(restarted["device_id"], legacy_id.device_id().to_hex());
+        assert!(!legacy_path.exists());
+    }
+
+    #[test]
+    fn wrapped_file_secret_vault_migrates_legacy_file_and_rejects_tampering() {
+        struct AeadTestCipher([u8; 32]);
+        impl VaultCipher for AeadTestCipher {
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                unisync_core::chacha_seal(&self.0, b"unisync-vault-test", plaintext)
+            }
+
+            fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                unisync_core::chacha_open(&self.0, b"unisync-vault-test", ciphertext)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("identity.vault");
+        let sealed_path = dir.path().join("identity.vault.sealed");
+        let legacy_id = PlatformSecretVault::new(&legacy_path)
+            .load_or_create_identity()
+            .unwrap();
+
+        let vault = WrappedFileSecretVault::new(
+            sealed_path.clone(),
+            legacy_path.clone(),
+            Arc::new(AeadTestCipher([0x42; 32])),
+        );
+        let loaded = vault
+            .load_secrets()
+            .expect("migrate legacy file")
+            .expect("secrets present");
+        assert_eq!(
+            unisync_core::DeviceIdentity::from_secrets(loaded).device_id(),
+            legacy_id.device_id()
+        );
+        assert!(sealed_path.is_file());
+        assert!(!legacy_path.exists());
+
+        // Tamper with sealed file -> must fail authentication cleanly.
+        let mut raw = std::fs::read(&sealed_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&sealed_path, &raw).unwrap();
+        assert!(vault.load_secrets().is_err());
     }
 }

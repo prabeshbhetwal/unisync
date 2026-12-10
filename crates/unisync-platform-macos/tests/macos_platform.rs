@@ -19,7 +19,7 @@ use unisync_platform_macos::{
     write_text_with_origin_and_url, KeychainSecretVault, MacosClipboardService,
     PasteboardBackupGuard, PlatformError, LAUNCH_AGENT_LABEL,
 };
-use unisync_protocol::{PairingMode, PlatformKind};
+use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy, PairingMode, PlatformKind};
 use uuid::Uuid;
 
 /// Serializes tests that touch the global macOS `NSPasteboard.general`.
@@ -643,4 +643,138 @@ async fn clipboard_service_updates_live_privacy_policy_and_automatic_sync() {
 
     service.stop().await;
     engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spilled_80kib_text_and_html_hydrates_fully_under_text_only_policy() {
+    let _lock = pasteboard_test_mutex().lock().await;
+    let _backup = PasteboardBackupGuard::capture();
+
+    let sender_dir = tempdir().unwrap();
+    let receiver_dir = tempdir().unwrap();
+    let staging_dir = tempdir().unwrap();
+
+    let sender = UniSyncEngine::start(test_engine_config(
+        sender_dir.path(),
+        "PrabeshPC",
+        PlatformKind::Windows,
+    ))
+    .await
+    .expect("start sender");
+    let receiver = UniSyncEngine::start(test_engine_config(
+        receiver_dir.path(),
+        "PraBookPro",
+        PlatformKind::MacOs,
+    ))
+    .await
+    .expect("start receiver");
+
+    // Set TextOnly policy on receiver to prove >64 KiB spilled text/HTML is NOT treated as a binary attachment.
+    receiver
+        .set_clipboard_download_policy(
+            ClipboardDownloadPolicy {
+                mode: ClipboardDownloadMode::TextOnly,
+                limit_bytes: 0,
+            },
+            false,
+        )
+        .expect("set TextOnly policy");
+
+    let mut rx_events = receiver.subscribe();
+    let pin = sender
+        .start_pairing_acceptor(PairingMode::Pin6, 120)
+        .unwrap()
+        .pin6
+        .unwrap();
+    receiver
+        .pair_with_pin(sender.local_quic_addr(), &pin)
+        .await
+        .expect("pair");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let service = MacosClipboardService::start_with_staging_root(
+        receiver.clone(),
+        staging_dir.path().to_path_buf(),
+    )
+    .expect("start clipboard service");
+
+    let unique = Uuid::new_v4().to_string();
+    let prefix = format!("START-{unique}-");
+    let suffix = format!("-END-{unique}");
+    let filler_len = 80 * 1024 - prefix.len() - suffix.len();
+    let full_text = format!("{prefix}{}{suffix}", "X".repeat(filler_len));
+    let full_html = format!("<p>{full_text}</p>");
+    assert_eq!(full_text.len(), 80 * 1024);
+
+    let captured = sender
+        .capture_local_text(
+            full_text.clone(),
+            Some(full_html.clone()),
+            None,
+            &ClipboardProbe {
+                source_app_name: Some("VSCode".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("capture 80 KiB spilled text");
+
+    // Confirm both representations spilled to BlobStore while keeping truncated inline preview.
+    let text_rep = captured
+        .representations
+        .iter()
+        .find(|r| r.rep_type == unisync_protocol::PasteType::Text)
+        .expect("text rep");
+    assert!(
+        text_rep.blob_ref.is_some(),
+        "80 KiB text must spill to BlobStore"
+    );
+    assert!(
+        text_rep
+            .inline_data
+            .as_ref()
+            .is_some_and(|b| b.len() < full_text.len()),
+        "inline_data should only hold truncated preview"
+    );
+
+    let remote_rec = timeout(Duration::from_secs(5), async {
+        loop {
+            match rx_events.recv().await {
+                Ok(EngineEvent::RemotePasteReceived(r)) if r.id == captured.id => return r,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("receiver got remote 80 KiB record");
+
+    // 1) Passive MacosClipboardService auto-apply under TextOnly must hydrate all 80 KiB (text + HTML)!
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(snap) = read_pasteboard_snapshot() {
+                if snap.plain_text.as_deref() == Some(full_text.as_str()) {
+                    assert_eq!(snap.plain_text.as_ref().map(String::len), Some(80 * 1024));
+                    assert_eq!(snap.html.as_deref(), Some(full_html.as_str()));
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("MacosClipboardService should hydrate full 80 KiB text and HTML under TextOnly");
+
+    // 2) Explicit plain_text_only manual write must ALSO hydrate all 80 KiB (not 8 KiB preview)!
+    service
+        .write_record_and_wait(&remote_rec, true)
+        .await
+        .expect("explicit plain-text write");
+    let manual_snap = read_pasteboard_snapshot().expect("read manual snapshot");
+    assert_eq!(manual_snap.plain_text.as_deref(), Some(full_text.as_str()));
+    assert_eq!(manual_snap.html, None);
+
+    service.stop().await;
+    sender.shutdown();
+    receiver.shutdown();
 }

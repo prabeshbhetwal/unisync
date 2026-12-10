@@ -265,7 +265,7 @@ fun ClipboardScreen(
                 detailId = null
                 requestDelete(detailItem)
             },
-            onSaveEdit = { text -> actions.saveEditAsNew(text) },
+            onSaveEdit = { text -> actions.editClip(detailItem, text) },
             attachmentRequest = actions.attachmentRequest(detailItem),
             onRequestAttachment = { actions.requestAttachment(detailItem, it) },
             onCopyValue = actions::copyValue

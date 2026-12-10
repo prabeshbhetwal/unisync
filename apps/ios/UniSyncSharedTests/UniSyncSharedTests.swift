@@ -118,6 +118,7 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(decoded.effective.mode, .sizeLimit)
     }
 
+    @MainActor
     func testSharedItemExtractorHandlesTextURLImageAndFile() async throws {
         let stagingDir = tempRoot.appending(path: "ExtractStaging", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)

@@ -12,11 +12,10 @@ import kotlinx.coroutines.launch
 import org.unisync.android.nativebridge.UniSyncBridge
 
 /**
- * Deferred delete with a 60 s undo window (DESIGN.md §8.4).
+ * Durable delete with a 60 s native undo window backed by `UniSyncBridge.restoreItem` (DESIGN.md §8.4).
  *
- * A removed clip disappears from the feed immediately (its id is in [pending]); the real
- * `UniSyncBridge.deleteItem` only runs once the undo window elapses. The process stays alive
- * through `UniSyncForegroundService`, so the timer survives leaving the app.
+ * A removed clip is deleted in the engine immediately so the deletion survives process restarts,
+ * while its ID remains tracked for 60 s so Undo restores it across the Circle via `nativeRestoreItem`.
  */
 object PendingDeletes {
     const val UNDO_WINDOW_MS = 60_000L
@@ -27,15 +26,16 @@ object PendingDeletes {
 
     private val _pending = MutableStateFlow<Map<String, Long>>(emptyMap())
 
-    /** itemId -> epoch-ms deadline at which the delete is committed. */
+    /** itemId -> epoch-ms deadline until which Undo remains offered. */
     val pending: StateFlow<Map<String, Long>> = _pending
 
     fun schedule(itemId: String, localOnly: Boolean) {
         val deadline = System.currentTimeMillis() + UNDO_WINDOW_MS
         _pending.update { it + (itemId to deadline) }
         val job = scope.launch {
+            runCatching { UniSyncBridge.deleteItem(itemId, localOnly) }
             delay(UNDO_WINDOW_MS)
-            commit(itemId, localOnly)
+            expire(itemId)
         }
         synchronized(lock) { jobs.put(itemId, job)?.cancel() }
     }
@@ -43,6 +43,9 @@ object PendingDeletes {
     fun undo(itemId: String) {
         synchronized(lock) { jobs.remove(itemId)?.cancel() }
         _pending.update { it - itemId }
+        scope.launch {
+            runCatching { UniSyncBridge.restoreItem(itemId) }
+        }
     }
 
     fun undoAll() {
@@ -50,8 +53,7 @@ object PendingDeletes {
         ids.forEach { undo(it) }
     }
 
-    private fun commit(itemId: String, localOnly: Boolean) {
-        runCatching { UniSyncBridge.deleteItem(itemId, localOnly) }
+    private fun expire(itemId: String) {
         synchronized(lock) { jobs.remove(itemId) }
         _pending.update { it - itemId }
     }
