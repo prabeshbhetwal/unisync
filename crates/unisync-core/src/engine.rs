@@ -880,19 +880,25 @@ impl UniSyncEngine {
             )
             .await;
         };
+        if self.runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            // `Handle::block_on` does not drive a `CurrentThread` runtime's I/O or timer driver;
+            // schedule close on the owning runtime without blocking the caller.
+            self.runtime.spawn(close_fut);
+            return;
+        }
         match tokio::runtime::Handle::try_current() {
             Err(_) => {
-                // Non-Tokio caller (e.g. Tauri UI thread or FFI): block cleanly on the
-                // engine's runtime so `Endpoint::close()` completes before process exit.
+                // Non-Tokio caller (e.g. Tauri UI thread or FFI) targeting a MultiThread engine
+                // runtime: block cleanly so `Endpoint::close()` completes before process exit.
                 self.runtime.block_on(close_fut);
             }
             Ok(handle)
                 if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
             {
-                tokio::task::block_in_place(|| handle.block_on(close_fut));
+                tokio::task::block_in_place(|| self.runtime.block_on(close_fut));
             }
-            Ok(handle) => {
-                handle.spawn(close_fut);
+            Ok(_) => {
+                self.runtime.spawn(close_fut);
             }
         }
     }
@@ -5851,6 +5857,33 @@ mod pairing_rotation_tests {
             );
         } else {
             engine.shutdown();
+        }
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    #[tokio::test]
+    async fn shutdown_from_non_tokio_thread_does_not_deadlock_current_thread_runtime() {
+        let dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "IrohCurrentThreadNode");
+        cfg.enable_iroh = true;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let transport = engine.iroh.read().expect("iroh lock").clone();
+        let engine_for_thread = engine.clone();
+        // Blocking `.join()` while the current-thread runtime is NOT polling would deadlock
+        // indefinitely if `close_iroh_transport` called `self.runtime.block_on(...)`.
+        std::thread::spawn(move || {
+            engine_for_thread.shutdown();
+        })
+        .join()
+        .expect("shutdown thread panicked");
+        if let Some(transport) = transport {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !transport.endpoint().is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("spawned close task closes iroh endpoint once runtime polls");
         }
     }
 }
