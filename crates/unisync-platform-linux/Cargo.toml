@@ -14,6 +14,7 @@ unisync-protocol.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 unisync-core = { path = "../unisync-core" }
+unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 tokio.workspace = true
 tracing.workspace = true
 x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }

@@ -4,6 +4,7 @@ members = [
     "crates/unisync-sqlcipher",
     "crates/unisync-protocol",
     "crates/unisync-core",
+    "crates/unisync-desktop-clipboard",
     "crates/unisync-platform-windows",
     "crates/unisync-platform-macos",
     "crates/unisync-platform-linux",

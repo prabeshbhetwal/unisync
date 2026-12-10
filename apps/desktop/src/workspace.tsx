@@ -2203,6 +2203,20 @@ export function Settings({
           </Section>
 
           <Section id="settings-sync" title="Device & Sync">
+            <label className="setting-row">
+              <span>
+                Automatic clipboard sync
+                <small style={{ display: "block" }}>Automatically capture local copies and apply incoming clips on this device.</small>
+              </span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                aria-label="Automatic clipboard sync"
+                checked={status.automatic_clipboard_sync}
+                onChange={event => void run(() => api.setAutomaticClipboardSync(event.target.checked))}
+              />
+            </label>
             <form className="row" onSubmit={e => {
               e.preventDefault();
               if (deviceName.trim()) void run(() => api.setDeviceName(deviceName.trim()), "Device name updated");

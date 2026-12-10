@@ -135,6 +135,8 @@ export const api = {
   setDeviceName: (deviceName: string) =>
     invoke<void>("set_device_name", { deviceName }),
 
+  setAutomaticClipboardSync: (enabled: boolean) =>
+    invoke<void>("set_automatic_clipboard_sync", { enabled }),
   setCaptureEnabled: (enabled: boolean) =>
     invoke<void>("set_capture_enabled", { enabled }),
 
