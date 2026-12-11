@@ -238,13 +238,14 @@ final class ClipboardAndCircleTests: XCTestCase {
     private func selectLibraryFilter(_ title: String, in app: XCUIApplication) {
         let library = app.buttons["clipboard.libraryView"].firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 10))
-        let innerButton = library.buttons.firstMatch
-        if innerButton.exists && innerButton.isHittable {
-            innerButton.tap()
-        } else {
-            library.tap()
-        }
+        // Tap directly inside the Menu control bounds: on iOS 18, SwiftUI's List Section header
+        // accessibility node wraps the Menu button, causing XCUIElement.tap() to route around the
+        // child button and tap the outer edge margin instead of opening the menu.
+        library.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5)).tap()
         let option = app.buttons[title].firstMatch
+        if !option.waitForExistence(timeout: 3) {
+            library.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
         XCTAssertTrue(option.waitForExistence(timeout: 5))
         option.tap()
     }

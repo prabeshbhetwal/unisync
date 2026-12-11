@@ -99,9 +99,11 @@ struct ClipboardFeedView: View {
                                 .accessibilityHidden(true)
                             Spacer()
                         }
+                        .padding(.horizontal, 16)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
+                    .listRowInsets(EdgeInsets())
                     .accessibilityIdentifier("clipboard.libraryView")
                     .textCase(nil)
                     .accessibilityLabel("Library view, \(store.filter.title)")
