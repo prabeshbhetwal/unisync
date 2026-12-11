@@ -115,6 +115,7 @@ struct E2EEStatusChip: View {
     }
 }
 
+@MainActor
 @ToolbarContentBuilder
 func e2eeToolbarItem(
     placement: ToolbarItemPlacement,
