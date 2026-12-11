@@ -675,6 +675,9 @@ private final class LazyProviderRegistry: @unchecked Sendable {
     static let shared = LazyProviderRegistry()
     private let lock = NSLock()
     private var providers: [UInt64: UniSyncLazyFileProvider] = [:]
+    private var fulfilledURLs: [UInt64: String] = [:]
+    private var fulfilledOrder: [UInt64] = []
+    private static let maxFulfilledCache = 64
 
     func insert(_ list: [UniSyncLazyFileProvider]) {
         lock.lock()
@@ -688,6 +691,25 @@ private final class LazyProviderRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return providers[token]
+    }
+
+    func recordFulfilled(_ token: UInt64, url: String) {
+        lock.lock()
+        if fulfilledURLs[token] == nil {
+            fulfilledOrder.append(token)
+        }
+        fulfilledURLs[token] = url
+        while fulfilledOrder.count > Self.maxFulfilledCache {
+            let evicted = fulfilledOrder.removeFirst()
+            fulfilledURLs.removeValue(forKey: evicted)
+        }
+        lock.unlock()
+    }
+
+    func fulfilledURL(_ token: UInt64) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fulfilledURLs[token]
     }
 
     func remove(_ token: UInt64) {
@@ -704,6 +726,7 @@ private final class UniSyncLazyFileProvider: NSObject, NSPasteboardItemDataProvi
     let releaseFn: UnisyncLazyFileReleaseFn?
 
     private let stateLock = NSLock()
+    private let fulfillLock = NSLock()
     private weak var _pasteboardItem: NSPasteboardItem?
     private var _released = false
     private var _lastFulfilledFileURL: String? = nil
@@ -739,27 +762,41 @@ private final class UniSyncLazyFileProvider: NSObject, NSPasteboardItemDataProvi
         guard type == .fileURL || type == fileURLPasteboardType else {
             return
         }
-        var pathPtr: UnsafeMutablePointer<UInt8>? = nil
-        var pathLen: Int = 0
-        let status = provideFn(token, &pathPtr, &pathLen)
-        guard status == 0, let validPtr = pathPtr, pathLen > 0 else {
-            if let p = pathPtr {
-                freePathFn(p, pathLen)
+        let newlyResolvedURL: String? = {
+            fulfillLock.lock()
+            defer { fulfillLock.unlock() }
+            if lastFulfilledFileURL != nil {
+                return nil
             }
-            return
-        }
-        let pathData = Data(bytes: validPtr, count: pathLen)
-        freePathFn(validPtr, pathLen)
+            var pathPtr: UnsafeMutablePointer<UInt8>? = nil
+            var pathLen: Int = 0
+            let status = provideFn(token, &pathPtr, &pathLen)
+            guard status == 0, let validPtr = pathPtr, pathLen > 0 else {
+                if let p = pathPtr {
+                    freePathFn(p, pathLen)
+                }
+                return nil
+            }
+            let pathData = Data(bytes: validPtr, count: pathLen)
+            freePathFn(validPtr, pathLen)
 
-        guard let stagedPath = String(data: pathData, encoding: .utf8), !stagedPath.isEmpty else {
-            return
+            guard let stagedPath = String(data: pathData, encoding: .utf8), !stagedPath.isEmpty else {
+                return nil
+            }
+            let urlStr = URL(fileURLWithPath: stagedPath).absoluteString
+            stateLock.lock()
+            _lastFulfilledFileURL = urlStr
+            stateLock.unlock()
+            LazyProviderRegistry.shared.recordFulfilled(token, url: urlStr)
+            return urlStr
+        }()
+
+        // Call `item.setString` once outside `fulfillLock`: AppKit may synchronously invoke
+        // `pasteboardFinishedWithDataProvider` -> `releaseOnce()` once all promised types
+        // are fulfilled.
+        if let urlStr = newlyResolvedURL {
+            item.setString(urlStr, forType: .fileURL)
         }
-        let fileUrl = URL(fileURLWithPath: stagedPath)
-        let urlStr = fileUrl.absoluteString
-        stateLock.lock()
-        _lastFulfilledFileURL = urlStr
-        stateLock.unlock()
-        item.setString(urlStr, forType: .fileURL)
     }
 
     func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
@@ -848,19 +885,23 @@ public func unisync_macos_pb_fulfill_lazy_token(
     _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    guard let provider = LazyProviderRegistry.shared.get(token) else {
-        allocateCString("lazy file provider token not found", outPtr: outPtr, outLen: outLen)
-        return -1
-    }
-    let item = provider.pasteboardItem ?? NSPasteboardItem()
-    provider.pasteboard(NSPasteboard.general, item: item, provideDataForType: .fileURL)
+    if let provider = LazyProviderRegistry.shared.get(token) {
+        let item = provider.pasteboardItem ?? NSPasteboardItem()
+        provider.pasteboard(NSPasteboard.general, item: item, provideDataForType: .fileURL)
 
-    guard let urlStr = provider.lastFulfilledFileURL else {
-        allocateCString("lazy provider did not fulfill fileURL", outPtr: outPtr, outLen: outLen)
-        return -2
+        guard let urlStr = provider.lastFulfilledFileURL else {
+            allocateCString("lazy provider did not fulfill fileURL", outPtr: outPtr, outLen: outLen)
+            return -2
+        }
+        let data = Data(urlStr.utf8)
+        return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? 0 : -3
     }
-    let data = Data(urlStr.utf8)
-    return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? 0 : -3
+    if let cachedURL = LazyProviderRegistry.shared.fulfilledURL(token) {
+        let data = Data(cachedURL.utf8)
+        return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? 0 : -3
+    }
+    allocateCString("lazy file provider token not found", outPtr: outPtr, outLen: outLen)
+    return -1
 }
 
 // MARK: - Pasteboard Save / Restore (Polite Test Isolation)
