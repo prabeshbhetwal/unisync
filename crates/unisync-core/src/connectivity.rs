@@ -58,6 +58,20 @@ impl UniSyncEngine {
         }
     }
 
+    /// Returns whether LAN mDNS discovery is enabled in this engine's configuration.
+    pub fn mdns_enabled(&self) -> bool {
+        self.config.read().expect("config lock").enable_mdns
+    }
+
+    /// Proactively asks mDNS to re-verify a discovered peer (RFC 6762 §10.4) after a direct dial
+    /// failure so dead or ungracefully shut-down peers are evicted promptly instead of waiting
+    /// for their full SRV record TTL to expire.
+    pub(super) fn verify_discovered_peer(&self, id: DeviceId) {
+        if let Some(mdns) = self.mdns.lock().expect("mdns lock").as_ref() {
+            mdns.verify_peer(id, Duration::from_secs(3));
+        }
+    }
+
     fn dial_lock(&self, id: DeviceId) -> Arc<AsyncMutex<()>> {
         self.connectivity
             .peers
@@ -1339,5 +1353,82 @@ mod tests {
             Some(incumbent),
             Some(boot_a),
         ));
+    }
+
+    #[tokio::test]
+    async fn nearby_discovery_evicts_on_removed_and_refresh_connectivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "Local Mac".into(),
+            PlatformKind::MacOs,
+        );
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        assert!(!engine.mdns_enabled());
+
+        let mut events = engine.subscribe();
+        let sim_a = DeviceId::from_ed25519_pub(&[0xA1; 32]);
+        let sim_b = DeviceId::from_ed25519_pub(&[0xB2; 32]);
+        let mk_peer = |id: DeviceId, name: &str, port: u16| DiscoveredPeer {
+            device_id: id,
+            device_name: name.into(),
+            platform: PlatformKind::Ios,
+            iroh_node_id: None,
+            endpoints: vec![EndpointAddr {
+                ip: "10.0.0.50".into(),
+                port,
+                prefix_len: 24,
+                tier: TransportTier::Lan,
+                interface_name: None,
+                last_seen_ms: now_unix_ms(),
+            }],
+            protocol_version: PROTOCOL_VERSION,
+            supports_nearby_pairing: true,
+        };
+
+        engine.observe(DiscoveryUpdate::Resolved(mk_peer(
+            sim_a,
+            "UniSync iOS QA",
+            14129,
+        )));
+        engine.observe(DiscoveryUpdate::Resolved(mk_peer(
+            sim_b,
+            "UniSync CI iPhone",
+            53169,
+        )));
+        assert_eq!(engine.discovered_peers().len(), 2);
+
+        // Explicit ServiceRemoved evicts only the departing device.
+        engine.observe(DiscoveryUpdate::Removed(sim_a));
+        let remaining = engine.discovered_peers();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].device_id, sim_b);
+
+        // refresh_connectivity() flushes stale cached discovery entries and notifies UI listeners.
+        engine.refresh_connectivity();
+        timeout(Duration::from_secs(3), async {
+            while !engine.discovered_peers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("refresh_connectivity should evict stale nearby peers");
+
+        let saw_change = timeout(Duration::from_secs(1), async {
+            while let Ok(ev) = events.recv().await {
+                if matches!(ev, EngineEvent::PeerDiscoveryChanged) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_change, "expected PeerDiscoveryChanged event on eviction");
+
+        engine.shutdown();
     }
 }

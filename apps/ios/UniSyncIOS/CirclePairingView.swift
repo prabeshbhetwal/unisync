@@ -125,7 +125,13 @@ struct CirclePairingView: View {
             .toolbar {
                 e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
             }
-            .refreshable { store.refresh() }
+            .refreshable {
+                if store.nativeReady {
+                    await Task.detached { _ = UniSyncIOSBridge.shared.refreshConnectivity() }.value
+                    try? await Task.sleep(for: .milliseconds(350))
+                }
+                store.refresh()
+            }
             .sheet(isPresented: $showingOffer) {
                 PairingOfferView()
                     .presentationDragIndicator(.visible)

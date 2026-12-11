@@ -32,7 +32,6 @@ use unisync_core::{
     EngineEvent, PlatformSecretVault, SearchFilter, SecretVault, StoredSecrets, TransferSnapshot,
     UniSyncEngine, UpdateTarget, DEFAULT_SPARKLE_FEED_URL,
 };
-#[cfg(not(test))]
 use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
@@ -629,6 +628,46 @@ fn build_runtime(low_memory: bool) -> std::io::Result<Runtime> {
     }
 }
 
+fn parse_env_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(not(test))]
+fn env_flag_enabled(name: &str) -> bool {
+    parse_env_flag(std::env::var(name).ok().as_deref())
+}
+
+/// Applies explicit opt-in network-isolation flags (used by automated iOS/Android UI tests so
+/// headless test runs bind ephemeral loopback ports without broadcasting fake test simulators
+/// over real LAN mDNS or opening public iroh relay connections). Production and interactive
+/// developer Simulator QA launches leave all flags unset and keep full LAN + iroh discovery.
+fn configure_mobile_network(
+    cfg: &mut EngineConfig,
+    port: u16,
+    loopback_only: bool,
+    disable_mdns: bool,
+    disable_iroh: bool,
+) {
+    if loopback_only {
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+    } else {
+        cfg.bind_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            if port == 0 { DEFAULT_QUIC_PORT } else { port },
+        );
+        if disable_mdns {
+            cfg.enable_mdns = false;
+        }
+        if disable_iroh {
+            cfg.enable_iroh = false;
+        }
+    }
+}
+
 /// Core shared command dispatcher used by BOTH Android JNI and iOS C-ABI.
 pub mod core_bridge {
     use super::*;
@@ -767,9 +806,12 @@ pub mod core_bridge {
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
         #[cfg(not(test))]
         {
-            cfg.bind_addr = SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                if port == 0 { DEFAULT_QUIC_PORT } else { port },
+            configure_mobile_network(
+                &mut cfg,
+                port,
+                env_flag_enabled("UNISYNC_LOOPBACK_ONLY"),
+                env_flag_enabled("UNISYNC_DISABLE_MDNS"),
+                env_flag_enabled("UNISYNC_DISABLE_IROH"),
             );
         }
         #[cfg(test)]
@@ -4328,5 +4370,60 @@ mod clipboard_tests {
         }
 
         mac.shutdown();
+    }
+
+    #[test]
+    fn mobile_network_isolation_flags_keep_production_defaults_and_isolate_ui_tests() {
+        assert!(!parse_env_flag(None));
+        assert!(!parse_env_flag(Some("0")));
+        assert!(!parse_env_flag(Some("false")));
+        assert!(parse_env_flag(Some("1")));
+        assert!(parse_env_flag(Some("true")));
+        assert!(parse_env_flag(Some("YES")));
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Production / interactive Simulator QA default: binds 0.0.0.0:14129 with mDNS + iroh enabled.
+        let mut prod = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "UniSync iOS QA".into(),
+            PlatformKind::Ios,
+        );
+        configure_mobile_network(&mut prod, 0, false, false, false);
+        assert_eq!(
+            prod.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_QUIC_PORT)
+        );
+        assert!(prod.enable_mdns);
+        assert!(prod.enable_iroh);
+
+        // Automated UI test isolation (UNISYNC_LOOPBACK_ONLY=1): binds ephemeral loopback port 0
+        // and disables both real LAN mDNS broadcasting and public iroh relay dials.
+        let mut isolated = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "UniSync CI iPhone".into(),
+            PlatformKind::Ios,
+        );
+        configure_mobile_network(&mut isolated, 0, true, false, false);
+        assert_eq!(
+            isolated.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        );
+        assert!(!isolated.enable_mdns);
+        assert!(!isolated.enable_iroh);
+
+        // Selective disable flags leave non-disabled transports intact.
+        let mut mdns_off = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "iPhone".into(),
+            PlatformKind::Ios,
+        );
+        configure_mobile_network(&mut mdns_off, 15555, false, true, false);
+        assert_eq!(
+            mdns_off.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 15555)
+        );
+        assert!(!mdns_off.enable_mdns);
+        assert!(mdns_off.enable_iroh);
     }
 }

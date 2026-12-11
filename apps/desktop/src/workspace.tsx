@@ -690,7 +690,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
   const refreshNearby = useCallback(async () => {
     setRefreshingNearby(true);
     try {
-      const discovered = await api.getDiscoveredPeers();
+      const discovered = await api.getDiscoveredPeers(true);
       if (mountedRef.current) setLiveNearby(discovered);
     } catch (error) {
       notify("Couldn’t refresh nearby devices", String(error));

@@ -119,7 +119,8 @@ export const api = {
 
   pairWithQrUri: (uri: string) => invoke<string>("pair_with_qr_uri", { uri }),
 
-  getDiscoveredPeers: () => invoke<DiscoveredPeerDto[]>("get_discovered_peers"),
+  getDiscoveredPeers: (refresh?: boolean) =>
+    invoke<DiscoveredPeerDto[]>("get_discovered_peers", refresh ? { refresh: true } : undefined),
 
   requestNearbyPairing: (deviceId: string) => invoke<string>("request_nearby_pairing", { deviceId }),
 

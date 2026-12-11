@@ -3,9 +3,21 @@ import UniformTypeIdentifiers
 import XCTest
 
 final class ClipboardAndCircleTests: XCTestCase {
+    @MainActor private var launchedApps: [XCUIApplication] = []
+
     override func setUp() {
         super.setUp()
         continueAfterFailure = false
+    }
+
+    override func tearDown() async throws {
+        await MainActor.run {
+            for app in launchedApps {
+                app.terminate()
+            }
+            launchedApps.removeAll()
+        }
+        try await super.tearDown()
     }
 
     @MainActor
@@ -289,6 +301,14 @@ final class ClipboardAndCircleTests: XCTestCase {
     @MainActor
     private func launchApp() -> XCUIApplication {
         let app = XCUIApplication()
+        // Keep automated simulator UI tests off the real LAN mDNS bus, public iroh relays,
+        // and host UDP port 14129 unless explicitly opted in for live LAN QA.
+        if ProcessInfo.processInfo.environment["UNISYNC_QA_ALLOW_LAN"] != "1" {
+            app.launchEnvironment["UNISYNC_LOOPBACK_ONLY"] = "1"
+            app.launchEnvironment["UNISYNC_DISABLE_MDNS"] = "1"
+            app.launchEnvironment["UNISYNC_DISABLE_IROH"] = "1"
+        }
+        launchedApps.append(app)
         app.launch()
         let startLocal = app.buttons["Start Local"]
         if startLocal.waitForExistence(timeout: 5) { startLocal.tap() }

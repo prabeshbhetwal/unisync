@@ -2232,7 +2232,14 @@ async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Resul
 #[tauri::command]
 async fn get_discovered_peers(
     state: State<'_, Arc<AppState>>,
+    refresh: Option<bool>,
 ) -> Result<Vec<DiscoveredPeerDto>, String> {
+    if refresh.unwrap_or(false) {
+        state.engine.refresh_connectivity();
+        if state.engine.mdns_enabled() {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        }
+    }
     let mut peers: Vec<DiscoveredPeerDto> = live_presence(&state.engine)
         .await
         .nearby_unpaired
