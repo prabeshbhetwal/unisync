@@ -993,6 +993,62 @@ describe("workspace SSR regressions", () => {
     expect(contrast(tokens.color.dark.transport.offline, tokens.accent.palettes.amber.dark.subtle)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(tokens.color.dark.transport.offline, tokens.accent.palettes.teal.dark.subtle)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(tokens.color.dark.code.comment, tokens.color.dark.code.bg)).toBeGreaterThanOrEqual(4.5);
+    // Disabled secondary buttons use text.tertiary on surface.base at full opacity (WCAG 2.2 AA)
+    expect(contrast(tokens.color.light.text.tertiary, tokens.color.light.surface.base)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.text.tertiary, tokens.color.dark.surface.base)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  test("Settings radio option cards and retention/backup form markup & CSS prevent layout regressions", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(Settings, {
+        status: makeStatus(),
+        appearance: defaultAppearance,
+        changeAppearance: () => {},
+        updateInfo: null,
+        updateProgress: null,
+        checkingUpdate: false,
+        installingUpdate: false,
+        onCheckUpdates: async () => {},
+        onInstallUpdate: async () => {},
+        run: noopRun,
+        notify: noopNotify,
+        removeUnpinned: () => {},
+      }),
+    );
+
+    // Automatic paste & downloads radio option cards
+    const radioOptionMatches = html.match(/class="ws-policy-option(?:\s+is-selected)?"/g) ?? [];
+    expect(radioOptionMatches.length).toBe(3);
+    expect(html).toContain('class="ws-policy-option is-selected"');
+    const radioInputMatches = html.match(/type="radio" name="clipboard-download-mode"/g) ?? [];
+    expect(radioInputMatches.length).toBe(3);
+    const copyMatches = html.match(/class="ws-policy-option-copy"/g) ?? [];
+    expect(copyMatches.length).toBe(3);
+
+    // Data, retention & backup markup & passphrase placeholder
+    expect(html).toContain('class="ws-retention-form"');
+    expect(html).toContain("Media TTL (days)");
+    expect(html).toContain("Max cache (MB)");
+    expect(html).toContain("Save retention");
+    expect(html).toContain('placeholder="Enter a passphrase to encrypt or decrypt backups"');
+    expect(html).toContain("Export backup");
+    expect(html).toContain("Import backup");
+
+    // styles.css excludes radio inputs from text-input/full-width label rules & scopes form button alignment to form.stack
+    const stylesCss = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");
+    expect(stylesCss).toContain("input:not([type=checkbox]):not([type=radio])");
+    expect(stylesCss).toContain("label:not(.clip-check):not(.setting-row) > input:not([type=checkbox]):not([type=radio])");
+    expect(stylesCss).toContain("input[type=checkbox], input[type=radio] { width: 16px; height: 16px; }");
+    expect(stylesCss).toContain(".section-body > .button, .section-body form.stack > .button { align-self: flex-start; }");
+    expect(stylesCss).not.toContain(".section-body form > .button { align-self: flex-start; }");
+    expect(stylesCss).toContain("button.secondary:disabled");
+
+    // workspace.css pins radio sizing, copy flex growth, and retention bottom-alignment + control height
+    const workspaceCss = readFileSync(resolve(import.meta.dir, "../src/workspace.css"), "utf8");
+    expect(workspaceCss).toMatch(/\.ws-policy-option input\[type="radio"\][\s\S]*width:\s*16px;[\s\S]*height:\s*16px;/);
+    expect(workspaceCss).toMatch(/\.ws-policy-option-copy[\s\S]*flex:\s*1;[\s\S]*min-width:\s*0;/);
+    expect(workspaceCss).toMatch(/\.ws-settings-page \.ws-retention-form[\s\S]*align-items:\s*end;/);
+    expect(workspaceCss).toMatch(/\.ws-settings-page \.ws-retention-form > \.button[\s\S]*align-self:\s*end;/);
   });
 
   test("workspace.css respects tokens, container queries, reduced motion, and avoids transition: all", () => {

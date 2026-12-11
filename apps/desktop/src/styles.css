@@ -63,15 +63,21 @@ body {
   outline-offset: 2px;
 }
 button, summary { cursor: pointer; }
-button:disabled { color: var(--us-text-disabled); opacity: var(--us-opacity-disabled, .38); cursor: default; }
+button:disabled { color: var(--us-text-tertiary); opacity: 0.72; cursor: default; }
+button.secondary:disabled {
+  background: var(--us-surface-base);
+  border-color: var(--us-border-subtle);
+  color: var(--us-text-tertiary);
+  opacity: 1;
+}
 button.primary:disabled { color: var(--us-accent-on-solid); opacity: var(--us-opacity-disabled, .38); }
 button svg, .row svg { flex-shrink: 0; }
 input, textarea {
   min-width: 0;
   accent-color: var(--us-accent-solid);
 }
-input:not([type=checkbox]), textarea {
-  padding: 6px var(--us-space-2);
+input:not([type=checkbox]):not([type=radio]), textarea {
+  padding: 5px var(--us-space-2);
   min-height: var(--us-control-md);
   background: var(--us-surface-sunken);
   border: var(--control-border);
@@ -79,9 +85,9 @@ input:not([type=checkbox]), textarea {
 }
 input::placeholder, textarea::placeholder { color: var(--us-text-tertiary); }
 input:focus, textarea:focus { border-color: var(--us-accent-border); }
-input[type=checkbox] { width: 16px; height: 16px; }
+input[type=checkbox], input[type=radio] { width: 16px; height: 16px; }
 textarea { resize: vertical; }
-label:not(.clip-check):not(.setting-row) > input:not([type=checkbox]), label > textarea {
+label:not(.clip-check):not(.setting-row) > input:not([type=checkbox]):not([type=radio]), label > textarea {
   display: block; width: 100%; margin-top: var(--us-space-1);
 }
 strong { font-weight: 600; }
@@ -413,7 +419,7 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
 .manifest { display: grid; gap: 2px; margin-top: var(--us-space-1); }
 .manifest li { display: flex; justify-content: space-between; gap: var(--us-space-2); padding: 2px 0; overflow-wrap: anywhere; }
 .manifest small { flex: none; }
-.inspector .row input:not([type=checkbox]) { flex: 1; }
+.inspector .row input:not([type=checkbox]):not([type=radio]) { flex: 1; }
 
 .selection-bar {
   display: flex; align-items: center; gap: var(--us-space-2); padding: var(--us-space-1) var(--pane-gap);
@@ -427,7 +433,7 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
 .section h2 { display: flex; align-items: center; gap: var(--us-space-2); margin-bottom: var(--us-space-2); }
 .section h2 svg { color: var(--us-text-secondary); }
 .section-body { display: flex; flex-direction: column; align-items: stretch; gap: var(--us-space-3); }
-.section-body > .button, .section-body form > .button { align-self: flex-start; }
+.section-body > .button, .section-body form.stack > .button { align-self: flex-start; }
 .setting-row { justify-content: space-between; min-height: 28px; }
 .pin-boxes { display: grid; grid-template-columns: repeat(6, minmax(0, 44px)); gap: var(--us-space-1); }
 .pin-boxes > :is(input, span) {
