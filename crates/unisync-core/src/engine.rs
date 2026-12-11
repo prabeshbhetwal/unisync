@@ -886,18 +886,25 @@ impl UniSyncEngine {
 
         self.config.write().expect("cfg lock").device_name = clean.clone();
         let prof = self.local_profile();
-        let update_result: Result<Option<(Option<CircleEpoch>, CircleId, u64, usize)>, EngineError> = {
+        struct LocalRenameOutcome {
+            epoch: Option<CircleEpoch>,
+            circle_id: CircleId,
+            epoch_num: u64,
+            member_count: usize,
+        }
+
+        let update_result: Result<Option<LocalRenameOutcome>, EngineError> = {
             let mut guard = self.circle.write().expect("circle lock");
             match guard.as_mut() {
                 Some(c) if c.current_epoch() == 0 && c.active_members().len() == 1 => {
                     let fresh = CircleManager::create(&self.identity, prof)?;
                     self.storage.save_circle_snapshot(fresh.snapshot())?;
-                    let info = (
-                        None,
-                        fresh.circle_id(),
-                        fresh.current_epoch(),
-                        fresh.active_members().len(),
-                    );
+                    let info = LocalRenameOutcome {
+                        epoch: None,
+                        circle_id: fresh.circle_id(),
+                        epoch_num: fresh.current_epoch(),
+                        member_count: fresh.active_members().len(),
+                    };
                     *c = fresh;
                     Ok(Some(info))
                 }
@@ -905,12 +912,12 @@ impl UniSyncEngine {
                     let mut next = c.clone();
                     let ep = next.update_profile(&self.identity, prof)?;
                     self.storage.save_circle_snapshot(next.snapshot())?;
-                    let info = (
-                        Some(ep),
-                        next.circle_id(),
-                        next.current_epoch(),
-                        next.active_members().len(),
-                    );
+                    let info = LocalRenameOutcome {
+                        epoch: Some(ep),
+                        circle_id: next.circle_id(),
+                        epoch_num: next.current_epoch(),
+                        member_count: next.active_members().len(),
+                    };
                     *c = next;
                     Ok(Some(info))
                 }
@@ -927,7 +934,13 @@ impl UniSyncEngine {
         };
 
         let mut broadcast_handle = None;
-        if let Some((epoch_opt, circle_id, epoch_num, member_count)) = update_event {
+        if let Some(LocalRenameOutcome {
+            epoch: epoch_opt,
+            circle_id,
+            epoch_num,
+            member_count,
+        }) = update_event
+        {
             let _ = self.events.send(EngineEvent::CircleUpdated {
                 circle_id,
                 epoch: epoch_num,

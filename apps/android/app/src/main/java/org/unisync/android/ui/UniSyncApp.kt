@@ -95,6 +95,7 @@ import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.UniSyncHaptics
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.promotePasteItemInList
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme

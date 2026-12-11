@@ -133,7 +133,7 @@ fun SettingsScreen(
             confirmButton = {
                 val trimmedDraft = deviceNameDraft.trim()
                 val validDraft = trimmedDraft.isNotEmpty()
-                    && trimmedDraft.toByteArray(Charsets.UTF_8).size <= 256
+                    && trimmedDraft.encodeToByteArray().size <= 256
                     && trimmedDraft.none { it.isISOControl() }
                 TextButton(
                     enabled = validDraft,
