@@ -1,8 +1,9 @@
 use crate::cf_html::{build_cf_html, parse_cf_html};
 use crate::media::{
-    decode_and_normalize_captured_image, encode_win32_rtf, parse_dib_to_bmp, prepare_text_write,
-    prepare_windows_image_write, select_capture_kind, trim_rtf_nul_padding, CaptureSelection,
-    CapturedImagePayload, PreparedTextWrite, PreparedWindowsImageWrite,
+    decode_and_normalize_captured_dib, decode_and_normalize_captured_image, encode_win32_rtf,
+    prepare_text_write, prepare_windows_image_write, select_capture_kind, text_preempts_image,
+    trim_rtf_nul_padding, CaptureSelection, CapturedImagePayload, PreparedTextWrite,
+    PreparedWindowsImageWrite,
 };
 use crate::remote_policy::{
     evaluate_engine_remote_clipboard_policy, RemotePastePolicyDecision, WindowsRemoteRevisionState,
@@ -18,19 +19,22 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use unisync_core::{
-    ClipboardProbe, EngineEvent, SearchFilter, UniSyncEngine, ORIGIN_MARKER_WINDOWS,
+    evaluate_capture_policy, CaptureDecision, ClipboardProbe, EngineEvent, PrivacyPolicyConfig,
+    SearchFilter, UniSyncEngine, ORIGIN_MARKER_WINDOWS,
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncSession};
 use unisync_protocol::{PasteRecord, PasteType, PlatformKind};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, GlobalFree, SetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
     GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
@@ -42,21 +46,42 @@ use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TIFF, CF_UNICODETEXT};
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, SetWindowLongPtrW,
-    TranslateMessage, GWLP_WNDPROC, MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_RENDERALLFORMATS,
-    WM_RENDERFORMAT,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowThreadProcessId, KillTimer, PostMessageW, PostQuitMessage, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, GWLP_WNDPROC, MSG, WM_APP, WM_CLIPBOARDUPDATE,
+    WM_DESTROYCLIPBOARD, WM_POWERBROADCAST, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
+    WM_WTSSESSION_CHANGE,
 };
 
 /// Custom posted message asking the hidden HWND thread to write an item to the OS clipboard.
 const WM_UNISYNC_WRITE: u32 = WM_APP + 1;
 /// Custom posted message asking the hidden HWND thread to shut down cleanly.
 const WM_UNISYNC_STOP: u32 = WM_APP + 2;
+
+const WATCHDOG_TIMER_ID: usize = 1;
+const WATCHDOG_INTERVAL_MS: u32 = 2000;
+const DELAYED_RENDER_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CLIPBOARD_READ_BYTES: usize = 64 * 1024 * 1024;
+
+// Win32 WTS / Power notification codes
+const WTS_CONSOLE_CONNECT: usize = 0x1;
+const WTS_REMOTE_CONNECT: usize = 0x3;
+const WTS_REMOTE_DISCONNECT: usize = 0x4;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+const PBT_APMRESUMESUSPEND: usize = 0x7;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Cached registered clipboard format IDs.
 struct RegisteredFormats {
@@ -132,11 +157,13 @@ struct DelayedFileOffer {
 struct SharedHookState {
     engine: Arc<UniSyncEngine>,
     automatic_sync: AutomaticClipboardSync,
+    hwnd: AtomicIsize,
     runtime: Handle,
     write_queue: Mutex<VecDeque<QueuedWrite>>,
     delayed_offer: Mutex<Option<DelayedFileOffer>>,
     revision_tracker: Mutex<WindowsRevisionTracker>,
     remote_revision: Mutex<WindowsRemoteRevisionState>,
+    observed_owner_app: Mutex<Option<(u32, Option<String>)>>,
     capture_wake: Arc<Notify>,
     stop_flag: AtomicBool,
     staging_root: PathBuf,
@@ -178,18 +205,28 @@ fn check_passive_remote_accept(
 ) -> Result<u32, &'static str> {
     let baseline_seq = unsafe { GetClipboardSequenceNumber() };
     let has_origin = unsafe { IsClipboardFormatAvailable(formats().origin) != 0 };
-    let (committed_seq, has_pending_or_in_flight) = {
-        let tracker = state.revision_tracker.lock().expect("revision tracker lock");
-        (tracker.committed_seq(), tracker.has_pending_or_in_flight())
+    let (settled_seq, has_pending_or_in_flight) = {
+        let tracker = lock_unpoisoned(&state.revision_tracker);
+        (tracker.settled_seq(), tracker.has_pending_or_in_flight())
     };
-    let rev = state.remote_revision.lock().expect("remote revision lock");
-    rev.can_accept_remote_paste(
-        baseline_seq,
-        committed_seq,
-        has_pending_or_in_flight,
-        has_origin,
-        record.created_hlc,
-    )?;
+    let check_res = {
+        let rev = lock_unpoisoned(&state.remote_revision);
+        rev.can_accept_remote_paste(
+            baseline_seq,
+            settled_seq,
+            has_pending_or_in_flight,
+            has_origin,
+            record.created_hlc,
+        )
+    };
+    if let Err("newer_unprocessed_local_clipboard_sequence") = check_res {
+        // Proactively wake capture for an unseen sequence (e.g. dropped WM_CLIPBOARDUPDATE
+        // across sleep/RDP/UAC) so future remote pastes cannot stay wedged permanently.
+        if let Some(session) = state.automatic_sync.session() {
+            session.commit(|| observe_clipboard_update(state));
+        }
+    }
+    check_res?;
     Ok(baseline_seq)
 }
 
@@ -200,13 +237,13 @@ fn check_passive_remote_commit(
 ) -> Result<(), &'static str> {
     let current_seq = unsafe { GetClipboardSequenceNumber() };
     let (last_self_write_seq, has_pending_or_in_flight) = {
-        let tracker = state.revision_tracker.lock().expect("revision tracker lock");
+        let tracker = lock_unpoisoned(&state.revision_tracker);
         (
             tracker.last_self_write_seq(),
             tracker.has_pending_or_in_flight(),
         )
     };
-    let rev = state.remote_revision.lock().expect("remote revision lock");
+    let rev = lock_unpoisoned(&state.remote_revision);
     rev.can_commit_remote_paste(
         baseline_seq,
         current_seq,
@@ -228,17 +265,13 @@ fn hwnd_registry() -> &'static Mutex<HashMap<isize, HwndSlot>> {
 }
 
 fn lookup_hwnd_state(hwnd: HWND) -> Option<Arc<SharedHookState>> {
-    hwnd_registry()
-        .lock()
-        .expect("hwnd registry lock")
+    lock_unpoisoned(hwnd_registry())
         .get(&(hwnd as isize))
         .map(|slot| slot.state.clone())
 }
 
 fn lookup_orig_wndproc(hwnd: HWND) -> isize {
-    hwnd_registry()
-        .lock()
-        .expect("hwnd registry lock")
+    lock_unpoisoned(hwnd_registry())
         .get(&(hwnd as isize))
         .map(|slot| slot.orig_wndproc)
         .unwrap_or(0)
@@ -249,6 +282,7 @@ pub struct WindowsClipboardService {
     hwnd: isize,
     shared: Arc<SharedHookState>,
     thread: Option<std::thread::JoinHandle<()>>,
+    capture_task: JoinHandle<()>,
     remote_task: JoinHandle<()>,
 }
 
@@ -265,8 +299,19 @@ impl WindowsClipboardService {
         staging_root: PathBuf,
         enabled: bool,
     ) -> Result<Self, PlatformError> {
+        let initial_policy = engine.privacy_config();
+        Self::start_with_policy(engine, staging_root, initial_policy, enabled)
+    }
+
+    pub fn start_with_policy(
+        engine: Arc<UniSyncEngine>,
+        staging_root: PathBuf,
+        initial_policy: PrivacyPolicyConfig,
+        enabled: bool,
+    ) -> Result<Self, PlatformError> {
         std::fs::create_dir_all(&staging_root)?;
         engine.register_staging_root(&staging_root);
+        engine.update_privacy_config(initial_policy);
         let runtime = Handle::current();
         let initial_seq = if enabled {
             unsafe { GetClipboardSequenceNumber() }
@@ -280,6 +325,7 @@ impl WindowsClipboardService {
         let shared = Arc::new(SharedHookState {
             engine: engine.clone(),
             automatic_sync: AutomaticClipboardSync::new(engine.clone(), enabled),
+            hwnd: AtomicIsize::new(0),
             runtime: runtime.clone(),
             write_queue: Mutex::new(VecDeque::new()),
             delayed_offer: Mutex::new(None),
@@ -288,6 +334,7 @@ impl WindowsClipboardService {
                 DEFAULT_MAX_SAME_REV_RETRIES,
             )),
             remote_revision: Mutex::new(initial_rev),
+            observed_owner_app: Mutex::new(None),
             capture_wake: Arc::new(Notify::new()),
             stop_flag: AtomicBool::new(false),
             staging_root,
@@ -307,12 +354,10 @@ impl WindowsClipboardService {
             .map_err(|e| PlatformError::Other(format!("clipboard thread init failed: {e}")))??;
 
         // Single serialized capture worker (eliminates parallel capture tasks during Explorer bursts)
-        {
-            let worker_shared = shared.clone();
-            runtime.spawn(async move {
-                run_capture_worker(hwnd, worker_shared).await;
-            });
-        }
+        let worker_shared = shared.clone();
+        let capture_task = runtime.spawn(async move {
+            run_capture_worker(worker_shared).await;
+        });
 
         // Subscribe to incoming remote pastes and forward eligible items onto the HWND thread
         // ONLY after local sequence/revision checks and receiving-device policy checks pass.
@@ -325,10 +370,7 @@ impl WindowsClipboardService {
                 }
                 match event {
                     EngineEvent::LocalPasteCaptured(local_rec) => {
-                        sub_shared
-                            .remote_revision
-                            .lock()
-                            .expect("remote revision lock")
+                        lock_unpoisoned(&sub_shared.remote_revision)
                             .note_local_capture(local_rec.updated_hlc);
                     }
                     EngineEvent::RemotePasteReceived(record) => {
@@ -364,8 +406,17 @@ impl WindowsClipboardService {
                         }
 
                         let Some(prepared) = session
-                            .while_active(prepare_clipboard_write_async(&sub_shared, &record, false, false, true))
-                            .await else { continue };
+                            .while_active(prepare_clipboard_write_async(
+                                &sub_shared,
+                                &record,
+                                false,
+                                false,
+                                true,
+                            ))
+                            .await
+                        else {
+                            continue;
+                        };
                         match prepared {
                             Ok(prepared) => {
                                 if sub_shared.stop_flag.load(Ordering::Relaxed) {
@@ -390,19 +441,21 @@ impl WindowsClipboardService {
                                     );
                                     continue;
                                 }
-                                sub_shared
-                                    .write_queue
-                                    .lock()
-                                    .expect("write queue lock")
-                                    .push_back(QueuedWrite {
-                                        record,
-                                        plain_text_only: false,
-                                        prepared,
-                                        passive_remote: Some(PassiveRemoteGuard { baseline_seq, session }),
-                                        completion: None,
-                                    });
-                                unsafe {
-                                    PostMessageW(hwnd as HWND, WM_UNISYNC_WRITE, 0, 0);
+                                lock_unpoisoned(&sub_shared.write_queue).push_back(QueuedWrite {
+                                    record,
+                                    plain_text_only: false,
+                                    prepared,
+                                    passive_remote: Some(PassiveRemoteGuard {
+                                        baseline_seq,
+                                        session,
+                                    }),
+                                    completion: None,
+                                });
+                                let target_hwnd = sub_shared.hwnd.load(Ordering::Acquire);
+                                if target_hwnd != 0 {
+                                    unsafe {
+                                        PostMessageW(target_hwnd as HWND, WM_UNISYNC_WRITE, 0, 0);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -415,24 +468,27 @@ impl WindowsClipboardService {
             }
         });
 
-        info!("WindowsClipboardService started (event-driven WM_CLIPBOARDUPDATE)");
+        info!("WindowsClipboardService started (event-driven WM_CLIPBOARDUPDATE + WTS/power recovery)");
         Ok(Self {
             hwnd,
             shared,
             thread: Some(thread),
+            capture_task,
             remote_task,
         })
+    }
+
+    /// Updates the live privacy policy enforced BEFORE opening or reading clipboard payloads.
+    pub fn set_privacy_policy(&self, policy: PrivacyPolicyConfig) {
+        self.shared.engine.update_privacy_config(policy);
     }
 
     pub fn set_automatic_sync(&self, enabled: bool) {
         let state = &self.shared;
         state.automatic_sync.set_enabled(enabled, || {
             let seq = unsafe { GetClipboardSequenceNumber() };
-            let mut tracker = state
-                .revision_tracker
-                .lock()
-                .expect("revision tracker lock");
-            let mut remote_revision = state.remote_revision.lock().expect("remote revision lock");
+            let mut tracker = lock_unpoisoned(&state.revision_tracker);
+            let mut remote_revision = lock_unpoisoned(&state.remote_revision);
             if tracker.committed_seq() != Some(seq)
                 && unsafe { IsClipboardFormatAvailable(formats().origin) } == 0
             {
@@ -448,7 +504,7 @@ impl WindowsClipboardService {
     /// explicit UI Copy / Auto-paste should use [`Self::enqueue_write_and_wait`] or
     /// [`Self::write_record_and_wait`] to receive real fetch/decode/clipboard completion status.
     pub fn write_record(&self, record: PasteRecord, plain_text_only: bool) {
-        let _ = self.enqueue_write_inner(record, plain_text_only, false, None);
+        self.enqueue_write_inner(record, plain_text_only, false, None);
     }
 
     /// Enqueues an explicit clipboard write (e.g. desktop `paste_item` / `copy_value`), eagerly
@@ -479,20 +535,13 @@ impl WindowsClipboardService {
     /// Returns true if the given Win32 clipboard sequence number has already been handled or is
     /// currently in flight in the monitor.
     pub fn is_sequence_handled(&self, seq: u32) -> bool {
-        self.shared
-            .revision_tracker
-            .lock()
-            .expect("revision tracker lock")
-            .is_handled_or_in_flight(seq)
+        lock_unpoisoned(&self.shared.revision_tracker).is_handled_or_in_flight(seq)
     }
 
-    /// Marks `seq` as captured so the background listener skips redundant recapture.
+    /// Marks `seq` as captured so the background listener skips redundant recapture
+    /// without misclassifying a manual local capture as a self-write.
     pub fn mark_sequence_captured(&self, seq: u32) {
-        self.shared
-            .revision_tracker
-            .lock()
-            .expect("revision tracker lock")
-            .mark_self_write(seq);
+        lock_unpoisoned(&self.shared.revision_tracker).complete_revision(seq, seq);
     }
 
     pub fn staging_root(&self) -> &Path {
@@ -507,7 +556,6 @@ impl WindowsClipboardService {
         completion: Option<oneshot::Sender<Result<(), PlatformError>>>,
     ) {
         let shared = self.shared.clone();
-        let hwnd = self.hwnd;
         self.shared.runtime.spawn(async move {
             if shared.stop_flag.load(Ordering::Relaxed) {
                 if let Some(tx) = completion {
@@ -517,11 +565,18 @@ impl WindowsClipboardService {
                 }
                 return;
             }
-            match prepare_clipboard_write_async(&shared, &record, plain_text_only, eager_files, false)
-                .await
+            match prepare_clipboard_write_async(
+                &shared,
+                &record,
+                plain_text_only,
+                eager_files,
+                false,
+            )
+            .await
             {
                 Ok(prepared) => {
-                    if shared.stop_flag.load(Ordering::Relaxed) {
+                    let target_hwnd = shared.hwnd.load(Ordering::Acquire);
+                    if shared.stop_flag.load(Ordering::Relaxed) || target_hwnd == 0 {
                         if let Some(tx) = completion {
                             let _ = tx.send(Err(PlatformError::Other(
                                 "Windows clipboard service stopped".into(),
@@ -529,19 +584,15 @@ impl WindowsClipboardService {
                         }
                         return;
                     }
-                    shared
-                        .write_queue
-                        .lock()
-                        .expect("write queue lock")
-                        .push_back(QueuedWrite {
-                            record,
-                            plain_text_only,
-                            prepared,
-                            passive_remote: None,
-                            completion,
-                        });
+                    lock_unpoisoned(&shared.write_queue).push_back(QueuedWrite {
+                        record,
+                        plain_text_only,
+                        prepared,
+                        passive_remote: None,
+                        completion,
+                    });
                     unsafe {
-                        PostMessageW(hwnd as HWND, WM_UNISYNC_WRITE, 0, 0);
+                        PostMessageW(target_hwnd as HWND, WM_UNISYNC_WRITE, 0, 0);
                     }
                 }
                 Err(err) => {
@@ -554,30 +605,32 @@ impl WindowsClipboardService {
         });
     }
 
-    pub fn stop(mut self) {
+    fn shutdown_inner(&mut self) {
         self.remote_task.abort();
+        self.capture_task.abort();
         self.shared.stop_flag.store(true, Ordering::SeqCst);
-        self.shared.capture_wake.notify_one();
-        unsafe {
-            PostMessageW(self.hwnd as HWND, WM_UNISYNC_STOP, 0, 0);
-        }
+        self.shared.capture_wake.notify_waiters();
+        // Only post WM_UNISYNC_STOP if the HWND thread is still alive (prevents double-posting
+        // to a destroyed/recycled HWND when `stop(self)` is followed by `Drop`).
         if let Some(handle) = self.thread.take() {
+            if self.hwnd != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd as HWND, WM_UNISYNC_STOP, 0, 0);
+                }
+                self.hwnd = 0;
+            }
             let _ = handle.join();
         }
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown_inner();
     }
 }
 
 impl Drop for WindowsClipboardService {
     fn drop(&mut self) {
-        self.remote_task.abort();
-        self.shared.stop_flag.store(true, Ordering::SeqCst);
-        self.shared.capture_wake.notify_one();
-        unsafe {
-            PostMessageW(self.hwnd as HWND, WM_UNISYNC_STOP, 0, 0);
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        self.shutdown_inner();
     }
 }
 
@@ -617,7 +670,7 @@ fn run_hwnd_loop(
     }
 
     // Register per-HWND state before subclassing so callbacks never see an uninitialized slot
-    hwnd_registry().lock().expect("hwnd registry lock").insert(
+    lock_unpoisoned(hwnd_registry()).insert(
         hwnd as isize,
         HwndSlot {
             state: shared.clone(),
@@ -625,23 +678,17 @@ fn run_hwnd_loop(
         },
     );
 
-    // Subclass the hidden STATIC HWND so we receive WM_CLIPBOARDUPDATE and WM_RENDERFORMAT
-    let orig = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, clipboard_wndproc as *const () as isize) };
-    if let Some(slot) = hwnd_registry()
-        .lock()
-        .expect("hwnd registry lock")
-        .get_mut(&(hwnd as isize))
-    {
+    // Subclass the hidden STATIC HWND so we receive WM_CLIPBOARDUPDATE, WTS/Power, and WM_RENDERFORMAT
+    let orig =
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, clipboard_wndproc as *const () as isize) };
+    if let Some(slot) = lock_unpoisoned(hwnd_registry()).get_mut(&(hwnd as isize)) {
         slot.orig_wndproc = orig;
     }
 
     let added = unsafe { AddClipboardFormatListener(hwnd) };
     if added == 0 {
         let err = unsafe { GetLastError() };
-        hwnd_registry()
-            .lock()
-            .expect("hwnd registry lock")
-            .remove(&(hwnd as isize));
+        lock_unpoisoned(hwnd_registry()).remove(&(hwnd as isize));
         unsafe { DestroyWindow(hwnd) };
         let _ = ready_tx.send(Err(PlatformError::Win32 {
             api: "AddClipboardFormatListener",
@@ -650,6 +697,14 @@ fn run_hwnd_loop(
         return;
     }
 
+    // Best-effort session lock/unlock/RDP notifications + 2s sequence watchdog so missed
+    // WM_CLIPBOARDUPDATE events across sleep, UAC, or RDP never wedge clipboard sync.
+    let wts_registered = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 };
+    unsafe {
+        SetTimer(hwnd, WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None);
+    }
+
+    shared.hwnd.store(hwnd as isize, Ordering::Release);
     let _ = ready_tx.send(Ok(hwnd as isize));
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -664,22 +719,48 @@ fn run_hwnd_loop(
         }
     }
 
+    shared.hwnd.store(0, Ordering::Release);
     unsafe {
+        KillTimer(hwnd, WATCHDOG_TIMER_ID);
+        if wts_registered {
+            WTSUnRegisterSessionNotification(hwnd);
+        }
         RemoveClipboardFormatListener(hwnd);
         DestroyWindow(hwnd);
     }
-    hwnd_registry()
-        .lock()
-        .expect("hwnd registry lock")
-        .remove(&(hwnd as isize));
+    lock_unpoisoned(hwnd_registry()).remove(&(hwnd as isize));
     // Fail any queued completions cleanly on shutdown
-    let mut queue = shared.write_queue.lock().expect("write queue lock");
+    let mut queue = lock_unpoisoned(&shared.write_queue);
     while let Some(item) = queue.pop_front() {
         if let Some(tx) = item.completion {
             let _ = tx.send(Err(PlatformError::Other(
                 "Windows clipboard service stopped".into(),
             )));
         }
+    }
+}
+
+unsafe fn recover_clipboard_listener(hwnd: HWND, state: &Arc<SharedHookState>, reason: &str) {
+    let _ = RemoveClipboardFormatListener(hwnd);
+    let ok = AddClipboardFormatListener(hwnd);
+    debug!(reason, readded = (ok != 0), "refreshed Windows clipboard listener");
+    reconcile_clipboard_sequence(state);
+}
+
+fn reconcile_clipboard_sequence(state: &Arc<SharedHookState>) {
+    if state.stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(session) = state.automatic_sync.session() else {
+        return;
+    };
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    let needs_check = {
+        let tracker = lock_unpoisoned(&state.revision_tracker);
+        !tracker.has_pending_or_in_flight() && !tracker.is_settled(seq)
+    };
+    if needs_check {
+        session.commit(|| observe_clipboard_update(state));
     }
 }
 
@@ -696,6 +777,42 @@ unsafe extern "system" fn clipboard_wndproc(
             }
             return 0;
         }
+        WM_DESTROYCLIPBOARD => {
+            if let Some(state) = lookup_hwnd_state(hwnd) {
+                *lock_unpoisoned(&state.delayed_offer) = None;
+            }
+            return 0;
+        }
+        WM_WTSSESSION_CHANGE => {
+            if matches!(
+                wparam,
+                WTS_SESSION_UNLOCK
+                    | WTS_CONSOLE_CONNECT
+                    | WTS_REMOTE_CONNECT
+                    | WTS_REMOTE_DISCONNECT
+            ) {
+                if let Some(state) = lookup_hwnd_state(hwnd) {
+                    recover_clipboard_listener(hwnd, &state, "wts_session_change");
+                }
+            }
+            return 0;
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
+                if let Some(state) = lookup_hwnd_state(hwnd) {
+                    recover_clipboard_listener(hwnd, &state, "power_resume");
+                }
+            }
+            return 1;
+        }
+        WM_TIMER => {
+            if wparam == WATCHDOG_TIMER_ID {
+                if let Some(state) = lookup_hwnd_state(hwnd) {
+                    reconcile_clipboard_sequence(&state);
+                }
+            }
+            return 0;
+        }
         WM_UNISYNC_WRITE => {
             if let Some(state) = lookup_hwnd_state(hwnd) {
                 drain_write_queue(hwnd, &state);
@@ -705,15 +822,19 @@ unsafe extern "system" fn clipboard_wndproc(
         WM_RENDERFORMAT => {
             if wparam as u32 == CF_HDROP as u32 {
                 if let Some(state) = lookup_hwnd_state(hwnd) {
-                    fulfill_delayed_hdrop(&state);
+                    fulfill_delayed_hdrop(&state, false);
                 }
             }
             return 0;
         }
         WM_RENDERALLFORMATS => {
             if let Some(state) = lookup_hwnd_state(hwnd) {
-                if open_clipboard_with_retry(hwnd).is_ok() {
-                    fulfill_delayed_hdrop(&state);
+                // Never perform blocking remote downloads during Quit/DestroyWindow;
+                // only materialize locally cached blobs when not shutting down.
+                if !state.stop_flag.load(Ordering::Relaxed)
+                    && open_clipboard_with_retry_budget(hwnd, Duration::from_millis(250)).is_ok()
+                {
+                    fulfill_delayed_hdrop(&state, true);
                     CloseClipboard();
                 }
             }
@@ -730,7 +851,7 @@ unsafe extern "system" fn clipboard_wndproc(
     if orig != 0 {
         let proc_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             std::mem::transmute(orig);
-        proc_fn(hwnd, msg, wparam, lparam)
+        CallWindowProcW(Some(proc_fn), hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -768,30 +889,38 @@ fn handle_clipboard_update(state: &Arc<SharedHookState>) {
 
 fn observe_clipboard_update(state: &SharedHookState) {
     let seq_before = unsafe { GetClipboardSequenceNumber() };
+    let owner_hwnd = unsafe { GetClipboardOwner() };
     let fmts = formats();
 
-    // Fast pre-open origin marker check (avoids opening clipboard on our own writes!)
-    if unsafe { IsClipboardFormatAvailable(fmts.origin) } != 0 {
-        state
-            .revision_tracker
-            .lock()
-            .expect("revision tracker lock")
-            .mark_self_write(seq_before);
+    // Fast pre-open origin marker check (re-verify seq to prevent TOCTOU race with outbound writes)
+    if unsafe { IsClipboardFormatAvailable(fmts.origin) } != 0
+        && unsafe { GetClipboardSequenceNumber() } == seq_before
+    {
+        lock_unpoisoned(&state.revision_tracker).mark_self_write(seq_before);
         debug!("ignored clipboard update carrying UniSyncOrigin marker");
         return;
     }
 
-    let should_wake = state
-        .revision_tracker
-        .lock()
-        .expect("revision tracker lock")
-        .queue_update(seq_before);
+    // Never open/read clipboard payloads while capture is paused, but advance the revision
+    // watermark + note ignored local change so remote paste guards never wedge.
+    if !state.engine.privacy_config().capture_enabled {
+        lock_unpoisoned(&state.remote_revision).note_ignored_local_change(now_unix_ms());
+        lock_unpoisoned(&state.revision_tracker).complete_revision(seq_before, seq_before);
+        debug!("skipped Windows clipboard capture because capture is paused");
+        return;
+    }
+
+    // Resolve clipboard owner synchronously at WM_CLIPBOARDUPDATE time before Alt-Tab can shift focus.
+    let owner_name = resolve_owner_app_name(owner_hwnd);
+    *lock_unpoisoned(&state.observed_owner_app) = Some((seq_before, owner_name));
+
+    let should_wake = lock_unpoisoned(&state.revision_tracker).queue_update(seq_before);
     if should_wake {
         state.capture_wake.notify_one();
     }
 }
 
-async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
+async fn run_capture_worker(state: Arc<SharedHookState>) {
     let fmts = formats();
     loop {
         if state.stop_flag.load(Ordering::Relaxed) {
@@ -801,13 +930,8 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
             state.capture_wake.notified().await;
             continue;
         };
-        let next_seq = session.commit(|| {
-            state
-                .revision_tracker
-                .lock()
-                .expect("revision tracker lock")
-                .take_pending()
-        });
+        let next_seq =
+            session.commit(|| lock_unpoisoned(&state.revision_tracker).take_pending());
         let Some(Some(mut target_seq)) = next_seq else {
             state.capture_wake.notified().await;
             continue;
@@ -815,7 +939,7 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
 
         let mut attempt = 0u32;
         let mut delay = DEFAULT_INITIAL_COALESCE;
-        let mut source_app_name = resolve_source_app_name();
+        let mut source_app_name = take_observed_owner(&state, target_seq);
 
         loop {
             if session
@@ -832,17 +956,13 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
             let current_seq = unsafe { GetClipboardSequenceNumber() };
             if current_seq != target_seq {
                 let Some(next) = session.commit(|| {
-                    state
-                        .revision_tracker
-                        .lock()
-                        .expect("revision tracker lock")
-                        .finish_attempt(
-                            target_seq,
-                            attempt,
-                            AttemptOutcome::Superseded {
-                                observed_seq: current_seq,
-                            },
-                        )
+                    lock_unpoisoned(&state.revision_tracker).finish_attempt(
+                        target_seq,
+                        attempt,
+                        AttemptOutcome::Superseded {
+                            observed_seq: current_seq,
+                        },
+                    )
                 }) else {
                     break;
                 };
@@ -851,29 +971,41 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                         target_seq = seq;
                         attempt = 0;
                         delay = d;
-                        source_app_name = resolve_source_app_name();
+                        source_app_name = take_observed_owner(&state, seq);
                         continue;
                     }
                     _ => break,
                 }
             }
 
-            if unsafe { IsClipboardFormatAvailable(fmts.origin) } != 0 {
+            // Re-verify sequence number after IsClipboardFormatAvailable to eliminate TOCTOU race.
+            if unsafe { IsClipboardFormatAvailable(fmts.origin) } != 0
+                && unsafe { GetClipboardSequenceNumber() } == target_seq
+            {
                 session.commit(|| {
-                    state
-                        .revision_tracker
-                        .lock()
-                        .expect("revision tracker lock")
-                        .mark_self_write(target_seq)
+                    lock_unpoisoned(&state.revision_tracker).mark_self_write(target_seq)
                 });
                 debug!("ignored coalesced clipboard update carrying UniSyncOrigin marker");
+                break;
+            }
+
+            let policy = state.engine.privacy_config();
+            if !policy.capture_enabled {
+                session.commit(|| {
+                    if unsafe { IsClipboardFormatAvailable(fmts.origin) } == 0 {
+                        lock_unpoisoned(&state.remote_revision)
+                            .note_ignored_local_change(now_unix_ms());
+                    }
+                    lock_unpoisoned(&state.revision_tracker)
+                        .complete_revision(target_seq, target_seq);
+                });
                 break;
             }
 
             let app_clone = source_app_name.clone();
             let read_session = session.clone();
             let read = tokio::task::spawn_blocking(move || {
-                read_clipboard_snapshot(hwnd_raw as HWND, target_seq, app_clone, &read_session)
+                read_clipboard_snapshot(target_seq, app_clone, &policy, &read_session)
             });
             let Some(read_result) = session.while_active(read).await else {
                 break;
@@ -888,19 +1020,18 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                         break;
                     }
                     if let Some(captured) =
-                        dispatch_captured_snapshot(&state.engine, snapshot).await
+                        dispatch_captured_snapshot(&state.engine, *snapshot).await
                     {
-                        state
-                            .remote_revision
-                            .lock()
-                            .expect("remote revision lock")
+                        lock_unpoisoned(&state.remote_revision)
                             .note_local_capture(captured.updated_hlc);
+                    } else if unsafe { IsClipboardFormatAvailable(fmts.origin) } == 0 {
+                        // Engine ignored/rejected this local change (e.g. excluded app or limit);
+                        // note it so older remote pastes cannot clobber it.
+                        lock_unpoisoned(&state.remote_revision)
+                            .note_ignored_local_change(now_unix_ms());
                     }
                     session.commit(|| {
-                        state
-                            .revision_tracker
-                            .lock()
-                            .expect("revision tracker lock")
+                        lock_unpoisoned(&state.revision_tracker)
                             .complete_revision(target_seq, final_seq)
                     });
                     break;
@@ -908,31 +1039,21 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                 Ok(SnapshotReadResult::IgnoredOrEmpty { final_seq }) => {
                     session.commit(|| {
                         if unsafe { IsClipboardFormatAvailable(fmts.origin) } == 0 {
-                            state
-                                .remote_revision
-                                .lock()
-                                .expect("remote revision lock")
+                            lock_unpoisoned(&state.remote_revision)
                                 .note_ignored_local_change(now_unix_ms());
                         }
-                        state
-                            .revision_tracker
-                            .lock()
-                            .expect("revision tracker lock")
+                        lock_unpoisoned(&state.revision_tracker)
                             .complete_revision(target_seq, final_seq);
                     });
                     break;
                 }
                 Ok(SnapshotReadResult::TransientContention) | Err(_) => {
                     let Some(next) = session.commit(|| {
-                        state
-                            .revision_tracker
-                            .lock()
-                            .expect("revision tracker lock")
-                            .finish_attempt(
-                                target_seq,
-                                attempt,
-                                AttemptOutcome::TransientContention,
-                            )
+                        lock_unpoisoned(&state.revision_tracker).finish_attempt(
+                            target_seq,
+                            attempt,
+                            AttemptOutcome::TransientContention,
+                        )
                     }) else {
                         break;
                     };
@@ -953,6 +1074,10 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                             delay = d;
                         }
                         NextRetryStep::Exhausted => {
+                            if unsafe { IsClipboardFormatAvailable(fmts.origin) } == 0 {
+                                lock_unpoisoned(&state.remote_revision)
+                                    .note_ignored_local_change(now_unix_ms());
+                            }
                             warn!(
                                 seq = target_seq,
                                 attempts = attempt + 1,
@@ -965,15 +1090,11 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                 }
                 Ok(SnapshotReadResult::TornRead { observed_seq }) => {
                     let Some(next) = session.commit(|| {
-                        state
-                            .revision_tracker
-                            .lock()
-                            .expect("revision tracker lock")
-                            .finish_attempt(
-                                target_seq,
-                                attempt,
-                                AttemptOutcome::Superseded { observed_seq },
-                            )
+                        lock_unpoisoned(&state.revision_tracker).finish_attempt(
+                            target_seq,
+                            attempt,
+                            AttemptOutcome::Superseded { observed_seq },
+                        )
                     }) else {
                         break;
                     };
@@ -982,7 +1103,7 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
                             target_seq = seq;
                             attempt = 0;
                             delay = d;
-                            source_app_name = resolve_source_app_name();
+                            source_app_name = take_observed_owner(&state, seq);
                         }
                         _ => break,
                     }
@@ -990,6 +1111,16 @@ async fn run_capture_worker(hwnd_raw: isize, state: Arc<SharedHookState>) {
             }
         }
     }
+}
+
+fn take_observed_owner(state: &SharedHookState, seq: u32) -> Option<String> {
+    let cached = lock_unpoisoned(&state.observed_owner_app).clone();
+    if let Some((observed_seq, name)) = cached {
+        if observed_seq == seq {
+            return name;
+        }
+    }
+    resolve_owner_app_name(unsafe { GetClipboardOwner() })
 }
 
 async fn dispatch_captured_snapshot(
@@ -1005,14 +1136,16 @@ async fn dispatch_captured_snapshot(
     );
 
     match selection {
-        CaptureSelection::Files => engine
-            .capture_local_files(snap.files, &snap.probe)
-            .await
-            .ok()
-            .flatten(),
+        CaptureSelection::Files => match engine.capture_local_files(snap.files, &snap.probe).await {
+            Ok(rec) => rec,
+            Err(err) => {
+                warn!("Windows file clipboard capture failed: {err}");
+                None
+            }
+        },
         CaptureSelection::Image => {
             if let Some(img) = snap.image {
-                engine
+                match engine
                     .capture_local_image(
                         img.bytes,
                         img.mime_type,
@@ -1022,19 +1155,29 @@ async fn dispatch_captured_snapshot(
                         &snap.probe,
                     )
                     .await
-                    .ok()
-                    .flatten()
+                {
+                    Ok(rec) => rec,
+                    Err(err) => {
+                        warn!("Windows image clipboard capture failed: {err}");
+                        None
+                    }
+                }
             } else {
                 None
             }
         }
         CaptureSelection::RichText => {
             let text = snap.text.unwrap_or_default();
-            engine
+            match engine
                 .capture_local_text(text, snap.html, snap.rtf, &snap.probe)
                 .await
-                .ok()
-                .flatten()
+            {
+                Ok(rec) => rec,
+                Err(err) => {
+                    warn!("Windows text clipboard capture failed: {err}");
+                    None
+                }
+            }
         }
         CaptureSelection::Empty => None,
     }
@@ -1042,7 +1185,7 @@ async fn dispatch_captured_snapshot(
 
 enum SnapshotReadResult {
     Captured {
-        snapshot: CapturedSnapshot,
+        snapshot: Box<CapturedSnapshot>,
         final_seq: u32,
     },
     IgnoredOrEmpty {
@@ -1088,18 +1231,31 @@ pub fn normalize_hdrop_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+enum RawReadOutcome {
+    NotAvailable,
+    NullHandle,
+    TooLarge,
+    Empty,
+    Bytes(Vec<u8>),
+}
+
 fn read_clipboard_snapshot(
-    hwnd: HWND,
     expected_seq: u32,
-    source_app_name: Option<String>,
+    cached_owner_name: Option<String>,
+    policy: &PrivacyPolicyConfig,
     session: &ClipboardSyncSession,
 ) -> SnapshotReadResult {
     if !session.is_active() {
         return SnapshotReadResult::TransientContention;
     }
-    // Keep inner OpenClipboard budget short so the blocking pool thread isn't pinned;
-    // outer same-revision retry handles longer contention cleanly.
-    if open_clipboard_with_retry_budget(hwnd, Duration::from_millis(120)).is_err() {
+    if !policy.capture_enabled {
+        return SnapshotReadResult::IgnoredOrEmpty {
+            final_seq: unsafe { GetClipboardSequenceNumber() },
+        };
+    }
+    // Pass NULL to OpenClipboard for read-only snapshots on blocking pool threads so we never
+    // associate the listener's HWND across threads or touch a destroyed HWND during shutdown.
+    if open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(120)).is_err() {
         return SnapshotReadResult::TransientContention;
     }
     let _guard = ClipboardCloseGuard;
@@ -1107,11 +1263,11 @@ fn read_clipboard_snapshot(
         return SnapshotReadResult::TransientContention;
     }
     let owner_before = unsafe { GetClipboardOwner() };
+    let source_app_name = resolve_owner_app_name(owner_before).or(cached_owner_name);
 
     let fmts = formats();
     let mut advertised = Vec::new();
     let mut win_can_include = None;
-    let mut had_capturable_format = false;
     let mut has_hdrop_format = false;
 
     let mut fmt = 0u32;
@@ -1122,21 +1278,6 @@ fn read_clipboard_snapshot(
         }
         if fmt == CF_HDROP as u32 {
             has_hdrop_format = true;
-            had_capturable_format = true;
-        } else if fmt == CF_UNICODETEXT as u32
-            || fmt == CF_DIB as u32
-            || fmt == CF_DIBV5 as u32
-            || fmt == CF_TIFF as u32
-            || fmt == fmts.png
-            || fmt == fmts.html
-            || fmt == fmts.rtf
-            || fmt == fmts.jfif
-            || fmt == fmts.jpeg
-            || fmt == fmts.image_jpeg
-            || fmt == fmts.tiff_named
-            || fmt == fmts.image_tiff
-        {
-            had_capturable_format = true;
         }
 
         if fmt == fmts.origin {
@@ -1161,13 +1302,23 @@ fn read_clipboard_snapshot(
         source_app_name,
     };
 
-    // Fast bail-out if privacy/origin marker already excludes this item
-    if probe.advertised_formats.iter().any(|f| {
-        f == ORIGIN_MARKER_WINDOWS
-            || f == "ExcludeClipboardContentFromMonitorProcessing"
-            || f == "Clipboard Viewer Ignore"
-    }) || probe.win_can_include_in_history == Some(0)
-    {
+    // Fail closed if the user configured excluded apps and we cannot read owner attribution
+    // (e.g. elevated UAC password manager where OpenProcess fails with ERROR_ACCESS_DENIED).
+    let has_app_exclusions =
+        !policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty();
+    if has_app_exclusions && probe.source_app_name.is_none() && probe.source_app_id.is_none() {
+        debug!("skipped Windows clipboard capture because owner attribution is unavailable with excluded apps configured");
+        return SnapshotReadResult::IgnoredOrEmpty {
+            final_seq: unsafe { GetClipboardSequenceNumber() },
+        };
+    }
+
+    // Evaluate FULL privacy policy (origin, password managers, excluded apps, pause)
+    // strictly BEFORE calling GetClipboardData on any payload format!
+    if matches!(
+        evaluate_capture_policy(&probe, policy),
+        CaptureDecision::Ignore { .. }
+    ) {
         return SnapshotReadResult::IgnoredOrEmpty {
             final_seq: unsafe { GetClipboardSequenceNumber() },
         };
@@ -1176,7 +1327,7 @@ fn read_clipboard_snapshot(
     // 1. Files (CF_HDROP): when CF_HDROP is advertised, read ONLY CF_HDROP so we never
     //    trigger extra OLE delayed renders on companion formats or fall back to filenames/icons.
     if has_hdrop_format {
-        let raw_files = read_hdrop_files();
+        let (raw_files, saw_null) = read_hdrop_files_with_status();
         let seq_after = unsafe { GetClipboardSequenceNumber() };
         let owner_after = unsafe { GetClipboardOwner() };
         if seq_after != expected_seq && owner_after != owner_before {
@@ -1186,7 +1337,13 @@ fn read_clipboard_snapshot(
             };
         }
         if raw_files.is_empty() {
-            return SnapshotReadResult::TransientContention;
+            return if saw_null {
+                SnapshotReadResult::TransientContention
+            } else {
+                SnapshotReadResult::IgnoredOrEmpty {
+                    final_seq: seq_after,
+                }
+            };
         }
         let files = normalize_hdrop_paths(raw_files);
         if files.is_empty() {
@@ -1195,25 +1352,54 @@ fn read_clipboard_snapshot(
             };
         }
         return SnapshotReadResult::Captured {
-            snapshot: CapturedSnapshot {
+            snapshot: Box::new(CapturedSnapshot {
                 probe,
                 text: None,
                 html: None,
                 rtf: None,
                 image: None,
                 files,
-            },
+            }),
             final_seq: seq_after,
         };
     }
 
-    // 2. MIME-correct image capture (PNG -> JPEG -> TIFF -> CF_DIBV5 -> CF_DIB)
-    let image = read_best_image(fmts);
+    // 2. Read Text/HTML/RTF FIRST so rich text copies from Office/Word/Excel/PowerPoint
+    //    never force synchronous delayed rendering of companion bitmaps we would discard.
+    let mut saw_null_handle = false;
+    let text = match read_raw_format_outcome(CF_UNICODETEXT as u32) {
+        RawReadOutcome::Bytes(raw) => decode_unicode_text_bytes(&raw),
+        RawReadOutcome::NullHandle => {
+            saw_null_handle = true;
+            None
+        }
+        RawReadOutcome::NotAvailable | RawReadOutcome::Empty | RawReadOutcome::TooLarge => None,
+    };
+    let html = match read_raw_format_outcome(fmts.html) {
+        RawReadOutcome::Bytes(raw) => parse_cf_html(&raw),
+        RawReadOutcome::NullHandle => {
+            saw_null_handle = true;
+            None
+        }
+        RawReadOutcome::NotAvailable | RawReadOutcome::Empty | RawReadOutcome::TooLarge => None,
+    };
+    let rtf = match read_raw_format_outcome(fmts.rtf) {
+        RawReadOutcome::Bytes(raw) => trim_rtf_nul_padding(raw),
+        RawReadOutcome::NullHandle => {
+            saw_null_handle = true;
+            None
+        }
+        RawReadOutcome::NotAvailable | RawReadOutcome::Empty | RawReadOutcome::TooLarge => None,
+    };
 
-    // 3. Multi-representation text (CF_UNICODETEXT + HTML Format + Rich Text Format)
-    let text = read_unicode_text();
-    let html = read_raw_format(fmts.html).and_then(|b| parse_cf_html(&b));
-    let rtf = read_raw_format(fmts.rtf).and_then(trim_rtf_nul_padding);
+    // 3. Only read Image formats if rich text didn't already preempt image capture.
+    let image = if text_preempts_image(text.as_deref(), html.as_deref(), rtf.is_some()) {
+        None
+    } else {
+        let (img, img_null) = read_best_image(fmts);
+        saw_null_handle |= img_null;
+        img
+    };
 
     // Torn-read guard: verify clipboard sequence did not change mid-read under a different owner
     let seq_after = unsafe { GetClipboardSequenceNumber() };
@@ -1226,7 +1412,9 @@ fn read_clipboard_snapshot(
     }
 
     if image.is_none() && text.is_none() && html.is_none() && rtf.is_none() {
-        return if had_capturable_format {
+        // Only treat as transient contention when an advertised format genuinely returned a NULL
+        // handle (delayed render busy/failed); empty strings or unparseable payloads settle immediately.
+        return if saw_null_handle {
             SnapshotReadResult::TransientContention
         } else {
             SnapshotReadResult::IgnoredOrEmpty {
@@ -1236,19 +1424,20 @@ fn read_clipboard_snapshot(
     }
 
     SnapshotReadResult::Captured {
-        snapshot: CapturedSnapshot {
+        snapshot: Box::new(CapturedSnapshot {
             probe,
             text,
             html,
             rtf,
             image,
             files: Vec::new(),
-        },
+        }),
         final_seq: seq_after,
     }
 }
 
-fn read_best_image(fmts: &RegisteredFormats) -> Option<CapturedImagePayload> {
+fn read_best_image(fmts: &RegisteredFormats) -> (Option<CapturedImagePayload>, bool) {
+    let mut saw_null = false;
     let direct_candidates = [
         fmts.png,
         fmts.jfif,
@@ -1262,22 +1451,28 @@ fn read_best_image(fmts: &RegisteredFormats) -> Option<CapturedImagePayload> {
         if fmt == 0 {
             continue;
         }
-        if let Some(raw) = read_raw_format(fmt) {
-            if let Some(img) = decode_and_normalize_captured_image(&raw) {
-                return Some(img);
+        match read_raw_format_outcome(fmt) {
+            RawReadOutcome::Bytes(raw) => {
+                if let Some(img) = decode_and_normalize_captured_image(&raw) {
+                    return (Some(img), false);
+                }
             }
+            RawReadOutcome::NullHandle => saw_null = true,
+            _ => {}
         }
     }
     for dib_fmt in [CF_DIBV5 as u32, CF_DIB as u32] {
-        if let Some(dib) = read_raw_format(dib_fmt) {
-            if let Some(bmp) = parse_dib_to_bmp(&dib) {
-                if let Some(img) = decode_and_normalize_captured_image(&bmp) {
-                    return Some(img);
+        match read_raw_format_outcome(dib_fmt) {
+            RawReadOutcome::Bytes(dib) => {
+                if let Some(img) = decode_and_normalize_captured_dib(&dib) {
+                    return (Some(img), false);
                 }
             }
+            RawReadOutcome::NullHandle => saw_null = true,
+            _ => {}
         }
     }
-    None
+    (None, saw_null)
 }
 
 struct ClipboardCloseGuard;
@@ -1298,27 +1493,43 @@ fn get_format_name(fmt: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-fn read_raw_format(fmt: u32) -> Option<Vec<u8>> {
+fn read_raw_format_outcome(fmt: u32) -> RawReadOutcome {
     if unsafe { IsClipboardFormatAvailable(fmt) } == 0 {
-        return None;
+        return RawReadOutcome::NotAvailable;
     }
     let handle = unsafe { GetClipboardData(fmt) };
     if handle.is_null() {
-        return None;
+        return RawReadOutcome::NullHandle;
     }
     let size = unsafe { GlobalSize(handle) };
     if size == 0 {
-        return None;
+        return RawReadOutcome::Empty;
+    }
+    if size > MAX_CLIPBOARD_READ_BYTES {
+        warn!(
+            fmt,
+            size_bytes = size,
+            limit = MAX_CLIPBOARD_READ_BYTES,
+            "skipped oversized Windows clipboard format to prevent OOM"
+        );
+        return RawReadOutcome::TooLarge;
     }
     let ptr = unsafe { GlobalLock(handle) };
     if ptr.is_null() {
-        return None;
+        return RawReadOutcome::NullHandle;
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
     unsafe {
         GlobalUnlock(handle);
     }
-    Some(bytes)
+    RawReadOutcome::Bytes(bytes)
+}
+
+fn read_raw_format(fmt: u32) -> Option<Vec<u8>> {
+    match read_raw_format_outcome(fmt) {
+        RawReadOutcome::Bytes(b) => Some(b),
+        _ => None,
+    }
 }
 
 fn read_dword_format(fmt: u32) -> Option<u32> {
@@ -1329,14 +1540,15 @@ fn read_dword_format(fmt: u32) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_unicode_text() -> Option<String> {
-    let raw = read_raw_format(CF_UNICODETEXT as u32)?;
+fn decode_unicode_text_bytes(raw: &[u8]) -> Option<String> {
     if raw.len() < 2 {
         return None;
     }
     let u16s: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .take_while(|&ch| ch != 0)
         .collect();
     if u16s.is_empty() {
@@ -1345,13 +1557,19 @@ fn read_unicode_text() -> Option<String> {
     Some(String::from_utf16_lossy(&u16s))
 }
 
-fn read_hdrop_files() -> Vec<PathBuf> {
+#[cfg(test)]
+fn read_unicode_text() -> Option<String> {
+    let raw = read_raw_format(CF_UNICODETEXT as u32)?;
+    decode_unicode_text_bytes(&raw)
+}
+
+fn read_hdrop_files_with_status() -> (Vec<PathBuf>, bool) {
     if unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let handle = unsafe { GetClipboardData(CF_HDROP as u32) };
     if handle.is_null() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
     let hdrop = handle as HDROP;
     let count = unsafe { DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0) };
@@ -1368,20 +1586,15 @@ fn read_hdrop_files() -> Vec<PathBuf> {
             paths.push(PathBuf::from(os));
         }
     }
-    paths
+    (paths, false)
 }
 
-// `read_dib_as_bmp` replaced by `crate::media::parse_dib_to_bmp` (handles BI_BITFIELDS & V4/V5).
+#[cfg(test)]
+fn read_hdrop_files() -> Vec<PathBuf> {
+    read_hdrop_files_with_status().0
+}
 
-fn resolve_source_app_name() -> Option<String> {
-    let owner = unsafe {
-        let o = GetClipboardOwner();
-        if !o.is_null() {
-            o
-        } else {
-            GetForegroundWindow()
-        }
-    };
+fn resolve_owner_app_name(owner: HWND) -> Option<String> {
     if owner.is_null() {
         return None;
     }
@@ -1416,7 +1629,7 @@ fn resolve_source_app_name() -> Option<String> {
 // -----------------------------------------------------------------------------
 
 fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
-    while let Some(req) = state.write_queue.lock().expect("queue lock").pop_front() {
+    while let Some(req) = lock_unpoisoned(&state.write_queue).pop_front() {
         let QueuedWrite {
             record,
             plain_text_only,
@@ -1442,7 +1655,7 @@ fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
 }
 
 enum PreparedClipboardWrite {
-    DelayedFile(DelayedFileOffer),
+    DelayedFile(Box<DelayedFileOffer>),
     EagerFiles(Vec<PathBuf>),
     Image(PreparedWindowsImageWrite),
     Text(PreparedTextWrite),
@@ -1488,11 +1701,13 @@ async fn prepare_clipboard_write_async(
             }
             return Ok(PreparedClipboardWrite::EagerFiles(paths));
         }
-        return Ok(PreparedClipboardWrite::DelayedFile(DelayedFileOffer {
-            record: rec.clone(),
-            staging_dir,
-            is_passive_remote,
-        }));
+        return Ok(PreparedClipboardWrite::DelayedFile(Box::new(
+            DelayedFileOffer {
+                record: rec.clone(),
+                staging_dir,
+                is_passive_remote,
+            },
+        )));
     }
 
     // Image record: fetch bytes and decode/transcode to MIME-correct formats BEFORE touching clipboard.
@@ -1537,8 +1752,43 @@ async fn prepare_clipboard_write_async(
         return Ok(PreparedClipboardWrite::Image(prepared));
     }
 
-    // Plain text / HTML / RTF multi-representation write
-    let text_write = prepare_text_write(rec, plain_text_only).map_err(PlatformError::Other)?;
+    // Plain text / HTML / RTF multi-representation write (hydrating any >64 KiB spilled blobs,
+    // including plain text that also carries an 8 KiB inline preview alongside `blob_ref`).
+    let needs_hydration = rec.representations.iter().any(|rep| {
+        matches!(
+            rep.rep_type,
+            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+        ) && rep.blob_ref.is_some()
+            && !(plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf))
+    });
+    let text_write = if needs_hydration {
+        let mut hydrated = rec.clone();
+        for rep in &mut hydrated.representations {
+            if matches!(
+                rep.rep_type,
+                PasteType::Text
+                    | PasteType::Url
+                    | PasteType::Color
+                    | PasteType::Html
+                    | PasteType::Rtf
+            ) && rep.blob_ref.is_some()
+            {
+                if plain_text_only
+                    && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf)
+                {
+                    continue;
+                }
+                let bytes = state
+                    .engine
+                    .load_representation_bytes(rec.id, rep, Some(rec.origin_device_id))
+                    .await?;
+                rep.inline_data = Some(bytes);
+            }
+        }
+        prepare_text_write(&hydrated, plain_text_only).map_err(PlatformError::Other)?
+    } else {
+        prepare_text_write(rec, plain_text_only).map_err(PlatformError::Other)?
+    };
     Ok(PreparedClipboardWrite::Text(text_write))
 }
 
@@ -1610,8 +1860,11 @@ fn write_to_open_clipboard(
     prepared: PreparedClipboardWrite,
     is_passive_remote: bool,
 ) -> Result<(), PlatformError> {
-    unsafe {
-        EmptyClipboard();
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(PlatformError::Win32 {
+            api: "EmptyClipboard",
+            code: unsafe { GetLastError() },
+        });
     }
 
     let fmts = formats();
@@ -1620,19 +1873,29 @@ fn write_to_open_clipboard(
 
     match prepared {
         PreparedClipboardWrite::DelayedFile(offer) => {
-            *state.delayed_offer.lock().expect("delayed offer lock") = Some(offer);
+            *lock_unpoisoned(&state.delayed_offer) = Some(*offer);
             // Passing NULL activates Win32 delayed rendering -> Windows sends WM_RENDERFORMAT on paste!
             unsafe {
-                SetClipboardData(CF_HDROP as u32, ptr::null_mut());
+                SetLastError(0);
+                let _ = SetClipboardData(CF_HDROP as u32, ptr::null_mut());
+                let err = GetLastError();
+                if err != 0 {
+                    *lock_unpoisoned(&state.delayed_offer) = None;
+                    return Err(PlatformError::Win32 {
+                        api: "SetClipboardData(CF_HDROP, NULL)",
+                        code: err,
+                    });
+                }
             }
         }
         PreparedClipboardWrite::EagerFiles(paths) => {
-            *state.delayed_offer.lock().expect("delayed offer lock") = None;
+            *lock_unpoisoned(&state.delayed_offer) = None;
             set_hdrop_paths(&paths)?;
         }
         PreparedClipboardWrite::Image(img) => {
-            *state.delayed_offer.lock().expect("delayed offer lock") = None;
+            *lock_unpoisoned(&state.delayed_offer) = None;
             set_global_bytes(fmts.png, &img.png_bytes)?;
+            set_global_bytes(CF_DIBV5 as u32, &img.dibv5_bytes)?;
             set_global_bytes(CF_DIB as u32, &img.dib_bytes)?;
             if let Some(jpeg) = &img.jpeg_bytes {
                 if fmts.jfif != 0 {
@@ -1647,34 +1910,50 @@ fn write_to_open_clipboard(
             }
         }
         PreparedClipboardWrite::Text(txt) => {
-            *state.delayed_offer.lock().expect("delayed offer lock") = None;
+            *lock_unpoisoned(&state.delayed_offer) = None;
+            let mut wrote_any = false;
+            let mut first_err: Option<PlatformError> = None;
+
             if let Some(plain) = &txt.plain {
                 let wide: Vec<u16> = plain.encode_utf16().chain(std::iter::once(0)).collect();
                 let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
                 set_global_bytes(CF_UNICODETEXT as u32, &bytes)?;
+                wrote_any = true;
             }
             if let Some(html) = &txt.html {
                 let cf = build_cf_html(html);
-                let _ = set_global_bytes(fmts.html, &cf);
+                match set_global_bytes(fmts.html, &cf) {
+                    Ok(()) => wrote_any = true,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
             }
             if let Some(rtf) = &txt.rtf {
                 let encoded = encode_win32_rtf(rtf);
-                let _ = set_global_bytes(fmts.rtf, &encoded);
+                match set_global_bytes(fmts.rtf, &encoded) {
+                    Ok(()) => wrote_any = true,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !wrote_any {
+                return Err(first_err.unwrap_or_else(|| {
+                    PlatformError::Other("no clipboard text format was written".into())
+                }));
             }
         }
     }
 
-    state
-        .revision_tracker
-        .lock()
-        .expect("revision tracker lock")
+    lock_unpoisoned(&state.revision_tracker)
         .mark_self_write(unsafe { GetClipboardSequenceNumber() });
     if is_passive_remote {
-        state
-            .remote_revision
-            .lock()
-            .expect("remote revision lock")
-            .note_remote_applied(record.created_hlc);
+        lock_unpoisoned(&state.remote_revision).note_remote_applied(record.created_hlc);
     }
     state
         .engine
@@ -1683,10 +1962,13 @@ fn write_to_open_clipboard(
 }
 
 /// Triggered lazily by Windows (`WM_RENDERFORMAT` for `CF_HDROP`) ONLY when the user presses Ctrl+V!
-/// Streams the file directly to disk in constant RAM via `pull_remote_blob_to_path` so arbitrarily
-/// large files never exhaust memory.
-fn fulfill_delayed_hdrop(state: &SharedHookState) {
-    let offer = state.delayed_offer.lock().expect("delayed offer lock").clone();
+/// Streams the file directly to disk in constant RAM via `stage_file_bundle`, bounded by a strict
+/// timeout so slow/offline peers can never freeze Explorer or lock the OS clipboard indefinitely.
+fn fulfill_delayed_hdrop(state: &SharedHookState, cached_only: bool) {
+    if state.stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
+    let offer = lock_unpoisoned(&state.delayed_offer).clone();
     let Some(offer) = offer else {
         return;
     };
@@ -1701,25 +1983,76 @@ fn fulfill_delayed_hdrop(state: &SharedHookState) {
         return;
     }
 
-    let paths = match state.runtime.block_on(
-        state
-            .engine
-            .stage_file_bundle(&offer.record, &offer.staging_dir),
-    ) {
-        Ok(paths) => paths,
-        Err(e) => {
+    if cached_only {
+        let all_cached = offer
+            .record
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::File)
+            .and_then(|r| r.blob_ref.as_ref())
+            .is_some_and(|bref| state.engine.bundle_available(bref));
+        if !all_cached {
+            debug!(
+                item_id = %offer.record.id,
+                "skipped WM_RENDERALLFORMATS pull for uncached remote file"
+            );
+            return;
+        }
+    }
+
+    let paths = match state.runtime.block_on(async {
+        let cancel = async {
+            loop {
+                let notified = state.capture_wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if state.stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            _ = cancel => None,
+            res = tokio::time::timeout(
+                DELAYED_RENDER_TIMEOUT,
+                state
+                    .engine
+                    .stage_file_bundle(&offer.record, &offer.staging_dir),
+            ) => Some(res),
+        }
+    }) {
+        None => return,
+        Some(Ok(Ok(paths))) if !paths.is_empty() => paths,
+        Some(Ok(Ok(_))) => {
+            warn!(
+                "delayed CF_HDROP produced no staged paths for {}",
+                offer.record.id
+            );
+            return;
+        }
+        Some(Ok(Err(e))) => {
             warn!("delayed CF_HDROP pull failed for {}: {e}", offer.record.id);
             return;
         }
+        Some(Err(_)) => {
+            warn!(
+                item_id = %offer.record.id,
+                timeout_secs = DELAYED_RENDER_TIMEOUT.as_secs(),
+                "delayed CF_HDROP pull timed out; releasing clipboard to prevent Explorer hang"
+            );
+            return;
+        }
     };
+    if state.stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
     if let Err(e) = set_hdrop_paths(&paths) {
         warn!("failed setting CF_HDROP global memory: {e}");
         return;
     }
-    state
-        .revision_tracker
-        .lock()
-        .expect("revision tracker lock")
+    *lock_unpoisoned(&state.delayed_offer) = None;
+    lock_unpoisoned(&state.revision_tracker)
         .mark_self_write(unsafe { GetClipboardSequenceNumber() });
     state
         .engine
@@ -1737,17 +2070,21 @@ fn set_global_bytes(fmt: u32, data: &[u8]) -> Result<(), PlatformError> {
         }
         let dst = GlobalLock(hmem);
         if dst.is_null() {
+            let err = GetLastError();
+            GlobalFree(hmem);
             return Err(PlatformError::Win32 {
                 api: "GlobalLock",
-                code: GetLastError(),
+                code: err,
             });
         }
         ptr::copy_nonoverlapping(data.as_ptr(), dst as *mut u8, data.len());
         GlobalUnlock(hmem);
         if SetClipboardData(fmt, hmem).is_null() {
+            let err = GetLastError();
+            GlobalFree(hmem);
             return Err(PlatformError::Win32 {
                 api: "SetClipboardData",
-                code: GetLastError(),
+                code: err,
             });
         }
     }
@@ -1755,6 +2092,11 @@ fn set_global_bytes(fmt: u32, data: &[u8]) -> Result<(), PlatformError> {
 }
 
 fn set_hdrop_paths(paths: &[PathBuf]) -> Result<(), PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::Other(
+            "CF_HDROP path list must not be empty".into(),
+        ));
+    }
     let mut wide_list: Vec<u16> = Vec::new();
     for p in paths {
         wide_list.extend(p.as_os_str().encode_wide());
@@ -1789,6 +2131,7 @@ fn set_hdrop_paths(paths: &[PathBuf]) -> Result<(), PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::parse_dib_to_bmp;
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
     use std::io::Cursor;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1800,6 +2143,7 @@ mod tests {
     fn make_test_state(engine: Arc<UniSyncEngine>, staging_root: PathBuf) -> SharedHookState {
         SharedHookState {
             automatic_sync: AutomaticClipboardSync::new(engine.clone(), true),
+            hwnd: AtomicIsize::new(0),
             engine,
             runtime: Handle::current(),
             write_queue: Mutex::new(VecDeque::new()),
@@ -1809,6 +2153,7 @@ mod tests {
                 DEFAULT_MAX_SAME_REV_RETRIES,
             )),
             remote_revision: Mutex::new(WindowsRemoteRevisionState::new()),
+            observed_owner_app: Mutex::new(None),
             capture_wake: Arc::new(Notify::new()),
             stop_flag: AtomicBool::new(false),
             staging_root,
@@ -1867,11 +2212,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(previous.commit(|| "stale write"), None);
-        let (event, session) = tokio::time::timeout(Duration::from_secs(1), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(event, EngineEvent::LocalPasteCaptured(record) if record.id == newest.id));
+        let (record, session) = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let (event, session) = events.recv().await.unwrap();
+                if let EngineEvent::LocalPasteCaptured(record) = event {
+                    return (record, session);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(record.id, newest.id);
         assert!(session.is_active());
         engine.shutdown();
     }
@@ -2293,7 +2644,10 @@ mod tests {
 
         // Emit a second Win32 clipboard burst with the exact same README.md
         tokio::time::sleep(Duration::from_millis(120)).await;
-        write_explorer_style_hdrop_with_companion_text(&[readme.clone()], Some("README.md"))
+        write_explorer_style_hdrop_with_companion_text(
+            std::slice::from_ref(&readme),
+            Some("README.md"),
+        )
             .expect("write follow-up Explorer burst");
 
         let duplicate_remote = tokio::time::timeout(Duration::from_millis(450), async {
@@ -3044,5 +3398,117 @@ mod tests {
         receiver_svc.stop();
         sender.shutdown();
         receiver.shutdown();
+    }
+
+    #[test]
+    fn set_hdrop_paths_rejects_empty_slice() {
+        assert!(set_hdrop_paths(&[]).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_with_pending_delayed_remote_file_exits_immediately_without_blocking() {
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            return;
+        };
+
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        let svc = WindowsClipboardService::start(engine.clone(), dir.path().join("staging"))
+            .expect("start WindowsClipboardService");
+
+        let dev = DeviceId::from_ed25519_pub(&[0x33; 32]);
+        let hlc = HlcTimestamp::new(now_unix_ms(), 0, dev);
+        let uncached_file = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::File,
+            content_hash: [0x99; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::File,
+                mime_type: "application/octet-stream".into(),
+                inline_data: None,
+                blob_ref: Some(BlobRef {
+                    blob_hash: [0x99; 32],
+                    total_size_bytes: 4096,
+                    file_name: Some("uncached-remote.bin".into()),
+                    image_width: None,
+                    image_height: None,
+                    thumbnail_bytes: None,
+                    file_manifest: Vec::new(),
+                }),
+                size_bytes: 4096,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 4096,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+
+        // Install delayed CF_HDROP for an unreachable remote file, then stop immediately.
+        svc.write_record(uncached_file, false);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let started = Instant::now();
+        svc.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop() must not hang downloading delayed CF_HDROP in WM_RENDERALLFORMATS"
+        );
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prepare_clipboard_write_hydrates_spilled_80kib_text_past_8kib_preview() {
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        let state = make_test_state(engine.clone(), dir.path().join("staging"));
+
+        let large_text = "UniSync-Large-Text-Line-0123456789\n".repeat(2_400);
+        assert!(large_text.len() > 80 * 1024);
+
+        let record = engine
+            .capture_local_text(large_text.clone(), None, None, &ClipboardProbe::default())
+            .await
+            .expect("capture large text")
+            .expect("saved large text record");
+
+        let text_rep = record
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::Text)
+            .expect("text rep");
+        assert!(
+            text_rep.blob_ref.is_some(),
+            "80 KiB text must spill to blob_ref in core"
+        );
+        assert!(
+            text_rep
+                .inline_data
+                .as_ref()
+                .is_some_and(|preview| preview.len() < large_text.len()),
+            "spilled text should retain truncated inline preview"
+        );
+
+        let prepared = prepare_clipboard_write_async(&state, &record, false, false, true)
+            .await
+            .expect("spilled large text must hydrate cleanly for passive remote apply");
+        match prepared {
+            PreparedClipboardWrite::Text(tw) => {
+                assert_eq!(tw.plain.as_deref(), Some(large_text.as_str()));
+            }
+            _ => panic!("expected PreparedClipboardWrite::Text"),
+        }
+        engine.shutdown();
     }
 }

@@ -2,11 +2,15 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ClipboardFeedView: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     @State private var detail: PasteItem?
     @State private var shareItem: PasteItem?
     @State private var selecting = false
     @State private var importing = false
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     private var selectedHasOfflineCandidate: Bool {
         store.selected.contains { id in
@@ -22,12 +26,19 @@ struct ClipboardFeedView: View {
                     Section("Queued from Share") {
                         ForEach(store.clipboardQueueEntries) { entry in
                             SharedQueueEntryRow(entry: entry)
+                                .listRowBackground(cardRowBackground)
                         }
                     }
                 }
                 Section {
                     if store.filtered.isEmpty {
-                        ContentUnavailableView(emptyTitle, systemImage: store.filter.symbol, description: Text(emptyDescription))
+                        ContentUnavailableView(
+                            emptyTitle,
+                            systemImage: store.filter.symbol,
+                            description: Text(emptyDescription)
+                        )
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
                     ForEach(store.filtered) { item in
                         Button {
@@ -40,11 +51,16 @@ struct ClipboardFeedView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .swipeActions(edge: .leading) { pinButton(item).tint(.orange) }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .swipeActions(edge: .leading) {
+                            pinButton(item)
+                                .tint(UniSyncTokens.color("status.warning.solid", effectiveScheme))
+                        }
                         .swipeActions {
-                            if !store.nativeMode {
-                                Button("Delete", systemImage: "trash", role: .destructive) { store.delete(item) }
-                            }
+                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                .disabled(store.nativeMode && !store.nativeReady)
                         }
                         .contextMenu {
                             Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
@@ -60,9 +76,8 @@ struct ClipboardFeedView: View {
                             Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
                             Button("Show Details", systemImage: "info.circle") { detail = item }
                             pinButton(item)
-                            if !store.nativeMode {
-                                Button("Delete", systemImage: "trash", role: .destructive) { store.delete(item) }
-                            }
+                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                .disabled(store.nativeMode && !store.nativeReady)
                         }
                     }
                 } header: {
@@ -71,14 +86,24 @@ struct ClipboardFeedView: View {
                             ForEach(FeedFilter.allCases) { destination in
                                 Label(destination.title, systemImage: destination.symbol).tag(destination)
                             }
-                        }.pickerStyle(.inline)
+                        }
+                        .pickerStyle(.inline)
                     } label: {
-                        HStack {
-                            Label(store.filter.title, systemImage: store.filter.symbol).font(.headline)
-                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        HStack(spacing: 6) {
+                            Label(store.filter.title, systemImage: store.filter.symbol)
+                                .font(.headline)
+                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                                .accessibilityHidden(true)
                             Spacer()
-                        }.frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .listRowInsets(EdgeInsets())
                     .accessibilityIdentifier("clipboard.libraryView")
                     .textCase(nil)
                     .accessibilityLabel("Library view, \(store.filter.title)")
@@ -86,6 +111,8 @@ struct ClipboardFeedView: View {
                 }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Clipboard")
             .searchable(text: $store.query, prompt: "Search \(store.filter.title.lowercased())")
             .onChange(of: store.filter) { _, _ in
@@ -94,7 +121,7 @@ struct ClipboardFeedView: View {
                 selecting = false
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { E2EEStatusChip(status: store.circle) }
+                e2eeToolbarItem(placement: .topBarLeading, status: store.circle)
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if selecting {
                         if selectedHasOfflineCandidate {
@@ -112,25 +139,55 @@ struct ClipboardFeedView: View {
                             Button("Import Files", systemImage: "folder") { importing = true }
                             Button("Select Items", systemImage: "checkmark.circle") { selecting = true }
                                 .disabled(store.filtered.isEmpty)
-                        } label: { Label("Clipboard Actions", systemImage: "ellipsis.circle") }
+                        } label: {
+                            Label("Clipboard Actions", systemImage: "ellipsis.circle")
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
                         .accessibilityIdentifier("clipboard.actions")
                     }
                 }
             }
             .safeAreaInset(edge: .bottom) {
                 if !selecting {
-                    PasteButton(supportedContentTypes: [.item]) { providers in store.captureFromPasteboard(providers) }
+                    HStack {
+                        if let latestDeleted = store.pendingDeletes.last, store.visibleDeleteToast == nil {
+                            Button {
+                                store.undo(latestDeleted)
+                            } label: {
+                                Label("Undo", systemImage: "arrow.uturn.backward")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 36)
+                                    .foregroundStyle(appearance.accent.color("fg", for: effectiveScheme))
+                                    .background(appearance.accent.color("subtle", for: effectiveScheme), in: Capsule())
+                                    .overlay(Capsule().stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("clipboard.undoDelete")
+                        }
+                        Spacer()
+                        PasteButton(supportedContentTypes: [.item]) { providers in
+                            store.captureFromPasteboard(providers)
+                        }
+                        .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
+                        .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
                         .accessibilityIdentifier("clipboard.paste")
                         .labelStyle(.titleAndIcon)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.horizontal).padding(.vertical, 4)
+                        .frame(minHeight: 44)
                         .accessibilityHint("Capture the clipboard into UniSync")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
                 }
             }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls): store.importFiles(urls)
-                case .failure(let error): if (error as NSError).code != NSUserCancelledError { store.message = error.localizedDescription }
+                case .failure(let error):
+                    if (error as NSError).code != NSUserCancelledError {
+                        store.message = error.localizedDescription
+                    }
                 }
             }
             .sheet(item: $shareItem) { ClipboardShareView(item: $0) }
@@ -138,8 +195,13 @@ struct ClipboardFeedView: View {
                 PasteDetailSheet(item: item)
                     .presentationDetents(item.type == .file || item.type == .image ? [.large] : [.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
             }
         }
+    }
+
+    private var cardRowBackground: some View {
+        UniSyncTokens.color("surface.raised", effectiveScheme)
     }
 
     private func cardAttachmentStatus(for item: PasteItem) -> PasteCardAttachmentStatus? {
@@ -185,8 +247,12 @@ struct ClipboardFeedView: View {
 }
 
 struct SharedQueueEntryRow: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     let entry: SharedQueueEntry
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -200,26 +266,23 @@ struct SharedQueueEntryRow: View {
             if let peerName = entry.targetPeerName {
                 Text("Recipient: \(peerName)")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
             }
             if let error = entry.errorMessage, !error.isEmpty {
                 Text(error)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
             } else if entry.status == .queued {
                 Text("Waiting in the shared queue.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
             }
             if entry.status == .failed || entry.status == .queued {
                 HStack(spacing: 12) {
                     Button("Retry") { store.retrySharedQueueEntry(entry.id) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .frame(minHeight: 44)
+                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                     Button("Discard", role: .destructive) { store.removeSharedQueueEntry(entry.id) }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
                         .frame(minHeight: 44)
                 }
             }
@@ -233,7 +296,7 @@ struct SharedQueueEntryRow: View {
         case .queued:
             Text("Queued")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
         case .importing:
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
@@ -243,7 +306,7 @@ struct SharedQueueEntryRow: View {
         case .failed:
             Text("Needs attention")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.red)
+                .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
         }
     }
 }
@@ -277,39 +340,170 @@ struct PasteCard: View {
     let item: PasteItem
     var selection: Int? = nil
     var status: PasteCardAttachmentStatus? = nil
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+    private var isSelected: Bool { selection != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 6) {
+                if let selection {
+                    Text("\(selection)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
+                        .frame(width: 22, height: 22)
+                        .background(appearance.accent.solid(for: effectiveScheme), in: Circle())
+                        .accessibilityLabel("Selection \(selection)")
+                }
                 ContentTypeBadge(type: item.type)
                 Spacer()
-                if let selection {
-                    Text("\(selection)").font(.caption.bold()).accessibilityLabel("Selection \(selection)")
+                if item.pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.caption)
+                        .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                        .accessibilityLabel("Pinned")
                 }
-                if item.pinned { Image(systemName: "pin.fill").accessibilityLabel("Pinned") }
             }
+
             HStack(alignment: .top, spacing: 12) {
                 if item.type == .color, let color = ParsedColor(item.text) {
-                    RoundedRectangle(cornerRadius: 6).fill(color.color).frame(width: 42, height: 42)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(color.color)
+                        .frame(width: 40, height: 40)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
+                        )
+                        .accessibilityHidden(true)
                 } else if item.type == .image, let data = item.data, let image = UIImage(data: data) {
-                    Image(uiImage: image).resizable().scaledToFill().frame(width: 56, height: 56)
-                        .clipped().clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityHidden(true)
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
+                        )
+                        .accessibilityHidden(true)
                 } else if item.type == .file {
-                    Image(systemName: "doc").font(.title2).foregroundStyle(.tint).accessibilityHidden(true)
+                    Image(systemName: "doc")
+                        .font(.title2)
+                        .foregroundStyle(UniSyncTokens.color("contentType.file", effectiveScheme))
+                        .accessibilityHidden(true)
                 }
-                Text(item.type == .file ? (item.fileName ?? item.text) : item.text)
-                    .font(item.type == .code ? .system(.footnote, design: .monospaced) : .body)
-                    .lineLimit(4).multilineTextAlignment(.leading)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if item.type == .code {
+                        Text(item.text)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(UniSyncTokens.color("code.fg", effectiveScheme))
+                            .lineLimit(4)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .background(
+                                UniSyncTokens.color("code.bg", effectiveScheme),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                    } else {
+                        Text(item.type == .file ? (item.fileName ?? item.text) : item.text)
+                            .font(.body)
+                            .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                            .lineLimit(4)
+                            .multilineTextAlignment(.leading)
+                    }
+
+                    if item.type == .image, let w = item.imageWidth, let h = item.imageHeight, w > 0, h > 0 {
+                        let sizeSuffix = item.byteSize.map {
+                            " · \(ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file))"
+                        } ?? ""
+                        Text("\(w) × \(h)\(sizeSuffix)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                    } else if item.type == .file, let bytes = item.byteSize, bytes > 0 {
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                    }
+                }
             }
+
+            if hasFooterPills {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if item.type == .richHtml {
+                            UniSyncPill(text: "Rich", variant: .accent)
+                        }
+                        if let lang = item.codeLanguage, !lang.isEmpty {
+                            UniSyncPill(text: lang.lowercased(), variant: .neutral)
+                        }
+                        if let ocr = item.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            UniSyncPill(text: "OCR", symbol: "text.viewfinder", variant: .status("syncing"))
+                        }
+                        ForEach(item.tags.prefix(3), id: \.self) { tag in
+                            UniSyncPill(text: tag, variant: .neutral)
+                        }
+                        if item.tags.count > 3 {
+                            UniSyncPill(text: "+\(item.tags.count - 3)", variant: .neutral)
+                        }
+                    }
+                }
+            }
+
             if let resolvedStatus {
                 attachmentStatusLabel(resolvedStatus)
             }
+
             ViewThatFits(in: .horizontal) {
-                HStack { Text(item.sourceDevice); if let app = item.sourceApp { Text(app) }; Spacer(); Text(item.createdAt, style: .relative) }
-                VStack(alignment: .leading) { Text(item.sourceDevice); Text(item.createdAt, style: .relative) }
-            }.font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(item.sourceDevice)
+                    if let app = item.sourceApp {
+                        Text("·")
+                        Text(app)
+                    }
+                    Spacer()
+                    Text(item.createdAt, style: .relative)
+                        .monospacedDigit()
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.sourceDevice)
+                    Text(item.createdAt, style: .relative)
+                        .monospacedDigit()
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
         }
-        .padding(.vertical, 6).contentShape(Rectangle()).accessibilityElement(children: .combine)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isSelected
+                ? appearance.accent.color("subtle", for: effectiveScheme)
+                : UniSyncTokens.color("surface.raised", effectiveScheme),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(
+                    isSelected
+                        ? appearance.accent.color("border", for: effectiveScheme)
+                        : UniSyncTokens.color("border.subtle", effectiveScheme),
+                    lineWidth: 1
+                )
+        )
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var hasFooterPills: Bool {
+        item.type == .richHtml
+            || !(item.codeLanguage ?? "").isEmpty
+            || !(item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+            || !item.tags.isEmpty
     }
 
     private var resolvedStatus: PasteCardAttachmentStatus? {
@@ -325,46 +519,30 @@ struct PasteCard: View {
         case .savingOffline:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
-                Text("Saving offline…").font(.caption).foregroundStyle(.secondary)
+                Text("Saving offline…")
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
             }
         case .keptOffline:
             Label("Kept offline", systemImage: "checkmark.circle.fill")
-                .font(.caption)
-                .foregroundStyle(.tint)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
         case .cached:
             Label("On this device", systemImage: "internaldrive")
                 .font(.caption)
+                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
         case .waiting(let source, let online):
             Label(online ? "Waiting to download…" : "Waiting for \(source)", systemImage: "icloud.and.arrow.down")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(UniSyncTokens.color("status.info.fg", effectiveScheme))
         case .onDemand:
             Label("Download from source device", systemImage: "icloud.and.arrow.down")
                 .font(.caption)
+                .foregroundStyle(UniSyncTokens.color("status.info.fg", effectiveScheme))
         case .error(let message):
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .font(.caption)
-                .foregroundStyle(.red)
+                .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
         }
-    }
-}
-
-struct ParsedColor {
-    let red: Int; let green: Int; let blue: Int
-    init?(_ text: String) {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#"))
-        guard value.count == 6, let number = Int(value, radix: 16) else { return nil }
-        red = (number >> 16) & 255; green = (number >> 8) & 255; blue = number & 255
-    }
-    var color: Color { Color(red: Double(red)/255, green: Double(green)/255, blue: Double(blue)/255) }
-    var hex: String { String(format: "#%02X%02X%02X", red, green, blue) }
-    var rgb: String { "rgb(\(red), \(green), \(blue))" }
-    var hsl: String {
-        let r = Double(red)/255, g = Double(green)/255, b = Double(blue)/255
-        let maxValue = max(r, g, b), minValue = min(r, g, b), delta = maxValue - minValue, lightness = (maxValue + minValue)/2
-        var hue = 0.0
-        if delta != 0 { if maxValue == r { hue = ((g-b)/delta).truncatingRemainder(dividingBy: 6) } else if maxValue == g { hue = (b-r)/delta+2 } else { hue = (r-g)/delta+4 }; hue *= 60; if hue < 0 { hue += 360 } }
-        let saturation = delta == 0 ? 0 : delta / (1 - abs(2*lightness-1))
-        return "hsl(\(Int(hue.rounded())), \(Int((saturation*100).rounded()))%, \(Int((lightness*100).rounded()))%)"
     }
 }

@@ -19,6 +19,7 @@ use unisync_protocol::{
     decode_payload, encode_frame, DeviceId, EndpointAddr, PlatformKind, TransportTier, WireMessage,
     MAX_FRAME_SIZE, MDNS_SERVICE_TYPE, PROTOCOL_VERSION, UNISYNC_ALPN,
 };
+use zeroize::Zeroizing;
 
 /// ALPN for unpaired devices performing RFC 9382 SPAKE2 pairing over encrypted QUIC.
 pub const UNISYNC_PAIR_ALPN: &[u8] = b"/unisync/pair/1";
@@ -183,11 +184,11 @@ pub fn same_ipv4_subnet(a: &EndpointAddr, b: &EndpointAddr) -> bool {
 pub fn build_identity_cert(
     identity: &DeviceIdentity,
 ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), NetworkError> {
-    let mut pkcs8 = Vec::with_capacity(48);
+    let mut pkcs8 = Zeroizing::new(Vec::with_capacity(48));
     pkcs8.extend_from_slice(&ED25519_PKCS8_PREFIX);
     pkcs8.extend_from_slice(&identity.ed25519_secret_bytes());
 
-    let key_der = PrivatePkcs8KeyDer::from(pkcs8.clone());
+    let key_der = PrivatePkcs8KeyDer::from(pkcs8.as_slice().to_vec());
     let key_pair = KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &PKCS_ED25519)
         .map_err(|e| NetworkError::Tls(e.to_string()))?;
 
@@ -201,7 +202,7 @@ pub fn build_identity_cert(
         .self_signed(&key_pair)
         .map_err(|e| NetworkError::Tls(e.to_string()))?;
     let cert_der = CertificateDer::from(cert.der().to_vec());
-    let priv_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8));
+    let priv_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_slice().to_vec()));
     Ok((cert_der, priv_der))
 }
 

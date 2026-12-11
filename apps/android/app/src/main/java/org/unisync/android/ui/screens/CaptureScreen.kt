@@ -18,10 +18,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,7 +80,10 @@ private fun requestAddTile(context: Context, prefs: UniSyncPrefsState, actions: 
             java.util.function.Consumer<Int> { result ->
                 val added = result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ||
                     result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED
-                if (added) prefs.updateTileRequested(true)
+                if (added) {
+                    prefs.updateTileRequested(true)
+                    actions.confirmFeedback()
+                }
                 actions.message(if (added) "Tile added to Quick Settings" else "Tile not added")
             }
         )
@@ -88,12 +93,13 @@ private fun requestAddTile(context: Context, prefs: UniSyncPrefsState, actions: 
     }
 }
 
-/** Tab 3 — Clipboard capture hub for Android 10+ background clipboard limits (DESIGN.md §10.4). */
+/** Tab 4 — Clipboard capture hub for Android 10+ background clipboard limits (DESIGN.md §10.4). */
 @Composable
 fun CaptureScreen(
     prefs: UniSyncPrefsState,
     actions: ClipActions,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState()
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -110,6 +116,7 @@ fun CaptureScreen(
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = UniSyncSpacing.screen,
@@ -153,7 +160,7 @@ fun CaptureScreen(
                     onClick = actions::captureNow,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .heightIn(min = 48.dp),
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent.solid, contentColor = c.accent.onSolid)
                 ) {
@@ -212,17 +219,17 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Keyboard,
                 title = "UniSync Clipboard Keyboard",
-                description = "Optional. Select it as the default keyboard for automatic capture and incoming text Paste while UniSync is in the background. Pasting attachments requires a compatible app.",
+                description = "A fast secondary clipboard-switcher panel (no letter keys). Keep your usual typing keyboard, switch to UniSync from the keyboard globe to paste history or grab a clip, then tap ⌨ to return in one tap.",
                 statusText = when {
                     !ime.imeEnabled -> "Not enabled"
-                    !ime.imeDefault -> "Enabled · not default"
-                    else -> "Selected"
+                    ime.imeDefault -> "Open now"
+                    else -> "Ready in switcher"
                 },
                 statusStyle = if (ime.imeEnabled) PillStyle.SUCCESS else PillStyle.NEUTRAL,
                 statusIcon = if (ime.imeEnabled) UniSyncIcons.CheckCircle else null,
-                actionLabel = if (ime.imeEnabled && !ime.imeDefault) "Switch keyboard" else "Open keyboard settings",
+                actionLabel = if (ime.imeEnabled) "Switch keyboard" else "Enable in keyboard settings",
                 onAction = {
-                    if (ime.imeEnabled && !ime.imeDefault) {
+                    if (ime.imeEnabled) {
                         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                         imm.showInputMethodPicker()
                     } else {
@@ -231,6 +238,5 @@ fun CaptureScreen(
                 }
             )
         }
-
     }
 }

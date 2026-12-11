@@ -29,7 +29,7 @@ object UniSyncPalettes {
         text = TextTokens(
             primary = c(0xECEFF5),
             secondary = c(0xA8B0BF),
-            tertiary = c(0x8C95A6),
+            tertiary = c(0x9099AA),
             disabled = c(0x4E5666),
             inverse = c(0x0B0D12)
         ),
@@ -47,7 +47,7 @@ object UniSyncPalettes {
             meshVpn = c(0x6BC0FA),
             p2p = c(0xB49CFF),
             relay = c(0xF7C25A),
-            offline = c(0x8C95A6)
+            offline = c(0x9099AA)
         ),
         contentType = ContentTypeTokens(
             text = c(0xA8B0BF),
@@ -94,7 +94,7 @@ object UniSyncPalettes {
         text = TextTokens(
             primary = c(0x17191E),
             secondary = c(0x4B505B),
-            tertiary = c(0x666B77),
+            tertiary = c(0x5D626E),
             disabled = c(0xA9ACB3),
             inverse = c(0xFFFFFF)
         ),
@@ -112,7 +112,7 @@ object UniSyncPalettes {
             meshVpn = c(0x0A66A8),
             p2p = c(0x6A3FD0),
             relay = c(0x9A5300),
-            offline = c(0x666B77)
+            offline = c(0x5D626E)
         ),
         contentType = ContentTypeTokens(
             text = c(0x4B505B),
@@ -133,7 +133,7 @@ object UniSyncPalettes {
         code = CodeTokens(
             bg = c(0xF7F6F2),
             fg = c(0x23262D),
-            comment = c(0x6E7380),
+            comment = c(0x626773),
             keyword = c(0x6A2FD8),
             string = c(0x0A704F),
             number = c(0x9A4B04),

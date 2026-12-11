@@ -3,24 +3,25 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowDownToLine, Check, ChevronDown, ClipboardList, Clock3, Cloud, Download, Lock,
   PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Pin, Play, RefreshCw, Search, Send,
-  Settings2, Shield, ShieldCheck, Tag, Trash2, UsersRound, X, Zap,
+  Settings2, Shield, ShieldCheck, Tag, Trash2, Upload, UsersRound, X, Zap,
 } from "lucide-react";
 import { api } from "./api";
 import { capitalize, defaults, useAppearance } from "./appearance";
 import { Brand } from "./brand";
 import { ClipCard, formatSize, Inspector, kinds } from "./clips";
-import { useHistory } from "./history";
+import { useHistory, type PendingRemoval } from "./history";
 import { CircleHub, Modal, PairingRequest, SendFilesPage, Settings, Setup } from "./workspace";
 import type {
   Appearance, Arrival, ClipKind, DiscoveredPeerDto, FileTransferDto, PasteItemDto,
-  StatusDto, UpdateCheckDto, UpdateProgressDto,
+  PluginDto, StatusDto, UpdateCheckDto, UpdateProgressDto,
 } from "./types";
 
 type View = "history" | "send" | "circle" | "settings";
 type Toast = { id: number; title: string; detail?: string; arrival?: Arrival };
 type Confirmation = Omit<React.ComponentProps<typeof Modal>, "cancel">;
 const categories = Object.entries(kinds) as [ClipKind, typeof kinds[ClipKind]][];
-const hotkey = /Mac/i.test(navigator.platform) ? "⌘K" : "Ctrl+K";
+const isMac = /Mac/i.test(navigator.platform);
+const hotkey = isMac ? "⌘K" : "Ctrl+K";
 
 function encryption(status: StatusDto, syncing: boolean) {
   const others = status.peers.filter(peer => !peer.is_self);
@@ -46,22 +47,73 @@ function sectionFor(item: PasteItemDto, now: number) {
   return item.created_ms >= yesterday.getTime() ? "Yesterday" : "Earlier";
 }
 
+function formatSecCountdown(seconds: number) {
+  const clamped = Math.max(0, Math.ceil(seconds));
+  return Math.floor(clamped / 60) + ":" + String(clamped % 60).padStart(2, "0");
+}
+
+function useCountdownSeconds(expires: number | undefined, intervalMs: number) {
+  const [seconds, setSeconds] = useState(() =>
+    expires ? Math.max(0, Math.ceil((expires - Date.now()) / 1000)) : 0,
+  );
+  useEffect(() => {
+    if (!expires) {
+      setSeconds(0);
+      return;
+    }
+    const update = () => setSeconds(Math.max(0, Math.ceil((expires - Date.now()) / 1000)));
+    update();
+    const timer = window.setInterval(update, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [expires, intervalMs]);
+  return seconds;
+}
+
+/** Isolated countdown leaf so 250ms ticks never re-render App or ClipCard list, and never spam screen readers. */
+function UndoToast({ batch, onUndo }: { batch: PendingRemoval; onUndo: () => void }) {
+  const seconds = useCountdownSeconds(batch.expires, 250);
+  if (seconds <= 52) return null;
+  const toastRemaining = Math.max(0, Math.min(8, seconds - 52));
+  return <div className="toast undo-toast">
+    <Trash2 size={16} aria-hidden="true" />
+    <div className="grow">
+      <strong>{batch.ids.length === 1 ? "Clip removed" : batch.ids.length + " clips removed"}</strong>
+      <small aria-hidden="true">Undo available for {formatSecCountdown(seconds)}</small>
+    </div>
+    <button type="button" className="button ghost accent-text" onClick={onUndo} title={isMac ? "Undo (⌘Z)" : "Undo (Ctrl+Z)"}>Undo</button>
+    <progress aria-hidden="true" max={8} value={toastRemaining} />
+  </div>;
+}
+
+function RemovalChip({ batch, onUndo }: { batch: PendingRemoval; onUndo: () => void }) {
+  const seconds = useCountdownSeconds(batch.expires, 1000);
+  if (seconds <= 0) return null;
+  return <button type="button" className="button ghost removal-chip" onClick={onUndo} title={isMac ? "Restore removed clips (⌘Z)" : "Restore removed clips (Ctrl+Z)"}>
+    <Clock3 size={14} aria-hidden="true" />
+    <span>Recently removed · <span aria-hidden="true">{formatSecCountdown(seconds)}</span></span>
+  </button>;
+}
+
 function EncryptionDetails({ detail, onClose }: { detail: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => {
+    const el = dialog.current;
+    if (el && !el.open) el.showModal();
+    return () => { if (el?.open) el.close(); };
+  }, []);
   function close() {
-    dialog.current?.close();
+    if (dialog.current?.open) dialog.current.close();
     onClose();
   }
   return <dialog ref={dialog} className="confirm-dialog encryption-dialog"
     aria-labelledby="encryption-title" onCancel={event => { event.preventDefault(); close(); }}>
     <div className="row encryption-title">
-      <ShieldCheck size={22} /><h2 id="encryption-title">End-to-end encryption</h2>
+      <ShieldCheck size={22} aria-hidden="true" /><h2 id="encryption-title">End-to-end encryption</h2>
     </div>
     <p>Your clips and file transfers are encrypted before they leave your device. Only paired devices in your Device Circle can read them.</p>
     <p>If UniSync uses a relay, it carries encrypted data and can’t read your clips or files.</p>
-    <div className="encryption-status"><span className="status-dot" />{detail}</div>
-    <div className="row end"><button className="button secondary" autoFocus onClick={close}>Done</button></div>
+    <div className="encryption-status"><span className="status-dot" aria-hidden="true" />{detail}</div>
+    <div className="row end"><button type="button" className="button secondary" autoFocus onClick={close}>Done</button></div>
   </dialog>;
 }
 
@@ -69,8 +121,10 @@ export default function App() {
   const [status, setStatus] = useState<StatusDto>();
   const [nearby, setNearby] = useState<DiscoveredPeerDto[]>([]);
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
+  const [plugins, setPlugins] = useState<PluginDto[]>([]);
   const [droppedPaths, setDroppedPaths] = useState<string[]>([]);
   const [nativeDragActive, setNativeDragActive] = useState(false);
+  const [historyDragActive, setHistoryDragActive] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -79,27 +133,44 @@ export default function App() {
   const [version, setVersion] = useState(0);
   const [appearance, setAppearance] = useState<Appearance>(defaults);
   const [view, setView] = useState<View>("history");
+  const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [inspector, setInspector] = useState(() => window.innerWidth >= 860);
-  const [startAction, setStartAction] = useState<{ itemId: string; action: "edit" | "ocr" } | null>(null);
+  const [startAction, setStartAction] = useState<{ seq: number; itemId: string; action: "edit" | "ocr" } | null>(null);
   const [pairOnOpen, setPairOnOpen] = useState(false);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [showEncryption, setShowEncryption] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [syncUntil, setSyncUntil] = useState(0);
   const [captureBusy, setCaptureBusy] = useState(false);
+  const [e2eeAnnouncement, setE2eeAnnouncement] = useState("");
+
   const search = useRef<HTMLInputElement>(null);
   const startup = useRef(true);
   const updateCheckedOnBoot = useRef(false);
   const viewRef = useRef<View>(view);
+  const setupCompletedRef = useRef(false);
   const statusRequest = useRef(0);
+  const transferRequest = useRef(0);
+  const notifiedTransfers = useRef(new Set<string>());
   const appearanceWrites = useRef(Promise.resolve());
   const savedAppearance = useRef(defaults);
   const toastId = useRef(0);
   const toastTimers = useRef(new Map<number, number>());
   const syncTimer = useRef(0);
+  const startActionSeq = useRef(0);
+  const lastE2eeAnnounceMs = useRef(0);
+  const lastE2eeLabel = useRef("");
+
   viewRef.current = view;
+  setupCompletedRef.current = Boolean(status?.setup_completed);
   useAppearance(appearance);
+
+  useEffect(() => () => {
+    for (const timer of toastTimers.current.values()) window.clearTimeout(timer);
+    toastTimers.current.clear();
+    window.clearTimeout(syncTimer.current);
+  }, []);
 
   const dismiss = useCallback((id: number) => {
     window.clearTimeout(toastTimers.current.get(id));
@@ -109,11 +180,24 @@ export default function App() {
 
   const notify = useCallback((title: string, detail?: string, arrival?: Arrival) => {
     const id = ++toastId.current;
-    setToasts(previous => [...previous, { id, title, detail, arrival }].slice(-3));
+    setToasts(previous => {
+      const next = [...previous, { id, title, detail, arrival }];
+      if (next.length > 3) {
+        const dropped = next.slice(0, next.length - 3);
+        for (const item of dropped) {
+          window.clearTimeout(toastTimers.current.get(item.id));
+          toastTimers.current.delete(item.id);
+        }
+        return next.slice(-3);
+      }
+      return next;
+    });
     toastTimers.current.set(id, window.setTimeout(() => dismiss(id), 3600));
   }, [dismiss]);
 
   const refresh = useCallback(() => { setVersion(current => current + 1); }, []);
+  const clearDroppedPaths = useCallback(() => setDroppedPaths([]), []);
+
   const history = useHistory({
     enabled: status?.setup_completed === true,
     version,
@@ -143,8 +227,24 @@ export default function App() {
   }, []);
 
   const loadTransfers = useCallback(async () => {
+    const request = ++transferRequest.current;
     try {
-      setTransfers(await api.listTransfers());
+      const fetched = await api.listTransfers();
+      if (request !== transferRequest.current) return;
+      setTransfers(previous => {
+        if (!previous.length) return fetched;
+        const prevMap = new Map(previous.map(item => [item.transfer_id, item]));
+        return fetched.map(item => {
+          const existing = prevMap.get(item.transfer_id);
+          return existing && existing.updated_at_ms > item.updated_at_ms ? existing : item;
+        });
+      });
+    } catch { /* Non-fatal */ }
+  }, []);
+
+  const refreshPlugins = useCallback(async () => {
+    try {
+      setPlugins(await api.listPlugins());
     } catch { /* Non-fatal */ }
   }, []);
 
@@ -152,6 +252,11 @@ export default function App() {
     void loadStatus();
     void loadTransfers();
   }, [version, loadStatus, loadTransfers]);
+
+  useEffect(() => {
+    if (!status?.setup_completed) return;
+    void refreshPlugins();
+  }, [status?.setup_completed, status?.device_id, refreshPlugins]);
 
   useEffect(() => {
     if (view !== "circle" && view !== "settings") return;
@@ -168,7 +273,7 @@ export default function App() {
       if (interactiveNative) {
         notify(
           info.update_available ? "Update available: v" + info.latest_version : "UniSync is up to date",
-          info.update_available ? "Signed with Sparkle Ed25519" : "v" + info.current_version
+          info.update_available ? "Signed with Sparkle Ed25519" : "v" + info.current_version,
         );
       }
     } catch (error) {
@@ -191,13 +296,18 @@ export default function App() {
     }
   }, [notify]);
 
-  // Automatic silent Sparkle update check once on startup
   useEffect(() => {
     if (status?.setup_completed && status.auto_check_updates && !updateCheckedOnBoot.current) {
       updateCheckedOnBoot.current = true;
       void checkUpdates(undefined, false);
     }
   }, [status?.setup_completed, status?.auto_check_updates, checkUpdates]);
+
+  const showView = useCallback((next: View, options?: { pairing?: boolean; anchor?: string }) => {
+    setPairOnOpen(Boolean(options?.pairing));
+    setSettingsAnchor(next === "settings" ? (options?.anchor ?? null) : null);
+    setView(next);
+  }, []);
 
   useEffect(() => {
     let refreshTimer = 0;
@@ -211,29 +321,46 @@ export default function App() {
         refresh();
       }),
       api.onPickerShown(next => {
-        if (next === "send" || next === "circle" || next === "settings") setView(next);
-        else setView("history");
+        if (next === "send" || next === "circle" || next === "settings") showView(next);
+        else showView("history");
       }),
       api.onTransferUpdated(dto => {
+        transferRequest.current += 1;
         setTransfers(prev => {
           const idx = prev.findIndex(t => t.transfer_id === dto.transfer_id);
           if (idx >= 0) {
+            if (prev[idx].updated_at_ms > dto.updated_at_ms && prev[idx].status === dto.status) return prev;
             const copy = [...prev];
             copy[idx] = dto;
             return copy;
           }
           return [dto, ...prev];
         });
-        if (dto.status === "completed") {
-          notify(
-            dto.direction === "incoming" ? "Files received from " + dto.peer_device_name : "Sent to " + dto.peer_device_name,
-            dto.total_files + (dto.total_files === 1 ? " file · " : " files · ") + formatSize(dto.total_bytes)
-          );
+        const terminalKey = `${dto.transfer_id}:${dto.status}`;
+        if (!notifiedTransfers.current.has(terminalKey)) {
+          if (dto.status === "completed") {
+            notifiedTransfers.current.add(terminalKey);
+            notify(
+              dto.direction === "incoming" ? "Files received from " + dto.peer_device_name : "Sent to " + dto.peer_device_name,
+              dto.total_files + (dto.total_files === 1 ? " file · " : " files · ") + formatSize(dto.total_bytes),
+            );
+          } else if (dto.status === "failed" || dto.status === "declined" || dto.status === "cancelled") {
+            notifiedTransfers.current.add(terminalKey);
+            if (viewRef.current !== "send") {
+              const label =
+                dto.status === "failed"
+                  ? `Transfer with ${dto.peer_device_name} failed`
+                  : dto.status === "declined"
+                    ? `${dto.peer_device_name} declined transfer`
+                    : `Transfer with ${dto.peer_device_name} cancelled`;
+              notify(label, dto.error || undefined);
+            }
+          }
         }
       }),
       api.onUpdateProgress(p => setUpdateProgress(p)),
       api.onShowUpdateTab(() => {
-        setView("settings");
+        showView("settings", { anchor: "settings-updates" });
         void checkUpdates(undefined, true);
       }),
     ];
@@ -242,30 +369,34 @@ export default function App() {
       window.clearTimeout(refreshTimer);
       for (const listener of stop) void listener.then(unlisten => unlisten(), () => {});
     };
-  }, [refresh, notify, checkUpdates]);
+  }, [refresh, notify, checkUpdates, showView]);
 
-  // Native OS file/folder drag-and-drop IN
+  // Native OS file/folder drag-and-drop IN: strictly gated to Send Files or History (post-setup).
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void getCurrentWebview()
       .onDragDropEvent(event => {
-        if (event.payload.type === "enter") {
-          setNativeDragActive(viewRef.current === "send" && event.payload.paths.length > 0);
-        } else if (event.payload.type === "leave" || event.payload.type === "drop") {
+        const type = event.payload.type;
+        if (type === "enter" || type === "over") {
+          const hasPaths = "paths" in event.payload ? event.payload.paths.length > 0 : true;
+          setNativeDragActive(setupCompletedRef.current && viewRef.current === "send" && hasPaths);
+          setHistoryDragActive(setupCompletedRef.current && viewRef.current === "history" && hasPaths);
+        } else if (type === "leave" || type === "drop") {
           setNativeDragActive(false);
+          setHistoryDragActive(false);
         }
-        if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+        if (type === "drop" && event.payload.paths.length > 0 && setupCompletedRef.current) {
           const paths = event.payload.paths;
           if (viewRef.current === "send") {
             setDroppedPaths(previous => [...previous, ...paths]);
-          } else {
+          } else if (viewRef.current === "history") {
             void api.captureDroppedFiles(paths).then(
               count => {
                 notify("Added to clipboard history", count + (count === 1 ? " file/folder" : " files/folders"));
                 refresh();
               },
-              err => notify("Couldn’t add dropped files", String(err))
+              err => notify("Couldn’t add dropped files", String(err)),
             );
           }
         }
@@ -288,7 +419,24 @@ export default function App() {
     return () => { void stop.then(unlisten => unlisten(), () => {}); };
   }, [status?.remote_arrivals, notify]);
 
-  async function run(task: () => Promise<unknown>, success?: string) {
+  // Throttle E2EE screen-reader announcements to at most once every 5s (DESIGN.md §14.3).
+  const encryptedState = status ? encryption(status, syncUntil > 0) : null;
+  useEffect(() => {
+    if (!encryptedState) return;
+    if (encryptedState.label === lastE2eeLabel.current) return;
+    const nowMs = Date.now();
+    if (!lastE2eeLabel.current) {
+      lastE2eeLabel.current = encryptedState.label;
+      return;
+    }
+    if (nowMs - lastE2eeAnnounceMs.current >= 5000) {
+      lastE2eeLabel.current = encryptedState.label;
+      lastE2eeAnnounceMs.current = nowMs;
+      setE2eeAnnouncement(encryptedState.detail);
+    }
+  }, [encryptedState?.label, encryptedState?.detail]);
+
+  const run = useCallback(async (task: () => Promise<unknown>, success?: string) => {
     try {
       await task();
       if (success) notify(success);
@@ -298,9 +446,9 @@ export default function App() {
       notify("Couldn’t complete action", String(error));
       return false;
     }
-  }
+  }, [notify, refresh]);
 
-  function changeAppearance(next: Appearance) {
+  const changeAppearance = useCallback((next: Appearance) => {
     setAppearance(next);
     appearanceWrites.current = appearanceWrites.current.then(async () => {
       try {
@@ -311,12 +459,7 @@ export default function App() {
         notify("Couldn’t save appearance", String(error));
       }
     });
-  }
-
-  function showView(next: View, options?: { pairing?: boolean }) {
-    setPairOnOpen(Boolean(options?.pairing));
-    setView(next);
-  }
+  }, [notify]);
 
   async function capture() {
     setCaptureBusy(true);
@@ -324,118 +467,137 @@ export default function App() {
     setCaptureBusy(false);
   }
 
-  function showDetails(action?: "edit" | "ocr", itemId = history.activeItem?.id) {
+  const showDetails = useCallback((action?: "edit" | "ocr", itemId?: string) => {
     setInspector(true);
-    setStartAction(action && itemId ? { itemId, action } : null);
-  }
+    if (action && itemId) {
+      setStartAction({ seq: ++startActionSeq.current, itemId, action });
+    } else {
+      setStartAction(null);
+    }
+  }, []);
+
+  // Stable global keyboard handler via ref — zero add/remove churn on renders.
+  const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  keydownRef.current = (event: KeyboardEvent) => {
+    if (!status?.setup_completed || confirm || event.isComposing || document.querySelector("dialog[open]")) return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const input = Boolean(target?.isContentEditable || target?.closest("input, textarea, select, [contenteditable]"));
+    const searchInput = target === search.current;
+    const inInspectorScroll = Boolean(target?.closest(".inspector-scroll"));
+    const cardHit = Boolean(target?.matches(".clip-card-hit"));
+    const interactive = Boolean(!cardHit && target?.closest("button, summary, a"));
+    const mod = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+
+    if ((mod && (key === "k" || key === "f")) || (!input && key === "/")) {
+      event.preventDefault();
+      showView("history");
+      window.requestAnimationFrame(() => { search.current?.focus(); search.current?.select(); });
+      return;
+    }
+    if (mod && key === ",") { event.preventDefault(); showView("settings"); return; }
+    if (mod && key === "\\") { event.preventDefault(); setCollapsed(value => !value); return; }
+    if (view !== "history") return;
+    if (key === "escape" && (!input || searchInput)) {
+      event.preventDefault();
+      if (history.query) history.filters({ query: "" });
+      else if (history.multi.length) history.clearSelection();
+      else { setInspector(false); search.current?.blur(); }
+      return;
+    }
+    if ((!input || searchInput) && (key === "arrowup" || key === "arrowdown")) {
+      event.preventDefault();
+      const index = history.items.findIndex(item => item.id === history.activeItem?.id);
+      const offset = key === "arrowup" ? -1 : 1;
+      const next = history.items[Math.min(Math.max(index + offset, 0), history.items.length - 1)];
+      if (next) {
+        history.select(next.id, event.shiftKey ? "range" : undefined);
+        window.requestAnimationFrame(() => {
+          const card = document.getElementById("clip-" + next.id);
+          card?.scrollIntoView({ block: "nearest", inline: "nearest" });
+          if (!searchInput) card?.querySelector<HTMLButtonElement>(".clip-card-hit")?.focus({ preventScroll: true });
+        });
+      }
+      return;
+    }
+    if (input && !(searchInput && key === "enter")) return;
+    if (mod && key === "z") {
+      if (history.canUndo()) {
+        event.preventDefault();
+        history.undo();
+      }
+      return;
+    }
+    if (mod && /^[1-9]$/.test(key)) {
+      const slot = history.items[Number(key) - 1];
+      if (slot) {
+        event.preventDefault();
+        history.actions.copy(slot, event.shiftKey, true);
+      }
+      return;
+    }
+    const clip = history.activeItem;
+    if (!clip) return;
+    if (key === "enter" && !interactive) {
+      event.preventDefault();
+      if (history.multi.length > 1) void history.pasteOrder(event.shiftKey);
+      else history.actions.copy(clip, event.shiftKey, false);
+    } else if (key === " " && !interactive && !inInspectorScroll) {
+      event.preventDefault();
+      setInspector(value => !value);
+    } else if (key === "p" && !interactive && !event.altKey) {
+      event.preventDefault();
+      history.actions.pin(clip);
+    } else if (mod && key === "e") {
+      event.preventDefault();
+      showDetails("edit", clip.id);
+    } else if (!interactive && (key === "delete" || key === "backspace" || (mod && key === "x"))) {
+      event.preventDefault();
+      const cut = mod && key === "x";
+      const targets = history.multi.length
+        ? history.items.filter(item => history.multi.includes(item.id))
+        : [clip];
+      history.actions.remove(targets, cut);
+    }
+  };
 
   useEffect(() => {
-    const handle = (event: KeyboardEvent) => {
-      if (!status?.setup_completed || confirm || event.isComposing || document.querySelector("dialog[open]")) return;
-      const target = event.target instanceof HTMLElement ? event.target : null;
-      const input = Boolean(target?.closest("input, textarea, select, [contenteditable=true]"));
-      const searchInput = target === search.current;
-      const interactive = Boolean(target?.closest("button, summary, a"));
-      const mod = event.metaKey || event.ctrlKey;
-      const key = event.key.toLowerCase();
-      if ((mod && (key === "k" || key === "f")) || (!input && key === "/")) {
-        event.preventDefault();
-        setView("history");
-        window.requestAnimationFrame(() => { search.current?.focus(); search.current?.select(); });
-        return;
-      }
-      if (mod && key === ",") { event.preventDefault(); showView("settings"); return; }
-      if (mod && key === "\\") { event.preventDefault(); setCollapsed(value => !value); return; }
-      if (view !== "history") return;
-      if (key === "escape" && (!input || searchInput)) {
-        event.preventDefault();
-        if (history.query) history.filters({ query: "" });
-        else if (history.multi.length) history.clearSelection();
-        else { setInspector(false); search.current?.blur(); }
-        return;
-      }
-      if ((!input || searchInput) && (key === "arrowup" || key === "arrowdown")) {
-        event.preventDefault();
-        const index = history.items.findIndex(item => item.id === history.activeItem?.id);
-        const offset = key === "arrowup" ? -1 : 1;
-        const next = history.items[Math.min(Math.max(index + offset, 0), history.items.length - 1)];
-        if (next) {
-          history.select(next.id, event.shiftKey ? "range" : undefined);
-          window.requestAnimationFrame(() => document.getElementById("clip-" + next.id)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
-        }
-        return;
-      }
-      if (input && !(searchInput && key === "enter")) return;
-      if (mod && key === "z") { event.preventDefault(); history.undo(); return; }
-      if (mod && /^[1-9]$/.test(key)) {
-        const slot = history.items[Number(key) - 1];
-        if (slot) {
-          event.preventDefault();
-          history.actions.copy(slot, event.shiftKey, true);
-        }
-        return;
-      }
-      const clip = history.activeItem;
-      if (!clip) return;
-      if (key === "enter" && !interactive) {
-        event.preventDefault();
-        if (history.multi.length > 1) void history.pasteOrder(event.shiftKey);
-        else history.actions.copy(clip, event.shiftKey, false);
-      } else if (key === " " && !interactive) {
-        event.preventDefault(); setInspector(value => !value);
-      } else if (key === "p") {
-        event.preventDefault(); history.actions.pin(clip);
-      } else if (mod && key === "e") {
-        event.preventDefault(); showDetails("edit");
-      } else if (key === "delete" || key === "backspace" || (mod && key === "x")) {
-        event.preventDefault();
-        const cut = mod && key === "x";
-        const targets = history.multi.length && !cut ? history.items.filter(item => history.multi.includes(item.id)) : [clip];
-        history.actions.remove(targets, cut);
-      }
-    };
+    const handle = (event: KeyboardEvent) => keydownRef.current(event);
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);
-  });
+  }, []);
 
   const undo = history.recentRemoval;
-  const seconds = undo ? Math.max(0, Math.ceil((undo.expires - history.now) / 1000)) : 0;
-  const countdown = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
   const pendingOffers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
   const activeTransfers = transfers.filter(t => t.status === "transferring" || t.status === "offered").length;
 
-  const toastStack = <div className="toast-stack" aria-live="polite">
+  const toastStack = <div className="toast-stack">
     {status?.nearby_pairing && !status.nearby_pairing.incoming && <div className="toast" role="status">
-      <ShieldCheck size={16} />
+      <ShieldCheck size={16} aria-hidden="true" />
       <div className="grow">
         <strong>Waiting for {status.nearby_pairing.device_name}</strong>
         <small>Match this code on both devices · {status.nearby_pairing.verification_code}</small>
       </div>
     </div>}
     {pendingOffers.map(offer => <div className="toast" key={offer.transfer_id} role="status">
-      <Download size={16} />
+      <Download size={16} aria-hidden="true" />
       <div className="grow overflow">
         <strong>Incoming files from {offer.peer_device_name}</strong>
         <small className="single-line">{offer.total_files} {offer.total_files === 1 ? "file" : "files"} · {formatSize(offer.total_bytes)}</small>
       </div>
-      <button className="button primary" onClick={() => { setView("send"); void run(() => api.acceptTransfer(offer.transfer_id)); }}>Accept</button>
-      <button className="button ghost danger-text" onClick={() => void run(() => api.declineTransfer(offer.transfer_id, "Declined"))}>Decline</button>
+      <button type="button" className="button primary" onClick={() => { showView("send"); void run(() => api.acceptTransfer(offer.transfer_id)); }}>Accept</button>
+      <button type="button" className="button ghost danger-text" onClick={() => void run(() => api.declineTransfer(offer.transfer_id, "Declined"))}>Decline</button>
     </div>)}
-    {undo && seconds > 52 && <div className="toast undo-toast" role="status">
-      <Trash2 size={16} /><div className="grow"><strong>{undo.ids.length === 1 ? "Clip removed" : undo.ids.length + " clips removed"}</strong>
-        <small>Undo available for {countdown}</small></div>
-      <button className="button ghost accent-text" onClick={history.undo}>Undo</button>
-      <progress aria-label="Time left to undo" max={60} value={seconds} />
-    </div>}
-    {toasts.map(toast => <div className="toast" key={toast.id} role="status">
-      {toast.arrival ? <ArrowDownToLine size={16} /> : <Check size={16} />}
-      <div className="grow overflow"><strong>{toast.title}</strong>{toast.detail && <small className="single-line" title={toast.detail}>{toast.detail}</small>}</div>
-      {toast.arrival && <button className="button ghost accent-text" onClick={() => {
+    {undo && <UndoToast key={undo.id} batch={undo} onUndo={history.undo} />}
+    {toasts.map(toast => <div className="toast" key={toast.id} role="status" aria-live="polite">
+      {toast.arrival ? <ArrowDownToLine size={16} aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
+      <div className="grow overflow"><strong>{toast.title}</strong>{toast.detail && <small className="toast-detail" title={toast.detail}>{toast.detail}</small>}</div>
+      {toast.arrival && <button type="button" className="button ghost accent-text" onClick={() => {
         const arrival = toast.arrival!;
         dismiss(toast.id);
         void run(async () => history.actions.copy(await api.getItem(arrival.item_id), false, true));
       }}>Paste</button>}
-      <button className="icon-button" aria-label="Dismiss message" onClick={() => dismiss(toast.id)}><X size={15} /></button>
+      <button type="button" className="icon-button" aria-label="Dismiss message" onClick={() => dismiss(toast.id)}><X size={15} /></button>
     </div>)}
   </div>;
 
@@ -445,7 +607,11 @@ export default function App() {
   if (!status) return <main className="startup">
     <Brand size={48} /><h1>UniSync</h1>
     <p role="status">{failure ? "Couldn’t load clipboard history" : "Opening UniSync…"}</p>
-    {failure && <><small>{failure}</small><button className="button primary" onClick={() => void loadStatus()}>Try again</button></>}
+    {failure && <>
+      <p>Your encrypted history and Circle keys are safe on disk.</p>
+      <small className="mono break-word">{failure}</small>
+      <button type="button" className="button primary" onClick={() => void loadStatus()}>Try again</button>
+    </>}
   </main>;
 
   if (!status.setup_completed) return <>
@@ -458,11 +624,12 @@ export default function App() {
     {pairingDialog}
   </>;
 
-  const encrypted = encryption(status, syncUntil > 0);
+  const encrypted = encryptedState!;
   const onlinePeers = status.peers.filter(peer => !peer.is_self && peer.connected).length;
   const peerCount = status.peers.filter(peer => !peer.is_self).length;
+  const capturePaused = !status.capture_enabled || !status.automatic_clipboard_sync;
   const historyTitle = history.pinned ? "Pinned" : history.kind ? kinds[history.kind].name : "Clipboard history";
-  const hasHistoryFilter = Boolean(history.query || history.tag);
+  const hasHistoryFilter = Boolean(history.query || history.tag || history.kind || history.pinned);
   const clipCount = history.items.length + (history.hasMore ? "+" : "") +
     (history.items.length === 1 && !history.hasMore ? " clip" : " clips");
   const nav = [
@@ -475,84 +642,134 @@ export default function App() {
   const activeItem = history.activeItem;
 
   return <div className={"app-shell surface-standard" + (collapsed ? " rail-collapsed" : "")}>
+    <div className="sr-only" aria-live="polite" aria-atomic="true">
+      {history.announcement?.text || e2eeAnnouncement}
+    </div>
     <header className="app-header">
       <div className="brand-lockup"><Brand /><strong>UniSync</strong></div>
-      <button className={"encryption-chip " + encrypted.style} title={encrypted.detail} onClick={() => setShowEncryption(true)} aria-haspopup="dialog" aria-live="polite">
-        <encrypted.Icon size={14} /><span>{encrypted.label}</span>
+      <button type="button" className={"encryption-chip " + encrypted.style} title={encrypted.detail} onClick={() => setShowEncryption(true)} aria-haspopup="dialog">
+        <encrypted.Icon size={14} aria-hidden="true" /><span>{encrypted.label}</span>
       </button>
       {view === "history" && <div className="search">
-        <Search size={16} /><input ref={search} value={history.query}
+        <Search size={16} aria-hidden="true" /><input ref={search} value={history.query}
           placeholder={history.pinned ? "Search pinned clips…" : history.kind ? "Search " + historyTitle.toLowerCase() + "…" : "Search clipboard…"}
           aria-label={"Search " + (history.pinned ? "pinned clips" : history.kind ? historyTitle.toLowerCase() : "clipboard")}
           onChange={event => history.filters({ query: event.target.value })} />
-        {history.query ? <button className="icon-button" title="Clear search" aria-label="Clear search" onClick={() => { history.filters({ query: "" }); search.current?.focus(); }}><X size={14} /></button> : <kbd>{hotkey}</kbd>}
+        {history.query ? <button type="button" className="icon-button" title="Clear search (Esc)" aria-label="Clear search" onClick={() => { history.filters({ query: "" }); search.current?.focus(); }}><X size={14} /></button> : <kbd>{hotkey}</kbd>}
       </div>}
       <div className="header-actions">
-        {updateInfo?.update_available && <button className="pill accent-pill" title={"Update to v" + updateInfo.latest_version + " via Sparkle"}
-          onClick={() => showView("settings")}>
-          <Download size={13} />v{updateInfo.latest_version}
+        {updateInfo?.update_available && <button type="button" className="pill accent-pill" title={"Update to v" + updateInfo.latest_version + " via Sparkle"}
+          onClick={() => showView("settings", { anchor: "settings-updates" })}>
+          <Download size={13} aria-hidden="true" />v{updateInfo.latest_version}
         </button>}
-        {status.capture_now_available && <button className="button secondary capture-button" onClick={() => void capture()} disabled={!status.capture_enabled || captureBusy}
-          title="Capture now" aria-label="Capture now"><Zap size={15} /><span>{captureBusy ? "Capturing…" : "Capture now"}</span></button>}
-        <button className={"icon-button " + (!status.capture_enabled ? "paused" : "")}
-          title={status.capture_enabled ? "Pause capture" : "Resume capture"} aria-label={status.capture_enabled ? "Pause capture" : "Resume capture"}
-          onClick={() => void run(() => api.setCaptureEnabled(!status.capture_enabled))}>
-          {status.capture_enabled ? <Pause size={16} /> : <Play size={16} />}
+        {status.capture_now_available && <button
+          type="button"
+          className={"button capture-button " + (capturePaused ? "primary" : "secondary")}
+          onClick={() => void capture()}
+          disabled={captureBusy}
+          title={capturePaused ? "Capture current clipboard now (automatic capture is paused)" : "Capture current clipboard now"}
+          aria-label="Capture now"
+        >
+          <Zap size={15} aria-hidden="true" /><span>{captureBusy ? "Capturing…" : "Capture now"}</span>
+        </button>}
+        <button type="button" className={"icon-button " + (capturePaused ? "paused" : "")}
+          title={
+            !status.capture_enabled
+              ? "Resume automatic capture"
+              : !status.automatic_clipboard_sync
+                ? "Resume automatic clipboard sync"
+                : "Pause automatic capture"
+          }
+          aria-label={capturePaused ? "Resume capture" : "Pause capture"}
+          onClick={() => {
+            if (!status.automatic_clipboard_sync && status.capture_enabled) {
+              void run(() => api.setAutomaticClipboardSync(true), "Automatic clipboard sync enabled");
+            } else {
+              void run(() => api.setCaptureEnabled(!status.capture_enabled));
+            }
+          }}>
+          {capturePaused ? <Play size={16} /> : <Pause size={16} />}
         </button>
-        <button className="appearance-indicator" title={capitalize(appearance.theme) + " theme · " + capitalize(appearance.accent)}
-          aria-label="Appearance settings" onClick={() => showView("settings")}><span /><ChevronDown size={13} /></button>
+        <button type="button" className="appearance-indicator" title={capitalize(appearance.theme) + " theme · " + capitalize(appearance.accent) + " (Settings)"}
+          aria-label="Appearance settings" onClick={() => showView("settings", { anchor: "settings-appearance" })}><span /><ChevronDown size={13} aria-hidden="true" /></button>
       </div>
     </header>
     <div className="app-body">
       <nav className="rail" aria-label="Clipboard and settings">
-        <div className="rail-heading"><span>Workspace</span><button className="icon-button" title={collapsed ? "Expand navigation" : "Collapse navigation"}
+        <div className="rail-heading"><span>Workspace</span><button type="button" className="icon-button"
+          title={(collapsed ? "Expand navigation" : "Collapse navigation") + (isMac ? " (⌘\\)" : " (Ctrl+\\)")}
           aria-label={collapsed ? "Expand navigation" : "Collapse navigation"} onClick={() => setCollapsed(value => !value)}>
           {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
         </button></div>
         <div className="nav-group">{nav.map(({ label, Icon, count, active, click }) =>
-          <button className="nav-item" key={label} title={label} aria-current={active ? "page" : undefined} onClick={click}>
-            <Icon size={17} /><span>{label}</span>{count !== undefined && <small>{count}</small>}
+          <button type="button" className="nav-item" key={label} title={label} aria-current={active ? "page" : undefined} onClick={click}>
+            <Icon size={17} aria-hidden="true" /><span>{label}</span>{count !== undefined && <small>{count}</small>}
           </button>)}</div>
         <div className="rail-heading"><span>Content types</span></div>
         <div className="nav-group">{categories.map(([key, { name, Icon, tint }]) =>
-          <button className="nav-item" key={key} title={name} aria-current={view === "history" && !history.pinned && key === history.kind ? "page" : undefined} onClick={() => {
+          <button type="button" className="nav-item" key={key} title={name} aria-current={view === "history" && !history.pinned && key === history.kind ? "page" : undefined} onClick={() => {
             showView("history");
             history.filters({ kind: key, pinned: false, tag: "", query: "" });
-          }}><Icon size={16} className={"type-" + tint} /><span>{name}</span><small>{history.summary?.counts[key] ?? 0}</small></button>)}</div>
+          }}><Icon size={16} className={"type-" + tint} aria-hidden="true" /><span>{name}</span><small>{history.summary?.counts[key] ?? 0}</small></button>)}</div>
         {!!history.summary?.tags.length && <div className="rail-tags">
           <div className="rail-heading"><span>Quick tags</span></div>
           <div className="nav-group">{history.summary.tags.slice(0, 6).map(([tag, count]) =>
-            <button className="nav-item" key={tag} title={tag} aria-pressed={view === "history" && history.tag === tag} onClick={() => {
+            <button type="button" className="nav-item" key={tag} title={tag} aria-pressed={view === "history" && history.tag === tag} onClick={() => {
               showView("history"); history.filters({ tag: tag === history.tag ? "" : tag });
-            }}><Tag size={14} /><span>{tag}</span><small>{count}</small></button>)}</div>
+            }}><Tag size={14} aria-hidden="true" /><span>{tag}</span><small>{count}</small></button>)}</div>
         </div>}
-        <button className="circle-summary" title={encrypted.detail} onClick={() => showView("circle")}>
-          <span className="circle-icon"><UsersRound size={16} /></span>
-          <span><strong>Device Circle</strong><small>{peerCount ? onlinePeers + " online" : "Local only"}</small></span>
+        <button type="button" className="circle-summary" title={encrypted.detail} onClick={() => showView("circle")}>
+          <span className="circle-icon"><UsersRound size={16} aria-hidden="true" /></span>
+          <span>
+            <strong>Device Circle</strong>
+            <small className={onlinePeers > 0 ? "is-online" : "is-local"}>
+              {peerCount ? onlinePeers + " online" : "Local only"}
+            </small>
+          </span>
         </button>
       </nav>
       {view === "history" && <main className="history-workspace">
         <section className="history-feed" aria-label="Clipboard history">
           <div className="feed-heading">
             <div className="feed-title"><h1>{historyTitle}</h1>
-              <span className="caption muted">{clipCount}</span></div>
+              <span className="caption muted">{history.searching && history.items.length > 0 ? "Updating…" : clipCount}</span></div>
             <div className="row">
-              {undo && <button className="button ghost removal-chip" onClick={history.undo} title="Undo removal"><Clock3 size={14} />Recently removed · {countdown}</button>}
-              {activeItem && <button className="icon-button" aria-label="Toggle clip details" title="Toggle clip details (Space)" aria-pressed={inspector}
+              {undo && <RemovalChip key={undo.id} batch={undo} onUndo={history.undo} />}
+              {activeItem && <button type="button" className="icon-button" aria-label="Toggle clip details" title="Toggle clip details (Space)" aria-pressed={inspector}
                 onClick={() => setInspector(value => !value)}><PanelRight size={17} /></button>}
             </div>
           </div>
-          {(history.tag || !status.capture_enabled) && <div className="feed-filters">
-            {history.tag && <button className="filter" aria-pressed="true" onClick={() => history.filters({ tag: "" })}>{history.tag}<X size={12} /></button>}
-            {!status.capture_enabled && <span className="pill paused"><Pause size={12} />Paused</span>}
+          {(history.tag || capturePaused || status.wayland_exclusion_limited) && <div className="feed-filters">
+            {history.tag && <button type="button" className="filter" aria-pressed="true" onClick={() => history.filters({ tag: "" })}>{history.tag}<X size={12} aria-hidden="true" /></button>}
+            {!status.capture_enabled && <span className="pill paused"><Pause size={12} aria-hidden="true" />Capture paused</span>}
+            {status.capture_enabled && !status.automatic_clipboard_sync && <button type="button" className="pill paused" title="Automatic clipboard sync is off. Click to open Sync settings." onClick={() => showView("settings", { anchor: "settings-sync" })}><Pause size={12} aria-hidden="true" />Manual sync only</button>}
+            {status.wayland_exclusion_limited && <span className="pill" title="Wayland does not expose the active source window to clipboard tools, so per-app exclusions are limited.">Wayland source attribution limited</span>}
           </div>}
-          <div className="history-scroll" aria-busy={history.loading}>
+          <div className="history-scroll" aria-busy={history.loading || history.searching}>
             {history.listError && <div className={history.items.length ? "history-error" : "empty"} role="alert">
-              <p>Couldn’t refresh clips.</p><small>{history.listError}</small><button className="button secondary" onClick={refresh}>Try again</button>
+              <p>Couldn’t refresh clips. Your saved history is intact.</p><small>{history.listError}</small><button type="button" className="button secondary" onClick={refresh}>Try again</button>
             </div>}
             {!history.items.length && !history.listError && <div className="empty">
-              <ClipboardList size={42} /><h2>{history.loading ? "Loading clips…" : hasHistoryFilter ? "No matching clips" : history.pinned ? "No pinned clips" : history.kind ? "No clips of this type yet" : "Your history is empty"}</h2>
-              {!history.loading && <p>{hasHistoryFilter ? "Try a different search or tag." : history.pinned ? "Pin a clip to keep it within reach." : "Copy something and it’ll appear here."}</p>}
+              <ClipboardList size={42} aria-hidden="true" />
+              <h2>{history.loading ? "Loading clips…" : hasHistoryFilter ? "No matching clips" : "Copy anything to start"}</h2>
+              {!history.loading && <p>
+                {history.query || history.tag
+                  ? "No clips match the current search or tag. Clear your filters to view full history."
+                  : history.pinned
+                    ? "Pin important text, links, or images so they stay at the top of your feed."
+                    : history.kind
+                      ? `Clips of type ${historyTitle.toLowerCase()} will appear here as soon as you copy one.`
+                      : "Copied text, links, code, colors, images, and files appear here, encrypted on this device."}
+              </p>}
+              {!history.loading && (hasHistoryFilter ? (
+                <button type="button" className="button secondary" onClick={() => history.filters({ query: "", tag: "", kind: null, pinned: false })}>
+                  Show all history
+                </button>
+              ) : status.capture_now_available ? (
+                <button type="button" className="button primary" disabled={captureBusy} onClick={() => void capture()}>
+                  <Zap size={15} aria-hidden="true" />{captureBusy ? "Capturing…" : "Capture current clipboard"}
+                </button>
+              ) : null)}
             </div>}
             {history.items.map((item, index) => {
               const section = sectionFor(item, history.now);
@@ -562,7 +779,7 @@ export default function App() {
                   <h2 className="feed-section">{section}</h2>}
                 <ClipCard item={item} selfId={status.device_id} active={activeItem?.id === item.id} now={history.now}
                   sequence={history.multi.indexOf(item.id) + 1} fresh={Boolean(syncUntil && item.origin_device_id !== status.device_id && history.now - item.created_ms < 2000)}
-                  dragItems={history.multi.includes(item.id) ? history.multi.map(id => history.items.find(clip => clip.id === id)!) : []}
+                  dragItems={history.multi.includes(item.id) ? history.multi.map(id => history.items.find(clip => clip.id === id)!).filter(Boolean) : []}
                   actions={history.actions} onToggle={() => history.toggle(item.id)}
                   onOcr={() => { history.setActive(item.id); showDetails("ocr", item.id); }}
                   onSelect={event => {
@@ -571,29 +788,36 @@ export default function App() {
                   }} />
               </div>;
             })}
-            {history.hasMore && <button className="button secondary load-more" disabled={history.loading} onClick={history.loadMore}>Load more clips</button>}
+            {history.hasMore && <button type="button" className="button secondary load-more" disabled={history.searching} onClick={history.loadMore}>{history.searching ? "Loading…" : "Load more clips"}</button>}
           </div>
+          {historyDragActive && <div className="history-drop-overlay" aria-hidden="true">
+            <Upload size={28} />
+            <strong>Drop files or folders to add to clipboard history</strong>
+          </div>}
           {history.multi.length > 0 && <div className="selection-bar">
             <strong>{history.multi.length} selected</strong>
-            {status.native_clipboard && <><button className="button primary" disabled={history.pasting} onClick={() => void history.pasteOrder()}>
+            {status.native_clipboard && <><button type="button" className="button primary" disabled={history.pasting} onClick={() => void history.pasteOrder()}>
               {history.pasting ? "Pasting…" : "Paste in order"}</button>
-              <button className="button ghost" disabled={history.pasting} onClick={() => void history.pasteOrder(true)}>Plain</button></>}
-            <button className="icon-button danger-text" aria-label="Remove selected clips" title="Remove selected clips" onClick={() => history.actions.remove(history.items.filter(item => history.multi.includes(item.id)))}><Trash2 size={16} /></button>
-            <button className="icon-button" aria-label="Clear selection" title="Clear selection" onClick={history.clearSelection}><X size={16} /></button>
+              <button type="button" className="button ghost" disabled={history.pasting} onClick={() => void history.pasteOrder(true)}>Plain</button></>}
+            <button type="button" className="icon-button danger-text" aria-label="Remove selected clips" title="Remove selected clips (Del)" onClick={() => history.actions.remove(history.items.filter(item => history.multi.includes(item.id)))}><Trash2 size={16} /></button>
+            <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)" onClick={history.clearSelection}><X size={16} /></button>
           </div>}
         </section>
         {inspector && activeItem && <Inspector item={activeItem} key={activeItem.id} origin={status.peers.find(peer => peer.device_id === activeItem.origin_device_id)}
           onClose={() => { setInspector(false); setStartAction(null); }}
-          startAction={startAction?.itemId === activeItem.id ? startAction.action : null}
-          actions={history.actions} nativeClipboard={status.native_clipboard} />}
+          startAction={startAction?.itemId === activeItem.id ? { seq: startAction.seq, action: startAction.action } : null}
+          onStartActionHandled={() => setStartAction(null)}
+          actions={history.actions} nativeClipboard={status.native_clipboard} plugins={plugins} />}
       </main>}
       {view === "send" && <SendFilesPage status={status} transfers={transfers} droppedPaths={droppedPaths}
         nativeDragActive={nativeDragActive}
-        clearDroppedPaths={() => setDroppedPaths([])} run={run} notify={notify} />}
+        clearDroppedPaths={clearDroppedPaths} run={run} notify={notify} />}
       {view === "circle" && <CircleHub status={status} nearby={nearby} run={run} notify={notify} pairOnOpen={pairOnOpen} />}
       {view === "settings" && <Settings status={status} appearance={appearance} changeAppearance={changeAppearance}
         updateInfo={updateInfo} updateProgress={updateProgress} checkingUpdate={checkingUpdate} installingUpdate={installingUpdate}
         onCheckUpdates={checkUpdates} onInstallUpdate={installUpdate}
+        focusSection={settingsAnchor} onFocusSectionHandled={() => setSettingsAnchor(null)}
+        plugins={plugins} onRefreshPlugins={refreshPlugins}
         run={run} notify={notify} removeUnpinned={history.clearUnpinned} />}
     </div>
     {toastStack}

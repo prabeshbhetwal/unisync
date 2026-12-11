@@ -1,14 +1,20 @@
 use crate::crypto::{hkdf_sha256_32, xchacha_open, xchacha_seal, CryptoError};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
 use unisync_protocol::{DEFAULT_LOCAL_REF_THRESHOLD_BYTES, FILE_CHUNK_SIZE};
+use zeroize::Zeroizing;
 
 pub(crate) const MAX_MEMORY_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_VERIFIED_REFS: usize = 512;
+const MAX_READ_CACHE_ENTRIES: usize = 4;
+const MAX_READ_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const READ_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum BlobError {
@@ -31,17 +37,107 @@ struct VerifiedSource {
     modified: SystemTime,
 }
 
+struct CachedBlob {
+    bytes: Arc<Vec<u8>>,
+    cached_at: Instant,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct DecryptedBlobCache {
+    entries: HashMap<[u8; 32], CachedBlob>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl DecryptedBlobCache {
+    fn prune_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, entry| {
+            let keep = now.saturating_duration_since(entry.cached_at) < READ_CACHE_TTL;
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(entry.bytes.len());
+            }
+            keep
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn get(&mut self, hash: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        let now = Instant::now();
+        self.prune_expired(now);
+        let entry = self.entries.get_mut(hash)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.bytes))
+    }
+
+    fn insert(&mut self, hash: [u8; 32], bytes: Arc<Vec<u8>>) {
+        let size = bytes.len();
+        if size > MAX_READ_CACHE_BYTES {
+            return;
+        }
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some(prev) = self.entries.remove(&hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+        }
+        while self.entries.len() >= MAX_READ_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(size) > MAX_READ_CACHE_BYTES
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.entries.insert(
+            hash,
+            CachedBlob {
+                bytes,
+                cached_at: now,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn remove(&mut self, hash: &[u8; 32]) {
+        if let Some(prev) = self.entries.remove(hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+        }
+    }
+}
+
 /// Encrypted-at-rest local blob store with 1 MiB chunked streaming and BLAKE3 verification.
 ///
 /// Local files larger than 32 MiB (`DEFAULT_LOCAL_REF_THRESHOLD_BYTES`) can be referenced
 /// in place without copying them into UniSync's cache; smaller files and images are sealed
 /// with `XChaCha20-Poly1305` on disk using keys derived from `blob_master_key`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BlobStore {
     root: PathBuf,
-    master_key: [u8; 32],
+    master_key: Zeroizing<[u8; 32]>,
     ref_threshold: u64,
     verified_refs: Arc<Mutex<HashMap<PathBuf, VerifiedSource>>>,
+    read_cache: Arc<Mutex<DecryptedBlobCache>>,
+}
+
+impl fmt::Debug for BlobStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlobStore")
+            .field("root", &self.root)
+            .field("master_key", &"<redacted>")
+            .field("ref_threshold", &self.ref_threshold)
+            .finish()
+    }
 }
 
 impl BlobStore {
@@ -50,8 +146,9 @@ impl BlobStore {
         fs::create_dir_all(&root)?;
         Ok(Self {
             verified_refs: Default::default(),
+            read_cache: Default::default(),
             root,
-            master_key,
+            master_key: Zeroizing::new(master_key),
             ref_threshold: DEFAULT_LOCAL_REF_THRESHOLD_BYTES,
         })
     }
@@ -70,8 +167,20 @@ impl BlobStore {
         self.root.join(&hex_hash[..2]).join(format!("{hex_hash}.enc"))
     }
 
-    fn derive_blob_key(&self, hash: &[u8; 32]) -> Result<[u8; 32], BlobError> {
-        Ok(hkdf_sha256_32(hash, &self.master_key, b"unisync-local-blob-v1")?)
+    fn derive_blob_key(&self, hash: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, BlobError> {
+        Ok(Zeroizing::new(hkdf_sha256_32(
+            hash,
+            self.master_key.as_slice(),
+            b"unisync-local-blob-v1",
+        )?))
+    }
+
+    fn cache_verified_ref(&self, path: PathBuf, stamp: VerifiedSource) {
+        let mut refs = self.verified_refs.lock().expect("verified refs");
+        if !refs.contains_key(&path) && refs.len() >= MAX_VERIFIED_REFS {
+            refs.clear();
+        }
+        refs.insert(path, stamp);
     }
 
     /// Encrypts and writes raw bytes into the content-addressed blob cache, returning its BLAKE3 hash.
@@ -88,12 +197,33 @@ impl BlobStore {
         let (nonce, ct) = xchacha_seal(&key, &hash, plaintext)?;
 
         let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
-        let mut f = File::create(&tmp)?;
-        // Format: 24-byte nonce || ciphertext
-        f.write_all(&nonce)?;
-        f.write_all(&ct)?;
-        f.sync_all()?;
-        fs::rename(&tmp, &path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp)?;
+            // Format: 24-byte nonce || ciphertext
+            f.write_all(&nonce)?;
+            f.write_all(&ct)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(BlobError::Io(e));
+        }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            // Content-addressed: if a concurrent writer just committed the same BLAKE3 file, succeed.
+            if path.exists() {
+                return Ok(hash);
+            }
+            return Err(BlobError::Io(e));
+        }
         Ok(hash)
     }
 
@@ -102,14 +232,20 @@ impl BlobStore {
         self.get_bytes_bounded(hash, u64::MAX)
     }
 
-    pub(crate) fn get_bytes_bounded(&self, hash: &[u8;32], max_plain: u64) -> Result<Vec<u8>, BlobError> {
+    pub(crate) fn get_bytes_bounded(
+        &self,
+        hash: &[u8; 32],
+        max_plain: u64,
+    ) -> Result<Vec<u8>, BlobError> {
         let path = self.blob_path(hash);
         if !path.exists() {
             return Err(BlobError::NotFound(hex::encode(hash)));
         }
         let mut raw = Vec::new();
         let limit = max_plain.saturating_add(40);
-        File::open(&path)?.take(limit.saturating_add(1)).read_to_end(&mut raw)?;
+        File::open(&path)?
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut raw)?;
         if raw.len() as u64 > limit {
             return Err(BlobError::OutOfRange);
         }
@@ -137,6 +273,7 @@ impl BlobStore {
 
     /// Deletes a blob from the encrypted local cache (no-op if already absent).
     pub fn delete_blob(&self, hash: &[u8; 32]) -> Result<(), BlobError> {
+        self.read_cache.lock().expect("blob read cache").remove(hash);
         let path = self.blob_path(hash);
         if path.exists() {
             fs::remove_file(path)?;
@@ -161,7 +298,7 @@ impl BlobStore {
         Ok((*hasher.finalize().as_bytes(), total))
     }
 
-    /// Ingests a local file:
+    /// Ingests a local file in a single pass:
     /// - If `size <= ref_threshold` (default 32 MiB), copies into encrypted cache and returns `(hash, size, None)`.
     /// - If `size > ref_threshold`, hashes in place and returns `(hash, size, Some(canonical_path))` (zero disk duplication).
     pub fn ingest_local_file(
@@ -170,25 +307,21 @@ impl BlobStore {
     ) -> Result<([u8; 32], u64, Option<PathBuf>), BlobError> {
         let path = path.as_ref();
         let before = fs::metadata(path)?;
-        let (hash, size) = Self::hash_local_file(path)?;
-        if size > self.ref_threshold {
-            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            if let Ok(modified) = before.modified() {
-                let after = fs::metadata(&canonical)?;
-                if after.modified()? == modified && before.len() == size && after.len() == size {
-                    self.verified_refs.lock().expect("verified refs").insert(
-                        canonical.clone(),
-                        VerifiedSource {
-                            hash,
-                            size,
-                            modified,
-                        },
-                    );
-                }
+        if before.len() <= self.ref_threshold {
+            let mut bytes = Vec::with_capacity(before.len().min(4 * 1024 * 1024) as usize);
+            File::open(path)?
+                .take(self.ref_threshold.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 <= self.ref_threshold {
+                let stored_hash = self.put_bytes(&bytes)?;
+                return Ok((stored_hash, bytes.len() as u64, None));
             }
-            Ok((hash, size, Some(canonical)))
-        } else {
-            let mut bytes = Vec::new();
+            // File grew past `ref_threshold` concurrently; fall through to streaming in-place ref.
+        }
+
+        let (hash, size) = Self::hash_local_file(path)?;
+        if size <= self.ref_threshold {
+            let mut bytes = Vec::with_capacity(size as usize);
             File::open(path)?
                 .take(self.ref_threshold.saturating_add(1))
                 .read_to_end(&mut bytes)?;
@@ -196,8 +329,24 @@ impl BlobStore {
                 return Err(BlobError::OutOfRange);
             }
             let stored_hash = self.put_bytes(&bytes)?;
-            Ok((stored_hash, bytes.len() as u64, None))
+            return Ok((stored_hash, bytes.len() as u64, None));
         }
+
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(modified) = before.modified() {
+            let after = fs::metadata(&canonical)?;
+            if after.modified()? == modified && before.len() == size && after.len() == size {
+                self.cache_verified_ref(
+                    canonical.clone(),
+                    VerifiedSource {
+                        hash,
+                        size,
+                        modified,
+                    },
+                );
+            }
+        }
+        Ok((hash, size, Some(canonical)))
     }
 
     /// Reads a 1 MiB-aligned chunk either from an in-place referenced file or from the encrypted cache.
@@ -236,10 +385,7 @@ impl BlobStore {
                             actual: actual.to_hex().to_string(),
                         });
                     }
-                    self.verified_refs
-                        .lock()
-                        .expect("verified refs")
-                        .insert(ref_path.to_owned(), stamp);
+                    self.cache_verified_ref(ref_path.to_owned(), stamp);
                 }
                 if offset > total_size {
                     return Err(BlobError::OutOfRange);
@@ -253,7 +399,18 @@ impl BlobStore {
             }
         }
 
-        let plain = self.get_bytes_bounded(hash, MAX_MEMORY_BLOB_BYTES)?;
+        let cached = self.read_cache.lock().expect("blob read cache").get(hash);
+        let plain = match cached {
+            Some(bytes) => bytes,
+            None => {
+                let decrypted = Arc::new(self.get_bytes_bounded(hash, MAX_MEMORY_BLOB_BYTES)?);
+                self.read_cache
+                    .lock()
+                    .expect("blob read cache")
+                    .insert(*hash, Arc::clone(&decrypted));
+                decrypted
+            }
+        };
         let total_size = plain.len() as u64;
         if offset > total_size {
             return Err(BlobError::OutOfRange);
@@ -297,8 +454,14 @@ impl BlobStore {
             fs::create_dir_all(parent)?;
         }
         let tmp = dest.with_extension(uuid::Uuid::new_v4().to_string());
-        fs::write(&tmp, &plain)?;
-        fs::rename(&tmp, dest)?;
+        if let Err(e) = fs::write(&tmp, &plain) {
+            let _ = fs::remove_file(&tmp);
+            return Err(BlobError::Io(e));
+        }
+        if let Err(e) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(BlobError::Io(e));
+        }
         Ok(dest.to_path_buf())
     }
 }

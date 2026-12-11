@@ -1,7 +1,15 @@
 import { xchacha20poly1305 } from "@noble/ciphers/chacha";
 import { blake3 } from "@noble/hashes/blake3";
 import { decode, encode } from "cborg";
-import { classify, clip, fileClip, language, plain, type Clip } from "./clips";
+import {
+  classify,
+  clip,
+  fileClip,
+  language,
+  plain,
+  type Clip,
+  type FileManifestEntry,
+} from "./clips";
 
 const utf8 = new TextEncoder();
 const hex = (bytes: Uint8Array) =>
@@ -11,17 +19,24 @@ function unhex(value: string, length: number) {
     throw Error("Expected " + length * 2 + " hexadecimal digits.");
   return Uint8Array.from(value.match(/../g)!, (s) => parseInt(s, 16));
 }
+function isLocalhost(hostname: string) {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]" || lower === "::1";
+}
 export function endpoint(value: string) {
-  const url = new URL(value);
+  const url = new URL(value.trim());
+  const allowedProtocol =
+    url.protocol === "https:" ||
+    (url.protocol === "http:" && isLocalhost(url.hostname));
   if (
-    url.protocol !== "https:" ||
+    !allowedProtocol ||
     url.username ||
     url.password ||
     url.search ||
     url.hash
   )
     throw Error(
-      "Enter an HTTPS relay URL without credentials, a query, or a fragment.",
+      "Enter an HTTPS relay URL (or http://localhost / 127.0.0.1) without credentials, a query, or a fragment.",
     );
   return url.href.replace(/\/+$/, "");
 }
@@ -34,6 +49,7 @@ export interface Session extends Access {
   epoch: number;
   key: CryptoKey;
   fingerprint: string;
+  afterSeq: number;
 }
 async function request(
   access: Access,
@@ -55,6 +71,13 @@ async function request(
     signal: AbortSignal.timeout(10000),
   });
 }
+async function parseJsonSafe(response: Response, context: string) {
+  try {
+    return await response.json();
+  } catch {
+    throw Error(`${context} returned an invalid JSON response (HTTP ${response.status}).`);
+  }
+}
 export async function health(value: string) {
   const access = { base: endpoint(value), token: "" };
   for (const path of ["/healthz", "/health"]) {
@@ -62,7 +85,7 @@ export async function health(value: string) {
     if (response.status === 404) continue;
     if (!response.ok)
       throw Error("Health check returned HTTP " + response.status);
-    const data = await response.json();
+    const data = await parseJsonSafe(response, "Health check");
     if (data.ok !== true || !String(data.service).startsWith("unisync-relay"))
       throw Error("Endpoint did not identify a UniSync relay.");
     return String(data.service);
@@ -90,21 +113,37 @@ export async function connect(
     .match(/.{4}/g)!
     .join(" ");
   raw.fill(0);
-  const session = {
+  const session: Session = {
     base: endpoint(base),
     token,
     tag: hex(routing),
     epoch,
     key,
     fingerprint,
+    afterSeq: 0,
   };
   await health(base);
-  const response = await request(
+  // Probe sequenced mailbox first, falling back to legacy /v1/envelopes for older relays.
+  let response = await request(
     session,
-    "/v1/envelopes/" + session.tag + "?since_ms=" + Date.now(),
+    "/v1/mailboxes/" + session.tag + "?after_seq=0&limit=1",
   );
-  if (!response.ok || !Array.isArray(await response.json()))
-    throw Error("Mailbox access failed (HTTP " + response.status + ").");
+  if (response.status === 404) {
+    response = await request(
+      session,
+      "/v1/envelopes/" + session.tag + "?since_ms=" + Date.now(),
+    );
+  }
+  if (!response.ok) {
+    throw Error(
+      response.status === 401
+        ? "Relay rejected the bearer token (HTTP 401)."
+        : "Mailbox access failed (HTTP " + response.status + ").",
+    );
+  }
+  const probe = await parseJsonSafe(response, "Mailbox probe");
+  if (!Array.isArray(probe))
+    throw Error("Mailbox probe returned an unexpected payload.");
   return session;
 }
 async function cipher(session: Session, id: string, nonce: Uint8Array) {
@@ -126,15 +165,29 @@ async function cipher(session: Session, id: string, nonce: Uint8Array) {
   );
   return xchacha20poly1305(key, nonce, Uint8Array.from([...tag, ...suffix]));
 }
+let fallbackOriginId: string | null = null;
 function origin() {
-  let id = localStorage.getItem("unisync.origin");
+  let id: string | null = null;
+  try {
+    id = typeof localStorage !== "undefined" ? localStorage.getItem("unisync.origin") : null;
+  } catch {
+    id = null;
+  }
   if (!id) {
-    id = crypto.randomUUID();
-    localStorage.setItem("unisync.origin", id);
+    id = fallbackOriginId ?? crypto.randomUUID();
+    fallbackOriginId = id;
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem("unisync.origin", id);
+    } catch {
+      // Restricted storage environment; keep in-memory session origin ID.
+    }
   }
   return Array.from(unhex(id.replaceAll("-", ""), 16));
 }
 export async function sealClip(session: Session, item: Clip) {
+  if (item.lazy) {
+    throw Error("On-demand attachments from native devices can’t be re-uploaded from the browser.");
+  }
   const type = {
     text: "Text",
     code: "Text",
@@ -146,13 +199,14 @@ export async function sealClip(session: Session, item: Clip) {
   }[item.kind];
   const mime =
     item.blob?.type || (item.kind === "html" ? "text/html" : "text/plain");
-  if ((item.blob?.size ?? item.text.length) > 200000)
-    throw Error(
-      "Relay transfer is limited to 200 KB. Larger clips stay in this workspace.",
-    );
   const data = item.blob
     ? new Uint8Array(await item.blob.arrayBuffer())
     : utf8.encode(item.text);
+  // Check true UTF-8 / binary byte length before CBOR + JSON array expansion.
+  if (data.length > 200_000)
+    throw Error(
+      "Relay transfer is limited to 200 KB of UTF-8 or attachment bytes. Larger clips stay in this workspace.",
+    );
   const rep = (t: string, m: string, b: Uint8Array) => ({
     rep_type: t,
     mime_type: m,
@@ -207,10 +261,56 @@ export async function send(session: Session, item: Clip) {
   if (body.length > 2 * 1024 * 1024)
     throw Error("Encrypted clip exceeds the relay upload limit.");
   const response = await request(session, "/v1/envelopes", "POST", body);
-  if (!response.ok || !(await response.json()).accepted)
+  if (!response.ok)
     throw Error("Relay rejected the clip (HTTP " + response.status + ").");
+  const ack = await parseJsonSafe(response, "Relay upload");
+  if (!ack?.accepted)
+    throw Error("Relay did not accept the clip.");
 }
 type Envelope = Awaited<ReturnType<typeof sealClip>>;
+function toByteArray(value: unknown): Uint8Array<ArrayBuffer> | null {
+  if (value instanceof Uint8Array) return Uint8Array.from(value);
+  if (Array.isArray(value)) return Uint8Array.from(value as number[]);
+  return null;
+}
+function detectImageMime(bytes: Uint8Array): string {
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38
+  ) {
+    return "image/gif";
+  }
+  return "image/png";
+}
+
+function formatUuid(rawHex: string) {
+  return [
+    rawHex.slice(0, 8),
+    rawHex.slice(8, 12),
+    rawHex.slice(12, 16),
+    rawHex.slice(16, 20),
+    rawHex.slice(20),
+  ].join("-");
+}
 export async function openClip(
   session: Session,
   envelope: Envelope,
@@ -228,65 +328,167 @@ export async function openClip(
   const r = decode(box.decrypt(Uint8Array.from(envelope.ciphertext))).PushPaste;
   if (!r || r.is_deleted || (r.expires_at_ms && r.expires_at_ms <= Date.now()))
     return;
-  const rep = r.representations.find(
-    (v: { rep_type: string }) => v.rep_type === r.primary_type,
-  );
-  if (!rep?.inline_data || !(r.id instanceof Uint8Array) || r.id.length !== 16)
-    return;
+  if (!(r.id instanceof Uint8Array) || r.id.length !== 16) return;
   const captured = Number(r.created_hlc?.physical_ms);
   if (!Number.isFinite(new Date(captured).getTime())) return;
-  const data = Uint8Array.from(rep.inline_data),
-    raw = hex(r.id);
-  const nameRep = r.representations.find(
+  const raw = hex(r.id);
+  const reps = Array.isArray(r.representations) ? r.representations : [];
+  const rep = reps.find(
+    (v: { rep_type: string }) => v.rep_type === r.primary_type,
+  );
+  const textRep = reps.find(
     (v: { rep_type: string }) => v.rep_type === "Text",
   );
-  const name = nameRep?.inline_data
-    ? new TextDecoder().decode(Uint8Array.from(nameRep.inline_data))
-    : "Circle attachment";
-  const text = new TextDecoder().decode(data);
-  const item = ["Image", "File"].includes(r.primary_type)
-    ? fileClip(new Blob([data], { type: rep.mime_type }), name)
-    : clip(
-        text,
-        r.primary_type === "Html"
-          ? "html"
-          : r.is_code_snippet
-            ? "code"
-            : classify(text),
-      );
-  return {
-    ...item,
-    id: [
-      raw.slice(0, 8),
-      raw.slice(8, 12),
-      raw.slice(12, 16),
-      raw.slice(16, 20),
-      raw.slice(20),
-    ].join("-"),
+  const textRepBytes = toByteArray(textRep?.inline_data);
+  const textFallback = textRepBytes ? new TextDecoder().decode(textRepBytes) : "";
+  const source = "Circle · " + String(r.source_app_name || "Device");
+  const common = {
+    id: formatUuid(raw),
     created: captured,
-    source: "Circle · " + String(r.source_app_name || "Device"),
+    source,
     pinned: Boolean(r.is_pinned),
     tags: Array.isArray(r.tags)
       ? r.tags.filter((t: unknown) => typeof t === "string")
       : [],
   };
+
+  // Native Desktop/Mobile Image & File clips carry lazy blob_ref descriptors (inline_data is null).
+  if (["Image", "File"].includes(r.primary_type)) {
+    const inlineBytes = toByteArray(rep?.inline_data);
+    if (inlineBytes) {
+      const name = textFallback || (r.primary_type === "Image" ? "Circle image" : "Circle attachment");
+      const item = fileClip(
+        new Blob([inlineBytes], { type: rep?.mime_type || "application/octet-stream" }),
+        name,
+      );
+      return { ...item, ...common };
+    }
+    const blobRef = rep?.blob_ref ?? reps.find((v: { blob_ref?: unknown }) => v.blob_ref)?.blob_ref;
+    if (!blobRef) return;
+    const totalSize = Number(blobRef.total_size_bytes ?? rep?.size_bytes ?? r.total_size_bytes ?? 0);
+    if (r.primary_type === "Image") {
+      const thumbBytes = toByteArray(blobRef.thumbnail_bytes);
+      const name = String(blobRef.file_name || textFallback || "Circle image");
+      const item: Clip = {
+        ...clip(name, "image", source),
+        name,
+        lazy: true,
+        sizeBytes: totalSize,
+        imageWidth: Number.isFinite(blobRef.image_width) ? Number(blobRef.image_width) : undefined,
+        imageHeight: Number.isFinite(blobRef.image_height) ? Number(blobRef.image_height) : undefined,
+        blob: thumbBytes ? new Blob([thumbBytes], { type: detectImageMime(thumbBytes) }) : undefined,
+        ...common,
+      };
+      return item;
+    }
+    const manifest: FileManifestEntry[] = Array.isArray(blobRef.file_manifest)
+      ? blobRef.file_manifest
+          .filter((entry: unknown) => Boolean(entry && typeof entry === "object"))
+          .map((entry: { relative_path?: unknown; size_bytes?: unknown; is_dir?: unknown }) => ({
+            path: String(entry.relative_path ?? "file"),
+            size: Number(entry.size_bytes ?? 0),
+            isDir: Boolean(entry.is_dir),
+          }))
+      : [];
+    const primaryName =
+      (typeof blobRef.file_name === "string" && blobRef.file_name) ||
+      manifest[0]?.path ||
+      textFallback ||
+      "Circle file";
+    return {
+      ...clip(primaryName, "file", source),
+      name: primaryName,
+      lazy: true,
+      sizeBytes: totalSize,
+      fileManifest: manifest.length ? manifest : undefined,
+      ...common,
+    };
+  }
+
+  // RTF records from native devices: prefer the plain Text representation instead of raw RTF control words.
+  if (r.primary_type === "Rtf" && textFallback) {
+    return {
+      ...clip(textFallback, classify(textFallback), source),
+      ...common,
+    };
+  }
+
+  const primaryBytes = toByteArray(rep?.inline_data) ?? textRepBytes;
+  if (!primaryBytes) return;
+  const text = new TextDecoder().decode(primaryBytes);
+  const item = clip(
+    text,
+    r.primary_type === "Html"
+      ? "html"
+      : r.is_code_snippet
+        ? "code"
+        : r.primary_type === "Color"
+          ? "color"
+          : r.primary_type === "Url"
+            ? "url"
+            : classify(text),
+    source,
+  );
+  return { ...item, ...common };
 }
+
 export async function receive(session: Session) {
-  const response = await request(session, "/v1/envelopes/" + session.tag);
-  if (!response.ok) throw Error("Mailbox returned HTTP " + response.status);
   const clips: Clip[] = [];
   let skipped = 0;
-  for (const envelope of await response.json()) {
-    try {
-      const item = await openClip(session, envelope);
-      if (item) clips.push(item);
-      else skipped++;
-    } catch {
-      skipped++;
+  let nextSeq = session.afterSeq ?? 0;
+
+  // Prefer sequenced mailbox polling so refreshes only fetch newly arrived envelopes.
+  const firstPath = `/v1/mailboxes/${session.tag}?after_seq=${nextSeq}&limit=100`;
+  const firstResp = await request(session, firstPath);
+
+  if (firstResp.status === 404) {
+    const legacyResp = await request(session, "/v1/envelopes/" + session.tag);
+    if (!legacyResp.ok) throw Error("Mailbox returned HTTP " + legacyResp.status);
+    const envelopes = await parseJsonSafe(legacyResp, "Mailbox fetch");
+    if (!Array.isArray(envelopes)) throw Error("Mailbox returned an unexpected payload.");
+    for (const envelope of envelopes) {
+      try {
+        const item = await openClip(session, envelope);
+        if (item) clips.push(item);
+        else skipped++;
+      } catch {
+        skipped++;
+      }
     }
+    return { clips, skipped, nextSeq };
   }
-  return { clips, skipped };
+
+  if (!firstResp.ok) throw Error("Mailbox returned HTTP " + firstResp.status);
+  let page = await parseJsonSafe(firstResp, "Mailbox fetch");
+  for (let round = 0; round < 10; round++) {
+    if (!Array.isArray(page) || page.length === 0) break;
+    let progressed = false;
+    for (const entry of page) {
+      const seq = Number(entry?.sequence);
+      if (Number.isSafeInteger(seq) && seq > nextSeq) {
+        nextSeq = seq;
+        progressed = true;
+      }
+      const envelope = entry?.envelope ?? entry;
+      try {
+        const item = await openClip(session, envelope);
+        if (item) clips.push(item);
+        else skipped++;
+      } catch {
+        skipped++;
+      }
+    }
+    if (page.length < 100 || !progressed) break;
+    const more = await request(
+      session,
+      `/v1/mailboxes/${session.tag}?after_seq=${nextSeq}&limit=100`,
+    );
+    if (!more.ok) break;
+    page = await parseJsonSafe(more, "Mailbox fetch");
+  }
+  return { clips, skipped, nextSeq };
 }
+
 export function inspectUri(value: string) {
   const match = /^unisync:\/\/pair\/v1\/([A-Za-z0-9_-]{1,16384})$/.exec(
     value.trim(),

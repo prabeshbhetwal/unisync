@@ -1,10 +1,18 @@
 //! Native mobile FFI bridge for UniSync (Android JNI + iOS C-ABI).
 //!
-//! Exposes the full `UniSyncEngine` (SQLCipher 4, RFC 9382 SPAKE2 pairing, Signed Device Circle,
+//! Exposes `UniSyncEngine` (SQLCipher 4, RFC 9382 SPAKE2 pairing, Signed Device Circle,
 //! 4-tier E2EE transport with mDNS + Tailscale + iroh QUIC + optional offline relay,
-//! lazy 1 MiB chunked file pull, unlimited-size direct file/folder transfers, Sparkle 2.0
-//! Appcast Ed25519 update checking/verification, and encrypted Argon2id backups) to Android
-//! Kotlin and iOS Swift.
+//! lazy 1 MiB chunked file pull, unlimited-size direct file/folder transfers, and
+//! Sparkle 2.0 Appcast Ed25519 update checking/verification) to Android Kotlin and iOS Swift.
+//!
+//! FFI safety invariants:
+//! - Every `extern "C"` and JNI `extern "system"` entrypoint is wrapped in `catch_unwind`
+//!   so a Rust panic never unwinds across an FFI boundary.
+//! - Mutex poisoning is recovered cleanly without panicking.
+//! - `RUNTIME_SLOT` is NEVER held across network or disk awaits: every async bridge call
+//!   spawns onto Tokio and drops `RUNTIME_SLOT` before waiting on its oneshot/channel.
+//! - Android JNI event callbacks run on a dedicated OS thread off the Tokio worker pool
+//!   and clear pending Java exceptions after every callback invocation.
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -13,18 +21,19 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::raw::c_char;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use tokio::runtime::Runtime;
-use unisync_core::engine::DEFAULT_PIN_PAIRING_TTL_SECS;
-#[cfg(target_os = "android")]
-use unisync_core::engine::DEFAULT_QR_PAIRING_TTL_SECS;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use tokio::runtime::{Builder, Runtime};
+use unisync_core::engine::{DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS};
 use unisync_core::{
     check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key,
-    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe,
-    EngineConfig, EngineEvent, SearchFilter, TransferSnapshot, UniSyncEngine, UpdateTarget,
-    DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
+    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, CryptoError, EngineConfig,
+    EngineEvent, PlatformSecretVault, SearchFilter, SecretVault, StoredSecrets, TransferSnapshot,
+    UniSyncEngine, UpdateTarget, DEFAULT_SPARKLE_FEED_URL,
 };
+#[cfg(not(test))]
+use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
@@ -32,28 +41,295 @@ use unisync_protocol::{
     DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, PlatformKind,
 };
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Maximum image payload accepted across FFI in a single call (64 MiB).
+const MAX_FFI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum serialized secret vault payload accepted across FFI callbacks (64 KiB).
+const MAX_VAULT_BYTES: usize = 64 * 1024;
+/// Magic header distinguishing hardware-wrapped vault files from legacy plaintext CBOR files.
+const WRAPPED_VAULT_MAGIC: &[u8; 8] = b"USKV1\0\0\0";
+
+type RemotePasteCb = Arc<dyn Fn(String) + Send + Sync>;
+type StateChangeCb = Arc<dyn Fn() + Send + Sync>;
+type IosEventCallback = extern "C" fn(kind: u8, item_id: *const c_char);
+type KeychainLoadCallback = unsafe extern "C" fn(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+type KeychainSaveCallback = unsafe extern "C" fn(data: *const u8, len: usize) -> i32;
+type KeychainFreeCallback = unsafe extern "C" fn(ptr: *mut u8, len: usize);
+
+const IOS_EVENT_CHANGED: u8 = 0;
+const IOS_EVENT_REMOTE_PASTE: u8 = 1;
+const IOS_EVENT_PAIRING_COMPLETED: u8 = 2;
+
+#[derive(Default)]
+struct EventCallbacks {
+    on_remote_paste: Option<RemotePasteCb>,
+    on_state_change: Option<StateChangeCb>,
+    on_ios_event: Option<IosEventCallback>,
+}
 
 struct MobileRuntime {
     rt: Runtime,
     engine: Arc<UniSyncEngine>,
+    callbacks: Arc<Mutex<EventCallbacks>>,
     ios_clipboard_imports: Option<PathBuf>,
     #[cfg(any(target_os = "android", test))]
     clipboard_imports: Option<PathBuf>,
 }
 
 static RUNTIME_SLOT: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
-
-// These synchronous controls must stay responsive while the runtime slot
-// is held by unrelated blocking bridge calls (e.g. joining or pulling a file).
 static PAIRING_ENGINE: Mutex<Option<Weak<UniSyncEngine>>> = Mutex::new(None);
-
-type IosEventCallback = extern "C" fn(kind: u8, item_id: *const c_char);
-const IOS_EVENT_CHANGED: u8 = 0;
-const IOS_EVENT_REMOTE_PASTE: u8 = 1;
-const IOS_EVENT_PAIRING_COMPLETED: u8 = 2;
+static REGISTERED_SECRET_VAULT: Mutex<Option<Arc<dyn SecretVault>>> = Mutex::new(None);
 
 fn slot() -> &'static Mutex<Option<MobileRuntime>> {
     RUNTIME_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn lock_slot() -> MutexGuard<'static, Option<MobileRuntime>> {
+    slot().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_pairing() -> MutexGuard<'static, Option<Weak<UniSyncEngine>>> {
+    PAIRING_ENGINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ffi_guard(f: impl FnOnce() -> String) -> String {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| err_str("internal native error"))
+}
+
+fn ffi_void_guard(f: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(f));
+}
+
+/// Optional platform hook allowing Android Keystore / iOS Keychain bridges to register
+/// a `SecretVault` implementation before starting the engine.
+pub fn register_secret_vault(vault: Option<Arc<dyn SecretVault>>) {
+    *REGISTERED_SECRET_VAULT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = vault;
+}
+
+/// Hardware-backed symmetric key wrapper (e.g. AndroidKeyStore AES-256-GCM) used by
+/// [`WrappedFileSecretVault`] to seal `StoredSecrets` at rest.
+pub trait VaultCipher: Send + Sync {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError>;
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError>;
+}
+
+/// Overwrites an on-disk secret file with zeros, syncs, and unlinks it.
+fn secure_erase_file(path: &Path) {
+    use std::io::Write;
+    if !path.is_file() {
+        return;
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len() as usize;
+        if len > 0 {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+                let zeros = vec![0u8; len.min(64 * 1024)];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len());
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk;
+                }
+                let _ = file.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Performs a one-time, verified migration from a legacy plaintext `<data_dir>/identity.vault`
+/// into `vault`, scrubbing the legacy plaintext file only after `vault.load_secrets()` confirms
+/// persistence.
+fn migrate_legacy_identity_vault(
+    legacy_path: &Path,
+    vault: &dyn SecretVault,
+) -> Result<bool, CryptoError> {
+    if !legacy_path.is_file() {
+        return Ok(false);
+    }
+    if vault.load_secrets()?.is_some() {
+        secure_erase_file(legacy_path);
+        return Ok(false);
+    }
+    let legacy = PlatformSecretVault::new(legacy_path);
+    let Some(secrets) = legacy.load_secrets()? else {
+        return Ok(false);
+    };
+    vault.save_secrets(&secrets)?;
+    if vault.load_secrets()?.is_none() {
+        return Err(CryptoError::Vault(
+            "secret vault verification read returned empty after migration".into(),
+        ));
+    }
+    secure_erase_file(legacy_path);
+    Ok(true)
+}
+
+/// File-backed [`SecretVault`] whose payload is authenticated and encrypted by a platform
+/// hardware cipher (`AndroidKeystoreVault.protect`/`unprotect`), with automatic one-time
+/// migration from legacy plaintext `identity.vault`.
+pub struct WrappedFileSecretVault {
+    sealed_path: PathBuf,
+    legacy_path: PathBuf,
+    cipher: Arc<dyn VaultCipher>,
+}
+
+impl WrappedFileSecretVault {
+    pub fn new(sealed_path: PathBuf, legacy_path: PathBuf, cipher: Arc<dyn VaultCipher>) -> Self {
+        Self {
+            sealed_path,
+            legacy_path,
+            cipher,
+        }
+    }
+
+    fn read_sealed(&self) -> Result<StoredSecrets, CryptoError> {
+        let raw = std::fs::read(&self.sealed_path).map_err(|e| CryptoError::Vault(e.to_string()))?;
+        if raw.len() <= WRAPPED_VAULT_MAGIC.len() || &raw[..WRAPPED_VAULT_MAGIC.len()] != WRAPPED_VAULT_MAGIC {
+            return Err(CryptoError::Vault(
+                "sealed identity vault has an invalid header".into(),
+            ));
+        }
+        let plain = Zeroizing::new(self.cipher.unprotect(&raw[WRAPPED_VAULT_MAGIC.len()..])?);
+        ciborium::from_reader(plain.as_slice()).map_err(|e| CryptoError::Serialization(e.to_string()))
+    }
+}
+
+impl SecretVault for WrappedFileSecretVault {
+    fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
+        if self.sealed_path.is_file() {
+            let secrets = self.read_sealed()?;
+            if self.legacy_path.is_file() {
+                secure_erase_file(&self.legacy_path);
+            }
+            return Ok(Some(secrets));
+        }
+        if self.legacy_path.is_file() {
+            let legacy = PlatformSecretVault::new(&self.legacy_path);
+            if let Some(secrets) = legacy.load_secrets()? {
+                self.save_secrets(&secrets)?;
+                // Confirm the hardware-sealed file decrypts cleanly before erasing legacy plaintext.
+                let verified = self.read_sealed()?;
+                secure_erase_file(&self.legacy_path);
+                return Ok(Some(verified));
+            }
+        }
+        Ok(None)
+    }
+
+    fn save_secrets(&self, secrets: &StoredSecrets) -> Result<(), CryptoError> {
+        use std::io::Write;
+        if let Some(parent) = self.sealed_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CryptoError::Vault(e.to_string()))?;
+        }
+        let mut plain = Zeroizing::new(Vec::new());
+        ciborium::into_writer(secrets, &mut *plain)
+            .map_err(|e| CryptoError::Serialization(e.to_string()))?;
+        let wrapped = self.cipher.protect(&plain)?;
+        drop(plain);
+
+        let mut payload = Vec::with_capacity(WRAPPED_VAULT_MAGIC.len() + wrapped.len());
+        payload.extend_from_slice(WRAPPED_VAULT_MAGIC);
+        payload.extend_from_slice(&wrapped);
+
+        let base_name = self
+            .sealed_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("identity.vault.sealed");
+        let tmp = self
+            .sealed_path
+            .with_file_name(format!(".{base_name}.{}.tmp", Uuid::new_v4()));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = opts.open(&tmp)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(e.to_string()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.sealed_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(e.to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// C-ABI callback-backed [`SecretVault`] bridging iOS `SharedKeychainVault` into `UniSyncEngine`.
+struct CKeychainSecretVault {
+    load_cb: KeychainLoadCallback,
+    save_cb: KeychainSaveCallback,
+    free_cb: KeychainFreeCallback,
+}
+
+impl SecretVault for CKeychainSecretVault {
+    fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let status = unsafe { (self.load_cb)(&mut out_ptr, &mut out_len) };
+        if status == 1 {
+            if !out_ptr.is_null() {
+                unsafe { (self.free_cb)(out_ptr, out_len) };
+            }
+            return Ok(None);
+        }
+        if status != 0 {
+            if !out_ptr.is_null() {
+                unsafe { (self.free_cb)(out_ptr, out_len) };
+            }
+            return Err(CryptoError::Vault(format!(
+                "keychain load callback failed (status {status})"
+            )));
+        }
+        if out_ptr.is_null() || out_len == 0 || out_len > MAX_VAULT_BYTES {
+            if !out_ptr.is_null() {
+                unsafe { (self.free_cb)(out_ptr, out_len) };
+            }
+            return Err(CryptoError::Vault(
+                "keychain load callback returned an invalid buffer".into(),
+            ));
+        }
+        let raw = unsafe {
+            let slice = std::slice::from_raw_parts_mut(out_ptr, out_len);
+            let copied = Zeroizing::new(slice.to_vec());
+            slice.zeroize();
+            (self.free_cb)(out_ptr, out_len);
+            copied
+        };
+        let secrets: StoredSecrets = ciborium::from_reader(raw.as_slice())
+            .map_err(|e| CryptoError::Serialization(e.to_string()))?;
+        Ok(Some(secrets))
+    }
+
+    fn save_secrets(&self, secrets: &StoredSecrets) -> Result<(), CryptoError> {
+        let mut plain = Zeroizing::new(Vec::new());
+        ciborium::into_writer(secrets, &mut *plain)
+            .map_err(|e| CryptoError::Serialization(e.to_string()))?;
+        let status = unsafe { (self.save_cb)(plain.as_ptr(), plain.len()) };
+        if status != 0 {
+            return Err(CryptoError::Vault(format!(
+                "keychain save callback failed (status {status})"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -83,13 +359,29 @@ fn err_str(msg: impl Into<String>) -> String {
     .unwrap_or_else(|_| r#"{"ok":false,"error":"unknown"}"#.into())
 }
 
+fn engine_info_json(engine: &UniSyncEngine, already_running: bool) -> serde_json::Value {
+    let mut info = serde_json::json!({
+        "device_id": engine.device_id().to_hex(),
+        "quic_addr": engine.local_quic_addr().to_string(),
+        "iroh_node_id": engine.iroh_node_id(),
+        "app_version": env!("CARGO_PKG_VERSION"),
+    });
+    if already_running {
+        info["already_running"] = serde_json::json!(true);
+    }
+    info
+}
+
 fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Value {
     let origin_name = engine
         .active_members()
         .into_iter()
         .find(|m| m.device_id == rec.origin_device_id)
         .map(|m| m.device_name)
-        .unwrap_or_else(|| rec.origin_device_id.to_hex()[..8].to_string());
+        .unwrap_or_else(|| {
+            let hex = rec.origin_device_id.to_hex();
+            hex.chars().take(8).collect()
+        });
 
     let blob_ref = rec.representations.iter().find_map(|r| r.blob_ref.as_ref());
 
@@ -111,6 +403,8 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "url_title": rec.url_title,
         "total_size_bytes": rec.total_size_bytes,
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
+        "image_width": blob_ref.and_then(|b| b.image_width),
+        "image_height": blob_ref.and_then(|b| b.image_height),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
         "blob_cached": blob_ref.map(|b| engine.bundle_available(b)).unwrap_or(true),
     });
@@ -224,71 +518,190 @@ async fn ffi_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::Presence
     )
 }
 
+enum CallbackDispatch {
+    RemotePaste(String),
+    StateChanged,
+    IosEvent(u8, Option<String>),
+}
+
 fn forward_events(
     rt: &Runtime,
     engine: &Arc<UniSyncEngine>,
-    on_remote_paste: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    on_state_change: Option<Arc<dyn Fn() + Send + Sync>>,
-    on_ios_event: Option<IosEventCallback>,
+    callbacks: Arc<Mutex<EventCallbacks>>,
 ) {
     let eng_clone = engine.clone();
     let mut rx = engine.subscribe();
+
+    // Dedicated OS callback thread keeps blocking foreign callbacks (Android JNI / iOS C)
+    // completely off the Tokio async worker pool and preserves event ordering.
+    let (cb_tx, cb_rx) = std::sync::mpsc::sync_channel::<CallbackDispatch>(256);
+    let cb_state = callbacks.clone();
+    let _ = std::thread::Builder::new()
+        .name("unisync-ffi-cb".into())
+        .spawn(move || {
+            while let Ok(msg) = cb_rx.recv() {
+                let (on_remote, on_change, on_ios) = {
+                    let guard = cb_state.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        guard.on_remote_paste.clone(),
+                        guard.on_state_change.clone(),
+                        guard.on_ios_event,
+                    )
+                };
+                match msg {
+                    CallbackDispatch::RemotePaste(json) => {
+                        if let Some(cb) = on_remote {
+                            let _ = catch_unwind(AssertUnwindSafe(|| cb(json)));
+                        }
+                    }
+                    CallbackDispatch::StateChanged => {
+                        if let Some(cb) = on_change {
+                            let _ = catch_unwind(AssertUnwindSafe(|| cb()));
+                        }
+                    }
+                    CallbackDispatch::IosEvent(kind, item_id) => {
+                        if let Some(cb) = on_ios {
+                            let _ = catch_unwind(AssertUnwindSafe(|| match item_id {
+                                Some(id_str) => {
+                                    if let Ok(cstr) = CString::new(id_str) {
+                                        cb(kind, cstr.as_ptr());
+                                    }
+                                }
+                                None => cb(kind, std::ptr::null()),
+                            }));
+                        }
+                    }
+                }
+            }
+        });
 
     rt.spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(EngineEvent::RemotePasteReceived(rec)) => {
-                    if let Some(cb) = on_ios_event {
-                        let id = CString::new(rec.id.to_string()).expect("UUID contains no NUL");
-                        cb(IOS_EVENT_REMOTE_PASTE, id.as_ptr());
-                    }
-                    if let Some(cb) = &on_remote_paste {
-                        cb(record_to_json(&eng_clone, &rec).to_string());
-                    }
-                    if let Some(cb) = &on_state_change {
-                        cb();
-                    }
+                    let _ = cb_tx.try_send(CallbackDispatch::IosEvent(
+                        IOS_EVENT_REMOTE_PASTE,
+                        Some(rec.id.to_string()),
+                    ));
+                    let json = record_to_json(&eng_clone, &rec).to_string();
+                    let _ = cb_tx.try_send(CallbackDispatch::RemotePaste(json));
+                    let _ = cb_tx.try_send(CallbackDispatch::StateChanged);
                 }
                 Ok(event) => {
-                    if let Some(cb) = on_ios_event {
-                        let kind = if matches!(event, EngineEvent::PairingCompleted { .. }) {
-                            IOS_EVENT_PAIRING_COMPLETED
-                        } else {
-                            IOS_EVENT_CHANGED
-                        };
-                        cb(kind, std::ptr::null());
-                    }
-                    if let Some(cb) = &on_state_change {
-                        cb();
-                    }
+                    let kind = if matches!(event, EngineEvent::PairingCompleted { .. }) {
+                        IOS_EVENT_PAIRING_COMPLETED
+                    } else {
+                        IOS_EVENT_CHANGED
+                    };
+                    let _ = cb_tx.try_send(CallbackDispatch::IosEvent(kind, None));
+                    let _ = cb_tx.try_send(CallbackDispatch::StateChanged);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(cb) = on_ios_event {
-                        cb(IOS_EVENT_CHANGED, std::ptr::null());
-                    }
-                    if let Some(cb) = &on_state_change {
-                        cb();
-                    }
+                    let _ = cb_tx.try_send(CallbackDispatch::IosEvent(IOS_EVENT_CHANGED, None));
+                    let _ = cb_tx.try_send(CallbackDispatch::StateChanged);
                 }
             }
         }
     });
 }
 
+/// Worker stack size for `low_memory` (iOS Share Extension) Tokio runtimes.
+/// Stack pages are lazily committed by the OS, so 1 MiB release / 2 MiB debug keeps
+/// physical RSS low while preventing stack overflows in deep `iroh`/`rustls`/`quinn` frames.
+#[cfg(debug_assertions)]
+const LOW_MEMORY_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(debug_assertions))]
+const LOW_MEMORY_WORKER_STACK_BYTES: usize = 1024 * 1024;
+
+fn build_runtime(low_memory: bool) -> std::io::Result<Runtime> {
+    if low_memory {
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_stack_size(LOW_MEMORY_WORKER_STACK_BYTES)
+            .thread_name("unisync-ext")
+            .enable_all()
+            .build()
+    } else {
+        Runtime::new()
+    }
+}
+
 /// Core shared command dispatcher used by BOTH Android JNI and iOS C-ABI.
 pub mod core_bridge {
     use super::*;
+
+    fn with_engine<T>(f: impl FnOnce(&Arc<UniSyncEngine>) -> T) -> Result<T, &'static str> {
+        let engine = {
+            let guard = lock_slot();
+            let Some(mr) = guard.as_ref() else {
+                return Err("engine not started");
+            };
+            mr.engine.clone()
+        };
+        Ok(f(&engine))
+    }
+
+    /// Runs an async future on the active Tokio runtime while dropping `RUNTIME_SLOT`
+    /// BEFORE awaiting completion, so unrelated bridge calls never stall or deadlock.
+    fn on_runtime<F, T>(make: impl FnOnce(Arc<UniSyncEngine>) -> F) -> Result<T, &'static str>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let receive = {
+            let guard = lock_slot();
+            let Some(mr) = guard.as_ref() else {
+                return Err("engine not started");
+            };
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let work = make(mr.engine.clone());
+            mr.rt.spawn(async move {
+                let _ = send.send(work.await);
+            });
+            receive
+        };
+        receive
+            .recv()
+            .map_err(|_| "The native operation was interrupted.")
+    }
+
+    fn run_async_or_standalone<F, T>(fut: F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let handle = {
+            let guard = lock_slot();
+            guard.as_ref().map(|mr| mr.rt.handle().clone())
+        };
+        if let Some(handle) = handle {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            handle.spawn(async move {
+                let _ = send.send(fut.await);
+            });
+            receive
+                .recv()
+                .map_err(|_| "The native operation was interrupted.".to_string())
+        } else {
+            let rt = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(rt.block_on(fut))
+        }
+    }
 
     pub fn start_engine(
         data_dir: String,
         device_name: String,
         platform: PlatformKind,
         port: u16,
-        on_remote_paste: Option<Arc<dyn Fn(String) + Send + Sync>>,
-        on_state_change: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_remote_paste: Option<RemotePasteCb>,
+        on_state_change: Option<StateChangeCb>,
     ) -> String {
-        start_engine_with_events(
+        start_engine_with_options(
             data_dir,
             device_name,
             platform,
@@ -296,24 +709,40 @@ pub mod core_bridge {
             on_remote_paste,
             on_state_change,
             None,
+            false,
         )
     }
 
-    pub(super) fn start_engine_with_events(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_engine_with_options(
         data_dir: String,
         device_name: String,
         platform: PlatformKind,
         port: u16,
-        on_remote_paste: Option<Arc<dyn Fn(String) + Send + Sync>>,
-        on_state_change: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_remote_paste: Option<RemotePasteCb>,
+        on_state_change: Option<StateChangeCb>,
         on_ios_event: Option<IosEventCallback>,
+        low_memory: bool,
     ) -> String {
-        let mut guard = slot().lock().expect("runtime slot");
-        if guard.is_some() {
-            return ok_str(serde_json::json!({ "already_running": true }));
+        if data_dir.trim().is_empty() {
+            return err_str("data_dir must not be empty");
+        }
+        let mut guard = lock_slot();
+        if let Some(mr) = guard.as_ref() {
+            let mut cbs = mr.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            if on_remote_paste.is_some() {
+                cbs.on_remote_paste = on_remote_paste;
+            }
+            if on_state_change.is_some() {
+                cbs.on_state_change = on_state_change;
+            }
+            if on_ios_event.is_some() {
+                cbs.on_ios_event = on_ios_event;
+            }
+            return ok_str(engine_info_json(&mr.engine, true));
         }
 
-        let rt = match Runtime::new() {
+        let rt = match build_runtime(low_memory) {
             Ok(r) => r,
             Err(e) => return err_str(format!("tokio runtime failed: {e}")),
         };
@@ -329,30 +758,56 @@ pub mod core_bridge {
         };
         let ios_clipboard_imports =
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
+        let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
-        cfg.bind_addr = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            if port == 0 { DEFAULT_QUIC_PORT } else { port },
-        );
+        #[cfg(not(test))]
+        {
+            cfg.bind_addr = SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                if port == 0 { DEFAULT_QUIC_PORT } else { port },
+            );
+        }
+        #[cfg(test)]
+        {
+            // Keep FFI unit tests isolated from host UDP 14129, LAN mDNS, and public iroh DERP
+            // relays so parallel test runs never contend on ports or stall teardown.
+            cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            cfg.enable_mdns = false;
+            cfg.enable_iroh = false;
+            cfg.url_previews_enabled = false;
+        }
+        let registered_vault = REGISTERED_SECRET_VAULT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref vault) = registered_vault {
+            if let Err(err) = migrate_legacy_identity_vault(&legacy_vault_path, vault.as_ref()) {
+                tracing::warn!("legacy identity.vault migration skipped/failed: {err}");
+            }
+        }
+        cfg.secret_vault = registered_vault;
 
         let engine = match rt.block_on(UniSyncEngine::start(cfg)) {
             Ok(e) => e,
-            Err(e) => return err_str(format!("engine start failed: {e}")),
+            Err(e) => {
+                rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                return err_str(format!("engine start failed: {e}"));
+            }
         };
 
-        forward_events(&rt, &engine, on_remote_paste, on_state_change, on_ios_event);
+        let callbacks = Arc::new(Mutex::new(EventCallbacks {
+            on_remote_paste,
+            on_state_change,
+            on_ios_event,
+        }));
+        forward_events(&rt, &engine, callbacks.clone());
 
-        let info = serde_json::json!({
-            "device_id": engine.device_id().to_hex(),
-            "quic_addr": engine.local_quic_addr().to_string(),
-            "iroh_node_id": engine.iroh_node_id(),
-            "app_version": env!("CARGO_PKG_VERSION"),
-        });
-
-        *PAIRING_ENGINE.lock().expect("pairing engine") = Some(Arc::downgrade(&engine));
+        let info = engine_info_json(&engine, false);
+        *lock_pairing() = Some(Arc::downgrade(&engine));
         *guard = Some(MobileRuntime {
             rt,
             engine,
+            callbacks,
             ios_clipboard_imports,
             #[cfg(any(target_os = "android", test))]
             clipboard_imports,
@@ -361,88 +816,106 @@ pub mod core_bridge {
     }
 
     pub fn stop_engine() -> String {
-        let mut guard = slot().lock().expect("runtime slot");
-        if let Some(mr) = guard.take() {
-            *PAIRING_ENGINE.lock().expect("pairing engine") = None;
-            mr.engine.shutdown();
-            drop(mr.rt);
+        let taken = {
+            let mut guard = lock_slot();
+            *lock_pairing() = None;
+            guard.take()
+        };
+        if let Some(mr) = taken {
+            let MobileRuntime { rt, engine, .. } = mr;
+            engine.shutdown();
+            drop(engine);
+            // Bound runtime teardown so stalled blocking DNS/OS threads never hang stop_engine()
+            // indefinitely, and offload if called from inside an async context to avoid Tokio panic.
+            let teardown = std::time::Duration::from_secs(2);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::Builder::new()
+                    .name("unisync-rt-drop".into())
+                    .spawn(move || rt.shutdown_timeout(teardown));
+            } else {
+                rt.shutdown_timeout(teardown);
+            }
         }
         ok_str(serde_json::json!({ "stopped": true }))
     }
 
     pub fn get_status() -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        let self_id = mr.engine.device_id();
-        let snap = mr.engine.circle_snapshot();
-        let prof = mr.engine.local_profile();
-        let presence = mr.rt.block_on(ffi_presence(&mr.engine));
-        let peers = serde_json::to_value(&presence.peers).unwrap_or_else(|_| serde_json::json!([]));
+        match on_runtime(|engine| async move {
+            let self_id = engine.device_id();
+            let snap = engine.circle_snapshot();
+            let prof = engine.local_profile();
+            let presence = ffi_presence(&engine).await;
+            let peers =
+                serde_json::to_value(&presence.peers).unwrap_or_else(|_| serde_json::json!([]));
 
-        ok_str(serde_json::json!({
-            "device_id": self_id.to_hex(),
-            "device_name": prof.device_name,
-            "platform": prof.platform.display_name(),
-            "app_version": env!("CARGO_PKG_VERSION"),
-            "circle_id": snap.as_ref().map(|s| s.latest_epoch.body.circle_id.to_hex()),
-            "circle_epoch": snap.as_ref().map(|s| s.latest_epoch.body.epoch).unwrap_or(0),
-            "quic_addr": mr.engine.local_quic_addr().to_string(),
-            "iroh_node_id": mr.engine.iroh_node_id(),
-            "peers": peers,
-            "nearby_unpaired": presence.nearby_unpaired,
-            "nearby_pairing": mr.engine.nearby_pairing_prompt(),
-        }))
+            ok_str(serde_json::json!({
+                "device_id": self_id.to_hex(),
+                "device_name": prof.device_name,
+                "platform": prof.platform.display_name(),
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "circle_id": snap.as_ref().map(|s| s.latest_epoch.body.circle_id.to_hex()),
+                "circle_epoch": snap.as_ref().map(|s| s.latest_epoch.body.epoch).unwrap_or(0),
+                "quic_addr": engine.local_quic_addr().to_string(),
+                "iroh_node_id": engine.iroh_node_id(),
+                "peers": peers,
+                "nearby_unpaired": presence.nearby_unpaired,
+                "nearby_pairing": engine.nearby_pairing_prompt(),
+            }))
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
     }
 
     pub fn get_clipboard_download_policy() -> String {
-        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
-        match guard.as_ref().and_then(Weak::upgrade) {
+        let engine = lock_pairing().as_ref().and_then(Weak::upgrade);
+        match engine {
             Some(engine) => ok_str(engine.clipboard_download_policy()),
             None => err_str("engine not started"),
         }
     }
 
-    pub fn set_clipboard_download_policy(mode: String, limit_bytes: u64, apply_to_circle: bool) -> String {
+    pub fn set_clipboard_download_policy(
+        mode: String,
+        limit_bytes: u64,
+        apply_to_circle: bool,
+    ) -> String {
         let mode = match mode.as_str() {
             "off" => ClipboardDownloadMode::Off,
             "text_only" => ClipboardDownloadMode::TextOnly,
             "size_limit" => ClipboardDownloadMode::SizeLimit,
             _ => return err_str("invalid clipboard download mode"),
         };
-        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
-        let Some(engine) = guard.as_ref().and_then(Weak::upgrade) else {
+        let engine = lock_pairing().as_ref().and_then(Weak::upgrade);
+        let Some(engine) = engine else {
             return err_str("engine not started");
         };
-        match engine.set_clipboard_download_policy(ClipboardDownloadPolicy { mode, limit_bytes }, apply_to_circle) {
+        match engine.set_clipboard_download_policy(
+            ClipboardDownloadPolicy { mode, limit_bytes },
+            apply_to_circle,
+        ) {
             Ok(state) => ok_str(state),
             Err(error) => err_str(error.to_string()),
         }
     }
 
     pub fn keep_clipboard_item_offline(id: String) -> String {
-        let Ok(id) = Uuid::parse_str(&id) else { return err_str("invalid clipboard item ID"); };
-        let (send, recv) = tokio::sync::oneshot::channel();
-        {
-            let guard = slot().lock().expect("runtime slot");
-            let Some(mr) = guard.as_ref() else { return err_str("engine not started"); };
-            let engine = mr.engine.clone();
-            mr.rt.spawn(async move {
-                let _ = send.send(engine.keep_clipboard_item_offline(id).await);
-            });
-        }
-        match recv.blocking_recv() {
+        let Ok(id) = Uuid::parse_str(&id) else {
+            return err_str("invalid clipboard item ID");
+        };
+        match on_runtime(move |engine| async move { engine.keep_clipboard_item_offline(id).await }) {
             Ok(Ok(())) => ok_str(serde_json::json!({ "kept_offline": true })),
             Ok(Err(error)) => err_str(error.to_string()),
-            Err(_) => err_str("clipboard download interrupted"),
+            Err(e) => err_str(e),
         }
     }
 
-    pub(super) fn clipboard_delivery_status(id: String) -> String {
-        let Ok(id) = Uuid::parse_str(&id) else { return err_str("invalid clipboard item ID"); };
-        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
-        let Some(engine) = guard.as_ref().and_then(Weak::upgrade) else {
+    pub fn clipboard_delivery_status(id: String) -> String {
+        let Ok(id) = Uuid::parse_str(&id) else {
+            return err_str("invalid clipboard item ID");
+        };
+        let engine = lock_pairing().as_ref().and_then(Weak::upgrade);
+        let Some(engine) = engine else {
             return err_str("engine not started");
         };
         match engine.clipboard_delivery_acks(id) {
@@ -457,7 +930,7 @@ pub mod core_bridge {
         if !legacy.is_absolute() || !shared.is_absolute() {
             return err_str("invalid clipboard profile path");
         }
-        let runtime = slot().lock().expect("runtime slot");
+        let runtime = lock_slot();
         if runtime.is_some() {
             return err_str("stop UniSync before migrating clipboard paths");
         }
@@ -465,12 +938,28 @@ pub mod core_bridge {
         if !database.is_file() {
             return ok_str(serde_json::json!({ "rebased": 0 }));
         }
-        let identity = shared.join("identity.vault");
-        if !identity.is_file() {
-            return err_str("migrated clipboard identity is missing");
-        }
+        let identity_path = shared.join("identity.vault");
         let result = (|| -> Result<usize, unisync_core::EngineError> {
-            let identity = unisync_core::PlatformSecretVault::new(identity).load_or_create_identity()?;
+            let custom_vault = REGISTERED_SECRET_VAULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let custom_secrets = match custom_vault {
+                Some(vault) => vault.load_secrets()?,
+                None => None,
+            };
+            let identity = match custom_secrets {
+                Some(secrets) => unisync_core::DeviceIdentity::from_secrets(secrets),
+                None => {
+                    if !identity_path.is_file() {
+                        return Err(unisync_core::EngineError::State(
+                            "migrated clipboard identity is missing".into(),
+                        ));
+                    }
+                    unisync_core::PlatformSecretVault::new(identity_path)
+                        .load_or_create_identity()?
+                }
+            };
             let storage = unisync_core::Storage::open(database, identity.db_master_key())?;
             Ok(storage.rebase_clipboard_profile_paths(&legacy, &shared)?)
         })();
@@ -481,35 +970,35 @@ pub mod core_bridge {
     }
 
     /// Wakes the engine supervisor after the app returns to the foreground.
-    /// Sleep gaps on macOS and Windows are handled inside the engine.
     pub fn refresh_connectivity() -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        mr.engine.refresh_connectivity();
-        ok_str(serde_json::json!({ "refreshed": true }))
+        match with_engine(|engine| {
+            engine.refresh_connectivity();
+            ok_str(serde_json::json!({ "refreshed": true }))
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
     }
 
     pub fn search_items(query: Option<String>, pinned_only: bool, limit: u32) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        match mr.engine.search(&SearchFilter {
-            query,
-            pinned_only,
-            limit,
-            ..Default::default()
-        }) {
-            Ok(items) => {
-                let list: Vec<serde_json::Value> = items
-                    .iter()
-                    .map(|r| record_to_json(&mr.engine, r))
-                    .collect();
-                ok_str(list)
+        let query = query.filter(|q| !q.is_empty());
+        match with_engine(|engine| {
+            match engine.search(&SearchFilter {
+                query,
+                pinned_only,
+                limit,
+                ..Default::default()
+            }) {
+                Ok(items) => {
+                    let list: Vec<serde_json::Value> =
+                        items.iter().map(|r| record_to_json(engine, r)).collect();
+                    ok_str(list)
+                }
+                Err(e) => err_str(e.to_string()),
             }
-            Err(e) => err_str(e.to_string()),
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
         }
     }
 
@@ -530,30 +1019,51 @@ pub mod core_bridge {
         is_sensitive: bool,
         advertised_formats: Vec<String>,
     ) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        let eng = mr.engine.clone();
-        let probe = ClipboardProbe {
-            platform: Some(mr.engine.local_profile().platform),
-            android_is_sensitive: is_sensitive,
-            source_app_name: source_app,
-            advertised_formats,
-            ..Default::default()
-        };
-        match mr
-            .rt
-            .block_on(async move { eng.capture_local_text(text, html, rtf, &probe).await })
-        {
-            Ok(Some(rec)) => ok_str(record_to_json(&mr.engine, &rec)),
-            Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
-            Err(e) => err_str(e.to_string()),
+        match on_runtime(move |engine| async move {
+            let probe = ClipboardProbe {
+                platform: Some(engine.local_profile().platform),
+                android_is_sensitive: is_sensitive,
+                source_app_name: source_app,
+                advertised_formats,
+                ..Default::default()
+            };
+            match engine.capture_local_text(text, html, rtf, &probe).await {
+                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
+                Err(e) => err_str(e.to_string()),
+            }
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
         }
     }
 
     pub fn capture_image(bytes: Vec<u8>, mime_type: String, source_app: Option<String>) -> String {
         capture_image_representations(bytes, mime_type, source_app, None, Vec::new())
+    }
+
+    pub fn capture_image_file(
+        path: String,
+        mime_type: String,
+        source_app: Option<String>,
+    ) -> String {
+        if path.trim().is_empty() {
+            return err_str("image path must not be empty");
+        }
+        let pb = PathBuf::from(path);
+        let meta = match std::fs::metadata(&pb) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return err_str("image path is not a file"),
+            Err(e) => return err_str(format!("cannot read image file: {e}")),
+        };
+        if meta.len() == 0 || meta.len() > MAX_FFI_IMAGE_BYTES as u64 {
+            return err_str("image file exceeds allowed size bounds");
+        }
+        let bytes = match std::fs::read(&pb) {
+            Ok(b) => b,
+            Err(e) => return err_str(format!("cannot read image file: {e}")),
+        };
+        capture_image(bytes, mime_type, source_app)
     }
 
     pub(super) fn capture_image_representations(
@@ -563,24 +1073,27 @@ pub mod core_bridge {
         thumbnail: Option<Vec<u8>>,
         advertised_formats: Vec<String>,
     ) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        let eng = mr.engine.clone();
-        let probe = ClipboardProbe {
-            platform: Some(mr.engine.local_profile().platform),
-            source_app_name: source_app,
-            advertised_formats,
-            ..Default::default()
-        };
-        match mr.rt.block_on(async move {
-            eng.capture_local_image(bytes, mime_type, None, None, thumbnail, &probe)
+        if bytes.is_empty() || bytes.len() > MAX_FFI_IMAGE_BYTES {
+            return err_str("Invalid image bytes.");
+        }
+        match on_runtime(move |engine| async move {
+            let probe = ClipboardProbe {
+                platform: Some(engine.local_profile().platform),
+                source_app_name: source_app,
+                advertised_formats,
+                ..Default::default()
+            };
+            match engine
+                .capture_local_image(bytes, mime_type, None, None, thumbnail, &probe)
                 .await
+            {
+                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
+                Err(e) => err_str(e.to_string()),
+            }
         }) {
-            Ok(Some(rec)) => ok_str(record_to_json(&mr.engine, &rec)),
-            Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
-            Err(e) => err_str(e.to_string()),
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
         }
     }
 
@@ -602,46 +1115,49 @@ pub mod core_bridge {
         report_retained: bool,
         advertised_formats: Vec<String>,
     ) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        let eng = mr.engine.clone();
-        let probe = ClipboardProbe {
-            platform: Some(mr.engine.local_profile().platform),
-            source_app_name: source_app,
-            advertised_formats,
-            ..Default::default()
-        };
-        let mut retained = Vec::new();
-        if report_retained {
-            let threshold = eng.blob_store().ref_threshold();
-            retained.extend(
-                paths
-                    .iter()
-                    .filter(|path| path.metadata().is_ok_and(|meta| meta.len() > threshold))
-                    .cloned(),
-            );
-        }
-        match mr.rt.block_on(eng.capture_local_files(paths, &probe)) {
-            Ok(Some(rec)) => {
-                let mut result = record_to_json(&mr.engine, &rec);
-                if report_retained {
-                    result["retained_paths"] = serde_json::json!(retained);
-                }
-                ok_str(result)
+        match on_runtime(move |engine| async move {
+            let probe = ClipboardProbe {
+                platform: Some(engine.local_profile().platform),
+                source_app_name: source_app,
+                advertised_formats,
+                ..Default::default()
+            };
+            let mut retained = Vec::new();
+            if report_retained {
+                let threshold = engine.blob_store().ref_threshold();
+                retained.extend(
+                    paths
+                        .iter()
+                        .filter(|path| path.metadata().is_ok_and(|meta| meta.len() > threshold))
+                        .cloned(),
+                );
             }
-            Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
-            Err(e) => err_str(e.to_string()),
+            match engine.capture_local_files(paths, &probe).await {
+                Ok(Some(rec)) => {
+                    let mut result = record_to_json(&engine, &rec);
+                    if report_retained {
+                        result["retained_paths"] = serde_json::json!(retained);
+                    }
+                    ok_str(result)
+                }
+                Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
+                Err(e) => err_str(e.to_string()),
+            }
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
         }
     }
 
     pub(super) fn cleanup_ios_clipboard_imports() -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
+        let (engine, root_opt) = {
+            let guard = lock_slot();
+            let Some(mr) = guard.as_ref() else {
+                return err_str("engine not started");
+            };
+            (mr.engine.clone(), mr.ios_clipboard_imports.clone())
         };
-        let Some(root) = &mr.ios_clipboard_imports else {
+        let Some(root) = root_opt else {
             return err_str("no iOS clipboard import directory");
         };
         let root = match root.canonicalize() {
@@ -653,9 +1169,7 @@ pub mod core_bridge {
             Ok(entries) => entries,
             Err(error) => return err_str(error.to_string()),
         };
-        // Import directories contain only app-owned copies. Large files can still
-        // be serving other devices from these paths, including pinned or deleted records.
-        match mr.engine.storage().with_local_source_paths(|referenced| {
+        match engine.storage().with_local_source_paths(|referenced| {
             entries
                 .filter_map(Result::ok)
                 .filter(|entry| {
@@ -682,16 +1196,17 @@ pub mod core_bridge {
     pub(super) fn cleanup_android_clipboard_imports() -> String {
         use std::fs;
 
-        // Serialise with JNI capture and materialisation. Kotlin also holds its capture
-        // lock so no URI is still being staged outside the engine.
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
+        let (engine, imports_opt) = {
+            let guard = lock_slot();
+            let Some(mr) = guard.as_ref() else {
+                return err_str("engine not started");
+            };
+            (mr.engine.clone(), mr.clipboard_imports.clone())
         };
-        let Some(path) = &mr.clipboard_imports else {
+        let Some(path) = imports_opt else {
             return err_str("no Android clipboard import directory");
         };
-        let root = match fs::symlink_metadata(path) {
+        let root = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => match path.canonicalize() {
                 Ok(root) => root,
                 Err(error) => return err_str(error.to_string()),
@@ -717,12 +1232,12 @@ pub mod core_bridge {
             .map(|entry| entry.path())
             .collect();
 
-        // A GC transaction must commit before its former sources become eligible.
-        // Keep both source tables locked through unlink, including tombstones.
-        match mr.engine.storage().with_local_source_paths(|referenced| {
+        match engine.storage().with_local_source_paths(|referenced| {
             let mut removed = 0;
             for stage in stages {
-                let Ok(files) = fs::read_dir(&stage) else { continue };
+                let Ok(files) = fs::read_dir(&stage) else {
+                    continue;
+                };
                 for file in files.filter_map(Result::ok) {
                     let path = file.path();
                     if file.file_type().is_ok_and(|ty| ty.is_file())
@@ -747,21 +1262,12 @@ pub mod core_bridge {
     }
 
     pub(super) fn pull_blob(item_id: String, out_path: String, stage_files: bool) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        mr.rt.block_on(pull_item_blob(
-            mr.engine.clone(),
-            item_id,
-            out_path,
-            stage_files,
-        ))
+        on_runtime(move |engine| pull_item_blob(engine, item_id, out_path, stage_files))
+            .unwrap_or_else(err_str)
     }
 
     pub(super) fn materialize_ios_item(item_id: String, out_path: String) -> String {
-        let result = on_runtime(move |engine| pull_item_blob(engine, item_id, out_path, true));
-        result.unwrap_or_else(err_str)
+        pull_blob(item_id, out_path, true)
     }
 
     async fn pull_item_blob(
@@ -815,34 +1321,55 @@ pub mod core_bridge {
         }
     }
 
-    pub(super) fn item_text(item_id: &str) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
+    pub fn item_text(item_id: &str) -> String {
         let Ok(id) = Uuid::parse_str(item_id) else {
             return err_str("invalid item_id");
         };
-        let rec = match mr.engine.storage().get_item(id) {
-            Ok(Some(rec)) if !rec.is_deleted => rec,
-            Ok(_) => return err_str("item not found"),
-            Err(error) => return err_str(error.to_string()),
-        };
-        let inline = |kind| {
-            rec.representations
-                .iter()
-                .find(|rep| rep.rep_type == kind)
-                .and_then(|rep| rep.inline_data.as_deref())
-        };
-        let plain = [PasteType::Text, PasteType::Url, PasteType::Color]
-            .into_iter()
-            .find_map(|kind| std::str::from_utf8(inline(kind)?).ok());
-        let html = inline(PasteType::Html).and_then(|bytes| std::str::from_utf8(bytes).ok());
-        let rtf = inline(PasteType::Rtf).map(|bytes| B64.encode(bytes));
-        if plain.is_none() && html.is_none() && rtf.is_none() {
-            return err_str("item has no text representation");
-        }
-        ok_str(serde_json::json!({ "text": plain, "html": html, "rtf_b64": rtf }))
+        on_runtime(move |engine| async move {
+            let mut rec = match engine.storage().get_item(id) {
+                Ok(Some(rec)) if !rec.is_deleted => rec,
+                Ok(_) => return err_str("item not found"),
+                Err(error) => return err_str(error.to_string()),
+            };
+            let origin = Some(rec.origin_device_id);
+            for rep in &mut rec.representations {
+                if !matches!(
+                    rep.rep_type,
+                    PasteType::Text
+                        | PasteType::Url
+                        | PasteType::Color
+                        | PasteType::Html
+                        | PasteType::Rtf
+                ) {
+                    continue;
+                }
+                let Some(bref) = rep.blob_ref.as_ref() else {
+                    continue;
+                };
+                if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+                    continue;
+                }
+                if let Ok(bytes) = engine.load_representation_bytes(id, rep, origin).await {
+                    rep.inline_data = Some(bytes);
+                }
+            }
+            let inline = |kind| {
+                rec.representations
+                    .iter()
+                    .find(|rep| rep.rep_type == kind)
+                    .and_then(|rep| rep.inline_data.as_deref())
+            };
+            let plain = [PasteType::Text, PasteType::Url, PasteType::Color]
+                .into_iter()
+                .find_map(|kind| std::str::from_utf8(inline(kind)?).ok());
+            let html = inline(PasteType::Html).and_then(|bytes| std::str::from_utf8(bytes).ok());
+            let rtf = inline(PasteType::Rtf).map(|bytes| B64.encode(bytes));
+            if plain.is_none() && html.is_none() && rtf.is_none() {
+                return err_str("item has no text representation");
+            }
+            ok_str(serde_json::json!({ "text": plain, "html": html, "rtf_b64": rtf }))
+        })
+        .unwrap_or_else(err_str)
     }
 
     // -------------------------------------------------------------------------
@@ -850,10 +1377,6 @@ pub mod core_bridge {
     // -------------------------------------------------------------------------
 
     pub fn send_files(peer_id_hex: String, paths_json: String, note: Option<String>) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let Ok(peer_id) = DeviceId::from_hex(peer_id_hex.trim()) else {
             return err_str("invalid peer device_id");
         };
@@ -862,95 +1385,75 @@ pub mod core_bridge {
             Err(e) => return err_str(format!("invalid paths json: {e}")),
         };
         let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        let eng = mr.engine.clone();
-        match mr.rt.block_on(async move {
+        match on_runtime(move |eng| async move {
             eng.ensure_connected(peer_id).await?;
             eng.send_files_to_peer(peer_id, pbs, note).await
         }) {
-            Ok(snap) => ok_str(transfer_to_json(&snap)),
-            Err(e) => err_str(e.to_string()),
+            Ok(Ok(snap)) => ok_str(transfer_to_json(&snap)),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn list_transfers() -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        let list: Vec<serde_json::Value> = mr
-            .engine
-            .list_transfers()
-            .iter()
-            .map(transfer_to_json)
-            .collect();
-        ok_str(list)
+        match with_engine(|engine| {
+            let list: Vec<serde_json::Value> = engine
+                .list_transfers()
+                .iter()
+                .map(transfer_to_json)
+                .collect();
+            ok_str(list)
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
     }
 
     pub fn accept_transfer(transfer_id: String, save_dir: Option<String>) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let Ok(id) = Uuid::parse_str(transfer_id.trim()) else {
             return err_str("invalid transfer_id");
         };
         let dir = save_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
-        let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.accept_transfer(id, dir).await })
-        {
-            Ok(snap) => ok_str(transfer_to_json(&snap)),
-            Err(e) => err_str(e.to_string()),
+        match on_runtime(move |eng| async move { eng.accept_transfer(id, dir).await }) {
+            Ok(Ok(snap)) => ok_str(transfer_to_json(&snap)),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn decline_transfer(transfer_id: String, reason: Option<String>) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let Ok(id) = Uuid::parse_str(transfer_id.trim()) else {
             return err_str("invalid transfer_id");
         };
-        let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.decline_transfer(id, reason).await })
-        {
-            Ok(()) => ok_str(serde_json::json!({ "declined": true })),
-            Err(e) => err_str(e.to_string()),
+        match on_runtime(move |eng| async move { eng.decline_transfer(id, reason).await }) {
+            Ok(Ok(())) => ok_str(serde_json::json!({ "declined": true })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn cancel_transfer(transfer_id: String, reason: Option<String>) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let Ok(id) = Uuid::parse_str(transfer_id.trim()) else {
             return err_str("invalid transfer_id");
         };
-        let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.cancel_transfer(id, reason).await })
-        {
-            Ok(()) => ok_str(serde_json::json!({ "cancelled": true })),
-            Err(e) => err_str(e.to_string()),
+        match on_runtime(move |eng| async move { eng.cancel_transfer(id, reason).await }) {
+            Ok(Ok(())) => ok_str(serde_json::json!({ "cancelled": true })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn configure_transfers(auto_accept: bool, download_dir: Option<String>) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let dir = download_dir
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-        mr.engine.set_transfer_config(auto_accept, dir);
-        ok_str(serde_json::json!({ "updated": true }))
+        match with_engine(|engine| {
+            engine.set_transfer_config(auto_accept, dir);
+            ok_str(serde_json::json!({ "updated": true }))
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -966,21 +1469,16 @@ pub mod core_bridge {
         let pub_key = pinned_sparkle_public_key();
 
         let fut = async move { check_sparkle_appcast(&url, current, &target, pub_key).await };
-        let res = {
-            let guard = slot().lock().expect("runtime slot");
-            if let Some(mr) = guard.as_ref() {
-                mr.rt.block_on(fut)
-            } else {
-                match Runtime::new() {
-                    Ok(rt) => rt.block_on(fut),
-                    Err(e) => return err_str(e.to_string()),
-                }
-            }
-        };
-        match res {
-            Ok(info) => ok_str(info),
-            Err(e) => err_str(e.to_string()),
+        match run_async_or_standalone(fut) {
+            Ok(Ok(info)) => ok_str(info),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
+    }
+
+    pub fn check_for_updates_current(feed_url: Option<String>) -> String {
+        let target = UpdateTarget::current();
+        check_for_updates(target.os, target.arch, feed_url)
     }
 
     pub fn download_verified_update(
@@ -1005,31 +1503,28 @@ pub mod core_bridge {
             let check = check_sparkle_appcast(&url, current, &target, Some(pub_key)).await?;
             download_and_verify_update(&check, pub_key, &dest, |_, _| {}).await
         };
-        let res = {
-            let guard = slot().lock().expect("runtime slot");
-            if let Some(mr) = guard.as_ref() {
-                mr.rt.block_on(fut)
-            } else {
-                match Runtime::new() {
-                    Ok(rt) => rt.block_on(fut),
-                    Err(e) => return err_str(e.to_string()),
-                }
-            }
-        };
-        match res {
-            Ok(dl) => ok_str(dl),
-            Err(e) => err_str(e.to_string()),
+        match run_async_or_standalone(fut) {
+            Ok(Ok(dl)) => ok_str(dl),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
+    }
+
+    pub fn download_verified_update_current(
+        feed_url: Option<String>,
+        dest_dir: String,
+    ) -> String {
+        let target = UpdateTarget::current();
+        download_verified_update(target.os, target.arch, feed_url, dest_dir)
     }
 
     // -------------------------------------------------------------------------
     // Pairing, Mutations & Relay
     // -------------------------------------------------------------------------
 
-    #[cfg(target_os = "android")]
     pub fn start_pairing(qr_mode: bool) -> String {
-        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
-        let Some(engine) = guard.as_ref().and_then(Weak::upgrade) else {
+        let engine = lock_pairing().as_ref().and_then(Weak::upgrade);
+        let Some(engine) = engine else {
             return err_str("engine not started");
         };
         let (mode, ttl) = if qr_mode {
@@ -1044,9 +1539,8 @@ pub mod core_bridge {
                     .endpoints
                     .iter()
                     .min_by_key(|ep| {
-                        // Prefer Wi-Fi/Ethernet when Android also advertises a cellular IP.
                         let name = ep.interface_name.as_deref().unwrap_or_default();
-                        !(name.starts_with("wlan") || name.starts_with("eth"))
+                        !(name.starts_with("wlan") || name.starts_with("eth") || name.starts_with("en"))
                     })
                     .and_then(|ep| format_socket(&ep.ip, ep.port));
                 ok_str(serde_json::json!({
@@ -1062,15 +1556,15 @@ pub mod core_bridge {
     }
 
     pub fn cancel_pin_pairing() {
-        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
-        if let Some(engine) = guard.as_ref().and_then(Weak::upgrade) {
+        let engine = lock_pairing().as_ref().and_then(Weak::upgrade);
+        if let Some(engine) = engine {
             engine.cancel_pairing_acceptor(Some(PairingMode::Pin6));
         }
     }
 
     pub(super) fn offer_ios_pin() -> String {
-        let guard = PAIRING_ENGINE.lock().expect("pairing engine");
-        let Some(engine) = guard.as_ref().and_then(Weak::upgrade) else {
+        let engine = lock_pairing().as_ref().and_then(Weak::upgrade);
+        let Some(engine) = engine else {
             return err_str("engine not started");
         };
         let profile = engine.local_profile();
@@ -1092,16 +1586,15 @@ pub mod core_bridge {
         }
     }
 
-    pub(super) fn join_ios_pin(target: String, pin: String) -> String {
+    pub fn pair_with_pin_auto(target: String, pin: String) -> String {
         let target = target.trim();
         if target.is_empty() || pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return err_str("Enter the invitation address and six-digit PIN.");
         }
         let target = target.to_owned();
-        let result = on_runtime(move |engine| async move {
+        match on_runtime(move |engine| async move {
             engine.pair_with_pin_auto(&target, &pin, None).await
-        });
-        match result {
+        }) {
             Ok(Ok(peer)) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
                 "peer_id": peer.device_id.to_hex(),
@@ -1111,50 +1604,18 @@ pub mod core_bridge {
         }
     }
 
-    // Wait on the foreign caller's thread, leaving other bridge calls available
-    // while network I/O runs on Tokio.
-    fn on_runtime<F, T>(make: impl FnOnce(Arc<UniSyncEngine>) -> F) -> Result<T, &'static str>
-    where
-        F: std::future::Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let receive = {
-            let guard = slot().lock().expect("runtime slot");
-            let Some(mr) = guard.as_ref() else {
-                return Err("engine not started");
-            };
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            let work = make(mr.engine.clone());
-            mr.rt.spawn(async move {
-                let _ = send.send(work.await);
-            });
-            receive
-        };
-        receive
-            .recv()
-            .map_err(|_| "The native operation was interrupted.")
+    pub(super) fn join_ios_pin(target: String, pin: String) -> String {
+        pair_with_pin_auto(target, pin)
     }
 
     pub fn request_nearby_pairing(device_id: String) -> String {
         let Ok(id) = DeviceId::from_hex(&device_id) else {
             return err_str("invalid device_id");
         };
-        let result = {
-            let guard = slot().lock().expect("runtime slot");
-            let Some(mr) = guard.as_ref() else {
-                return err_str("engine not started");
-            };
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            let engine = mr.engine.clone();
-            mr.rt.spawn(async move {
-                let _ = send.send(engine.request_nearby_pairing(id).await);
-            });
-            receive
-        };
-        match result.recv() {
+        match on_runtime(move |engine| async move { engine.request_nearby_pairing(id).await }) {
             Ok(Ok(peer)) => ok_str(serde_json::json!({ "peer_name": peer.device_name })),
             Ok(Err(error)) => err_str(error.to_string()),
-            Err(_) => err_str("pairing request was interrupted"),
+            Err(e) => err_str(e),
         }
     }
 
@@ -1162,130 +1623,160 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&request_id) else {
             return err_str("invalid request_id");
         };
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        match mr.engine.respond_to_nearby_pairing(id, approve) {
+        match with_engine(|engine| match engine.respond_to_nearby_pairing(id, approve) {
             Ok(()) => ok_str(serde_json::json!({ "responded": true })),
             Err(error) => err_str(error.to_string()),
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
         }
     }
 
     pub fn pair_with_pin(addr: String, pin: String) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        let eng = mr.engine.clone();
         let trimmed = addr.trim().to_string();
-        let res = mr.rt.block_on(async move {
+        match on_runtime(move |eng| async move {
             if let Ok(sock) = trimmed.parse::<SocketAddr>() {
                 eng.pair_with_pin(sock, &pin).await
             } else {
                 eng.pair_with_iroh_pin(&trimmed, &pin).await
             }
-        });
-        match res {
-            Ok(peer) => ok_str(serde_json::json!({
+        }) {
+            Ok(Ok(peer)) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
                 "peer_id": peer.device_id.to_hex(),
             })),
-            Err(e) => err_str(e.to_string()),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn pair_with_qr(uri: String) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.pair_with_qr_uri(&uri).await })
-        {
-            Ok(peer) => ok_str(serde_json::json!({
+        match on_runtime(move |eng| async move { eng.pair_with_qr_uri(&uri).await }) {
+            Ok(Ok(peer)) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
                 "peer_id": peer.device_id.to_hex(),
             })),
-            Err(e) => err_str(e.to_string()),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn delete_item(item_id: String, local_only: bool) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.delete_item(id, local_only).await })
-        {
-            Ok(changed) => ok_str(serde_json::json!({ "deleted": changed })),
-            Err(e) => err_str(e.to_string()),
+        match on_runtime(move |eng| async move { eng.delete_item(id, local_only).await }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({ "deleted": changed })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn restore_item(item_id: String) -> String {
+        let Ok(id) = Uuid::parse_str(&item_id) else {
+            return err_str("invalid uuid");
+        };
+        match on_runtime(move |eng| async move { eng.restore_item(id).await }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({ "restored": changed })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn edit_text(item_id: String, new_text: String, new_html: Option<String>) -> String {
+        let Ok(id) = Uuid::parse_str(&item_id) else {
+            return err_str("invalid uuid");
+        };
+        match on_runtime(move |eng| async move { eng.edit_text(id, new_text, new_html).await }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({ "edited": changed })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn set_tags(item_id: String, tags_json: String) -> String {
+        let Ok(id) = Uuid::parse_str(&item_id) else {
+            return err_str("invalid uuid");
+        };
+        let tags: Vec<String> = match serde_json::from_str(&tags_json) {
+            Ok(v) => v,
+            Err(e) => return err_str(format!("invalid tags json: {e}")),
+        };
+        match on_runtime(move |eng| async move { eng.set_tags(id, tags).await }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({ "updated": changed })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn set_ocr_text(item_id: String, ocr_text: String) -> String {
+        let Ok(id) = Uuid::parse_str(&item_id) else {
+            return err_str("invalid uuid");
+        };
+        match on_runtime(move |eng| async move { eng.set_ocr_text(id, ocr_text).await }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({ "updated": changed })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn set_device_name(device_name: String) -> String {
+        let trimmed = device_name.trim().to_string();
+        if trimmed.is_empty() {
+            return err_str("device_name must not be empty");
+        }
+        match with_engine(|engine| {
+            engine.update_device_name(trimmed.clone());
+            ok_str(serde_json::json!({ "device_name": trimmed }))
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
         }
     }
 
     pub fn set_pinned(item_id: String, pinned: bool) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.set_pinned(id, pinned).await })
-        {
-            Ok(changed) => ok_str(serde_json::json!({ "pinned": pinned, "changed": changed })),
-            Err(e) => err_str(e.to_string()),
+        match on_runtime(move |eng| async move { eng.set_pinned(id, pinned).await }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({ "pinned": pinned, "changed": changed })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn revoke_device(device_id: String, reason: String) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
         let Ok(id) = DeviceId::from_hex(&device_id) else {
             return err_str("invalid device_id");
         };
-        let eng = mr.engine.clone();
-        match mr
-            .rt
-            .block_on(async move { eng.revoke_device(id, reason).await })
-        {
-            Ok(()) => ok_str(serde_json::json!({ "revoked": device_id })),
-            Err(e) => err_str(e.to_string()),
+        match on_runtime(move |eng| async move { eng.revoke_device(id, reason).await }) {
+            Ok(Ok(())) => ok_str(serde_json::json!({ "revoked": device_id })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
         }
     }
 
     pub fn configure_relay(url: Option<String>, token: Option<String>) -> String {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return err_str("engine not started");
-        };
-        mr.engine.configure_relay(url, token);
-        ok_str(serde_json::json!({ "updated": true }))
+        let url = url.filter(|s| !s.trim().is_empty());
+        let token = token.filter(|s| !s.trim().is_empty());
+        match with_engine(|engine| {
+            engine.configure_relay(url, token);
+            ok_str(serde_json::json!({ "updated": true }))
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
     }
 
     pub fn is_file_item(item_id: &str) -> bool {
-        let guard = slot().lock().expect("runtime slot");
-        let Some(mr) = guard.as_ref() else {
-            return false;
-        };
-        Uuid::parse_str(item_id)
-            .ok()
-            .and_then(|id| mr.engine.storage().get_item(id).ok().flatten())
-            .map(|r| r.primary_type == PasteType::File)
-            .unwrap_or(false)
+        with_engine(|engine| {
+            Uuid::parse_str(item_id)
+                .ok()
+                .and_then(|id| engine.storage().get_item(id).ok().flatten())
+                .map(|r| !r.is_deleted && r.primary_type == PasteType::File)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -1299,37 +1790,110 @@ fn into_c_string(s: String) -> *mut c_char {
         .into_raw()
 }
 
-unsafe fn from_c_str(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    CStr::from_ptr(ptr).to_str().ok().map(|s| s.to_string())
+enum CStrInput {
+    Null,
+    InvalidUtf8,
+    Valid(String),
 }
 
+unsafe fn read_c_str(ptr: *const c_char) -> CStrInput {
+    if ptr.is_null() {
+        return CStrInput::Null;
+    }
+    match CStr::from_ptr(ptr).to_str() {
+        Ok(s) => CStrInput::Valid(s.to_owned()),
+        Err(_) => CStrInput::InvalidUtf8,
+    }
+}
+
+unsafe fn required_c_str(ptr: *const c_char, name: &str) -> Result<String, String> {
+    match read_c_str(ptr) {
+        CStrInput::Valid(s) => Ok(s),
+        CStrInput::Null => Err(format!("missing required parameter: {name}")),
+        CStrInput::InvalidUtf8 => Err(format!("invalid UTF-8 in parameter: {name}")),
+    }
+}
+
+unsafe fn optional_c_str(ptr: *const c_char, name: &str) -> Result<Option<String>, String> {
+    match read_c_str(ptr) {
+        CStrInput::Valid(s) => Ok(Some(s)),
+        CStrInput::Null => Ok(None),
+        CStrInput::InvalidUtf8 => Err(format!("invalid UTF-8 in parameter: {name}")),
+    }
+}
+
+/// Frees a JSON string previously returned by any `unisync_ffi_*` or `unisync_ios_*` function.
+///
+/// # Safety
+/// `ptr` must either be null or a pointer returned by this library that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        let _ = CString::from_raw(ptr);
-    }
+    ffi_void_guard(|| {
+        if !ptr.is_null() {
+            let _ = CString::from_raw(ptr);
+        }
+    });
 }
 
+/// Registers (or clears when all callbacks are NULL) a hardware Keychain [`SecretVault`]
+/// backed by C-ABI load/save/free callbacks (used by iOS `SharedKeychainVault`).
+///
+/// # Safety
+/// Every non-null callback pointer must remain valid until `unisync_ffi_stop_engine` completes
+/// or a subsequent call replaces/clears the registered vault.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_register_keychain_vault(
+    load_cb: Option<KeychainLoadCallback>,
+    save_cb: Option<KeychainSaveCallback>,
+    free_cb: Option<KeychainFreeCallback>,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| match (load_cb, save_cb, free_cb) {
+        (None, None, None) => {
+            register_secret_vault(None);
+            ok_str(serde_json::json!({ "registered": false }))
+        }
+        (Some(load_cb), Some(save_cb), Some(free_cb)) => {
+            register_secret_vault(Some(Arc::new(CKeychainSecretVault {
+                load_cb,
+                save_cb,
+                free_cb,
+            })));
+            ok_str(serde_json::json!({ "registered": true }))
+        }
+        _ => err_str("all keychain vault callbacks (load, save, free) must be provided"),
+    }))
+}
+
+/// Starts the iOS engine on the default QUIC port.
+///
+/// # Safety
+/// `data_dir` and `device_name` must be null or valid NUL-terminated UTF-8 C strings.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_start_engine(
     data_dir: *const c_char,
     device_name: *const c_char,
 ) -> *mut c_char {
-    unisync_ffi_start_ios(data_dir, device_name, 0)
+    unisync_ffi_start_ios_with_options(data_dir, device_name, 0, None, false)
 }
 
+/// Starts the iOS engine on `port` without an event callback.
+///
+/// # Safety
+/// `data_dir` and `device_name` must be null or valid NUL-terminated UTF-8 C strings.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_start_ios(
     data_dir: *const c_char,
     device_name: *const c_char,
     port: u16,
 ) -> *mut c_char {
-    unisync_ffi_start_ios_with_events(data_dir, device_name, port, None)
+    unisync_ffi_start_ios_with_options(data_dir, device_name, port, None, false)
 }
 
+/// Starts the iOS engine on `port` with an optional native event callback.
+///
+/// # Safety
+/// `data_dir` and `device_name` must be null or valid NUL-terminated UTF-8 C strings.
+/// `callback`, if non-null, must remain valid until `unisync_ffi_stop_engine` completes.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_start_ios_with_events(
     data_dir: *const c_char,
@@ -1337,84 +1901,147 @@ pub unsafe extern "C" fn unisync_ffi_start_ios_with_events(
     port: u16,
     callback: Option<IosEventCallback>,
 ) -> *mut c_char {
-    let dir = from_c_str(data_dir).unwrap_or_default();
-    let name = from_c_str(device_name).unwrap_or_else(|| "iPhone".into());
-    into_c_string(core_bridge::start_engine_with_events(
-        dir,
-        name,
-        PlatformKind::Ios,
-        port,
-        None,
-        None,
-        callback,
-    ))
+    unisync_ffi_start_ios_with_options(data_dir, device_name, port, callback, false)
+}
+
+/// Starts the iOS engine with an explicit `low_memory` runtime mode for iOS extensions.
+///
+/// # Safety
+/// `data_dir` and `device_name` must be null or valid NUL-terminated UTF-8 C strings.
+/// `callback`, if non-null, must remain valid until `unisync_ffi_stop_engine` completes.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_start_ios_with_options(
+    data_dir: *const c_char,
+    device_name: *const c_char,
+    port: u16,
+    callback: Option<IosEventCallback>,
+    low_memory: bool,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        let dir = match required_c_str(data_dir, "data_dir") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let name = match optional_c_str(device_name, "device_name") {
+            Ok(Some(v)) if !v.trim().is_empty() => v,
+            Ok(_) => "iPhone".into(),
+            Err(e) => return err_str(e),
+        };
+        core_bridge::start_engine_with_options(
+            dir,
+            name,
+            PlatformKind::Ios,
+            port,
+            None,
+            None,
+            callback,
+            low_memory,
+        )
+    }))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ffi_stop_engine() -> *mut c_char {
-    into_c_string(core_bridge::stop_engine())
+    into_c_string(ffi_guard(core_bridge::stop_engine))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ffi_get_status() -> *mut c_char {
-    into_c_string(core_bridge::get_status())
+    into_c_string(ffi_guard(core_bridge::get_status))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ios_get_clipboard_download_policy() -> *mut c_char {
-    into_c_string(core_bridge::get_clipboard_download_policy())
+    into_c_string(ffi_guard(core_bridge::get_clipboard_download_policy))
 }
 
+/// Updates the local or Circle-wide clipboard download policy.
+///
+/// # Safety
+/// `mode` must be a valid NUL-terminated UTF-8 C string (`"off"`, `"text_only"`, or `"size_limit"`).
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ios_set_clipboard_download_policy(
     mode: *const c_char,
     limit_bytes: u64,
     apply_to_circle: bool,
 ) -> *mut c_char {
-    into_c_string(core_bridge::set_clipboard_download_policy(
-        from_c_str(mode).unwrap_or_default(), limit_bytes, apply_to_circle,
-    ))
+    into_c_string(ffi_guard(|| match required_c_str(mode, "mode") {
+        Ok(m) => core_bridge::set_clipboard_download_policy(m, limit_bytes, apply_to_circle),
+        Err(e) => err_str(e),
+    }))
 }
 
+/// Downloads and pins a clipboard attachment for persistent offline access.
+///
+/// # Safety
+/// `id` must be a valid NUL-terminated UTF-8 UUID string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ios_keep_clipboard_item_offline(id: *const c_char) -> *mut c_char {
-    into_c_string(core_bridge::keep_clipboard_item_offline(from_c_str(id).unwrap_or_default()))
+    into_c_string(ffi_guard(|| match required_c_str(id, "id") {
+        Ok(v) => core_bridge::keep_clipboard_item_offline(v),
+        Err(e) => err_str(e),
+    }))
 }
 
+/// Returns the device IDs that have acknowledged durable replication of `id`.
+///
+/// # Safety
+/// `id` must be a valid NUL-terminated UTF-8 UUID string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ios_clipboard_delivery_status(id: *const c_char) -> *mut c_char {
-    into_c_string(core_bridge::clipboard_delivery_status(from_c_str(id).unwrap_or_default()))
+    into_c_string(ffi_guard(|| match required_c_str(id, "id") {
+        Ok(v) => core_bridge::clipboard_delivery_status(v),
+        Err(e) => err_str(e),
+    }))
 }
 
+/// Rebases local clipboard source paths from `legacy_path` to `shared_path` while stopped.
+///
+/// # Safety
+/// `legacy_path` and `shared_path` must be valid NUL-terminated UTF-8 absolute path strings.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ios_rebase_clipboard_paths(
     legacy_path: *const c_char,
     shared_path: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::rebase_ios_clipboard_paths(
-        PathBuf::from(from_c_str(legacy_path).unwrap_or_default()),
-        PathBuf::from(from_c_str(shared_path).unwrap_or_default()),
-    ))
+    into_c_string(ffi_guard(|| {
+        let legacy = match required_c_str(legacy_path, "legacy_path") {
+            Ok(v) => PathBuf::from(v),
+            Err(e) => return err_str(e),
+        };
+        let shared = match required_c_str(shared_path, "shared_path") {
+            Ok(v) => PathBuf::from(v),
+            Err(e) => return err_str(e),
+        };
+        core_bridge::rebase_ios_clipboard_paths(legacy, shared)
+    }))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ffi_refresh_connectivity() -> *mut c_char {
-    into_c_string(core_bridge::refresh_connectivity())
+    into_c_string(ffi_guard(core_bridge::refresh_connectivity))
 }
 
+/// Searches encrypted clipboard history.
+///
+/// # Safety
+/// `query` must be null or a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_search_items(
     query: *const c_char,
     pinned_only: bool,
     limit: u32,
 ) -> *mut c_char {
-    into_c_string(core_bridge::search_items(
-        from_c_str(query),
-        pinned_only,
-        limit,
-    ))
+    into_c_string(ffi_guard(|| match optional_c_str(query, "query") {
+        Ok(q) => core_bridge::search_items(q, pinned_only, limit),
+        Err(e) => err_str(e),
+    }))
 }
 
+/// Alias for `unisync_ffi_search_items`.
+///
+/// # Safety
+/// `query` must be null or a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_search(
     query: *const c_char,
@@ -1424,19 +2051,31 @@ pub unsafe extern "C" fn unisync_ffi_search(
     unisync_ffi_search_items(query, pinned_only, limit)
 }
 
+/// Captures plain text with optional HTML and source application name.
+///
+/// # Safety
+/// `text`, `html`, and `source_app` must be null or valid NUL-terminated UTF-8 C strings.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_capture_text(
     text: *const c_char,
     html: *const c_char,
     source_app: *const c_char,
 ) -> *mut c_char {
-    let txt = from_c_str(text).unwrap_or_default();
-    into_c_string(core_bridge::capture_text(
-        txt,
-        from_c_str(html),
-        from_c_str(source_app),
-        false,
-    ))
+    into_c_string(ffi_guard(|| {
+        let txt = match required_c_str(text, "text") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let h = match optional_c_str(html, "html") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let src = match optional_c_str(source_app, "source_app") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::capture_text(txt, h, src, false)
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1460,219 +2099,515 @@ struct IosFilesInput {
     formats: Vec<String>,
 }
 
-fn from_c_json<T: serde::de::DeserializeOwned>(input: Option<String>) -> Result<T, String> {
-    serde_json::from_str(input.as_deref().unwrap_or_default())
-        .map_err(|error| format!("Invalid clipboard metadata: {error}"))
+fn from_c_json<T: serde::de::DeserializeOwned>(input: &str) -> Result<T, String> {
+    serde_json::from_str(input).map_err(|error| format!("Invalid clipboard metadata: {error}"))
 }
 
+/// Captures rich iOS clipboard text representations from JSON metadata.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 JSON C string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_capture_ios_text(input_json: *const c_char) -> *mut c_char {
-    let input: IosTextInput = match from_c_json(from_c_str(input_json)) {
-        Ok(input) => input,
-        Err(error) => return into_c_string(err_str(error)),
-    };
-    let rtf = match input.rtf.map(|rtf| B64.decode(rtf)).transpose() {
-        Ok(rtf) => rtf,
-        Err(_) => return into_c_string(err_str("Invalid rich text representation.")),
-    };
-    into_c_string(core_bridge::capture_text_representations(
-        input.text,
-        input.html,
-        rtf,
-        Some("iOS".into()),
-        false,
-        input.formats,
-    ))
+    into_c_string(ffi_guard(|| {
+        let raw = match required_c_str(input_json, "input_json") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let input: IosTextInput = match from_c_json(&raw) {
+            Ok(input) => input,
+            Err(error) => return err_str(error),
+        };
+        let rtf = match input.rtf.map(|rtf| B64.decode(rtf)).transpose() {
+            Ok(rtf) => rtf,
+            Err(_) => return err_str("Invalid rich text representation."),
+        };
+        core_bridge::capture_text_representations(
+            input.text,
+            input.html,
+            rtf,
+            Some("iOS".into()),
+            false,
+            input.formats,
+        )
+    }))
 }
 
+/// Captures raw iOS clipboard image bytes with JSON metadata.
+///
+/// # Safety
+/// `bytes` must be valid for reads of `size` bytes, and `input_json` must be a valid NUL-terminated UTF-8 JSON string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_capture_ios_image(
     bytes: *const u8,
     size: usize,
     input_json: *const c_char,
 ) -> *mut c_char {
-    if bytes.is_null() || size == 0 || size > isize::MAX as usize {
-        return into_c_string(err_str("Invalid image bytes."));
-    }
-    let input: IosImageInput = match from_c_json(from_c_str(input_json)) {
-        Ok(input) => input,
-        Err(error) => return into_c_string(err_str(error)),
-    };
-    let thumbnail = match input.thumbnail.map(|value| B64.decode(value)).transpose() {
-        Ok(thumbnail) => thumbnail,
-        Err(_) => return into_c_string(err_str("Invalid thumbnail.")),
-    };
-    into_c_string(core_bridge::capture_image_representations(
-        std::slice::from_raw_parts(bytes, size).to_vec(),
-        input.mime_type,
-        Some("iOS".into()),
-        thumbnail,
-        input.formats,
-    ))
+    into_c_string(ffi_guard(|| {
+        if bytes.is_null() || size == 0 || size > MAX_FFI_IMAGE_BYTES {
+            return err_str("Invalid image bytes.");
+        }
+        let raw = match required_c_str(input_json, "input_json") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let input: IosImageInput = match from_c_json(&raw) {
+            Ok(input) => input,
+            Err(error) => return err_str(error),
+        };
+        let thumbnail = match input.thumbnail.map(|value| B64.decode(value)).transpose() {
+            Ok(thumbnail) => thumbnail,
+            Err(_) => return err_str("Invalid thumbnail."),
+        };
+        let slice = std::slice::from_raw_parts(bytes, size).to_vec();
+        core_bridge::capture_image_representations(
+            slice,
+            input.mime_type,
+            Some("iOS".into()),
+            thumbnail,
+            input.formats,
+        )
+    }))
 }
 
+/// Captures staged iOS clipboard files from JSON metadata.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 JSON string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_capture_ios_files(input_json: *const c_char) -> *mut c_char {
-    let input: IosFilesInput = match from_c_json(from_c_str(input_json)) {
-        Ok(input) => input,
-        Err(error) => return into_c_string(err_str(error)),
-    };
-    into_c_string(core_bridge::capture_files_with_formats(
-        input.paths,
-        Some("iOS".into()),
-        false,
-        input.formats,
-    ))
+    into_c_string(ffi_guard(|| {
+        let raw = match required_c_str(input_json, "input_json") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let input: IosFilesInput = match from_c_json(&raw) {
+            Ok(input) => input,
+            Err(error) => return err_str(error),
+        };
+        core_bridge::capture_files_with_formats(
+            input.paths,
+            Some("iOS".into()),
+            false,
+            input.formats,
+        )
+    }))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ffi_cleanup_ios_clipboard_imports() -> *mut c_char {
-    into_c_string(core_bridge::cleanup_ios_clipboard_imports())
+    into_c_string(ffi_guard(core_bridge::cleanup_ios_clipboard_imports))
 }
 
+/// Returns the full plain text, HTML, and base64 RTF representations for `item_id`.
+///
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_item_text(item_id: *const c_char) -> *mut c_char {
-    into_c_string(core_bridge::item_text(
-        &from_c_str(item_id).unwrap_or_default(),
-    ))
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(id) => core_bridge::item_text(&id),
+        Err(e) => err_str(e),
+    }))
 }
 
-/// For file records, out_path is a staging directory; for images it is a file.
+/// Materializes an item's binary blob or file bundle to `out_path`.
+/// For file records, `out_path` is a staging directory; for images it is a destination file.
+///
+/// # Safety
+/// `item_id` and `out_path` must be valid NUL-terminated UTF-8 strings.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_materialize_item(
     item_id: *const c_char,
     out_path: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::materialize_ios_item(
-        from_c_str(item_id).unwrap_or_default(),
-        from_c_str(out_path).unwrap_or_default(),
-    ))
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(item_id, "item_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let out = match required_c_str(out_path, "out_path") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::materialize_ios_item(id, out)
+    }))
 }
 
+/// Pins or unpins a clipboard item across the Circle.
+///
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_set_pinned(
     item_id: *const c_char,
     pinned: bool,
 ) -> *mut c_char {
-    into_c_string(core_bridge::set_pinned(
-        from_c_str(item_id).unwrap_or_default(),
-        pinned,
-    ))
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(id) => core_bridge::set_pinned(id, pinned),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// Deletes a clipboard item across the Circle (or locally only when `local_only` is true).
+///
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_delete_item(
+    item_id: *const c_char,
+    local_only: bool,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(id) => core_bridge::delete_item(id, local_only),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// Restores a recently deleted clipboard item (60s undo window).
+///
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_restore_item(item_id: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(id) => core_bridge::restore_item(id),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// Edits the text (and optional HTML) content of a clipboard item across the Circle.
+///
+/// # Safety
+/// `item_id` and `new_text` must be valid NUL-terminated UTF-8 strings; `new_html` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_edit_text(
+    item_id: *const c_char,
+    new_text: *const c_char,
+    new_html: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(item_id, "item_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let text = match required_c_str(new_text, "new_text") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let html = match optional_c_str(new_html, "new_html") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::edit_text(id, text, html)
+    }))
+}
+
+/// Replaces tags on a clipboard item across the Circle (`tags_json` is a JSON string array).
+///
+/// # Safety
+/// `item_id` and `tags_json` must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_set_tags(
+    item_id: *const c_char,
+    tags_json: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(item_id, "item_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let tags = match required_c_str(tags_json, "tags_json") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::set_tags(id, tags)
+    }))
+}
+
+/// Stores extracted OCR text on an image clipboard item across the Circle.
+///
+/// # Safety
+/// `item_id` and `ocr_text` must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_set_ocr_text(
+    item_id: *const c_char,
+    ocr_text: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(item_id, "item_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let text = match required_c_str(ocr_text, "ocr_text") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::set_ocr_text(id, text)
+    }))
+}
+
+/// Updates this device's display name announced to Circle peers.
+///
+/// # Safety
+/// `device_name` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_set_device_name(device_name: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(device_name, "device_name") {
+        Ok(name) => core_bridge::set_device_name(name),
+        Err(e) => err_str(e),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn unisync_ffi_start_pairing(qr_mode: bool) -> *mut c_char {
+    into_c_string(ffi_guard(|| core_bridge::start_pairing(qr_mode)))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ffi_offer_ios_pin() -> *mut c_char {
-    into_c_string(core_bridge::offer_ios_pin())
+    into_c_string(ffi_guard(core_bridge::offer_ios_pin))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ffi_cancel_ios_pin() {
-    core_bridge::cancel_pin_pairing();
+    ffi_void_guard(core_bridge::cancel_pin_pairing);
 }
 
+/// Joins an existing Circle via address/NodeId and 6-digit SPAKE2 PIN.
+///
+/// # Safety
+/// `address` and `pin` must be valid NUL-terminated UTF-8 strings.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_join_ios_pin(
     address: *const c_char,
     pin: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::join_ios_pin(
-        from_c_str(address).unwrap_or_default(),
-        from_c_str(pin).unwrap_or_default(),
-    ))
+    into_c_string(ffi_guard(|| {
+        let addr = match required_c_str(address, "address") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let code = match required_c_str(pin, "pin") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::join_ios_pin(addr, code)
+    }))
 }
 
+/// Joins an existing Circle using a `unisync://pair/v1/...` QR URI.
+///
+/// # Safety
+/// `uri` must be a valid NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_pair_with_qr(uri: *const c_char) -> *mut c_char {
-    into_c_string(core_bridge::pair_with_qr(
-        from_c_str(uri).unwrap_or_default(),
-    ))
+    into_c_string(ffi_guard(|| match required_c_str(uri, "uri") {
+        Ok(u) => core_bridge::pair_with_qr(u),
+        Err(e) => err_str(e),
+    }))
 }
 
+/// Initiates a nearby LAN pairing request with `device_id`.
+///
+/// # Safety
+/// `device_id` must be a valid NUL-terminated UTF-8 hex device ID string.
 #[no_mangle]
-pub unsafe extern "C" fn unisync_ffi_request_nearby_pairing(device_id: *const c_char) -> *mut c_char {
-    into_c_string(core_bridge::request_nearby_pairing(from_c_str(device_id).unwrap_or_default()))
+pub unsafe extern "C" fn unisync_ffi_request_nearby_pairing(
+    device_id: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(device_id, "device_id") {
+        Ok(id) => core_bridge::request_nearby_pairing(id),
+        Err(e) => err_str(e),
+    }))
 }
 
+/// Approves or declines a pending nearby pairing prompt.
+///
+/// # Safety
+/// `request_id` must be a valid NUL-terminated UTF-8 UUID string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_respond_to_nearby_pairing(
     request_id: *const c_char,
     approve: bool,
 ) -> *mut c_char {
-    into_c_string(core_bridge::respond_to_nearby_pairing(
-        from_c_str(request_id).unwrap_or_default(),
-        approve,
-    ))
+    into_c_string(ffi_guard(|| match required_c_str(request_id, "request_id") {
+        Ok(id) => core_bridge::respond_to_nearby_pairing(id, approve),
+        Err(e) => err_str(e),
+    }))
 }
 
+/// Revokes a device from the Circle and rotates the Circle epoch key.
+///
+/// # Safety
+/// `device_id` must be a valid NUL-terminated UTF-8 hex ID; `reason` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_revoke_device(
+    device_id: *const c_char,
+    reason: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(device_id, "device_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let why = match optional_c_str(reason, "reason") {
+            Ok(Some(v)) if !v.trim().is_empty() => v,
+            Ok(_) => "revoked from iOS".into(),
+            Err(e) => return err_str(e),
+        };
+        core_bridge::revoke_device(id, why)
+    }))
+}
+
+/// Configures (or clears when null/empty) the optional Tier 4 offline relay URL & token.
+///
+/// # Safety
+/// `url` and `token` must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_configure_relay(
+    url: *const c_char,
+    token: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        let u = match optional_c_str(url, "url") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let t = match optional_c_str(token, "token") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::configure_relay(u, t)
+    }))
+}
+
+/// Initiates an unlimited-size direct file/folder transfer to `peer_id`.
+///
+/// # Safety
+/// `peer_id` and `paths_json` must be valid NUL-terminated UTF-8 strings; `note` may be null.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_send_files(
     peer_id: *const c_char,
     paths_json: *const c_char,
     note: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::send_files(
-        from_c_str(peer_id).unwrap_or_default(),
-        from_c_str(paths_json).unwrap_or_else(|| "[]".into()),
-        from_c_str(note),
-    ))
+    into_c_string(ffi_guard(|| {
+        let peer = match required_c_str(peer_id, "peer_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let paths = match required_c_str(paths_json, "paths_json") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let note_opt = match optional_c_str(note, "note") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::send_files(peer, paths, note_opt)
+    }))
 }
 
 #[no_mangle]
 pub extern "C" fn unisync_ffi_list_transfers() -> *mut c_char {
-    into_c_string(core_bridge::list_transfers())
+    into_c_string(ffi_guard(core_bridge::list_transfers))
 }
 
+/// Accepts an incoming direct file transfer.
+///
+/// # Safety
+/// `transfer_id` must be a valid NUL-terminated UTF-8 UUID string; `save_dir` may be null.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_accept_transfer(
     transfer_id: *const c_char,
     save_dir: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::accept_transfer(
-        from_c_str(transfer_id).unwrap_or_default(),
-        from_c_str(save_dir),
-    ))
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(transfer_id, "transfer_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let dir = match optional_c_str(save_dir, "save_dir") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::accept_transfer(id, dir)
+    }))
 }
 
+/// Declines an incoming direct file transfer.
+///
+/// # Safety
+/// `transfer_id` must be a valid NUL-terminated UTF-8 UUID string; `reason` may be null.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_decline_transfer(
     transfer_id: *const c_char,
     reason: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::decline_transfer(
-        from_c_str(transfer_id).unwrap_or_default(),
-        from_c_str(reason),
-    ))
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(transfer_id, "transfer_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let why = match optional_c_str(reason, "reason") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::decline_transfer(id, why)
+    }))
 }
 
+/// Cancels an active direct file transfer.
+///
+/// # Safety
+/// `transfer_id` must be a valid NUL-terminated UTF-8 UUID string; `reason` may be null.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_cancel_transfer(
     transfer_id: *const c_char,
     reason: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::cancel_transfer(
-        from_c_str(transfer_id).unwrap_or_default(),
-        from_c_str(reason),
-    ))
+    into_c_string(ffi_guard(|| {
+        let id = match required_c_str(transfer_id, "transfer_id") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        let why = match optional_c_str(reason, "reason") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::cancel_transfer(id, why)
+    }))
 }
 
+/// Configures auto-accept and default download directory for direct file transfers.
+///
+/// # Safety
+/// `download_dir` must be null or a valid NUL-terminated UTF-8 path string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_configure_transfers(
     auto_accept: bool,
     download_dir: *const c_char,
 ) -> *mut c_char {
-    into_c_string(core_bridge::configure_transfers(
-        auto_accept,
-        from_c_str(download_dir),
-    ))
+    into_c_string(ffi_guard(|| {
+        let dir = match optional_c_str(download_dir, "download_dir") {
+            Ok(v) => v,
+            Err(e) => return err_str(e),
+        };
+        core_bridge::configure_transfers(auto_accept, dir)
+    }))
 }
 
+/// Checks the Sparkle 2.0 Appcast for a newer verified release for the current target.
+///
+/// # Safety
+/// `feed_url` must be null or a valid NUL-terminated UTF-8 URL string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_check_for_updates(feed_url: *const c_char) -> *mut c_char {
-    into_c_string(core_bridge::check_for_updates(
-        "ios".into(),
-        "aarch64".into(),
-        from_c_str(feed_url),
-    ))
+    into_c_string(ffi_guard(|| match optional_c_str(feed_url, "feed_url") {
+        Ok(url) => core_bridge::check_for_updates_current(url),
+        Err(e) => err_str(e),
+    }))
 }
 
 // -----------------------------------------------------------------------------
@@ -1681,25 +2616,123 @@ pub unsafe extern "C" fn unisync_ffi_check_for_updates(feed_url: *const c_char) 
 
 #[cfg(target_os = "android")]
 mod android_jni {
-    use super::core_bridge;
+    use super::{
+        core_bridge, err_str, ffi_guard, ffi_void_guard, lock_slot, ok_str, register_secret_vault,
+        VaultCipher, WrappedFileSecretVault,
+    };
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
     use jni::sys::{jboolean, jint, jlong, jstring};
-    use jni::JNIEnv;
+    use jni::{JNIEnv, JavaVM};
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use unisync_core::CryptoError;
     use unisync_protocol::PlatformKind;
+
+    struct AndroidKeystoreCipher {
+        vm: Arc<JavaVM>,
+        vault: Arc<GlobalRef>,
+    }
+
+    impl AndroidKeystoreCipher {
+        fn invoke_bytes(&self, method: &str, input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            let mut env = self
+                .vm
+                .attach_current_thread()
+                .map_err(|e| CryptoError::Vault(format!("JNI attach failed: {e}")))?;
+            let j_in = env
+                .byte_array_from_slice(input)
+                .map_err(|e| CryptoError::Vault(format!("JNI byte array allocation failed: {e}")))?;
+            // Kotlin `object AndroidKeystoreVault` compiles `@JvmStatic` methods as
+            // `public static final` only (no instance method). Prefer static dispatch on the
+            // vault's class when available and fall back to instance dispatch for custom objects.
+            let cls = env.get_object_class(self.vault.as_obj()).map_err(|e| {
+                clear_jni_exception(&mut env);
+                CryptoError::Vault(format!("AndroidKeystoreVault class lookup failed: {e}"))
+            })?;
+            let call = if env.get_static_method_id(&cls, method, "([B)[B").is_ok() {
+                env.call_static_method(&cls, method, "([B)[B", &[JValue::Object(&j_in)])
+            } else {
+                clear_jni_exception(&mut env);
+                env.call_method(
+                    self.vault.as_obj(),
+                    method,
+                    "([B)[B",
+                    &[JValue::Object(&j_in)],
+                )
+            };
+            let out_val = match call {
+                Ok(v) => v,
+                Err(e) => {
+                    clear_jni_exception(&mut env);
+                    return Err(CryptoError::Vault(format!(
+                        "AndroidKeystoreVault.{method} failed: {e}"
+                    )));
+                }
+            };
+            let out_obj = match out_val.l() {
+                Ok(o) => o,
+                Err(e) => {
+                    clear_jni_exception(&mut env);
+                    return Err(CryptoError::Vault(format!(
+                        "AndroidKeystoreVault.{method} invalid return: {e}"
+                    )));
+                }
+            };
+            if out_obj.is_null() {
+                clear_jni_exception(&mut env);
+                return Err(CryptoError::Vault(format!(
+                    "AndroidKeystoreVault.{method} returned null"
+                )));
+            }
+            let out_arr = JByteArray::from(out_obj);
+            let bytes = match env.convert_byte_array(out_arr) {
+                Ok(b) => b,
+                Err(e) => {
+                    clear_jni_exception(&mut env);
+                    return Err(CryptoError::Vault(format!(
+                        "AndroidKeystoreVault.{method} byte conversion failed: {e}"
+                    )));
+                }
+            };
+            clear_jni_exception(&mut env);
+            Ok(bytes)
+        }
+    }
+
+    impl VaultCipher for AndroidKeystoreCipher {
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            self.invoke_bytes("protect", plaintext)
+        }
+
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            self.invoke_bytes("unprotect", ciphertext)
+        }
+    }
+
+    fn clear_jni_exception(env: &mut JNIEnv) {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
 
     fn get_str(env: &mut JNIEnv, s: JString) -> String {
         if s.is_null() {
             return String::new();
         }
-        env.get_string(&s).map(|j| j.into()).unwrap_or_default()
+        match env.get_string(&s) {
+            Ok(j) => j.into(),
+            Err(_) => {
+                clear_jni_exception(env);
+                String::new()
+            }
+        }
     }
 
     fn get_opt_str(env: &mut JNIEnv, s: JString) -> Option<String> {
         if s.is_null() {
             return None;
         }
-        let v: String = env.get_string(&s).map(|j| j.into()).unwrap_or_default();
+        let v = get_str(env, s);
         if v.is_empty() {
             None
         } else {
@@ -1707,10 +2740,51 @@ mod android_jni {
         }
     }
 
-    fn ret_str(env: &JNIEnv, s: String) -> jstring {
+    fn ret_str(env: &mut JNIEnv, s: String) -> jstring {
+        clear_jni_exception(env);
         env.new_string(s)
+            .or_else(|_| {
+                clear_jni_exception(env);
+                env.new_string(r#"{"ok":false,"error":"jni string allocation failed"}"#)
+            })
             .map(|j| j.into_raw())
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRegisterKeystoreVault(
+        mut env: JNIEnv,
+        _class: JClass,
+        data_dir: JString,
+        vault_obj: JObject,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            if vault_obj.is_null() {
+                register_secret_vault(None);
+                return ok_str(serde_json::json!({ "registered": false }));
+            }
+            let dir = get_str(&mut env, data_dir);
+            if dir.trim().is_empty() {
+                return err_str("data_dir must not be empty");
+            }
+            let (Ok(vm), Ok(gref)) = (env.get_java_vm(), env.new_global_ref(vault_obj)) else {
+                clear_jni_exception(&mut env);
+                return err_str("failed capturing AndroidKeystoreVault JNI reference");
+            };
+            let cipher: Arc<dyn VaultCipher> = Arc::new(AndroidKeystoreCipher {
+                vm: Arc::new(vm),
+                vault: Arc::new(gref),
+            });
+            let root = PathBuf::from(dir);
+            let wrapped = WrappedFileSecretVault::new(
+                root.join("identity.vault.sealed"),
+                root.join("identity.vault"),
+                cipher,
+            );
+            register_secret_vault(Some(Arc::new(wrapped)));
+            ok_str(serde_json::json!({ "registered": true }))
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1721,24 +2795,29 @@ mod android_jni {
         data_dir: JString,
         passphrase: JString,
     ) -> jstring {
-        use std::os::fd::FromRawFd;
-        if fd < 0 {
-            return ret_str(&env, super::err_str("Cannot read the migration archive"));
-        }
-        // Android's ParcelFileDescriptor gives ownership to Rust via detachFd().
-        let archive = unsafe { std::fs::File::from_raw_fd(fd) };
-        let path = std::path::PathBuf::from(get_str(&mut env, data_dir));
-        let passphrase = zeroize::Zeroizing::new(get_str(&mut env, passphrase));
-        let engine = super::slot().lock().expect("runtime slot");
-        if engine.is_some() {
-            return ret_str(&env, super::err_str("Restore requires a fresh UniSync installation"));
-        }
-        let result = unisync_core::android_migration::restore_android_profile(archive, &passphrase, &path);
-        let response = match result {
-            Ok(_) => super::ok_str(serde_json::json!({})),
-            Err(error) => super::err_str(error.to_string()),
-        };
-        ret_str(&env, response)
+        let resp = ffi_guard(|| {
+            use std::os::fd::FromRawFd;
+            if fd < 0 {
+                return err_str("Cannot read the migration archive");
+            }
+            // Android's ParcelFileDescriptor gives ownership to Rust via detachFd().
+            let archive = unsafe { std::fs::File::from_raw_fd(fd) };
+            let path = std::path::PathBuf::from(get_str(&mut env, data_dir));
+            let passphrase = zeroize::Zeroizing::new(get_str(&mut env, passphrase));
+            let engine = lock_slot();
+            if engine.is_some() {
+                return err_str("Restore requires a fresh UniSync installation");
+            }
+            match unisync_core::android_migration::restore_android_profile(
+                archive,
+                &passphrase,
+                &path,
+            ) {
+                Ok(_) => ok_str(serde_json::json!({})),
+                Err(error) => err_str(error.to_string()),
+            }
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1750,84 +2829,93 @@ mod android_jni {
         port: jint,
         callback_obj: JObject,
     ) -> jstring {
-        android_logger::init_once(
-            android_logger::Config::default()
-                .with_max_level(tracing::log::LevelFilter::Info)
-                .with_tag("UniSyncRust"),
-        );
-        let dir = get_str(&mut env, data_dir);
-        let name = get_str(&mut env, device_name);
+        let resp = ffi_guard(|| {
+            android_logger::init_once(
+                android_logger::Config::default()
+                    .with_max_level(tracing::log::LevelFilter::Info)
+                    .with_tag("UniSyncRust"),
+            );
+            let Ok(port_u16) = u16::try_from(port) else {
+                return err_str("invalid UDP/QUIC port");
+            };
+            let dir = get_str(&mut env, data_dir);
+            let name = get_str(&mut env, device_name);
 
-        let (on_remote, on_change) = if !callback_obj.is_null() {
-            if let (Ok(vm), Ok(gref)) = (env.get_java_vm(), env.new_global_ref(callback_obj)) {
-                let vm = Arc::new(vm);
-                let gref: Arc<GlobalRef> = Arc::new(gref);
+            let (on_remote, on_change) = if !callback_obj.is_null() {
+                if let (Ok(vm), Ok(gref)) = (env.get_java_vm(), env.new_global_ref(callback_obj)) {
+                    let vm = Arc::new(vm);
+                    let gref: Arc<GlobalRef> = Arc::new(gref);
 
-                let vm1 = vm.clone();
-                let g1 = gref.clone();
-                let on_remote: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |json| {
-                    if let Ok(mut e) = vm1.attach_current_thread() {
-                        if let Ok(js) = e.new_string(&json) {
-                            let _ = e.call_method(
-                                g1.as_obj(),
-                                "onRemotePasteReceived",
-                                "(Ljava/lang/String;)V",
-                                &[JValue::Object(&js)],
-                            );
+                    let vm1 = vm.clone();
+                    let g1 = gref.clone();
+                    let on_remote: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |json| {
+                        if let Ok(mut e) = vm1.attach_current_thread() {
+                            if let Ok(js) = e.new_string(&json) {
+                                let _ = e.call_method(
+                                    g1.as_obj(),
+                                    "onRemotePasteReceived",
+                                    "(Ljava/lang/String;)V",
+                                    &[JValue::Object(&js)],
+                                );
+                            }
+                            clear_jni_exception(&mut e);
                         }
-                    }
-                });
+                    });
 
-                let vm2 = vm.clone();
-                let g2 = gref.clone();
-                let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    if let Ok(mut e) = vm2.attach_current_thread() {
-                        let _ = e.call_method(g2.as_obj(), "onStateChanged", "()V", &[]);
-                    }
-                });
-                (Some(on_remote), Some(on_change))
+                    let vm2 = vm.clone();
+                    let g2 = gref.clone();
+                    let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        if let Ok(mut e) = vm2.attach_current_thread() {
+                            let _ = e.call_method(g2.as_obj(), "onStateChanged", "()V", &[]);
+                            clear_jni_exception(&mut e);
+                        }
+                    });
+                    (Some(on_remote), Some(on_change))
+                } else {
+                    clear_jni_exception(&mut env);
+                    (None, None)
+                }
             } else {
                 (None, None)
-            }
-        } else {
-            (None, None)
-        };
+            };
 
-        ret_str(
-            &env,
             core_bridge::start_engine(
                 dir,
                 name,
                 PlatformKind::Android,
-                port as u16,
+                port_u16,
                 on_remote,
                 on_change,
-            ),
-        )
+            )
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeStop(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        ret_str(&env, core_bridge::stop_engine())
+        let resp = ffi_guard(core_bridge::stop_engine);
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeGetStatus(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        ret_str(&env, core_bridge::get_status())
+        let resp = ffi_guard(core_bridge::get_status);
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeGetClipboardDownloadPolicy(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        ret_str(&env, core_bridge::get_clipboard_download_policy())
+        let resp = ffi_guard(core_bridge::get_clipboard_download_policy);
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1838,12 +2926,16 @@ mod android_jni {
         limit_bytes: jlong,
         apply_to_circle: jboolean,
     ) -> jstring {
-        let mode = get_str(&mut env, mode);
-        let result = match u64::try_from(limit_bytes) {
-            Ok(limit) => core_bridge::set_clipboard_download_policy(mode, limit, apply_to_circle != 0),
-            Err(_) => super::err_str("invalid clipboard download limit"),
-        };
-        ret_str(&env, result)
+        let resp = ffi_guard(|| {
+            let mode = get_str(&mut env, mode);
+            match u64::try_from(limit_bytes) {
+                Ok(limit) => {
+                    core_bridge::set_clipboard_download_policy(mode, limit, apply_to_circle != 0)
+                }
+                Err(_) => err_str("invalid clipboard download limit"),
+            }
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1852,16 +2944,46 @@ mod android_jni {
         _class: JClass,
         id: JString,
     ) -> jstring {
-        let id = get_str(&mut env, id);
-        ret_str(&env, core_bridge::keep_clipboard_item_offline(id))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, id);
+            core_bridge::keep_clipboard_item_offline(id)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeClipboardDeliveryStatus(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::clipboard_delivery_status(id)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeItemText(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::item_text(&id)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRefreshConnectivity(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        ret_str(&env, core_bridge::refresh_connectivity())
+        let resp = ffi_guard(core_bridge::refresh_connectivity);
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1872,11 +2994,11 @@ mod android_jni {
         pinned_only: jboolean,
         limit: jint,
     ) -> jstring {
-        let q = get_opt_str(&mut env, query);
-        ret_str(
-            &env,
-            core_bridge::search_items(q, pinned_only != 0, limit.max(1) as u32),
-        )
+        let resp = ffi_guard(|| {
+            let q = get_opt_str(&mut env, query);
+            core_bridge::search_items(q, pinned_only != 0, limit.max(1) as u32)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1888,13 +3010,13 @@ mod android_jni {
         source_app: JString,
         is_sensitive: jboolean,
     ) -> jstring {
-        let t = get_str(&mut env, text);
-        let h = get_opt_str(&mut env, html);
-        let src = get_opt_str(&mut env, source_app);
-        ret_str(
-            &env,
-            core_bridge::capture_text(t, h, src, is_sensitive != 0),
-        )
+        let resp = ffi_guard(|| {
+            let t = get_str(&mut env, text);
+            let h = get_opt_str(&mut env, html);
+            let src = get_opt_str(&mut env, source_app);
+            core_bridge::capture_text(t, h, src, is_sensitive != 0)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1905,10 +3027,49 @@ mod android_jni {
         mime_type: JString,
         source_app: JString,
     ) -> jstring {
-        let raw = env.convert_byte_array(bytes).unwrap_or_default();
-        let mime = get_str(&mut env, mime_type);
-        let src = get_opt_str(&mut env, source_app);
-        ret_str(&env, core_bridge::capture_image(raw, mime, src))
+        let resp = ffi_guard(|| {
+            if bytes.is_null() {
+                return err_str("image bytes must not be null");
+            }
+            let array_len = match env.get_array_length(&bytes) {
+                Ok(len) => len,
+                Err(_) => {
+                    clear_jni_exception(&mut env);
+                    return err_str("failed to inspect image byte array length");
+                }
+            };
+            if array_len <= 0 || (array_len as usize) > super::MAX_FFI_IMAGE_BYTES {
+                return err_str("Invalid image bytes.");
+            }
+            let raw = match env.convert_byte_array(bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    clear_jni_exception(&mut env);
+                    return err_str("failed to read image byte array");
+                }
+            };
+            let mime = get_str(&mut env, mime_type);
+            let src = get_opt_str(&mut env, source_app);
+            core_bridge::capture_image(raw, mime, src)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCaptureImageFile(
+        mut env: JNIEnv,
+        _class: JClass,
+        path: JString,
+        mime_type: JString,
+        source_app: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let p = get_str(&mut env, path);
+            let mime = get_str(&mut env, mime_type);
+            let src = get_opt_str(&mut env, source_app);
+            core_bridge::capture_image_file(p, mime, src)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1918,21 +3079,25 @@ mod android_jni {
         paths_json: JString,
         source_app: JString,
     ) -> jstring {
-        let paths_json = get_str(&mut env, paths_json);
-        let src = get_opt_str(&mut env, source_app);
-        let paths = match serde_json::from_str(&paths_json) {
-            Ok(paths) => paths,
-            Err(e) => return ret_str(&env, super::err_str(e.to_string())),
-        };
-        ret_str(&env, core_bridge::capture_files(paths, src, true))
+        let resp = ffi_guard(|| {
+            let paths_json = get_str(&mut env, paths_json);
+            let src = get_opt_str(&mut env, source_app);
+            let paths = match serde_json::from_str(&paths_json) {
+                Ok(paths) => paths,
+                Err(e) => return err_str(e.to_string()),
+            };
+            core_bridge::capture_files(paths, src, true)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCleanupClipboardImports(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        ret_str(&env, core_bridge::cleanup_android_clipboard_imports())
+        let resp = ffi_guard(core_bridge::cleanup_android_clipboard_imports);
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1942,9 +3107,12 @@ mod android_jni {
         item_id: JString,
         out_path: JString,
     ) -> jstring {
-        let id = get_str(&mut env, item_id);
-        let out = get_str(&mut env, out_path);
-        ret_str(&env, core_bridge::pull_blob(id, out, true))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            let out = get_str(&mut env, out_path);
+            core_bridge::pull_blob(id, out, true)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1955,18 +3123,22 @@ mod android_jni {
         paths_json: JString,
         note: JString,
     ) -> jstring {
-        let pid = get_str(&mut env, peer_id);
-        let pj = get_str(&mut env, paths_json);
-        let n = get_opt_str(&mut env, note);
-        ret_str(&env, core_bridge::send_files(pid, pj, n))
+        let resp = ffi_guard(|| {
+            let pid = get_str(&mut env, peer_id);
+            let pj = get_str(&mut env, paths_json);
+            let n = get_opt_str(&mut env, note);
+            core_bridge::send_files(pid, pj, n)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeListTransfers(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        ret_str(&env, core_bridge::list_transfers())
+        let resp = ffi_guard(core_bridge::list_transfers);
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1976,9 +3148,12 @@ mod android_jni {
         transfer_id: JString,
         save_dir: JString,
     ) -> jstring {
-        let id = get_str(&mut env, transfer_id);
-        let dir = get_opt_str(&mut env, save_dir);
-        ret_str(&env, core_bridge::accept_transfer(id, dir))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, transfer_id);
+            let dir = get_opt_str(&mut env, save_dir);
+            core_bridge::accept_transfer(id, dir)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -1988,9 +3163,12 @@ mod android_jni {
         transfer_id: JString,
         reason: JString,
     ) -> jstring {
-        let id = get_str(&mut env, transfer_id);
-        let r = get_opt_str(&mut env, reason);
-        ret_str(&env, core_bridge::decline_transfer(id, r))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, transfer_id);
+            let r = get_opt_str(&mut env, reason);
+            core_bridge::decline_transfer(id, r)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2000,9 +3178,12 @@ mod android_jni {
         transfer_id: JString,
         reason: JString,
     ) -> jstring {
-        let id = get_str(&mut env, transfer_id);
-        let r = get_opt_str(&mut env, reason);
-        ret_str(&env, core_bridge::cancel_transfer(id, r))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, transfer_id);
+            let r = get_opt_str(&mut env, reason);
+            core_bridge::cancel_transfer(id, r)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2012,11 +3193,11 @@ mod android_jni {
         auto_accept: jboolean,
         download_dir: JString,
     ) -> jstring {
-        let dir = get_opt_str(&mut env, download_dir);
-        ret_str(
-            &env,
-            core_bridge::configure_transfers(auto_accept != 0, dir),
-        )
+        let resp = ffi_guard(|| {
+            let dir = get_opt_str(&mut env, download_dir);
+            core_bridge::configure_transfers(auto_accept != 0, dir)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2025,11 +3206,11 @@ mod android_jni {
         _class: JClass,
         feed_url: JString,
     ) -> jstring {
-        let url = get_opt_str(&mut env, feed_url);
-        ret_str(
-            &env,
-            core_bridge::check_for_updates("android".into(), "arm64-v8a".into(), url),
-        )
+        let resp = ffi_guard(|| {
+            let url = get_opt_str(&mut env, feed_url);
+            core_bridge::check_for_updates_current(url)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2039,21 +3220,22 @@ mod android_jni {
         feed_url: JString,
         dest_dir: JString,
     ) -> jstring {
-        let url = get_opt_str(&mut env, feed_url);
-        let dir = get_str(&mut env, dest_dir);
-        ret_str(
-            &env,
-            core_bridge::download_verified_update("android".into(), "arm64-v8a".into(), url, dir),
-        )
+        let resp = ffi_guard(|| {
+            let url = get_opt_str(&mut env, feed_url);
+            let dir = get_str(&mut env, dest_dir);
+            core_bridge::download_verified_update_current(url, dir)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeStartPairing(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _class: JClass,
         qr_mode: jboolean,
     ) -> jstring {
-        ret_str(&env, core_bridge::start_pairing(qr_mode != 0))
+        let resp = ffi_guard(|| core_bridge::start_pairing(qr_mode != 0));
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2061,7 +3243,7 @@ mod android_jni {
         _env: JNIEnv,
         _class: JClass,
     ) {
-        core_bridge::cancel_pin_pairing();
+        ffi_void_guard(core_bridge::cancel_pin_pairing);
     }
 
     #[no_mangle]
@@ -2071,9 +3253,27 @@ mod android_jni {
         addr: JString,
         pin: JString,
     ) -> jstring {
-        let a = get_str(&mut env, addr);
-        let p = get_str(&mut env, pin);
-        ret_str(&env, core_bridge::pair_with_pin(a, p))
+        let resp = ffi_guard(|| {
+            let a = get_str(&mut env, addr);
+            let p = get_str(&mut env, pin);
+            core_bridge::pair_with_pin(a, p)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativePairWithPinAuto(
+        mut env: JNIEnv,
+        _class: JClass,
+        target: JString,
+        pin: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let t = get_str(&mut env, target);
+            let p = get_str(&mut env, pin);
+            core_bridge::pair_with_pin_auto(t, p)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2082,8 +3282,11 @@ mod android_jni {
         _class: JClass,
         uri: JString,
     ) -> jstring {
-        let u = get_str(&mut env, uri);
-        ret_str(&env, core_bridge::pair_with_qr(u))
+        let resp = ffi_guard(|| {
+            let u = get_str(&mut env, uri);
+            core_bridge::pair_with_qr(u)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2092,8 +3295,11 @@ mod android_jni {
         _class: JClass,
         device_id: JString,
     ) -> jstring {
-        let id = get_str(&mut env, device_id);
-        ret_str(&env, core_bridge::request_nearby_pairing(id))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, device_id);
+            core_bridge::request_nearby_pairing(id)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2103,8 +3309,11 @@ mod android_jni {
         request_id: JString,
         approve: jboolean,
     ) -> jstring {
-        let id = get_str(&mut env, request_id);
-        ret_str(&env, core_bridge::respond_to_nearby_pairing(id, approve != 0))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, request_id);
+            core_bridge::respond_to_nearby_pairing(id, approve != 0)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2114,8 +3323,84 @@ mod android_jni {
         item_id: JString,
         local_only: jboolean,
     ) -> jstring {
-        let id = get_str(&mut env, item_id);
-        ret_str(&env, core_bridge::delete_item(id, local_only != 0))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::delete_item(id, local_only != 0)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRestoreItem(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::restore_item(id)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeEditText(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+        new_text: JString,
+        new_html: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            let text = get_str(&mut env, new_text);
+            let html = get_opt_str(&mut env, new_html);
+            core_bridge::edit_text(id, text, html)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSetTags(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+        tags_json: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            let tags = get_str(&mut env, tags_json);
+            core_bridge::set_tags(id, tags)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSetOcrText(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+        ocr_text: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            let text = get_str(&mut env, ocr_text);
+            core_bridge::set_ocr_text(id, text)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSetDeviceName(
+        mut env: JNIEnv,
+        _class: JClass,
+        device_name: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let name = get_str(&mut env, device_name);
+            core_bridge::set_device_name(name)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2125,8 +3410,11 @@ mod android_jni {
         item_id: JString,
         pinned: jboolean,
     ) -> jstring {
-        let id = get_str(&mut env, item_id);
-        ret_str(&env, core_bridge::set_pinned(id, pinned != 0))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::set_pinned(id, pinned != 0)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2136,9 +3424,12 @@ mod android_jni {
         device_id: JString,
         reason: JString,
     ) -> jstring {
-        let id = get_str(&mut env, device_id);
-        let r = get_str(&mut env, reason);
-        ret_str(&env, core_bridge::revoke_device(id, r))
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, device_id);
+            let r = get_str(&mut env, reason);
+            core_bridge::revoke_device(id, r)
+        });
+        ret_str(&mut env, resp)
     }
 
     #[no_mangle]
@@ -2148,9 +3439,12 @@ mod android_jni {
         url: JString,
         token: JString,
     ) -> jstring {
-        let u = get_opt_str(&mut env, url);
-        let t = get_opt_str(&mut env, token);
-        ret_str(&env, core_bridge::configure_relay(u, t))
+        let resp = ffi_guard(|| {
+            let u = get_opt_str(&mut env, url);
+            let t = get_opt_str(&mut env, token);
+            core_bridge::configure_relay(u, t)
+        });
+        ret_str(&mut env, resp)
     }
 }
 
@@ -2158,9 +3452,9 @@ mod android_jni {
 mod clipboard_tests {
     use super::*;
 
+    type IosEventSender = std::sync::mpsc::Sender<(u8, Option<Uuid>)>;
     static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
-    static IOS_EVENTS: Mutex<Option<std::sync::mpsc::Sender<(u8, Option<Uuid>)>>> =
-        Mutex::new(None);
+    static IOS_EVENTS: Mutex<Option<IosEventSender>> = Mutex::new(None);
 
     struct StopEngine;
     impl Drop for StopEngine {
@@ -2185,15 +3479,134 @@ mod clipboard_tests {
     }
 
     extern "C" fn on_ios_event(kind: u8, id: *const c_char) {
-        let id = unsafe { from_c_str(id) }.and_then(|id| id.parse().ok());
-        if let Some(sender) = IOS_EVENTS.lock().unwrap().as_ref() {
+        let id = unsafe {
+            match read_c_str(id) {
+                CStrInput::Valid(s) => s.parse().ok(),
+                _ => None,
+            }
+        };
+        if let Some(sender) = IOS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = sender.send((kind, id));
         }
     }
 
     #[test]
+    fn c_abi_validation_parity_exports_and_low_memory_runtime() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+
+        // NULL data_dir rejected explicitly instead of opening CWD
+        let null_start: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_start_ios_with_options(std::ptr::null(), std::ptr::null(), 0, None, true)
+        }))
+        .unwrap();
+        assert_eq!(null_start["ok"], false);
+
+        // Invalid UTF-8 rejected explicitly
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let bad_resp: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_start_ios_with_options(
+                bad_utf8.as_ptr().cast::<c_char>(),
+                std::ptr::null(),
+                0,
+                None,
+                true,
+            )
+        }))
+        .unwrap();
+        assert_eq!(bad_resp["ok"], false);
+
+        // Start in low_memory extension mode
+        let prof = dir.path().join("ext-profile");
+        let prof_c = CString::new(prof.to_str().unwrap()).unwrap();
+        let name_c = CString::new("iOS Share Ext").unwrap();
+        let started = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }));
+        assert!(started["device_id"].as_str().is_some());
+        let _stop = StopEngine;
+
+        // Re-starting while already running returns full engine info + already_running=true
+        let again = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }));
+        assert_eq!(again["already_running"], true);
+        assert_eq!(again["device_id"], started["device_id"]);
+
+        // Capture text + test new C-ABI parity exports: edit_text, set_tags, set_ocr_text,
+        // delete_item, restore_item, set_device_name, configure_relay, start_pairing(qr=true)
+        let text_c = CString::new("Original FFI text").unwrap();
+        let item = data(take(unsafe {
+            unisync_ffi_capture_text(text_c.as_ptr(), std::ptr::null(), std::ptr::null())
+        }));
+        let id_c = CString::new(item["id"].as_str().unwrap()).unwrap();
+
+        let edited_c = CString::new("Updated FFI text").unwrap();
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_edit_text(id_c.as_ptr(), edited_c.as_ptr(), std::ptr::null())
+            }))["edited"],
+            true
+        );
+
+        let tags_c = CString::new(r#"["mobile","work"]"#).unwrap();
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_set_tags(id_c.as_ptr(), tags_c.as_ptr())
+            }))["updated"],
+            true
+        );
+
+        let ocr_c = CString::new("Extracted OCR text").unwrap();
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_set_ocr_text(id_c.as_ptr(), ocr_c.as_ptr())
+            }))["updated"],
+            true
+        );
+
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_delete_item(id_c.as_ptr(), false)
+            }))["deleted"],
+            true
+        );
+        assert_eq!(
+            data(take(unsafe { unisync_ffi_restore_item(id_c.as_ptr()) }))["restored"],
+            true
+        );
+
+        let renamed_c = CString::new("Prabesh iPhone").unwrap();
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_set_device_name(renamed_c.as_ptr())
+            }))["device_name"],
+            "Prabesh iPhone"
+        );
+
+        let relay_c = CString::new("http://127.0.0.1:1").unwrap();
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_configure_relay(relay_c.as_ptr(), std::ptr::null())
+            }))["updated"],
+            true
+        );
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_configure_relay(std::ptr::null(), std::ptr::null())
+            }))["updated"],
+            true
+        );
+
+        let qr_offer = data(take(unisync_ffi_start_pairing(true)));
+        assert!(qr_offer["qr_uri"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("unisync://pair/v1/")));
+    }
+
+    #[test]
     fn ios_c_abi_pairs_and_materializes_typed_clipboard_bytes() {
-        let _fixture = FIXTURE_LOCK.lock().unwrap();
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let ios_profile = dir.path().join("ios-profile");
         let fixture_config = |profile, name: &str, platform| {
@@ -2222,12 +3635,18 @@ mod clipboard_tests {
             .unwrap();
         let imports = ios_profile.join("clipboard-imports");
         let (event_sender, events) = std::sync::mpsc::channel();
-        *IOS_EVENTS.lock().unwrap() = Some(event_sender);
-        forward_events(&rt, &ios, None, None, Some(on_ios_event));
-        *PAIRING_ENGINE.lock().unwrap() = Some(Arc::downgrade(&ios));
-        *slot().lock().unwrap() = Some(MobileRuntime {
+        *IOS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(event_sender);
+        let callbacks = Arc::new(Mutex::new(EventCallbacks {
+            on_remote_paste: None,
+            on_state_change: None,
+            on_ios_event: Some(on_ios_event),
+        }));
+        forward_events(&rt, &ios, callbacks.clone());
+        *lock_pairing() = Some(Arc::downgrade(&ios));
+        *lock_slot() = Some(MobileRuntime {
             rt,
             engine: ios.clone(),
+            callbacks,
             ios_clipboard_imports: Some(imports.clone()),
             clipboard_imports: None,
         });
@@ -2245,7 +3664,7 @@ mod clipboard_tests {
         assert_eq!(offer["address"], ios.local_quic_addr().to_string());
         unisync_ffi_cancel_ios_pin();
         let cancelled = {
-            let guard = slot().lock().unwrap();
+            let guard = lock_slot();
             guard
                 .as_ref()
                 .unwrap()
@@ -2289,6 +3708,22 @@ mod clipboard_tests {
         assert_eq!(full["text"], original_text);
         assert_eq!(full["html"], html);
         assert_eq!(full["rtf_b64"], rtf);
+
+        // Spilled >64 KiB text/HTML/RTF representations must hydrate in full via unisync_ffi_item_text.
+        let spilled_text = format!("FFI-SPILLED-{}", "z".repeat(80 * 1024));
+        let spilled_html = format!("<p>{}</p>", "h".repeat(70 * 1024));
+        let spilled_rtf = B64.encode(format!(r"{{\rtf1 {}}}", "r".repeat(70 * 1024)).as_bytes());
+        let spilled = capture_text(
+            &spilled_text,
+            Some(&spilled_html),
+            Some(&spilled_rtf),
+            &["public.html", "public.rtf"],
+        );
+        let spilled_id = CString::new(spilled["id"].as_str().unwrap()).unwrap();
+        let spilled_full = data(take(unsafe { unisync_ffi_item_text(spilled_id.as_ptr()) }));
+        assert_eq!(spilled_full["text"], spilled_text);
+        assert_eq!(spilled_full["html"], spilled_html);
+        assert_eq!(spilled_full["rtf_b64"], spilled_rtf);
         assert_eq!(
             capture_text("https://example.test/ios", None, None, &["public.url"])["primary_type"],
             "Url"
@@ -2298,9 +3733,9 @@ mod clipboard_tests {
             true
         );
 
-        let image = B64.decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
-        ).unwrap();
+        let image = B64
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
+            .unwrap();
         let metadata = CString::new(
             r#"{"mime_type":"image/png","thumbnail":"AQI=","formats":["public.png"]}"#,
         )
@@ -2349,7 +3784,7 @@ mod clipboard_tests {
         std::fs::write(&readme, markdown).unwrap();
         std::fs::write(&binary, raw).unwrap();
         let remote = {
-            let guard = slot().lock().unwrap();
+            let guard = lock_slot();
             let rt = &guard.as_ref().unwrap().rt;
             rt.block_on(peer.capture_local_files(vec![readme, binary], &ClipboardProbe::default()))
                 .unwrap()
@@ -2387,12 +3822,12 @@ mod clipboard_tests {
         }));
         assert_eq!(pinned[0]["id"], remote.id.to_string());
         peer.shutdown();
-        *IOS_EVENTS.lock().unwrap() = None;
+        *IOS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[test]
     fn android_clipboard_keeps_types_and_stages_original_bytes() {
-        let _fixture = FIXTURE_LOCK.lock().unwrap();
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = EngineConfig::default_for(
             dir.path().join("profile"),
@@ -2407,9 +3842,10 @@ mod clipboard_tests {
         let rt = Runtime::new().unwrap();
         let engine = rt.block_on(UniSyncEngine::start(cfg)).unwrap();
         let imports = dir.path().join("clipboard-imports");
-        *slot().lock().unwrap() = Some(MobileRuntime {
+        *lock_slot() = Some(MobileRuntime {
             rt,
             engine: engine.clone(),
+            callbacks: Arc::new(Mutex::new(EventCallbacks::default())),
             ios_clipboard_imports: None,
             clipboard_imports: Some(imports.clone()),
         });
@@ -2434,7 +3870,11 @@ mod clipboard_tests {
         let png = B64
             .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
             .unwrap();
-        let image = data(core_bridge::capture_image(png.clone(), "image/png".into(), None));
+        let image = data(core_bridge::capture_image(
+            png.clone(),
+            "image/png".into(),
+            None,
+        ));
         assert_eq!(image["primary_type"], "Image");
         assert_eq!(image["mime_type"], "image/png");
         let image_path = dir.path().join("materialized.png");
@@ -2444,7 +3884,21 @@ mod clipboard_tests {
             true,
         ));
         assert_eq!(image_download["path"], image_path.to_str().unwrap());
-        assert_eq!(std::fs::read(image_path).unwrap(), png);
+        assert_eq!(std::fs::read(&image_path).unwrap(), png);
+
+        // capture_image_file reads directly from disk without JNI ByteArray copy (distinct PNG to avoid 5s dedup)
+        let second_png = B64
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAQAAABeK7cBAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=")
+            .unwrap();
+        let second_image_path = dir.path().join("second.png");
+        std::fs::write(&second_image_path, &second_png).unwrap();
+        let image_from_file = data(core_bridge::capture_image_file(
+            second_image_path.to_str().unwrap().into(),
+            "image/png".into(),
+            Some("Android".into()),
+        ));
+        assert_eq!(image_from_file["primary_type"], "Image");
+        assert_eq!(image_from_file["mime_type"], "image/png");
 
         let owned = imports.join("capture-14");
         std::fs::create_dir_all(&owned).unwrap();
@@ -2464,7 +3918,6 @@ mod clipboard_tests {
         assert_eq!(staged.file_name().unwrap(), "README.md");
         assert_eq!(std::fs::read(staged).unwrap(), markdown);
 
-        // Use a distinct manifest that still retains the same staged README.
         let notes = owned.join("notes.txt");
         std::fs::write(&notes, b"notes").unwrap();
         let pinned = data(core_bridge::capture_files(
@@ -2473,7 +3926,6 @@ mod clipboard_tests {
             true,
         ));
         assert_eq!(pinned["retained_paths"], serde_json::json!([readme]));
-        // Match Android's cleanup of staged files cached by the engine.
         std::fs::remove_file(notes).unwrap();
         let pinned_id = Uuid::parse_str(pinned["id"].as_str().unwrap()).unwrap();
         let first_id = Uuid::parse_str(file["id"].as_str().unwrap()).unwrap();
@@ -2512,5 +3964,172 @@ mod clipboard_tests {
         assert!(!owned.exists());
         assert_eq!(std::fs::read(user_file).unwrap(), b"user fixture");
         assert!(unrelated.join("keep.bin").is_file());
+    }
+
+    #[test]
+    fn keychain_c_abi_vault_migrates_legacy_identity_and_hydrates_80kib_text() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static KEYCHAIN_MEM: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+        *KEYCHAIN_MEM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        unsafe extern "C" fn mock_load(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
+            let guard = KEYCHAIN_MEM.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(bytes) = guard.as_ref() else {
+                return 1;
+            };
+            let mut boxed = bytes.clone().into_boxed_slice();
+            let len = boxed.len();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            *out_ptr = ptr;
+            *out_len = len;
+            0
+        }
+
+        unsafe extern "C" fn mock_save(ptr: *const u8, len: usize) -> i32 {
+            if ptr.is_null() || len == 0 {
+                return -1;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+            *KEYCHAIN_MEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+            0
+        }
+
+        unsafe extern "C" fn mock_free(ptr: *mut u8, len: usize) {
+            if !ptr.is_null() {
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+                let _ = Box::from_raw(slice_ptr);
+            }
+        }
+
+        struct ClearVault;
+        impl Drop for ClearVault {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = take(unisync_ffi_register_keychain_vault(None, None, None));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("ios-vault-profile");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        // Seed a legacy plaintext identity.vault before registering Keychain callbacks.
+        let legacy_path = profile.join("identity.vault");
+        let legacy_id = PlatformSecretVault::new(&legacy_path)
+            .load_or_create_identity()
+            .unwrap();
+        assert!(legacy_path.is_file());
+
+        // Partial callback set must be rejected explicitly.
+        let bad: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_register_keychain_vault(Some(mock_load), None, None)
+        }))
+        .unwrap();
+        assert_eq!(bad["ok"], false);
+
+        // Register all 3 callbacks and start engine -> must migrate legacy file into Keychain and erase it.
+        assert_eq!(
+            data(take(unsafe {
+                unisync_ffi_register_keychain_vault(
+                    Some(mock_load),
+                    Some(mock_save),
+                    Some(mock_free),
+                )
+            }))["registered"],
+            true
+        );
+        let _clear_vault = ClearVault;
+
+        let prof_c = CString::new(profile.to_str().unwrap()).unwrap();
+        let name_c = CString::new("iPhone Vault").unwrap();
+        let started = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }));
+        let _stop = StopEngine;
+
+        assert_eq!(started["device_id"], legacy_id.device_id().to_hex());
+        assert!(
+            !legacy_path.exists(),
+            "legacy plaintext identity.vault must be securely erased after Keychain migration"
+        );
+        assert!(
+            KEYCHAIN_MEM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "Keychain callback must hold migrated secrets"
+        );
+
+        // Capture an 80 KiB spilled text + HTML clip and verify unisync_ffi_item_text hydrates all 80 KiB!
+        let large_text = format!("HEAD-{}-TAIL", "Z".repeat(80 * 1024));
+        let large_html = format!("<div>{large_text}</div>");
+        let input_c = CString::new(
+            serde_json::json!({
+                "text": large_text,
+                "html": large_html,
+                "formats": ["public.utf8-plain-text", "public.html"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let captured = data(take(unsafe { unisync_ffi_capture_ios_text(input_c.as_ptr()) }));
+        let id_c = CString::new(captured["id"].as_str().unwrap()).unwrap();
+        let hydrated = data(take(unsafe { unisync_ffi_item_text(id_c.as_ptr()) }));
+        assert_eq!(hydrated["text"].as_str(), Some(large_text.as_str()));
+        assert_eq!(hydrated["html"].as_str(), Some(large_html.as_str()));
+
+        // Stop and restart with no identity.vault on disk -> must reload exact same identity from Keychain!
+        let _ = take(unisync_ffi_stop_engine());
+        let restarted = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }));
+        assert_eq!(restarted["device_id"], legacy_id.device_id().to_hex());
+        assert!(!legacy_path.exists());
+    }
+
+    #[test]
+    fn wrapped_file_secret_vault_migrates_legacy_file_and_rejects_tampering() {
+        struct AeadTestCipher([u8; 32]);
+        impl VaultCipher for AeadTestCipher {
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                unisync_core::chacha_seal(&self.0, b"unisync-vault-test", plaintext)
+            }
+
+            fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                unisync_core::chacha_open(&self.0, b"unisync-vault-test", ciphertext)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("identity.vault");
+        let sealed_path = dir.path().join("identity.vault.sealed");
+        let legacy_id = PlatformSecretVault::new(&legacy_path)
+            .load_or_create_identity()
+            .unwrap();
+
+        let vault = WrappedFileSecretVault::new(
+            sealed_path.clone(),
+            legacy_path.clone(),
+            Arc::new(AeadTestCipher([0x42; 32])),
+        );
+        let loaded = vault
+            .load_secrets()
+            .expect("migrate legacy file")
+            .expect("secrets present");
+        assert_eq!(
+            unisync_core::DeviceIdentity::from_secrets(loaded).device_id(),
+            legacy_id.device_id()
+        );
+        assert!(sealed_path.is_file());
+        assert!(!legacy_path.exists());
+
+        // Tamper with sealed file -> must fail authentication cleanly.
+        let mut raw = std::fs::read(&sealed_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&sealed_path, &raw).unwrap();
+        assert!(vault.load_secrets().is_err());
     }
 }

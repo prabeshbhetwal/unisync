@@ -221,6 +221,9 @@ export interface StatusDto extends Appearance {
   mcp_addr: string | null;
   mcp_token: string | null;
   relay_url: string | null;
+  relay_token_configured?: boolean;
+  hotkey_registered?: boolean;
+  wayland_exclusion_limited?: boolean;
   excluded_apps: string[];
   all_tags: string[];
   peers: PeerDto[];

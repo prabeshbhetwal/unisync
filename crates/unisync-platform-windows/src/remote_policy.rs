@@ -28,11 +28,12 @@ pub fn is_attachment_record(record: &PasteRecord) -> bool {
         || record
             .representations
             .iter()
-            .any(|rep| rep.rep_type.is_media_or_file() || rep.blob_ref.is_some())
+            .any(|rep| rep.rep_type.is_media_or_file())
 }
 
 /// Computes the total attachment bytes for a copied clipboard record, or `None` for ordinary
-/// text/link/rich-text/color items with no binary media/file attachments.
+/// text/link/rich-text/color items with no binary media/file attachments (even when large
+/// text/HTML/RTF representations are spilled to `blob_ref`).
 pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
     if !is_attachment_record(record) {
         return None;
@@ -40,7 +41,7 @@ pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
 
     let mut total = 0u64;
     for rep in &record.representations {
-        if rep.rep_type.is_media_or_file() || rep.blob_ref.is_some() {
+        if rep.rep_type.is_media_or_file() {
             let rep_bytes = if let Some(bref) = &rep.blob_ref {
                 let manifest_sum = bref
                     .file_manifest
@@ -479,5 +480,99 @@ mod tests {
         assert!(rev
             .can_accept_remote_paste(53, Some(53), false, false, remote_t5)
             .is_ok());
+    }
+
+    #[test]
+    fn exhausted_contention_settled_seq_prevents_permanent_remote_sync_wedge() {
+        use crate::retry::{AttemptOutcome, NextRetryStep, WindowsRevisionTracker};
+
+        let mut tracker = WindowsRevisionTracker::new(10, 1);
+        let mut rev = WindowsRemoteRevisionState::new();
+
+        assert!(tracker.begin_update(11));
+        assert!(matches!(
+            tracker.finish_attempt(11, 0, AttemptOutcome::TransientContention),
+            NextRetryStep::RetrySameRevision { seq: 11, next_attempt: 1, .. }
+        ));
+        assert_eq!(
+            tracker.finish_attempt(11, 1, AttemptOutcome::TransientContention),
+            NextRetryStep::Exhausted
+        );
+        rev.note_ignored_local_change(4_000);
+
+        // Older remote paste (< 4_000ms) is still blocked so contended local copy isn't clobbered.
+        let older_remote = HlcTimestamp::new(3_000, 0, dev(2));
+        assert!(rev
+            .can_accept_remote_paste(
+                11,
+                tracker.settled_seq(),
+                tracker.has_pending_or_in_flight(),
+                false,
+                older_remote,
+            )
+            .is_err());
+
+        // Newer remote paste (> 4_000ms) MUST succeed instead of wedging forever on seq 11!
+        let newer_remote = HlcTimestamp::new(5_000, 0, dev(2));
+        assert!(rev
+            .can_accept_remote_paste(
+                11,
+                tracker.settled_seq(),
+                tracker.has_pending_or_in_flight(),
+                false,
+                newer_remote,
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn spilled_large_text_with_blob_ref_is_not_classified_as_attachment() {
+        let mut spilled_text = make_text_record(1_000, PasteType::Text);
+        spilled_text.total_size_bytes = 96 * 1024;
+        spilled_text.representations[0].size_bytes = 96 * 1024;
+        spilled_text.representations[0].blob_ref = Some(BlobRef {
+            blob_hash: [0xAB; 32],
+            total_size_bytes: 96 * 1024,
+            file_name: None,
+            image_width: None,
+            image_height: None,
+            thumbnail_bytes: None,
+            file_manifest: Vec::new(),
+        });
+
+        assert!(!is_attachment_record(&spilled_text));
+        assert_eq!(record_attachment_bytes(&spilled_text), None);
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::TextOnly,
+                    limit_bytes: 0,
+                },
+                &spilled_text
+            ),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::SizeLimit,
+                    limit_bytes: 10 * 1024,
+                },
+                &spilled_text
+            ),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::Off,
+                    limit_bytes: 0,
+                },
+                &spilled_text
+            ),
+            RemotePastePolicyDecision::HistoryOnly {
+                reason: "policy_off"
+            }
+        );
     }
 }

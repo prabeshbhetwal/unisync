@@ -1,8 +1,9 @@
 use crate::clipboard_logic::{
-    advertised_has_capturable_payload, is_attachment_record, normalize_existing_macos_paths,
-    parse_raw_snapshot_frame, resolve_macos_snapshot_disposition, validate_and_resolve_image_write,
-    MacosCaptureSelection, MacosPollerState, MacosRetryDisposition, MacosSnapshotDisposition,
-    RemotePastePolicyDecision, DEFAULT_MAX_SAME_REV_RETRIES,
+    advertised_has_capturable_payload, group_manifest_by_top_level_roots, is_attachment_record,
+    normalize_existing_macos_paths, parse_raw_snapshot_frame, resolve_macos_snapshot_disposition,
+    validate_and_resolve_image_write, MacosCaptureSelection, MacosPollerState,
+    MacosRetryDisposition, MacosSnapshotDisposition, RemotePastePolicyDecision,
+    DEFAULT_MAX_SAME_REV_RETRIES,
 };
 use crate::ffi;
 use crate::PlatformError;
@@ -12,7 +13,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -30,6 +31,7 @@ use uuid::Uuid;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const TORN_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
 const MAX_TORN_READ_RETRIES: usize = 3;
+const LAZY_FILE_PULL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default staging root for lazily pulled remote files: `~/Library/Caches/UniSync/staging`.
 pub fn default_staging_root() -> PathBuf {
@@ -190,7 +192,20 @@ pub fn write_text_with_origin(
     html: Option<&str>,
     rtf: Option<&[u8]>,
 ) -> Result<i64, PlatformError> {
+    write_text_with_origin_and_url(origin_tag, plain, None, html, rtf)
+}
+
+/// Atomically writes text / URL (`public.url`) / HTML / RTF representations to `NSPasteboard.general`
+/// tagged with the `com.unisync.origin` self-write marker.
+pub fn write_text_with_origin_and_url(
+    origin_tag: &str,
+    plain: Option<&str>,
+    url: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&[u8]>,
+) -> Result<i64, PlatformError> {
     let has_any = plain.is_some_and(|s| !s.is_empty())
+        || url.is_some_and(|s| !s.is_empty())
         || html.is_some_and(|s| !s.is_empty())
         || rtf.is_some_and(|b| !b.is_empty());
     if !has_any {
@@ -204,6 +219,10 @@ pub fn write_text_with_origin(
         Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
         _ => (std::ptr::null(), 0),
     };
+    let (url_ptr, url_len) = match url {
+        Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
+        _ => (std::ptr::null(), 0),
+    };
     let (html_ptr, html_len) = match html {
         Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
         _ => (std::ptr::null(), 0),
@@ -214,11 +233,13 @@ pub fn write_text_with_origin(
     };
 
     let change_count = unsafe {
-        ffi::unisync_macos_pb_write_text(
+        ffi::unisync_macos_pb_write_text_with_url(
             origin.as_ptr(),
             origin.len(),
             plain_ptr,
             plain_len,
+            url_ptr,
+            url_len,
             html_ptr,
             html_len,
             rtf_ptr,
@@ -274,10 +295,10 @@ struct LazyFileEntry {
     runtime: tokio::runtime::Handle,
     item_id: Uuid,
     origin_device_id: DeviceId,
-    relative_path: String,
-    blob_hash: [u8; 32],
-    expected_size: u64,
+    root_name: String,
+    entries: Vec<FileEntry>,
     staging_root: PathBuf,
+    in_flight: Mutex<()>,
     staged_path: Mutex<Option<PathBuf>>,
     passive_record: Option<PasteRecord>,
 }
@@ -296,8 +317,9 @@ pub struct LazyFileRegistration {
     pub tokens: Vec<u64>,
 }
 
-/// Registers a lazy remote file offer on `NSPasteboard.general` using `NSPasteboardItemDataProvider`.
-/// Zero bytes are pulled over the network until a target app requests `.fileURL` on `Cmd+V`.
+/// Registers a lazy remote file/folder offer on `NSPasteboard.general` using
+/// `NSPasteboardItemDataProvider`. Zero bytes are pulled over the network until a target app
+/// requests `.fileURL` on `Cmd+V`. Preserves full directory hierarchies (including empty dirs).
 pub fn register_lazy_remote_files(
     engine: &Arc<UniSyncEngine>,
     record: &PasteRecord,
@@ -326,31 +348,30 @@ fn register_lazy_remote_files_inner(
             PlatformError::InvalidArgument("PasteRecord has no File BlobRef".into())
         })?;
 
-    let entries: Vec<FileEntry> = if !blob_ref.file_manifest.is_empty() {
-        blob_ref
-            .file_manifest
-            .iter()
-            .filter(|e| !e.is_dir)
-            .cloned()
-            .collect()
+    let grouped_roots: Vec<(String, Vec<FileEntry>)> = if !blob_ref.file_manifest.is_empty() {
+        group_manifest_by_top_level_roots(&blob_ref.file_manifest)
+            .map_err(PlatformError::InvalidArgument)?
     } else {
         let name = blob_ref
             .file_name
             .clone()
             .unwrap_or_else(|| format!("unisync-{}.bin", record.id));
         validate_relative_path(&name).map_err(PlatformError::InvalidArgument)?;
-        vec![FileEntry {
-            relative_path: name,
-            size_bytes: blob_ref.total_size_bytes,
-            blake3: blob_ref.blob_hash,
-            is_dir: false,
-            unix_mode: None,
-        }]
+        vec![(
+            name.clone(),
+            vec![FileEntry {
+                relative_path: name,
+                size_bytes: blob_ref.total_size_bytes,
+                blake3: blob_ref.blob_hash,
+                is_dir: false,
+                unix_mode: None,
+            }],
+        )]
     };
 
-    if entries.is_empty() {
+    if grouped_roots.is_empty() {
         return Err(PlatformError::InvalidArgument(
-            "File BlobRef contains no regular files".into(),
+            "File BlobRef contains no files or directories".into(),
         ));
     }
 
@@ -360,10 +381,10 @@ fn register_lazy_remote_files_inner(
         )
     })?;
 
-    let mut tokens = Vec::with_capacity(entries.len());
+    let mut tokens = Vec::with_capacity(grouped_roots.len());
     {
         let mut reg = lazy_registry().lock().expect("lazy registry lock");
-        for file in entries {
+        for (root_name, entries) in grouped_roots {
             let token = NEXT_LAZY_TOKEN.fetch_add(1, Ordering::Relaxed);
             reg.insert(
                 token,
@@ -372,10 +393,10 @@ fn register_lazy_remote_files_inner(
                     runtime: handle.clone(),
                     item_id: record.id,
                     origin_device_id: record.origin_device_id,
-                    relative_path: file.relative_path,
-                    blob_hash: file.blake3,
-                    expected_size: file.size_bytes,
+                    root_name,
+                    entries,
                     staging_root: staging_root.clone(),
+                    in_flight: Mutex::new(()),
                     staged_path: Mutex::new(None),
                     passive_record: is_passive_remote.then(|| record.clone()),
                 }),
@@ -409,8 +430,8 @@ fn register_lazy_remote_files_inner(
 
     debug!(
         item_id = %record.id,
-        file_count = tokens.len(),
-        "registered lazy remote file promises on NSPasteboard"
+        root_count = tokens.len(),
+        "registered lazy remote file/folder promises on NSPasteboard"
     );
     Ok(LazyFileRegistration {
         change_count,
@@ -435,6 +456,10 @@ pub fn fulfill_lazy_file_token(token: u64) -> Result<String, PlatformError> {
 }
 
 fn pull_and_stage_lazy_entry(entry: &LazyFileEntry) -> Result<PathBuf, PlatformError> {
+    // Serialize concurrent `.fileURL` queries for the same pasteboard promise so two apps
+    // requesting the item simultaneously never race or pull the same blobs twice.
+    let _in_flight = entry.in_flight.lock().expect("lazy in-flight lock");
+
     if let Some(ref record) = entry.passive_record {
         let engine = entry.engine.upgrade().ok_or_else(|| {
             PlatformError::Pasteboard("UniSyncEngine has been shut down".into())
@@ -451,7 +476,10 @@ fn pull_and_stage_lazy_entry(entry: &LazyFileEntry) -> Result<PathBuf, PlatformE
         }
     }
 
-    validate_relative_path(&entry.relative_path).map_err(PlatformError::InvalidArgument)?;
+    validate_relative_path(&entry.root_name).map_err(PlatformError::InvalidArgument)?;
+    for file in &entry.entries {
+        validate_relative_path(&file.relative_path).map_err(PlatformError::InvalidArgument)?;
+    }
 
     let engine = entry.engine.upgrade().ok_or_else(|| {
         PlatformError::Pasteboard("UniSyncEngine has been shut down".into())
@@ -459,58 +487,95 @@ fn pull_and_stage_lazy_entry(entry: &LazyFileEntry) -> Result<PathBuf, PlatformE
     let engine_for_note = engine.clone();
 
     let item_id = entry.item_id;
-    let blob_hash = entry.blob_hash;
-    let expected_size = entry.expected_size;
     let preferred_peer = Some(entry.origin_device_id);
     let runtime = entry.runtime.clone();
+    let item_stage_dir = entry.staging_root.join(entry.item_id.to_string());
+    let root_path = item_stage_dir.join(&entry.root_name);
+    let entries = entry.entries.clone();
 
-    let dest = entry
-        .staging_root
-        .join(entry.item_id.to_string())
-        .join(&entry.relative_path);
-    let dest_clone = dest.clone();
+    let stage_future = async move {
+        fs::create_dir_all(&item_stage_dir)?;
+        let mut staged_paths = Vec::with_capacity(entries.len());
+        let mut total_bytes = 0u64;
 
-    // Safely bridge sync NSPasteboardItemDataProvider callback into Tokio without panicking,
-    // streaming directly to disk in constant RAM so arbitrarily large files never OOM.
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let eng = engine.clone();
-        std::thread::spawn(move || {
-            runtime.block_on(async move {
-                eng.pull_remote_blob_to_path(
-                    item_id,
-                    blob_hash,
-                    expected_size,
-                    preferred_peer,
-                    dest_clone,
-                )
-                .await
-            })
-        })
-        .join()
-        .map_err(|_| PlatformError::Pasteboard("lazy blob pull thread panicked".into()))??;
-    } else {
+        for fe in entries {
+            let dest = item_stage_dir.join(&fe.relative_path);
+            if fe.is_dir {
+                fs::create_dir_all(&dest)?;
+                staged_paths.push(dest);
+            } else {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                engine
+                    .pull_remote_blob_to_path(
+                        item_id,
+                        fe.blake3,
+                        fe.size_bytes,
+                        preferred_peer,
+                        &dest,
+                    )
+                    .await?;
+                #[cfg(unix)]
+                if let Some(mode) = fe.unix_mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let safe_mode = (mode & 0o777) | 0o600;
+                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode));
+                }
+                total_bytes = total_bytes.saturating_add(fe.size_bytes);
+                staged_paths.push(dest);
+            }
+        }
+        Ok::<(Vec<PathBuf>, u64), PlatformError>((staged_paths, total_bytes))
+    };
+
+    // Safely bridge sync NSPasteboardItemDataProvider callback into Tokio with a bounded timeout
+    // so slow/unreachable peers never beachball Finder or the pasting application indefinitely.
+    let run_bounded = move || {
         runtime.block_on(async move {
-            engine
-                .pull_remote_blob_to_path(
-                    item_id,
-                    blob_hash,
-                    expected_size,
-                    preferred_peer,
-                    dest_clone,
-                )
-                .await
-        })?;
-    }
+            match tokio::time::timeout(LAZY_FILE_PULL_TIMEOUT, stage_future).await {
+                Ok(inner) => inner,
+                Err(_) => Err(PlatformError::Pasteboard(format!(
+                    "lazy remote file pull timed out after {}s",
+                    LAZY_FILE_PULL_TIMEOUT.as_secs()
+                ))),
+            }
+        })
+    };
 
-    *entry.staged_path.lock().expect("staged lock") = Some(dest.clone());
-    engine_for_note.note_staged_remote_path(&dest);
+    let stage_res = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run_bounded)
+            .join()
+            .map_err(|_| PlatformError::Pasteboard("lazy blob pull thread panicked".into()))?
+    } else {
+        run_bounded()
+    };
+
+    let (staged_paths, total_bytes) = match stage_res {
+        Ok(res) => res,
+        Err(err) => {
+            if root_path.is_dir() {
+                let _ = fs::remove_dir_all(&root_path);
+            } else if root_path.exists() {
+                let _ = fs::remove_file(&root_path);
+            }
+            return Err(err);
+        }
+    };
+
+    *entry.staged_path.lock().expect("staged lock") = Some(root_path.clone());
+    for p in &staged_paths {
+        engine_for_note.note_staged_remote_path(p);
+    }
+    engine_for_note.note_staged_remote_path(&root_path);
     info!(
         item_id = %entry.item_id,
-        path = %dest.display(),
-        bytes = expected_size,
-        "lazily pulled and staged verified remote file"
+        path = %root_path.display(),
+        entries = staged_paths.len(),
+        bytes = total_bytes,
+        "lazily pulled and staged verified remote file/folder root"
     );
-    Ok(dest)
+    Ok(root_path)
 }
 
 extern "C" fn lazy_file_provide_trampoline(
@@ -575,6 +640,94 @@ extern "C" fn lazy_file_release_trampoline(token: u64) {
 // High-Level PasteRecord -> NSPasteboard Writer
 // -----------------------------------------------------------------------------
 
+async fn extract_hydrated_text_parts(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    plain_text_only: bool,
+) -> Result<(Option<String>, Option<String>, Option<String>, Option<Vec<u8>>), PlatformError> {
+    let mut plain: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut html: Option<String> = None;
+    let mut rtf: Option<Vec<u8>> = None;
+
+    for rep in &record.representations {
+        if plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf) {
+            continue;
+        }
+        if !matches!(
+            rep.rep_type,
+            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+        ) {
+            continue;
+        }
+        // Hydrate spilled (>64 KiB) representations from BlobStore / peer even when
+        // `inline_data` holds the 8 KiB preview.
+        let bytes = if rep.blob_ref.is_some() {
+            engine
+                .load_representation_bytes(record.id, rep, Some(record.origin_device_id))
+                .await?
+        } else if let Some(inline) = &rep.inline_data {
+            inline.clone()
+        } else {
+            continue;
+        };
+
+        match rep.rep_type {
+            PasteType::Url => {
+                if let Ok(s) = String::from_utf8(bytes) {
+                    if url.is_none() && !s.trim().is_empty() {
+                        url = Some(s.trim().to_string());
+                    }
+                    if plain.is_none() {
+                        plain = Some(s);
+                    }
+                }
+            }
+            PasteType::Text | PasteType::Color if plain.is_none() => {
+                plain = String::from_utf8(bytes).ok();
+            }
+            PasteType::Html if html.is_none() => {
+                html = String::from_utf8(bytes).ok();
+            }
+            PasteType::Rtf if rtf.is_none() => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                if end > 0 {
+                    rtf = Some(bytes[..end].to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if plain.is_none() && url.is_none() && html.is_none() && rtf.is_none() {
+        plain = record.plain_text_preview();
+    }
+    if !plain_text_only && record.primary_type == PasteType::Url && url.is_none() {
+        url = plain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    Ok((plain, url, html, rtf))
+}
+
+/// Writes only the hydrated plain-text representation of `record` onto `NSPasteboard.general`,
+/// hydrating spilled (>64 KiB) text via `engine.load_representation_bytes(...)` when needed.
+pub async fn write_record_plain_text_to_pasteboard(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+) -> Result<i64, PlatformError> {
+    let (plain, _, _, _) = extract_hydrated_text_parts(engine, record, true).await?;
+    let plain = plain.ok_or_else(|| {
+        PlatformError::InvalidArgument("No plain text is available".into())
+    })?;
+    let cc = write_text_with_origin(&record.id.to_string(), Some(&plain), None, None)?;
+    engine.note_clipboard_materialized(record, true);
+    Ok(cc)
+}
+
 /// Writes a `PasteRecord` (text/HTML/RTF/URL/Color, image, or lazy remote file)
 /// onto `NSPasteboard.general` with the `com.unisync.origin` self-write marker.
 pub async fn write_record_to_pasteboard(
@@ -605,58 +758,31 @@ pub async fn write_record_to_pasteboard_with_staging(
                     PlatformError::InvalidArgument("image record missing image representation".into())
                 })?;
 
-            let bytes = if let Some(inline) = &img_rep.inline_data {
-                inline.clone()
-            } else if let Some(bref) = &img_rep.blob_ref {
-                engine
-                    .pull_remote_blob(
-                        record.id,
-                        bref.blob_hash,
-                        bref.total_size_bytes,
-                        Some(record.origin_device_id),
-                    )
-                    .await?
-            } else {
+            if img_rep.blob_ref.is_none() && img_rep.inline_data.is_none() {
                 return Err(PlatformError::InvalidArgument(
                     "image representation has neither inline_data nor blob_ref".into(),
                 ));
-            };
+            }
+            let bytes = engine
+                .load_representation_bytes(record.id, img_rep, Some(record.origin_device_id))
+                .await?;
 
-            write_image_with_origin(&origin_tag, &bytes, &img_rep.mime_type)
+            let origin_clone = origin_tag.clone();
+            let mime_clone = img_rep.mime_type.clone();
+            tokio::task::spawn_blocking(move || {
+                write_image_with_origin(&origin_clone, &bytes, &mime_clone)
+            })
+            .await
+            .map_err(|e| PlatformError::Pasteboard(format!("image write task failed: {e}")))?
         }
         PasteType::Text | PasteType::Url | PasteType::Html | PasteType::Rtf | PasteType::Color => {
-            let mut plain: Option<String> = None;
-            let mut html: Option<String> = None;
-            let mut rtf: Option<Vec<u8>> = None;
+            let (plain, url, html, rtf) =
+                extract_hydrated_text_parts(engine, record, false).await?;
 
-            for rep in &record.representations {
-                let Some(bytes) = &rep.inline_data else {
-                    continue;
-                };
-                match rep.rep_type {
-                    PasteType::Text | PasteType::Url | PasteType::Color if plain.is_none() => {
-                        plain = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Html if html.is_none() => {
-                        html = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Rtf if rtf.is_none() => {
-                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                        if end > 0 {
-                            rtf = Some(bytes[..end].to_vec());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if plain.is_none() && html.is_none() && rtf.is_none() {
-                plain = record.plain_text_preview();
-            }
-
-            write_text_with_origin(
+            write_text_with_origin_and_url(
                 &origin_tag,
                 plain.as_deref(),
+                url.as_deref(),
                 html.as_deref(),
                 rtf.as_deref(),
             )
@@ -668,6 +794,98 @@ pub async fn write_record_to_pasteboard_with_staging(
 }
 
 // -----------------------------------------------------------------------------
+// App Nap Prevention & Sleep/Wake Observer Guards
+// -----------------------------------------------------------------------------
+
+struct BackgroundActivityGuard {
+    handle: *mut c_void,
+}
+
+unsafe impl Send for BackgroundActivityGuard {}
+unsafe impl Sync for BackgroundActivityGuard {}
+
+impl BackgroundActivityGuard {
+    fn begin(reason: &str) -> Self {
+        let handle = unsafe {
+            ffi::unisync_macos_begin_background_activity(reason.as_ptr(), reason.len())
+        };
+        Self { handle }
+    }
+}
+
+impl Drop for BackgroundActivityGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                ffi::unisync_macos_end_background_activity(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+struct WakeObserverGuard {
+    handle: *mut c_void,
+    context: *mut Weak<UniSyncEngine>,
+}
+
+unsafe impl Send for WakeObserverGuard {}
+unsafe impl Sync for WakeObserverGuard {}
+
+extern "C" fn wake_callback_trampoline(context: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if context.is_null() {
+            return;
+        }
+        let weak = unsafe { &*(context as *const Weak<UniSyncEngine>) };
+        if let Some(engine) = weak.upgrade() {
+            debug!("macOS didWakeNotification observed; refreshing UniSync connectivity");
+            engine.refresh_connectivity();
+        }
+    });
+}
+
+impl WakeObserverGuard {
+    fn register(engine: &Arc<UniSyncEngine>) -> Self {
+        let boxed = Box::new(Arc::downgrade(engine));
+        let context = Box::into_raw(boxed);
+        let handle = unsafe {
+            ffi::unisync_macos_register_wake_observer(
+                wake_callback_trampoline,
+                context as *mut c_void,
+            )
+        };
+        if handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(context));
+            }
+            return Self {
+                handle: std::ptr::null_mut(),
+                context: std::ptr::null_mut(),
+            };
+        }
+        Self { handle, context }
+    }
+}
+
+impl Drop for WakeObserverGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                ffi::unisync_macos_unregister_wake_observer(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.context.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.context));
+            }
+            self.context = std::ptr::null_mut();
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // MacosClipboardService (200 ms Poller + Remote Incoming Sync Listener)
 // -----------------------------------------------------------------------------
 
@@ -675,19 +893,23 @@ pub async fn write_record_to_pasteboard_with_staging(
 ///
 /// - Polls `NSPasteboard.general.changeCount` every 200 ms with before/after `changeCount`
 ///   torn-read verification.
-/// - Checks `com.unisync.origin`, password-manager concealment types, and Apple Universal
-///   Clipboard types before reading payload bytes.
-/// - Captures multi-representation text/HTML/RTF, raw HiDPI images, and local file URLs.
+/// - Checks `com.unisync.origin`, password-manager concealment types, user-excluded apps,
+///   and Apple Universal Clipboard types before reading payload bytes.
+/// - Captures multi-representation text/URL/HTML/RTF, raw HiDPI images, and local file URLs.
 /// - Subscribes to `engine.subscribe()` so incoming `EngineEvent::RemotePasteReceived`
 ///   automatically writes to `NSPasteboard.general` tagged with `com.unisync.origin`.
+/// - Holds an App Nap activity assertion and `NSWorkspace.didWakeNotification` observer while active.
 pub struct MacosClipboardService {
     engine: Arc<UniSyncEngine>,
     automatic_sync: Arc<AutomaticClipboardSync>,
+    privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
     staging_root: PathBuf,
     poller_state: Arc<Mutex<MacosPollerState>>,
     shutdown_tx: watch::Sender<bool>,
     poller_task: Option<JoinHandle<()>>,
     remote_task: Option<JoinHandle<()>>,
+    _activity_guard: Option<BackgroundActivityGuard>,
+    _wake_observer: Option<WakeObserverGuard>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -759,6 +981,15 @@ impl MacosClipboardService {
         Self::start_service(engine, staging_root, true)
     }
 
+    /// Starts the clipboard service with an explicit staging directory and automatic sync setting.
+    pub fn start_with_staging_and_automatic_sync(
+        engine: Arc<UniSyncEngine>,
+        staging_root: PathBuf,
+        enabled: bool,
+    ) -> Result<Self, PlatformError> {
+        Self::start_service(engine, staging_root, enabled)
+    }
+
     fn start_service(
         engine: Arc<UniSyncEngine>,
         staging_root: PathBuf,
@@ -768,6 +999,9 @@ impl MacosClipboardService {
         let (shutdown_tx, shutdown_rx_poll) = watch::channel(false);
         let shutdown_rx_remote = shutdown_tx.subscribe();
         let automatic_sync = Arc::new(AutomaticClipboardSync::new(engine.clone(), enabled));
+        let privacy_policy = Arc::new(RwLock::new(engine.privacy_config()));
+        let activity_guard = BackgroundActivityGuard::begin("UniSync background clipboard sync");
+        let wake_observer = WakeObserverGuard::register(&engine);
 
         let initial_change_count = if enabled { current_change_count() } else { -1 };
         let mut initial_poller =
@@ -778,8 +1012,16 @@ impl MacosClipboardService {
         let poll_engine = engine.clone();
         let poll_state = poller_state.clone();
         let poll_sync = automatic_sync.clone();
+        let poll_policy = privacy_policy.clone();
         let poller_task = tokio::spawn(async move {
-            run_pasteboard_poller(poll_engine, poll_state, poll_sync, shutdown_rx_poll).await;
+            run_pasteboard_poller(
+                poll_engine,
+                poll_state,
+                poll_sync,
+                poll_policy,
+                shutdown_rx_poll,
+            )
+            .await;
         });
 
         let remote_engine = engine.clone();
@@ -801,12 +1043,32 @@ impl MacosClipboardService {
         Ok(Self {
             engine,
             automatic_sync,
+            privacy_policy,
             staging_root,
             poller_state,
             shutdown_tx,
             poller_task: Some(poller_task),
             remote_task: Some(remote_task),
+            _activity_guard: Some(activity_guard),
+            _wake_observer: Some(wake_observer),
         })
+    }
+
+    /// Updates the live privacy policy evaluated BEFORE and AFTER reading pasteboard payloads.
+    pub fn set_privacy_policy(&self, policy: PrivacyPolicyConfig) {
+        let mut guard = self
+            .privacy_policy
+            .write()
+            .expect("privacy policy write lock");
+        *guard = policy;
+    }
+
+    /// Returns a snapshot of the currently active privacy policy.
+    pub fn privacy_policy(&self) -> PrivacyPolicyConfig {
+        self.privacy_policy
+            .read()
+            .expect("privacy policy read lock")
+            .clone()
     }
 
     pub fn set_automatic_sync(&self, enabled: bool) {
@@ -814,7 +1076,7 @@ impl MacosClipboardService {
             let mut poller = self.poller_state.lock().expect("poller state lock");
             let count = current_change_count();
             if poller.should_poll(count) {
-                poller.record_ignored_local(count, now_unix_ms());
+                poller.record_baseline(count);
             }
             seed_latest_local_hlc(&self.engine, &mut poller);
         });
@@ -828,12 +1090,7 @@ impl MacosClipboardService {
         plain_text_only: bool,
     ) -> Result<i64, PlatformError> {
         let change_count = if plain_text_only {
-            let plain = record.plain_text_preview().ok_or_else(|| {
-                PlatformError::InvalidArgument("No plain text is available".into())
-            })?;
-            let cc = write_text_with_origin(&record.id.to_string(), Some(&plain), None, None)?;
-            self.engine.note_clipboard_materialized(record, true);
-            cc
+            write_record_plain_text_to_pasteboard(&self.engine, record).await?
         } else {
             write_record_to_pasteboard_with_staging(
                 &self.engine,
@@ -849,7 +1106,7 @@ impl MacosClipboardService {
         Ok(change_count)
     }
 
-    /// Gracefully stops both background tasks.
+    /// Gracefully stops both background tasks and releases macOS wake/activity guards.
     pub async fn stop(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(h) = self.poller_task.take() {
@@ -858,6 +1115,8 @@ impl MacosClipboardService {
         if let Some(h) = self.remote_task.take() {
             let _ = h.await;
         }
+        self._wake_observer.take();
+        self._activity_guard.take();
     }
 }
 
@@ -870,6 +1129,8 @@ impl Drop for MacosClipboardService {
         if let Some(h) = self.remote_task.take() {
             h.abort();
         }
+        self._wake_observer.take();
+        self._activity_guard.take();
     }
 }
 
@@ -877,6 +1138,7 @@ async fn run_pasteboard_poller(
     engine: Arc<UniSyncEngine>,
     poller_state: Arc<Mutex<MacosPollerState>>,
     automatic_sync: Arc<AutomaticClipboardSync>,
+    privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
@@ -923,15 +1185,17 @@ async fn run_pasteboard_poller(
                     continue;
                 };
 
-                // Block self-origin and password-manager/concealed pasteboards BEFORE reading bytes!
-                let pre_decision = evaluate_capture_policy(
-                    &probe_res.probe,
-                    &PrivacyPolicyConfig::default_enabled(),
-                );
+                // Block self-origin, excluded-app, and password-manager/concealed pasteboards
+                // against the LIVE privacy policy BEFORE reading payload bytes!
+                let live_policy = privacy_policy
+                    .read()
+                    .expect("privacy policy read lock")
+                    .clone();
+                let pre_decision = evaluate_capture_policy(&probe_res.probe, &live_policy);
                 if let CaptureDecision::Ignore { reason } = pre_decision {
                     session.commit(|| {
                         let mut st = poller_state.lock().expect("poller state lock");
-                        if reason == "self_origin_marker" {
+                        if reason == "self_origin_marker" || reason == "capture_disabled" {
                             st.record_ignored(probe_res.after_change_count);
                         } else {
                             st.record_ignored_local(probe_res.after_change_count, now_unix_ms());
@@ -974,15 +1238,17 @@ async fn run_pasteboard_poller(
                     continue;
                 };
 
-                // Re-verify policy in case changeCount moved between probe and snapshot
-                let post_decision = evaluate_capture_policy(
-                    &snapshot.probe,
-                    &PrivacyPolicyConfig::default_enabled(),
-                );
+                // Re-verify against the LIVE privacy policy in case changeCount or policy moved
+                // between probe and snapshot.
+                let live_policy = privacy_policy
+                    .read()
+                    .expect("privacy policy read lock")
+                    .clone();
+                let post_decision = evaluate_capture_policy(&snapshot.probe, &live_policy);
                 if let CaptureDecision::Ignore { reason } = post_decision {
                     session.commit(|| {
                         let mut st = poller_state.lock().expect("poller state lock");
-                        if reason == "self_origin_marker" {
+                        if reason == "self_origin_marker" || reason == "capture_disabled" {
                             st.record_ignored(snapshot.after_change_count);
                         } else {
                             st.record_ignored_local(snapshot.after_change_count, now_unix_ms());
@@ -1019,11 +1285,16 @@ async fn run_pasteboard_poller(
                         session.commit(|| {
                             let mut poller = poller_state.lock().expect("poller state lock");
                             match dispatched {
-                                Some(Some(captured)) => {
-                                    poller.record_local_capture(snap_cc, captured.updated_hlc);
+                                DispatchOutcome::Captured(hlc) => {
+                                    poller.record_local_capture(snap_cc, hlc);
                                 }
-                                Some(None) => poller.record_captured(snap_cc),
-                                None => {
+                                DispatchOutcome::RejectedByEngine => {
+                                    poller.record_ignored_local(snap_cc, now_unix_ms());
+                                }
+                                DispatchOutcome::Failed => {
+                                    poller.record_captured(snap_cc);
+                                }
+                                DispatchOutcome::Empty => {
                                     poller.record_transient_failure(snap_cc);
                                 }
                             }
@@ -1062,9 +1333,10 @@ async fn run_pasteboard_poller(
 
 async fn probe_with_torn_read_retry() -> Option<PasteboardProbeResult> {
     for attempt in 0..=MAX_TORN_READ_RETRIES {
-        match probe_pasteboard() {
-            Ok(res) if !res.torn_read => return Some(res),
-            Ok(res) => {
+        let probe_res = tokio::task::spawn_blocking(probe_pasteboard).await;
+        match probe_res {
+            Ok(Ok(res)) if !res.torn_read => return Some(res),
+            Ok(Ok(res)) => {
                 debug!(
                     attempt,
                     before = res.before_change_count,
@@ -1073,8 +1345,12 @@ async fn probe_with_torn_read_retry() -> Option<PasteboardProbeResult> {
                 );
                 tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 debug!(attempt, error = %err, "pasteboard probe error; retrying");
+                tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
+            }
+            Err(join_err) => {
+                debug!(attempt, error = %join_err, "pasteboard probe task failed; retrying");
                 tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
         }
@@ -1084,9 +1360,11 @@ async fn probe_with_torn_read_retry() -> Option<PasteboardProbeResult> {
 
 async fn read_snapshot_with_torn_read_retry() -> Option<PasteboardSnapshot> {
     for attempt in 0..=MAX_TORN_READ_RETRIES {
-        match read_pasteboard_snapshot() {
-            Ok(snap) if !snap.torn_read => return Some(snap),
-            Ok(snap) => {
+        // Offload snapshot reads (including ImageIO decode/transcoding) off Tokio async workers.
+        let snap_res = tokio::task::spawn_blocking(read_pasteboard_snapshot).await;
+        match snap_res {
+            Ok(Ok(snap)) if !snap.torn_read => return Some(snap),
+            Ok(Ok(snap)) => {
                 debug!(
                     attempt,
                     before = snap.before_change_count,
@@ -1095,8 +1373,12 @@ async fn read_snapshot_with_torn_read_retry() -> Option<PasteboardSnapshot> {
                 );
                 tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 debug!(attempt, error = %err, "pasteboard snapshot read error; retrying");
+                tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
+            }
+            Err(join_err) => {
+                debug!(attempt, error = %join_err, "pasteboard snapshot task failed; retrying");
                 tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
             }
         }
@@ -1104,21 +1386,29 @@ async fn read_snapshot_with_torn_read_retry() -> Option<PasteboardSnapshot> {
     None
 }
 
+enum DispatchOutcome {
+    Captured(unisync_protocol::HlcTimestamp),
+    RejectedByEngine,
+    Failed,
+    Empty,
+}
+
 async fn dispatch_snapshot_to_engine(
     engine: &Arc<UniSyncEngine>,
     snapshot: PasteboardSnapshot,
     existing_paths: Vec<PathBuf>,
     selection: MacosCaptureSelection,
-) -> Option<Option<PasteRecord>> {
+) -> DispatchOutcome {
     match selection {
         MacosCaptureSelection::Files => match engine
             .capture_local_files(existing_paths, &snapshot.probe)
             .await
         {
-            Ok(rec) => Some(rec),
+            Ok(Some(rec)) => DispatchOutcome::Captured(rec.updated_hlc),
+            Ok(None) => DispatchOutcome::RejectedByEngine,
             Err(err) => {
                 warn!(error = %err, "failed to capture local files/folders");
-                Some(None)
+                DispatchOutcome::Failed
             }
         },
         MacosCaptureSelection::Image => {
@@ -1134,14 +1424,15 @@ async fn dispatch_snapshot_to_engine(
                     )
                     .await
                 {
-                    Ok(rec) => Some(rec),
+                    Ok(Some(rec)) => DispatchOutcome::Captured(rec.updated_hlc),
+                    Ok(None) => DispatchOutcome::RejectedByEngine,
                     Err(err) => {
                         warn!(error = %err, "failed to capture local image");
-                        Some(None)
+                        DispatchOutcome::Failed
                     }
                 }
             } else {
-                None
+                DispatchOutcome::Empty
             }
         }
         MacosCaptureSelection::RichText => {
@@ -1150,14 +1441,15 @@ async fn dispatch_snapshot_to_engine(
                 .capture_local_text(plain, snapshot.html, snapshot.rtf, &snapshot.probe)
                 .await
             {
-                Ok(rec) => Some(rec),
+                Ok(Some(rec)) => DispatchOutcome::Captured(rec.updated_hlc),
+                Ok(None) => DispatchOutcome::RejectedByEngine,
                 Err(err) => {
                     warn!(error = %err, "failed to capture local text");
-                    Some(None)
+                    DispatchOutcome::Failed
                 }
             }
         }
-        MacosCaptureSelection::Empty => None,
+        MacosCaptureSelection::Empty => DispatchOutcome::Empty,
     }
 }
 
@@ -1169,6 +1461,7 @@ enum PreparedMacosRemoteWrite {
     },
     Text {
         plain: Option<String>,
+        url: Option<String>,
         html: Option<String>,
         rtf: Option<Vec<u8>>,
     },
@@ -1196,61 +1489,39 @@ async fn prepare_passive_macos_remote_write(
                     )
                 })?;
 
-            let bytes = if let Some(inline) = &img_rep.inline_data {
-                inline.clone()
-            } else if let Some(bref) = &img_rep.blob_ref {
-                engine
-                    .pull_remote_blob(
-                        record.id,
-                        bref.blob_hash,
-                        bref.total_size_bytes,
-                        Some(record.origin_device_id),
-                    )
-                    .await?
-            } else {
+            if img_rep.blob_ref.is_none() && img_rep.inline_data.is_none() {
                 return Err(PlatformError::InvalidArgument(
                     "image representation has neither inline_data nor blob_ref".into(),
                 ));
-            };
+            }
+            let bytes = engine
+                .load_representation_bytes(record.id, img_rep, Some(record.origin_device_id))
+                .await?;
 
-            validate_and_resolve_image_write(&bytes, &img_rep.mime_type)
-                .map_err(|msg| PlatformError::InvalidArgument(msg.into()))?;
+            let mime = img_rep.mime_type.clone();
+            let validated_bytes = tokio::task::spawn_blocking(move || {
+                validate_and_resolve_image_write(&bytes, &mime)
+                    .map_err(|msg| PlatformError::InvalidArgument(msg.into()))?;
+                Ok::<Vec<u8>, PlatformError>(bytes)
+            })
+            .await
+            .map_err(|e| PlatformError::Pasteboard(format!("image validation task failed: {e}")))??;
+
             Ok(PreparedMacosRemoteWrite::Image {
-                bytes,
+                bytes: validated_bytes,
                 mime_type: img_rep.mime_type.clone(),
             })
         }
         PasteType::Text | PasteType::Url | PasteType::Html | PasteType::Rtf | PasteType::Color => {
-            let mut plain: Option<String> = None;
-            let mut html: Option<String> = None;
-            let mut rtf: Option<Vec<u8>> = None;
+            let (plain, url, html, rtf) =
+                extract_hydrated_text_parts(engine, record, false).await?;
 
-            for rep in &record.representations {
-                let Some(bytes) = &rep.inline_data else {
-                    continue;
-                };
-                match rep.rep_type {
-                    PasteType::Text | PasteType::Url | PasteType::Color if plain.is_none() => {
-                        plain = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Html if html.is_none() => {
-                        html = String::from_utf8(bytes.clone()).ok();
-                    }
-                    PasteType::Rtf if rtf.is_none() => {
-                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                        if end > 0 {
-                            rtf = Some(bytes[..end].to_vec());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if plain.is_none() && html.is_none() && rtf.is_none() {
-                plain = record.plain_text_preview();
-            }
-
-            Ok(PreparedMacosRemoteWrite::Text { plain, html, rtf })
+            Ok(PreparedMacosRemoteWrite::Text {
+                plain,
+                url,
+                html,
+                rtf,
+            })
         }
     }
 }
@@ -1359,14 +1630,18 @@ async fn run_remote_paste_applier(
                                 PreparedMacosRemoteWrite::Image { bytes, mime_type } => {
                                     write_image_with_origin(&origin_tag, &bytes, &mime_type)
                                 }
-                                PreparedMacosRemoteWrite::Text { plain, html, rtf } => {
-                                    write_text_with_origin(
-                                        &origin_tag,
-                                        plain.as_deref(),
-                                        html.as_deref(),
-                                        rtf.as_deref(),
-                                    )
-                                }
+                                PreparedMacosRemoteWrite::Text {
+                                    plain,
+                                    url,
+                                    html,
+                                    rtf,
+                                } => write_text_with_origin_and_url(
+                                    &origin_tag,
+                                    plain.as_deref(),
+                                    url.as_deref(),
+                                    html.as_deref(),
+                                    rtf.as_deref(),
+                                ),
                             };
 
                             match write_res {

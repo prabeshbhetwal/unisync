@@ -323,9 +323,11 @@ impl PasteRecord {
                     validate_relative_path(&entry.relative_path)?;
                 }
                 if let Some(name) = &blob.file_name {
-                    if name.contains('/') || name.contains('\\') || name == ".." || name == "." {
+                    if name.contains('/') {
                         return Err(format!("invalid file_name: {name}"));
                     }
+                    validate_relative_path(name)
+                        .map_err(|e| format!("invalid file_name ({name}): {e}"))?;
                 }
             }
         }
@@ -383,6 +385,62 @@ fn windows_clipboard_file_names_are_compatible_with_native_file_actions() {
     assert!(!valid_windows_file_name("document:revision"));
     assert!(!valid_windows_file_name("AUX.txt"));
     assert!(!valid_windows_file_name("file. "));
+}
+
+#[cfg(test)]
+#[test]
+fn blob_file_name_rejects_unsafe_and_reserved_names() {
+    let make_record = |name: &str| PasteRecord {
+        id: Uuid::now_v7(),
+        origin_device_id: DeviceId([1; 16]),
+        created_hlc: HlcTimestamp::zero(DeviceId([1; 16])),
+        updated_hlc: HlcTimestamp::zero(DeviceId([1; 16])),
+        primary_type: PasteType::File,
+        content_hash: [0; 32],
+        representations: vec![PasteRepresentation {
+            rep_type: PasteType::File,
+            mime_type: "application/octet-stream".into(),
+            inline_data: None,
+            blob_ref: Some(BlobRef {
+                blob_hash: [0; 32],
+                total_size_bytes: 0,
+                file_name: Some(name.into()),
+                image_width: None,
+                image_height: None,
+                thumbnail_bytes: None,
+                file_manifest: vec![],
+            }),
+            size_bytes: 0,
+        }],
+        source_app_id: None,
+        source_app_name: None,
+        is_code_snippet: false,
+        code_language: None,
+        color_info: None,
+        is_pinned: false,
+        is_deleted: false,
+        tags: vec![],
+        ocr_text: None,
+        url_title: None,
+        total_size_bytes: 0,
+        expires_at_ms: None,
+        relay_seen: vec![],
+    };
+
+    assert!(make_record("report.pdf").validate_file_paths().is_ok());
+    for bad in ["", ".", "..", "a/b", "a\\b", "C:evil.txt", "bad\0name.txt"] {
+        assert!(
+            make_record(bad).validate_file_paths().is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+    #[cfg(windows)]
+    for bad in ["CON", "NUL.txt", "AUX", "COM1.log", "file:ads", "trail."] {
+        assert!(
+            make_record(bad).validate_file_paths().is_err(),
+            "expected Windows rejection for {bad:?}"
+        );
+    }
 }
 
 /// CRDT state mutation synced across all devices in the Signed Device Circle.

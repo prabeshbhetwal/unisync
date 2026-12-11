@@ -47,8 +47,11 @@ enum Commands {
         #[arg(long)]
         no_iroh: bool,
         /// Optional Tier 4 zero-knowledge offline relay URL
-        #[arg(long)]
+        #[arg(long, env = "UNISYNC_RELAY_URL")]
         relay_url: Option<String>,
+        /// Optional Bearer token for the Tier 4 offline relay
+        #[arg(long, env = "UNISYNC_RELAY_TOKEN")]
+        relay_token: Option<String>,
     },
     /// Print daemon status, device ID, circle epoch, and active peers
     Status,
@@ -230,8 +233,16 @@ enum PairCmd {
 
 #[derive(Subcommand)]
 enum BackupCmd {
-    Export { path: PathBuf, passphrase: String },
-    Import { path: PathBuf, passphrase: String },
+    Export {
+        path: PathBuf,
+        /// Optional passphrase (omit to prompt interactively without exposing it in process args)
+        passphrase: Option<String>,
+    },
+    Import {
+        path: PathBuf,
+        /// Optional passphrase (omit to prompt interactively without exposing it in process args)
+        passphrase: Option<String>,
+    },
 }
 
 fn default_data_dir() -> PathBuf {
@@ -252,8 +263,19 @@ async fn main() {
             no_mdns,
             no_iroh,
             relay_url,
+            relay_token,
         } => {
-            if let Err(e) = run_daemon(data_dir, name, port, !no_mdns, !no_iroh, relay_url).await {
+            if let Err(e) = run_daemon(
+                data_dir,
+                name,
+                port,
+                !no_mdns,
+                !no_iroh,
+                relay_url,
+                relay_token,
+            )
+            .await
+            {
                 eprintln!("daemon error: {e}");
                 std::process::exit(1);
             }
@@ -278,6 +300,22 @@ async fn main() {
     }
 }
 
+async fn wait_for_shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 async fn run_daemon(
     data_dir: PathBuf,
     name: Option<String>,
@@ -285,6 +323,7 @@ async fn run_daemon(
     enable_mdns: bool,
     enable_iroh: bool,
     relay_url: Option<String>,
+    relay_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("unisync=info,warn")
@@ -309,12 +348,13 @@ async fn run_daemon(
     cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     cfg.enable_mdns = enable_mdns;
     cfg.enable_iroh = enable_iroh;
-    cfg.relay_url = relay_url;
+    cfg.relay_url = relay_url.filter(|s| !s.trim().is_empty());
+    cfg.relay_token = relay_token.filter(|s| !s.trim().is_empty());
 
     let engine = UniSyncEngine::start(cfg).await?;
     let owner_ipc = serve_owner_ipc(engine.clone(), &data_dir).await?;
 
-    // Log remote paste arrivals cleanly
+    // Log remote paste arrivals without exposing plaintext clipboard contents in logs
     {
         let mut rx = engine.subscribe();
         tokio::spawn(async move {
@@ -322,11 +362,8 @@ async fn run_daemon(
                 match rx.recv().await {
                     Ok(EngineEvent::RemotePasteReceived(rec)) => {
                         info!(
-                            "REMOTE PASTE received id={} type={:?} preview={:?}",
-                            rec.id,
-                            rec.primary_type,
-                            rec.plain_text_preview()
-                                .map(|s| s.chars().take(60).collect::<String>())
+                            "REMOTE PASTE received id={} type={:?} size_bytes={}",
+                            rec.id, rec.primary_type, rec.total_size_bytes
                         );
                     }
                     Ok(EngineEvent::PeerConnected {
@@ -356,27 +393,66 @@ async fn run_daemon(
         owner_ipc.addr
     );
 
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown_signal().await?;
     info!("Shutting down UniSync daemon...");
     drop(owner_ipc);
     engine.shutdown();
     Ok(())
 }
 
+fn resolve_client_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path,
+    }
+}
+
+fn resolve_passphrase(provided: Option<String>, confirm: bool) -> Result<String, i32> {
+    if let Some(p) = provided {
+        return Ok(p);
+    }
+    let pw = zeroize::Zeroizing::new(rpassword::prompt_password("Backup passphrase: ").map_err(
+        |e| {
+            eprintln!("Failed to read passphrase: {e}");
+            1
+        },
+    )?);
+    if confirm {
+        let again = zeroize::Zeroizing::new(
+            rpassword::prompt_password("Confirm passphrase: ").map_err(|e| {
+                eprintln!("Failed to read confirmation passphrase: {e}");
+                1
+            })?,
+        );
+        if *pw != *again {
+            eprintln!("Passphrases do not match.");
+            return Err(1);
+        }
+    }
+    Ok(pw.to_string())
+}
+
 async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
     load_owner_endpoint(data_dir)?;
     let mut plain_paste_only = false;
+    let mut format_history_text = false;
     let req = match cmd {
         Commands::Status => IpcRequest::Status,
         Commands::History {
             limit,
             pinned,
-            json: _,
-        } => IpcRequest::History {
-            query: None,
-            pinned_only: pinned,
-            limit,
-        },
+            json,
+        } => {
+            format_history_text = !json;
+            IpcRequest::History {
+                query: None,
+                pinned_only: pinned,
+                limit,
+            }
+        }
         Commands::Search { query, limit } => IpcRequest::History {
             query: Some(query),
             pinned_only: false,
@@ -384,13 +460,18 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         },
         Commands::Copy { text, file } => {
             if !file.is_empty() {
-                IpcRequest::CopyFiles { paths: file }
+                IpcRequest::CopyFiles {
+                    paths: file.into_iter().map(resolve_client_path).collect(),
+                }
             } else {
                 let body = match text {
                     Some(t) => t,
                     None => {
                         let mut buf = String::new();
-                        let _ = io::stdin().read_to_string(&mut buf);
+                        if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                            eprintln!("Failed reading UTF-8 from stdin: {err}");
+                            return Err(1);
+                        }
                         buf
                     }
                 };
@@ -401,7 +482,10 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
             plain_paste_only = !json;
             IpcRequest::GetPaste { id }
         }
-        Commands::Pull { item_id, out_path } => IpcRequest::PullBlob { item_id, out_path },
+        Commands::Pull { item_id, out_path } => IpcRequest::PullBlob {
+            item_id,
+            out_path: resolve_client_path(out_path),
+        },
         Commands::Delete {
             item_id,
             local_only,
@@ -422,15 +506,26 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
             PairCmd::Revoke { device_id, reason } => IpcRequest::Revoke { device_id, reason },
         },
         Commands::Backup { action } => match action {
-            BackupCmd::Export { path, passphrase } => IpcRequest::ExportBackup { path, passphrase },
-            BackupCmd::Import { path, passphrase } => IpcRequest::ImportBackup { path, passphrase },
+            BackupCmd::Export { path, passphrase } => IpcRequest::ExportBackup {
+                path: resolve_client_path(path),
+                passphrase: resolve_passphrase(passphrase, true)?,
+            },
+            BackupCmd::Import { path, passphrase } => IpcRequest::ImportBackup {
+                path: resolve_client_path(path),
+                passphrase: resolve_passphrase(passphrase, false)?,
+            },
         },
-        Commands::Send { peer, paths, note } => IpcRequest::SendFiles { peer, paths, note },
+        Commands::Send { peer, paths, note } => IpcRequest::SendFiles {
+            peer,
+            paths: paths.into_iter().map(resolve_client_path).collect(),
+            note,
+        },
         Commands::Transfers => IpcRequest::ListTransfers,
         Commands::Transfer { action } => match action {
-            TransferCmd::Accept { transfer_id, dir } => {
-                IpcRequest::AcceptTransfer { transfer_id, dir }
-            }
+            TransferCmd::Accept { transfer_id, dir } => IpcRequest::AcceptTransfer {
+                transfer_id,
+                dir: dir.map(resolve_client_path),
+            },
             TransferCmd::Decline {
                 transfer_id,
                 reason,
@@ -459,8 +554,36 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
     }
 
     if plain_paste_only {
-        if let Some(text) = resp.data.get("preview").and_then(|v| v.as_str()) {
+        if let Some(text) = resp
+            .data
+            .get("text")
+            .and_then(|v| v.as_str())
+            .or_else(|| resp.data.get("preview").and_then(|v| v.as_str()))
+        {
             print!("{text}");
+            return Ok(());
+        }
+    }
+    if format_history_text {
+        if let Some(items) = resp.data.as_array() {
+            for item in items {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                let pin = if item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "*"
+                } else {
+                    " "
+                };
+                let preview: String = item
+                    .get("preview")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(80)
+                    .collect();
+                println!("{pin} {id} [{kind}] {preview}");
+            }
             return Ok(());
         }
     }
@@ -551,9 +674,11 @@ async fn run_update_command(
             collect_release_files(&dist_dir, &mut files);
             files.sort();
 
+            type ReleaseTargetKey = (&'static str, &'static str);
+            type BestReleaseAsset = (u8, PathBuf, &'static str, Option<&'static str>);
             let mut best_by_target: std::collections::BTreeMap<
-                (&'static str, &'static str),
-                (u8, PathBuf, &'static str, Option<&'static str>),
+                ReleaseTargetKey,
+                BestReleaseAsset,
             > = std::collections::BTreeMap::new();
             for path in files {
                 let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {

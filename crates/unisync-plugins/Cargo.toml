@@ -7,10 +7,14 @@ repository.workspace = true
 description = "External script plugin host, approval gate, and manifest validator for UniSync"
 
 [dependencies]
+blake3.workspace = true
+hex.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 unisync-protocol.workspace = true
 
 [dev-dependencies]

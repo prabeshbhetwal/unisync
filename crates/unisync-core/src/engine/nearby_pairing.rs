@@ -7,9 +7,10 @@ use super::{
 };
 use crate::network::read_wire_message;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -20,6 +21,10 @@ const APPROVAL_WINDOW: Duration = Duration::from_secs(60);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 const LAN_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const LAN_DIAL_STAGGER: Duration = Duration::from_millis(150);
+const PEER_RATE_WINDOW: Duration = Duration::from_secs(60);
+const PEER_MAX_ATTEMPTS_PER_WINDOW: u32 = 3;
+const PEER_COOLDOWN_DURATION: Duration = Duration::from_secs(30);
+const MAX_TRACKED_RATE_PEERS: usize = 128;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct NearbyPairingPrompt {
@@ -36,11 +41,64 @@ struct PendingPrompt {
     response: Option<oneshot::Sender<bool>>,
 }
 
+struct PeerRateLimit {
+    window_start: Instant,
+    attempts: u32,
+    blocked_until: Option<Instant>,
+}
+
 #[derive(Default)]
 pub(super) struct NearbyPairing {
     // Only one pairing request at a time, including between simultaneous initiators.
     gate: tokio::sync::Mutex<()>,
     prompt: Mutex<Option<PendingPrompt>>,
+    rate_limits: Mutex<HashMap<DeviceId, PeerRateLimit>>,
+}
+
+impl NearbyPairing {
+    fn check_and_record_attempt(&self, peer_id: DeviceId) -> Result<(), EngineError> {
+        let now = Instant::now();
+        let mut limits = self.rate_limits.lock().expect("nearby rate limit");
+        limits.retain(|_, entry| {
+            entry.blocked_until.is_some_and(|until| until > now)
+                || now.saturating_duration_since(entry.window_start) < PEER_RATE_WINDOW
+        });
+        if !limits.contains_key(&peer_id) && limits.len() >= MAX_TRACKED_RATE_PEERS {
+            return Err(pairing_error(
+                "Too many nearby pairing requests; please wait a moment and try again",
+            ));
+        }
+        let entry = limits.entry(peer_id).or_insert(PeerRateLimit {
+            window_start: now,
+            attempts: 0,
+            blocked_until: None,
+        });
+        if entry.blocked_until.is_some_and(|until| until > now) {
+            return Err(pairing_error(
+                "Too many pairing requests from this device; please wait before retrying",
+            ));
+        }
+        if now.saturating_duration_since(entry.window_start) >= PEER_RATE_WINDOW {
+            entry.window_start = now;
+            entry.attempts = 0;
+            entry.blocked_until = None;
+        }
+        entry.attempts += 1;
+        if entry.attempts > PEER_MAX_ATTEMPTS_PER_WINDOW {
+            entry.blocked_until = Some(now + PEER_COOLDOWN_DURATION);
+            return Err(pairing_error(
+                "Too many pairing requests from this device; please wait before retrying",
+            ));
+        }
+        Ok(())
+    }
+
+    fn clear_rate_limit(&self, peer_id: DeviceId) {
+        self.rate_limits
+            .lock()
+            .expect("nearby rate limit")
+            .remove(&peer_id);
+    }
 }
 
 struct VisiblePrompt<'a>(&'a UniSyncEngine);
@@ -101,7 +159,9 @@ impl UniSyncEngine {
             .ok_or_else(|| {
                 pairing_error("This nearby device is unavailable for approval pairing")
             })?;
-        if self.member_profile(peer_id).is_ok() {
+        // Only reject as already paired if the peer is actively connected; if a previous
+        // commit dropped before the peer received the circle snapshot, allow re-delivery!
+        if self.member_profile(peer_id).is_ok() && self.online(peer_id).await {
             return Err(pairing_error("This device is already paired"));
         }
 
@@ -163,6 +223,8 @@ impl UniSyncEngine {
             return Err(pairing_error("Invalid pairing request"));
         };
         verify_device(conn, &remote, None)?;
+        self.nearby_pairing
+            .check_and_record_attempt(remote.profile.device_id)?;
         let _gate =
             self.nearby_pairing.gate.try_lock().map_err(|_| {
                 pairing_error("The other device is already handling a pairing request")
@@ -182,6 +244,8 @@ impl UniSyncEngine {
         if !approved {
             return Err(pairing_error("Pairing request was denied"));
         }
+        self.nearby_pairing
+            .clear_rate_limit(remote.profile.device_id);
         write(send, NearbyPairingMessage::Approved).await?;
         // The connecting source port is not necessarily the trusted service's advertised port.
         // Let the initiator establish live sync; normal discovery can also resolve the peer.
@@ -287,7 +351,7 @@ impl UniSyncEngine {
         remote: &NearbyPairingDevice,
         address: Option<SocketAddr>,
     ) -> Result<(), EngineError> {
-        let snapshot = {
+        let (snapshot, minted_epoch) = {
             let mut circle = self.circle.write().expect("circle lock");
             let current = current_circle(&mut circle, local)?;
             if current.key_status() == KeyStatus::Stale {
@@ -295,6 +359,7 @@ impl UniSyncEngine {
                     "Sync the current Device Circle before adding another device",
                 ));
             }
+            let mut minted = false;
             if !current.is_active_member(&remote.profile.device_id) {
                 if !local.has_other_members && current.active_members().len() != 1 {
                     return Err(pairing_error(
@@ -305,8 +370,9 @@ impl UniSyncEngine {
                 next.add_member(&self.identity, remote.profile.clone())?;
                 self.storage.save_circle_snapshot(next.snapshot())?;
                 *current = next;
+                minted = true;
             }
-            current.snapshot().clone()
+            (current.snapshot().clone(), minted)
         };
         let epoch = snapshot.latest_epoch.clone();
         let sent = async {
@@ -317,16 +383,18 @@ impl UniSyncEngine {
             }
         }
         .await;
-        let _ = timeout(
-            EXCHANGE_TIMEOUT,
-            self.broadcast_wire_message(&WireMessage::CircleUpdate(epoch.clone()), false),
-        )
-        .await;
-        let _ = self.events.send(EngineEvent::CircleUpdated {
-            circle_id: epoch.body.circle_id,
-            epoch: epoch.body.epoch,
-            member_count: epoch.body.members.len(),
-        });
+        if minted_epoch {
+            let _ = timeout(
+                EXCHANGE_TIMEOUT,
+                self.broadcast_wire_message(&WireMessage::CircleUpdate(epoch.clone()), false),
+            )
+            .await;
+            let _ = self.events.send(EngineEvent::CircleUpdated {
+                circle_id: epoch.body.circle_id,
+                epoch: epoch.body.epoch,
+                member_count: epoch.body.members.len(),
+            });
+        }
         sent?;
         if let Some(address) = address {
             self.remember_pairing_address(epoch.body.circle_id, remote.profile.device_id, address);
@@ -716,5 +784,53 @@ mod tests {
         win.shutdown();
         mac.shutdown();
         phone.shutdown();
+    }
+
+    #[tokio::test]
+    async fn nearby_pairing_rate_limits_rapid_requests_and_retries_disconnected_member_idempotently()
+    {
+        let dirs = tempfile::tempdir().unwrap();
+        let host = start(&dirs.path().join("host"), "Host", PlatformKind::MacOs).await;
+        let guest = start(&dirs.path().join("guest"), "Guest", PlatformKind::Windows).await;
+
+        // 1. Per-peer rate limit allows 3 attempts per 60s window and blocks the 4th.
+        let spammer = DeviceId::from_ed25519_pub(&[0x99u8; 32]);
+        for _ in 0..PEER_MAX_ATTEMPTS_PER_WINDOW {
+            host.nearby_pairing.check_and_record_attempt(spammer).unwrap();
+        }
+        assert!(
+            host.nearby_pairing.check_and_record_attempt(spammer).is_err(),
+            "4th rapid attempt from same peer must hit cooldown"
+        );
+        host.nearby_pairing.clear_rate_limit(spammer);
+        host.nearby_pairing.check_and_record_attempt(spammer).unwrap();
+
+        // 2. If host already admitted guest (e.g. response lost before guest saved snapshot)
+        //    and guest is NOT currently online, retrying nearby pairing re-delivers the circle
+        //    snapshot cleanly WITHOUT minting a duplicate epoch!
+        let guest_profile = guest.local_profile();
+        {
+            let mut guard = host.circle.write().unwrap();
+            guard
+                .as_mut()
+                .unwrap()
+                .add_member(&host.identity, guest_profile)
+                .unwrap();
+        }
+        let epoch_before = host.circle_id_and_epoch().unwrap();
+        assert!(!host.online(guest.device_id()).await);
+
+        let joined = decide(&guest, &host, true, Duration::ZERO).await.unwrap();
+        assert_eq!(joined.device_id, host.device_id());
+        assert_eq!(
+            host.circle_id_and_epoch().unwrap(),
+            epoch_before,
+            "idempotent retry must not mint a duplicate epoch"
+        );
+        assert_eq!(guest.circle_snapshot(), host.circle_snapshot());
+        assert_live_lan(&guest, &host).await;
+
+        guest.shutdown();
+        host.shutdown();
     }
 }

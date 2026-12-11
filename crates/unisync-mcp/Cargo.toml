@@ -8,15 +8,17 @@ description = "Authenticated Model Context Protocol (MCP) server for UniSync (st
 
 [dependencies]
 unisync-core = { path = "../unisync-core" }
+unisync-cli = { path = "../unisync-cli" }
 unisync-protocol.workspace = true
 clap = { version = "4.5", features = ["derive"] }
-directories = "5.0"
+directories = "6.0"
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 blake3.workspace = true
 

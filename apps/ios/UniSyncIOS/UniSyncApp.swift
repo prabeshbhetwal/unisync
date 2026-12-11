@@ -6,7 +6,6 @@ import UIKit
 @main struct UniSyncApp: App {
     @StateObject private var appearance = UniSyncAppearance()
     @StateObject private var store = UniSyncStore()
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -15,7 +14,9 @@ import UIKit
                 .environmentObject(appearance)
                 .environmentObject(store)
                 .preferredColorScheme(appearance.colorScheme)
-                .tint(appearance.accent.solid(for: appearance.colorScheme ?? scheme))
+                .onOpenURL { url in
+                    store.handleIncomingURL(url)
+                }
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     store.handleScenePhase(phase)
                 }

@@ -5,11 +5,12 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.mutableStateMapOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.LocalAttachment
@@ -26,16 +27,22 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 internal enum class FileAction { OPEN, SAVE, SHARE, COPY }
 enum class AttachmentRequest { DOWNLOAD, KEEP_OFFLINE }
 
-/** UI-facing clip operations; every engine call runs off the main thread. */
+/** UI-facing clip operations; every engine call runs off the main thread with tactile haptic feedback. */
 class ClipActions internal constructor(
     private val context: Context,
     private val scope: CoroutineScope,
     private val snackbar: SnackbarHostState,
     private val prefs: UniSyncPrefsState,
     private val hasWindowFocus: () -> Boolean,
+    private val hapticConfirm: () -> Unit = {},
+    private val hapticReject: () -> Unit = {},
     private val chooseFile: (List<LocalAttachment>, FileAction) -> Unit
 ) {
     private val attachmentRequests = mutableStateMapOf<String, AttachmentRequest>()
+
+    fun confirmFeedback() = hapticConfirm()
+
+    fun rejectFeedback() = hapticReject()
 
     fun message(text: String) {
         scope.launch {
@@ -44,21 +51,47 @@ class ClipActions internal constructor(
         }
     }
 
+    private suspend fun hydrateText(item: PasteItem): Pair<String, String?> {
+        val previewBytes = item.previewText.encodeToByteArray().size.toLong()
+        if (item.totalSizeBytes <= previewBytes && item.clipboardHtml == null) {
+            return item.previewText to item.clipboardHtml
+        }
+        val hydrated = withContext(Dispatchers.IO) {
+            runCatching { UniSyncBridge.itemText(item.id) }.getOrNull()
+        }
+        return (hydrated?.text ?: item.previewText) to (hydrated?.html ?: item.clipboardHtml)
+    }
+
     fun copy(item: PasteItem) {
         if (item.isAttachment) {
             withAttachments(item) { performFileAction(it, FileAction.COPY) }
         } else {
-            val ok = runCatching { context.writeTextClip("UniSync", item.previewText, item.clipboardHtml) }.isSuccess
-            message(if (ok) "Copied" else "Couldn't copy this clip")
+            scope.launch {
+                val (fullText, fullHtml) = hydrateText(item)
+                val ok = runCatching { context.writeTextClip("UniSync", fullText, fullHtml) }.isSuccess
+                if (ok) hapticConfirm() else hapticReject()
+                message(if (ok) "Copied" else "Couldn't copy this clip")
+            }
+        }
+    }
+
+    fun copyAsPlainText(item: PasteItem) {
+        scope.launch {
+            val (fullText, _) = hydrateText(item)
+            val ok = runCatching { context.writeTextClip("UniSync", fullText, html = null) }.isSuccess
+            if (ok) hapticConfirm() else hapticReject()
+            message(if (ok) "Copied as plain text" else "Couldn't copy this clip")
         }
     }
 
     fun copyValue(value: String) {
         val ok = runCatching { context.writeTextClip("UniSync", value) }.isSuccess
+        if (ok) hapticConfirm() else hapticReject()
         message(if (ok) "Copied" else "Couldn't copy this value")
     }
 
     fun togglePin(item: PasteItem) {
+        hapticConfirm()
         scope.launch(Dispatchers.IO) {
             runCatching { UniSyncBridge.setPinned(item.id, !item.isPinned) }
         }
@@ -67,13 +100,20 @@ class ClipActions internal constructor(
     fun share(item: PasteItem) {
         if (item.isAttachment) {
             withAttachments(item) { performFileAction(it, FileAction.SHARE) }
-        } else if (runCatching { shareText(context, item.previewText) }.isFailure) {
-            message("Couldn't share this clip")
+        } else {
+            scope.launch {
+                val (fullText, _) = hydrateText(item)
+                if (runCatching { shareText(context, fullText) }.isFailure) {
+                    hapticReject()
+                    message("Couldn't share this clip")
+                }
+            }
         }
     }
 
     /** Removes from the feed now; the engine delete commits after the 60 s undo window. */
     fun delete(item: PasteItem) {
+        hapticConfirm()
         PendingDeletes.schedule(item.id, prefs.localOnlyDeletes)
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
@@ -82,7 +122,22 @@ class ClipActions internal constructor(
                 actionLabel = "Undo",
                 duration = SnackbarDuration.Long
             )
-            if (result == SnackbarResult.ActionPerformed) PendingDeletes.undo(item.id)
+            if (result == SnackbarResult.ActionPerformed) {
+                hapticConfirm()
+                PendingDeletes.undo(item.id)
+            }
+        }
+    }
+
+    fun editClip(item: PasteItem, newText: String) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    UniSyncBridge.editText(item.id, newText).optBoolean("ok", false)
+                }.getOrDefault(false)
+            }
+            if (ok) hapticConfirm() else hapticReject()
+            message(if (ok) "Clip updated" else "Couldn't save edit")
         }
     }
 
@@ -93,7 +148,21 @@ class ClipActions internal constructor(
                     UniSyncBridge.captureText(text, null, "UniSync Edit", false).optBoolean("ok", true)
                 }.getOrDefault(false)
             }
+            if (ok) hapticConfirm() else hapticReject()
             message(if (ok) "Saved as new clip" else "Couldn't save edit")
+        }
+    }
+
+    fun updateTags(item: PasteItem, tags: List<String>) {
+        val clean = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    UniSyncBridge.setTags(item.id, clean).optBoolean("ok", false)
+                }.getOrDefault(false)
+            }
+            if (ok) hapticConfirm() else hapticReject()
+            if (!ok) message("Couldn't update tags")
         }
     }
 
@@ -107,18 +176,22 @@ class ClipActions internal constructor(
                 when (request) {
                     AttachmentRequest.DOWNLOAD -> {
                         ClipboardFiles.get(context, item)
+                        hapticConfirm()
                         message("Download complete")
                     }
                     AttachmentRequest.KEEP_OFFLINE -> {
                         withContext(Dispatchers.IO) { UniSyncBridge.keepClipboardItemOffline(item.id) }
+                        hapticConfirm()
                         message("Kept offline on this device")
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                hapticReject()
                 message("Couldn't get this attachment. Check that a device with a copy is online.")
             } catch (_: UnsatisfiedLinkError) {
+                hapticReject()
                 message("Keep offline is unavailable in this build.")
             } finally {
                 attachmentRequests.remove(item.id)
@@ -138,6 +211,7 @@ class ClipActions internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                hapticReject()
                 message("Couldn't get this attachment. Check that the source device is online.")
             }
         }
@@ -146,8 +220,12 @@ class ClipActions internal constructor(
     internal fun transferFile(path: String, action: FileAction) {
         scope.launch {
             val file = withContext(Dispatchers.IO) { runCatching { receivedAttachment(context, path) }.getOrNull() }
-            if (file == null) message("This file is unavailable")
-            else performFileAction(listOf(file), action)
+            if (file == null) {
+                hapticReject()
+                message("This file is unavailable")
+            } else {
+                performFileAction(listOf(file), action)
+            }
         }
     }
 
@@ -159,11 +237,13 @@ class ClipActions internal constructor(
                 FileAction.SHARE -> context.shareAttachments(files)
                 FileAction.COPY -> {
                     context.copyAttachments(files)
+                    hapticConfirm()
                     message(if (files.size == 1) "File copied" else "${files.size} files copied")
                 }
             }
         }
         if (result.isFailure) {
+            hapticReject()
             message(if (action == FileAction.OPEN) "Couldn't open this file. Try Save as or Share." else "Couldn't ${action.name.lowercase()} this file")
         }
     }
@@ -172,10 +252,18 @@ class ClipActions internal constructor(
         val initial = ClipboardCapture.read(context)
         scope.launch {
             val (clip, result) = ClipboardCapture.retryEmptyRead(context, initial, hasWindowFocus)
-            if (clip == null) message(result.message)
-            else {
+            if (clip == null) {
+                hapticReject()
+                message(result.message)
+            } else {
                 UniSyncForegroundService.start(context)
-                message(ClipboardCapture.capture(context, clip, "Android clipboard").message)
+                val captureResult = ClipboardCapture.capture(context, clip, "Android clipboard")
+                if (captureResult == CaptureResult.CAPTURED || captureResult == CaptureResult.ALREADY_CAPTURED) {
+                    hapticConfirm()
+                } else {
+                    hapticReject()
+                }
+                message(captureResult.message)
             }
         }
     }

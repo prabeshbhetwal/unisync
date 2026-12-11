@@ -40,10 +40,7 @@ export const api = {
       offset: params.offset ?? 0,
     }),
   historySummary: () => invoke<HistorySummary>("history_summary"),
-  getAppearance: () => invoke<Appearance>("get_appearance"),
   setAppearance: (value: Appearance) => invoke<void>("set_appearance", { ...value }),
-  getClipboardDownloadPolicy: () =>
-    invoke<ClipboardDownloadPolicyState>("get_clipboard_download_policy"),
   setClipboardDownloadPolicy: (
     policy: ClipboardDownloadPolicy,
     applyToCircle: boolean,
@@ -62,7 +59,6 @@ export const api = {
   openLink: (itemId: string) => invoke<void>("open_link", { itemId }),
   copyValue: (value: string) => invoke<void>("copy_value", { value }),
   setRemoteArrivals: (enabled: boolean) => invoke<void>("set_remote_arrivals", { enabled }),
-  openStandard: (page = "history") => invoke<void>("open_standard", { page }),
 
   pasteItem: (itemId: string, plainTextOnly = false, autoPaste = true) =>
     invoke<void>("paste_item", {
@@ -148,9 +144,6 @@ export const api = {
   setUrlPreviewsEnabled: (enabled: boolean) =>
     invoke<void>("set_url_previews_enabled", { enabled }),
 
-  setIncomingSyncToasts: (enabled: boolean) =>
-    invoke<void>("set_incoming_sync_toasts", { enabled }),
-
   setRetentionPolicy: (mediaTtlDays: number, maxStorageMb: number) =>
     invoke<void>("set_retention_policy", { mediaTtlDays, maxStorageMb }),
 
@@ -160,16 +153,14 @@ export const api = {
   setAutostart: (enabled: boolean) =>
     invoke<void>("set_autostart", { enabled }),
 
-  configureRelay: (url: string | null, token: string | null) =>
-    invoke<void>("configure_relay", { url, token }),
+  configureRelay: (url: string | null, token: string | null, clearToken = false) =>
+    invoke<void>("configure_relay", { url, token, clearToken }),
 
   exportBackup: (path: string, passphrase: string) =>
     invoke<void>("export_backup", { path, passphrase }),
 
   importBackup: (path: string, passphrase: string) =>
     invoke<number>("import_backup", { path, passphrase }),
-
-  hidePicker: () => invoke<void>("hide_picker"),
 
   // Direct Any-Size File Transfer (LocalSend / SendAnywhere style)
   listTransfers: () => invoke<FileTransferDto[]>("list_transfers"),
@@ -257,9 +248,6 @@ export const api = {
 
   onUpdateProgress: (handler: (p: UpdateProgressDto) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressDto>("unisync://update-progress", (e) => handler(e.payload)),
-
-  onRemoteSyncToast: (handler: (msg: string) => void): Promise<UnlistenFn> =>
-    listen<string>("unisync://remote-toast", (e) => handler(e.payload)),
 
   onShowUpdateTab: (handler: () => void): Promise<UnlistenFn> =>
     listen("unisync://open-updates", () => handler()),

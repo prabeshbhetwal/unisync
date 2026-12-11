@@ -179,7 +179,7 @@ fn read_archive(
     }
     let secrets = secrets.ok_or("The archive is missing the Android identity vault")?;
     let storage = Storage::open(
-        &staging.join(PROFILE_DIR).join("unisync.db"),
+        staging.join(PROFILE_DIR).join("unisync.db"),
         &secrets.db_master_key,
     )?;
     storage.load_circle_snapshot()?;
@@ -269,7 +269,7 @@ mod tests {
             DeviceIdentity::from_secrets(ciborium::from_reader(vault_bytes.as_slice()).unwrap());
         assert_eq!(identity.device_id(), id);
         let storage =
-            Storage::open(&destination.join("unisync.db"), identity.db_master_key()).unwrap();
+            Storage::open(destination.join("unisync.db"), identity.db_master_key()).unwrap();
         assert_eq!(
             storage.load_circle_snapshot().unwrap().unwrap(),
             signed_circle

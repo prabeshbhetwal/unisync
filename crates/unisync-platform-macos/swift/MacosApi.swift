@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import CoreText
+import Darwin
 import Foundation
 import ImageIO
 import ObjectiveC
@@ -10,10 +11,29 @@ import Security
 import UniformTypeIdentifiers
 import Vision
 
-// MARK: - Memory & Buffer Helpers
+// MARK: - Secure Zeroization & Memory Buffer Helpers
 
-private func allocateCBytes(from data: Data, outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, outLen: UnsafeMutablePointer<Int>?) -> Bool {
-    guard let outPtr = outPtr, let outLen = outLen else { return false }
+@inline(never)
+private func zeroizeRawMemory(_ ptr: UnsafeMutableRawPointer?, _ count: Int) {
+    guard let ptr, count > 0 else { return }
+    _ = memset_s(ptr, count, 0, count)
+}
+
+@inline(never)
+private func zeroizeData(_ data: inout Data) {
+    let count = data.count
+    guard count > 0 else { return }
+    data.withUnsafeMutableBytes { rawBuf in
+        zeroizeRawMemory(rawBuf.baseAddress, rawBuf.count)
+    }
+}
+
+private func allocateCBytes(
+    from data: Data,
+    outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    outLen: UnsafeMutablePointer<Int>?
+) -> Bool {
+    guard let outPtr, let outLen else { return false }
     let count = data.count
     if count == 0 {
         outPtr.pointee = nil
@@ -32,27 +52,78 @@ private func allocateCBytes(from data: Data, outPtr: UnsafeMutablePointer<Unsafe
     return true
 }
 
-private func allocateCString(_ text: String, outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, outLen: UnsafeMutablePointer<Int>?) {
+private func allocateCString(
+    _ text: String,
+    outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    outLen: UnsafeMutablePointer<Int>?
+) {
     let data = Data(text.utf8)
     _ = allocateCBytes(from: data, outPtr: outPtr, outLen: outLen)
 }
 
 private func stringFromBytes(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> String? {
-    guard let ptr = ptr, len > 0 else { return nil }
+    guard let ptr, len > 0 else { return nil }
     let data = Data(bytes: ptr, count: len)
     return String(data: data, encoding: .utf8)
 }
 
 private func dataFromBytes(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> Data? {
-    guard let ptr = ptr, len >= 0 else { return nil }
+    guard let ptr, len >= 0 else { return nil }
     if len == 0 { return Data() }
     return Data(bytes: ptr, count: len)
 }
 
 @_cdecl("unisync_macos_free_buffer")
 public func unisync_macos_free_buffer(_ ptr: UnsafeMutablePointer<UInt8>?, _ len: Int) {
-    if let ptr = ptr {
-        Darwin.free(ptr)
+    guard let ptr else { return }
+    if len > 0 {
+        zeroizeRawMemory(ptr, len)
+    }
+    Darwin.free(ptr)
+}
+
+// MARK: - Main-Thread / Headless Runloop Safety Helpers
+
+/// Returns `true` only when AppKit's `NSApp` singleton has been instantiated AND its main runloop
+/// is actively running. Avoids touching `NSApplication.shared` off the main thread and prevents
+/// `DispatchQueue.main.sync` deadlocks in headless `cargo test` processes.
+private func isAppKitRunLoopActive() -> Bool {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "NSApp") else {
+        return false
+    }
+    guard let appPtr = sym.load(as: UnsafeRawPointer?.self) else {
+        return false
+    }
+    let obj = Unmanaged<AnyObject>.fromOpaque(appPtr).takeUnretainedValue()
+    guard let nsObj = obj as? NSObject else { return false }
+    let sel = NSSelectorFromString("isRunning")
+    guard nsObj.responds(to: sel), let imp = nsObj.method(for: sel) else {
+        return false
+    }
+    typealias IsRunningFn = @convention(c) (AnyObject, Selector) -> ObjCBool
+    let fn = unsafeBitCast(imp, to: IsRunningFn.self)
+    return fn(nsObj, sel).boolValue
+}
+
+/// Runs `work` on the Main Thread when `NSApp` is actively running its Cocoa runloop (as in a GUI
+/// Tauri app), or directly on the caller thread in headless tests where no main runloop exists.
+private func runOnMainIfAppRunning<T: Sendable>(_ work: @Sendable () -> T) -> T {
+    if Thread.isMainThread {
+        return work()
+    }
+    if isAppKitRunLoopActive() {
+        return DispatchQueue.main.sync(execute: work)
+    }
+    return work()
+}
+
+/// Runs a `@MainActor`-isolated closure on the Main Thread (never deadlocking if called on main).
+private func runOnMainActor<T: Sendable>(_ work: @MainActor @Sendable () -> T) -> T {
+    if Thread.isMainThread {
+        return MainActor.assumeIsolated(work)
+    }
+    return DispatchQueue.main.sync {
+        MainActor.assumeIsolated(work)
     }
 }
 
@@ -72,13 +143,19 @@ private func appendInt64LE(_ buf: inout Data, _ v: Int64) {
     withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
 }
 
-private func appendOptionalField(_ buf: inout Data, _ data: Data?) {
-    if let data = data {
-        appendUInt32LE(&buf, UInt32(data.count))
-        buf.append(data)
-    } else {
+@discardableResult
+private func appendOptionalField(_ buf: inout Data, _ data: Data?) -> Bool {
+    guard let data else {
         appendUInt32LE(&buf, UInt32.max)
+        return true
     }
+    // `UInt32.max` is the `None` sentinel, so valid field lengths must be strictly `< UInt32.max`.
+    guard data.count < Int(UInt32.max) else {
+        return false
+    }
+    appendUInt32LE(&buf, UInt32(data.count))
+    buf.append(data)
+    return true
 }
 
 // MARK: - NSPasteboard Metadata & Attribution Helpers
@@ -90,9 +167,16 @@ private let jpegPasteboardType = NSPasteboard.PasteboardType("public.jpeg")
 private let tiffPasteboardType = NSPasteboard.PasteboardType("public.tiff")
 private let bmpPasteboardType = NSPasteboard.PasteboardType("com.microsoft.bmp")
 private let legacyBmpPasteboardType = NSPasteboard.PasteboardType("public.bmp")
+private let heicPasteboardType = NSPasteboard.PasteboardType("public.heic")
+private let heifPasteboardType = NSPasteboard.PasteboardType("public.heif")
+private let webpPasteboardType = NSPasteboard.PasteboardType("org.webmproject.webp")
+private let gifPasteboardType = NSPasteboard.PasteboardType("com.compuserve.gif")
 private let htmlPasteboardType = NSPasteboard.PasteboardType("public.html")
 private let rtfPasteboardType = NSPasteboard.PasteboardType("public.rtf")
 private let utf8TextPasteboardType = NSPasteboard.PasteboardType("public.utf8-plain-text")
+private let plainTextPasteboardType = NSPasteboard.PasteboardType("public.plain-text")
+private let utf16PlainTextPasteboardType = NSPasteboard.PasteboardType("public.utf16-plain-text")
+private let utf16ExternalPlainTextPasteboardType = NSPasteboard.PasteboardType("public.utf16-external-plain-text")
 private let urlPasteboardType = NSPasteboard.PasteboardType("public.url")
 private let fileURLPasteboardType = NSPasteboard.PasteboardType("public.file-url")
 
@@ -101,18 +185,14 @@ private func collectAdvertisedTypes(_ pb: NSPasteboard) -> [String] {
     var ordered: [String] = []
 
     if let topTypes = pb.types {
-        for t in topTypes {
-            if seen.insert(t.rawValue).inserted {
-                ordered.append(t.rawValue)
-            }
+        for t in topTypes where seen.insert(t.rawValue).inserted {
+            ordered.append(t.rawValue)
         }
     }
     if let items = pb.pasteboardItems {
         for item in items {
-            for t in item.types {
-                if seen.insert(t.rawValue).inserted {
-                    ordered.append(t.rawValue)
-                }
+            for t in item.types where seen.insert(t.rawValue).inserted {
+                ordered.append(t.rawValue)
             }
         }
     }
@@ -123,7 +203,7 @@ private func resolveSourceApp(_ pb: NSPasteboard) -> (bundleId: String?, appName
     let frontmost = NSWorkspace.shared.frontmostApplication
 
     if let explicitBundleId = pb.string(forType: sourceAppPasteboardType), !explicitBundleId.isEmpty {
-        if let frontmost = frontmost, frontmost.bundleIdentifier == explicitBundleId {
+        if let frontmost, frontmost.bundleIdentifier == explicitBundleId {
             return (explicitBundleId, frontmost.localizedName)
         }
         if let running = NSRunningApplication.runningApplications(withBundleIdentifier: explicitBundleId).first {
@@ -137,6 +217,49 @@ private func resolveSourceApp(_ pb: NSPasteboard) -> (bundleId: String?, appName
     }
 
     return (frontmost?.bundleIdentifier, frontmost?.localizedName)
+}
+
+private func decodePlainTextFallback(_ pb: NSPasteboard) -> String? {
+    let directTypes: [NSPasteboard.PasteboardType] = [
+        utf8TextPasteboardType,
+        .string,
+        plainTextPasteboardType,
+        utf16PlainTextPasteboardType,
+        utf16ExternalPlainTextPasteboardType,
+    ]
+    for type in directTypes {
+        if let s = pb.string(forType: type), !s.isEmpty {
+            return s
+        }
+    }
+
+    // Raw UTF-16 / plain-text Data fallback for apps that populate raw bytes without NSString bridging.
+    for type in [utf16PlainTextPasteboardType, utf16ExternalPlainTextPasteboardType] {
+        if let raw = pb.data(forType: type), !raw.isEmpty {
+            if let s = String(data: raw, encoding: .utf16), !s.isEmpty {
+                return s
+            }
+            if let s = String(data: raw, encoding: .utf16LittleEndian), !s.isEmpty {
+                return s
+            }
+            if let s = String(data: raw, encoding: .utf16BigEndian), !s.isEmpty {
+                return s
+            }
+        }
+    }
+    if let raw = pb.data(forType: plainTextPasteboardType), !raw.isEmpty {
+        if let s = String(data: raw, encoding: .utf8), !s.isEmpty {
+            return s
+        }
+        if let s = String(data: raw, encoding: .utf16), !s.isEmpty {
+            return s
+        }
+    }
+
+    if let urlString = pb.string(forType: urlPasteboardType), !urlString.isEmpty {
+        return urlString
+    }
+    return nil
 }
 
 private func canonicalMimeAndUti(for cgSourceType: String) -> (mime: String, uti: String)? {
@@ -154,33 +277,13 @@ private func canonicalMimeAndUti(for cgSourceType: String) -> (mime: String, uti
     }
 }
 
-private func inspectImageData(_ data: Data) -> (mime: String, uti: String, width: UInt32, height: UInt32)? {
-    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-          CGImageSourceGetCount(src) > 0,
-          let sourceType = CGImageSourceGetType(src) as String?,
-          let mapped = canonicalMimeAndUti(for: sourceType),
-          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
-        return nil
+private func isTranscodableImageSourceType(_ cgSourceType: String) -> Bool {
+    switch cgSourceType.lowercased() {
+    case "public.heic", "public.heif", "org.webmproject.webp", "com.compuserve.gif":
+        return true
+    default:
+        return false
     }
-    let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.uint32Value ?? 0
-    let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.uint32Value ?? 0
-    guard width > 0, height > 0 else {
-        return nil
-    }
-    return (mapped.mime, mapped.uti, width, height)
-}
-
-private func decodeImageForWrite(_ data: Data) -> (cgImage: CGImage, mime: String, uti: String)? {
-    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-          CGImageSourceGetCount(src) > 0,
-          let sourceType = CGImageSourceGetType(src) as String?,
-          let mapped = canonicalMimeAndUti(for: sourceType),
-          let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil),
-          cgImage.width > 0,
-          cgImage.height > 0 else {
-        return nil
-    }
-    return (cgImage, mapped.mime, mapped.uti)
 }
 
 private func encodeCGImageAsPNG(_ image: CGImage) -> Data? {
@@ -199,6 +302,48 @@ private func encodeCGImageAsPNG(_ image: CGImage) -> Data? {
     }
     let out = mutableData as Data
     return out.isEmpty ? nil : out
+}
+
+private func extractSnapshotImage(
+    _ data: Data
+) -> (bytes: Data, mime: String, uti: String, width: UInt32, height: UInt32)? {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+          CGImageSourceGetCount(src) > 0,
+          let sourceType = CGImageSourceGetType(src) as String? else {
+        return nil
+    }
+
+    if let mapped = canonicalMimeAndUti(for: sourceType),
+       let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+        let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.uint32Value ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.uint32Value ?? 0
+        guard width > 0, height > 0 else { return nil }
+        return (data, mapped.mime, mapped.uti, width, height)
+    }
+
+    // Transcode HEIC / HEIF / WebP / GIF into lossless PNG for universal cross-platform sync.
+    if isTranscodableImageSourceType(sourceType),
+       let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil),
+       cgImage.width > 0,
+       cgImage.height > 0,
+       let pngBytes = encodeCGImageAsPNG(cgImage) {
+        return (pngBytes, "image/png", "public.png", UInt32(cgImage.width), UInt32(cgImage.height))
+    }
+
+    return nil
+}
+
+private func decodeImageForWrite(_ data: Data) -> (cgImage: CGImage, mime: String, uti: String)? {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+          CGImageSourceGetCount(src) > 0,
+          let sourceType = CGImageSourceGetType(src) as String?,
+          let mapped = canonicalMimeAndUti(for: sourceType),
+          let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil),
+          cgImage.width > 0,
+          cgImage.height > 0 else {
+        return nil
+    }
+    return (cgImage, mapped.mime, mapped.uti)
 }
 
 private func collectLocalFilePaths(_ pb: NSPasteboard) -> [String] {
@@ -244,23 +389,27 @@ public func unisync_macos_pb_probe(
     _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    let pb = NSPasteboard.general
-    let beforeCount = Int64(pb.changeCount)
-    let types = collectAdvertisedTypes(pb)
-    let (bundleId, appName) = resolveSourceApp(pb)
-    let afterCount = Int64(pb.changeCount)
-    let tornRead = (beforeCount != afterCount)
+    let result: (before: Int64, after: Int64, types: [String], bundleId: String?, appName: String?) =
+        runOnMainIfAppRunning {
+            let pb = NSPasteboard.general
+            let beforeCount = Int64(pb.changeCount)
+            let types = collectAdvertisedTypes(pb)
+            let (bundleId, appName) = resolveSourceApp(pb)
+            let afterCount = Int64(pb.changeCount)
+            return (beforeCount, afterCount, types, bundleId, appName)
+        }
 
+    let tornRead = (result.before != result.after)
     var payload: [String: Any] = [
-        "before_change_count": beforeCount,
-        "after_change_count": afterCount,
+        "before_change_count": result.before,
+        "after_change_count": result.after,
         "torn_read": tornRead,
-        "advertised_formats": types,
+        "advertised_formats": result.types,
     ]
-    if let bundleId = bundleId {
+    if let bundleId = result.bundleId {
         payload["source_app_id"] = bundleId
     }
-    if let appName = appName {
+    if let appName = result.appName {
         payload["source_app_name"] = appName
     }
 
@@ -271,87 +420,121 @@ public func unisync_macos_pb_probe(
     return allocateCBytes(from: jsonData, outPtr: outPtr, outLen: outLen) ? 0 : -1
 }
 
+private struct RawPasteboardRead: Sendable {
+    let beforeCount: Int64
+    let afterCount: Int64
+    let types: [String]
+    let bundleId: String?
+    let appName: String?
+    let plainTextData: Data?
+    let htmlData: Data?
+    let rtfData: Data?
+    let candidateImageBlobs: [Data]
+    let filePaths: [String]
+}
+
 /// Reads full multi-representation snapshot with before/after changeCount torn-read verification.
-/// Preserves raw PNG/JPEG/TIFF bytes (144 DPI HiDPI screenshots) without NSImage downscaling.
+/// Preserves raw PNG/JPEG/TIFF/BMP bytes (144 DPI HiDPI screenshots) without NSImage downscaling,
+/// and transcodes HEIC/HEIF/WebP/GIF images to lossless PNG off the main thread.
 @_cdecl("unisync_macos_pb_read_snapshot")
 public func unisync_macos_pb_read_snapshot(
     _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    let pb = NSPasteboard.general
-    let beforeCount = Int64(pb.changeCount)
-    let types = collectAdvertisedTypes(pb)
-    let (bundleId, appName) = resolveSourceApp(pb)
+    // Perform fast AppKit pasteboard reads on Main Thread when NSApp is active, then run ImageIO
+    // inspection/transcoding on the caller's worker thread so the UI never blocks.
+    let raw: RawPasteboardRead = runOnMainIfAppRunning {
+        let pb = NSPasteboard.general
+        let beforeCount = Int64(pb.changeCount)
+        let types = collectAdvertisedTypes(pb)
+        let (bundleId, appName) = resolveSourceApp(pb)
 
-    let plainTextData: Data? = {
-        if let s = pb.string(forType: utf8TextPasteboardType)
-            ?? pb.string(forType: .string)
-            ?? pb.string(forType: urlPasteboardType),
-           !s.isEmpty {
-            return Data(s.utf8)
+        let plainTextData = decodePlainTextFallback(pb).map { Data($0.utf8) }
+
+        let htmlData: Data? = {
+            if let s = pb.string(forType: htmlPasteboardType) ?? pb.string(forType: .html), !s.isEmpty {
+                return Data(s.utf8)
+            }
+            return pb.data(forType: htmlPasteboardType) ?? pb.data(forType: .html)
+        }()
+        let rtfData: Data? = pb.data(forType: rtfPasteboardType) ?? pb.data(forType: .rtf)
+
+        // Deduplicated image UTIs in fidelity priority order (PNG -> JPEG -> TIFF -> BMP -> HEIC/HEIF/WebP/GIF).
+        let imageCandidates: [NSPasteboard.PasteboardType] = [
+            pngPasteboardType,
+            jpegPasteboardType,
+            tiffPasteboardType,
+            bmpPasteboardType,
+            legacyBmpPasteboardType,
+            heicPasteboardType,
+            heifPasteboardType,
+            webpPasteboardType,
+            gifPasteboardType,
+        ]
+        var blobs: [Data] = []
+        for candidateType in imageCandidates {
+            if let candidate = pb.data(forType: candidateType), !candidate.isEmpty {
+                blobs.append(candidate)
+            }
         }
-        return nil
-    }()
 
-    let htmlData: Data? = {
-        if let s = pb.string(forType: htmlPasteboardType) ?? pb.string(forType: .html), !s.isEmpty {
-            return Data(s.utf8)
-        }
-        return pb.data(forType: htmlPasteboardType) ?? pb.data(forType: .html)
-    }()
-    let rtfData: Data? = pb.data(forType: rtfPasteboardType) ?? pb.data(forType: .rtf)
+        let filePaths = collectLocalFilePaths(pb)
+        let afterCount = Int64(pb.changeCount)
+        return RawPasteboardRead(
+            beforeCount: beforeCount,
+            afterCount: afterCount,
+            types: types,
+            bundleId: bundleId,
+            appName: appName,
+            plainTextData: plainTextData,
+            htmlData: htmlData,
+            rtfData: rtfData,
+            candidateImageBlobs: blobs,
+            filePaths: filePaths
+        )
+    }
 
-    // MIME-correct raw image bytes preserving exact HiDPI pixel resolution (PNG -> JPEG -> TIFF -> BMP)
     var imageData: Data? = nil
     var imageMime: Data? = nil
     var imageWidth: UInt32 = 0
     var imageHeight: UInt32 = 0
 
-    let imageCandidates: [NSPasteboard.PasteboardType] = [
-        pngPasteboardType,
-        .png,
-        jpegPasteboardType,
-        tiffPasteboardType,
-        .tiff,
-        bmpPasteboardType,
-        legacyBmpPasteboardType,
-    ]
-    for candidateType in imageCandidates {
-        if let candidate = pb.data(forType: candidateType),
-           !candidate.isEmpty,
-           let info = inspectImageData(candidate) {
-            imageData = candidate
-            imageMime = Data(info.mime.utf8)
-            imageWidth = info.width
-            imageHeight = info.height
+    for candidate in raw.candidateImageBlobs {
+        if let extracted = extractSnapshotImage(candidate) {
+            imageData = extracted.bytes
+            imageMime = Data(extracted.mime.utf8)
+            imageWidth = extracted.width
+            imageHeight = extracted.height
             break
         }
     }
 
-    let filePaths = collectLocalFilePaths(pb)
-    let afterCount = Int64(pb.changeCount)
-    let tornRead: UInt8 = (beforeCount != afterCount) ? 1 : 0
-
-    let typesJson = (try? JSONSerialization.data(withJSONObject: types, options: [])) ?? Data("[]".utf8)
-    let filesJson = (try? JSONSerialization.data(withJSONObject: filePaths, options: [])) ?? Data("[]".utf8)
+    let tornRead: UInt8 = (raw.beforeCount != raw.afterCount) ? 1 : 0
+    let typesJson = (try? JSONSerialization.data(withJSONObject: raw.types, options: [])) ?? Data("[]".utf8)
+    let filesJson = (try? JSONSerialization.data(withJSONObject: raw.filePaths, options: [])) ?? Data("[]".utf8)
 
     var buf = Data()
-    appendInt64LE(&buf, beforeCount)
-    appendInt64LE(&buf, afterCount)
+    appendInt64LE(&buf, raw.beforeCount)
+    appendInt64LE(&buf, raw.afterCount)
     appendUInt8(&buf, tornRead)
     appendUInt8(&buf, 0) // reserved flags
     appendUInt32LE(&buf, imageWidth)
     appendUInt32LE(&buf, imageHeight)
 
-    appendOptionalField(&buf, typesJson)
-    appendOptionalField(&buf, bundleId.map { Data($0.utf8) })
-    appendOptionalField(&buf, appName.map { Data($0.utf8) })
-    appendOptionalField(&buf, plainTextData)
-    appendOptionalField(&buf, htmlData)
-    appendOptionalField(&buf, rtfData)
-    appendOptionalField(&buf, imageData)
-    appendOptionalField(&buf, imageMime)
-    appendOptionalField(&buf, filesJson)
+    let ok = appendOptionalField(&buf, typesJson)
+        && appendOptionalField(&buf, raw.bundleId.map { Data($0.utf8) })
+        && appendOptionalField(&buf, raw.appName.map { Data($0.utf8) })
+        && appendOptionalField(&buf, raw.plainTextData)
+        && appendOptionalField(&buf, raw.htmlData)
+        && appendOptionalField(&buf, raw.rtfData)
+        && appendOptionalField(&buf, imageData)
+        && appendOptionalField(&buf, imageMime)
+        && appendOptionalField(&buf, filesJson)
+
+    guard ok else {
+        allocateCString("pasteboard field exceeded maximum 4 GiB frame size", outPtr: outPtr, outLen: outLen)
+        return -2
+    }
 
     return allocateCBytes(from: buf, outPtr: outPtr, outLen: outLen) ? 0 : -1
 }
@@ -369,36 +552,71 @@ public func unisync_macos_pb_write_text(
     _ rtfPtr: UnsafePointer<UInt8>?,
     _ rtfLen: Int
 ) -> Int64 {
+    return unisync_macos_pb_write_text_with_url(
+        originPtr,
+        originLen,
+        plainPtr,
+        plainLen,
+        nil,
+        0,
+        htmlPtr,
+        htmlLen,
+        rtfPtr,
+        rtfLen
+    )
+}
+
+/// Writes multi-representation text/URL/HTML/RTF atomically with `com.unisync.origin` marker.
+@_cdecl("unisync_macos_pb_write_text_with_url")
+public func unisync_macos_pb_write_text_with_url(
+    _ originPtr: UnsafePointer<UInt8>?,
+    _ originLen: Int,
+    _ plainPtr: UnsafePointer<UInt8>?,
+    _ plainLen: Int,
+    _ urlPtr: UnsafePointer<UInt8>?,
+    _ urlLen: Int,
+    _ htmlPtr: UnsafePointer<UInt8>?,
+    _ htmlLen: Int,
+    _ rtfPtr: UnsafePointer<UInt8>?,
+    _ rtfLen: Int
+) -> Int64 {
     let plain = dataFromBytes(plainPtr, plainLen).flatMap { $0.isEmpty ? nil : $0 }
+    let urlData = dataFromBytes(urlPtr, urlLen).flatMap { $0.isEmpty ? nil : $0 }
     let html = dataFromBytes(htmlPtr, htmlLen).flatMap { $0.isEmpty ? nil : $0 }
     let rtf = dataFromBytes(rtfPtr, rtfLen).flatMap { $0.isEmpty ? nil : $0 }
-    guard plain != nil || html != nil || rtf != nil else {
+    guard plain != nil || urlData != nil || html != nil || rtf != nil else {
         return -1
     }
 
-    let pb = NSPasteboard.general
-    let item = NSPasteboardItem()
-
     let originData = dataFromBytes(originPtr, originLen) ?? Data("unisync".utf8)
-    item.setData(originData, forType: originPasteboardType)
 
-    if let plain = plain {
-        item.setData(plain, forType: utf8TextPasteboardType)
-    }
-    if let html = html {
-        item.setData(html, forType: htmlPasteboardType)
-    }
-    if let rtf = rtf {
-        item.setData(rtf, forType: rtfPasteboardType)
-    }
+    return runOnMainIfAppRunning {
+        let pb = NSPasteboard.general
+        let item = NSPasteboardItem()
 
-    pb.clearContents()
-    let ok = pb.writeObjects([item])
-    return ok ? Int64(pb.changeCount) : -1
+        item.setData(originData, forType: originPasteboardType)
+
+        if let plain {
+            item.setData(plain, forType: utf8TextPasteboardType)
+        }
+        if let urlData {
+            item.setData(urlData, forType: urlPasteboardType)
+        }
+        if let html {
+            item.setData(html, forType: htmlPasteboardType)
+        }
+        if let rtf {
+            item.setData(rtf, forType: rtfPasteboardType)
+        }
+
+        pb.clearContents()
+        let ok = pb.writeObjects([item])
+        return ok ? Int64(pb.changeCount) : -1
+    }
 }
 
 /// Writes verified, MIME-correct image bytes (BMP/PNG/TIFF/JPEG) atomically with `com.unisync.origin`.
-/// Decodes via ImageIO BEFORE calling `pb.clearContents()` so corrupt bytes never wipe the pasteboard.
+/// Decodes via ImageIO on the caller thread BEFORE touching `NSPasteboard.general`.
 @_cdecl("unisync_macos_pb_write_image")
 public func unisync_macos_pb_write_image(
     _ originPtr: UnsafePointer<UInt8>?,
@@ -411,28 +629,31 @@ public func unisync_macos_pb_write_image(
     guard let imageData = dataFromBytes(bytesPtr, bytesLen), !imageData.isEmpty else {
         return -1
     }
-    // Decode and identify true format BEFORE touching NSPasteboard.general
+    // Decode and identify true format off the main thread BEFORE touching NSPasteboard.general.
     guard let decoded = decodeImageForWrite(imageData) else {
         return -1
     }
     let _ = stringFromBytes(utiPtr, utiLen)
 
-    let pb = NSPasteboard.general
-    let item = NSPasteboardItem()
-
-    let originData = dataFromBytes(originPtr, originLen) ?? Data("unisync".utf8)
-    item.setData(originData, forType: originPasteboardType)
-    item.setData(imageData, forType: NSPasteboard.PasteboardType(decoded.uti))
-
-    // For BMP payloads (e.g. from Windows CF_DIB), also provide a valid transcoded PNG slot
+    // For BMP payloads (e.g. from Windows CF_DIB), transcode a companion PNG slot off the main thread
     // so Chromium/Electron/Notes apps on macOS can paste while BMP-aware apps receive exact BMP.
-    if decoded.uti == "com.microsoft.bmp", let pngBytes = encodeCGImageAsPNG(decoded.cgImage) {
-        item.setData(pngBytes, forType: pngPasteboardType)
-    }
+    let companionPng: Data? = (decoded.uti == "com.microsoft.bmp") ? encodeCGImageAsPNG(decoded.cgImage) : nil
+    let originData = dataFromBytes(originPtr, originLen) ?? Data("unisync".utf8)
+    let targetUti = decoded.uti
 
-    pb.clearContents()
-    let ok = pb.writeObjects([item])
-    return ok ? Int64(pb.changeCount) : -1
+    return runOnMainIfAppRunning {
+        let pb = NSPasteboard.general
+        let item = NSPasteboardItem()
+        item.setData(originData, forType: originPasteboardType)
+        item.setData(imageData, forType: NSPasteboard.PasteboardType(targetUti))
+        if let companionPng {
+            item.setData(companionPng, forType: pngPasteboardType)
+        }
+
+        pb.clearContents()
+        let ok = pb.writeObjects([item])
+        return ok ? Int64(pb.changeCount) : -1
+    }
 }
 
 // MARK: - Lazy Remote File Provisioning (NSPasteboardItemDataProvider)
@@ -450,17 +671,77 @@ public typealias UnisyncLazyFileFreePathFn = @convention(c) (
 
 public typealias UnisyncLazyFileReleaseFn = @convention(c) (UInt64) -> Void
 
-private let lazyProvidersLock = NSLock()
-private var activeLazyProviders: [UInt64: UniSyncLazyFileProvider] = [:]
+private final class LazyProviderRegistry: @unchecked Sendable {
+    static let shared = LazyProviderRegistry()
+    private let lock = NSLock()
+    private var providers: [UInt64: UniSyncLazyFileProvider] = [:]
+    private var fulfilledURLs: [UInt64: String] = [:]
+    private var fulfilledOrder: [UInt64] = []
+    private static let maxFulfilledCache = 64
 
-private final class UniSyncLazyFileProvider: NSObject, NSPasteboardItemDataProvider {
+    func insert(_ list: [UniSyncLazyFileProvider]) {
+        lock.lock()
+        for p in list {
+            providers[p.token] = p
+        }
+        lock.unlock()
+    }
+
+    func get(_ token: UInt64) -> UniSyncLazyFileProvider? {
+        lock.lock()
+        defer { lock.unlock() }
+        return providers[token]
+    }
+
+    func recordFulfilled(_ token: UInt64, url: String) {
+        lock.lock()
+        if fulfilledURLs[token] == nil {
+            fulfilledOrder.append(token)
+        }
+        fulfilledURLs[token] = url
+        while fulfilledOrder.count > Self.maxFulfilledCache {
+            let evicted = fulfilledOrder.removeFirst()
+            fulfilledURLs.removeValue(forKey: evicted)
+        }
+        lock.unlock()
+    }
+
+    func fulfilledURL(_ token: UInt64) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fulfilledURLs[token]
+    }
+
+    func remove(_ token: UInt64) {
+        lock.lock()
+        providers.removeValue(forKey: token)
+        lock.unlock()
+    }
+}
+
+private final class UniSyncLazyFileProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
     let token: UInt64
-    weak var pasteboardItem: NSPasteboardItem?
     let provideFn: UnisyncLazyFileProvideFn
     let freePathFn: UnisyncLazyFileFreePathFn
     let releaseFn: UnisyncLazyFileReleaseFn?
-    private var released = false
-    private(set) var lastFulfilledFileURL: String? = nil
+
+    private let stateLock = NSLock()
+    private let fulfillLock = NSLock()
+    private weak var _pasteboardItem: NSPasteboardItem?
+    private var _released = false
+    private var _lastFulfilledFileURL: String? = nil
+
+    var pasteboardItem: NSPasteboardItem? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _pasteboardItem
+    }
+
+    var lastFulfilledFileURL: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastFulfilledFileURL
+    }
 
     init(
         token: UInt64,
@@ -470,7 +751,7 @@ private final class UniSyncLazyFileProvider: NSObject, NSPasteboardItemDataProvi
         releaseFn: UnisyncLazyFileReleaseFn?
     ) {
         self.token = token
-        self.pasteboardItem = pasteboardItem
+        self._pasteboardItem = pasteboardItem
         self.provideFn = provideFn
         self.freePathFn = freePathFn
         self.releaseFn = releaseFn
@@ -481,25 +762,41 @@ private final class UniSyncLazyFileProvider: NSObject, NSPasteboardItemDataProvi
         guard type == .fileURL || type == fileURLPasteboardType else {
             return
         }
-        var pathPtr: UnsafeMutablePointer<UInt8>? = nil
-        var pathLen: Int = 0
-        let status = provideFn(token, &pathPtr, &pathLen)
-        guard status == 0, let validPtr = pathPtr, pathLen > 0 else {
-            if let p = pathPtr {
-                freePathFn(p, pathLen)
+        let newlyResolvedURL: String? = {
+            fulfillLock.lock()
+            defer { fulfillLock.unlock() }
+            if lastFulfilledFileURL != nil {
+                return nil
             }
-            return
-        }
-        let pathData = Data(bytes: validPtr, count: pathLen)
-        freePathFn(validPtr, pathLen)
+            var pathPtr: UnsafeMutablePointer<UInt8>? = nil
+            var pathLen: Int = 0
+            let status = provideFn(token, &pathPtr, &pathLen)
+            guard status == 0, let validPtr = pathPtr, pathLen > 0 else {
+                if let p = pathPtr {
+                    freePathFn(p, pathLen)
+                }
+                return nil
+            }
+            let pathData = Data(bytes: validPtr, count: pathLen)
+            freePathFn(validPtr, pathLen)
 
-        guard let stagedPath = String(data: pathData, encoding: .utf8), !stagedPath.isEmpty else {
-            return
+            guard let stagedPath = String(data: pathData, encoding: .utf8), !stagedPath.isEmpty else {
+                return nil
+            }
+            let urlStr = URL(fileURLWithPath: stagedPath).absoluteString
+            stateLock.lock()
+            _lastFulfilledFileURL = urlStr
+            stateLock.unlock()
+            LazyProviderRegistry.shared.recordFulfilled(token, url: urlStr)
+            return urlStr
+        }()
+
+        // Call `item.setString` once outside `fulfillLock`: AppKit may synchronously invoke
+        // `pasteboardFinishedWithDataProvider` -> `releaseOnce()` once all promised types
+        // are fulfilled.
+        if let urlStr = newlyResolvedURL {
+            item.setString(urlStr, forType: .fileURL)
         }
-        let fileUrl = URL(fileURLWithPath: stagedPath)
-        let urlStr = fileUrl.absoluteString
-        self.lastFulfilledFileURL = urlStr
-        item.setString(urlStr, forType: .fileURL)
     }
 
     func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
@@ -507,11 +804,12 @@ private final class UniSyncLazyFileProvider: NSObject, NSPasteboardItemDataProvi
     }
 
     func releaseOnce() {
-        lazyProvidersLock.lock()
-        let shouldRelease = !released
-        released = true
-        activeLazyProviders.removeValue(forKey: token)
-        lazyProvidersLock.unlock()
+        stateLock.lock()
+        let shouldRelease = !_released
+        _released = true
+        stateLock.unlock()
+
+        LazyProviderRegistry.shared.remove(token)
 
         if shouldRelease {
             releaseFn?(token)
@@ -531,51 +829,51 @@ public func unisync_macos_pb_write_lazy_files(
     _ freePathFn: UnisyncLazyFileFreePathFn?,
     _ releaseFn: UnisyncLazyFileReleaseFn?
 ) -> Int64 {
-    guard let tokensPtr = tokensPtr,
+    guard let tokensPtr,
           tokenCount > 0,
-          let provideFn = provideFn,
-          let freePathFn = freePathFn else {
+          let provideFn,
+          let freePathFn else {
         return -1
     }
 
     let originData = dataFromBytes(originPtr, originLen) ?? Data("unisync".utf8)
-    let pb = NSPasteboard.general
+    let tokens = Array(UnsafeBufferPointer(start: tokensPtr, count: tokenCount))
 
-    var items: [NSPasteboardItem] = []
-    var newProviders: [UniSyncLazyFileProvider] = []
+    return runOnMainIfAppRunning {
+        let pb = NSPasteboard.general
+        var items: [NSPasteboardItem] = []
+        var newProviders: [UniSyncLazyFileProvider] = []
+        items.reserveCapacity(tokens.count)
+        newProviders.reserveCapacity(tokens.count)
 
-    for i in 0..<tokenCount {
-        let token = tokensPtr[i]
-        let item = NSPasteboardItem()
-        item.setData(originData, forType: originPasteboardType)
+        for token in tokens {
+            let item = NSPasteboardItem()
+            item.setData(originData, forType: originPasteboardType)
 
-        let provider = UniSyncLazyFileProvider(
-            token: token,
-            pasteboardItem: item,
-            provideFn: provideFn,
-            freePathFn: freePathFn,
-            releaseFn: releaseFn
-        )
-        item.setDataProvider(provider, forTypes: [.fileURL])
-        items.append(item)
-        newProviders.append(provider)
-    }
-
-    lazyProvidersLock.lock()
-    for p in newProviders {
-        activeLazyProviders[p.token] = p
-    }
-    lazyProvidersLock.unlock()
-
-    pb.clearContents()
-    let ok = pb.writeObjects(items)
-    if !ok {
-        for p in newProviders {
-            p.releaseOnce()
+            let provider = UniSyncLazyFileProvider(
+                token: token,
+                pasteboardItem: item,
+                provideFn: provideFn,
+                freePathFn: freePathFn,
+                releaseFn: releaseFn
+            )
+            item.setDataProvider(provider, forTypes: [.fileURL])
+            items.append(item)
+            newProviders.append(provider)
         }
-        return -1
+
+        LazyProviderRegistry.shared.insert(newProviders)
+
+        pb.clearContents()
+        let ok = pb.writeObjects(items)
+        if !ok {
+            for p in newProviders {
+                p.releaseOnce()
+            }
+            return -1
+        }
+        return Int64(pb.changeCount)
     }
-    return Int64(pb.changeCount)
 }
 
 /// Directly invokes `NSPasteboardItemDataProvider.pasteboard(_:item:provideDataForType:)` for
@@ -587,28 +885,28 @@ public func unisync_macos_pb_fulfill_lazy_token(
     _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    lazyProvidersLock.lock()
-    let provider = activeLazyProviders[token]
-    lazyProvidersLock.unlock()
+    if let provider = LazyProviderRegistry.shared.get(token) {
+        let item = provider.pasteboardItem ?? NSPasteboardItem()
+        provider.pasteboard(NSPasteboard.general, item: item, provideDataForType: .fileURL)
 
-    guard let provider = provider else {
-        allocateCString("lazy file provider token not found", outPtr: outPtr, outLen: outLen)
-        return -1
+        guard let urlStr = provider.lastFulfilledFileURL else {
+            allocateCString("lazy provider did not fulfill fileURL", outPtr: outPtr, outLen: outLen)
+            return -2
+        }
+        let data = Data(urlStr.utf8)
+        return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? 0 : -3
     }
-    let item = provider.pasteboardItem ?? NSPasteboardItem()
-    provider.pasteboard(NSPasteboard.general, item: item, provideDataForType: .fileURL)
-
-    guard let urlStr = provider.lastFulfilledFileURL else {
-        allocateCString("lazy provider did not fulfill fileURL", outPtr: outPtr, outLen: outLen)
-        return -2
+    if let cachedURL = LazyProviderRegistry.shared.fulfilledURL(token) {
+        let data = Data(cachedURL.utf8)
+        return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? 0 : -3
     }
-    let data = Data(urlStr.utf8)
-    return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? 0 : -3
+    allocateCString("lazy file provider token not found", outPtr: outPtr, outLen: outLen)
+    return -1
 }
 
 // MARK: - Pasteboard Save / Restore (Polite Test Isolation)
 
-private final class SavedPasteboardSnapshot {
+private final class SavedPasteboardSnapshot: @unchecked Sendable {
     let items: [[NSPasteboard.PasteboardType: Data]]
     init(items: [[NSPasteboard.PasteboardType: Data]]) {
         self.items = items
@@ -617,53 +915,80 @@ private final class SavedPasteboardSnapshot {
 
 @_cdecl("unisync_macos_pb_backup")
 public func unisync_macos_pb_backup() -> UnsafeMutableRawPointer? {
-    let pb = NSPasteboard.general
-    var savedItems: [[NSPasteboard.PasteboardType: Data]] = []
-    if let items = pb.pasteboardItems {
-        for item in items {
-            var dict: [NSPasteboard.PasteboardType: Data] = [:]
-            for t in item.types {
-                if let d = item.data(forType: t) {
-                    dict[t] = d
+    let snap: SavedPasteboardSnapshot = runOnMainIfAppRunning {
+        let pb = NSPasteboard.general
+        var savedItems: [[NSPasteboard.PasteboardType: Data]] = []
+        if let items = pb.pasteboardItems {
+            for item in items {
+                var dict: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types {
+                    if let d = item.data(forType: t) {
+                        dict[t] = d
+                    }
+                }
+                if !dict.isEmpty {
+                    savedItems.append(dict)
                 }
             }
-            if !dict.isEmpty {
-                savedItems.append(dict)
-            }
         }
+        return SavedPasteboardSnapshot(items: savedItems)
     }
-    let snap = SavedPasteboardSnapshot(items: savedItems)
     return Unmanaged.passRetained(snap).toOpaque()
 }
 
 @_cdecl("unisync_macos_pb_restore")
 public func unisync_macos_pb_restore(_ handle: UnsafeMutableRawPointer?) {
-    guard let handle = handle else { return }
+    guard let handle else { return }
     let snap = Unmanaged<SavedPasteboardSnapshot>.fromOpaque(handle).takeRetainedValue()
-    let pb = NSPasteboard.general
-    pb.clearContents()
-    if snap.items.isEmpty {
-        return
-    }
-    var restored: [NSPasteboardItem] = []
-    for dict in snap.items {
-        let item = NSPasteboardItem()
-        for (t, d) in dict {
-            item.setData(d, forType: t)
+    runOnMainIfAppRunning {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if snap.items.isEmpty {
+            return
         }
-        restored.append(item)
+        var restored: [NSPasteboardItem] = []
+        for dict in snap.items {
+            let item = NSPasteboardItem()
+            for (t, d) in dict {
+                item.setData(d, forType: t)
+            }
+            restored.append(item)
+        }
+        _ = pb.writeObjects(restored)
     }
-    _ = pb.writeObjects(restored)
 }
 
-// MARK: - Non-Activating Floating Window & Auto-Paste
+// MARK: - Non-Activating Floating Window, Previous-App Focus & Auto-Paste
+
+private final class PreviousAppTracker: @unchecked Sendable {
+    static let shared = PreviousAppTracker()
+    private let lock = NSLock()
+    private var previousAppPID: pid_t? = nil
+
+    func remember(_ pid: pid_t) {
+        lock.lock()
+        previousAppPID = pid
+        lock.unlock()
+    }
+
+    func getPID() -> pid_t? {
+        lock.lock()
+        defer { lock.unlock() }
+        return previousAppPID
+    }
+}
+
+private struct SendableWindowPointer: @unchecked Sendable {
+    let raw: UnsafeMutableRawPointer
+}
 
 @_cdecl("unisync_macos_make_window_non_activating")
 public func unisync_macos_make_window_non_activating(_ windowPtr: UnsafeMutableRawPointer?) -> Int32 {
-    guard let windowPtr = windowPtr else { return -1 }
+    guard let windowPtr else { return -1 }
+    let ptr = SendableWindowPointer(raw: windowPtr)
 
-    let apply = {
-        let window = Unmanaged<NSWindow>.fromOpaque(windowPtr).takeUnretainedValue()
+    runOnMainActor {
+        let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
         window.styleMask.insert(.nonactivatingPanel)
         window.level = .floating
         window.hidesOnDeactivate = false
@@ -678,20 +1003,6 @@ public func unisync_macos_make_window_non_activating(_ windowPtr: UnsafeMutableR
             panel.isFloatingPanel = true
             panel.becomesKeyOnlyIfNeeded = true
         }
-
-        // Safely invoke private AppKit `_setPreventsActivation:` if supported on this macOS version
-        let sel = NSSelectorFromString("_setPreventsActivation:")
-        if window.responds(to: sel), let imp = window.method(for: sel) {
-            typealias SetPreventsActivationFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
-            let fn = unsafeBitCast(imp, to: SetPreventsActivationFn.self)
-            fn(window, sel, ObjCBool(true))
-        }
-    }
-
-    if Thread.isMainThread {
-        apply()
-    } else {
-        DispatchQueue.main.sync(execute: apply)
     }
     return 0
 }
@@ -701,37 +1012,170 @@ public func unisync_macos_get_cursor_pos(
     _ outX: UnsafeMutablePointer<Double>?,
     _ outY: UnsafeMutablePointer<Double>?
 ) -> Int32 {
-    guard let outX = outX, let outY = outY else { return -1 }
+    guard let outX, let outY else { return -1 }
     if let ev = CGEvent(source: nil) {
         let loc = ev.location
         outX.pointee = Double(loc.x)
         outY.pointee = Double(loc.y)
         return 0
     }
+    // NSEvent.mouseLocation uses bottom-left origin; convert to CoreGraphics top-left display origin.
     let pt = NSEvent.mouseLocation
+    let primaryHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
     outX.pointee = Double(pt.x)
-    outY.pointee = Double(pt.y)
+    outY.pointee = primaryHeight - Double(pt.y)
     return 0
 }
 
 @_cdecl("unisync_macos_is_accessibility_trusted")
 public func unisync_macos_is_accessibility_trusted(_ prompt: Bool) -> Bool {
-    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-    let options = [key: prompt] as CFDictionary
+    // Use the stable documented CFString value of `kAXTrustedCheckOptionPrompt` to stay Swift 6 safe.
+    let options = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
     return AXIsProcessTrustedWithOptions(options)
 }
 
+/// Remembers the currently frontmost external application so auto-paste can restore focus before Cmd+V.
+@_cdecl("unisync_macos_remember_frontmost_app")
+public func unisync_macos_remember_frontmost_app() -> Int32 {
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+    let remembered: Bool = runOnMainIfAppRunning {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier != selfPID else {
+            return false
+        }
+        PreviousAppTracker.shared.remember(frontmost.processIdentifier)
+        return true
+    }
+    return remembered ? 0 : 1
+}
+
+/// Deactivates UniSync (or reactivates the previously focused application) so a synthesized `Cmd+V`
+/// lands cleanly in the user's target application instead of UniSync itself.
+@_cdecl("unisync_macos_deactivate_and_activate_previous")
+public func unisync_macos_deactivate_and_activate_previous() -> Int32 {
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+    let previousPID = PreviousAppTracker.shared.getPID()
+
+    if !isAppKitRunLoopActive() {
+        if let pid = previousPID,
+           pid != selfPID,
+           let target = NSRunningApplication(processIdentifier: pid),
+           !target.isTerminated {
+            _ = target.activate(options: [])
+            return 0
+        }
+        return 1
+    }
+
+    let restored: Bool = runOnMainActor {
+        if let pid = previousPID,
+           pid != selfPID,
+           let target = NSRunningApplication(processIdentifier: pid),
+           !target.isTerminated {
+            _ = target.activate(options: [])
+            return true
+        }
+        if let app = NSApp, app.isActive {
+            app.hide(nil)
+            return true
+        }
+        return false
+    }
+    return restored ? 0 : 1
+}
+
+private func lookupVirtualKeyCode(
+    for targetLower: String,
+    layoutPtr: UnsafePointer<UCKeyboardLayout>,
+    modifierKeyState: UInt32
+) -> CGKeyCode? {
+    let kbdType = UInt32(LMGetKbdType())
+    for keyCode in 0..<128 {
+        var deadKeyState: UInt32 = 0
+        var chars: [UniChar] = [0, 0, 0, 0]
+        var actualLength: Int = 0
+        let status = UCKeyTranslate(
+            layoutPtr,
+            UInt16(keyCode),
+            UInt16(kUCKeyActionDown),
+            modifierKeyState,
+            kbdType,
+            OptionBits(kUCKeyTranslateNoDeadKeysBit),
+            &deadKeyState,
+            chars.count,
+            &actualLength,
+            &chars
+        )
+        if status == noErr && actualLength > 0 {
+            let translated = String(utf16CodeUnits: chars, count: actualLength).lowercased()
+            if translated == targetLower {
+                return CGKeyCode(keyCode)
+            }
+        }
+    }
+    return nil
+}
+
+/// Dynamically resolves the hardware virtual keycode for `"v"` under the active macOS keyboard
+/// layout (supporting QWERTY, Dvorak, Dvorak-QWERTY ⌘, Colemak, AZERTY, etc.), falling back to
+/// `kVK_ANSI_V`.
+private func resolveVirtualKeyCodeForV() -> CGKeyCode {
+    let fallback = CGKeyCode(kVK_ANSI_V)
+    return runOnMainIfAppRunning {
+        guard let sourceRef = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let rawLayoutProp = TISGetInputSourceProperty(sourceRef, kTISPropertyUnicodeKeyLayoutData) else {
+            return fallback
+        }
+        let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutProp).takeUnretainedValue() as Data
+        guard !layoutData.isEmpty else {
+            return fallback
+        }
+        return layoutData.withUnsafeBytes { rawBuf -> CGKeyCode in
+            guard let layoutPtr = rawBuf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else {
+                return fallback
+            }
+            // Prefer Command-modified translation first so hybrid layouts like Dvorak-QWERTY ⌘
+            // resolve to their Command+V keycode, then fall back to unshifted layout mapping.
+            let cmdModState = UInt32((cmdKey >> 8) & 0xFF)
+            if let cmdMatch = lookupVirtualKeyCode(for: "v", layoutPtr: layoutPtr, modifierKeyState: cmdModState) {
+                return cmdMatch
+            }
+            if let plainMatch = lookupVirtualKeyCode(for: "v", layoutPtr: layoutPtr, modifierKeyState: 0) {
+                return plainMatch
+            }
+            return fallback
+        }
+    }
+}
+
+@_cdecl("unisync_macos_resolve_paste_keycode")
+public func unisync_macos_resolve_paste_keycode() -> UInt16 {
+    return UInt16(resolveVirtualKeyCodeForV())
+}
+
 /// Synthesizes Cmd+V using `CGEventSource(.combinedSessionState)` with ONLY `CGEventFlags.maskCommand`
-/// on virtual keycode `9` (`kVK_ANSI_V`) — never injecting synthetic Command key down/up events.
+/// on the dynamically resolved `"v"` virtual keycode — never injecting synthetic Command key down/up events.
+/// If UniSync is currently frontmost, deactivates UniSync / reactivates the previous app first.
 @_cdecl("unisync_macos_simulate_paste_cmd_v")
 public func unisync_macos_simulate_paste_cmd_v() -> Int32 {
     if !AXIsProcessTrusted() {
         return 1
     }
+
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+    let isSelfFrontmost: Bool = runOnMainIfAppRunning {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID
+    }
+    if isSelfFrontmost {
+        if unisync_macos_deactivate_and_activate_previous() == 0 {
+            usleep(35_000)
+        }
+    }
+
     guard let source = CGEventSource(stateID: .combinedSessionState) else {
         return -1
     }
-    let vKeyCode: CGKeyCode = CGKeyCode(kVK_ANSI_V) // 9
+    let vKeyCode: CGKeyCode = resolveVirtualKeyCodeForV()
     guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true),
           let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false) else {
         return -1
@@ -743,6 +1187,81 @@ public func unisync_macos_simulate_paste_cmd_v() -> Int32 {
     keyDown.post(tap: .cghidEventTap)
     keyUp.post(tap: .cghidEventTap)
     return 0
+}
+
+// MARK: - App Nap Prevention & Sleep/Wake Observer
+
+private final class ActivityTokenBox: @unchecked Sendable {
+    let token: NSObjectProtocol
+    init(token: NSObjectProtocol) {
+        self.token = token
+    }
+}
+
+@_cdecl("unisync_macos_begin_background_activity")
+public func unisync_macos_begin_background_activity(
+    _ reasonPtr: UnsafePointer<UInt8>?,
+    _ reasonLen: Int
+) -> UnsafeMutableRawPointer? {
+    let reason = stringFromBytes(reasonPtr, reasonLen) ?? "UniSync background clipboard sync"
+    let token = ProcessInfo.processInfo.beginActivity(
+        options: .userInitiatedAllowingIdleSystemSleep,
+        reason: reason
+    )
+    let box = ActivityTokenBox(token: token)
+    return Unmanaged.passRetained(box).toOpaque()
+}
+
+@_cdecl("unisync_macos_end_background_activity")
+public func unisync_macos_end_background_activity(_ handle: UnsafeMutableRawPointer?) {
+    guard let handle else { return }
+    let box = Unmanaged<ActivityTokenBox>.fromOpaque(handle).takeRetainedValue()
+    ProcessInfo.processInfo.endActivity(box.token)
+}
+
+public typealias UnisyncWakeCallbackFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+
+private final class WakeObserverBox: @unchecked Sendable {
+    let observer: NSObjectProtocol
+    let center: NotificationCenter
+    init(observer: NSObjectProtocol, center: NotificationCenter) {
+        self.observer = observer
+        self.center = center
+    }
+}
+
+private struct SendableRawContext: @unchecked Sendable {
+    let ptr: UnsafeMutableRawPointer?
+}
+
+@_cdecl("unisync_macos_register_wake_observer")
+public func unisync_macos_register_wake_observer(
+    _ callback: UnisyncWakeCallbackFn?,
+    _ context: UnsafeMutableRawPointer?
+) -> UnsafeMutableRawPointer? {
+    guard let callback else { return nil }
+    let ctx = SendableRawContext(ptr: context)
+    let box: WakeObserverBox = runOnMainIfAppRunning {
+        let center = NSWorkspace.shared.notificationCenter
+        let obs = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            callback(ctx.ptr)
+        }
+        return WakeObserverBox(observer: obs, center: center)
+    }
+    return Unmanaged.passRetained(box).toOpaque()
+}
+
+@_cdecl("unisync_macos_unregister_wake_observer")
+public func unisync_macos_unregister_wake_observer(_ handle: UnsafeMutableRawPointer?) {
+    guard let handle else { return }
+    let box = Unmanaged<WakeObserverBox>.fromOpaque(handle).takeRetainedValue()
+    runOnMainIfAppRunning {
+        box.center.removeObserver(box.observer)
+    }
 }
 
 // MARK: - Apple Keychain Vault (Security Framework)
@@ -758,9 +1277,10 @@ public func unisync_macos_keychain_set(
 ) -> Int32 {
     guard let service = stringFromBytes(servicePtr, serviceLen),
           let account = stringFromBytes(accountPtr, accountLen),
-          let data = dataFromBytes(dataPtr, dataLen) else {
+          var data = dataFromBytes(dataPtr, dataLen) else {
         return errSecParam
     }
+    defer { zeroizeData(&data) }
 
     let addQuery: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
@@ -813,9 +1333,10 @@ public func unisync_macos_keychain_get(
     if status != errSecSuccess {
         return status
     }
-    guard let data = item as? Data else {
+    guard var data = item as? Data else {
         return errSecInternalError
     }
+    defer { zeroizeData(&data) }
     return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? errSecSuccess : errSecAllocate
 }
 
@@ -858,23 +1379,7 @@ public func unisync_macos_vision_ocr(
         return -1
     }
 
-    var recognizedLines: [String] = []
-    var requestError: Error? = nil
-
-    let request = VNRecognizeTextRequest { req, err in
-        if let err = err {
-            requestError = err
-            return
-        }
-        guard let observations = req.results as? [VNRecognizedTextObservation] else {
-            return
-        }
-        for obs in observations {
-            if let candidate = obs.topCandidates(1).first {
-                recognizedLines.append(candidate.string)
-            }
-        }
-    }
+    let request = VNRecognizeTextRequest()
     request.recognitionLevel = thorough ? .accurate : .fast
     request.usesLanguageCorrection = thorough
     if thorough, #available(macOS 13.0, *) {
@@ -889,9 +1394,13 @@ public func unisync_macos_vision_ocr(
         return -2
     }
 
-    if let err = requestError {
-        allocateCString("Vision OCR request error: \(err.localizedDescription)", outPtr: outPtr, outLen: outLen)
-        return -3
+    var recognizedLines: [String] = []
+    if let observations = request.results {
+        for obs in observations {
+            if let candidate = obs.topCandidates(1).first {
+                recognizedLines.append(candidate.string)
+            }
+        }
     }
 
     let joined = recognizedLines.joined(separator: "\n")
@@ -900,7 +1409,7 @@ public func unisync_macos_vision_ocr(
 }
 
 /// Programmatically renders high-contrast black text on a white background into raw PNG bytes
-/// using CoreGraphics + CoreText (headless, zero AppKit window-server needed).
+/// via CoreGraphics + CoreText (headless, zero AppKit window-server needed).
 @_cdecl("unisync_macos_render_text_png")
 public func unisync_macos_render_text_png(
     _ textPtr: UnsafePointer<UInt8>?,
@@ -960,36 +1469,36 @@ public func unisync_macos_render_text_png(
         return -3
     }
 
-    let mutableData = NSMutableData()
-    guard let dest = CGImageDestinationCreateWithData(
-        mutableData as CFMutableData,
-        UTType.png.identifier as CFString,
-        1,
-        nil
-    ) else {
-        allocateCString("failed to create PNG CGImageDestination", outPtr: outPtr, outLen: outLen)
-        return -4
-    }
-
-    CGImageDestinationAddImage(dest, cgImage, nil)
-    guard CGImageDestinationFinalize(dest) else {
+    guard let pngData = encodeCGImageAsPNG(cgImage) else {
         allocateCString("failed to finalize PNG image", outPtr: outPtr, outLen: outLen)
         return -5
     }
-
-    let pngData = mutableData as Data
     return allocateCBytes(from: pngData, outPtr: outPtr, outLen: outLen) ? 0 : -6
 }
 
 // MARK: - Native Sparkle 2 (Sparkle.framework) Dynamic Runtime Bridge
 
-private final class SparkleBridgeHolder {
+private final class SparkleBridgeHolder: @unchecked Sendable {
     static let shared = SparkleBridgeHolder()
+    private let lock = NSLock()
     private var frameworkLoaded = false
     private var updaterController: AnyObject? = nil
 
+    private func hasConfiguredEd25519Key() -> Bool {
+        guard let rawKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String else {
+            return false
+        }
+        return !rawKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func loadFrameworkIfPresent() -> Bool {
-        if frameworkLoaded { return true }
+        lock.lock()
+        if frameworkLoaded {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
         let candidateURLs: [URL] = [
             Bundle.main.privateFrameworksURL?.appendingPathComponent("Sparkle.framework"),
             Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/Sparkle.framework"),
@@ -998,7 +1507,9 @@ private final class SparkleBridgeHolder {
         for url in candidateURLs {
             if FileManager.default.fileExists(atPath: url.path) {
                 if let bundle = Bundle(url: url), bundle.load() {
+                    lock.lock()
                     frameworkLoaded = true
+                    lock.unlock()
                     return true
                 }
             }
@@ -1007,56 +1518,81 @@ private final class SparkleBridgeHolder {
     }
 
     func isAvailable() -> Bool {
-        guard loadFrameworkIfPresent() else { return false }
+        guard hasConfiguredEd25519Key(), loadFrameworkIfPresent() else { return false }
         return NSClassFromString("SPUStandardUpdaterController") != nil
     }
 
     func ensureStarted() -> Bool {
-        if updaterController != nil { return true }
-        guard loadFrameworkIfPresent(),
+        lock.lock()
+        if updaterController != nil {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        guard hasConfiguredEd25519Key(),
+              loadFrameworkIfPresent(),
               let cls = NSClassFromString("SPUStandardUpdaterController") as? NSObject.Type else {
             return false
         }
 
-        let initBlock = { [weak self] in
-            guard let self = self, self.updaterController == nil else { return }
+        let created: Bool = runOnMainIfAppRunning {
+            self.lock.lock()
+            if self.updaterController != nil {
+                self.lock.unlock()
+                return true
+            }
+            self.lock.unlock()
+
             let allocSel = NSSelectorFromString("alloc")
             let initSel = NSSelectorFromString("initWithStartingUpdater:updaterDelegate:userDriverDelegate:")
             guard let allocMethod = class_getClassMethod(cls, allocSel),
                   let initMethod = class_getInstanceMethod(cls, initSel) else {
-                return
+                return false
             }
             typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
             typealias InitFn = @convention(c) (Unmanaged<AnyObject>, Selector, ObjCBool, AnyObject?, AnyObject?) -> Unmanaged<AnyObject>?
             let allocImp = unsafeBitCast(method_getImplementation(allocMethod), to: AllocFn.self)
             let initImp = unsafeBitCast(method_getImplementation(initMethod), to: InitFn.self)
-            if let allocated = allocImp(cls, allocSel),
-               let initialized = initImp(allocated, initSel, ObjCBool(true), nil, nil) {
-                self.updaterController = initialized.takeRetainedValue()
+            guard let allocated = allocImp(cls, allocSel),
+                  let initialized = initImp(allocated, initSel, ObjCBool(true), nil, nil) else {
+                return false
             }
+            let obj = initialized.takeRetainedValue()
+            self.lock.lock()
+            self.updaterController = obj
+            self.lock.unlock()
+            return true
         }
-
-        if Thread.isMainThread {
-            initBlock()
-        } else {
-            DispatchQueue.main.sync(execute: initBlock)
-        }
-        return updaterController != nil
+        return created
     }
 
     func checkForUpdatesInteractive() -> Bool {
-        guard ensureStarted(), let controller = updaterController else { return false }
+        guard ensureStarted() else { return false }
+        lock.lock()
+        let controller = updaterController
+        lock.unlock()
+        guard let controller else { return false }
+
         let sel = NSSelectorFromString("checkForUpdates:")
         guard controller.responds(to: sel) else { return false }
+
         if Thread.isMainThread {
             _ = controller.perform(sel, with: nil)
-        } else {
+        } else if isAppKitRunLoopActive() {
+            let box = SendableAnyObject(obj: controller)
             DispatchQueue.main.async {
-                _ = controller.perform(sel, with: nil)
+                _ = box.obj.perform(sel, with: nil)
             }
+        } else {
+            _ = controller.perform(sel, with: nil)
         }
         return true
     }
+}
+
+private struct SendableAnyObject: @unchecked Sendable {
+    let obj: AnyObject
 }
 
 @_cdecl("unisync_macos_sparkle_is_available")

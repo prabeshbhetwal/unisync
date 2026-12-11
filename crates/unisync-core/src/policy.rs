@@ -99,7 +99,11 @@ pub fn evaluate_capture_policy(
 
     // 3. User-configured per-app exclusion list
     if let Some(app_id) = &probe.source_app_id {
-        if config.excluded_app_ids.iter().any(|e| e == app_id) {
+        if config
+            .excluded_app_ids
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(app_id))
+        {
             return CaptureDecision::Ignore {
                 reason: "excluded_app_id",
             };
@@ -161,15 +165,23 @@ pub fn classify_text(text: &str) -> (PasteType, bool, Option<String>, Option<Col
         return (PasteType::Color, false, None, Some(color));
     }
 
-    // 2. Single-line URL check
-    if !trimmed.contains(char::is_whitespace)
-        && (trimmed.starts_with("https://")
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("ftp://")
-            || trimmed.starts_with("mailto:"))
-        && trimmed.len() <= 4096
-    {
-        return (PasteType::Url, false, None, None);
+    // 2. Single-line URL check (case-insensitive scheme with non-empty host/body)
+    if !trimmed.contains(char::is_whitespace) && trimmed.len() <= 4096 {
+        let lower = trimmed.to_ascii_lowercase();
+        let has_valid_url = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .or_else(|| lower.strip_prefix("ftp://"))
+            .is_some_and(|rest| {
+                let host = rest.split('/').next().unwrap_or("");
+                !host.is_empty() && !host.starts_with('.')
+            })
+            || lower
+                .strip_prefix("mailto:")
+                .is_some_and(|rest| rest.contains('@') && rest.len() >= 3);
+        if has_valid_url {
+            return (PasteType::Url, false, None, None);
+        }
     }
 
     // 3. Heuristic code-snippet classification
@@ -265,7 +277,10 @@ fn detect_code_snippet(text: &str) -> Option<&'static str> {
     if (text.contains("def ") && text.contains(':')) || (multi && text.contains("import ") && text.contains("def ")) {
         return Some("python");
     }
-    if text.contains("function ") || text.contains("const ") && text.contains("=>") || text.contains("interface ") {
+    if (text.contains("const ") && text.contains("=>"))
+        || (text.contains("function ") && text.contains('(') && (text.contains('{') || text.contains("=>")))
+        || (text.contains("interface ") && text.contains('{'))
+    {
         return Some("typescript");
     }
     if text.contains("SELECT ") && text.contains(" FROM ") {
@@ -359,5 +374,32 @@ mod tests {
         assert_eq!(t, PasteType::Text);
         assert!(is_code);
         assert_eq!(lang.as_deref(), Some("rust"));
+
+        // Case-insensitive URL schemes & bare-scheme rejection
+        assert_eq!(classify_text("HTTPS://Example.COM/docs").0, PasteType::Url);
+        assert_eq!(classify_text("http://").0, PasteType::Text);
+        assert_eq!(classify_text("mailto:").0, PasteType::Text);
+
+        // Plain English mentioning "function" or "interface" must not classify as TypeScript
+        let (t_prose, code_prose, _, _) =
+            classify_text("The user interface and function work cleanly across devices.");
+        assert_eq!(t_prose, PasteType::Text);
+        assert!(!code_prose);
+    }
+
+    #[test]
+    fn excluded_app_ids_match_case_insensitively() {
+        let mut cfg = PrivacyPolicyConfig::default_enabled();
+        cfg.excluded_app_ids.push("com.AgileBits.OnePassword7".into());
+        let probe = ClipboardProbe {
+            source_app_id: Some("com.agilebits.onepassword7".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_capture_policy(&probe, &cfg),
+            CaptureDecision::Ignore {
+                reason: "excluded_app_id"
+            }
+        );
     }
 }

@@ -36,6 +36,7 @@ public struct ProfileMigrationReceipt: Codable, Equatable, Sendable {
 public enum UniSyncSharedContainer {
     public static let appGroupIdentifier = "group.org.unisync.shared"
     public static let queueChangedNotification = "org.unisync.ios.shareQueueChanged"
+    public static let automaticClipboardSyncKey = "unisync.automaticClipboardSync"
     private static let identityFileName = "identity.vault"
     private static let databaseFileName = "unisync.db"
     private static let migrationReceiptFileName = "migration-receipt.json"
@@ -73,6 +74,69 @@ public enum UniSyncSharedContainer {
                 shared.set(legacy, forKey: key)
             }
         }
+    }
+
+    /// One-time migration of `automaticClipboardSync` from `UserDefaults.standard` into the shared App Group defaults.
+    public static func migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(
+        standard: UserDefaults = .standard,
+        shared: UserDefaults = sharedDefaults()
+    ) {
+        guard shared !== standard else { return }
+        if shared.object(forKey: automaticClipboardSyncKey) == nil,
+           let legacyValue = standard.object(forKey: automaticClipboardSyncKey) as? Bool {
+            shared.set(legacyValue, forKey: automaticClipboardSyncKey)
+        }
+    }
+
+    /// Excludes `directory` (and its sensitive files such as `identity.vault`, `unisync.db`, `blobs/`)
+    /// from iCloud / Finder backups and enforces `FileProtectionType.completeUntilFirstUserAuthentication`.
+    public static func hardenProfileDirectory(_ directory: URL) {
+        let manager = FileManager.default
+        if !manager.fileExists(atPath: directory.path) {
+            try? manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        applyStorageProtection(to: directory)
+        let sensitiveChildren = [
+            identityFileName,
+            databaseFileName,
+            "\(databaseFileName)-wal",
+            "\(databaseFileName)-shm",
+            "blobs",
+            "clipboard-imports",
+        ]
+        for child in sensitiveChildren {
+            let childURL = directory.appending(path: child)
+            if manager.fileExists(atPath: childURL.path) {
+                applyStorageProtection(to: childURL)
+            }
+        }
+    }
+
+    private static func applyStorageProtection(to url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+        #if os(iOS) || os(tvOS) || os(watchOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
+        #endif
+    }
+
+    /// Invokes POSIX `flock`, retrying automatically if interrupted by a signal (`EINTR`).
+    public static func flockRetryingEINTR(_ fd: Int32, _ operation: Int32) -> Int32 {
+        #if canImport(Darwin)
+        while true {
+            let res = flock(fd, operation)
+            if res == 0 || errno != EINTR {
+                return res
+            }
+        }
+        #else
+        return 0
+        #endif
     }
 
     public static func sharedRootURL() -> URL? {
@@ -121,10 +185,8 @@ public enum UniSyncSharedContainer {
         let runtimeSnapshot = root.appending(path: "runtime-state.json", directoryHint: .notDirectory)
 
         try manager.createDirectory(at: entries, withIntermediateDirectories: true)
-        var excluded = queueRoot
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? excluded.setResourceValues(values)
+        applyStorageProtection(to: root)
+        applyStorageProtection(to: queueRoot)
 
         return SharedPaths(
             root: root,
@@ -150,6 +212,7 @@ public enum UniSyncSharedContainer {
     ) -> ProfileResolution {
         let legacyDir = applicationSupport.appending(path: "UniSync", directoryHint: .isDirectory)
         guard let groupDir = sharedProfileOverride ?? sharedProfileDirectoryURL() else {
+            hardenProfileDirectory(legacyDir)
             return ProfileResolution(
                 directory: legacyDir,
                 isSharedAppGroup: false,
@@ -159,6 +222,7 @@ public enum UniSyncSharedContainer {
         }
 
         if hasProfileData(in: groupDir) {
+            hardenProfileDirectory(groupDir)
             return ProfileResolution(
                 directory: groupDir,
                 isSharedAppGroup: true,
@@ -169,6 +233,7 @@ public enum UniSyncSharedContainer {
         if hasProfileData(in: legacyDir) {
             do {
                 try copyLegacyProfileToSharedGroup(from: legacyDir, to: groupDir)
+                hardenProfileDirectory(groupDir)
                 return ProfileResolution(
                     directory: groupDir,
                     isSharedAppGroup: true,
@@ -176,6 +241,7 @@ public enum UniSyncSharedContainer {
                     legacySourcePath: legacyDir.path
                 )
             } catch {
+                hardenProfileDirectory(legacyDir)
                 // Preserve pre-upgrade data by falling back safely to legacyDir on any copy/IO failure.
                 return ProfileResolution(
                     directory: legacyDir,
@@ -189,12 +255,14 @@ public enum UniSyncSharedContainer {
 
         do {
             try FileManager.default.createDirectory(at: groupDir, withIntermediateDirectories: true)
+            hardenProfileDirectory(groupDir)
             return ProfileResolution(
                 directory: groupDir,
                 isSharedAppGroup: true,
                 migratedFromLegacy: false
             )
         } catch {
+            hardenProfileDirectory(legacyDir)
             return ProfileResolution(
                 directory: legacyDir,
                 isSharedAppGroup: false,
@@ -337,7 +405,7 @@ public enum SharedContainerError: LocalizedError, Sendable {
 }
 
 /// Cross-process Darwin notification observer for waking the active main app when the Share Extension enqueues an item.
-public final class ShareQueueDarwinObserver {
+public final class ShareQueueDarwinObserver: @unchecked Sendable {
     private let handler: @Sendable () -> Void
     private var registered = false
 
@@ -404,7 +472,7 @@ public final class DataDirOwnerLock: @unchecked Sendable {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        if UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_EX | LOCK_NB) != 0 {
             let err = errno
             close(fd)
             if err == EWOULDBLOCK {
@@ -418,7 +486,7 @@ public final class DataDirOwnerLock: @unchecked Sendable {
         do {
             try writeOwnerFile(at: ownerURL, role: role, pid: currentPID)
         } catch {
-            flock(fd, LOCK_UN)
+            _ = UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_UN)
             close(fd)
             throw error
         }
@@ -431,7 +499,7 @@ public final class DataDirOwnerLock: @unchecked Sendable {
             guard fd >= 0 else { return }
             let currentFD = fd
             fd = -1
-            flock(currentFD, LOCK_UN)
+            _ = UniSyncSharedContainer.flockRetryingEINTR(currentFD, LOCK_UN)
             close(currentFD)
             if Self.ownerFileMatches(at: ownerPath, role: role, pid: pid) {
                 try? FileManager.default.removeItem(at: ownerPath)

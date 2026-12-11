@@ -17,6 +17,10 @@ new_sqlite_classes = ["MailboxDurableObject"]
 # Optional Bearer token secret:
 #   wrangler secret put RELAY_TOKEN
 #
+# Optional comma-separated CORS origins for browser Web Companion (apps/web):
+# [vars]
+# ALLOWED_ORIGINS = "https://app.unisync.org,http://localhost:5173"
+#
 # Optional legacy KV namespace retained read-only for pre-upgrade compatibility
 # (`tag:<hex>` arrays and legacy `env:<hex>:*` / `seq:<hex>` keys) until existing
 # TTLs expire. Keep this binding when upgrading an existing KV deployment; it can

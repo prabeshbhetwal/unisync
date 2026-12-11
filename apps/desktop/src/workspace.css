@@ -3,7 +3,7 @@
  */
 
 .work-page.ws-page {
-  --ws-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ws-ease-out: var(--us-easing-decelerate, cubic-bezier(0.05, 0.7, 0.1, 1));
   container-type: inline-size;
   padding: var(--us-space-5) var(--us-space-6) var(--us-space-8);
 }
@@ -117,7 +117,20 @@
 
 .ws-page .button:active:not(:disabled),
 .ws-page .icon-button:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.97);
+}
+
+@keyframes ws-shake {
+  0%, 100% { transform: translateX(0); }
+  16% { transform: translateX(-10px); }
+  32% { transform: translateX(10px); }
+  48% { transform: translateX(-6px); }
+  64% { transform: translateX(6px); }
+  82% { transform: translateX(-3px); }
+}
+
+.ws-shake {
+  animation: ws-shake 360ms var(--us-easing-standard, ease);
 }
 
 /* --------------------------------------------------------------------------
@@ -776,7 +789,7 @@
 }
 
 .ws-recipient-tile:active {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .ws-recipient-tile[aria-pressed="true"] {
@@ -913,6 +926,67 @@
   border: var(--hairline);
 }
 
+.ws-send-errors {
+  display: flex;
+  flex-direction: column;
+  gap: var(--us-space-2);
+  padding: var(--us-space-3);
+  border-radius: var(--us-radius-md);
+  background: color-mix(in srgb, var(--us-status-danger-solid) 12%, var(--us-surface-base));
+  border: 1px solid color-mix(in srgb, var(--us-status-danger-solid) 40%, var(--us-surface-base));
+}
+
+.ws-send-errors strong {
+  color: var(--us-status-danger-fg);
+}
+
+.ws-error-list {
+  margin: 0;
+  padding-inline-start: var(--us-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--us-space-1);
+  font-size: var(--us-type-footnote-size);
+  color: var(--us-text-secondary);
+}
+
+.ws-passphrase-meter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--us-space-1);
+}
+
+.ws-passphrase-bar {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: var(--us-radius-full);
+  background: var(--us-surface-overlay);
+  overflow: hidden;
+}
+
+.ws-passphrase-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width var(--us-time-normal, 180ms) var(--ws-ease-out), background-color var(--us-time-fast, 120ms) ease;
+}
+
+.ws-passphrase-meter.is-weak .ws-passphrase-bar i {
+  width: 33%;
+  background: var(--us-status-danger-solid);
+}
+
+.ws-passphrase-meter.is-good .ws-passphrase-bar i {
+  width: 66%;
+  background: var(--us-status-warning-solid);
+}
+
+.ws-passphrase-meter.is-strong .ws-passphrase-bar i {
+  width: 100%;
+  background: var(--us-status-success-solid);
+}
+
 /* --------------------------------------------------------------------------
  * Responsive Settings — Uses full width at half & full window cleanly
  * -------------------------------------------------------------------------- */
@@ -1004,7 +1078,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--us-space-1_5);
-  padding: var(--us-space-2_5, 10px) var(--us-space-3);
+  padding: var(--us-space-2) var(--us-space-3);
   border-radius: var(--us-radius-md);
   background: var(--us-surface-base);
   border: var(--hairline);
@@ -1056,8 +1130,12 @@
 
 .ws-policy-presets {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: var(--us-space-1_5);
+  padding-inline-end: var(--us-space-3);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
 }
 
 .ws-policy-actions {
@@ -1069,7 +1147,8 @@
 
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
-  .ws-spin {
+  .ws-spin,
+  .ws-shake {
     animation: none;
   }
 

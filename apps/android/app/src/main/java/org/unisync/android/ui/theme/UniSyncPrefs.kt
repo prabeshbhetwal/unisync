@@ -2,6 +2,7 @@ package org.unisync.android.ui.theme
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -9,6 +10,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import org.unisync.android.security.AndroidKeystoreVault
+import java.util.Locale
 
 /** `theme ∈ { system (default), light, dark }` — DESIGN.md §3.1. */
 enum class ThemeMode(val label: String) {
@@ -38,8 +41,32 @@ enum class AccentName(val label: String) {
 }
 
 /**
+ * Formats a friendly default Android device name without repeating the manufacturer prefix
+ * (e.g. `("Google", "Google Pixel 9") -> "Google Pixel 9"`, `("samsung", "SM-S928B") -> "Samsung SM-S928B"`).
+ */
+fun defaultDeviceName(
+    manufacturer: String = Build.MANUFACTURER.orEmpty(),
+    model: String = Build.MODEL.orEmpty()
+): String {
+    val cleanManufacturer = manufacturer.trim()
+    val cleanModel = model.trim()
+    if (cleanModel.isEmpty()) {
+        return cleanManufacturer.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString()
+        }.ifEmpty { "Android device" }
+    }
+    if (cleanManufacturer.isEmpty()) return cleanModel
+    if (cleanModel.startsWith(cleanManufacturer, ignoreCase = true)) return cleanModel
+    val prettyManufacturer = cleanManufacturer.replaceFirstChar {
+        if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString()
+    }
+    return "$prettyManufacturer $cleanModel"
+}
+
+/**
  * Plain `SharedPreferences("UniSyncPrefs")` access. Safe to call from non-Compose code
- * (e.g. [org.unisync.android.ime.UniSyncImeService] which draws with classic Views).
+ * (e.g. [org.unisync.android.ime.UniSyncImeService] and [org.unisync.android.service.UniSyncForegroundService]).
+ * Sensitive secrets (such as the offline relay access token) are encrypted via [AndroidKeystoreVault].
  */
 object UniSyncPrefs {
     const val FILE_NAME = "UniSyncPrefs"
@@ -51,7 +78,15 @@ object UniSyncPrefs {
     const val KEY_AUTO_CAPTURE_ON_OPEN = "autoCaptureOnOpen"
     const val KEY_LOCAL_ONLY_DELETES = "localOnlyDeletes"
     const val KEY_RELAY_URL = "relayUrl"
+    const val KEY_RELAY_TOKEN_ENC = "relayTokenEnc"
+    const val KEY_RELAY_ACTIVE = "relayActive"
+    const val KEY_AUTO_ACCEPT_TRANSFERS = "autoAcceptTransfers"
+    const val KEY_DEVICE_NAME = "deviceName"
     const val KEY_TILE_REQUESTED = "tileRequested"
+    const val KEY_LAST_CAPTURED_TS = "lastCapturedTs"
+    const val KEY_LAST_CAPTURED_HASH = "lastCapturedHash"
+    const val KEY_LAST_OBSERVED_ZERO_TS_HASH = "lastObservedZeroTsHash"
+    const val KEY_LAST_OBSERVED_ZERO_TS_MS = "lastObservedZeroTsMs"
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
@@ -89,6 +124,88 @@ object UniSyncPrefs {
 
     fun setAutoCaptureOnOpen(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_AUTO_CAPTURE_ON_OPEN, enabled).apply()
+    }
+
+    fun relayUrl(context: Context): String =
+        prefs(context).getString(KEY_RELAY_URL, "").orEmpty().trim()
+
+    fun setRelayUrl(context: Context, url: String) {
+        prefs(context).edit().putString(KEY_RELAY_URL, url.trim()).apply()
+    }
+
+    fun relayActive(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_RELAY_ACTIVE, false) && relayUrl(context).isNotBlank()
+
+    fun setRelayActive(context: Context, active: Boolean) {
+        prefs(context).edit().putBoolean(KEY_RELAY_ACTIVE, active).apply()
+    }
+
+    /** Encrypts and persists the relay access token via [AndroidKeystoreVault]. Never stores plaintext. */
+    fun setRelayToken(context: Context, token: String): Boolean {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) {
+            prefs(context).edit().remove(KEY_RELAY_TOKEN_ENC).apply()
+            return true
+        }
+        return runCatching {
+            val encrypted = AndroidKeystoreVault.encryptString(trimmed)
+            prefs(context).edit().putString(KEY_RELAY_TOKEN_ENC, encrypted).apply()
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Decrypts the stored relay access token via [AndroidKeystoreVault], or returns empty string. */
+    fun relayToken(context: Context): String {
+        val encoded = prefs(context).getString(KEY_RELAY_TOKEN_ENC, null) ?: return ""
+        if (encoded.isBlank()) return ""
+        return runCatching { AndroidKeystoreVault.decryptString(encoded) }.getOrDefault("")
+    }
+
+    fun hasRelayToken(context: Context): Boolean =
+        !prefs(context).getString(KEY_RELAY_TOKEN_ENC, null).isNullOrBlank()
+
+    fun autoAcceptTransfers(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_ACCEPT_TRANSFERS, true)
+
+    fun setAutoAcceptTransfers(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_ACCEPT_TRANSFERS, enabled).apply()
+    }
+
+    fun deviceName(context: Context): String =
+        prefs(context).getString(KEY_DEVICE_NAME, null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: defaultDeviceName()
+
+    fun setDeviceName(context: Context, name: String) {
+        val trimmed = name.trim()
+        prefs(context).edit().apply {
+            if (trimmed.isEmpty()) remove(KEY_DEVICE_NAME) else putString(KEY_DEVICE_NAME, trimmed)
+        }.apply()
+    }
+
+    fun lastCapturedTimestamp(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_CAPTURED_TS, 0L)
+
+    fun lastCapturedHash(context: Context): String =
+        prefs(context).getString(KEY_LAST_CAPTURED_HASH, "").orEmpty()
+
+    fun setLastCaptured(context: Context, timestamp: Long, contentHash: String) {
+        prefs(context).edit()
+            .putLong(KEY_LAST_CAPTURED_TS, timestamp)
+            .putString(KEY_LAST_CAPTURED_HASH, contentHash)
+            .apply()
+    }
+
+    fun lastObservedZeroTsHash(context: Context): String =
+        prefs(context).getString(KEY_LAST_OBSERVED_ZERO_TS_HASH, "").orEmpty()
+
+    fun lastObservedZeroTsMs(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_OBSERVED_ZERO_TS_MS, 0L)
+
+    fun setLastObservedZeroTs(context: Context, contentHash: String, observedAtMs: Long) {
+        prefs(context).edit()
+            .putString(KEY_LAST_OBSERVED_ZERO_TS_HASH, contentHash)
+            .putLong(KEY_LAST_OBSERVED_ZERO_TS_MS, observedAtMs)
+            .apply()
     }
 
     fun getBoolean(context: Context, key: String, default: Boolean): Boolean =
@@ -136,9 +253,15 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_LOCAL_ONLY_DELETES, false)
     )
         private set
-    var relayUrl by mutableStateOf(
-        UniSyncPrefs.getString(appContext, UniSyncPrefs.KEY_RELAY_URL, "")
-    )
+    var relayUrl by mutableStateOf(UniSyncPrefs.relayUrl(appContext))
+        private set
+    var relayActive by mutableStateOf(UniSyncPrefs.relayActive(appContext))
+        private set
+    var hasRelayToken by mutableStateOf(UniSyncPrefs.hasRelayToken(appContext))
+        private set
+    var autoAcceptTransfers by mutableStateOf(UniSyncPrefs.autoAcceptTransfers(appContext))
+        private set
+    var deviceName by mutableStateOf(UniSyncPrefs.deviceName(appContext))
         private set
     var tileRequested by mutableStateOf(
         UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_TILE_REQUESTED, false)
@@ -177,7 +300,30 @@ class UniSyncPrefsState(private val appContext: Context) {
 
     fun updateRelayUrl(value: String) {
         relayUrl = value
-        UniSyncPrefs.setString(appContext, UniSyncPrefs.KEY_RELAY_URL, value)
+        UniSyncPrefs.setRelayUrl(appContext, value)
+    }
+
+    fun updateRelayActive(active: Boolean) {
+        relayActive = active && relayUrl.isNotBlank()
+        UniSyncPrefs.setRelayActive(appContext, relayActive)
+    }
+
+    fun updateRelayToken(token: String): Boolean {
+        val ok = UniSyncPrefs.setRelayToken(appContext, token)
+        hasRelayToken = UniSyncPrefs.hasRelayToken(appContext)
+        return ok
+    }
+
+    fun readRelayToken(): String = UniSyncPrefs.relayToken(appContext)
+
+    fun updateAutoAcceptTransfers(enabled: Boolean) {
+        autoAcceptTransfers = enabled
+        UniSyncPrefs.setAutoAcceptTransfers(appContext, enabled)
+    }
+
+    fun updateDeviceName(name: String) {
+        UniSyncPrefs.setDeviceName(appContext, name)
+        deviceName = UniSyncPrefs.deviceName(appContext)
     }
 
     fun updateTileRequested(value: Boolean) {

@@ -29,6 +29,7 @@ pub(super) struct ClipboardDownloads {
     policy_lock: Mutex<()>,
     exchanges: Mutex<HashMap<DeviceId, ExchangeState>>,
     policy_changed: watch::Sender<u64>,
+    preempt: watch::Sender<u64>,
     operation: AsyncMutex<()>,
 }
 
@@ -38,6 +39,7 @@ impl Default for ClipboardDownloads {
             policy_lock: Mutex::new(()),
             exchanges: Mutex::new(HashMap::new()),
             policy_changed: watch::channel(0).0,
+            preempt: watch::channel(0).0,
             operation: AsyncMutex::new(()),
         }
     }
@@ -65,7 +67,10 @@ fn attachment(record: &PasteRecord) -> Option<(&BlobRef, u64)> {
     let blob = record
         .representations
         .iter()
-        .find(|rep| rep.rep_type == record.primary_type)?
+        .find(|rep| {
+            rep.rep_type == record.primary_type
+                && rep.mime_type != super::SPILLED_MANIFEST_MIME
+        })?
         .blob_ref
         .as_ref()?;
     let bytes = if blob.file_manifest.is_empty() || record.primary_type == PasteType::Image {
@@ -262,7 +267,7 @@ impl UniSyncEngine {
         };
         let revision = update.as_ref().map(|rule| rule.revision);
         {
-            let mut exchanges = self
+            let exchanges = self
                 .clipboard_downloads
                 .exchanges
                 .lock()
@@ -272,20 +277,26 @@ impl UniSyncEngine {
             }) {
                 return;
             }
-            exchanges.insert(link.device_id, (circle, revision, Instant::now()));
         }
         let message = WireMessage::ClipboardDownloadPolicyExchange {
             circle_id: circle,
             update,
         };
-        if let Some(WireMessage::ClipboardDownloadPolicyExchange {
-            circle_id,
-            update: Some(rule),
-        }) = Self::replica_exchange(link, self, &message).await
-        {
-            if circle_id == circle {
-                if let Err(error) = self.accept_clipboard_rule(circle, rule) {
-                    debug!("clipboard download rule rejected: {error}");
+        if let Some(reply) = Self::replica_exchange(link, self, &message).await {
+            self.clipboard_downloads
+                .exchanges
+                .lock()
+                .expect("clipboard rule exchanges")
+                .insert(link.device_id, (circle, revision, Instant::now()));
+            if let WireMessage::ClipboardDownloadPolicyExchange {
+                circle_id,
+                update: Some(rule),
+            } = reply
+            {
+                if circle_id == circle {
+                    if let Err(error) = self.accept_clipboard_rule(circle, rule) {
+                        debug!("clipboard download rule rejected: {error}");
+                    }
                 }
             }
         }
@@ -318,6 +329,10 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         item: Uuid,
     ) -> Result<(), EngineError> {
+        // Preempt any lower-priority background auto-download so user-requested offline caching starts immediately.
+        self.clipboard_downloads
+            .preempt
+            .send_modify(|v| *v = v.wrapping_add(1));
         let _operation = self.clipboard_downloads.operation.lock().await;
         if !self.storage.is_clipboard_item_visible(item)? {
             return Err(EngineError::State("clipboard item is unavailable".into()));
@@ -391,7 +406,7 @@ impl UniSyncEngine {
         Ok(())
     }
 
-    fn clipboard_cache_root(&self) -> PathBuf {
+    pub(super) fn clipboard_cache_root(&self) -> PathBuf {
         self.config
             .read()
             .expect("cfg lock")
@@ -408,13 +423,31 @@ impl UniSyncEngine {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
+        let undo_cutoff = now_unix_ms().saturating_sub(crate::storage::UNDO_GRACE_MS);
         for entry in entries {
             let entry = entry?;
             let Ok(item) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
                 continue;
             };
-            if !self.storage.is_clipboard_item_visible(item)? {
+            if !self
+                .storage
+                .is_clipboard_item_retained_or_undoable(item, undo_cutoff)?
+            {
                 std::fs::remove_dir_all(entry.path())?;
+                continue;
+            }
+            let keep_empty_dir_bundle = self.storage.is_clipboard_download_kept(item)?
+                && self
+                    .storage
+                    .get_item(item)?
+                    .and_then(|rec| {
+                        rec.representations
+                            .first()
+                            .and_then(|r| r.blob_ref.as_ref())
+                            .map(|b| !b.file_manifest.is_empty() && b.file_manifest.iter().all(|e| e.is_dir))
+                    })
+                    .unwrap_or(false);
+            if keep_empty_dir_bundle {
                 continue;
             }
             for attempt in std::fs::read_dir(entry.path())? {
@@ -432,44 +465,50 @@ impl UniSyncEngine {
     }
 
     async fn process_clipboard_download(self: &Arc<Self>) -> Result<(), EngineError> {
-        let _operation = self.clipboard_downloads.operation.lock().await;
-        let Some((item, attempts)) = self.storage.next_clipboard_download()? else {
-            return Ok(());
-        };
-        let Some(record) = self.storage.get_item(item)? else {
-            return Ok(());
-        };
-        let Some((blob, bytes)) = attachment(&record) else {
-            self.storage.finish_clipboard_download(item, false, 0)?;
-            return Ok(());
-        };
+        let mut preempt = self.clipboard_downloads.preempt.subscribe();
         let mut setting = self.clipboard_downloads.policy_changed.subscribe();
-        if !self.can_auto_download_clipboard(&record)
-            || record.origin_device_id == self.device_id()
-            || !self.storage.is_clipboard_item_visible(item)?
-        {
-            self.storage.finish_clipboard_download(item, false, 0)?;
-            return Ok(());
-        }
-        if self.peer_links.read().await.is_empty() && !self.bundle_available(blob) {
-            return Ok(());
-        }
-        // Stop in-flight automatic requests before applying a changed receiving-device policy.
-        let result = tokio::select! {
-            biased;
-            _ = setting.changed() => return Ok(()),
-            result = self.cache_clipboard_attachment(&record, blob, false) => result,
-        };
-        match result {
-            Ok(()) => {
-                self.storage.finish_clipboard_download(item, false, bytes)?;
-                let _ = self
-                    .events
-                    .send(EngineEvent::ClipboardDownloadAvailabilityChanged(item));
+        for _ in 0..8 {
+            let _operation = self.clipboard_downloads.operation.lock().await;
+            let Some((item, attempts)) = self.storage.next_clipboard_download()? else {
+                return Ok(());
+            };
+            let Some(record) = self.storage.get_item(item)? else {
+                continue;
+            };
+            let Some((blob, bytes)) = attachment(&record) else {
+                self.storage.finish_clipboard_download(item, false, 0)?;
+                continue;
+            };
+            if !self.can_auto_download_clipboard(&record)
+                || record.origin_device_id == self.device_id()
+                || !self.storage.is_clipboard_item_visible(item)?
+            {
+                self.storage.finish_clipboard_download(item, false, 0)?;
+                continue;
             }
-            Err(error) => {
-                debug!(%item, "clipboard attachment not yet available: {error}");
-                self.storage.retry_clipboard_download(item, attempts)?;
+            if self.peer_links.read().await.is_empty() && !self.bundle_available(blob) {
+                return Ok(());
+            }
+            // Stop in-flight automatic requests before applying a changed receiving-device policy
+            // or yielding to an explicit user `keep_clipboard_item_offline` call.
+            let result = tokio::select! {
+                biased;
+                _ = preempt.changed() => return Ok(()),
+                _ = setting.changed() => return Ok(()),
+                result = self.cache_clipboard_attachment(&record, blob, false) => result,
+            };
+            match result {
+                Ok(()) => {
+                    self.storage.finish_clipboard_download(item, false, bytes)?;
+                    let _ = self
+                        .events
+                        .send(EngineEvent::ClipboardDownloadAvailabilityChanged(item));
+                }
+                Err(error) => {
+                    debug!(%item, "clipboard attachment not yet available: {error}");
+                    self.storage.retry_clipboard_download(item, attempts)?;
+                    return Ok(());
+                }
             }
         }
         Ok(())

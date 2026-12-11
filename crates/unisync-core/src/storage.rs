@@ -68,11 +68,42 @@ pub enum InsertOutcome {
 
 const FILE_BURST_DUP_WINDOW_MS: u64 = 5_000;
 const CONTENT_DEDUP_WINDOW_MS: u64 = 86_400_000;
+/// Grace period (120 s) during which deleted items keep their blobs & staged cache intact
+/// so the 60 s Undo window can restore items losslessly even if GC runs mid-window.
+pub const UNDO_GRACE_MS: u64 = 120_000;
 
 /// Thread-safe, SQLCipher-encrypted SQLite storage engine with FTS5 search,
 /// CRDT mutation reconciliation, durable task queue, and automatic retention GC.
 pub struct Storage {
     conn: Mutex<Connection>,
+}
+
+#[derive(Default)]
+pub(crate) struct PasteSideIndex<'a> {
+    pub manifest_hashes: &'a [[u8; 32]],
+    pub component_sources: &'a [([u8; 32], PathBuf)],
+}
+
+fn write_side_index(
+    tx: &rusqlite::Transaction<'_>,
+    item_id: Uuid,
+    extra: &PasteSideIndex<'_>,
+) -> Result<(), StorageError> {
+    let id_str = item_id.to_string();
+    if !extra.manifest_hashes.is_empty() {
+        let mut stmt = tx.prepare("INSERT OR IGNORE INTO manifest_hashes VALUES (?1, ?2)")?;
+        for hash in extra.manifest_hashes {
+            stmt.execute(params![&id_str, hash.as_slice()])?;
+        }
+    }
+    if !extra.component_sources.is_empty() {
+        let mut stmt =
+            tx.prepare("INSERT OR IGNORE INTO component_sources VALUES (?1, ?2, ?3)")?;
+        for (hash, path) in extra.component_sources {
+            stmt.execute(params![&id_str, hash.as_slice(), path.to_string_lossy()])?;
+        }
+    }
+    Ok(())
 }
 
 impl Storage {
@@ -95,9 +126,11 @@ impl Storage {
     fn init_connection(conn: Connection, master_key: &[u8; 32]) -> Result<Self, StorageError> {
         #[cfg(feature = "sqlcipher")]
         {
+            use zeroize::Zeroizing;
             unisync_sqlcipher::init();
-            let hex_key = hex::encode(master_key);
-            conn.pragma_update(None, "key", format!("x'{hex_key}'"))?;
+            let hex_key = Zeroizing::new(hex::encode(master_key));
+            let pragma_val = Zeroizing::new(format!("x'{}'", *hex_key));
+            conn.pragma_update(None, "key", pragma_val.as_str())?;
             // Force immediate key verification on existing DBs
             let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         }
@@ -128,6 +161,7 @@ impl Storage {
                 is_pinned INTEGER NOT NULL DEFAULT 0,
                 is_deleted INTEGER NOT NULL DEFAULT 0,
                 local_only_deleted INTEGER NOT NULL DEFAULT 0,
+                deleted_at_ms INTEGER,
                 total_size_bytes INTEGER NOT NULL DEFAULT 0,
                 expires_at_ms INTEGER,
                 record_cbor BLOB NOT NULL
@@ -162,6 +196,7 @@ impl Storage {
                 PRIMARY KEY (item_id, hash, path)
             );
             CREATE INDEX IF NOT EXISTS idx_component_hash ON component_sources(hash);
+            CREATE INDEX IF NOT EXISTS idx_component_path ON component_sources(path);
 
             CREATE TABLE IF NOT EXISTS manifest_hashes (
                 item_id TEXT NOT NULL REFERENCES paste_items(id) ON DELETE CASCADE,
@@ -299,10 +334,40 @@ impl Storage {
         let storage = Self {
             conn: Mutex::new(conn),
         };
+        storage.migrate_deleted_at_ms()?;
         storage.migrate_component_sources()?;
         storage.migrate_legacy_blob_access()?;
         storage.reconcile_tasks_on_startup()?;
         Ok(storage)
+    }
+
+    /// Flushes and truncates the SQLite WAL file (safe to call on shutdown or before profile backup).
+    pub fn checkpoint_wal(&self) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    fn migrate_deleted_at_ms(&self) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let has_column: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(paste_items)")?;
+            let names: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            names.iter().any(|n| n == "deleted_at_ms")
+        };
+        let tx = conn.transaction()?;
+        if !has_column {
+            tx.execute("ALTER TABLE paste_items ADD COLUMN deleted_at_ms INTEGER", [])?;
+        }
+        tx.execute(
+            "UPDATE paste_items SET deleted_at_ms = updated_phys_ms
+             WHERE (is_deleted = 1 OR local_only_deleted = 1) AND deleted_at_ms IS NULL",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn migrate_component_sources(&self) -> Result<(), StorageError> {
@@ -495,6 +560,28 @@ impl Storage {
         live_peers: &[DeviceId],
         browser_relay_key: Option<&str>,
     ) -> Result<InsertOutcome, StorageError> {
+        self.insert_paste_with_offers_and_index(
+            record,
+            local_ref_paths,
+            &PasteSideIndex::default(),
+            is_local_capture,
+            scope,
+            live_peers,
+            browser_relay_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_paste_with_offers_and_index(
+        &self,
+        record: &PasteRecord,
+        local_ref_paths: &[(usize, PathBuf)],
+        extra: &PasteSideIndex<'_>,
+        is_local_capture: bool,
+        scope: SharingScope,
+        live_peers: &[DeviceId],
+        browser_relay_key: Option<&str>,
+    ) -> Result<InsertOutcome, StorageError> {
         record
             .validate_file_paths()
             .map_err(StorageError::UnsafePath)?;
@@ -519,6 +606,7 @@ impl Storage {
             }
             let record = replication::apply_pending(&tx, record.clone())?;
             write_paste_row(&tx, &record, local_ref_paths)?;
+            write_side_index(&tx, record.id, extra)?;
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
             tx.commit()?;
             return Ok(InsertOutcome::PromotedExisting(record.clone()));
@@ -535,7 +623,7 @@ impl Storage {
                         "SELECT id FROM paste_items
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
-                           AND created_phys_ms BETWEEN ?3 AND ?4
+                           AND updated_phys_ms BETWEEN ?3 AND ?4
                            AND origin_device_id = ?5
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?6
                            AND (?6 = 0 OR EXISTS (
@@ -556,6 +644,60 @@ impl Storage {
                     .optional()?;
                 if dup.is_some() {
                     return Ok(InsertOutcome::SuppressedDuplicateImage);
+                }
+                // Outside the ±5s burst window, promote an identical untagged/unpinned image within 24h
+                if record.tags.is_empty() {
+                    let cutoff = record
+                        .updated_hlc
+                        .physical_ms
+                        .saturating_sub(CONTENT_DEDUP_WINDOW_MS) as i64;
+                    let dup_raw: Option<Vec<u8>> = tx
+                        .query_row(
+                            "SELECT record_cbor FROM paste_items
+                             WHERE content_hash = ?1 AND primary_type = ?2
+                               AND is_deleted = 0 AND local_only_deleted = 0
+                               AND updated_phys_ms >= ?3 AND is_pinned = 0
+                               AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
+                               AND origin_device_id = ?4
+                               AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
+                               AND (?5 = 0 OR EXISTS (
+                                   SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
+                                     AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
+                               ))
+                             ORDER BY updated_phys_ms DESC LIMIT 1",
+                            params![
+                                record.content_hash.as_slice(),
+                                record.primary_type.as_u8() as i64,
+                                cutoff,
+                                record.origin_device_id.to_hex(),
+                                replication::scope_value(scope)
+                            ],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(raw) = dup_raw {
+                        let mut promoted: PasteRecord = ciborium::from_reader(raw.as_slice())
+                            .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                        if promoted.updated_hlc >= record.updated_hlc {
+                            return Ok(InsertOutcome::IgnoredOlderThanExisting);
+                        }
+                        if let Some(mut state) = replica_state(&tx, promoted.id)? {
+                            state.base.updated_hlc = record.updated_hlc;
+                            replication::save_state(&tx, &state)?;
+                            replication::replace_live_offers(
+                                &tx,
+                                promoted.id,
+                                record.id,
+                                live_peers,
+                                browser_relay_key,
+                            )?;
+                        }
+                        promoted.updated_hlc = record.updated_hlc;
+                        write_paste_row(&tx, &promoted, local_ref_paths)?;
+                        update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
+                        tx.commit()?;
+                        return Ok(InsertOutcome::PromotedExisting(promoted));
+                    }
                 }
             } else if record.primary_type == PasteType::File {
                 // Local file capture dedup:
@@ -653,6 +795,7 @@ impl Storage {
                     }
                     promoted.updated_hlc = record.updated_hlc;
                     write_paste_row(&tx, &promoted, local_ref_paths)?;
+                    write_side_index(&tx, promoted.id, extra)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                     tx.commit()?;
                     return Ok(InsertOutcome::PromotedExisting(promoted));
@@ -660,7 +803,7 @@ impl Storage {
             } else if record.tags.is_empty() {
                 // 24-hour non-file content dedup: promote existing untagged/unpinned row's timestamp
                 let cutoff = record
-                    .created_hlc
+                    .updated_hlc
                     .physical_ms
                     .saturating_sub(CONTENT_DEDUP_WINDOW_MS) as i64;
                 let dup_raw: Option<Vec<u8>> = tx
@@ -668,7 +811,7 @@ impl Storage {
                         "SELECT record_cbor FROM paste_items
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
-                           AND created_phys_ms >= ?3 AND is_pinned = 0
+                           AND updated_phys_ms >= ?3 AND is_pinned = 0
                            AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                            AND origin_device_id = ?4
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
@@ -700,6 +843,7 @@ impl Storage {
                     }
                     promoted.updated_hlc = record.updated_hlc;
                     write_paste_row(&tx, &promoted, local_ref_paths)?;
+                    write_side_index(&tx, promoted.id, extra)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                     tx.commit()?;
                     return Ok(InsertOutcome::PromotedExisting(promoted));
@@ -720,6 +864,7 @@ impl Storage {
         }
         let record = replication::apply_pending(&tx, record.clone())?;
         write_paste_row(&tx, &record, local_ref_paths)?;
+        write_side_index(&tx, record.id, extra)?;
         update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
         tx.commit()?;
         Ok(InsertOutcome::Inserted(record.clone()))
@@ -850,6 +995,54 @@ impl Storage {
         Ok(())
     }
 
+    /// Registers child blob hashes for a spilled multi-file manifest so GC retains them
+    /// and `may_serve_replica_blob` authorizes peers to fetch them.
+    pub(crate) fn index_manifest_hashes(
+        &self,
+        item: Uuid,
+        hashes: &[[u8; 32]],
+    ) -> Result<(), StorageError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let id = item.to_string();
+        {
+            let mut stmt = tx.prepare("INSERT OR IGNORE INTO manifest_hashes VALUES (?1, ?2)")?;
+            for hash in hashes {
+                stmt.execute(params![&id, hash.as_slice()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns all indexed child manifest hashes belonging to an item identified by its
+    /// primary bundle blob hash (used by `bundle_available` for spilled large-folder manifests).
+    pub(crate) fn manifest_hashes_for_bundle(
+        &self,
+        bundle_hash: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.blob_hash FROM manifest_hashes m
+             JOIN paste_representations r ON r.item_id = m.item_id
+             WHERE r.blob_hash = ?1",
+        )?;
+        let rows = stmt.query_map([bundle_hash.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            if bytes.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                out.push(arr);
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns true if `path` matches any locally materialized component source belonging
     /// to an item originated by a remote device (used to prevent recapturing staged remote files).
     pub(crate) fn is_remote_component_source(
@@ -857,7 +1050,10 @@ impl Storage {
         local_device: DeviceId,
         path: &Path,
     ) -> Result<bool, StorageError> {
-        let target = normalize_path_key(path);
+        // Canonicalize `target` ONCE outside the database lock; compare lexically inside the lock
+        // so we never perform filesystem syscalls while holding the SQLite mutex.
+        let target_canonical = normalize_path_key(path);
+        let target_lexical = normalize_path_lexical(path);
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
             "SELECT cs.path FROM component_sources cs
@@ -867,8 +1063,12 @@ impl Storage {
         let rows = stmt.query_map([local_device.to_hex()], |r| r.get::<_, String>(0))?;
         for row in rows {
             let stored = row?;
-            let stored_norm = normalize_path_key(Path::new(&stored));
-            if stored_norm == target || stored_norm.starts_with(&target) {
+            let stored_norm = normalize_path_lexical(Path::new(&stored));
+            if stored_norm == target_canonical
+                || stored_norm.starts_with(&target_canonical)
+                || stored_norm == target_lexical
+                || stored_norm.starts_with(&target_lexical)
+            {
                 return Ok(true);
             }
         }
@@ -1100,6 +1300,24 @@ impl Storage {
         )?)
     }
 
+    /// Returns true if the item is visible OR was deleted within the Undo grace window.
+    pub(crate) fn is_clipboard_item_retained_or_undoable(
+        &self,
+        item: Uuid,
+        undo_cutoff_ms: u64,
+    ) -> Result<bool, StorageError> {
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM paste_items
+                WHERE id = ?1
+                  AND ((is_deleted = 0 AND local_only_deleted = 0)
+                       OR COALESCE(deleted_at_ms, updated_phys_ms) >= ?2)
+            )",
+            params![item.to_string(), undo_cutoff_ms as i64],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn has_cached_clipboard_download(&self, item: Uuid) -> Result<bool, StorageError> {
         Ok(self.conn.lock().expect("db lock").query_row(
             "SELECT EXISTS(SELECT 1 FROM clipboard_downloads WHERE item_id = ?1 AND cached_bytes > 0)",
@@ -1108,11 +1326,19 @@ impl Storage {
     }
 
     pub(crate) fn has_clipboard_components_under(&self, item: Uuid, dir: &Path) -> Result<bool, StorageError> {
-        let prefix = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
-        Ok(self.conn.lock().expect("db lock").query_row(
-            "SELECT EXISTS(SELECT 1 FROM component_sources WHERE item_id = ?1 AND substr(path, 1, length(?2)) = ?2)",
-            params![item.to_string(), prefix], |row| row.get(0),
-        )?)
+        let dir_canonical = normalize_path_key(dir);
+        let dir_lexical = normalize_path_lexical(dir);
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare("SELECT path FROM component_sources WHERE item_id = ?1")?;
+        let rows = stmt.query_map([item.to_string()], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let stored = row?;
+            let stored_norm = normalize_path_lexical(Path::new(&stored));
+            if stored_norm.starts_with(&dir_canonical) || stored_norm.starts_with(&dir_lexical) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Enqueues a durable background task (persisted in SQLite immediately).
@@ -1151,12 +1377,22 @@ impl Storage {
 
         let mut tasks = Vec::with_capacity(rows.len());
         for (id, payload, attempts, next_run) in rows {
+            let kind: TaskKind = match ciborium::from_reader(payload.as_slice()) {
+                Ok(kind) => kind,
+                Err(e) => {
+                    tracing::warn!(
+                        task_id = id,
+                        error = %e,
+                        "quarantining corrupt durable_tasks row so queue cannot stall"
+                    );
+                    tx.execute("DELETE FROM durable_tasks WHERE id = ?1", params![id])?;
+                    continue;
+                }
+            };
             tx.execute(
                 "UPDATE durable_tasks SET status = 'IN_PROGRESS', attempts = attempts + 1, updated_at_ms = ?1 WHERE id = ?2",
                 params![now_ms as i64, id],
             )?;
-            let kind: TaskKind = ciborium::from_reader(payload.as_slice())
-                .map_err(|e| StorageError::Cbor(e.to_string()))?;
             tasks.push(DurableTask {
                 id,
                 kind,
@@ -1186,6 +1422,8 @@ impl Storage {
     }
 
     /// Runs retention garbage collection:
+    /// - Strips blobs & inline payloads from circle tombstones (`is_deleted = 1`) past the 120 s Undo grace window
+    /// - Evicts locally-deleted (`local_only_deleted = 1`) rows past the 120 s Undo grace window (recording `replica_evictions`)
     /// - Expires untagged/unpinned media & file items older than `media_ttl_ms` (default 7 days)
     /// - Evicts oldest untagged/unpinned items when total untagged storage exceeds `max_storage_bytes` (default 2 GB)
     /// - Returns BLAKE3 hashes of blobs no longer referenced by any live row so `BlobStore` can delete them.
@@ -1199,26 +1437,32 @@ impl Storage {
         let tx = conn.transaction()?;
 
         let media_cutoff = now_ms.saturating_sub(media_ttl_ms) as i64;
+        let undo_cutoff = now_ms.saturating_sub(UNDO_GRACE_MS) as i64;
 
-        // Collect candidate blob hashes before deletion
+        // Collect candidate blob hashes before stripping tombstones or deleting rows
         let mut candidate_hashes: Vec<[u8; 32]> = Vec::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT DISTINCT r.blob_hash FROM item_blob_hashes r
                  JOIN paste_items p ON p.id = r.item_id
                  WHERE r.blob_hash IS NOT NULL
-                   AND p.is_pinned = 0
-                   AND (p.local_only_deleted = 1 OR NOT EXISTS (
-                       SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1
-                   ))
-                   AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                    AND (
-                       (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
-                       OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms < ?2)
-                       OR p.local_only_deleted = 1
+                       ((p.is_deleted = 1 OR p.local_only_deleted = 1)
+                        AND COALESCE(p.deleted_at_ms, p.updated_phys_ms) < ?3)
+                       OR (
+                           p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.is_pinned = 0
+                           AND NOT EXISTS (
+                               SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1
+                           )
+                           AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
+                           AND (
+                               (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
+                               OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms < ?2)
+                           )
+                       )
                    )",
             )?;
-            let rows = stmt.query_map(params![media_cutoff, now_ms as i64], |r| {
+            let rows = stmt.query_map(params![media_cutoff, now_ms as i64, undo_cutoff], |r| {
                 r.get::<_, Vec<u8>>(0)
             })?;
             for row in rows {
@@ -1231,37 +1475,90 @@ impl Storage {
             }
         }
 
-        // Delete expired unpinned/untagged media & files (and local-only deleted items)
+        // 1. Strip blob references & inline payloads from circle tombstones past Undo grace
+        //    (keeps minimal tombstone metadata for causal peer catch-up without leaking blobs).
+        let expired_tombstones: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT p.id, p.record_cbor FROM paste_items p
+                 WHERE p.is_deleted = 1
+                   AND COALESCE(p.deleted_at_ms, p.updated_phys_ms) < ?1
+                   AND (
+                       p.total_size_bytes > 0
+                       OR EXISTS (SELECT 1 FROM paste_representations r WHERE r.item_id = p.id)
+                       OR EXISTS (SELECT 1 FROM manifest_hashes m WHERE m.item_id = p.id)
+                       OR EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
+                       OR EXISTS (SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id)
+                   )",
+            )?;
+            let rows = stmt.query_map(params![undo_cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, raw) in expired_tombstones {
+            tx.execute("DELETE FROM paste_representations WHERE item_id = ?1", params![&id])?;
+            tx.execute("DELETE FROM manifest_hashes WHERE item_id = ?1", params![&id])?;
+            tx.execute("DELETE FROM component_sources WHERE item_id = ?1", params![&id])?;
+            tx.execute("DELETE FROM clipboard_downloads WHERE item_id = ?1", params![&id])?;
+            tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![&id])?;
+            if let Ok(mut rec) = ciborium::from_reader::<PasteRecord, _>(raw.as_slice()) {
+                rec.representations.clear();
+                rec.total_size_bytes = 0;
+                rec.ocr_text = None;
+                let mut stripped = Vec::new();
+                if ciborium::into_writer(&rec, &mut stripped).is_ok() {
+                    tx.execute(
+                        "UPDATE paste_items SET total_size_bytes = 0, record_cbor = ?2 WHERE id = ?1",
+                        params![&id, stripped],
+                    )?;
+                }
+            }
+        }
+
+        // 2. Evict local-only deleted items past the 120 s Undo grace window (even if synced, pinned,
+        //    tagged, or kept offline — the user explicitly deleted them locally; `prune_evicted_replicas`
+        //    records `replica_evictions` so peers never resurrect them).
+        tx.execute(
+            "DELETE FROM paste_fts WHERE item_id IN (
+                SELECT id FROM paste_items
+                WHERE is_deleted = 0 AND local_only_deleted = 1
+                  AND COALESCE(deleted_at_ms, updated_phys_ms) < ?1
+            )",
+            params![undo_cutoff],
+        )?;
+        tx.execute(
+            "DELETE FROM paste_items
+             WHERE is_deleted = 0 AND local_only_deleted = 1
+               AND COALESCE(deleted_at_ms, updated_phys_ms) < ?1",
+            params![undo_cutoff],
+        )?;
+
+        // 3. Delete expired unpinned/untagged visible media & files
         tx.execute(
             "DELETE FROM paste_fts WHERE item_id IN (
                 SELECT p.id FROM paste_items p
-                WHERE p.is_pinned = 0
-                  AND (p.local_only_deleted = 1 OR NOT EXISTS (
+                WHERE p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.is_pinned = 0
+                  AND NOT EXISTS (
                       SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1
-                  ))
+                  )
                   AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                   AND (
                       (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
                       OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms < ?2)
-                      OR p.local_only_deleted = 1
                   )
             )",
             params![media_cutoff, now_ms as i64],
         )?;
         tx.execute(
             "DELETE FROM paste_items
-             WHERE is_pinned = 0 AND is_deleted = 0
-               AND (local_only_deleted = 1 OR NOT EXISTS (
+             WHERE is_pinned = 0 AND is_deleted = 0 AND local_only_deleted = 0
+               AND NOT EXISTS (
                    SELECT 1 FROM clipboard_downloads d WHERE d.item_id = paste_items.id AND d.kept_offline = 1
-               ))
-               AND NOT (local_only_deleted = 1 AND EXISTS (
-                   SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id AND s.scope > 0
-               ))
+               )
                AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                AND (
                    (primary_type IN (3, 4) AND updated_phys_ms < ?1)
                    OR (expires_at_ms IS NOT NULL AND expires_at_ms < ?2)
-                   OR local_only_deleted = 1
                )",
             params![media_cutoff, now_ms as i64],
         )?;
@@ -1349,6 +1646,26 @@ impl Storage {
         })
     }
 
+    /// Returns ALL visible (non-deleted) clipboard items without the 500-item UI page cap
+    /// (used by full encrypted backup export).
+    pub fn export_all_visible_items(&self) -> Result<Vec<PasteRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT record_cbor FROM paste_items
+             WHERE is_deleted = 0 AND local_only_deleted = 0
+             ORDER BY is_pinned DESC, updated_phys_ms DESC, updated_logical DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
     /// Returns all distinct tags currently assigned to visible clipboard items (alphabetically sorted).
     pub fn list_all_tags(&self) -> Result<Vec<String>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
@@ -1384,7 +1701,10 @@ impl Storage {
         let rec: PasteRecord =
             ciborium::from_reader(raw.as_slice()).map_err(|e| StorageError::Cbor(e.to_string()))?;
         tx.execute(
-            "UPDATE paste_items SET local_only_deleted = 0 WHERE id = ?1",
+            "UPDATE paste_items
+             SET local_only_deleted = 0,
+                 deleted_at_ms = CASE WHEN is_deleted = 1 THEN deleted_at_ms ELSE NULL END
+             WHERE id = ?1",
             params![&id_str],
         )?;
         write_paste_row(&tx, &rec, &[])?;
@@ -1435,11 +1755,10 @@ pub(crate) fn file_records_equivalent(a: &PasteRecord, b: &PasteRecord) -> bool 
         && file_manifest_signature(a) == file_manifest_signature(b)
 }
 
-pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+pub(crate) fn normalize_path_lexical(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let raw = resolved.to_string_lossy();
+        let raw = path.to_string_lossy();
         let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{unc}")
         } else if let Some(local) = raw.strip_prefix(r"\\?\") {
@@ -1447,12 +1766,24 @@ pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
         } else {
             raw.into_owned()
         };
-        PathBuf::from(stripped.replace('/', "\\").to_lowercase())
+        let norm = stripped.replace('/', "\\");
+        PathBuf::from(norm.trim_end_matches('\\').to_lowercase())
     }
     #[cfg(not(windows))]
     {
-        resolved
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            if !matches!(comp, std::path::Component::CurDir) {
+                out.push(comp.as_os_str());
+            }
+        }
+        out
     }
+}
+
+pub(crate) fn normalize_path_key(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_path_lexical(&resolved)
 }
 
 pub(crate) fn text_content_hash(
@@ -1485,6 +1816,8 @@ fn write_paste_row(
     ciborium::into_writer(rec, &mut cbor).map_err(|e| StorageError::Cbor(e.to_string()))?;
     let id_str = rec.id.to_string();
 
+    let deleted_at_ms: Option<i64> = rec.is_deleted.then(|| now_unix_ms() as i64);
+
     tx.execute(
         "INSERT INTO paste_items (
             id, origin_device_id,
@@ -1492,8 +1825,8 @@ fn write_paste_row(
             updated_phys_ms, updated_logical, updated_node_id,
             primary_type, content_hash, source_app_id, source_app_name,
             is_code_snippet, is_pinned, is_deleted, local_only_deleted,
-            total_size_bytes, expires_at_ms, record_cbor
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18)
+            deleted_at_ms, total_size_bytes, expires_at_ms, record_cbor
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19)
         ON CONFLICT(id) DO UPDATE SET
             origin_device_id = excluded.origin_device_id,
             created_phys_ms = excluded.created_phys_ms,
@@ -1509,6 +1842,11 @@ fn write_paste_row(
             content_hash = excluded.content_hash,
             is_pinned = excluded.is_pinned,
             is_deleted = excluded.is_deleted,
+            deleted_at_ms = CASE
+                WHEN excluded.is_deleted = 1 THEN COALESCE(paste_items.deleted_at_ms, excluded.deleted_at_ms)
+                WHEN paste_items.local_only_deleted = 1 THEN paste_items.deleted_at_ms
+                ELSE NULL
+            END,
             total_size_bytes = excluded.total_size_bytes,
             expires_at_ms = excluded.expires_at_ms,
             record_cbor = excluded.record_cbor",
@@ -1528,6 +1866,7 @@ fn write_paste_row(
             rec.is_code_snippet as i64,
             rec.is_pinned as i64,
             rec.is_deleted as i64,
+            deleted_at_ms,
             rec.total_size_bytes as i64,
             rec.expires_at_ms.map(|v| v as i64),
             cbor,
@@ -1614,9 +1953,17 @@ fn write_paste_row(
         }
     }
 
-    // Update FTS5 index (removed when deleted)
+    // Update FTS5 index (removed when deleted or locally hidden)
     tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![&id_str])?;
-    if !rec.is_deleted {
+    let local_only_deleted: bool = tx
+        .query_row(
+            "SELECT local_only_deleted != 0 FROM paste_items WHERE id = ?1",
+            params![&id_str],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !rec.is_deleted && !local_only_deleted {
         let mut search_parts = Vec::new();
         if let Some(preview) = rec.plain_text_preview() {
             search_parts.push(preview);
@@ -1704,19 +2051,20 @@ fn is_cjk(ch: char) -> bool {
 
 fn build_fts_prefix_query(raw: &str) -> String {
     let tokenized = tokenize_for_fts(raw);
-    let terms: Vec<String> = tokenized
-        .split_whitespace()
-        .filter_map(|t| {
-            let cleaned: String = t
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || is_cjk(*c))
-                .collect();
-            if cleaned.is_empty() {
-                None
+    let normalized: String = tokenized
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || is_cjk(c) {
+                c
             } else {
-                Some(format!("\"{cleaned}\"*"))
+                ' '
             }
         })
+        .collect();
+    let terms: Vec<String> = normalized
+        .split_whitespace()
+        .take(32)
+        .map(|t| format!("\"{t}\"*"))
         .collect();
     terms.join(" AND ")
 }
@@ -1879,7 +2227,19 @@ mod tests {
         assert!(direct_history(&sender, peer, now + 7_000).is_some());
         sender.finish_live_offer(peer, record.id, &retry.capture_id, ack).unwrap();
         assert!(sender.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap().is_empty());
-        assert!(sender.claim_browser_offers(circle, "relay", origin, now + 16_000, 8).unwrap().is_empty());
+        // Native peer ACK must NOT starve the Web Companion browser relay offer!
+        let browser_offers = sender
+            .claim_browser_offers(circle, "relay", origin, now, 8)
+            .unwrap();
+        assert_eq!(browser_offers.len(), 1);
+        assert_eq!(browser_offers[0].1.id, record.id);
+        sender
+            .finish_browser_offer(record.id, &browser_offers[0].0.to_string())
+            .unwrap();
+        assert!(sender
+            .claim_browser_offers(circle, "relay", origin, now + 16_000, 8)
+            .unwrap()
+            .is_empty());
 
         let older_item = make_text_record(origin, "older different item", 499, 0);
         let older_state = ReplicaState { scope: SharingScope::Circle, base: older_item, mutations: vec![] };
@@ -2617,5 +2977,281 @@ mod tests {
                 .unwrap(),
             InsertOutcome::Inserted(ref r) if r.id == reborn.id
         ));
+    }
+
+    #[test]
+    fn fts5_search_matches_urls_domains_ips_emails_versions_and_hyphens() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("fts.db"), &[0x42u8; 32]).unwrap();
+        let dev = DeviceId::from_ed25519_pub(&[9u8; 32]);
+
+        let samples = [
+            "https://github.com/prabesh-bhetwal/unisync",
+            "server at 192.168.1.50 ready",
+            "contact alice@example.com for access",
+            "release v0.4.1 cross-device-sync build",
+        ];
+        for (i, text) in samples.iter().enumerate() {
+            let rec = make_text_record(dev, text, 10_000 + i as u64, i as u32);
+            storage
+                .insert_scoped_paste(&rec, &[], true, SharingScope::Circle)
+                .unwrap();
+        }
+
+        for (query, expected_substr) in [
+            ("https://github.com/prabesh-bhetwal/unisync", "prabesh-bhetwal"),
+            ("github.com", "github.com"),
+            ("192.168.1.50", "192.168.1.50"),
+            ("alice@example.com", "alice@example.com"),
+            ("v0.4.1", "v0.4.1"),
+            ("cross-device-sync", "cross-device-sync"),
+        ] {
+            let hits = storage
+                .search_items(&SearchFilter {
+                    query: Some(query.into()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "expected 1 FTS hit for query `{query}`, got {}",
+                hits.len()
+            );
+            assert!(
+                hits[0]
+                    .plain_text_preview()
+                    .unwrap_or_default()
+                    .contains(expected_substr),
+                "wrong hit for `{query}`"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_honors_undo_grace_strips_tombstones_evicts_local_only_deleted_and_blocks_resurrection() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("gc.db"), &[0x55u8; 32]).unwrap();
+        let identity = crate::crypto::DeviceIdentity::generate();
+        let peer_id = crate::crypto::DeviceIdentity::generate();
+        let make_prof = |id: &crate::crypto::DeviceIdentity| DeviceProfile {
+            device_id: id.device_id(),
+            device_name: "Node".into(),
+            platform: PlatformKind::Linux,
+            os_version: String::new(),
+            app_version: String::new(),
+            ed25519_pub: id.ed25519_public_bytes(),
+            x25519_pub: id.x25519_public_bytes(),
+            iroh_node_id: None,
+            endpoints: Vec::new(),
+        };
+        let mut membership =
+            crate::circle::CircleManager::create(&identity, make_prof(&identity)).unwrap();
+        membership
+            .add_member(&identity, make_prof(&peer_id))
+            .unwrap();
+        storage.save_circle_snapshot(membership.snapshot()).unwrap();
+        let origin = identity.device_id();
+        let peer = peer_id.device_id();
+        let base_ms = now_unix_ms();
+
+        // Circle-deleted image + synced/pinned locally-deleted file.
+        let img_hash = [0xAAu8; 32];
+        let img = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: origin,
+            created_hlc: HlcTimestamp::new(base_ms, 1, origin),
+            updated_hlc: HlcTimestamp::new(base_ms, 1, origin),
+            primary_type: PasteType::Image,
+            content_hash: img_hash,
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Image,
+                mime_type: "image/png".into(),
+                inline_data: None,
+                blob_ref: Some(BlobRef {
+                    blob_hash: img_hash,
+                    total_size_bytes: 4096,
+                    image_width: Some(10),
+                    image_height: Some(10),
+                    thumbnail_bytes: None,
+                    file_name: Some("snap.png".into()),
+                    file_manifest: Vec::new(),
+                }),
+                size_bytes: 4096,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: vec![],
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 4096,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+        storage
+            .insert_scoped_paste(&img, &[], true, SharingScope::Circle)
+            .unwrap();
+
+        let file_rec = make_file_record(
+            origin,
+            "kept.pdf",
+            b"secret-pdf-bytes",
+            false,
+            base_ms + 10,
+            2,
+            None,
+        );
+        let file_hash = file_rec.representations[0]
+            .blob_ref
+            .as_ref()
+            .unwrap()
+            .blob_hash;
+        storage
+            .insert_scoped_paste(&file_rec, &[], true, SharingScope::Circle)
+            .unwrap();
+        // Pin & mark kept_offline to prove local_only_deleted STILL evicts past grace!
+        storage
+            .apply_mutation(
+                &PasteMutation::SetPinned {
+                    item_id: file_rec.id,
+                    pinned: true,
+                    hlc: HlcTimestamp::new(base_ms + 20, 3, origin),
+                },
+                false,
+            )
+            .unwrap();
+        storage
+            .finish_clipboard_download(file_rec.id, true, 16)
+            .unwrap();
+
+        // Delete img circle-wide and file_rec locally.
+        let del_time = now_unix_ms() + 50;
+        storage
+            .apply_mutation(
+                &PasteMutation::Delete {
+                    item_id: img.id,
+                    hlc: HlcTimestamp::new(del_time, 4, origin),
+                },
+                false,
+            )
+            .unwrap();
+        storage
+            .apply_mutation(
+                &PasteMutation::Delete {
+                    item_id: file_rec.id,
+                    hlc: HlcTimestamp::new(del_time, 5, origin),
+                },
+                true,
+            )
+            .unwrap();
+
+        // Inside 120s Undo grace window: GC MUST NOT strip or free blobs!
+        let within_grace = storage
+            .run_gc(del_time + 60_000, 7 * 86_400_000, 2 * 1024 * 1024 * 1024)
+            .unwrap();
+        assert!(within_grace.is_empty(), "blobs must survive within undo grace");
+
+        // Past 120s Undo grace window: BOTH blobs are returned as orphaned!
+        let past_grace = storage
+            .run_gc(del_time + 130_000, 7 * 86_400_000, 2 * 1024 * 1024 * 1024)
+            .unwrap();
+        assert!(past_grace.contains(&img_hash), "circle tombstone blob must be freed");
+        assert!(
+            past_grace.contains(&file_hash),
+            "local_only_deleted pinned blob must be freed"
+        );
+
+        // Circle tombstone row remains (with stripped payload) for peer catch-up,
+        // while local_only_deleted row was evicted and recorded in replica_evictions.
+        let tombstone = storage.get_item(img.id).unwrap().expect("tombstone kept");
+        assert!(tombstone.is_deleted);
+        assert!(tombstone.representations.is_empty());
+        assert_eq!(tombstone.total_size_bytes, 0);
+        assert!(storage.get_item(file_rec.id).unwrap().is_none());
+
+        // Re-receiving the evicted local_only_deleted item via accept_replica MUST NOT resurrect it or FTS-index it.
+        let mut remote_with_evicted_id = make_text_record(peer, "zombie-secret-text", base_ms + 10, 2);
+        remote_with_evicted_id.id = file_rec.id;
+        let remote_replica = ReplicaState {
+            scope: SharingScope::Circle,
+            base: remote_with_evicted_id,
+            mutations: Vec::new(),
+        };
+        let (event, _) = storage.accept_replica(&remote_replica, Some(peer)).unwrap();
+        assert!(
+            event.is_none(),
+            "evicted local_only_deleted item must not emit resurrection event"
+        );
+        let fts_hits = storage
+            .search_items(&SearchFilter {
+                query: Some("zombie".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(fts_hits.is_empty(), "evicted item must not be indexed in FTS5");
+    }
+
+    #[test]
+    fn corrupt_durable_task_row_is_quarantined_and_edit_text_reclassifies_type() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("tasks.db"), &[0x77u8; 32]).unwrap();
+        let dev = DeviceId::from_ed25519_pub(&[3u8; 32]);
+
+        // Inject a corrupt CBOR row ahead of a valid durable task.
+        {
+            let conn = storage.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO durable_tasks (status, payload_cbor, attempts, next_run_at_ms, created_at_ms, updated_at_ms)
+                 VALUES ('PENDING', X'FFFF00', 0, 100, 100, 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let valid_id = storage.enqueue_task(&TaskKind::BlobGc, 200).unwrap();
+        let claimed = storage.claim_due_tasks(500, 10).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, valid_id);
+        assert!(matches!(claimed[0].kind, TaskKind::BlobGc));
+
+        // EditText reclassifies plain text -> Url -> Color cleanly.
+        let rec = make_text_record(dev, "just a note", 1000, 1);
+        storage
+            .insert_scoped_paste(&rec, &[], true, SharingScope::Circle)
+            .unwrap();
+        storage
+            .apply_mutation(
+                &PasteMutation::EditText {
+                    item_id: rec.id,
+                    new_text: "https://unisync.app/docs".into(),
+                    new_html: None,
+                    hlc: HlcTimestamp::new(1010, 2, dev),
+                },
+                false,
+            )
+            .unwrap();
+        let edited_url = storage.get_item(rec.id).unwrap().unwrap();
+        assert_eq!(edited_url.primary_type, PasteType::Url);
+
+        storage
+            .apply_mutation(
+                &PasteMutation::EditText {
+                    item_id: rec.id,
+                    new_text: "#3366ff".into(),
+                    new_html: None,
+                    hlc: HlcTimestamp::new(1020, 3, dev),
+                },
+                false,
+            )
+            .unwrap();
+        let edited_color = storage.get_item(rec.id).unwrap().unwrap();
+        assert_eq!(edited_color.primary_type, PasteType::Color);
+        assert!(edited_color.color_info.is_some());
     }
 }

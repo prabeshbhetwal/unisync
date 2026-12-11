@@ -1,12 +1,22 @@
 package org.unisync.android.nativebridge
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import org.unisync.android.BuildConfig
+import org.unisync.android.security.AndroidKeystoreVault
+import java.util.concurrent.atomic.AtomicLong
 
 data class PasteItem(
     val id: String,
@@ -26,7 +36,10 @@ data class PasteItem(
     val mimeType: String? = null,
     val clipboardHtml: String? = null,
     val createdMs: Long = updatedMs,
-    val keptOffline: Boolean = false
+    val keptOffline: Boolean = false,
+    val thumbnailB64: String? = null,
+    val ocrText: String? = null,
+    val urlTitle: String? = null
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
 }
@@ -69,7 +82,8 @@ data class EngineStatus(
     val irohNodeId: String?,
     val peers: List<PeerInfo>,
     val nearby: List<NearbyDevice> = emptyList(),
-    val nearbyPairing: NearbyPairingPrompt? = null
+    val nearbyPairing: NearbyPairingPrompt? = null,
+    val relayConfigured: Boolean = false
 )
 
 data class FileTransfer(
@@ -98,6 +112,12 @@ data class UpdateCheckInfo(
     val downloadUrl: String?
 )
 
+data class ItemText(
+    val text: String?,
+    val html: String?,
+    val rtfB64: String?
+)
+
 interface NativeCallback {
     fun onRemotePasteReceived(itemJson: String)
     fun onStateChanged()
@@ -107,11 +127,25 @@ interface NativeCallback {
  * Singleton JNI bridge wrapping the Rust `unisync-ffi` (`libunisync_ffi.so`) engine.
  */
 object UniSyncBridge {
+    private const val STATUS_DEBOUNCE_MS = 160L
+    private const val STATUS_COALESCE_MS = 250L
+
     @Volatile
     private var libraryLoaded = false
 
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val statusRefreshLock = Any()
+    private var pendingStatusRefresh: Job? = null
+    private val lastStatusFetchMs = AtomicLong(0L)
+
     private val _stateVersion = MutableStateFlow(0L)
     val stateVersion: StateFlow<Long> = _stateVersion
+
+    private val _status = MutableStateFlow<EngineStatus?>(null)
+    val status: StateFlow<EngineStatus?> = _status.asStateFlow()
+
+    private val _relayConfigured = MutableStateFlow(false)
+    val relayConfigured: StateFlow<Boolean> = _relayConfigured.asStateFlow()
 
     private val _remotePastes = MutableSharedFlow<PasteItem>(extraBufferCapacity = 64)
     val remotePastes: SharedFlow<PasteItem> = _remotePastes
@@ -127,6 +161,35 @@ object UniSyncBridge {
         }
     }
 
+    private fun bumpStateVersion() {
+        _stateVersion.update { it + 1 }
+        scheduleStatusRefresh(debounceMs = STATUS_DEBOUNCE_MS)
+    }
+
+    private fun scheduleStatusRefresh(debounceMs: Long) {
+        if (!libraryLoaded) return
+        synchronized(statusRefreshLock) {
+            pendingStatusRefresh?.cancel()
+            pendingStatusRefresh = bridgeScope.launch {
+                if (debounceMs > 0L) delay(debounceMs)
+                runCatching { fetchStatusNow() }
+            }
+        }
+    }
+
+    /**
+     * Triggers a single debounced status refresh across all observers (`UniSyncApp`,
+     * `UniSyncForegroundService`, `UniSyncImeService`), coalescing rapid calls to avoid
+     * redundant JNI `nativeGetStatus()` storms.
+     */
+    fun refreshStatus(force: Boolean = false) {
+        if (!libraryLoaded) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastStatusFetchMs.get() < STATUS_COALESCE_MS) return
+        scheduleStatusRefresh(debounceMs = if (force) 0L else 60L)
+    }
+
+    private external fun nativeRegisterKeystoreVault(dataDir: String, vault: Any?): String
     private external fun nativeStart(
         dataDir: String,
         deviceName: String,
@@ -142,6 +205,7 @@ object UniSyncBridge {
         // The native restore owns and closes the detached descriptor.
         return JSONObject(nativeRestoreMigration(archive.detachFd(), dataDir, passphrase))
     }
+
     private external fun nativeGetStatus(): String
     private external fun nativeRefreshConnectivity(): String
     private external fun nativeSearchItems(query: String, pinnedOnly: Boolean, limit: Int): String
@@ -153,12 +217,15 @@ object UniSyncBridge {
     ): String
 
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
+    private external fun nativeCaptureImageFile(path: String, mimeType: String, sourceApp: String): String
     private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String): String
     private external fun nativeCleanupClipboardImports(): String
     private external fun nativePullBlob(itemId: String, outPath: String): String
+    private external fun nativeItemText(itemId: String): String
     private external fun nativeGetClipboardDownloadPolicy(): String
     private external fun nativeSetClipboardDownloadPolicy(mode: String, limitBytes: Long, applyToCircle: Boolean): String
     private external fun nativeKeepClipboardItemOffline(id: String): String
+    private external fun nativeClipboardDeliveryStatus(itemId: String): String
     private external fun nativeSendFiles(peerId: String, pathsJson: String, note: String): String
     private external fun nativeListTransfers(): String
     private external fun nativeAcceptTransfer(transferId: String, saveDir: String): String
@@ -170,16 +237,32 @@ object UniSyncBridge {
     private external fun nativeStartPairing(qrMode: Boolean): String
     private external fun nativeCancelPinPairing()
     private external fun nativePairWithPin(addr: String, pin: String): String
+    private external fun nativePairWithPinAuto(target: String, pin: String): String
     private external fun nativePairWithQr(uri: String): String
     private external fun nativeRequestNearbyPairing(deviceId: String): String
     private external fun nativeRespondToNearbyPairing(requestId: String, approve: Boolean): String
     private external fun nativeDeleteItem(itemId: String, localOnly: Boolean): String
+    private external fun nativeRestoreItem(itemId: String): String
+    private external fun nativeEditText(itemId: String, newText: String, newHtml: String): String
+    private external fun nativeSetTags(itemId: String, tagsJson: String): String
+    private external fun nativeSetOcrText(itemId: String, ocrText: String): String
+    private external fun nativeSetDeviceName(deviceName: String): String
     private external fun nativeSetPinned(itemId: String, pinned: Boolean): String
     private external fun nativeRevokeDevice(deviceId: String, reason: String): String
     private external fun nativeConfigureRelay(url: String, token: String): String
 
+    fun registerKeystoreVault(dataDir: String): JSONObject {
+        ensureLoaded()
+        return try {
+            JSONObject(nativeRegisterKeystoreVault(dataDir, AndroidKeystoreVault))
+        } catch (e: UnsatisfiedLinkError) {
+            JSONObject().put("ok", false).put("error", e.message ?: "Keystore vault unavailable")
+        }
+    }
+
     fun start(dataDir: String, deviceName: String, port: Int = 14129): JSONObject {
         ensureLoaded()
+        runCatching { registerKeystoreVault(dataDir) }
         val cb = object : NativeCallback {
             override fun onRemotePasteReceived(itemJson: String) {
                 runCatching {
@@ -190,15 +273,24 @@ object UniSyncBridge {
             }
 
             override fun onStateChanged() {
-                _stateVersion.update { it + 1 }
+                bumpStateVersion()
             }
         }
         val result = JSONObject(nativeStart(dataDir, deviceName, port, cb))
-        if (result.optBoolean("ok")) _stateVersion.update { it + 1 }
+        if (result.optBoolean("ok")) {
+            bumpStateVersion()
+            scheduleStatusRefresh(debounceMs = 0L)
+        }
         return result
     }
 
     fun stop() {
+        synchronized(statusRefreshLock) {
+            pendingStatusRefresh?.cancel()
+            pendingStatusRefresh = null
+        }
+        _status.value = null
+        _relayConfigured.value = false
         if (!libraryLoaded) return
         nativeStop()
     }
@@ -206,13 +298,26 @@ object UniSyncBridge {
     fun refreshConnectivity() {
         if (!libraryLoaded) return
         nativeRefreshConnectivity()
+        refreshStatus(force = true)
     }
 
     fun getStatus(): EngineStatus? {
         if (!libraryLoaded) return null
+        return fetchStatusNow()
+    }
+
+    private fun fetchStatusNow(): EngineStatus? {
+        if (!libraryLoaded) return null
+        lastStatusFetchMs.set(System.currentTimeMillis())
         val resp = JSONObject(nativeGetStatus())
         if (!resp.optBoolean("ok", false)) return null
         val d = resp.optJSONObject("data") ?: return null
+        val parsed = parseEngineStatus(d, fallbackRelayActive = _relayConfigured.value)
+        _status.value = parsed
+        return parsed
+    }
+
+    internal fun parseEngineStatus(d: JSONObject, fallbackRelayActive: Boolean = false): EngineStatus {
         val peersArr = d.optJSONArray("peers") ?: JSONArray()
         val peers = (0 until peersArr.length()).map { i ->
             val p = peersArr.getJSONObject(i)
@@ -236,10 +341,15 @@ object UniSyncBridge {
         }
         val nearby = d.optJSONArray("nearby_unpaired") ?: JSONArray()
         val prompt = d.optJSONObject("nearby_pairing")
+        val relayFromEngine = when {
+            d.has("relay_configured") && !d.isNull("relay_configured") -> d.optBoolean("relay_configured", false)
+            d.has("relay_url") && !d.isNull("relay_url") -> d.optString("relay_url").isNotBlank()
+            else -> fallbackRelayActive
+        }
         return EngineStatus(
             deviceId = d.optString("device_id"),
             deviceName = d.optString("device_name"),
-            appVersion = d.optString("app_version", "0.2.0"),
+            appVersion = d.optString("app_version").takeIf { it.isNotBlank() && it != "null" } ?: BuildConfig.VERSION_NAME,
             circleId = d.optString("circle_id"),
             circleEpoch = d.optLong("circle_epoch"),
             quicAddr = d.optString("quic_addr"),
@@ -259,15 +369,24 @@ object UniSyncBridge {
                     it.getString("verification_code"),
                     it.getBoolean("incoming")
                 )
-            }
+            },
+            relayConfigured = relayFromEngine
         )
     }
 
-    fun requestNearbyPairing(deviceId: String): JSONObject =
-        JSONObject(nativeRequestNearbyPairing(deviceId))
+    fun requestNearbyPairing(deviceId: String): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeRequestNearbyPairing(deviceId))
+        bumpStateVersion()
+        return res
+    }
 
-    fun respondToNearbyPairing(requestId: String, approve: Boolean): JSONObject =
-        JSONObject(nativeRespondToNearbyPairing(requestId, approve))
+    fun respondToNearbyPairing(requestId: String, approve: Boolean): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeRespondToNearbyPairing(requestId, approve))
+        bumpStateVersion()
+        return res
+    }
 
     fun searchItems(query: String = "", pinnedOnly: Boolean = false, limit: Int = 60): List<PasteItem> {
         if (!libraryLoaded) return emptyList()
@@ -285,21 +404,28 @@ object UniSyncBridge {
     ): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeCaptureText(text, html ?: "", sourceApp, isSensitive))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
     fun captureImage(bytes: ByteArray, mimeType: String, sourceApp: String = "Android"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeCaptureImage(bytes, mimeType, sourceApp))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
+        return res
+    }
+
+    fun captureImageFile(path: String, mimeType: String, sourceApp: String = "Android"): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeCaptureImageFile(path, mimeType, sourceApp))
+        bumpStateVersion()
         return res
     }
 
     fun captureFiles(paths: List<String>, sourceApp: String = "Android"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeCaptureFiles(JSONArray(paths).toString(), sourceApp))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
@@ -310,8 +436,29 @@ object UniSyncBridge {
     fun pullBlob(itemId: String, outPath: String): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativePullBlob(itemId, outPath))
-        if (res.optBoolean("ok")) _stateVersion.update { it + 1 }
+        if (res.optBoolean("ok")) bumpStateVersion()
         return res
+    }
+
+    /** Hydrates full plain text, HTML, and base64 RTF (including >64 KiB spilled text blobs). */
+    fun itemText(itemId: String): ItemText? {
+        if (!libraryLoaded) return null
+        val resp = JSONObject(nativeItemText(itemId))
+        if (!resp.optBoolean("ok", false)) return null
+        val d = resp.optJSONObject("data") ?: return null
+        return ItemText(
+            text = d.optNonBlankString("text"),
+            html = d.optNonBlankString("html"),
+            rtfB64 = d.optNonBlankString("rtf_b64")
+        )
+    }
+
+    fun clipboardDeliveryStatus(itemId: String): List<String> {
+        if (!libraryLoaded) return emptyList()
+        val resp = JSONObject(nativeClipboardDeliveryStatus(itemId))
+        if (!resp.optBoolean("ok", false)) return emptyList()
+        val arr = resp.optJSONObject("data")?.optJSONArray("acknowledged_device_ids") ?: return emptyList()
+        return (0 until arr.length()).map { arr.getString(it) }
     }
 
     internal fun clipboardDownloadPolicy(): ClipboardDownloadPolicyState {
@@ -325,14 +472,14 @@ object UniSyncBridge {
     ): ClipboardDownloadPolicyState {
         ensureLoaded()
         val data = resultData(nativeSetClipboardDownloadPolicy(policy.mode.wireValue, policy.limitBytes, applyToCircle))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return parseClipboardDownloadPolicyState(data)
     }
 
     internal fun keepClipboardItemOffline(id: String) {
         ensureLoaded()
         check(resultData(nativeKeepClipboardItemOffline(id)).getBoolean("kept_offline"))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
     }
 
     private fun resultData(raw: String): JSONObject {
@@ -346,7 +493,7 @@ object UniSyncBridge {
         ensureLoaded()
         val jsonArr = JSONArray(paths).toString()
         val res = JSONObject(nativeSendFiles(peerId, jsonArr, note ?: ""))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
@@ -380,21 +527,21 @@ object UniSyncBridge {
     fun acceptTransfer(transferId: String, saveDir: String? = null): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeAcceptTransfer(transferId, saveDir ?: ""))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
     fun declineTransfer(transferId: String, reason: String = "Declined"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeDeclineTransfer(transferId, reason))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
     fun cancelTransfer(transferId: String, reason: String = "Cancelled"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeCancelTransfer(transferId, reason))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
@@ -405,27 +552,37 @@ object UniSyncBridge {
 
     // Sparkle 2.0 Appcast Ed25519 Updates
     fun checkForUpdates(feedUrl: String? = null): Result<UpdateCheckInfo> {
-        ensureLoaded()
-        val resp = JSONObject(nativeCheckForUpdates(feedUrl ?: ""))
-        if (!resp.optBoolean("ok", false)) {
-            return Result.failure(RuntimeException(resp.optString("error", "update check failed")))
-        }
-        val d = resp.getJSONObject("data")
-        return Result.success(
-            UpdateCheckInfo(
-                currentVersion = d.optString("current_version"),
-                latestVersion = d.optString("latest_version"),
-                updateAvailable = d.optBoolean("update_available"),
-                signatureVerificationReady = d.optBoolean("signature_verification_ready"),
-                releaseNotes = d.optString("release_notes").takeIf { it.isNotEmpty() && it != "null" },
-                downloadUrl = d.optString("download_url").takeIf { it.isNotEmpty() && it != "null" }
+        return try {
+            ensureLoaded()
+            val resp = JSONObject(nativeCheckForUpdates(feedUrl ?: ""))
+            if (!resp.optBoolean("ok", false)) {
+                return Result.failure(RuntimeException(resp.optString("error", "update check failed")))
+            }
+            val d = resp.getJSONObject("data")
+            Result.success(
+                UpdateCheckInfo(
+                    currentVersion = d.optString("current_version", BuildConfig.VERSION_NAME),
+                    latestVersion = d.optString("latest_version"),
+                    updateAvailable = d.optBoolean("update_available"),
+                    signatureVerificationReady = d.optBoolean("signature_verification_ready"),
+                    releaseNotes = d.optString("release_notes").takeIf { it.isNotEmpty() && it != "null" },
+                    downloadUrl = d.optString("download_url").takeIf { it.isNotEmpty() && it != "null" }
+                )
             )
-        )
+        } catch (e: UnsatisfiedLinkError) {
+            Result.failure(RuntimeException("Update check is unavailable in this build", e))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     fun downloadVerifiedUpdate(destDir: String, feedUrl: String? = null): JSONObject {
-        ensureLoaded()
-        return JSONObject(nativeDownloadVerifiedUpdate(feedUrl ?: "", destDir))
+        return try {
+            ensureLoaded()
+            JSONObject(nativeDownloadVerifiedUpdate(feedUrl ?: "", destDir))
+        } catch (_: UnsatisfiedLinkError) {
+            JSONObject().put("ok", false).put("error", "Update download is unavailable in this build")
+        }
     }
 
     fun startPairing(qrMode: Boolean): JSONObject {
@@ -434,54 +591,114 @@ object UniSyncBridge {
     }
 
     fun cancelPinPairing() {
-        ensureLoaded()
-        nativeCancelPinPairing()
+        try {
+            ensureLoaded()
+            nativeCancelPinPairing()
+        } catch (_: UnsatisfiedLinkError) {
+            // Gracefully ignore if an older native library build lacks the cancel symbol.
+        }
     }
 
     fun pairWithPin(addr: String, pin: String): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativePairWithPin(addr, pin))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
+        return res
+    }
+
+    fun pairWithPinAuto(target: String, pin: String): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativePairWithPinAuto(target, pin))
+        bumpStateVersion()
         return res
     }
 
     fun pairWithQr(uri: String): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativePairWithQr(uri))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
     fun deleteItem(itemId: String, localOnly: Boolean = false): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeDeleteItem(itemId, localOnly))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
+        return res
+    }
+
+    fun restoreItem(itemId: String): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeRestoreItem(itemId))
+        bumpStateVersion()
+        return res
+    }
+
+    fun editText(itemId: String, newText: String, newHtml: String? = null): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeEditText(itemId, newText, newHtml ?: ""))
+        bumpStateVersion()
+        return res
+    }
+
+    fun setTags(itemId: String, tags: List<String>): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeSetTags(itemId, JSONArray(tags).toString()))
+        bumpStateVersion()
+        return res
+    }
+
+    fun setOcrText(itemId: String, ocrText: String): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeSetOcrText(itemId, ocrText))
+        bumpStateVersion()
+        return res
+    }
+
+    fun setDeviceName(deviceName: String): JSONObject {
+        ensureLoaded()
+        val clean = deviceName.trim()
+        val res = JSONObject(nativeSetDeviceName(clean))
+        if (res.optBoolean("ok", false)) {
+            _status.update { current -> current?.copy(deviceName = clean) }
+            bumpStateVersion()
+        }
         return res
     }
 
     fun setPinned(itemId: String, pinned: Boolean): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeSetPinned(itemId, pinned))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
     fun revokeDevice(deviceId: String, reason: String = "revoked from Android"): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeRevokeDevice(deviceId, reason))
-        _stateVersion.update { it + 1 }
+        bumpStateVersion()
         return res
     }
 
     fun configureRelay(url: String?, token: String?): JSONObject {
         ensureLoaded()
-        return JSONObject(nativeConfigureRelay(url ?: "", token ?: ""))
+        val trimmedUrl = url?.trim().orEmpty()
+        val res = JSONObject(nativeConfigureRelay(trimmedUrl, token?.trim().orEmpty()))
+        if (res.optBoolean("ok", false)) {
+            _relayConfigured.value = trimmedUrl.isNotEmpty()
+            _status.update { current -> current?.copy(relayConfigured = trimmedUrl.isNotEmpty()) }
+            bumpStateVersion()
+        }
+        return res
     }
 
     private fun JSONObject.takeLong(key: String): Long? =
         if (has(key) && !isNull(key)) optLong(key) else null
 
-    private fun parsePasteItem(o: JSONObject): PasteItem {
+    private fun JSONObject.optNonBlankString(key: String): String? =
+        if (has(key) && !isNull(key)) optString(key).takeIf { it.isNotEmpty() && it != "null" } else null
+
+    internal fun parsePasteItem(o: JSONObject): PasteItem {
         val tagsArr = o.optJSONArray("tags") ?: JSONArray()
         val tags = (0 until tagsArr.length()).map { tagsArr.getString(it) }
         return PasteItem(
@@ -491,18 +708,21 @@ object UniSyncBridge {
             updatedMs = o.optLong("updated_ms"),
             primaryType = o.optString("primary_type"),
             previewText = o.optString("preview_text"),
-            sourceAppName = o.optString("source_app_name").takeIf { it.isNotEmpty() && it != "null" },
+            sourceAppName = o.optNonBlankString("source_app_name"),
             isCodeSnippet = o.optBoolean("is_code_snippet"),
-            codeLanguage = o.optString("code_language").takeIf { it.isNotEmpty() && it != "null" },
+            codeLanguage = o.optNonBlankString("code_language"),
             isPinned = o.optBoolean("is_pinned"),
             tags = tags,
             totalSizeBytes = o.optLong("total_size_bytes"),
-            fileName = o.optString("file_name").takeIf { it.isNotEmpty() && it != "null" },
+            fileName = o.optNonBlankString("file_name"),
             blobCached = o.optBoolean("blob_cached", true),
-            mimeType = o.optString("mime_type").takeIf { it.isNotEmpty() && it != "null" },
-            clipboardHtml = o.optString("clipboard_html").takeIf { it.isNotEmpty() && it != "null" },
+            mimeType = o.optNonBlankString("mime_type"),
+            clipboardHtml = o.optNonBlankString("clipboard_html"),
             createdMs = o.optLong("created_ms", o.optLong("updated_ms")),
-            keptOffline = o.optBoolean("kept_offline")
+            keptOffline = o.optBoolean("kept_offline"),
+            thumbnailB64 = o.optNonBlankString("thumbnail_b64"),
+            ocrText = o.optNonBlankString("ocr_text"),
+            urlTitle = o.optNonBlankString("url_title")
         )
     }
 }

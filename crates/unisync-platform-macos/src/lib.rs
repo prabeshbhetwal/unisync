@@ -6,8 +6,8 @@
 //!    remote sync writes tagged with `com.unisync.origin`).
 //! 2. Lazy remote file provisioning via `NSPasteboardItemDataProvider` (zero bytes pulled
 //!    until `Cmd+V`, then verified BLAKE3 staging in `~/Library/Caches/UniSync/staging/`).
-//! 3. Non-activating floating window setup (`.nonactivatingPanel` + `_setPreventsActivation:`),
-//!    cursor screen positioning, Accessibility trust check, and `CGEventFlags`-only `Cmd+V`.
+//! 3. Non-activating floating window setup (`.nonactivatingPanel` + `NSPanel`),
+//!    cursor screen positioning, Accessibility trust check, layout-aware `CGEventFlags`-only `Cmd+V`.
 //! 4. Apple Keychain vault (`KeychainSecretVault`) implementing `unisync_core::SecretVault`.
 //! 5. Native Apple Vision OCR (`VNRecognizeTextRequest`).
 //! 6. `LaunchAgent` login autostart (`~/Library/LaunchAgents/com.unisync.desktop.plist`).
@@ -74,8 +74,9 @@ pub use autostart::{
 pub use clipboard::{
     clean_staging_item, current_change_count, default_staging_root, fulfill_lazy_file_token,
     probe_pasteboard, read_pasteboard_snapshot, register_lazy_remote_files,
-    write_image_with_origin, write_record_to_pasteboard, write_record_to_pasteboard_with_staging,
-    write_text_with_origin, CapturedImage, LazyFileRegistration, MacosClipboardService,
+    write_image_with_origin, write_record_plain_text_to_pasteboard, write_record_to_pasteboard,
+    write_record_to_pasteboard_with_staging, write_text_with_origin,
+    write_text_with_origin_and_url, CapturedImage, LazyFileRegistration, MacosClipboardService,
     PasteboardBackupGuard, PasteboardProbeResult, PasteboardSnapshot,
 };
 #[cfg(target_os = "macos")]
@@ -88,6 +89,7 @@ pub use updater::{
 };
 #[cfg(target_os = "macos")]
 pub use window::{
-    get_cursor_screen_pos, is_accessibility_trusted, make_window_non_activating,
+    deactivate_and_restore_previous_app, get_cursor_screen_pos, is_accessibility_trusted,
+    make_window_non_activating, remember_frontmost_app, resolve_paste_keycode,
     simulate_paste_cmd_v,
 };

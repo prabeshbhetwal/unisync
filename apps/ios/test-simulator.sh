@@ -29,8 +29,13 @@ if [[ -z "$simulator_id" ]]; then
     exit 1
 fi
 simulator="platform=iOS Simulator,id=$simulator_id"
-xcodebuild -project "$project" -scheme UniSync -destination "$simulator" \
-    -derivedDataPath "$derived_data" -quiet build-for-testing
+build_log="$fixture_dir/xcodebuild-build.log"
+if ! xcodebuild -project "$project" -scheme UniSync -destination "$simulator" \
+    -derivedDataPath "$derived_data" build-for-testing > "$build_log" 2>&1; then
+    printf 'xcodebuild build-for-testing failed:\n' >&2
+    tail -n 120 "$build_log" >&2
+    exit 1
+fi
 
 "$cli" --data-dir "$data_dir" daemon --name "UniSync iOS Test Peer" --port 0 \
     --no-mdns --no-iroh > "$fixture_dir/daemon.log" 2>&1 &
@@ -88,8 +93,24 @@ PY
 ) &
 sender_pid=$!
 
+test_log="$fixture_dir/xcodebuild-test.log"
+set +e
 xcodebuild test-without-building -xctestrun "$test_run" -destination "$simulator" \
-    -parallel-testing-enabled NO -resultBundlePath "$results" -quiet
+    -parallel-testing-enabled NO -resultBundlePath "$results" > "$test_log" 2>&1
+test_status=$?
+set -e
+if [[ "$test_status" -ne 0 ]]; then
+    printf 'xcodebuild UI tests failed (exit %d).\n' "$test_status" >&2
+    if [[ -d "$results" ]]; then
+        printf '%s\n' '--- xcresulttool test summary ---' >&2
+        xcrun xcresulttool get test-results summary --path "$results" >&2 || true
+        printf '%s\n' '--- xcresulttool test failures ---' >&2
+        xcrun xcresulttool get test-results tests --path "$results" >&2 || true
+    fi
+    printf '%s\n' '--- xcodebuild tail ---' >&2
+    tail -n 120 "$test_log" >&2
+    exit "$test_status"
+fi
 
 if ! container=$(xcrun simctl get_app_container "$simulator_id" org.unisync.ios data 2>/dev/null); then
     # Xcode can shut down a simulator it booted before the test command returns.

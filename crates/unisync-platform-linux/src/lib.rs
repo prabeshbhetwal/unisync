@@ -11,7 +11,8 @@ pub mod media;
 pub mod state;
 
 pub use state::{
-    evaluate_remote_clipboard_policy, is_attachment_record, record_attachment_bytes,
+    escape_xdg_desktop_exec, evaluate_remote_clipboard_policy, is_attachment_record,
+    record_attachment_bytes, resolve_xdg_autostart_dir, wayland_exclusion_blocks_capture,
     LinuxRemoteRevisionGuard, RemotePastePolicyDecision,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
@@ -72,9 +73,21 @@ mod platform {
     use super::wayland_backend;
     use super::x11_backend;
     use super::{DisplayBackend, LinuxPlatformError};
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read_unpoisoned<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+        rw.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+        rw.write().unwrap_or_else(|e| e.into_inner())
+    }
     use tokio::sync::watch;
     use tokio::task::JoinHandle;
     use tracing::{debug, info, warn};
@@ -151,11 +164,22 @@ mod platform {
     fn read_live_clipboard_fingerprint(
         privacy_policy: &RwLock<PrivacyPolicyConfig>,
     ) -> Option<[u8; 32]> {
-        let policy = privacy_policy.read().expect("linux privacy lock").clone();
+        let policy = read_unpoisoned(privacy_policy).clone();
         read_clipboard_snapshot(&policy)
             .ok()
             .flatten()
             .and_then(|snap| snap.fingerprint())
+    }
+
+    /// Returns `true` when running on Wayland with per-app exclusions configured (where Wayland
+    /// data-control cannot identify the source app, pausing Wayland clipboard capture).
+    pub fn is_wayland_exclusion_limited(policy: &PrivacyPolicyConfig) -> bool {
+        super::state::wayland_exclusion_blocks_capture(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+            &policy.excluded_app_ids,
+            &policy.excluded_app_substrings,
+        )
     }
 
     /// Complete multi-format Linux clipboard snapshot returned by X11/Wayland capture.
@@ -278,13 +302,24 @@ mod platform {
                 wayland_backend::write_wayland_mime("text/uri-list", uri_list.as_bytes())
             }
             PreparedLinuxWrite::Image(img) => {
-                wayland_backend::write_wayland_mime(img.primary_mime, &img.primary_bytes)
+                // `wl-copy` only advertises one MIME type at a time; prefer PNG for non-PNG/JPEG
+                // sources (e.g. macOS TIFF / Windows BMP) so Wayland browsers & apps paste cleanly.
+                match img.source_format {
+                    LinuxImageFormat::Png | LinuxImageFormat::Jpeg => {
+                        wayland_backend::write_wayland_mime(img.primary_mime, &img.primary_bytes)
+                    }
+                    LinuxImageFormat::Bmp | LinuxImageFormat::Tiff => {
+                        wayland_backend::write_wayland_mime("image/png", &img.png_bytes)
+                    }
+                }
             }
             PreparedLinuxWrite::Text(txt) => {
-                if let Some(html) = &txt.html {
-                    wayland_backend::write_wayland_mime("text/html", html.as_bytes())
-                } else if let Some(plain) = &txt.plain {
+                // `wl-copy` only advertises one MIME type at a time: always prefer UTF-8 plain text
+                // when available so Wayland terminals, editors, and URL bars can paste cleanly!
+                if let Some(plain) = &txt.plain {
                     wayland_backend::write_wayland_mime("text/plain;charset=utf-8", plain.as_bytes())
+                } else if let Some(html) = &txt.html {
+                    wayland_backend::write_wayland_mime("text/html", html.as_bytes())
                 } else if let Some(rtf) = &txt.rtf {
                     wayland_backend::write_wayland_mime("text/rtf", rtf)
                 } else {
@@ -415,7 +450,7 @@ mod platform {
 
     async fn prepare_record_write(
         engine: &Arc<UniSyncEngine>,
-        staging_root: &PathBuf,
+        staging_root: &Path,
         record: &PasteRecord,
         plain_text_only: bool,
         is_passive_remote: bool,
@@ -491,8 +526,46 @@ mod platform {
             return Ok(Some(PreparedLinuxWrite::Image(prepared)));
         }
 
-        let text_write = prepare_linux_text_write(record, plain_text_only)
-            .map_err(LinuxPlatformError::InvalidPayload)?;
+        let needs_hydration = record.representations.iter().any(|rep| {
+            matches!(
+                rep.rep_type,
+                PasteType::Text
+                    | PasteType::Url
+                    | PasteType::Color
+                    | PasteType::Html
+                    | PasteType::Rtf
+            ) && rep.blob_ref.is_some()
+                && !(plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf))
+        });
+        let text_write = if needs_hydration {
+            let mut hydrated = record.clone();
+            for rep in &mut hydrated.representations {
+                if matches!(
+                    rep.rep_type,
+                    PasteType::Text
+                        | PasteType::Url
+                        | PasteType::Color
+                        | PasteType::Html
+                        | PasteType::Rtf
+                ) && rep.blob_ref.is_some()
+                {
+                    if plain_text_only
+                        && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf)
+                    {
+                        continue;
+                    }
+                    let bytes = engine
+                        .load_representation_bytes(record.id, rep, Some(record.origin_device_id))
+                        .await?;
+                    rep.inline_data = Some(bytes);
+                }
+            }
+            prepare_linux_text_write(&hydrated, plain_text_only)
+                .map_err(LinuxPlatformError::InvalidPayload)?
+        } else {
+            prepare_linux_text_write(record, plain_text_only)
+                .map_err(LinuxPlatformError::InvalidPayload)?
+        };
         Ok(Some(PreparedLinuxWrite::Text(text_write)))
     }
 
@@ -559,10 +632,7 @@ mod platform {
 
         match res {
             Ok(Some(captured)) => {
-                revision_guard
-                    .lock()
-                    .expect("linux revision guard lock")
-                    .note_local_capture(captured.updated_hlc);
+                lock_unpoisoned(revision_guard).note_local_capture(captured.updated_hlc);
             }
             Ok(None) => {}
             Err(e) => {
@@ -571,7 +641,7 @@ mod platform {
         }
     }
 
-    const X11_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(40);
+    const EVENT_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
     async fn run_monitor_loop(
         engine: Arc<UniSyncEngine>,
@@ -582,7 +652,9 @@ mod platform {
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let mut monitor_state = LinuxMonitorState::new();
-        let mut x11_watcher = None;
+        let mut x11_watcher: Option<x11_backend::X11ChangeWatcher> = None;
+        let mut wayland_watcher: Option<wayland_backend::WaylandChangeWatcher> = None;
+        let mut wayland_watch_unsupported = false;
         let mut baseline_needed = previous_session.is_none();
         // Dispatch captured snapshots via a FIFO worker so slow network broadcasts to offline
         // circle peers (e.g. ~2s QUIC dial timeouts) never stall clipboard event monitoring.
@@ -609,6 +681,7 @@ mod platform {
 
             let Some(session) = automatic_sync.session() else {
                 x11_watcher = None;
+                wayland_watcher = None;
                 previous_session = None;
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -622,8 +695,9 @@ mod platform {
                 previous_session = Some(session.clone());
                 baseline_needed = true;
                 x11_watcher = None;
+                wayland_watcher = None;
             }
-            let policy = privacy_policy.read().expect("linux privacy lock").clone();
+            let policy = read_unpoisoned(&privacy_policy).clone();
             if !policy.capture_enabled {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -631,28 +705,59 @@ mod platform {
                 }
             }
 
-            // On X11 with XFixes, wait for an actual selection ownership event before reading
-            // targets/payloads — eliminates 4 Hz ConvertSelection polling on unchanged clipboards.
-            if detect_display_backend() == DisplayBackend::X11 {
-                if x11_watcher.is_none() && monitor_state.is_available() {
-                    x11_watcher = x11_backend::X11ChangeWatcher::try_connect();
-                }
-                if let Some(watcher) = x11_watcher.as_mut() {
-                    match watcher.poll_changed() {
-                        Ok(false) if !baseline_needed => {
-                            tokio::select! {
-                                _ = shutdown_rx.changed() => break,
-                                _ = session.while_active(tokio::time::sleep(X11_EVENT_POLL_INTERVAL)) => continue,
+            // Use event-driven change watchers on BOTH X11 (XFixes) and Wayland (`wl-paste --watch`)
+            // so idle clipboards never spawn 4 Hz multi-format reads or re-decode images continuously.
+            match detect_display_backend() {
+                DisplayBackend::X11 => {
+                    wayland_watcher = None;
+                    if x11_watcher.is_none() && monitor_state.is_available() {
+                        x11_watcher = x11_backend::X11ChangeWatcher::try_connect();
+                    }
+                    if let Some(watcher) = x11_watcher.as_mut() {
+                        match watcher.poll_changed() {
+                            Ok(false) if !baseline_needed => {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = session.while_active(tokio::time::sleep(EVENT_WATCH_POLL_INTERVAL)) => continue,
+                                }
                             }
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            x11_watcher = None;
+                            Ok(_) => {}
+                            Err(_) => {
+                                x11_watcher = None;
+                            }
                         }
                     }
                 }
-            } else {
-                x11_watcher = None;
+                DisplayBackend::Wayland => {
+                    x11_watcher = None;
+                    if is_wayland_exclusion_limited(&policy) {
+                        wayland_watcher = None;
+                    } else if !wayland_watch_unsupported
+                        && wayland_watcher.is_none()
+                        && monitor_state.is_available()
+                    {
+                        wayland_watcher = wayland_backend::WaylandChangeWatcher::try_start();
+                        if wayland_watcher.is_none() {
+                            wayland_watch_unsupported = true;
+                        }
+                    }
+                    if let Some(watcher) = wayland_watcher.as_mut() {
+                        match watcher.poll_changed() {
+                            Ok(false) if !baseline_needed => {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = session.while_active(tokio::time::sleep(EVENT_WATCH_POLL_INTERVAL)) => continue,
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(()) => {
+                                // `wl-paste --watch` exited (e.g. compositor lacks data-control -> XWayland fallback).
+                                wayland_watcher = None;
+                                wayland_watch_unsupported = true;
+                            }
+                        }
+                    }
+                }
             }
 
             let Some(poll_res) = session
@@ -661,10 +766,18 @@ mod platform {
             else {
                 continue;
             };
-            let (poll_input, err_reason): (
-                Result<Option<(LinuxClipboardSnapshot, [u8; 32])>, String>,
-                Option<String>,
-            ) = match poll_res {
+            let saw_torn_read = matches!(poll_res, Err(LinuxPlatformError::TornRead));
+            if saw_torn_read {
+                // Re-arm event watcher so a copy from a slow X11/Wayland app is retried instead of dropped!
+                if let Some(w) = x11_watcher.as_mut() {
+                    w.mark_pending();
+                }
+                if let Some(w) = wayland_watcher.as_mut() {
+                    w.mark_pending();
+                }
+            }
+            type PollSnapshotResult = Result<Option<(LinuxClipboardSnapshot, [u8; 32])>, String>;
+            let (poll_input, err_reason): (PollSnapshotResult, Option<String>) = match poll_res {
                 Ok(Some(snap)) => match snap.fingerprint() {
                     Some(hash) => (Ok(Some((snap, hash))), None),
                     None => (Ok(None), None),
@@ -679,9 +792,7 @@ mod platform {
             };
 
             let decision = {
-                let mut tracker = global_self_write_tracker()
-                    .lock()
-                    .expect("linux self-write tracker lock");
+                let mut tracker = lock_unpoisoned(global_self_write_tracker());
                 let input_ref: Result<Option<(LinuxClipboardSnapshot, [u8; 32])>, &str> =
                     match poll_input {
                         Ok(opt) => Ok(opt),
@@ -700,7 +811,7 @@ mod platform {
                         info!("linux clipboard monitor recovered");
                     }
                     if let Some(hash) = payload.fingerprint() {
-                        let mut guard = revision_guard.lock().expect("linux revision guard lock");
+                        let mut guard = lock_unpoisoned(&revision_guard);
                         let previous_generation = guard.local_generation();
                         guard.note_local_snapshot_observed(hash);
                         if baseline_needed && previous_generation != guard.local_generation() {
@@ -756,8 +867,10 @@ mod platform {
                 }
             };
 
-            let sleep_for = if x11_watcher.is_some() && monitor_state.is_available() {
-                X11_EVENT_POLL_INTERVAL
+            let sleep_for = if (x11_watcher.is_some() || wayland_watcher.is_some())
+                && monitor_state.is_available()
+            {
+                EVENT_WATCH_POLL_INTERVAL
             } else {
                 next_delay
             };
@@ -786,9 +899,7 @@ mod platform {
                     let Some((event, session)) = ev else { break };
                     match event {
                         EngineEvent::LocalPasteCaptured(local_rec) => {
-                            revision_guard
-                                .lock()
-                                .expect("linux revision guard lock")
+                            lock_unpoisoned(&revision_guard)
                                 .note_local_capture(local_rec.updated_hlc);
                         }
                         EngineEvent::RemotePasteReceived(record) => {
@@ -797,9 +908,7 @@ mod platform {
                             let Some(live_hash_before) = session
                                 .while_active(probe_live_clipboard_fingerprint(&privacy_policy, session.clone()))
                                 .await else { continue };
-                            let baseline_gen = match revision_guard
-                                .lock()
-                                .expect("linux revision guard lock")
+                            let baseline_gen = match lock_unpoisoned(&revision_guard)
                                 .can_accept_remote_paste(live_hash_before, record.created_hlc)
                             {
                                 Ok(baseline) => baseline,
@@ -852,19 +961,16 @@ mod platform {
                                                 debug!(item_id = %commit_record.id, "aborted Linux remote paste after policy changed");
                                                 return Ok(());
                                             }
-                                            if let Err(reason) = revision_guard
-                                                .lock()
-                                                .expect("linux revision guard lock")
+                                            if let Err(reason) = lock_unpoisoned(&revision_guard)
                                                 .can_commit_remote_paste(baseline_gen, live_hash_commit, commit_record.created_hlc)
                                             {
                                                 debug!(item_id = %commit_record.id, reason, "aborted Linux remote paste due to newer local clipboard revision");
                                                 return Ok(());
                                             }
-                                            commit_engine.note_clipboard_materialized(&commit_record, false);
                                             apply_prepared_write_blocking(&prepared, &origin)?;
-                                            revision_guard
-                                                .lock()
-                                                .expect("linux revision guard lock")
+                                            // Record materialization only AFTER the OS clipboard write succeeded.
+                                            commit_engine.note_clipboard_materialized(&commit_record, false);
+                                            lock_unpoisoned(&revision_guard)
                                                 .note_self_write(written_hashes, Some(commit_record.created_hlc));
                                             Ok::<_, LinuxPlatformError>(())
                                         }).unwrap_or(Ok(()))
@@ -974,17 +1080,14 @@ mod platform {
 
         pub fn set_automatic_sync(&self, enabled: bool) {
             self.automatic_sync.set_enabled(enabled, || {
-                let mut guard = self
-                    .revision_guard
-                    .lock()
-                    .expect("linux revision guard lock");
+                let mut guard = lock_unpoisoned(&self.revision_guard);
                 seed_latest_local_hlc(&self.engine, &mut guard);
             });
         }
 
         /// Updates the monitor's live privacy policy (pause/resume & ignored apps).
         pub fn set_privacy_policy(&self, policy: PrivacyPolicyConfig) {
-            *self.privacy_policy.write().expect("linux privacy lock") = policy;
+            *write_unpoisoned(&self.privacy_policy) = policy;
         }
 
         /// Fetches/stages and validates any payload BEFORE touching the OS clipboard, then
@@ -1008,8 +1111,6 @@ mod platform {
             })?;
 
             let written_hashes = fingerprints_for_prepared(&prepared);
-            self.engine
-                .note_clipboard_materialized(&record, plain_text_only);
             let origin = record.id.to_string();
             let res = tokio::task::spawn_blocking(move || {
                 apply_prepared_write_blocking(&prepared, &origin)
@@ -1019,10 +1120,10 @@ mod platform {
                 LinuxPlatformError::ActionFailed(format!("clipboard write task failed: {e}"))
             })?;
             if res.is_ok() {
-                self.revision_guard
-                    .lock()
-                    .expect("linux revision guard lock")
-                    .note_self_write(written_hashes, None);
+                // Record materialization only AFTER the OS clipboard write succeeded.
+                self.engine
+                    .note_clipboard_materialized(&record, plain_text_only);
+                lock_unpoisoned(&self.revision_guard).note_self_write(written_hashes, None);
             }
             res
         }
@@ -1059,8 +1160,8 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 pub use platform::{
-    detect_display_backend, open_path_in_os, open_url_in_os, read_clipboard_snapshot,
-    read_clipboard_text, recognize_text_from_image_bytes, set_autostart, simulate_paste_ctrl_v,
-    spawn_linux_clipboard_monitor, write_clipboard_files, write_clipboard_image,
-    write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
+    detect_display_backend, is_wayland_exclusion_limited, open_path_in_os, open_url_in_os,
+    read_clipboard_snapshot, read_clipboard_text, recognize_text_from_image_bytes, set_autostart,
+    simulate_paste_ctrl_v, spawn_linux_clipboard_monitor, write_clipboard_files,
+    write_clipboard_image, write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
 };

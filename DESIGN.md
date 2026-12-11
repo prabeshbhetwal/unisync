@@ -95,7 +95,7 @@ Dark surfaces carry a faint cool-blue undertone (never neutral gray); light surf
 |---|---|---|---|
 | `text.primary` | `#ECEFF5` | `#17191E` | Content, titles |
 | `text.secondary` | `#A8B0BF` | `#4B505B` | Meta, descriptions, inactive nav |
-| `text.tertiary` | `#8C95A6` | `#666B77` | Timestamps, placeholders, captions (still ≥ 4.5 : 1) |
+| `text.tertiary` | `#9099AA` | `#5D626E` | Timestamps, placeholders, captions (still ≥ 4.5 : 1) |
 | `text.disabled` | `#4E5666` | `#A9ACB3` | Disabled only (exempt from contrast) |
 | `text.inverse` | `#0B0D12` | `#FFFFFF` | Text on inverted chips (e.g. kbd on solid) |
 | `border.subtle` | `#1E232D` | `#ECE8E0` | Card hairlines, dividers |
@@ -138,7 +138,7 @@ Tooltip / accessibility label always expands: *"End-to-end encrypted. 2 of 3 dev
 | `MeshVpn` | `Tailscale` / `WireGuard` / `ZeroTier` | `#6BC0FA` | `#0A66A8` |
 | `P2pIroh` | `P2P` | `#B49CFF` | `#6A3FD0` |
 | `OfflineRelay` | `Relay` | `#F7C25A` | `#9A5300` |
-| `null` | `Offline` | `#8C95A6` | `#666B77` |
+| `null` | `Offline` | `#9099AA` | `#5D626E` |
 
 **Content-type glyph tints** (`color.<mode>.contentType.*`, icons only, ≥ 3 : 1): text `#A8B0BF`/`#4B505B`, code `#5CD3E8`/`#0A6F80`, url `#6BC0FA`/`#0A66A8`, html & rtf `#A9ACFF`/`#4743C9`, image `#F28DCB`/`#B12F82`, file `#F2B33D`/`#9A5300`, color `#F79AB0`/`#B4335A`.
 
@@ -601,7 +601,7 @@ Generate from `tokens.json` at build time (no runtime fetch). Naming: `--us-<gro
 :root[data-theme="dark"] {
   --us-surface-canvas: #0B0D12; --us-surface-base: #10131A; --us-surface-raised: #161A23;
   --us-surface-overlay: #1D222D; --us-surface-floating: #252B38; --us-surface-sunken: #08090D;
-  --us-text-primary: #ECEFF5; --us-text-secondary: #A8B0BF; --us-text-tertiary: #8C95A6;
+  --us-text-primary: #ECEFF5; --us-text-secondary: #A8B0BF; --us-text-tertiary: #9099AA;
   --us-border-subtle: #1E232D; --us-border-default: #2A303D; --us-border-strong: #3A4252;
 }
 :root[data-theme="dark"][data-accent="indigo"] {

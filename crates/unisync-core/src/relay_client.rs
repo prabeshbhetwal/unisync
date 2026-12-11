@@ -10,8 +10,11 @@ use crate::crypto::{
     compute_relay_routing_tag, open_relay_envelope, seal_relay_envelope, CryptoError,
 };
 use serde::Deserialize;
+use std::fmt;
 use thiserror::Error;
 use unisync_protocol::{CircleId, RelayEnvelope, WireMessage};
+
+const MAX_RELAY_BODY_BYTES: usize = 9 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -31,11 +34,23 @@ pub(crate) struct MailboxEntry {
     pub envelope: RelayEnvelope,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayClient {
     base_url: String,
     bearer_token: Option<String>,
     http: reqwest::Client,
+}
+
+impl fmt::Debug for RelayClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayClient")
+            .field("base_url", &self.base_url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl RelayClient {
@@ -111,7 +126,7 @@ impl RelayClient {
         let mut response = response;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if body.len().saturating_add(chunk.len()) > 9 * 1024 * 1024 {
+            if body.len().saturating_add(chunk.len()) > MAX_RELAY_BODY_BYTES {
                 return Err(RelayError::Status(413));
             }
             body.extend_from_slice(&chunk);
@@ -151,11 +166,19 @@ impl RelayClient {
         if let Some(tok) = &self.bearer_token {
             req = req.bearer_auth(tok);
         }
-        let resp = req.send().await?;
+        let mut resp = req.send().await?;
         if !resp.status().is_success() {
             return Err(RelayError::Status(resp.status().as_u16()));
         }
-        let envelopes: Vec<RelayEnvelope> = resp.json().await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > MAX_RELAY_BODY_BYTES {
+                return Err(RelayError::Status(413));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let envelopes: Vec<RelayEnvelope> =
+            serde_json::from_slice(&body).map_err(|_| RelayError::Status(502))?;
         let mut decoded = Vec::new();
         for env in envelopes {
             if let Ok(msg) = open_relay_envelope(circle_id, circle_secret_epoch_key, &env) {

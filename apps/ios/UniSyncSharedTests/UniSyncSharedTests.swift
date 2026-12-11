@@ -118,6 +118,7 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(decoded.effective.mode, .sizeLimit)
     }
 
+    @MainActor
     func testSharedItemExtractorHandlesTextURLImageAndFile() async throws {
         let stagingDir = tempRoot.appending(path: "ExtractStaging", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -137,10 +138,11 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(urlItem.text, "https://example.com/unisync")
 
         // 3. Real PNG image
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64))
+        let sampleSize = CGSize(width: 64, height: 64)
+        let renderer = UIGraphicsImageRenderer(size: sampleSize)
         let pngBytes = renderer.pngData { ctx in
             UIColor.systemIndigo.setFill()
-            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            ctx.fill(CGRect(origin: .zero, size: sampleSize))
         }
         let imageProvider = NSItemProvider()
         imageProvider.suggestedName = "sample-photo"
@@ -235,5 +237,253 @@ final class UniSyncSharedTests: XCTestCase {
 
         SharedImportQueue.markCompleted(id: entryID)
         XCTAssertNil(SharedImportQueue.listEntries().first { $0.id == entryID })
+    }
+
+    func testSharedKeychainVaultRoundtripMigrationAndZeroization() throws {
+        let backend = InMemoryKeychainBackend()
+        let testService = "org.unisync.ios.tests.\(UUID().uuidString)"
+        let vault = SharedKeychainVault(
+            service: testService,
+            account: "unit-test-key",
+            accessGroup: SharedKeychainVault.defaultAccessGroup,
+            backend: backend
+        )
+        try vault.delete()
+        XCTAssertNil(try vault.load())
+
+        let firstSecret = Data("ed25519-identity-secret-v1".utf8)
+        try vault.save(firstSecret)
+        XCTAssertEqual(try vault.load(), firstSecret)
+        XCTAssertEqual(backend.lastAccessGroup, SharedKeychainVault.defaultAccessGroup)
+        XCTAssertEqual(backend.lastAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+
+        let updatedSecret = Data("ed25519-identity-secret-v2".utf8)
+        try vault.save(updatedSecret)
+        XCTAssertEqual(try vault.load(), updatedSecret)
+
+        try vault.delete()
+        XCTAssertNil(try vault.load())
+
+        // Migrate from legacy plaintext file -> Keychain and erase legacy file
+        let legacyFile = tempRoot.appending(path: "identity.vault")
+        let migratedSecret = Data("legacy-plaintext-vault-bytes".utf8)
+        try migratedSecret.write(to: legacyFile)
+
+        let didMigrate = try vault.migrateFromFile(at: legacyFile)
+        XCTAssertTrue(didMigrate)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFile.path))
+        XCTAssertEqual(try vault.load(), migratedSecret)
+
+        // Second migration call is idempotent
+        XCTAssertFalse(try vault.migrateFromFile(at: legacyFile))
+
+        // Explicit zeroization clears buffer bytes
+        var sensitive = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        SharedKeychainVault.zeroize(&sensitive)
+        XCTAssertEqual(sensitive, Data([0, 0, 0, 0]))
+
+        try vault.delete()
+
+        // Also exercise live SystemKeychainBackend when entitlements are available (signed builds).
+        let liveVault = SharedKeychainVault(service: testService, account: "live-probe")
+        do {
+            try liveVault.save(firstSecret)
+            XCTAssertEqual(try liveVault.load(), firstSecret)
+            try liveVault.delete()
+        } catch SharedKeychainError.unexpectedStatus(let status) where status == errSecMissingEntitlement {
+            // Expected in unsigned `CODE_SIGNING_ALLOWED=NO` standalone xctest runner.
+        }
+    }
+
+    func testProfileDirectoryHardeningExcludesFromBackup() throws {
+        let profileDir = tempRoot.appending(path: "HardenedProfile", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: profileDir, withIntermediateDirectories: true)
+        let vaultFile = profileDir.appending(path: "identity.vault")
+        let dbFile = profileDir.appending(path: "unisync.db")
+        try Data("v".utf8).write(to: vaultFile)
+        try Data("d".utf8).write(to: dbFile)
+
+        UniSyncSharedContainer.hardenProfileDirectory(profileDir)
+
+        let dirValues = try profileDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(dirValues.isExcludedFromBackup, true)
+        let vaultValues = try vaultFile.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(vaultValues.isExcludedFromBackup, true)
+        let dbValues = try dbFile.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(dbValues.isExcludedFromBackup, true)
+    }
+
+    func testParsedColorSupportsHexShortAlphaRGBAndHSL() throws {
+        // #RGB
+        let shortHex = try XCTUnwrap(ParsedColor("#0F8"))
+        XCTAssertEqual(shortHex.red, 0)
+        XCTAssertEqual(shortHex.green, 255)
+        XCTAssertEqual(shortHex.blue, 136)
+        XCTAssertEqual(shortHex.alpha, 1.0, accuracy: 0.001)
+
+        // #RRGGBBAA
+        let hexAlpha = try XCTUnwrap(ParsedColor("#4F46E580"))
+        XCTAssertEqual(hexAlpha.red, 79)
+        XCTAssertEqual(hexAlpha.green, 70)
+        XCTAssertEqual(hexAlpha.blue, 229)
+        XCTAssertEqual(hexAlpha.alpha, 128.0 / 255.0, accuracy: 0.01)
+
+        // rgb() comma & CSS space/slash syntax
+        let rgbComma = try XCTUnwrap(ParsedColor("rgb(79, 70, 229)"))
+        XCTAssertEqual(rgbComma.hex, "#4F46E5")
+        let rgbSpace = try XCTUnwrap(ParsedColor("rgb(79 70 229 / 50%)"))
+        XCTAssertEqual(rgbSpace.red, 79)
+        XCTAssertEqual(rgbSpace.alpha, 0.5, accuracy: 0.001)
+
+        // hsl() / hsla()
+        let hslRed = try XCTUnwrap(ParsedColor("hsl(0, 100%, 50%)"))
+        XCTAssertEqual(hslRed.red, 255)
+        XCTAssertEqual(hslRed.green, 0)
+        XCTAssertEqual(hslRed.blue, 0)
+
+        let hslaGreen = try XCTUnwrap(ParsedColor("hsla(120, 100%, 50%, 0.25)"))
+        XCTAssertEqual(hslaGreen.red, 0)
+        XCTAssertEqual(hslaGreen.green, 255)
+        XCTAssertEqual(hslaGreen.blue, 0)
+        XCTAssertEqual(hslaGreen.alpha, 0.25, accuracy: 0.001)
+
+        // Invalid color strings rejected cleanly
+        XCTAssertNil(ParsedColor("not-a-color"))
+        XCTAssertNil(ParsedColor("#12345"))
+        XCTAssertNil(ParsedColor("rgb(300, 0, 0)"))
+    }
+
+    func testAutomaticClipboardSyncDefaultMigratesOnceToSharedSuite() throws {
+        let legacySuiteName = "org.unisync.test.legacy.\(UUID().uuidString)"
+        let sharedSuiteName = "org.unisync.test.shared.\(UUID().uuidString)"
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuiteName))
+        let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuiteName))
+        defer {
+            legacy.removePersistentDomain(forName: legacySuiteName)
+            shared.removePersistentDomain(forName: sharedSuiteName)
+        }
+
+        legacy.set(false, forKey: UniSyncSharedContainer.automaticClipboardSyncKey)
+        XCTAssertNil(shared.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey))
+
+        UniSyncSharedContainer.migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(
+            standard: legacy,
+            shared: shared
+        )
+        XCTAssertEqual(shared.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey) as? Bool, false)
+
+        // Updating shared to true must NOT be overwritten by a subsequent migration call
+        shared.set(true, forKey: UniSyncSharedContainer.automaticClipboardSyncKey)
+        UniSyncSharedContainer.migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(
+            standard: legacy,
+            shared: shared
+        )
+        XCTAssertEqual(shared.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey) as? Bool, true)
+    }
+
+    func testFlockRetryingEINTRAndImageFilenameSanitization() throws {
+        let lockFile = tempRoot.appending(path: "eintr.lock")
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_EX | LOCK_NB), 0)
+        XCTAssertEqual(UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_UN), 0)
+
+        XCTAssertEqual(UniSyncSanitizer.imageFilename(fileName: ".hidden.png", mimeType: "image/png"), "hidden.png")
+        XCTAssertEqual(UniSyncSanitizer.imageFilename(fileName: "...", mimeType: "image/png"), "Image.png")
+        XCTAssertEqual(UniSyncSanitizer.imageFilename(fileName: "..", mimeType: "image/jpeg"), "Image.jpeg")
+        XCTAssertEqual(UniSyncSanitizer.imageFilename(fileName: nil, mimeType: "image/png"), "Image.png")
+        XCTAssertEqual(UniSyncSanitizer.imageFilename(fileName: "screenshot.png", mimeType: "image/png"), "screenshot.png")
+    }
+
+    func testNativeRecordDecodesCodeLanguageOCRTextAndImageDimensions() throws {
+        let id = UUID()
+        let json = """
+        {
+          "id": "\(id.uuidString)",
+          "origin_device_id": "dev-1",
+          "origin_device_name": "PraBookPro",
+          "created_ms": 1730000000000,
+          "primary_type": "Image",
+          "preview_text": "Screenshot",
+          "source_app_name": "Preview",
+          "is_code_snippet": false,
+          "code_language": null,
+          "is_pinned": true,
+          "tags": ["design", "qa"],
+          "total_size_bytes": 123456,
+          "file_name": "shot.png",
+          "thumbnail_b64": null,
+          "blob_cached": true,
+          "kept_offline": true,
+          "mime_type": "image/png",
+          "ocr_text": "UNISYNC 2026",
+          "image_width": 2880,
+          "image_height": 1800
+        }
+        """
+        let record = try JSONDecoder().decode(NativeRecord.self, from: Data(json.utf8))
+        let item = record.item
+        XCTAssertEqual(item.id, id)
+        XCTAssertEqual(item.ocrText, "UNISYNC 2026")
+        XCTAssertEqual(item.imageWidth, 2880)
+        XCTAssertEqual(item.imageHeight, 1800)
+        XCTAssertEqual(item.tags, ["design", "qa"])
+        XCTAssertTrue(item.keptOffline)
+    }
+}
+
+private final class InMemoryKeychainBackend: KeychainStorageBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+    private(set) var lastAccessGroup: String?
+    private(set) var lastAccessible: String?
+
+    private func key(for query: [String: Any]) -> String {
+        let service = query[kSecAttrService as String] as? String ?? ""
+        let account = query[kSecAttrAccount as String] as? String ?? ""
+        let group = query[kSecAttrAccessGroup as String] as? String ?? ""
+        return "\(group)|\(service)|\(account)"
+    }
+
+    func add(_ query: [String: Any]) -> OSStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        let k = key(for: query)
+        if storage[k] != nil { return errSecDuplicateItem }
+        guard let data = query[kSecValueData as String] as? Data else { return errSecParam }
+        lastAccessGroup = query[kSecAttrAccessGroup as String] as? String
+        lastAccessible = query[kSecAttrAccessible as String] as? String
+        storage[k] = data
+        return errSecSuccess
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        let k = key(for: query)
+        guard storage[k] != nil, let data = attributes[kSecValueData as String] as? Data else {
+            return errSecItemNotFound
+        }
+        lastAccessGroup = query[kSecAttrAccessGroup as String] as? String
+        lastAccessible = attributes[kSecAttrAccessible as String] as? String
+        storage[k] = data
+        return errSecSuccess
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let k = key(for: query)
+        guard let data = storage[k] else { return (errSecItemNotFound, nil) }
+        return (errSecSuccess, data)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        let k = key(for: query)
+        guard storage.removeValue(forKey: k) != nil else { return errSecItemNotFound }
+        return errSecSuccess
     }
 }

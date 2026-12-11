@@ -1,21 +1,37 @@
 //! Wayland clipboard reader & writer backed by `wl-paste` / `wl-copy`
 //! (`zwlr_data_control` / `ext-data-control`), supporting multi-format capture
-//! (Files, Images, HTML/RTF, UTF-8 Plain Text) and privacy-first target inspection.
+//! (Files, Images, HTML/RTF, UTF-8 Plain Text), privacy-first target inspection,
+//! bounded subprocess timeouts, raw-byte image decode caching, and event-driven
+//! `wl-paste --watch` monitoring.
 
 use crate::media::{
     advertised_has_gnome_file_format, advertised_has_uri_list_format,
     decode_and_normalize_captured_image, decode_html_bytes, normalize_existing_linux_paths,
     parse_gnome_copied_files, parse_uri_list, resolve_linux_snapshot_disposition,
-    trim_rtf_nul_padding, LinuxCaptureSelection, LinuxSnapshotDisposition,
+    text_preempts_linux_image, trim_rtf_nul_padding, CapturedLinuxImage, LinuxCaptureSelection,
+    LinuxSnapshotDisposition,
 };
 use crate::state::{classify_backend_stderr, BackendFailureKind};
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
-use std::io::{ErrorKind, Write};
-use std::process::{Command, Output, Stdio};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use unisync_core::{
     evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
 };
 use unisync_protocol::PlatformKind;
+
+const WL_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_WL_READ_BYTES: usize = 64 * 1024 * 1024;
+
+struct BoundedOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
 
 fn map_spawn_err(e: std::io::Error) -> LinuxPlatformError {
     if e.kind() == ErrorKind::NotFound {
@@ -25,7 +41,172 @@ fn map_spawn_err(e: std::io::Error) -> LinuxPlatformError {
     }
 }
 
-fn handle_wl_output(output: Output) -> Result<Option<Vec<u8>>, LinuxPlatformError> {
+fn open_unlinked_stderr_file() -> std::io::Result<std::fs::File> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("unisync-wl-stderr-{}-{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                // Unlink immediately while fd stays open: zero disk residue even on crash.
+                let _ = std::fs::remove_file(&path);
+                return Ok(file);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "failed to allocate unique temp file for wl-copy stderr",
+    ))
+}
+
+fn run_wl_read_command(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<BoundedOutput, LinuxPlatformError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(map_spawn_err)?;
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout
+                .take((MAX_WL_READ_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(LinuxPlatformError::BackendUnavailable(
+                        "Wayland clipboard utility timed out".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs `wl-copy` safely without blocking on inherited pipes from its forked selection daemon.
+///
+/// On success, `wl-copy` forks a long-lived background process that inherits `stdout`/`stderr`
+/// until another app overwrites the clipboard; piping `stderr` would deadlock `read_to_end`.
+/// Redirecting `stdout` to `/dev/null` and `stderr` to an immediately-unlinked `0600` temp file
+/// lets successful writes return immediately while still capturing full `stderr` on failure
+/// (e.g. GNOME Wayland reporting missing `zwlr_data_control`).
+fn run_wl_copy_command(
+    mut cmd: Command,
+    stdin_payload: &[u8],
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>), LinuxPlatformError> {
+    let stderr_file = open_unlinked_stderr_file().ok();
+    let stderr_stdio = stderr_file
+        .as_ref()
+        .and_then(|f| f.try_clone().ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
+
+    let mut child = cmd.spawn().map_err(map_spawn_err)?;
+
+    let write_handle = child.stdin.take().map(|mut stdin| {
+        let owned = stdin_payload.to_vec();
+        std::thread::spawn(move || stdin.write_all(&owned))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = write_handle {
+                        let _ = h.join();
+                    }
+                    return Err(LinuxPlatformError::BackendUnavailable(
+                        "Wayland clipboard utility timed out".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    // Wait for stdin writer; ignore BrokenPipe so wl-copy stderr (e.g.
+    // "Compositor does not support the data-control protocol") is preserved and classified.
+    if let Some(h) = write_handle {
+        if let Ok(Err(err)) = h.join() {
+            if err.kind() != ErrorKind::BrokenPipe && status.success() {
+                return Err(LinuxPlatformError::Io(err));
+            }
+        }
+    }
+
+    let mut stderr = Vec::new();
+    if !status.success() {
+        if let Some(mut file) = stderr_file {
+            if file.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = file.take(64 * 1024).read_to_end(&mut stderr);
+            }
+        }
+    }
+
+    Ok((status, stderr))
+}
+
+fn handle_wl_output(output: BoundedOutput) -> Result<Option<Vec<u8>>, LinuxPlatformError> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return match classify_backend_stderr(&stderr) {
@@ -38,7 +219,7 @@ fn handle_wl_output(output: Output) -> Result<Option<Vec<u8>>, LinuxPlatformErro
             BackendFailureKind::EmptyOrUnsupportedType => Ok(None),
         };
     }
-    if output.stdout.is_empty() {
+    if output.stdout.is_empty() || output.stdout.len() > MAX_WL_READ_BYTES {
         Ok(None)
     } else {
         Ok(Some(output.stdout))
@@ -46,10 +227,9 @@ fn handle_wl_output(output: Output) -> Result<Option<Vec<u8>>, LinuxPlatformErro
 }
 
 fn wl_list_types() -> Result<Option<Vec<String>>, LinuxPlatformError> {
-    let output = Command::new("wl-paste")
-        .arg("--list-types")
-        .output()
-        .map_err(map_spawn_err)?;
+    let mut cmd = Command::new("wl-paste");
+    cmd.arg("--list-types");
+    let output = run_wl_read_command(cmd, WL_SUBPROCESS_TIMEOUT)?;
     let Some(bytes) = handle_wl_output(output)? else {
         return Ok(None);
     };
@@ -72,7 +252,7 @@ fn wl_read_type(mime: &str, no_newline: bool) -> Result<Option<Vec<u8>>, LinuxPl
         cmd.arg("--no-newline");
     }
     cmd.args(["--type", mime]);
-    let output = cmd.output().map_err(map_spawn_err)?;
+    let output = run_wl_read_command(cmd, WL_SUBPROCESS_TIMEOUT)?;
     handle_wl_output(output)
 }
 
@@ -85,9 +265,115 @@ fn find_mime<'a>(advertised: &'a [String], candidates: &[&str]) -> Option<&'a st
     None
 }
 
+type DecodedImageCache = Mutex<Option<([u8; 32], CapturedLinuxImage)>>;
+
+/// Caches the most recently decoded Wayland image keyed by raw-byte BLAKE3 hash so fallback
+/// polling never wastes CPU re-decoding the exact same multi-MB PNG/JPEG repeatedly.
+fn decode_wayland_image_cached(bytes: &[u8]) -> Option<CapturedLinuxImage> {
+    static CACHE: OnceLock<DecodedImageCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let raw_hash = *blake3::hash(bytes).as_bytes();
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_hash, cached_img)) = guard.as_ref() {
+            if *cached_hash == raw_hash {
+                return Some(cached_img.clone());
+            }
+        }
+    }
+    let decoded = decode_and_normalize_captured_image(bytes)?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((raw_hash, decoded.clone()));
+    }
+    Some(decoded)
+}
+
+/// Event-driven Wayland change watcher backed by `wl-paste --watch printf "1\n"`.
+/// Avoids 4 Hz subprocess polling on healthy wlroots/ext-data-control compositors.
+pub struct WaylandChangeWatcher {
+    child: Child,
+    changed: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    initial_pending: bool,
+}
+
+impl WaylandChangeWatcher {
+    pub fn try_start() -> Option<Self> {
+        let mut child = Command::new("wl-paste")
+            .args(["--watch", "printf", "1\n"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let changed = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let c_flag = changed.clone();
+        let a_flag = alive.clone();
+        if std::thread::Builder::new()
+            .name("unisync-wl-watch".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            c_flag.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                a_flag.store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+
+        Some(Self {
+            child,
+            changed,
+            alive,
+            initial_pending: true,
+        })
+    }
+
+    pub fn mark_pending(&mut self) {
+        self.changed.store(true, Ordering::Release);
+    }
+
+    /// Returns `Ok(true)` if `wl-paste --watch` reported a clipboard change, `Ok(false)` if idle,
+    /// or `Err(())` if the watcher exited (e.g. compositor lacks data-control -> fall back).
+    pub fn poll_changed(&mut self) -> Result<bool, ()> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(());
+        }
+        if let Ok(Some(_)) = self.child.try_wait() {
+            return Err(());
+        }
+        if self.initial_pending {
+            self.initial_pending = false;
+            return Ok(true);
+        }
+        Ok(self.changed.swap(false, Ordering::AcqRel))
+    }
+}
+
+impl Drop for WaylandChangeWatcher {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Reads a full multi-format snapshot from the Wayland clipboard via `wl-paste`.
 ///
-/// Inspects `--list-types` and evaluates `evaluate_capture_policy` BEFORE reading payload bytes.
+/// Inspects `--list-types` and evaluates `evaluate_capture_policy` BEFORE reading payload bytes,
+/// and reads Text/HTML/RTF before Images so LibreOffice/browser rich-text selections never pull
+/// and discard multi-MB companion bitmaps.
 pub fn read_wayland_snapshot(
     policy: &PrivacyPolicyConfig,
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
@@ -160,20 +446,7 @@ pub fn read_wayland_snapshot(
         };
     }
 
-    // 2. Check Image MIME targets (exact binary bytes — do NOT alter trailing bytes)
-    let mut image = None;
-    for candidate in ["image/png", "image/jpeg", "image/tiff", "image/bmp", "image/x-ms-bmp"] {
-        if let Some(mime) = find_mime(&advertised_formats, &[candidate]) {
-            if let Some(bytes) = wl_read_type(mime, false)? {
-                if let Some(decoded) = decode_and_normalize_captured_image(&bytes) {
-                    image = Some(decoded);
-                    break;
-                }
-            }
-        }
-    }
-
-    // 3. Check HTML, RTF, and Plain Text
+    // 2. Check HTML, RTF, and Plain Text FIRST so rich-text selections preempt unnecessary image reads
     let html = if let Some(mime) =
         find_mime(&advertised_formats, &["text/html", "text/html;charset=utf-8"])
     {
@@ -203,6 +476,27 @@ pub fn read_wayland_snapshot(
                 if !s.is_empty() {
                     plain_text = Some(s);
                     break;
+                }
+            }
+        }
+    }
+
+    // 3. Only read Image MIME targets if rich text didn't already preempt image capture
+    let mut image = None;
+    if !text_preempts_linux_image(plain_text.as_deref(), html.as_deref(), rtf.is_some()) {
+        for candidate in [
+            "image/png",
+            "image/jpeg",
+            "image/tiff",
+            "image/bmp",
+            "image/x-ms-bmp",
+        ] {
+            if let Some(mime) = find_mime(&advertised_formats, &[candidate]) {
+                if let Some(bytes) = wl_read_type(mime, false)? {
+                    if let Some(decoded) = decode_wayland_image_cached(&bytes) {
+                        image = Some(decoded);
+                        break;
+                    }
                 }
             }
         }
@@ -244,23 +538,27 @@ pub fn read_wayland_snapshot(
 }
 
 /// Writes exact bytes under a specific MIME type to the Wayland clipboard via `wl-copy`.
+/// Captures stderr and handles `BrokenPipe` cleanly so compositors lacking `zwlr_data_control`
+/// (e.g. GNOME Wayland) accurately return `CompositorUnsupported` and fall back to XWayland!
 pub fn write_wayland_mime(mime: &str, data: &[u8]) -> Result<(), LinuxPlatformError> {
-    let mut child = Command::new("wl-copy")
-        .args(["--type", mime])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(map_spawn_err)?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(data)?;
-    }
-    let status = child.wait()?;
+    let mut cmd = Command::new("wl-copy");
+    cmd.args(["--type", mime]);
+    let (status, raw_stderr) = run_wl_copy_command(cmd, data, WL_SUBPROCESS_TIMEOUT)?;
     if !status.success() {
-        return Err(LinuxPlatformError::BackendUnavailable(format!(
-            "wl-copy --type {mime} exited with status {status}"
-        )));
+        let stderr = String::from_utf8_lossy(&raw_stderr).trim().to_string();
+        return match classify_backend_stderr(&stderr) {
+            BackendFailureKind::CompositorUnsupported => {
+                Err(LinuxPlatformError::CompositorUnsupported(stderr))
+            }
+            BackendFailureKind::DisplayOrBackendUnavailable
+            | BackendFailureKind::EmptyOrUnsupportedType => {
+                Err(LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
+                    format!("wl-copy --type {mime} exited with status {status}")
+                } else {
+                    stderr
+                }))
+            }
+        };
     }
     Ok(())
 }

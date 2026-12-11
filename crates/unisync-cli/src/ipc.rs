@@ -1,29 +1,42 @@
 //! Authenticated local IPC shared by the headless daemon and the desktop owner.
 //!
 //! One process holds the data-directory lock and the engine. It publishes
-//! `<data_dir>/cli-endpoint.json` (`0600` on Unix) and serves the same request
-//! set the CLI has always sent. A second engine is not started.
+//! `<data_dir>/cli-endpoint.json` (`0600` atomically on Unix, owner-only DACL on Windows)
+//! and serves the CLI and MCP control surface with bounded reads, timeouts, concurrency
+//! caps, and constant-time hashed bearer authentication.
 
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tracing::warn;
 use unisync_core::{ClipboardProbe, SearchFilter, UniSyncEngine};
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
-use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteType};
+use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType};
 use uuid::Uuid;
 
-/// Persisted inside `<data_dir>/cli-endpoint.json` (`0600` on Unix) so only the owning OS user
-/// can authenticate against the running daemon.
+/// Hard cap on a single incoming IPC request line (8 MiB).
+const MAX_IPC_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum time allowed for an IPC client to send its request line.
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum concurrent local IPC connections served simultaneously.
+const MAX_IPC_CONNECTIONS: usize = 64;
+
+/// Persisted inside `<data_dir>/cli-endpoint.json` (`0600` on Unix, owner-only ACL on Windows)
+/// so only the owning OS user can authenticate against the running daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CliEndpointFile {
     pid: u32,
@@ -48,6 +61,14 @@ pub enum IpcRequest {
     },
     CopyText {
         text: String,
+    },
+    /// Used by standalone MCP clients to add text (with optional tags and live Circle broadcast).
+    AddClipboardText {
+        text: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        sync_to_circle: bool,
     },
     CopyFiles {
         paths: Vec<PathBuf>,
@@ -127,40 +148,54 @@ pub(crate) fn endpoint_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("cli-endpoint.json")
 }
 
-async fn handle_ipc_client(stream: TcpStream, engine: Arc<UniSyncEngine>, expected_token: &str) {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
-        return;
+async fn read_bounded_line(
+    read_half: tokio::net::tcp::OwnedReadHalf,
+    max_bytes: usize,
+) -> Result<Option<String>, &'static str> {
+    let mut limited = BufReader::new(read_half.take((max_bytes as u64).saturating_add(1)));
+    let mut buf = Vec::new();
+    match tokio::time::timeout(IPC_READ_TIMEOUT, limited.read_until(b'\n', &mut buf)).await {
+        Ok(Ok(0)) => Ok(None),
+        Ok(Ok(_)) => {
+            if buf.len() > max_bytes {
+                return Err("IPC request exceeds maximum allowed size");
+            }
+            String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| "IPC request must be valid UTF-8")
+        }
+        Ok(Err(_)) => Err("IPC read failed"),
+        Err(_) => Err("IPC request timed out"),
     }
+}
 
-    let env: IpcEnvelope = match serde_json::from_str(&line) {
-        Ok(e) => e,
-        Err(e) => {
-            let _ = write_ipc_resp(
-                &mut write_half,
-                IpcResponse {
-                    ok: false,
-                    data: serde_json::Value::Null,
-                    error: Some(format!("bad request: {e}")),
-                },
-            )
-            .await;
+async fn handle_ipc_client(
+    stream: TcpStream,
+    engine: Arc<UniSyncEngine>,
+    expected_token_hash: [u8; 32],
+) {
+    let (read_half, mut write_half) = stream.into_split();
+    let line = match read_bounded_line(read_half, MAX_IPC_REQUEST_BYTES).await {
+        Ok(Some(l)) if !l.trim().is_empty() => l,
+        Ok(_) => return,
+        Err(msg) => {
+            let _ = write_ipc_resp(&mut write_half, err_resp(msg)).await;
             return;
         }
     };
 
-    if env.token != expected_token {
-        let _ = write_ipc_resp(
-            &mut write_half,
-            IpcResponse {
-                ok: false,
-                data: serde_json::Value::Null,
-                error: Some("unauthorized IPC token".into()),
-            },
-        )
-        .await;
+    let env: IpcEnvelope = match serde_json::from_str(&line) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = write_ipc_resp(&mut write_half, err_resp(format!("bad request: {e}"))).await;
+            return;
+        }
+    };
+
+    let provided_hash = blake3::hash(env.token.as_bytes());
+    let auth_ok: bool = provided_hash.as_bytes().ct_eq(&expected_token_hash).into();
+    if !auth_ok {
+        let _ = write_ipc_resp(&mut write_half, err_resp("unauthorized IPC token")).await;
         return;
     }
 
@@ -175,6 +210,47 @@ async fn write_ipc_resp(
     let mut json = serde_json::to_string(&resp).unwrap_or_default();
     json.push('\n');
     w.write_all(json.as_bytes()).await
+}
+
+fn is_hydratable_text_rep(rep_type: PasteType) -> bool {
+    matches!(
+        rep_type,
+        PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+    )
+}
+
+async fn hydrate_text_representations(engine: &Arc<UniSyncEngine>, rec: &mut PasteRecord) {
+    let item_id = rec.id;
+    let origin = Some(rec.origin_device_id);
+    for rep in &mut rec.representations {
+        if !is_hydratable_text_rep(rep.rep_type) {
+            continue;
+        }
+        let Some(bref) = rep.blob_ref.as_ref() else {
+            continue;
+        };
+        if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+            warn!(
+                item_id = %item_id,
+                rep_type = ?rep.rep_type,
+                bytes = bref.total_size_bytes,
+                "skipping spilled text representation exceeding inline hydration cap"
+            );
+            continue;
+        }
+        match engine.load_representation_bytes(item_id, rep, origin).await {
+            Ok(bytes) => {
+                rep.inline_data = Some(bytes);
+            }
+            Err(err) => {
+                warn!(
+                    item_id = %item_id,
+                    rep_type = ?rep.rep_type,
+                    "failed hydrating spilled representation: {err}"
+                );
+            }
+        }
+    }
 }
 
 fn cli_member(member: &DeviceProfile) -> MemberView {
@@ -323,6 +399,97 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                 Err(e) => err_resp(e.to_string()),
             }
         }
+        IpcRequest::AddClipboardText {
+            text,
+            tags,
+            sync_to_circle,
+        } => {
+            let size = text.len() as u64;
+            if size > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+                return err_resp("clipboard text payload exceeds limit");
+            }
+            if sync_to_circle {
+                match engine
+                    .capture_local_text(
+                        text,
+                        None,
+                        None,
+                        &ClipboardProbe {
+                            source_app_id: Some("org.unisync.mcp".into()),
+                            source_app_name: Some("unisync-mcp".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(Some(rec)) => {
+                        if !tags.is_empty() {
+                            let _ = engine.set_tags(rec.id, tags).await;
+                        }
+                        ok_json(serde_json::json!({
+                            "id": rec.id.to_string(),
+                            "synced_to_circle": true,
+                            "size_bytes": size,
+                        }))
+                    }
+                    Ok(None) => err_resp("clipboard item was suppressed by policy"),
+                    Err(e) => err_resp(e.to_string()),
+                }
+            } else {
+                let bytes = text.into_bytes();
+                let hash = *blake3::hash(&bytes).as_bytes();
+                let clock = match engine.storage().restored_clock(engine.device_id()) {
+                    Ok(c) => c,
+                    Err(e) => return err_resp(e.to_string()),
+                };
+                let hlc = clock.tick();
+                let rec = unisync_protocol::PasteRecord {
+                    id: Uuid::now_v7(),
+                    origin_device_id: engine.device_id(),
+                    created_hlc: hlc,
+                    updated_hlc: hlc,
+                    primary_type: PasteType::Text,
+                    content_hash: hash,
+                    representations: vec![unisync_protocol::PasteRepresentation {
+                        rep_type: PasteType::Text,
+                        mime_type: "text/plain; charset=utf-8".into(),
+                        inline_data: Some(bytes),
+                        blob_ref: None,
+                        size_bytes: size,
+                    }],
+                    source_app_id: Some("org.unisync.mcp".into()),
+                    source_app_name: Some("unisync-mcp".into()),
+                    is_code_snippet: false,
+                    code_language: None,
+                    color_info: None,
+                    is_pinned: false,
+                    is_deleted: false,
+                    tags,
+                    ocr_text: None,
+                    url_title: None,
+                    total_size_bytes: size,
+                    expires_at_ms: None,
+                    relay_seen: vec![engine.device_id()],
+                };
+                match engine.storage().insert_scoped_paste(
+                    &rec,
+                    &[],
+                    true,
+                    unisync_protocol::SharingScope::Local,
+                ) {
+                    Ok(
+                        unisync_core::InsertOutcome::Inserted(saved)
+                        | unisync_core::InsertOutcome::PromotedExisting(saved),
+                    ) => ok_json(serde_json::json!({
+                        "id": saved.id.to_string(),
+                        "synced_to_circle": false,
+                        "size_bytes": size,
+                    })),
+                    Ok(_) => err_resp("clipboard item was not saved"),
+                    Err(e) => err_resp(e.to_string()),
+                }
+            }
+        }
         IpcRequest::CopyFiles { paths } => {
             match engine
                 .capture_local_files(
@@ -346,7 +513,12 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
         IpcRequest::GetPaste { id } => {
             let rec_opt = if let Some(id_str) = id {
                 match Uuid::parse_str(&id_str) {
-                    Ok(u) => engine.storage().get_item(u).ok().flatten(),
+                    Ok(u) => engine
+                        .storage()
+                        .get_item(u)
+                        .ok()
+                        .flatten()
+                        .filter(|r| !r.is_deleted),
                     Err(e) => return err_resp(e.to_string()),
                 }
             } else {
@@ -359,15 +531,45 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                     .and_then(|mut v| v.pop())
             };
             match rec_opt {
-                Some(r) => ok_json(serde_json::json!({
-                    "id": r.id.to_string(),
-                    "type": format!("{:?}", r.primary_type),
-                    "preview": r.plain_text_preview().unwrap_or_default(),
-                    "pinned": r.is_pinned,
-                    "tags": r.tags,
-                    "size_bytes": r.total_size_bytes,
-                    "is_file": r.primary_type == PasteType::File,
-                })),
+                Some(mut r) => {
+                    hydrate_text_representations(&engine, &mut r).await;
+                    let text = [PasteType::Text, PasteType::Url, PasteType::Color]
+                        .into_iter()
+                        .find_map(|kind| {
+                            r.representations
+                                .iter()
+                                .find(|rep| rep.rep_type == kind)
+                                .and_then(|rep| rep.inline_data.as_deref())
+                                .and_then(|b| std::str::from_utf8(b).ok())
+                                .map(str::to_owned)
+                        });
+                    let html = r
+                        .representations
+                        .iter()
+                        .find(|rep| rep.rep_type == PasteType::Html)
+                        .and_then(|rep| rep.inline_data.as_deref())
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(str::to_owned);
+                    let rtf = r
+                        .representations
+                        .iter()
+                        .find(|rep| rep.rep_type == PasteType::Rtf)
+                        .and_then(|rep| rep.inline_data.as_deref())
+                        .map(|b| String::from_utf8_lossy(b).into_owned());
+                    let preview = r.plain_text_preview().unwrap_or_default();
+                    ok_json(serde_json::json!({
+                        "id": r.id.to_string(),
+                        "type": format!("{:?}", r.primary_type),
+                        "preview": preview,
+                        "text": text,
+                        "html": html,
+                        "rtf": rtf,
+                        "pinned": r.is_pinned,
+                        "tags": r.tags,
+                        "size_bytes": r.total_size_bytes,
+                        "is_file": r.primary_type == PasteType::File,
+                    }))
+                }
                 None => err_resp("no clipboard item found"),
             }
         }
@@ -375,12 +577,27 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
             let Ok(id) = Uuid::parse_str(&item_id) else {
                 return err_resp("invalid UUID");
             };
-            let Ok(Some(rec)) = engine.storage().get_item(id) else {
-                return err_resp("item not found");
+            let rec = match engine.storage().get_item(id) {
+                Ok(Some(rec)) if !rec.is_deleted => rec,
+                Ok(_) => return err_resp("item not found"),
+                Err(e) => return err_resp(e.to_string()),
             };
             let Some(bref) = rec.representations.iter().find_map(|r| r.blob_ref.as_ref()) else {
                 return err_resp("item has no binary blob");
             };
+            if bref.file_manifest.len() > 1
+                || bref.file_manifest.first().is_some_and(|e| e.is_dir)
+            {
+                return match engine.stage_file_bundle(&rec, &out_path).await {
+                    Ok(paths) => ok_json(serde_json::json!({
+                        "saved_to": out_path.to_string_lossy(),
+                        "paths": paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                        "bytes": bref.total_size_bytes,
+                        "blake3": hex::encode(bref.blob_hash),
+                    })),
+                    Err(e) => err_resp(e.to_string()),
+                };
+            }
             match engine
                 .pull_remote_blob_to_path(
                     id,
@@ -573,7 +790,12 @@ pub struct OwnerIpc {
 
 impl Drop for OwnerIpc {
     fn drop(&mut self) {
-        if let Some(task) = self.task.lock().expect("ipc task").take() {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             task.abort();
         }
         let _ = std::fs::remove_file(&self.endpoint_path);
@@ -598,16 +820,26 @@ pub async fn serve_owner_ipc(engine: Arc<UniSyncEngine>, data_dir: &Path) -> io:
             api_version: 1,
         },
     )?;
-    let expected = Arc::new(bearer_token);
+    let expected_hash = *blake3::hash(bearer_token.as_bytes()).as_bytes();
+    let conn_limit = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
     let task = tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
+            let Ok(permit) = conn_limit.clone().acquire_owned().await else {
+                break;
+            };
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(err) => {
+                    warn!("owner IPC accept error: {err}");
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             };
             let engine = engine.clone();
-            let expected = expected.clone();
             tokio::spawn(async move {
-                handle_ipc_client(stream, engine, &expected).await;
+                let _permit = permit;
+                handle_ipc_client(stream, engine, expected_hash).await;
             });
         }
     });
@@ -618,26 +850,235 @@ pub async fn serve_owner_ipc(engine: Arc<UniSyncEngine>, data_dir: &Path) -> io:
     })
 }
 
+#[cfg(windows)]
+fn restrict_file_to_current_user(path: &Path) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const SE_FILE_OBJECT: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn LocalFree(ptr: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            info_len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, out_str: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            rev: u32,
+            sd_out: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            sec_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    // SAFETY: Standard Win32 ACL restriction scoping `path` to current user SID + SYSTEM.
+    unsafe {
+        let mut token: *mut c_void = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sid = (*(buf.as_ptr().cast::<SidAndAttributes>())).sid;
+        let mut sid_wide_ptr: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut sid_wide_ptr) == 0 || sid_wide_ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = 0usize;
+        while *sid_wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide_ptr, len));
+        LocalFree(sid_wide_ptr.cast::<c_void>());
+
+        let sddl = format!("D:P(A;;FA;;;{sid_str})(A;;FA;;;SY)");
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut present = 0i32;
+        let mut dacl: *mut c_void = ptr::null_mut();
+        let mut defaulted = 0i32;
+        let got_dacl = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+        let status = if got_dacl != 0 && present != 0 {
+            let path_wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        } else {
+            1
+        };
+        LocalFree(sd);
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: Both pointers are valid NUL-terminated UTF-16 paths.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
 fn write_endpoint_file(path: &Path, file: &CliEndpointFile) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut out = std::fs::File::create(&tmp)?;
-        writeln!(
-            out,
-            "{}",
-            serde_json::to_string_pretty(file).map_err(io::Error::other)?
-        )?;
-        out.sync_all()?;
-    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let mut nonce = [0u8; 8];
+    OsRng.fill_bytes(&mut nonce);
+    let tmp = parent.join(format!(
+        ".cli-endpoint.{}.{}.tmp",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
+
+    let payload = format!(
+        "{}\n",
+        serde_json::to_string_pretty(file).map_err(io::Error::other)?
+    );
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path)?;
+
+    let write_res = (|| -> io::Result<()> {
+        let mut out = opts.open(&tmp)?;
+        #[cfg(windows)]
+        {
+            // Restrict DACL before writing bearer token bytes.
+            if let Err(err) = restrict_file_to_current_user(&tmp) {
+                warn!("could not tighten Windows ACL on cli-endpoint temp file: {err}");
+            }
+        }
+        out.write_all(payload.as_bytes())?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -706,7 +1147,7 @@ mod tests {
     use unisync_protocol::PlatformKind;
 
     #[tokio::test]
-    async fn desktop_owner_serves_cli_commands_without_a_second_engine() {
+    async fn desktop_owner_serves_cli_commands_and_enforces_ipc_hardening() {
         let dir = std::env::temp_dir().join(format!(
             "unisync-owner-ipc-{}-{}",
             std::process::id(),
@@ -726,8 +1167,7 @@ mod tests {
         let ipc = serve_owner_ipc(engine.clone(), &dir).await.expect("ipc");
 
         let busy = unisync_presence::try_acquire_data_dir(&dir, "daemon").unwrap_err();
-        let message = busy.to_string();
-        assert!(message.contains("desktop"), "{message}");
+        assert!(busy.to_string().contains("desktop"));
 
         let status = transact(&dir, IpcRequest::Status).await.expect("status");
         assert!(status.ok, "{status:?}");
@@ -735,28 +1175,42 @@ mod tests {
             status.data["device_id"].as_str(),
             Some(engine.device_id().to_hex().as_str())
         );
-        let history = transact(
+
+        // Copy + delete -> GetPaste must NOT return deleted item
+        let copied = transact(
             &dir,
-            IpcRequest::History {
-                query: None,
-                pinned_only: false,
-                limit: 5,
+            IpcRequest::CopyText {
+                text: "ephemeral-secret".into(),
             },
         )
         .await
-        .expect("history");
-        assert!(history.ok, "{history:?}");
-        assert!(history.data.as_array().is_some());
-        let transfers = transact(&dir, IpcRequest::ListTransfers)
-            .await
-            .expect("transfers");
-        assert!(transfers.ok, "{transfers:?}");
+        .expect("copy");
+        assert!(copied.ok);
+        let item_id = copied.data["id"].as_str().unwrap().to_string();
+        let del = transact(
+            &dir,
+            IpcRequest::Delete {
+                item_id: item_id.clone(),
+                local_only: false,
+            },
+        )
+        .await
+        .expect("delete");
+        assert!(del.ok);
+        let ghost = transact(
+            &dir,
+            IpcRequest::GetPaste {
+                id: Some(item_id),
+            },
+        )
+        .await
+        .expect("get deleted");
+        assert!(!ghost.ok);
 
+        // Forged token rejected
         let endpoint = std::fs::read_to_string(endpoint_file_path(&dir)).unwrap();
         let mut forged: CliEndpointFile = serde_json::from_str(&endpoint).unwrap();
         forged.bearer_token = "0".repeat(64);
-        let forged_path = dir.join("forged-endpoint.json");
-        std::fs::write(&forged_path, serde_json::to_string(&forged).unwrap()).unwrap();
         let mut stream = TcpStream::connect(&forged.addr).await.unwrap();
         let mut line = serde_json::to_string(&IpcEnvelope {
             token: forged.bearer_token,
@@ -772,6 +1226,22 @@ mod tests {
         assert!(!denied.ok);
         assert_eq!(denied.error.as_deref(), Some("unauthorized IPC token"));
 
+        // Oversized unauthenticated IPC frame rejected without OOM
+        let mut flood = TcpStream::connect(&forged.addr).await.unwrap();
+        let chunk = vec![b'A'; 1024 * 1024];
+        for _ in 0..9 {
+            if flood.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let mut resp_reader = BufReader::new(flood);
+        let mut flood_resp = String::new();
+        let _ = resp_reader.read_line(&mut flood_resp).await;
+        if !flood_resp.is_empty() {
+            let parsed: IpcResponse = serde_json::from_str(&flood_resp).unwrap();
+            assert!(!parsed.ok);
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -785,6 +1255,74 @@ mod tests {
 
         drop(ipc);
         assert!(!endpoint_file_path(&dir).exists());
+        engine.shutdown();
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_paste_hydrates_spilled_text_html_and_rtf() {
+        let dir = std::env::temp_dir().join(format!(
+            "unisync-owner-ipc-spilled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let owner = unisync_presence::try_acquire_data_dir(&dir, "desktop").unwrap();
+        let mut cfg = EngineConfig::default_for(dir.clone(), "Desk".into(), PlatformKind::Windows);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let ipc = serve_owner_ipc(engine.clone(), &dir).await.expect("ipc");
+
+        // Create >64 KiB plain text, HTML, and RTF so every representation spills to BlobStore.
+        let large_text = format!("TEXT-START-{}-TEXT-END", "x".repeat(85 * 1024));
+        let large_html = format!("<p>HTML-START-{}-HTML-END</p>", "h".repeat(70 * 1024));
+        let large_rtf = format!(r"{{\rtf1 RTF-START-{}-RTF-END}}", "r".repeat(70 * 1024));
+        let saved = engine
+            .capture_local_text(
+                large_text.clone(),
+                Some(large_html.clone()),
+                Some(large_rtf.clone().into_bytes()),
+                &ClipboardProbe::default(),
+            )
+            .await
+            .expect("capture spilled text")
+            .expect("record saved");
+
+        // Confirm raw SQLCipher record carries spilled BlobRefs and truncated 8 KiB preview.
+        let stored = engine.storage().get_item(saved.id).unwrap().unwrap();
+        assert!(
+            stored.plain_text_preview().unwrap().len() <= 8 * 1024,
+            "expected raw stored preview to be truncated to <= 8 KiB"
+        );
+        assert!(stored
+            .representations
+            .iter()
+            .filter(|rep| is_hydratable_text_rep(rep.rep_type))
+            .all(|rep| rep.blob_ref.is_some()));
+
+        // IpcRequest::GetPaste must hydrate the full bytes of text, HTML, and RTF.
+        let resp = transact(
+            &dir,
+            IpcRequest::GetPaste {
+                id: Some(saved.id.to_string()),
+            },
+        )
+        .await
+        .expect("get spilled paste");
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.data["preview"].as_str(), Some(large_text.as_str()));
+        assert_eq!(resp.data["text"].as_str(), Some(large_text.as_str()));
+        assert_eq!(resp.data["html"].as_str(), Some(large_html.as_str()));
+        assert_eq!(resp.data["rtf"].as_str(), Some(large_rtf.as_str()));
+
+        drop(ipc);
         engine.shutdown();
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

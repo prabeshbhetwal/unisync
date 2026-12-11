@@ -5,9 +5,11 @@
 //! and recovery regressions run in unit tests without requiring X11/Wayland utilities.
 
 use crate::DisplayBackend;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unisync_protocol::{
     ClipboardDownloadMode, ClipboardDownloadPolicy, HlcTimestamp, PasteRecord,
 };
@@ -31,11 +33,12 @@ pub fn is_attachment_record(record: &PasteRecord) -> bool {
         || record
             .representations
             .iter()
-            .any(|rep| rep.rep_type.is_media_or_file() || rep.blob_ref.is_some())
+            .any(|rep| rep.rep_type.is_media_or_file())
 }
 
 /// Computes the total attachment bytes for a copied clipboard record, or `None` for ordinary
-/// text/link/rich-text/color items with no binary media/file attachments.
+/// text/link/rich-text/color items with no binary media/file attachments (even when large
+/// text/HTML/RTF representations are spilled to `blob_ref`).
 pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
     if !is_attachment_record(record) {
         return None;
@@ -43,7 +46,7 @@ pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
 
     let mut total = 0u64;
     for rep in &record.representations {
-        if rep.rep_type.is_media_or_file() || rep.blob_ref.is_some() {
+        if rep.rep_type.is_media_or_file() {
             let rep_bytes = if let Some(bref) = &rep.blob_ref {
                 let manifest_sum = bref
                     .file_manifest
@@ -256,25 +259,39 @@ impl LinuxRemoteRevisionGuard {
 pub const NORMAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const MIN_RECOVERY_BACKOFF: Duration = Duration::from_millis(500);
 pub const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_SELF_WRITE_ENTRIES: usize = 16;
+const SELF_WRITE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SelfWriteEntry {
     hashes: Vec<[u8; 32]>,
     generation: u64,
+    recorded_at: Instant,
 }
 
-/// Tracks UniSync's own outbound Linux clipboard writes (text, rich text, images, files) so
-/// the polling monitor suppresses immediate self-echoes without permanently ignoring future
-/// manual copies of the same payload.
+/// Tracks UniSync's recent outbound Linux clipboard writes (text, rich text, images, files) in a
+/// bounded ring buffer so rapid back-to-back remote writes suppress all echoes without clobbering
+/// each other and without permanently ignoring future manual copies of the same payload.
 #[derive(Debug, Default)]
 pub struct SelfWriteTracker {
-    active: Option<SelfWriteEntry>,
+    entries: VecDeque<SelfWriteEntry>,
     next_generation: u64,
 }
 
 impl SelfWriteTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn prune_expired(&mut self) {
+        let now = Instant::now();
+        while self
+            .entries
+            .front()
+            .is_some_and(|e| now.saturating_duration_since(e.recorded_at) > SELF_WRITE_TTL)
+        {
+            self.entries.pop_front();
+        }
     }
 
     /// Registers an outbound self-write for plain text BEFORE invoking the OS clipboard.
@@ -286,44 +303,120 @@ impl SelfWriteTracker {
     /// Registers one or more equivalent payload fingerprints for an outbound self-write
     /// (e.g. primary image hash + transcoded PNG hash, or rich-text hash + plain fallback hash).
     pub fn begin_write_hashes(&mut self, hashes: Vec<[u8; 32]>) -> u64 {
+        self.prune_expired();
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
-        self.active = Some(SelfWriteEntry { hashes, generation });
+        if self.entries.len() >= MAX_SELF_WRITE_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(SelfWriteEntry {
+            hashes,
+            generation,
+            recorded_at: Instant::now(),
+        });
         generation
     }
 
-    /// Reverts a registered self-write if the clipboard utility failed, unless a newer write
-    /// already superseded it.
+    /// Reverts a registered self-write if the clipboard utility failed, leaving newer writes intact.
     pub fn abort_write(&mut self, generation: u64) {
-        if self.active.as_ref().is_some_and(|e| e.generation == generation) {
-            self.active = None;
-        }
+        self.entries.retain(|e| e.generation != generation);
     }
 
-    /// Clears the active self-write entry if it matches `hash`.
+    /// Clears the oldest matching self-write entry if it matches `hash`.
     pub fn clear_if_matches(&mut self, hash: &[u8; 32]) {
-        if self.active.as_ref().is_some_and(|e| e.hashes.contains(hash)) {
-            self.active = None;
+        self.prune_expired();
+        if let Some(pos) = self.entries.iter().position(|e| e.hashes.contains(hash)) {
+            self.entries.remove(pos);
         }
     }
 
-    /// Checks whether `observed_hash` matches an active self-write.
+    /// Checks whether `observed_hash` matches any recent outbound self-write.
     ///
-    /// - If it matches, consumes (clears) the active entry and returns `true` (suppress echo).
-    /// - If it differs, clears the stale entry (the user overwrote the clipboard) and returns `false`.
+    /// - If it matches entry `i`, consumes entries `0..=i` (preserving any *newer* concurrent
+    ///   self-writes still in flight!) and returns `true` (suppress echo).
+    /// - If it differs from every entry, clears stale entries (the user overwrote the clipboard)
+    ///   and returns `false`.
     pub fn consume_or_clear_on_observed(&mut self, observed_hash: &[u8; 32]) -> bool {
-        match &self.active {
-            Some(entry) if entry.hashes.contains(observed_hash) => {
-                self.active = None;
-                true
-            }
-            Some(_) => {
-                self.active = None;
-                false
-            }
-            None => false,
+        self.prune_expired();
+        if let Some(pos) = self.entries.iter().position(|e| e.hashes.contains(observed_hash)) {
+            self.entries.drain(..=pos);
+            true
+        } else {
+            self.entries.clear();
+            false
         }
     }
+}
+
+/// Escapes an executable path into a spec-compliant XDG Desktop Entry `Exec=` value with
+/// `--minimized`, properly escaping `%` (`%%`), `\`, `"`, `` ` ``, and `$`.
+pub fn escape_xdg_desktop_exec(exec_path: &str) -> String {
+    let trimmed = exec_path.trim();
+    let (base, already_minimized) = match trimmed.strip_suffix("--minimized") {
+        Some(prefix) => (prefix.trim(), true),
+        None => (trimmed, false),
+    };
+    let unquoted = base
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(base);
+
+    let needs_quotes = unquoted.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')' | '`'
+            )
+    });
+
+    let mut escaped = String::with_capacity(unquoted.len() + 16);
+    if needs_quotes {
+        escaped.push('"');
+    }
+    for ch in unquoted.chars() {
+        match ch {
+            '%' => escaped.push_str("%%"),
+            '\\' | '"' | '`' | '$' if needs_quotes => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    if needs_quotes {
+        escaped.push('"');
+    }
+    if already_minimized || !escaped.ends_with("--minimized") {
+        escaped.push_str(" --minimized");
+    }
+    escaped
+}
+
+/// Resolves the XDG autostart directory (`$XDG_CONFIG_HOME/autostart` or `$HOME/.config/autostart`),
+/// failing cleanly instead of writing to a relative `./.config/autostart` when neither env var is set.
+pub fn resolve_xdg_autostart_dir(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, &'static str> {
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("autostart"));
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(".config").join("autostart"));
+    }
+    Err("neither XDG_CONFIG_HOME nor HOME is set")
+}
+
+/// Returns `true` when running on Wayland with per-app exclusions configured (where Wayland's
+/// `zwlr_data_control` protocol cannot expose clipboard owner PID/app attribution).
+pub fn wayland_exclusion_blocks_capture(
+    wayland_display: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+    excluded_app_ids: &[String],
+    excluded_app_substrings: &[String],
+) -> bool {
+    detect_display_backend_from_env(wayland_display, x11_display) == Some(DisplayBackend::Wayland)
+        && (!excluded_app_ids.is_empty() || !excluded_app_substrings.is_empty())
 }
 
 static GLOBAL_SELF_WRITE: OnceLock<Mutex<SelfWriteTracker>> = OnceLock::new();
@@ -923,5 +1016,154 @@ mod tests {
         assert!(guard
             .can_commit_remote_paste(gen2, Some(remote_hash), HlcTimestamp::new(6000, 0, dev_remote))
             .is_ok());
+    }
+
+    #[test]
+    fn self_write_ring_suppresses_back_to_back_remote_pastes_without_echo() {
+        let mut monitor = LinuxMonitorState::new();
+        let mut tracker = SelfWriteTracker::new();
+
+        let _g1 = tracker.begin_write("remote-1");
+        let _g2 = tracker.begin_write("remote-2");
+
+        // Monitor finishes an in-flight read of remote-1 after remote-2 already began writing:
+        // remote-1 is suppressed AND remote-2 stays suppressed on the next poll!
+        assert_eq!(
+            monitor.on_poll_result(Ok(Some("remote-1".into())), &mut tracker),
+            LinuxPollDecision::SuppressedSelfWrite {
+                recovered: false,
+                next_delay: NORMAL_POLL_INTERVAL,
+            }
+        );
+        assert_eq!(
+            monitor.on_poll_result(Ok(Some("remote-2".into())), &mut tracker),
+            LinuxPollDecision::SuppressedSelfWrite {
+                recovered: false,
+                next_delay: NORMAL_POLL_INTERVAL,
+            }
+        );
+        // Subsequent genuine user copy of remote-1 is captured (not permanently suppressed).
+        assert_eq!(
+            monitor.on_poll_result(Ok(Some("remote-1".into())), &mut tracker),
+            LinuxPollDecision::Capture {
+                text: "remote-1".into(),
+                recovered: false,
+                next_delay: NORMAL_POLL_INTERVAL,
+            }
+        );
+    }
+
+    #[test]
+    fn xdg_autostart_escaping_and_env_validation_handle_special_chars() {
+        assert_eq!(
+            escape_xdg_desktop_exec("/usr/bin/unisync-desktop"),
+            "/usr/bin/unisync-desktop --minimized"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec("/opt/My Apps/UniSync 100%/$bin/unisync"),
+            "\"/opt/My Apps/UniSync 100%%/\\$bin/unisync\" --minimized"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec("/usr/bin/unisync --minimized"),
+            "/usr/bin/unisync --minimized"
+        );
+        assert!(resolve_xdg_autostart_dir(None, None).is_err());
+        assert!(resolve_xdg_autostart_dir(Some(OsStr::new("")), Some(OsStr::new(""))).is_err());
+        assert_eq!(
+            resolve_xdg_autostart_dir(None, Some(OsStr::new("/home/alice"))).unwrap(),
+            PathBuf::from("/home/alice/.config/autostart")
+        );
+        assert!(wayland_exclusion_blocks_capture(
+            Some(OsStr::new("wayland-0")),
+            Some(OsStr::new(":0")),
+            &[],
+            &["KeePassXC".into()]
+        ));
+        assert!(!wayland_exclusion_blocks_capture(
+            Some(OsStr::new("")),
+            Some(OsStr::new(":0")),
+            &[],
+            &["KeePassXC".into()]
+        ));
+    }
+
+    #[test]
+    fn spilled_large_text_with_blob_ref_applies_under_text_only_and_size_limit() {
+        use unisync_protocol::{BlobRef, DeviceId, PasteRepresentation, PasteType};
+        use uuid::Uuid;
+
+        let dev = DeviceId::from_ed25519_pub(&[7u8; 32]);
+        let hlc = HlcTimestamp::new(1_000, 0, dev);
+        let spilled_text = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: [0x42; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(b"8 KiB preview...".to_vec()),
+                blob_ref: Some(BlobRef {
+                    blob_hash: [0x42; 32],
+                    total_size_bytes: 96 * 1024,
+                    file_name: None,
+                    image_width: None,
+                    image_height: None,
+                    thumbnail_bytes: None,
+                    file_manifest: Vec::new(),
+                }),
+                size_bytes: 96 * 1024,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 96 * 1024,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+
+        assert!(!is_attachment_record(&spilled_text));
+        assert_eq!(record_attachment_bytes(&spilled_text), None);
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::TextOnly,
+                    limit_bytes: 0,
+                },
+                &spilled_text
+            ),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::SizeLimit,
+                    limit_bytes: 10 * 1024,
+                },
+                &spilled_text
+            ),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::Off,
+                    limit_bytes: 0,
+                },
+                &spilled_text
+            ),
+            RemotePastePolicyDecision::HistoryOnly {
+                reason: "policy_off"
+            }
+        );
     }
 }

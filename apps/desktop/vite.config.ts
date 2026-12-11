@@ -34,6 +34,9 @@ const palette = `:root {
     .map(([name, value]) => [name, `${value}px`])), "--us-radius")}
   ${declarations(Object.fromEntries(Object.entries(tokens.motion.duration)
     .map(([name, value]) => [name, `${value}ms`])), "--us-time")}
+  ${declarations(Object.fromEntries(Object.entries(tokens.motion.easing)
+    .filter(([, value]) => typeof value === "string" && value.startsWith("cubic-bezier"))), "--us-easing")}
+  ${declarations(tokens.opacity, "--us-opacity")}
   ${declarations(px(tokens.size.control), "--us-control")}
   ${declarations(px(tokens.size.icon), "--us-icon")}
   ${declarations(Object.fromEntries(Object.entries(tokens.typography.scale).map(([name, style]) => [name, {
@@ -53,7 +56,8 @@ export default defineConfig({
     name: "unisync-design-tokens",
     enforce: "pre",
     transform(source, id) {
-      if (id.endsWith("/src/styles.css")) return `${source}\n${palette}`;
+      const cleanId = id.split("?")[0].replace(/\\/g, "/");
+      if (cleanId.endsWith("/src/styles.css")) return `${source}\n${palette}`;
     },
   }, react(), tailwindcss()],
   clearScreen: false,

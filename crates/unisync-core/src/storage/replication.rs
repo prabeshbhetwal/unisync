@@ -16,6 +16,10 @@ use uuid::Uuid;
 /// Also bounds the JSON encoding of an encrypted mailbox envelope.
 pub(crate) const MAX_REPLICA_BYTES: usize = 256 * 1024;
 const MAX_BASE_BYTES: usize = 128 * 1024;
+/// Wait 12 hours before re-uploading an identical un-ACKed replica digest to the offline relay.
+const MAILBOX_REUPLOAD_INTERVAL_MS: u64 = 12 * 60 * 60 * 1_000;
+
+pub(crate) type AcceptedReplica = (Option<(PasteRecord, bool)>, [u8; 32]);
 
 fn valid_mutation_size(mutation: &PasteMutation, encoded_size: usize) -> bool {
     let limit = match mutation {
@@ -124,6 +128,19 @@ fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
             if let Some(html) = new_html {
                 set_text_representation(rec, PasteType::Html, "text/html", html.as_bytes());
             }
+            let (classified_type, is_code, code_lang, color_info) =
+                crate::policy::classify_text(new_text);
+            rec.primary_type = if new_html.is_some() && classified_type == PasteType::Text {
+                PasteType::Html
+            } else {
+                classified_type
+            };
+            rec.is_code_snippet = is_code;
+            rec.code_language = code_lang;
+            rec.color_info = color_info;
+            if rec.primary_type != PasteType::Url {
+                rec.url_title = None;
+            }
             rec.content_hash = super::text_content_hash(
                 new_text.as_bytes(),
                 new_html
@@ -133,7 +150,11 @@ fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
             rec.total_size_bytes = rec.representations.iter().map(|rep| rep.size_bytes).sum();
         }
         PasteMutation::SetOcrText { ocr_text, .. } => rec.ocr_text = Some(ocr_text.clone()),
-        PasteMutation::SetUrlTitle { url_title, .. } => rec.url_title = Some(url_title.clone()),
+        PasteMutation::SetUrlTitle { url_title, .. } => {
+            if rec.primary_type == PasteType::Url {
+                rec.url_title = Some(url_title.clone());
+            }
+        }
     }
     rec.updated_hlc = rec.updated_hlc.max(mutation.hlc());
 }
@@ -262,6 +283,24 @@ impl Storage {
         local_only: bool,
         legacy_remote: bool,
     ) -> Result<bool, StorageError> {
+        self.apply_mutation_with_peer(mutation, local_only, legacy_remote, None)
+    }
+
+    pub(crate) fn apply_legacy_remote_mutation(
+        &self,
+        mutation: &PasteMutation,
+        peer_platform: PlatformKind,
+    ) -> Result<bool, StorageError> {
+        self.apply_mutation_with_peer(mutation, false, true, Some(peer_platform))
+    }
+
+    fn apply_mutation_with_peer(
+        &self,
+        mutation: &PasteMutation,
+        local_only: bool,
+        legacy_remote: bool,
+        legacy_peer_platform: Option<PlatformKind>,
+    ) -> Result<bool, StorageError> {
         let bytes = encode(mutation)?;
         if !valid_mutation_size(mutation, bytes.len()) {
             return Err(StorageError::Replication(
@@ -290,9 +329,12 @@ impl Storage {
             if !matches!(mutation, PasteMutation::Delete { .. }) {
                 return Ok(false);
             }
+            let now = super::now_unix_ms() as i64;
             let changed = tx.execute(
-                "UPDATE paste_items SET local_only_deleted = 1 WHERE id = ?1 AND local_only_deleted = 0",
-                [id.to_string()],
+                "UPDATE paste_items
+                 SET local_only_deleted = 1, deleted_at_ms = COALESCE(deleted_at_ms, ?2)
+                 WHERE id = ?1 AND local_only_deleted = 0",
+                params![id.to_string(), now],
             )? > 0;
             tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", [id.to_string()])?;
             if changed {
@@ -303,7 +345,15 @@ impl Storage {
             return Ok(changed);
         }
         if let Some(mut state) = replica_state(&tx, id)? {
-            if legacy_remote
+            let allowed_by_scope = match legacy_peer_platform {
+                None => !legacy_remote,
+                Some(platform) => match state.scope {
+                    SharingScope::Local => false,
+                    SharingScope::NonApple => !platform.is_apple(),
+                    SharingScope::Circle => true,
+                },
+            };
+            if !allowed_by_scope
                 || mutation.hlc() < state.base.created_hlc
                 || !merge_mutation(&mut state.mutations, mutation)?
             {
@@ -361,7 +411,7 @@ impl Storage {
         &self,
         incoming: &ReplicaState,
         live_from: Option<DeviceId>,
-    ) -> Result<(Option<(PasteRecord, bool)>, [u8; 32]), StorageError> {
+    ) -> Result<AcceptedReplica, StorageError> {
         incoming
             .base
             .validate_file_paths()
@@ -438,10 +488,21 @@ impl Storage {
             changed = state != previous;
         }
         let rec = materialize(&state);
+        let local_only_deleted: bool = tx
+            .query_row(
+                "SELECT local_only_deleted != 0 FROM paste_items WHERE id = ?1",
+                [&item],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         if changed {
             save_state(&tx, &state)?;
             write_paste_row(&tx, &rec, &[])?;
-            if !rec.is_deleted && matches!(rec.primary_type, PasteType::File | PasteType::Image) {
+            if !rec.is_deleted
+                && !local_only_deleted
+                && matches!(rec.primary_type, PasteType::File | PasteType::Image)
+            {
                 tx.execute(
                     "INSERT OR IGNORE INTO clipboard_downloads (item_id, next_attempt_ms)
                      SELECT id, ?2 FROM paste_items WHERE id = ?1 AND local_only_deleted = 0",
@@ -453,13 +514,14 @@ impl Storage {
             }
             update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
         }
-        let applied_live = live_from == Some(rec.origin_device_id)
+        let applied_live = !local_only_deleted
+            && live_from == Some(rec.origin_device_id)
             && !rec.is_deleted
             && incoming.base.updated_hlc == state.base.updated_hlc
             && live::record_live_receipt(&tx, &state.base)?;
         tx.commit()?;
         Ok((
-            (changed || applied_live).then_some((rec, applied_live)),
+            (!local_only_deleted && (changed || applied_live)).then_some((rec, applied_live)),
             digest,
         ))
     }
@@ -551,7 +613,7 @@ impl Storage {
              ORDER BY COALESCE(u.sent_at, 0), s.item_id LIMIT ?6",
         )?;
         let minimum_scope = if platform.is_apple() { 2 } else { 1 };
-        let retry_before = super::now_unix_ms().saturating_sub(300_000) as i64;
+        let retry_before = super::now_unix_ms().saturating_sub(MAILBOX_REUPLOAD_INTERVAL_MS) as i64;
         let rows = stmt.query_map(
             params![
                 peer.to_hex(),

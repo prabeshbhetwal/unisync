@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export const accents = [
   "indigo",
@@ -26,25 +26,46 @@ export function useAppearance() {
       return { theme: "system", accent: "indigo" };
     }
   });
+  const mounted = useRef(false);
+
   useEffect(() => {
     const media = matchMedia("(prefers-color-scheme: dark)");
-    const apply = () => {
-      document.documentElement.dataset.theme =
-        preferences.theme === "system"
-          ? media.matches
-            ? "dark"
-            : "light"
-          : preferences.theme;
-      document.documentElement.dataset.accent = preferences.accent;
+    const apply = (instant: boolean) => {
+      const root = document.documentElement;
+      const update = () => {
+        root.dataset.theme =
+          preferences.theme === "system"
+            ? media.matches
+              ? "dark"
+              : "light"
+            : preferences.theme;
+        root.dataset.accent = preferences.accent;
+      };
+      if (instant) {
+        update();
+        return;
+      }
+      root.classList.add("theme-switching");
+      update();
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          root.classList.remove("theme-switching");
+        });
+      });
     };
-    apply();
+    apply(!mounted.current);
+    mounted.current = true;
     try {
       localStorage.setItem("unisync.appearance", JSON.stringify(preferences));
     } catch {
       /* Session-only appearance */
     }
-    media.addEventListener("change", apply);
-    return () => media.removeEventListener("change", apply);
+    const onMediaChange = () => apply(false);
+    media.addEventListener("change", onMediaChange);
+    return () => {
+      media.removeEventListener("change", onMediaChange);
+      document.documentElement.classList.remove("theme-switching");
+    };
   }, [preferences]);
   return { ...preferences, set };
 }

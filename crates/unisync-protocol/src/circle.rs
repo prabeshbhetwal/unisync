@@ -82,7 +82,7 @@ impl CircleEpoch {
 
 /// Full circle state transferred ONLY over an authenticated & encrypted channel
 /// (SPAKE2 `k_handshake_aead` during pairing or mTLS during live sync).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CircleSnapshot {
     pub latest_epoch: CircleEpoch,
     pub epoch_chain: Vec<CircleEpoch>,
@@ -97,11 +97,22 @@ pub struct CircleSnapshot {
     pub key_epoch_hash: Option<[u8; 32]>,
 }
 
+impl std::fmt::Debug for CircleSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleSnapshot")
+            .field("latest_epoch", &self.latest_epoch)
+            .field("epoch_chain_len", &self.epoch_chain.len())
+            .field("circle_secret_epoch_key", &"[REDACTED]")
+            .field("key_epoch_hash", &self.key_epoch_hash)
+            .finish()
+    }
+}
+
 /// Authenticated delivery of the circle epoch secret over an mTLS session to an active member.
 ///
 /// Bound to a specific rotation epoch by both number and hash so a grant minted on a competing
 /// branch, or for a superseded rotation, can never be installed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CircleKeyGrant {
     pub circle_id: CircleId,
     /// Epoch number of the `Create` / `RevokeMember` epoch that minted this key.
@@ -111,4 +122,16 @@ pub struct CircleKeyGrant {
     pub circle_secret_epoch_key: [u8; 32],
     /// `false` when the granter itself only holds a legacy (unverified) key.
     pub verified: bool,
+}
+
+impl std::fmt::Debug for CircleKeyGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleKeyGrant")
+            .field("circle_id", &self.circle_id)
+            .field("key_epoch", &self.key_epoch)
+            .field("rotation_epoch_hash", &self.rotation_epoch_hash)
+            .field("circle_secret_epoch_key", &"[REDACTED]")
+            .field("verified", &self.verified)
+            .finish()
+    }
 }

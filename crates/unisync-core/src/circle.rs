@@ -2,11 +2,13 @@ use crate::clock::now_unix_ms;
 use crate::crypto::{verify_ed25519, CryptoError, DeviceIdentity};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use std::fmt;
 use thiserror::Error;
 use unisync_protocol::{
     CircleAction, CircleEpoch, CircleEpochBody, CircleId, CircleKeyGrant, CircleSnapshot, DeviceId,
     DeviceProfile,
 };
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Maximum number of out-of-order key grants buffered while waiting for their rotation epoch.
 const MAX_PENDING_KEY_GRANTS: usize = 32;
@@ -97,13 +99,29 @@ pub enum ReplayOp {
     Add(DeviceProfile),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct PendingKey {
+    #[zeroize(skip)]
     key_epoch: u64,
+    #[zeroize(skip)]
     rotation_hash: Option<[u8; 32]>,
     key: [u8; 32],
+    #[zeroize(skip)]
     verified: bool,
+    #[zeroize(skip)]
     granter: DeviceId,
+}
+
+impl fmt::Debug for PendingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingKey")
+            .field("key_epoch", &self.key_epoch)
+            .field("rotation_hash", &self.rotation_hash)
+            .field("key", &"<redacted>")
+            .field("verified", &self.verified)
+            .field("granter", &self.granter)
+            .finish()
+    }
 }
 
 /// Manages a cryptographically signed, hash-chained Device Circle.
@@ -284,6 +302,47 @@ impl CircleManager {
         Ok(signed)
     }
 
+    /// Signs `epoch + 1` updating this device's own profile (name, endpoints, iroh node ID, etc.).
+    pub fn update_profile(
+        &mut self,
+        author_identity: &DeviceIdentity,
+        updated_profile: DeviceProfile,
+    ) -> Result<CircleEpoch, CircleError> {
+        if !self.is_active_member(&author_identity.device_id()) {
+            return Err(CircleError::UnauthorizedAuthor(author_identity.device_id()));
+        }
+        if updated_profile.device_id != author_identity.device_id()
+            || updated_profile.ed25519_pub != author_identity.ed25519_public_bytes()
+        {
+            return Err(CircleError::InvalidState(
+                "updated profile does not match author identity".into(),
+            ));
+        }
+        let prev = &self.snapshot.latest_epoch;
+        let prev_hash = prev.epoch_hash()?;
+        let mut members = prev.body.members.clone();
+        members.retain(|m| m.device_id != updated_profile.device_id);
+        members.push(updated_profile.clone());
+        members.sort_by_key(|m| m.device_id);
+
+        let body = CircleEpochBody {
+            circle_id: prev.body.circle_id,
+            epoch: prev.body.epoch + 1,
+            prev_epoch_hash: prev_hash,
+            author_device_id: author_identity.device_id(),
+            timestamp_ms: now_unix_ms(),
+            action: CircleAction::UpdateProfile {
+                profile: updated_profile,
+            },
+            members,
+            revoked_ids: prev.body.revoked_ids.clone(),
+        };
+        let signed = sign_epoch(body, author_identity)?;
+        self.snapshot.epoch_chain.push(signed.clone());
+        self.snapshot.latest_epoch = signed.clone();
+        Ok(signed)
+    }
+
     /// Signs `epoch + 1` revoking `target` AND rotates the 256-bit `circle_secret_epoch_key`.
     pub fn revoke_member(
         &mut self,
@@ -293,6 +352,16 @@ impl CircleManager {
     ) -> Result<(CircleEpoch, [u8; 32]), CircleError> {
         if !self.is_active_member(&author_identity.device_id()) {
             return Err(CircleError::UnauthorizedAuthor(author_identity.device_id()));
+        }
+        if target == author_identity.device_id() {
+            return Err(CircleError::InvalidState(
+                "cannot revoke own device from circle".into(),
+            ));
+        }
+        if !self.is_active_member(&target) {
+            return Err(CircleError::InvalidState(
+                "target device is not an active member of the circle".into(),
+            ));
         }
         let prev = &self.snapshot.latest_epoch;
         let prev_hash = prev.epoch_hash()?;
@@ -327,6 +396,7 @@ impl CircleManager {
 
         self.snapshot.epoch_chain.push(signed.clone());
         self.snapshot.latest_epoch = signed.clone();
+        self.snapshot.circle_secret_epoch_key.zeroize();
         self.snapshot.circle_secret_epoch_key = new_secret;
         self.snapshot.key_epoch_hash = Some(signed_hash);
         Ok((signed, new_secret))
@@ -646,11 +716,17 @@ impl CircleManager {
 
     /// Operations from an orphaned branch that `self_id` must re-sign on the adopted head:
     /// sticky revocations (by authors still active, of targets still active, never self) and
-    /// re-admission of devices `self_id` itself paired (unless revoked anywhere).
+    /// re-admission of devices `self_id` itself paired (unless revoked at or after the fork).
     pub fn replay_plan(&self, orphaned: &[CircleEpoch], self_id: DeviceId) -> Vec<ReplayOp> {
-        let head = &self.snapshot.latest_epoch.body;
-        let revoked_on_orphan: Vec<DeviceId> = orphaned
+        let Some(first_orphan) = orphaned.first() else {
+            return Vec::new();
+        };
+        let fork_epoch = first_orphan.body.epoch;
+        let revoked_on_winning_since_fork: Vec<DeviceId> = self
+            .snapshot
+            .epoch_chain
             .iter()
+            .filter(|e| e.body.epoch >= fork_epoch)
             .filter_map(|e| match &e.body.action {
                 CircleAction::RevokeMember {
                     revoked_device_id, ..
@@ -680,14 +756,22 @@ impl CircleManager {
                     }
                 }
                 CircleAction::AddMember { member } => {
+                    let revoked_later_on_orphan = orphaned.iter().any(|later| {
+                        later.body.epoch >= ep.body.epoch
+                            && matches!(
+                                &later.body.action,
+                                CircleAction::RevokeMember { revoked_device_id, .. }
+                                if *revoked_device_id == member.device_id
+                            )
+                    });
                     let dup = ops
                         .iter()
                         .any(|o| matches!(o, ReplayOp::Add(m) if m.device_id == member.device_id));
                     if !dup
                         && ep.body.author_device_id == self_id
                         && !self.is_active_member(&member.device_id)
-                        && !head.revoked_ids.contains(&member.device_id)
-                        && !revoked_on_orphan.contains(&member.device_id)
+                        && !revoked_on_winning_since_fork.contains(&member.device_id)
+                        && !revoked_later_on_orphan
                     {
                         ops.push(ReplayOp::Add(member.clone()));
                     }
@@ -1282,5 +1366,76 @@ mod tests {
         let (ep, _) = mac_c.revoke_member(&mac.id, did(&win), "x").unwrap();
         legacy2.apply_remote_epoch(ep).unwrap();
         assert_eq!(legacy2.key_status(), KeyStatus::Stale);
+    }
+
+    #[test]
+    fn revoke_member_blocks_self_and_non_member_and_update_profile_signs_epoch() {
+        let (mac, win, outsider) = (dev("mac"), dev("win"), dev("outsider"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+
+        // Self-revocation and revoking a non-member must fail cleanly.
+        assert!(matches!(
+            mac_c.revoke_member(&mac.id, did(&mac), "oops"),
+            Err(CircleError::InvalidState(_))
+        ));
+        assert!(matches!(
+            mac_c.revoke_member(&mac.id, did(&outsider), "unknown"),
+            Err(CircleError::InvalidState(_))
+        ));
+
+        // UpdateProfile signs a valid epoch and updates active member display name.
+        let mut renamed = mac.prof.clone();
+        renamed.device_name = "PraBookPro-Renamed".into();
+        let ep = mac_c.update_profile(&mac.id, renamed).unwrap();
+        assert_eq!(
+            mac_c
+                .active_members()
+                .iter()
+                .find(|m| m.device_id == did(&mac))
+                .unwrap()
+                .device_name,
+            "PraBookPro-Renamed"
+        );
+        let win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+        assert_eq!(win_c.current_epoch(), ep.body.epoch);
+        assert_eq!(
+            win_c
+                .active_members()
+                .iter()
+                .find(|m| m.device_id == did(&mac))
+                .unwrap()
+                .device_name,
+            "PraBookPro-Renamed"
+        );
+    }
+
+    #[test]
+    fn replay_plan_replays_orphaned_repair_after_prior_revocation() {
+        let (mac, win, phone, tablet) = (dev("mac"), dev("win"), dev("phone"), dev("tablet"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap(); // 1
+        mac_c.add_member(&mac.id, phone.prof.clone()).unwrap(); // 2
+        mac_c.revoke_member(&mac.id, did(&phone), "factory reset").unwrap(); // 3
+        let mut win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+
+        // Fork at epoch 4: win re-pairs phone while founder adds tablet (founder wins seniority).
+        win_c.add_member(&win.id, phone.prof.clone()).unwrap(); // 4 (losing branch)
+        mac_c.add_member(&mac.id, tablet.prof.clone()).unwrap(); // 4' (winning branch)
+
+        let ChainMerge::SwitchedFork {
+            fork_epoch,
+            orphaned,
+        } = pull(&mut win_c, &mac_c, did(&mac))
+        else {
+            panic!("founder's branch must win");
+        };
+        assert_eq!(fork_epoch, 4);
+        assert!(!win_c.is_active_member(&did(&phone)));
+
+        // Because phone's revocation happened at epoch 3 (< fork_epoch 4) and the winning branch
+        // did NOT re-revoke phone at/after fork_epoch, win's orphaned re-pair MUST be replayed!
+        let plan = win_c.replay_plan(&orphaned, did(&win));
+        assert_eq!(plan, vec![ReplayOp::Add(phone.prof.clone())]);
     }
 }

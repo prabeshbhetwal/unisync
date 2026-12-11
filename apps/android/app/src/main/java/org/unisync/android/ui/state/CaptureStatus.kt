@@ -15,21 +15,21 @@ data class CaptureLayers(
 
 enum class CaptureCoverage(val label: String, val explanation: String) {
     KEYBOARD(
-        "Keyboard active",
-        "While selected as the default keyboard, UniSync can read copies even when the keyboard panel is hidden."
+        "Clipboard switcher active",
+        "UniSync Clipboard Keyboard is enabled for one-tap history pasting and grabbing from any text field — tap ⌨ anytime to return to your typing keyboard."
     ),
     SHORTCUTS(
-        "Shortcuts available",
-        "Keep your usual keyboard and use Share → UniSync from the source app. The tile grabs the current clipboard on demand."
+        "Shortcuts ready",
+        "Keep your usual typing keyboard and use the Quick Settings tile or Share → UniSync from any app to sync on demand."
     ),
     BASIC(
         "App and Share",
-        "Keep your usual keyboard and use Share → UniSync in the source app. You can also copy and return here to grab the clipboard."
+        "Keep your usual typing keyboard and use Share → UniSync in any app, or open UniSync to capture your clipboard."
     )
 }
 
 fun CaptureLayers.coverage(): CaptureCoverage = when {
-    imeDefault -> CaptureCoverage.KEYBOARD
+    imeEnabled -> CaptureCoverage.KEYBOARD
     tileAdded -> CaptureCoverage.SHORTCUTS
     else -> CaptureCoverage.BASIC
 }

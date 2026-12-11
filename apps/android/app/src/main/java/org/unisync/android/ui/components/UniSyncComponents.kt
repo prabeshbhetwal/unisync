@@ -1,5 +1,6 @@
 package org.unisync.android.ui.components
 
+import android.animation.ValueAnimator
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,10 +9,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,10 +20,13 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -38,8 +42,10 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -104,7 +110,7 @@ private fun pillTone(style: PillStyle): ChipTone {
     }
 }
 
-/** Pill: height 20, radius full, `micro` text, optional 12 dp glyph (status is never color-only). */
+/** Pill: min height 20 dp (expands at 200% font scale), radius full, `micro` text, optional 12 dp glyph. */
 @Composable
 fun UniSyncPill(
     text: String,
@@ -116,11 +122,11 @@ fun UniSyncPill(
     val tone = pillTone(style)
     Row(
         modifier = modifier
-            .height(20.dp)
+            .heightIn(min = 20.dp)
             .clip(CircleShape)
             .background(tone.bg)
             .border(1.dp, tone.border, CircleShape)
-            .padding(horizontal = 6.dp),
+            .padding(horizontal = 6.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
@@ -150,16 +156,16 @@ fun transportColor(tier: TransportTier): Color {
     }
 }
 
-/** Transport badge: 6 dp dot + `micro` label on `surface.overlay`, height 18, radius full. */
+/** Transport badge: 6 dp dot + `micro` label on `surface.overlay`, min height 18 dp, radius full. */
 @Composable
 fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
     val color = transportColor(tier)
     Row(
         modifier = modifier
-            .height(18.dp)
+            .heightIn(min = 18.dp)
             .clip(CircleShape)
             .background(UniSyncTheme.colors.surface.overlay)
-            .padding(horizontal = 7.dp)
+            .padding(horizontal = 7.dp, vertical = 2.dp)
             .semantics { contentDescription = "Transport: ${tier.label}" },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -174,7 +180,11 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
     }
 }
 
-/** The persistent E2EE status chip in the top bar. */
+/**
+ * Persistent E2EE status chip in the top bar (DESIGN.md §3.5 & §14.3):
+ * full 48 dp clickable hit target on the outer box, polite TalkBack live region,
+ * and reduced-motion guard via `ValueAnimator.areAnimatorsEnabled()`.
+ */
 @Composable
 fun E2eeStatusChip(model: E2eeChipModel, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val c = UniSyncTheme.colors.e2ee
@@ -190,7 +200,8 @@ fun E2eeStatusChip(model: E2eeChipModel, onClick: () -> Unit, modifier: Modifier
         E2eeState.IDLE -> UniSyncIcons.ShieldIdle
         E2eeState.VIA_RELAY -> UniSyncIcons.CloudLock
     }
-    val spin = if (model.state == E2eeState.SYNCING) {
+    val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
+    val spin = if (model.state == E2eeState.SYNCING && animatorsEnabled) {
         val t = rememberInfiniteTransition(label = "e2ee-spin")
         val angle by t.animateFloat(
             initialValue = 0f,
@@ -205,17 +216,22 @@ fun E2eeStatusChip(model: E2eeChipModel, onClick: () -> Unit, modifier: Modifier
     Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .semantics { contentDescription = model.description },
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                contentDescription = model.description
+                liveRegion = LiveRegionMode.Polite
+            },
         contentAlignment = Alignment.Center
     ) {
         Row(
             modifier = Modifier
-                .height(32.dp)
+                .heightIn(min = 32.dp)
                 .clip(CircleShape)
                 .background(tone.bg)
                 .border(1.dp, tone.border, CircleShape)
-                .clickable(role = Role.Button, onClick = onClick)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -280,7 +296,7 @@ fun UniSyncIconButton(
 
 /**
  * Segmented control (System / Dark / Light, Add-device mode, …):
- * track `surface.overlay`, selected segment `accent.subtle` / `accent.fg`.
+ * track `surface.overlay`, selected segment `accent.subtle` / `accent.fg`, >= 48 dp hit targets.
  */
 @Composable
 fun <T> SegmentedControl(
@@ -297,7 +313,8 @@ fun <T> SegmentedControl(
             .clip(RoundedCornerShape(12.dp))
             .background(c.surface.overlay)
             .border(1.dp, c.border.default, RoundedCornerShape(12.dp))
-            .padding(3.dp),
+            .padding(3.dp)
+            .selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         options.forEach { option ->
@@ -305,7 +322,7 @@ fun <T> SegmentedControl(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(40.dp)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(9.dp))
                     .background(if (isSelected) c.accent.subtle else Color.Transparent)
                     .border(
@@ -313,8 +330,8 @@ fun <T> SegmentedControl(
                         if (isSelected) c.accent.border else Color.Transparent,
                         RoundedCornerShape(9.dp)
                     )
-                    .clickable(role = Role.RadioButton) { onSelect(option) }
-                    .padding(horizontal = 8.dp),
+                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelect(option) }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
@@ -327,7 +344,8 @@ fun <T> SegmentedControl(
                     text = label(option),
                     style = MaterialTheme.typography.labelLarge,
                     color = fg,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

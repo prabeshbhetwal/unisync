@@ -29,6 +29,28 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".unisync-data"))
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = term {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
@@ -62,7 +84,7 @@ async fn main() {
             srv.local_addr,
             tok_path.display()
         );
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
         srv.shutdown();
     } else if let Err(e) = run_stdio_server(handler).await {
         eprintln!("MCP stdio error: {e}");

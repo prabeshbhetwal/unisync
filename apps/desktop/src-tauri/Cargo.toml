@@ -1,6 +1,6 @@
 [package]
 name = "unisync-desktop"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "UniSync cross-platform E2EE universal clipboard & unlimited file sharing desktop application (Tauri 2)"
@@ -35,7 +35,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 unisync-platform-windows = { path = "../../../crates/unisync-platform-windows" }
-windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

@@ -48,11 +48,9 @@ fn main() {
         .define("LTC_NO_ASM", None)
         .warnings(false);
 
-    if target_os == "android" {
-        sc.define("SQLITE_TEMP_STORE", Some("3"));
-    } else {
-        sc.define("SQLITE_TEMP_STORE", Some("2"));
-    }
+    // Always keep SQLite temporary tables / sort buffers in RAM so decrypted clipboard
+    // contents never spill to OS temp files on any platform.
+    sc.define("SQLITE_TEMP_STORE", Some("3"));
 
     if target_os == "windows" {
         sc.define("_POSIX_THREAD_SAFE_FUNCTIONS", None);

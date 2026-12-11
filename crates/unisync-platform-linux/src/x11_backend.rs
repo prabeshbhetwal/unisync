@@ -13,13 +13,18 @@ use crate::media::{
     advertised_has_gnome_file_format, advertised_has_uri_list_format,
     decode_and_normalize_captured_image, decode_html_bytes, normalize_existing_linux_paths,
     parse_gnome_copied_files, parse_uri_list, resolve_linux_snapshot_disposition,
-    trim_rtf_nul_padding, LinuxCaptureSelection, LinuxSnapshotDisposition,
+    text_preempts_linux_image, trim_rtf_nul_padding, LinuxCaptureSelection,
+    LinuxSnapshotDisposition,
 };
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 use tracing::{debug, warn};
 use unisync_core::{
     evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
@@ -52,6 +57,7 @@ struct X11Atoms {
     incr: Atom,
     atom_pair: Atom,
     sel_prop: Atom,
+    ts_prop: Atom,
     wake: Atom,
     origin_marker: Atom,
     net_wm_pid: Atom,
@@ -75,6 +81,7 @@ impl X11Atoms {
             incr: intern("INCR")?,
             atom_pair: intern("ATOM_PAIR")?,
             sel_prop: intern("_UNISYNC_SEL_PROP")?,
+            ts_prop: intern("_UNISYNC_TS_PROP")?,
             wake: intern("_UNISYNC_WAKE")?,
             origin_marker: intern(ORIGIN_MARKER_MIME)?,
             net_wm_pid: intern("_NET_WM_PID")?,
@@ -89,7 +96,7 @@ struct PendingWriteCommand {
 }
 
 struct OwnerThreadShared {
-    pending: Mutex<Option<PendingWriteCommand>>,
+    pending: Mutex<VecDeque<PendingWriteCommand>>,
     owner_window: Window,
 }
 
@@ -128,7 +135,7 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
         ));
     }
 
-    let mut guard = owner_slot().lock().expect("x11 owner slot lock");
+    let mut guard = lock_unpoisoned(owner_slot());
     if let Some(existing) = guard.as_ref() {
         if existing.display_key == key {
             return Ok(existing.clone());
@@ -167,7 +174,7 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
     })?;
 
     let shared = Arc::new(OwnerThreadShared {
-        pending: Mutex::new(None),
+        pending: Mutex::new(VecDeque::new()),
         owner_window,
     });
     let thread_shared = shared.clone();
@@ -204,6 +211,51 @@ struct ServedPayload {
     ownership_time: u32,
 }
 
+fn unsubscribe_requestor(conn: &RustConnection, requestor: Window) {
+    let _ = conn.change_window_attributes(
+        requestor,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+    );
+}
+
+/// Obtains a genuine X11 server timestamp (ICCCM 2.1) by appending a zero-byte property on
+/// our own window and reading `PropertyNotify.time`, buffering any unrelated events so none
+/// are lost.
+fn obtain_server_timestamp(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    owner_window: Window,
+    buffered_events: &mut VecDeque<Event>,
+) -> u32 {
+    if conn
+        .change_property8(
+            PropMode::APPEND,
+            owner_window,
+            atoms.ts_prop,
+            AtomEnum::STRING,
+            &[],
+        )
+        .is_err()
+        || conn.flush().is_err()
+    {
+        return CURRENT_TIME;
+    }
+    let deadline = Instant::now() + Duration::from_millis(80);
+    while Instant::now() < deadline {
+        match conn.poll_for_event() {
+            Ok(Some(Event::PropertyNotify(pn)))
+                if pn.window == owner_window && pn.atom == atoms.ts_prop =>
+            {
+                return pn.time;
+            }
+            Ok(Some(other)) => buffered_events.push_back(other),
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(_) => break,
+        }
+    }
+    CURRENT_TIME
+}
+
 fn run_x11_owner_loop(
     conn: RustConnection,
     atoms: X11Atoms,
@@ -213,44 +265,67 @@ fn run_x11_owner_loop(
     let mut atom_cache: HashMap<String, Atom> = HashMap::new();
     let mut current: Option<ServedPayload> = None;
     let mut incr_transfers: HashMap<(Window, Atom), ActiveIncrTransfer> = HashMap::new();
+    let mut buffered_events: VecDeque<Event> = VecDeque::new();
     let max_chunk = (conn.maximum_request_bytes() / 2).clamp(4096, 128 * 1024);
 
     loop {
-        let event = match conn.wait_for_event() {
-            Ok(ev) => ev,
-            Err(err) => {
-                warn!(display = display_key, "X11 selection owner disconnected: {err}");
-                let mut slot = owner_slot().lock().expect("x11 owner slot lock");
-                if slot
-                    .as_ref()
-                    .is_some_and(|h| h.shared.owner_window == shared.owner_window)
-                {
-                    *slot = None;
+        let event = if let Some(ev) = buffered_events.pop_front() {
+            ev
+        } else {
+            match conn.wait_for_event() {
+                Ok(ev) => ev,
+                Err(err) => {
+                    warn!(display = display_key, "X11 selection owner disconnected: {err}");
+                    let mut slot = lock_unpoisoned(owner_slot());
+                    if slot
+                        .as_ref()
+                        .is_some_and(|h| h.shared.owner_window == shared.owner_window)
+                    {
+                        *slot = None;
+                    }
+                    break;
                 }
-                break;
             }
         };
 
-        // Prune abandoned INCR transfers
+        // Prune abandoned INCR transfers and release foreign-window event subscriptions
         if !incr_transfers.is_empty() {
-            incr_transfers.retain(|_, tr| tr.started_at.elapsed() < INCR_STALE_TIMEOUT);
+            let stale_keys: Vec<(Window, Atom)> = incr_transfers
+                .iter()
+                .filter(|(_, tr)| tr.started_at.elapsed() >= INCR_STALE_TIMEOUT)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in stale_keys {
+                incr_transfers.remove(&key);
+                let still_active_for_win = incr_transfers.keys().any(|(w, _)| *w == key.0);
+                if !still_active_for_win {
+                    unsubscribe_requestor(&conn, key.0);
+                }
+            }
         }
 
         match event {
             Event::ClientMessage(msg) if msg.type_ == atoms.wake => {
-                let cmd = shared.pending.lock().expect("x11 pending lock").take();
-                if let Some(cmd) = cmd {
+                while let Some(cmd) = lock_unpoisoned(&shared.pending).pop_front() {
+                    let ts = obtain_server_timestamp(
+                        &conn,
+                        atoms,
+                        shared.owner_window,
+                        &mut buffered_events,
+                    );
                     let res = install_served_payload(
                         &conn,
                         atoms,
                         shared.owner_window,
+                        ts,
                         &mut atom_cache,
                         cmd.targets,
                         cmd.origin_value,
                     );
                     match res {
                         Ok(served) => {
-                            incr_transfers.clear();
+                            // Keep active INCR transfers alive (they own Arc<Vec<u8>>) so an in-flight
+                            // large paste finishes cleanly even if another remote clip arrives.
                             current = Some(served);
                             let _ = cmd.ack.send(Ok(()));
                         }
@@ -272,6 +347,7 @@ fn run_x11_owner_loop(
             }
             Event::PropertyNotify(prop) if prop.state == Property::DELETE => {
                 let key = (prop.window, prop.atom);
+                let mut finished = false;
                 if let Some(tr) = incr_transfers.get_mut(&key) {
                     if tr.offset >= tr.data.len() {
                         let _ = conn.change_property8(
@@ -282,7 +358,7 @@ fn run_x11_owner_loop(
                             &[],
                         );
                         let _ = conn.flush();
-                        incr_transfers.remove(&key);
+                        finished = true;
                     } else {
                         let end = (tr.offset + max_chunk).min(tr.data.len());
                         let chunk = &tr.data[tr.offset..end];
@@ -297,16 +373,28 @@ fn run_x11_owner_loop(
                             )
                             .is_err()
                         {
-                            incr_transfers.remove(&key);
+                            finished = true;
                         } else {
                             let _ = conn.flush();
                         }
                     }
                 }
+                if finished {
+                    incr_transfers.remove(&key);
+                    if !incr_transfers.keys().any(|(w, _)| *w == prop.window) {
+                        unsubscribe_requestor(&conn, prop.window);
+                        let _ = conn.flush();
+                    }
+                }
             }
             Event::SelectionClear(clear) if clear.selection == atoms.clipboard => {
                 current = None;
+                let windows: Vec<Window> = incr_transfers.keys().map(|(w, _)| *w).collect();
                 incr_transfers.clear();
+                for w in windows {
+                    unsubscribe_requestor(&conn, w);
+                }
+                let _ = conn.flush();
                 debug!("UniSync lost X11 CLIPBOARD ownership to another application");
             }
             _ => {}
@@ -336,6 +424,7 @@ fn install_served_payload(
     conn: &RustConnection,
     atoms: X11Atoms,
     owner_window: Window,
+    ownership_time: u32,
     atom_cache: &mut HashMap<String, Atom>,
     targets: Vec<(String, Vec<u8>)>,
     origin_value: Vec<u8>,
@@ -352,7 +441,7 @@ fn install_served_payload(
         by_atom.insert(atom, Arc::new(bytes));
     }
 
-    conn.set_selection_owner(owner_window, atoms.clipboard, CURRENT_TIME)
+    conn.set_selection_owner(owner_window, atoms.clipboard, ownership_time)
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("set_selection_owner: {e}")))?;
     conn.flush()
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
@@ -374,7 +463,7 @@ fn install_served_payload(
     Ok(ServedPayload {
         by_atom,
         targets_list,
-        ownership_time: CURRENT_TIME,
+        ownership_time,
     })
 }
 
@@ -396,16 +485,25 @@ fn send_selection_notify(
     let _ = conn.flush();
 }
 
-fn fulfill_single_target(
-    conn: &RustConnection,
-    atoms: X11Atoms,
+struct TargetRequest {
     requestor: Window,
     target: Atom,
     property: Atom,
+}
+
+fn fulfill_single_target(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    req: TargetRequest,
     served: &ServedPayload,
     incr_transfers: &mut HashMap<(Window, Atom), ActiveIncrTransfer>,
     max_chunk: usize,
 ) -> bool {
+    let TargetRequest {
+        requestor,
+        target,
+        property,
+    } = req;
     if target == atoms.targets {
         return conn
             .change_property32(
@@ -498,16 +596,18 @@ fn handle_selection_request(
             send_selection_notify(conn, req, NONE);
             return;
         };
-        for chunk in pairs.chunks_exact_mut(2) {
+        for chunk in pairs.as_chunks_mut::<2>().0 {
             let sub_target = chunk[0];
             let sub_prop = chunk[1];
             if sub_prop == NONE
                 || !fulfill_single_target(
                     conn,
                     atoms,
-                    req.requestor,
-                    sub_target,
-                    sub_prop,
+                    TargetRequest {
+                        requestor: req.requestor,
+                        target: sub_target,
+                        property: sub_prop,
+                    },
                     served,
                     incr_transfers,
                     max_chunk,
@@ -536,9 +636,11 @@ fn handle_selection_request(
     if fulfill_single_target(
         conn,
         atoms,
-        req.requestor,
-        req.target,
-        dest_prop,
+        TargetRequest {
+            requestor: req.requestor,
+            target: req.target,
+            property: dest_prop,
+        },
         served,
         incr_transfers,
         max_chunk,
@@ -557,8 +659,8 @@ pub fn write_x11_targets(
     let handle = get_or_start_owner()?;
     let (ack_tx, ack_rx) = mpsc::channel();
     {
-        let mut pending = handle.shared.pending.lock().expect("x11 pending lock");
-        *pending = Some(PendingWriteCommand {
+        let mut pending = lock_unpoisoned(&handle.shared.pending);
+        pending.push_back(PendingWriteCommand {
             targets,
             origin_value,
             ack: ack_tx,
@@ -572,14 +674,14 @@ pub fn write_x11_targets(
         [1u32, 0, 0, 0, 0],
     );
     let wake_res = {
-        let wake_conn = handle.wake_conn.lock().expect("x11 wake conn lock");
+        let wake_conn = lock_unpoisoned(&handle.wake_conn);
         wake_conn
             .send_event(false, handle.shared.owner_window, EventMask::NO_EVENT, wake_msg)
             .and_then(|_| wake_conn.flush())
     };
     if let Err(err) = wake_res {
         // Invalidate stale owner handle so the next attempt reconnects cleanly.
-        let mut slot = owner_slot().lock().expect("x11 owner slot lock");
+        let mut slot = lock_unpoisoned(owner_slot());
         *slot = None;
         return Err(LinuxPlatformError::BackendUnavailable(format!(
             "failed waking X11 selection owner: {err}"
@@ -685,7 +787,7 @@ fn read_selection_target_raw(
         }
         // Fast bail-out if selection owner changed or exited while waiting (prevents 1.5s stall)
         checks += 1;
-        if checks % 4 == 0 {
+        if checks.is_multiple_of(4) {
             let cur_owner = conn
                 .get_selection_owner(atoms.clipboard)
                 .ok()
@@ -822,6 +924,11 @@ impl X11ChangeWatcher {
         })
     }
 
+    /// Marks a change pending so a retried read (e.g. after `TornRead`) is not lost.
+    pub fn mark_pending(&mut self) {
+        self.initial_pending = true;
+    }
+
     /// Returns `Ok(true)` if a non-self X11 clipboard change occurred since the last check.
     pub fn poll_changed(&mut self) -> Result<bool, LinuxPlatformError> {
         if self.display_key != current_display_key() {
@@ -920,23 +1027,30 @@ fn read_x11_snapshot_with_window(
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
     let (source_app_id, source_app_name) = read_owner_attribution(conn, atoms, owner_before);
 
-    // 1. Read TARGETS first (metadata only — no sensitive payload bytes yet!)
+    // 1. Read TARGETS first (metadata only — pipeline all get_atom_name requests in 1 round-trip!)
     let mut advertised: Vec<(String, Atom)> = Vec::new();
     if let Some((_, format, raw_atoms)) =
         read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?
     {
         if format == 32 {
-            for chunk in raw_atoms.chunks_exact(4) {
-                let atom = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if atom == NONE {
-                    continue;
-                }
-                if let Ok(cookie) = conn.get_atom_name(atom) {
-                    if let Ok(reply) = cookie.reply() {
-                        let name = String::from_utf8_lossy(&reply.name).into_owned();
-                        if !name.is_empty() {
-                            advertised.push((name, atom));
-                        }
+            let cookies: Vec<_> = raw_atoms
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter_map(|chunk| {
+                    let atom = u32::from_ne_bytes(*chunk);
+                    if atom == NONE {
+                        None
+                    } else {
+                        conn.get_atom_name(atom).ok().map(|cookie| (atom, cookie))
+                    }
+                })
+                .collect();
+            for (atom, cookie) in cookies {
+                if let Ok(reply) = cookie.reply() {
+                    let name = String::from_utf8_lossy(&reply.name).into_owned();
+                    if !name.is_empty() {
+                        advertised.push((name, atom));
                     }
                 }
             }
@@ -1024,22 +1138,8 @@ fn read_x11_snapshot_with_window(
         };
     }
 
-    // 3. Read Image targets (PNG > JPEG > TIFF > BMP)
-    let mut image = None;
-    for mime in ["image/png", "image/jpeg", "image/tiff", "image/bmp", "image/x-ms-bmp"] {
-        if let Some((_, atom)) = find_advertised_atom(&advertised, &[mime]) {
-            if let Some((_, _, bytes)) =
-                read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
-            {
-                if let Some(decoded) = decode_and_normalize_captured_image(&bytes) {
-                    image = Some(decoded);
-                    break;
-                }
-            }
-        }
-    }
-
-    // 4. Read RichText (HTML / RTF) and PlainText (UTF8_STRING > text/plain;charset=utf-8 > text/plain > STRING)
+    // 3. Read RichText (HTML / RTF) and PlainText FIRST so rich-text selections with companion
+    //    bitmaps (LibreOffice/Firefox/Chrome) skip unnecessary multi-MB INCR image transfers.
     let html = if let Some((_, atom)) =
         find_advertised_atom(&advertised, &["text/html", "text/html;charset=utf-8"])
     {
@@ -1080,12 +1180,29 @@ fn read_x11_snapshot_with_window(
         }
     }
 
+    // 4. Only read Image targets (PNG > JPEG > TIFF > BMP) if rich text didn't preempt image capture.
+    let mut image = None;
+    if !text_preempts_linux_image(plain_text.as_deref(), html.as_deref(), rtf.is_some()) {
+        for mime in ["image/png", "image/jpeg", "image/tiff", "image/bmp", "image/x-ms-bmp"] {
+            if let Some((_, atom)) = find_advertised_atom(&advertised, &[mime]) {
+                if let Some((_, _, bytes)) =
+                    read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
+                {
+                    if let Some(decoded) = decode_and_normalize_captured_image(&bytes) {
+                        image = Some(decoded);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // Fallback when a legacy X11 client does not advertise TARGETS at all: probe UTF8_STRING / STRING
     if advertised.is_empty() && plain_text.is_none() && image.is_none() {
         for fallback_name in ["UTF8_STRING", "STRING"] {
             if let Ok(atom_reply) = conn
                 .intern_atom(false, fallback_name.as_bytes())
-                .and_then(|c| Ok(c.reply()))
+                .map(|c| c.reply())
             {
                 if let Ok(atom) = atom_reply.map(|r| r.atom) {
                     if let Some((_, _, bytes)) =

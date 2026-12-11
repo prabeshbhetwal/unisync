@@ -22,7 +22,7 @@ enum UniSyncTokens {
         "border.strong": "#3A4252",
         "text.primary": "#ECEFF5",
         "text.secondary": "#A8B0BF",
-        "text.tertiary": "#8C95A6",
+        "text.tertiary": "#9099AA",
         "text.disabled": "#4E5666",
         "text.inverse": "#0B0D12",
         "scrim": "#030508B8",
@@ -44,7 +44,7 @@ enum UniSyncTokens {
         "transport.meshVpn": "#6BC0FA",
         "transport.p2p": "#B49CFF",
         "transport.relay": "#F7C25A",
-        "transport.offline": "#8C95A6",
+        "transport.offline": "#9099AA",
         "contentType.text": "#A8B0BF",
         "contentType.code": "#5CD3E8",
         "contentType.url": "#6BC0FA",
@@ -87,7 +87,7 @@ enum UniSyncTokens {
         "border.strong": "#C8C2B6",
         "text.primary": "#17191E",
         "text.secondary": "#4B505B",
-        "text.tertiary": "#666B77",
+        "text.tertiary": "#5D626E",
         "text.disabled": "#A9ACB3",
         "text.inverse": "#FFFFFF",
         "scrim": "#1A1C2166",
@@ -109,7 +109,7 @@ enum UniSyncTokens {
         "transport.meshVpn": "#0A66A8",
         "transport.p2p": "#6A3FD0",
         "transport.relay": "#9A5300",
-        "transport.offline": "#666B77",
+        "transport.offline": "#5D626E",
         "contentType.text": "#4B505B",
         "contentType.code": "#0A6F80",
         "contentType.url": "#0A66A8",
@@ -132,7 +132,7 @@ enum UniSyncTokens {
         "e2ee.attention.border": "#E0C7A6",
         "code.bg": "#F7F6F2",
         "code.fg": "#23262D",
-        "code.comment": "#6E7380",
+        "code.comment": "#626773",
         "code.keyword": "#6A2FD8",
         "code.string": "#0A704F",
         "code.number": "#9A4B04",
@@ -315,18 +315,109 @@ enum UniSyncTokens {
     }
 }
 
-enum ThemeMode: String, CaseIterable, Identifiable {
+enum ThemeMode: String, CaseIterable, Identifiable, Sendable {
     case system, dark, light
     var id: String { rawValue }
 }
 
-enum AccentPalette: String, CaseIterable, Identifiable {
+enum AccentPalette: String, CaseIterable, Identifiable, Sendable {
     case indigo, teal, sky, violet, emerald, amber
     var id: String { rawValue }
     func color(_ key: String, for scheme: ColorScheme) -> Color {
         Color(hex: UniSyncTokens.accents[rawValue]?[scheme == .dark ? "dark" : "light"]?[key] ?? "#FFFFFF")
     }
     func solid(for scheme: ColorScheme) -> Color { color("solid", for: scheme) }
+    func onSolid(for scheme: ColorScheme) -> Color { color("onSolid", for: scheme) }
+    func fg(for scheme: ColorScheme) -> Color { color("fg", for: scheme) }
+
+    /// Contrast-safe fill color for Apple system controls that always render white labels over
+    /// `.tint` (such as SwiftUI's `PasteButton`), preserving >= 4.5:1 contrast across all 6 accents.
+    func whiteTextFill(for scheme: ColorScheme) -> Color {
+        if scheme == .dark {
+            let onSolidHex = UniSyncTokens.accents[rawValue]?["dark"]?["onSolid"]?.uppercased()
+            if onSolidHex == "#FFFFFF" {
+                return solid(for: .dark)
+            }
+            return solid(for: .light)
+        }
+        return solid(for: .light)
+    }
+}
+
+/// WCAG AA contrast-verified primary button style using `accent.solid` and `accent.onSolid`
+/// across all 6 accents in both Light and Dark mode (preventing white-on-amber / white-on-teal failures).
+struct UniSyncProminentButtonStyle: ButtonStyle {
+    let accent: AccentPalette
+    let schemeOverride: ColorScheme?
+    var fullWidth: Bool = false
+
+    @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(accent: AccentPalette, schemeOverride: ColorScheme? = nil, fullWidth: Bool = false) {
+        self.accent = accent
+        self.schemeOverride = schemeOverride
+        self.fullWidth = fullWidth
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let effectiveScheme = schemeOverride ?? systemScheme
+        let fill = configuration.isPressed
+            ? accent.color("solidPressed", for: effectiveScheme)
+            : accent.color("solid", for: effectiveScheme)
+        let fg = accent.color("onSolid", for: effectiveScheme)
+
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isEnabled ? fg : UniSyncTokens.color("text.disabled", effectiveScheme))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .background(
+                isEnabled ? fill : UniSyncTokens.color("surface.overlay", effectiveScheme),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .opacity(configuration.isPressed ? 0.94 : 1.0)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.985 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Secondary button style anchored to UniSync `surface.overlay` + `border.default`.
+struct UniSyncSecondaryButtonStyle: ButtonStyle {
+    let schemeOverride: ColorScheme?
+    var fullWidth: Bool = false
+
+    @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(schemeOverride: ColorScheme? = nil, fullWidth: Bool = false) {
+        self.schemeOverride = schemeOverride
+        self.fullWidth = fullWidth
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let effectiveScheme = schemeOverride ?? systemScheme
+        configuration.label
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(
+                isEnabled
+                    ? UniSyncTokens.color("text.primary", effectiveScheme)
+                    : UniSyncTokens.color("text.disabled", effectiveScheme)
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .background(
+                UniSyncTokens.color("surface.overlay", effectiveScheme).opacity(configuration.isPressed ? 0.78 : 1.0),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
+            )
+    }
 }
 
 @MainActor final class UniSyncAppearance: ObservableObject {
@@ -341,5 +432,8 @@ enum AccentPalette: String, CaseIterable, Identifiable {
     }
     var colorScheme: ColorScheme? {
         switch mode { case .system: return nil; case .dark: return .dark; case .light: return .light }
+    }
+    func effectiveScheme(for systemScheme: ColorScheme) -> ColorScheme {
+        colorScheme ?? systemScheme
     }
 }

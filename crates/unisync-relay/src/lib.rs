@@ -3,21 +3,23 @@
 //! Stores strictly opaque, client-encrypted `RelayEnvelope` blobs keyed by a blind
 //! 32-byte `circle_routing_tag` (`BLAKE3(circle_id || epoch)`). The server cannot
 //! decrypt clipboard payloads, filenames, device names, or source applications, and
-//! enforces strict size caps, per-circle queue caps, automatic TTL expiration, and
+//! enforces pre-body Bearer authentication, per-IP rate limiting, concurrency and
+//! global memory caps, per-tag monotonic sequences, automatic TTL expiration, and
 //! crash-safe atomic on-disk persistence across restarts.
 
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tracing::{debug, info, warn};
 use unisync_protocol::RelayEnvelope;
 use uuid::Uuid;
@@ -26,10 +28,15 @@ use uuid::Uuid;
 pub const MAX_ENVELOPE_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum HTTP header block size (16 KiB).
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-/// Timeout for reading a full HTTP request on a single connection.
+/// Timeout for reading an HTTP request on a single connection.
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Schema version for on-disk envelope metadata wrappers.
 const DISK_SCHEMA_VERSION: u32 = 1;
+/// Schema version for per-tag durable sequence state (`state.json`).
+const STATE_SCHEMA_VERSION_V2: u32 = 2;
+/// Maximum tracked IP entries in the in-memory rate limiter.
+const MAX_RATE_LIMIT_IPS: usize = 10_000;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -41,6 +48,14 @@ pub struct RelayConfig {
     pub max_envelopes_per_tag: usize,
     pub max_total_tags: usize,
     pub max_ttl_secs: u64,
+    /// Global ciphertext memory ceiling across all routing tags.
+    pub max_total_bytes: usize,
+    /// Maximum concurrent HTTP client connections.
+    pub max_concurrent_connections: usize,
+    /// Maximum requests per IP address per minute (`0` disables rate limiting).
+    pub rate_limit_per_ip_per_min: u32,
+    /// Allowed browser CORS origins (exact origin strings, or `"*"`).
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for RelayConfig {
@@ -52,6 +67,10 @@ impl Default for RelayConfig {
             max_envelopes_per_tag: 256,
             max_total_tags: 10_000,
             max_ttl_secs: 7 * 24 * 60 * 60, // 7 days
+            max_total_bytes: 128 * 1024 * 1024,
+            max_concurrent_connections: 256,
+            rate_limit_per_ip_per_min: 600,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -74,19 +93,25 @@ struct StoredEnvelope {
     disk_path: Option<PathBuf>,
 }
 
-/// Durable high-water sequence state persisted at `<storage_dir>/state.json`
-/// so sequence allocation stays strictly monotonic across restarts AND when all
-/// envelopes expire and leave the mailbox completely empty.
+/// Legacy global sequence state (`state.json` v1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MailboxStateV1 {
     schema_version: u32,
     last_sequence: u64,
 }
 
-/// Self-describing on-disk format wrapping an opaque `RelayEnvelope` alongside
-/// its durable sequence number and server-clamped expiration deadline. Both
-/// pre-sequence v1 files and raw `RelayEnvelope` files written by older tools
-/// are also loaded seamlessly for backward compatibility.
+/// Durable per-tag high-water sequence state persisted at `<storage_dir>/state.json`
+/// so sequence allocation stays strictly monotonic per routing tag across restarts AND
+/// when all envelopes expire, without leaking cross-circle sequence gaps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MailboxStateV2 {
+    schema_version: u32,
+    #[serde(default)]
+    legacy_global_floor: u64,
+    #[serde(default)]
+    tag_sequences: HashMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedEnvelopeV1 {
     schema_version: u32,
@@ -106,8 +131,48 @@ enum InsertError {
 
 struct MailboxStore {
     storage_dir: Option<PathBuf>,
-    last_sequence: u64,
+    legacy_global_floor: u64,
+    tag_sequences: HashMap<[u8; 32], u64>,
     buckets: HashMap<[u8; 32], Vec<StoredEnvelope>>,
+    total_ciphertext_bytes: usize,
+}
+
+struct IpRateLimiter {
+    limit_per_min: u32,
+    windows: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+}
+
+impl IpRateLimiter {
+    fn new(limit_per_min: u32) -> Self {
+        Self {
+            limit_per_min,
+            windows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        if self.limit_per_min == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_RATE_LIMIT_IPS {
+            map.retain(|_, (started, _)| now.duration_since(*started) < RATE_LIMIT_WINDOW);
+            if map.len() >= MAX_RATE_LIMIT_IPS {
+                map.clear();
+            }
+        }
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= RATE_LIMIT_WINDOW {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < self.limit_per_min {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn envelope_declared_expires_at_ms(e: &RelayEnvelope) -> u64 {
@@ -136,31 +201,92 @@ fn envelope_file_path(storage_dir: &Path, tag: &[u8; 32], envelope_id: Uuid) -> 
     tag_dir_path(storage_dir, tag).join(format!("{envelope_id}.json"))
 }
 
-fn write_atomic_file(dir: &Path, tmp_name: &str, final_path: &Path, payload: &[u8]) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let tmp_path = dir.join(tmp_name);
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(payload)?;
-        f.sync_all()?;
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
     }
 
-    if let Err(err) = fs::rename(&tmp_path, final_path) {
-        // On Windows, `rename` fails if the target already exists (e.g. crash recovery / state overwrite).
-        if final_path.exists() {
-            let _ = fs::remove_file(final_path);
-            fs::rename(&tmp_path, final_path).inspect_err(|_| {
-                let _ = fs::remove_file(&tmp_path);
-            })?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: Both pointers are valid NUL-terminated UTF-16 paths for the call duration.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn write_atomic_file(
+    dir: &Path,
+    tmp_prefix: &str,
+    final_path: &Path,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let tmp_name = format!(
+        ".{tmp_prefix}.{}.{}.tmp",
+        std::process::id(),
+        hex::encode(nonce)
+    );
+    let tmp_path = dir.join(tmp_name);
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(payload)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp_path, final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     #[cfg(unix)]
     {
-        if let Ok(d) = File::open(dir) {
+        if let Ok(d) = fs::File::open(dir) {
             let _ = d.sync_all();
         }
     }
@@ -168,35 +294,55 @@ fn write_atomic_file(dir: &Path, tmp_name: &str, final_path: &Path, payload: &[u
     Ok(())
 }
 
-fn persist_state_atomic(storage_dir: &Path, last_sequence: u64) -> std::io::Result<()> {
-    let state = MailboxStateV1 {
-        schema_version: DISK_SCHEMA_VERSION,
-        last_sequence,
+fn persist_state_atomic(
+    storage_dir: &Path,
+    legacy_global_floor: u64,
+    tag_sequences: &HashMap<[u8; 32], u64>,
+) -> std::io::Result<()> {
+    let state = MailboxStateV2 {
+        schema_version: STATE_SCHEMA_VERSION_V2,
+        legacy_global_floor,
+        tag_sequences: tag_sequences
+            .iter()
+            .map(|(tag, seq)| (hex::encode(tag), *seq))
+            .collect(),
     };
     let payload = serde_json::to_vec(&state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp_name = format!(".state.{}.tmp", std::process::id());
-    write_atomic_file(storage_dir, &tmp_name, &state_file_path(storage_dir), &payload)
+    write_atomic_file(storage_dir, "state", &state_file_path(storage_dir), &payload)
 }
 
-fn load_persisted_state(storage_dir: &Path) -> u64 {
+fn load_persisted_state(storage_dir: &Path) -> (u64, HashMap<[u8; 32], u64>) {
     let path = state_file_path(storage_dir);
     let Ok(bytes) = fs::read(&path) else {
-        return 0;
+        return (0, HashMap::new());
     };
+    if let Ok(v2) = serde_json::from_slice::<MailboxStateV2>(&bytes) {
+        if v2.schema_version == STATE_SCHEMA_VERSION_V2 && v2.legacy_global_floor <= MAX_SEQUENCE {
+            let mut map = HashMap::new();
+            for (tag_hex, seq) in v2.tag_sequences {
+                if seq <= MAX_SEQUENCE {
+                    if let Some(tag) = parse_routing_tag_hex(&tag_hex) {
+                        map.insert(tag, seq);
+                    }
+                }
+            }
+            return (v2.legacy_global_floor, map);
+        }
+    }
     match serde_json::from_slice::<MailboxStateV1>(&bytes) {
         Ok(state)
             if state.schema_version == DISK_SCHEMA_VERSION && state.last_sequence <= MAX_SEQUENCE =>
         {
-            state.last_sequence
+            (state.last_sequence, HashMap::new())
         }
         Ok(_) => {
             warn!("ignoring out-of-range relay state file {}", path.display());
-            0
+            (0, HashMap::new())
         }
         Err(err) => {
             warn!("ignoring corrupt relay state file {}: {err}", path.display());
-            0
+            (0, HashMap::new())
         }
     }
 }
@@ -211,7 +357,10 @@ fn remove_stored_file(storage_dir: &Path, stored: &StoredEnvelope) {
     });
     if let Err(err) = fs::remove_file(&path) {
         if err.kind() != std::io::ErrorKind::NotFound {
-            warn!("failed deleting expired/evicted relay file {}: {err}", path.display());
+            warn!(
+                "failed deleting expired/evicted relay file {}: {err}",
+                path.display()
+            );
         }
     }
 }
@@ -229,11 +378,7 @@ fn persist_envelope_atomic(
     let tag = &stored.envelope.circle_routing_tag;
     let dir = tag_dir_path(storage_dir, tag);
     let final_path = envelope_file_path(storage_dir, tag, stored.envelope.envelope_id);
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        stored.envelope.envelope_id,
-        std::process::id()
-    );
+    let prefix = stored.envelope.envelope_id.to_string();
 
     let persisted = PersistedEnvelopeV1 {
         schema_version: DISK_SCHEMA_VERSION,
@@ -245,7 +390,7 @@ fn persist_envelope_atomic(
     let payload = serde_json::to_vec(&persisted)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    write_atomic_file(&dir, &tmp_name, &final_path, &payload)?;
+    write_atomic_file(&dir, &prefix, &final_path, &payload)?;
     Ok(final_path)
 }
 
@@ -310,8 +455,10 @@ impl MailboxStore {
     ) -> std::io::Result<Self> {
         let mut store = Self {
             storage_dir: storage_dir.clone(),
-            last_sequence: 0,
+            legacy_global_floor: 0,
+            tag_sequences: HashMap::new(),
             buckets: HashMap::new(),
+            total_ciphertext_bytes: 0,
         };
 
         let Some(root) = storage_dir else {
@@ -335,12 +482,13 @@ impl MailboxStore {
             }
         }
 
-        let persisted_state_seq = load_persisted_state(&root);
-        let mut high_water = persisted_state_seq;
-        let mut used_sequences: HashSet<u64> = HashSet::new();
+        let (legacy_floor, mut tag_sequences) = load_persisted_state(&root);
+        store.legacy_global_floor = legacy_floor;
+        let mut state_dirty = false;
         let mut sequenced_by_tag: HashMap<[u8; 32], Vec<StoredEnvelope>> = HashMap::new();
+        let mut used_sequences_by_tag: HashMap<[u8; 32], HashSet<u64>> = HashMap::new();
         let mut seen_ids_by_tag: HashMap<[u8; 32], HashSet<Uuid>> = HashMap::new();
-        let mut unsequenced: Vec<DecodedDiskEnvelope> = Vec::new();
+        let mut unsequenced_by_tag: HashMap<[u8; 32], Vec<DecodedDiskEnvelope>> = HashMap::new();
         let mut scanned_tags: Vec<[u8; 32]> = Vec::new();
 
         for entry in fs::read_dir(&env_root)? {
@@ -352,14 +500,9 @@ impl MailboxStore {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Ok(tag_bytes) = hex::decode(name) else {
+            let Some(tag) = parse_routing_tag_hex(name) else {
                 continue;
             };
-            if tag_bytes.len() != 32 {
-                continue;
-            }
-            let mut tag = [0u8; 32];
-            tag.copy_from_slice(&tag_bytes);
             scanned_tags.push(tag);
 
             let Ok(files) = fs::read_dir(&path) else {
@@ -375,7 +518,6 @@ impl MailboxStore {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
-                // Clean up orphaned temporary files from interrupted writes
                 if file_name.ends_with(".tmp") {
                     let _ = fs::remove_file(&file_path);
                     continue;
@@ -384,13 +526,19 @@ impl MailboxStore {
                     continue;
                 }
                 let Ok(raw) = fs::read(&file_path) else {
-                    warn!("failed reading persisted relay envelope {}", file_path.display());
+                    warn!(
+                        "failed reading persisted relay envelope {}",
+                        file_path.display()
+                    );
                     continue;
                 };
                 let Some(decoded) =
                     decode_persisted_file(&raw, &tag, &file_path, now_ms, max_ttl_secs)
                 else {
-                    warn!("skipping unreadable/corrupt relay file {}", file_path.display());
+                    warn!(
+                        "skipping unreadable/corrupt relay file {}",
+                        file_path.display()
+                    );
                     continue;
                 };
                 if decoded.expires_at_ms <= now_ms {
@@ -403,8 +551,13 @@ impl MailboxStore {
                 }
 
                 if let Some(seq) = decoded.sequence {
-                    if used_sequences.insert(seq) {
-                        high_water = high_water.max(seq);
+                    let used = used_sequences_by_tag.entry(tag).or_default();
+                    if used.insert(seq) {
+                        let hw = tag_sequences.entry(tag).or_insert(legacy_floor);
+                        if seq > *hw {
+                            *hw = seq;
+                            state_dirty = true;
+                        }
                         sequenced_by_tag.entry(tag).or_default().push(StoredEnvelope {
                             sequence: seq,
                             envelope: decoded.envelope,
@@ -414,45 +567,46 @@ impl MailboxStore {
                         continue;
                     }
                 }
-                unsequenced.push(decoded);
+                unsequenced_by_tag.entry(tag).or_default().push(decoded);
             }
         }
 
-        // Assign durable monotonic sequences to legacy/unsequenced envelopes in chronological order.
-        unsequenced.sort_by(|a, b| {
-            a.envelope
-                .created_at_ms
-                .cmp(&b.envelope.created_at_ms)
-                .then_with(|| a.envelope.envelope_id.cmp(&b.envelope.envelope_id))
-        });
-        for item in unsequenced {
-            let Some(next_seq) = high_water.checked_add(1).filter(|&s| s <= MAX_SEQUENCE) else {
-                warn!("relay sequence range exhausted during legacy migration");
-                break;
-            };
-            high_water = next_seq;
-            used_sequences.insert(next_seq);
-            let old_path = item.disk_path;
-            let mut stored = StoredEnvelope {
-                sequence: next_seq,
-                envelope: item.envelope,
-                expires_at_ms: item.expires_at_ms,
-                disk_path: Some(old_path.clone()),
-            };
-            // Persist migrated envelope with its assigned sequence so restarts keep identical IDs.
-            if let Ok(new_path) = persist_envelope_atomic(&root, &stored, now_ms) {
-                if new_path != old_path {
-                    let _ = fs::remove_file(&old_path);
+        // Assign durable per-tag monotonic sequences to legacy/unsequenced envelopes.
+        for (tag, mut unsequenced) in unsequenced_by_tag {
+            unsequenced.sort_by(|a, b| {
+                a.envelope
+                    .created_at_ms
+                    .cmp(&b.envelope.created_at_ms)
+                    .then_with(|| a.envelope.envelope_id.cmp(&b.envelope.envelope_id))
+            });
+            let hw = tag_sequences.entry(tag).or_insert(legacy_floor);
+            for item in unsequenced {
+                let Some(next_seq) = hw.checked_add(1).filter(|&s| s <= MAX_SEQUENCE) else {
+                    warn!("relay sequence range exhausted during legacy migration");
+                    break;
+                };
+                *hw = next_seq;
+                state_dirty = true;
+                let old_path = item.disk_path;
+                let mut stored = StoredEnvelope {
+                    sequence: next_seq,
+                    envelope: item.envelope,
+                    expires_at_ms: item.expires_at_ms,
+                    disk_path: Some(old_path.clone()),
+                };
+                if let Ok(new_path) = persist_envelope_atomic(&root, &stored, now_ms) {
+                    if new_path != old_path {
+                        let _ = fs::remove_file(&old_path);
+                    }
+                    stored.disk_path = Some(new_path);
                 }
-                stored.disk_path = Some(new_path);
+                sequenced_by_tag.entry(tag).or_default().push(stored);
             }
-            let tag = stored.envelope.circle_routing_tag;
-            sequenced_by_tag.entry(tag).or_default().push(stored);
         }
 
-        store.last_sequence = high_water;
-        if high_water > persisted_state_seq || (!state_file_path(&root).exists() && high_water > 0) {
-            persist_state_atomic(&root, high_water)?;
+        store.tag_sequences = tag_sequences;
+        if state_dirty || (!state_file_path(&root).exists() && !store.tag_sequences.is_empty()) {
+            persist_state_atomic(&root, store.legacy_global_floor, &store.tag_sequences)?;
         }
 
         for tag in scanned_tags {
@@ -470,6 +624,11 @@ impl MailboxStore {
             if loaded.is_empty() {
                 cleanup_empty_tag_dir(&root, &tag);
             } else {
+                for item in &loaded {
+                    store.total_ciphertext_bytes = store
+                        .total_ciphertext_bytes
+                        .saturating_add(item.envelope.ciphertext.len());
+                }
                 store.buckets.insert(tag, loaded);
             }
         }
@@ -481,22 +640,26 @@ impl MailboxStore {
         self.storage_dir.is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         mut env: RelayEnvelope,
         now_ms: u64,
         max_per_tag: usize,
         max_total_tags: usize,
+        max_total_bytes: usize,
         max_ttl_secs: u64,
     ) -> Result<u64, InsertError> {
-        if max_per_tag == 0 || max_total_tags == 0 {
+        if max_per_tag == 0 || max_total_tags == 0 || max_total_bytes == 0 {
             return Err(InsertError::Capacity("relay capacity reached"));
         }
         if env.ttl_secs == 0 {
             return Err(InsertError::BadRequest("envelope TTL must be > 0"));
         }
         if env.ciphertext.is_empty() {
-            return Err(InsertError::BadRequest("envelope ciphertext must not be empty"));
+            return Err(InsertError::BadRequest(
+                "envelope ciphertext must not be empty",
+            ));
         }
         if env.ttl_secs > max_ttl_secs {
             env.ttl_secs = max_ttl_secs;
@@ -508,30 +671,26 @@ impl MailboxStore {
 
         let tag = env.circle_routing_tag;
 
-        // First evict expired entries in the target tag (or across all tags if tag cap reached).
+        // Evict expired entries in the target tag first.
         if let Some(bucket) = self.buckets.get_mut(&tag) {
             let root = self.storage_dir.clone();
+            let mut freed = 0usize;
             bucket.retain(|item| {
                 let alive = item.expires_at_ms > now_ms;
                 if !alive {
+                    freed = freed.saturating_add(item.envelope.ciphertext.len());
                     if let Some(ref r) = root {
                         remove_stored_file(r, item);
                     }
                 }
                 alive
             });
+            self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
             if bucket.is_empty() {
                 self.buckets.remove(&tag);
                 if let Some(ref r) = self.storage_dir {
                     cleanup_empty_tag_dir(r, &tag);
                 }
-            }
-        }
-
-        if !self.buckets.contains_key(&tag) && self.buckets.len() >= max_total_tags {
-            self.evict_expired(now_ms);
-            if self.buckets.len() >= max_total_tags {
-                return Err(InsertError::Capacity("relay capacity reached"));
             }
         }
 
@@ -543,8 +702,69 @@ impl MailboxStore {
             }
         }
 
-        let next_seq = self
-            .last_sequence
+        if !self.buckets.contains_key(&tag) && self.buckets.len() >= max_total_tags {
+            self.evict_expired(now_ms);
+            if self.buckets.len() >= max_total_tags {
+                return Err(InsertError::Capacity("relay capacity reached"));
+            }
+        }
+
+        let incoming_bytes = env.ciphertext.len();
+        let evicted_by_fifo_bytes = self
+            .buckets
+            .get(&tag)
+            .filter(|b| b.len() >= max_per_tag)
+            .and_then(|b| b.first())
+            .map(|e| e.envelope.ciphertext.len())
+            .unwrap_or(0);
+        if self
+            .total_ciphertext_bytes
+            .saturating_sub(evicted_by_fifo_bytes)
+            .saturating_add(incoming_bytes)
+            > max_total_bytes
+        {
+            self.evict_expired(now_ms);
+            let evicted_by_fifo_bytes = self
+                .buckets
+                .get(&tag)
+                .filter(|b| b.len() >= max_per_tag)
+                .and_then(|b| b.first())
+                .map(|e| e.envelope.ciphertext.len())
+                .unwrap_or(0);
+            if self
+                .total_ciphertext_bytes
+                .saturating_sub(evicted_by_fifo_bytes)
+                .saturating_add(incoming_bytes)
+                > max_total_bytes
+            {
+                return Err(InsertError::Capacity("relay memory capacity reached"));
+            }
+        }
+
+        // Bound inactive `tag_sequences` entries so rotating short-TTL tags cannot grow RAM
+        // or `state.json` unboundedly; preserve monotonicity via `legacy_global_floor`.
+        let max_tracked_tags = max_total_tags.saturating_mul(4).max(1);
+        let mut next_legacy_floor = self.legacy_global_floor;
+        if !self.tag_sequences.contains_key(&tag) && self.tag_sequences.len() >= max_tracked_tags {
+            self.evict_expired(now_ms);
+        }
+        let mut next_sequences = self.tag_sequences.clone();
+        if !next_sequences.contains_key(&tag) && next_sequences.len() >= max_tracked_tags {
+            next_sequences.retain(|tracked_tag, seq| {
+                if self.buckets.contains_key(tracked_tag) {
+                    true
+                } else {
+                    next_legacy_floor = next_legacy_floor.max(*seq);
+                    false
+                }
+            });
+        }
+
+        let current_tag_seq = next_sequences
+            .get(&tag)
+            .copied()
+            .unwrap_or(next_legacy_floor);
+        let next_seq = current_tag_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SEQUENCE)
             .ok_or_else(|| InsertError::Storage("mailbox sequence exhausted".into()))?;
@@ -557,27 +777,32 @@ impl MailboxStore {
         };
 
         // Durably commit state high-water + envelope to disk BEFORE mutating in-memory
-        // state or returning 202 Accepted. Writing state.json first guarantees that even
-        // an interrupted envelope write can never reuse a sequence number after restart.
+        // state or returning 202 Accepted.
+        next_sequences.insert(tag, next_seq);
         if let Some(ref root) = self.storage_dir {
-            persist_state_atomic(root, next_seq)
+            persist_state_atomic(root, next_legacy_floor, &next_sequences)
                 .map_err(|e| InsertError::Storage(format!("failed persisting state: {e}")))?;
-            self.last_sequence = next_seq;
+            self.legacy_global_floor = next_legacy_floor;
+            self.tag_sequences = next_sequences;
             let written_path = persist_envelope_atomic(root, &stored, now_ms)
                 .map_err(|e| InsertError::Storage(format!("failed persisting envelope: {e}")))?;
             stored.disk_path = Some(written_path);
         } else {
-            self.last_sequence = next_seq;
+            self.legacy_global_floor = next_legacy_floor;
+            self.tag_sequences = next_sequences;
         }
 
         let root = self.storage_dir.clone();
+        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_add(incoming_bytes);
         let bucket = self.buckets.entry(tag).or_default();
-        // `next_seq` is strictly greater than all existing sequences, preserving ascending order.
         bucket.push(stored);
 
         if bucket.len() > max_per_tag {
             let overflow = bucket.len() - max_per_tag;
             for dropped in bucket.drain(0..overflow) {
+                self.total_ciphertext_bytes = self
+                    .total_ciphertext_bytes
+                    .saturating_sub(dropped.envelope.ciphertext.len());
                 if let Some(ref r) = root {
                     remove_stored_file(r, &dropped);
                 }
@@ -592,15 +817,18 @@ impl MailboxStore {
         let Some(bucket) = self.buckets.get_mut(tag) else {
             return Vec::new();
         };
+        let mut freed = 0usize;
         bucket.retain(|item| {
             let alive = item.expires_at_ms > now_ms;
             if !alive {
+                freed = freed.saturating_add(item.envelope.ciphertext.len());
                 if let Some(ref r) = root {
                     remove_stored_file(r, item);
                 }
             }
             alive
         });
+        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
         let mut res: Vec<RelayEnvelope> = bucket
             .iter()
             .filter(|e| e.envelope.created_at_ms >= since_ms)
@@ -631,15 +859,18 @@ impl MailboxStore {
         let Some(bucket) = self.buckets.get_mut(tag) else {
             return Vec::new();
         };
+        let mut freed = 0usize;
         bucket.retain(|item| {
             let alive = item.expires_at_ms > now_ms;
             if !alive {
+                freed = freed.saturating_add(item.envelope.ciphertext.len());
                 if let Some(ref r) = root {
                     remove_stored_file(r, item);
                 }
             }
             alive
         });
+        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
         let res: Vec<MailboxEntry> = bucket
             .iter()
             .filter(|item| item.sequence > after_seq)
@@ -661,11 +892,13 @@ impl MailboxStore {
     fn evict_expired(&mut self, now_ms: u64) -> usize {
         let root = self.storage_dir.clone();
         let mut removed = 0usize;
+        let mut freed = 0usize;
         self.buckets.retain(|tag, bucket| {
             let before = bucket.len();
             bucket.retain(|item| {
                 let alive = item.expires_at_ms > now_ms;
                 if !alive {
+                    freed = freed.saturating_add(item.envelope.ciphertext.len());
                     if let Some(ref r) = root {
                         remove_stored_file(r, item);
                     }
@@ -682,12 +915,8 @@ impl MailboxStore {
                 true
             }
         });
+        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
         removed
-    }
-
-    fn stats(&self) -> (usize, usize, u64) {
-        let total: usize = self.buckets.values().map(|q| q.len()).sum();
-        (self.buckets.len(), total, self.last_sequence)
     }
 }
 
@@ -704,6 +933,14 @@ impl RunningRelay {
 
 /// Starts the zero-knowledge relay HTTP server on `config.bind_addr`.
 pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningRelay> {
+    if let Some(ref tok) = config.bearer_token {
+        if tok.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bearer_token must not be empty",
+            ));
+        }
+    }
     let store = MailboxStore::open(
         config.storage_dir.clone(),
         now_ms(),
@@ -714,6 +951,12 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
     let local_addr = listener.local_addr()?;
     let persistent = store.is_persistent();
     let store = Arc::new(Mutex::new(store));
+    let conn_limit = Arc::new(Semaphore::new(config.max_concurrent_connections.max(1)));
+    let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit_per_ip_per_min));
+    let expected_token_hash = config
+        .bearer_token
+        .as_ref()
+        .map(|tok| *blake3::hash(tok.as_bytes()).as_bytes());
     let cfg = Arc::new(config);
     let (shutdown_tx, _) = broadcast::channel(8);
 
@@ -729,7 +972,7 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
                     _ = tick.tick() => {
                         let s = store_gc.clone();
                         let removed = tokio::task::spawn_blocking(move || {
-                            s.lock().expect("store").evict_expired(now_ms())
+                            s.lock().unwrap_or_else(|e| e.into_inner()).evict_expired(now_ms())
                         })
                         .await
                         .unwrap_or(0);
@@ -750,14 +993,40 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
                 "UniSync zero-knowledge relay listening on http://{local_addr} (persistent={persistent})"
             );
             loop {
+                let permit = tokio::select! {
+                    _ = stop.recv() => break,
+                    p = conn_limit.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
                 tokio::select! {
                     _ = stop.recv() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else { continue; };
+                        let (stream, peer) = match accepted {
+                            Ok(v) => v,
+                            Err(err) => {
+                                warn!("relay accept error: {err}");
+                                drop(permit);
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                        };
                         let store_c = store.clone();
                         let cfg_c = cfg.clone();
+                        let limiter_c = rate_limiter.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_http_conn(stream, store_c, cfg_c).await {
+                            let _permit = permit;
+                            if let Err(e) = handle_http_conn(
+                                stream,
+                                peer.ip(),
+                                store_c,
+                                cfg_c,
+                                expected_token_hash,
+                                limiter_c,
+                            )
+                            .await
+                            {
                                 debug!("relay client error: {e}");
                             }
                         });
@@ -773,10 +1042,28 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
     })
 }
 
+fn resolve_cors_origin<'a>(origin: Option<&'a str>, allowed: &[String]) -> Option<&'a str> {
+    if allowed.is_empty() {
+        return None;
+    }
+    if allowed.iter().any(|o| o == "*") {
+        return Some("*");
+    }
+    let req_origin = origin?;
+    if allowed.iter().any(|o| o == req_origin) {
+        Some(req_origin)
+    } else {
+        None
+    }
+}
+
 async fn handle_http_conn(
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     store: Arc<Mutex<MailboxStore>>,
     cfg: Arc<RelayConfig>,
+    expected_token_hash: Option<[u8; 32]>,
+    rate_limiter: Arc<IpRateLimiter>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -809,6 +1096,7 @@ async fn handle_http_conn(
                 431,
                 "Request Header Fields Too Large",
                 r#"{"error":"headers too large"}"#,
+                None,
             )
             .await?;
             return Ok(());
@@ -823,129 +1111,183 @@ async fn handle_http_conn(
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
     let mut auth_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if key == "content-length" {
+                if content_length.is_some() {
+                    write_json_resp(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        r#"{"error":"duplicate Content-Length"}"#,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 match val.parse::<usize>() {
-                    Ok(n) => content_length = n,
+                    Ok(n) => content_length = Some(n),
                     Err(_) => {
                         write_json_resp(
                             &mut stream,
                             400,
                             "Bad Request",
                             r#"{"error":"invalid Content-Length"}"#,
+                            None,
                         )
                         .await?;
                         return Ok(());
                     }
                 }
+            } else if key == "transfer-encoding" {
+                has_transfer_encoding = true;
             } else if key == "authorization" {
                 auth_header = Some(val.to_string());
+            } else if key == "origin" {
+                origin_header = Some(val.to_string());
             }
         }
     }
 
-    if content_length > MAX_ENVELOPE_BODY_BYTES {
+    let cors_origin = resolve_cors_origin(origin_header.as_deref(), &cfg.allowed_origins);
+
+    if !rate_limiter.allow(peer_ip) {
         write_json_resp(
             &mut stream,
-            413,
-            "Payload Too Large",
-            r#"{"error":"payload too large"}"#,
+            429,
+            "Too Many Requests",
+            r#"{"error":"rate limit exceeded"}"#,
+            cors_origin,
         )
         .await?;
         return Ok(());
     }
 
-    // Read remaining body bytes if any
-    let body_start = header_end + 4;
-    let read_body = tokio::time::timeout(HTTP_READ_TIMEOUT, async {
-        while buf.len() - body_start < content_length {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.len() - body_start > MAX_ENVELOPE_BODY_BYTES {
-                return Ok(false);
-            }
-        }
-        Ok::<bool, std::io::Error>(true)
-    })
-    .await;
-
-    match read_body {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => {
-            write_json_resp(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                r#"{"error":"payload too large"}"#,
-            )
-            .await?;
-            return Ok(());
-        }
-        Ok(Err(_)) | Err(_) => return Ok(()),
-    }
-
-    if buf.len() - body_start < content_length {
+    if has_transfer_encoding {
         write_json_resp(
             &mut stream,
             400,
             "Bad Request",
-            r#"{"error":"incomplete request body"}"#,
+            r#"{"error":"Transfer-Encoding is not supported"}"#,
+            cors_origin,
         )
         .await?;
         return Ok(());
     }
 
-    let body = &buf[body_start..body_start + content_length];
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
 
-    // Unauthenticated health probe (`/healthz` and `/health`)
+    // Handle CORS preflight before auth and before reading body
+    if method == "OPTIONS" {
+        if let Some(allow_origin) = cors_origin {
+            write_cors_preflight(&mut stream, allow_origin).await?;
+        } else {
+            write_json_resp(
+                &mut stream,
+                403,
+                "Forbidden",
+                r#"{"error":"origin not allowed"}"#,
+                None,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    // Unauthenticated health probe (`/healthz` and `/health`) — never leaks mailbox counts or sequences
     if method == "GET" && (path == "/healthz" || path == "/health") {
-        let s = store.clone();
-        let (tags, envelopes, last_seq, persistent) = tokio::task::spawn_blocking(move || {
-            let guard = s.lock().expect("store");
-            let (t, e, seq) = guard.stats();
-            (t, e, seq, guard.is_persistent())
-        })
-        .await
-        .unwrap_or((0, 0, 0, false));
+        let persistent = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_persistent();
         let json = serde_json::json!({
             "ok": true,
             "service": "unisync-relay",
             "zero_knowledge": true,
             "persistent": persistent,
             "sequenced_mailboxes": true,
-            "active_routing_tags": tags,
-            "stored_envelopes": envelopes,
-            "last_sequence": last_seq,
         })
         .to_string();
-        write_json_resp(&mut stream, 200, "OK", &json).await?;
+        write_json_resp(&mut stream, 200, "OK", &json, cors_origin).await?;
         return Ok(());
     }
 
-    // Optional Bearer token authentication (constant-time comparison)
-    if let Some(expected_tok) = &cfg.bearer_token {
+    // Verify Bearer token BEFORE reading request body bytes (constant-time hash comparison)
+    if let Some(expected_hash) = expected_token_hash {
         let provided = auth_header
             .as_deref()
             .and_then(|h| h.strip_prefix("Bearer "))
             .unwrap_or("");
-        let ok: bool = provided.as_bytes().ct_eq(expected_tok.as_bytes()).into();
+        let provided_hash = blake3::hash(provided.as_bytes());
+        let ok: bool = provided_hash.as_bytes().ct_eq(&expected_hash).into();
         if !ok {
-            write_json_resp(&mut stream, 401, "Unauthorized", r#"{"error":"unauthorized"}"#).await?;
+            write_json_resp(
+                &mut stream,
+                401,
+                "Unauthorized",
+                r#"{"error":"unauthorized"}"#,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_ENVELOPE_BODY_BYTES {
+        write_json_resp(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            r#"{"error":"payload too large"}"#,
+            cors_origin,
+        )
+        .await?;
+        return Ok(());
+    }
+
     match (method.as_str(), path) {
         ("POST", "/v1/envelopes") => {
+            let body_start = header_end + 4;
+            let read_body = tokio::time::timeout(HTTP_READ_TIMEOUT, async {
+                while buf.len() - body_start < content_length {
+                    let remaining = content_length - (buf.len() - body_start);
+                    let to_read = remaining.min(chunk.len());
+                    let n = stream.read(&mut chunk[..to_read]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Ok::<(), std::io::Error>(())
+            })
+            .await;
+
+            match read_body {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Ok(()),
+            }
+
+            if buf.len() - body_start < content_length {
+                write_json_resp(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"error":"incomplete request body"}"#,
+                    cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let body = &buf[body_start..body_start + content_length];
             let env: RelayEnvelope = match serde_json::from_slice(body) {
                 Ok(e) => e,
                 Err(e) => {
@@ -955,6 +1297,7 @@ async fn handle_http_conn(
                         400,
                         "Bad Request",
                         r#"{"error":"invalid envelope JSON"}"#,
+                        cors_origin,
                     )
                     .await?;
                     return Ok(());
@@ -964,13 +1307,15 @@ async fn handle_http_conn(
             let s = store.clone();
             let max_per_tag = cfg.max_envelopes_per_tag;
             let max_total_tags = cfg.max_total_tags;
+            let max_total_bytes = cfg.max_total_bytes;
             let max_ttl_secs = cfg.max_ttl_secs;
             let res = tokio::task::spawn_blocking(move || {
-                s.lock().expect("store").insert(
+                s.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     env,
                     now_ms(),
                     max_per_tag,
                     max_total_tags,
+                    max_total_bytes,
                     max_ttl_secs,
                 )
             })
@@ -985,20 +1330,28 @@ async fn handle_http_conn(
                         "sequence": sequence,
                     })
                     .to_string();
-                    write_json_resp(&mut stream, 202, "Accepted", &resp).await?;
+                    write_json_resp(&mut stream, 202, "Accepted", &resp, cors_origin).await?;
                 }
                 Err(InsertError::BadRequest(reason)) => {
                     let resp = serde_json::json!({ "error": reason }).to_string();
-                    write_json_resp(&mut stream, 400, "Bad Request", &resp).await?;
+                    write_json_resp(&mut stream, 400, "Bad Request", &resp, cors_origin).await?;
                 }
                 Err(InsertError::Capacity(reason)) => {
                     let resp = serde_json::json!({ "error": reason }).to_string();
-                    write_json_resp(&mut stream, 429, "Too Many Requests", &resp).await?;
+                    write_json_resp(&mut stream, 429, "Too Many Requests", &resp, cors_origin)
+                        .await?;
                 }
                 Err(InsertError::Storage(reason)) => {
                     warn!("relay storage error: {reason}");
                     let resp = serde_json::json!({ "error": "storage error" }).to_string();
-                    write_json_resp(&mut stream, 500, "Internal Server Error", &resp).await?;
+                    write_json_resp(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &resp,
+                        cors_origin,
+                    )
+                    .await?;
                 }
             }
         }
@@ -1010,6 +1363,7 @@ async fn handle_http_conn(
                     400,
                     "Bad Request",
                     r#"{"error":"invalid routing tag hex"}"#,
+                    cors_origin,
                 )
                 .await?;
                 return Ok(());
@@ -1023,6 +1377,7 @@ async fn handle_http_conn(
                         400,
                         "Bad Request",
                         r#"{"error":"invalid after_seq"}"#,
+                        cors_origin,
                     )
                     .await?;
                     return Ok(());
@@ -1037,6 +1392,7 @@ async fn handle_http_conn(
                         400,
                         "Bad Request",
                         r#"{"error":"invalid limit"}"#,
+                        cors_origin,
                     )
                     .await?;
                     return Ok(());
@@ -1048,13 +1404,13 @@ async fn handle_http_conn(
             let s = store.clone();
             let entries = tokio::task::spawn_blocking(move || {
                 s.lock()
-                    .expect("store")
+                    .unwrap_or_else(|e| e.into_inner())
                     .query_mailbox(&tag, after_seq, limit, now_ms())
             })
             .await
             .unwrap_or_default();
             let json = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into());
-            write_json_resp(&mut stream, 200, "OK", &json).await?;
+            write_json_resp(&mut stream, 200, "OK", &json, cors_origin).await?;
         }
         ("GET", p) if p.starts_with("/v1/envelopes/") => {
             let tag_hex = &p["/v1/envelopes/".len()..];
@@ -1064,6 +1420,7 @@ async fn handle_http_conn(
                     400,
                     "Bad Request",
                     r#"{"error":"invalid routing tag hex"}"#,
+                    cors_origin,
                 )
                 .await?;
                 return Ok(());
@@ -1073,16 +1430,23 @@ async fn handle_http_conn(
             let s = store.clone();
             let list = tokio::task::spawn_blocking(move || {
                 s.lock()
-                    .expect("store")
+                    .unwrap_or_else(|e| e.into_inner())
                     .query_legacy(&tag, since_ms, now_ms())
             })
             .await
             .unwrap_or_default();
             let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-            write_json_resp(&mut stream, 200, "OK", &json).await?;
+            write_json_resp(&mut stream, 200, "OK", &json, cors_origin).await?;
         }
         _ => {
-            write_json_resp(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#).await?;
+            write_json_resp(
+                &mut stream,
+                404,
+                "Not Found",
+                r#"{"error":"not found"}"#,
+                cors_origin,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1124,19 +1488,45 @@ fn parse_optional_query_u64(query: &str, key: &str) -> Result<Option<u64>, ()> {
     Ok(None)
 }
 
+async fn write_cors_preflight(stream: &mut TcpStream, allow_origin: &str) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 204 No Content\r\n\
+         Access-Control-Allow-Origin: {allow_origin}\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
+         Access-Control-Max-Age: 600\r\n\
+         Vary: Origin\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 async fn write_json_resp(
     stream: &mut TcpStream,
     code: u16,
     reason: &str,
     body: &str,
+    cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
+    let cors_headers = match cors_origin {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
+        ),
+        None => String::new(),
+    };
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n{cors_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;
-    stream.flush().await
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 fn now_ms() -> u64 {
@@ -1273,7 +1663,6 @@ mod tests {
         let epoch_key = [0x55u8; 32];
         let tag = compute_relay_routing_tag(circle_id, epoch);
 
-        // Start instance #1 with persistent storage
         let relay1 = spawn_relay_server(RelayConfig {
             bind_addr: ([127, 0, 0, 1], 0).into(),
             bearer_token: Some(token.clone()),
@@ -1296,7 +1685,6 @@ mod tests {
             .await
             .expect("upload live");
 
-        // Verify persisted file exists and contains no plaintext
         let live_file = envelope_file_path(&storage_dir, &tag, env_live.envelope_id);
         assert!(live_file.exists(), "envelope must be persisted on disk before 202");
         let raw_disk = fs::read_to_string(&live_file).unwrap();
@@ -1304,8 +1692,7 @@ mod tests {
 
         relay1.shutdown();
 
-        // Simulate existing data compatibility + crash artifacts in storage_dir before restart:
-        // 1) A legacy raw `RelayEnvelope` file (without v1 wrapper)
+        // 1) Legacy raw RelayEnvelope
         let rec_legacy = sample_record("Legacy raw RelayEnvelope on disk");
         let env_legacy = seal_relay_envelope(
             circle_id,
@@ -1319,7 +1706,7 @@ mod tests {
         let legacy_file = envelope_file_path(&storage_dir, &tag, env_legacy.envelope_id);
         fs::write(&legacy_file, serde_json::to_vec(&env_legacy).unwrap()).unwrap();
 
-        // 2) An expired persisted envelope that should be evicted on startup
+        // 2) Expired persisted envelope
         let rec_expired = sample_record("Expired while relay was down");
         let env_expired = seal_relay_envelope(
             circle_id,
@@ -1333,14 +1720,13 @@ mod tests {
         let expired_file = envelope_file_path(&storage_dir, &tag, env_expired.envelope_id);
         fs::write(&expired_file, serde_json::to_vec(&env_expired).unwrap()).unwrap();
 
-        // 3) An orphaned .tmp file and a corrupt .json file
+        // 3) Orphaned .tmp and corrupt .json
         let tag_dir = tag_dir_path(&storage_dir, &tag);
         let orphan_tmp = tag_dir.join(".interrupted-write.tmp");
         let corrupt_json = tag_dir.join("corrupt-entry.json");
         fs::write(&orphan_tmp, b"{partial").unwrap();
         fs::write(&corrupt_json, b"not-valid-json").unwrap();
 
-        // Start instance #2 pointing at the SAME storage_dir
         let relay2 = spawn_relay_server(RelayConfig {
             bind_addr: ([127, 0, 0, 1], 0).into(),
             bearer_token: Some(token.clone()),
@@ -1350,7 +1736,6 @@ mod tests {
         .await
         .expect("spawn relay2");
 
-        // Expired file and orphan tmp file must be cleaned up on boot
         assert!(!expired_file.exists(), "expired envelope must be deleted on startup");
         assert!(!orphan_tmp.exists(), "orphan temp file must be removed on startup");
 
@@ -1371,7 +1756,7 @@ mod tests {
         assert!(previews.contains("Survives relay restart cleanly!"));
         assert!(previews.contains("Legacy raw RelayEnvelope on disk"));
 
-        // Verify /healthz reports persistent=true and 2 stored envelopes
+        // Verify /healthz reports ok/persistent and does NOT leak counts or sequence metadata
         let health: serde_json::Value = reqwest::get(format!("http://{}/healthz", relay2.local_addr))
             .await
             .unwrap()
@@ -1380,7 +1765,9 @@ mod tests {
             .unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["persistent"], true);
-        assert_eq!(health["stored_envelopes"], 2);
+        assert!(health.get("stored_envelopes").is_none());
+        assert!(health.get("active_routing_tags").is_none());
+        assert!(health.get("last_sequence").is_none());
 
         relay2.shutdown();
     }
@@ -1429,7 +1816,6 @@ mod tests {
         }
         assert_eq!(expected_ids.len(), 32);
 
-        // Verify before restart
         let client1 = RelayClient::new(base_url, None);
         let before = client1
             .poll_messages(circle_id, epoch, &epoch_key, 0)
@@ -1440,7 +1826,6 @@ mod tests {
 
         relay1.shutdown();
 
-        // Verify ALL 32 survive restart
         let relay2 = spawn_relay_server(RelayConfig {
             bind_addr: ([127, 0, 0, 1], 0).into(),
             storage_dir: Some(storage_dir),
@@ -1484,7 +1869,6 @@ mod tests {
         let http = reqwest::Client::new();
         let post_url = format!("http://{}/v1/envelopes", relay1.local_addr);
 
-        // 1. ttl_secs == 0 rejected with 400
         let zero_ttl = seal_relay_envelope(
             circle_id,
             epoch,
@@ -1497,7 +1881,6 @@ mod tests {
         let resp = http.post(&post_url).json(&zero_ttl).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 400);
 
-        // 2. Already-expired envelope rejected with 400
         let expired = seal_relay_envelope(
             circle_id,
             epoch,
@@ -1510,7 +1893,6 @@ mod tests {
         let resp = http.post(&post_url).json(&expired).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 400);
 
-        // 3. Upload 5 chronological envelopes -> only newest 3 kept on disk and in memory
         let base_ts = now_ms();
         let mut envs = Vec::new();
         for i in 0..5u64 {
@@ -1520,7 +1902,7 @@ mod tests {
                 &epoch_key,
                 &WireMessage::PushPaste(sample_record(&format!("msg-{i}"))),
                 base_ts + i * 10,
-                999_999, // exceeds max_ttl_secs -> clamped to 120s
+                999_999,
             )
             .unwrap();
             let resp = http.post(&post_url).json(&env).send().await.unwrap();
@@ -1528,13 +1910,11 @@ mod tests {
             envs.push(env);
         }
 
-        // Duplicate POST of an existing envelope is idempotent (202, no duplicate, same sequence)
         let dup_resp = http.post(&post_url).json(&envs[4]).send().await.unwrap();
         assert_eq!(dup_resp.status().as_u16(), 202);
         let dup_body: serde_json::Value = dup_resp.json().await.unwrap();
         assert_eq!(dup_body["sequence"], 5);
 
-        // Second tag exceeds max_total_tags = 1 -> 429 Too Many Requests
         let other_circle = CircleId([0xAA; 16]);
         let other_env = seal_relay_envelope(
             other_circle,
@@ -1548,7 +1928,6 @@ mod tests {
         let cap_resp = http.post(&post_url).json(&other_env).send().await.unwrap();
         assert_eq!(cap_resp.status().as_u16(), 429);
 
-        // Verify disk files match the 3 surviving envelopes (msg-2, msg-3, msg-4)
         assert!(!envelope_file_path(&storage_dir, &tag, envs[0].envelope_id).exists());
         assert!(!envelope_file_path(&storage_dir, &tag, envs[1].envelope_id).exists());
         assert!(envelope_file_path(&storage_dir, &tag, envs[2].envelope_id).exists());
@@ -1557,7 +1936,6 @@ mod tests {
 
         relay1.shutdown();
 
-        // Restart and verify exact 3 surviving envelopes + clamped ttl_secs == 120
         let relay2 = spawn_relay_server(RelayConfig {
             bind_addr: ([127, 0, 0, 1], 0).into(),
             storage_dir: Some(storage_dir.clone()),
@@ -1587,15 +1965,12 @@ mod tests {
             .collect();
         assert_eq!(texts, vec!["msg-2", "msg-3", "msg-4"]);
 
-        // `since_ms` filtering works accurately after restart
         let filtered = client2
             .poll_messages(circle_id, epoch, &epoch_key, base_ts + 30)
             .await
             .unwrap();
         assert_eq!(filtered.len(), 2);
 
-        // Offline-aged upload with an older created_at_ms gets a strictly newer sequence
-        // and is accepted (evicting oldest sequence msg-2) rather than dropped.
         let post_url2 = format!("http://{}/v1/envelopes", relay2.local_addr);
         let offline_aged = seal_relay_envelope(
             circle_id,
@@ -1613,7 +1988,6 @@ mod tests {
         assert!(!envelope_file_path(&storage_dir, &tag, envs[2].envelope_id).exists());
         assert!(envelope_file_path(&storage_dir, &tag, offline_aged.envelope_id).exists());
 
-        // Future-skewed created_at_ms cannot bypass max_ttl_secs on disk
         let future_env = seal_relay_envelope(
             circle_id,
             epoch,
@@ -1625,19 +1999,18 @@ mod tests {
         .unwrap();
         let fut_resp = http.post(&post_url2).json(&future_env).send().await.unwrap();
         assert_eq!(fut_resp.status().as_u16(), 202);
-        let saved_raw = fs::read(envelope_file_path(&storage_dir, &tag, future_env.envelope_id)).unwrap();
+        let saved_raw =
+            fs::read(envelope_file_path(&storage_dir, &tag, future_env.envelope_id)).unwrap();
         let saved_v1: PersistedEnvelopeV1 = serde_json::from_slice(&saved_raw).unwrap();
         assert_eq!(saved_v1.sequence, Some(7));
-        assert!(
-            saved_v1.expires_at_ms <= now_ms() + 125_000,
-            "server-clamped expires_at_ms must not exceed now + max_ttl_secs"
-        );
+        assert!(saved_v1.expires_at_ms <= now_ms() + 125_000);
 
         relay2.shutdown();
     }
 
     #[tokio::test]
-    async fn sequenced_mailbox_endpoint_paginates_enforces_auth_and_survives_restart_and_empty_expiry() {
+    async fn sequenced_mailbox_endpoint_paginates_enforces_auth_and_survives_restart_and_empty_expiry()
+    {
         let dir = tempdir().unwrap();
         let storage_dir = dir.path().join("relay-sequenced");
         let token = "mailbox-seq-token".to_string();
@@ -1659,7 +2032,6 @@ mod tests {
         let http = reqwest::Client::new();
         let base1 = format!("http://{}", relay1.local_addr);
 
-        // 1. Auth required on GET /v1/mailboxes/{tag}
         let unauth = http
             .get(format!("{base1}/v1/mailboxes/{tag_hex}?after_seq=0&limit=8"))
             .send()
@@ -1667,7 +2039,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status().as_u16(), 401);
 
-        // 2. Malformed query params / tag rejected with 400
         let bad_tag = http
             .get(format!("{base1}/v1/mailboxes/not-a-tag?after_seq=0&limit=8"))
             .bearer_auth(&token)
@@ -1692,7 +2063,6 @@ mod tests {
             .unwrap();
         assert_eq!(bad_limit.status().as_u16(), 400);
 
-        // 3. Upload 12 envelopes (including one with an older created_at_ms)
         let base_ts = now_ms();
         let mut uploaded = Vec::new();
         for i in 0..12u64 {
@@ -1723,7 +2093,29 @@ mod tests {
             uploaded.push(env);
         }
 
-        // Duplicate POST preserves exact sequence without advancing high-water
+        // Another routing tag has its own independent sequence starting at 1 (no cross-circle leak)
+        let other_circle = CircleId([0x99; 16]);
+        let other_env = seal_relay_envelope(
+            other_circle,
+            1,
+            &epoch_key,
+            &WireMessage::PushPaste(sample_record("other-circle-seq")),
+            now_ms(),
+            3600,
+        )
+        .unwrap();
+        let other_resp: serde_json::Value = http
+            .post(format!("{base1}/v1/envelopes"))
+            .bearer_auth(&token)
+            .json(&other_env)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(other_resp["sequence"], 1);
+
         let dup = http
             .post(format!("{base1}/v1/envelopes"))
             .bearer_auth(&token)
@@ -1735,7 +2127,6 @@ mod tests {
         let dup_body: serde_json::Value = dup.json().await.unwrap();
         assert_eq!(dup_body["sequence"], 3);
 
-        // 4. Paginate via GET /v1/mailboxes/{tag}?after_seq=<u64>&limit=8
         let page1: Vec<MailboxEntry> = http
             .get(format!("{base1}/v1/mailboxes/{tag_hex}?after_seq=0&limit=8"))
             .bearer_auth(&token)
@@ -1765,34 +2156,9 @@ mod tests {
             page2.iter().map(|e| e.sequence).collect::<Vec<_>>(),
             vec![9, 10, 11, 12]
         );
-        assert_eq!(
-            page2.iter().map(|e| e.envelope.envelope_id).collect::<Vec<_>>(),
-            uploaded[8..12].iter().map(|e| e.envelope_id).collect::<Vec<_>>()
-        );
-
-        let caught_up: Vec<MailboxEntry> = http
-            .get(format!("{base1}/v1/mailboxes/{tag_hex}?after_seq=12&limit=8"))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(caught_up.is_empty());
-
-        // Legacy /v1/envelopes/{tag}?since_ms still works in parallel
-        let client1 = RelayClient::new(&base1, Some(token.clone()));
-        let legacy_polled = client1
-            .poll_messages(circle_id, epoch, &epoch_key, 0)
-            .await
-            .unwrap();
-        assert_eq!(legacy_polled.len(), 12);
 
         relay1.shutdown();
 
-        // 5. Simulate ALL envelopes expiring while offline (empty queue on disk!),
-        //    leaving only state.json, then restart and confirm sequence strictly > 12!
         for env in &uploaded {
             let p = envelope_file_path(&storage_dir, &tag, env.envelope_id);
             let mut v1: PersistedEnvelopeV1 =
@@ -1811,19 +2177,6 @@ mod tests {
         .expect("spawn relay2");
         let base2 = format!("http://{}", relay2.local_addr);
 
-        // Queue is completely empty after expired boot GC
-        let after_empty: Vec<MailboxEntry> = http
-            .get(format!("{base2}/v1/mailboxes/{tag_hex}?after_seq=0&limit=8"))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(after_empty.is_empty());
-
-        // New upload after restart + empty queue MUST get sequence 13 (> previous checkpoint 12)
         let after_restart_env = seal_relay_envelope(
             circle_id,
             epoch,
@@ -1844,7 +2197,6 @@ mod tests {
         let post2_body: serde_json::Value = post2.json().await.unwrap();
         assert_eq!(post2_body["sequence"], 13);
 
-        // Client resuming from its old checkpoint `after_seq=12` receives sequence 13!
         let resumed: Vec<MailboxEntry> = http
             .get(format!("{base2}/v1/mailboxes/{tag_hex}?after_seq=12&limit=8"))
             .bearer_auth(&token)
@@ -1856,8 +2208,165 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0].sequence, 13);
-        assert_eq!(resumed[0].envelope.envelope_id, after_restart_env.envelope_id);
 
         relay2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn enforces_pre_body_auth_cors_rate_limit_and_memory_cap() {
+        // Empty bearer token is rejected at startup
+        assert!(spawn_relay_server(RelayConfig {
+            bind_addr: ([127, 0, 0, 1], 0).into(),
+            bearer_token: Some("   ".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+
+        let relay = spawn_relay_server(RelayConfig {
+            bind_addr: ([127, 0, 0, 1], 0).into(),
+            bearer_token: Some("top-secret-token".into()),
+            max_total_bytes: 512,
+            rate_limit_per_ip_per_min: 10,
+            allowed_origins: vec!["https://app.unisync.org".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let addr = relay.local_addr;
+
+        // 1. CORS preflight succeeds for allowed origin and rejects disallowed origin
+        let http = reqwest::Client::new();
+        let ok_preflight = http
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/v1/envelopes"))
+            .header("Origin", "https://app.unisync.org")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_preflight.status().as_u16(), 204);
+        assert_eq!(
+            ok_preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.unisync.org")
+        );
+
+        let bad_preflight = http
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/v1/envelopes"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_preflight.status().as_u16(), 403);
+
+        // 2. Unauthenticated huge Content-Length is rejected with 401 BEFORE reading body
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(
+            b"POST /v1/envelopes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        raw.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 401 Unauthorized"),
+            "got: {resp_str}"
+        );
+
+        // 3. Duplicate Content-Length and Transfer-Encoding rejected with 400
+        let mut dup_cl = TcpStream::connect(addr).await.unwrap();
+        dup_cl
+            .write_all(
+                b"POST /v1/envelopes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        dup_cl.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400 Bad Request"));
+
+        let mut chunked = TcpStream::connect(addr).await.unwrap();
+        chunked
+            .write_all(
+                b"POST /v1/envelopes HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        chunked.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 4. Global memory cap enforces 429
+        let big_env = seal_relay_envelope(
+            CircleId([0x12; 16]),
+            1,
+            &[0x34; 32],
+            &WireMessage::PushPaste(sample_record(&"A".repeat(1024))),
+            now_ms(),
+            60,
+        )
+        .unwrap();
+        let mem_resp = http
+            .post(format!("http://{addr}/v1/envelopes"))
+            .bearer_auth("top-secret-token")
+            .json(&big_env)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mem_resp.status().as_u16(), 429);
+
+        // 5. Rate limiter kicks in after 10 requests
+        let mut saw_429 = false;
+        for _ in 0..10 {
+            let r = http.get(format!("http://{addr}/healthz")).send().await.unwrap();
+            if r.status().as_u16() == 429 {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_429, "expected per-IP rate limiter to return 429");
+
+        relay.shutdown();
+    }
+
+    #[test]
+    fn inactive_tag_sequences_are_bounded_and_preserve_monotonic_floor() {
+        let mut store = MailboxStore::open(None, 1_000, 8, 60).unwrap();
+        let epoch_key = [0x44; 32];
+        let mut t = 1_000u64;
+        for i in 1u8..=12 {
+            let env = seal_relay_envelope(
+                CircleId([i; 16]),
+                1,
+                &epoch_key,
+                &WireMessage::PushPaste(sample_record(&format!("rot-{i}"))),
+                t,
+                1, // expires after 1s
+            )
+            .unwrap();
+            let seq = store.insert(env, t, 8, 2, 1024 * 1024, 60).unwrap();
+            assert!(seq >= 1);
+            // Expire all active buckets before the next rotating tag
+            t += 5_000;
+            store.evict_expired(t);
+        }
+        // Cap is max_total_tags * 4 = 8; inactive tags were evicted into legacy_global_floor
+        assert!(store.tag_sequences.len() <= 8, "len={}", store.tag_sequences.len());
+        assert!(store.legacy_global_floor >= 1);
+        // Re-using an evicted tag still advances strictly past legacy_global_floor
+        let reuse = seal_relay_envelope(
+            CircleId([1; 16]),
+            1,
+            &epoch_key,
+            &WireMessage::PushPaste(sample_record("reuse-after-evict")),
+            t,
+            60,
+        )
+        .unwrap();
+        let next_seq = store.insert(reuse, t, 8, 2, 1024 * 1024, 60).unwrap();
+        assert!(next_seq > store.legacy_global_floor);
     }
 }

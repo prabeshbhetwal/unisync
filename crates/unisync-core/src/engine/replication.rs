@@ -2,7 +2,9 @@ use super::*;
 use crate::crypto::{
     compute_relay_routing_tag, hkdf_sha256_32, open_relay_envelope, seal_relay_envelope_with_id,
 };
+use tokio::task::JoinSet;
 use unisync_protocol::{ReplicaState, SharingScope};
+use zeroize::Zeroizing;
 
 const DIRECT_PAGE: u32 = 32;
 const MAILBOX_PAGE: u32 = 8;
@@ -26,11 +28,54 @@ impl UniSyncEngine {
             .lock()
             .expect("legacy replicas")
             .remove(&peer_id);
+        self.replica_hello_cache
+            .lock()
+            .expect("replica hello cache")
+            .remove(&peer_id);
         self.replica_pages
             .lock()
             .expect("replication pages")
             .remove(&peer_id);
         self.replica_wake.notify_one();
+    }
+
+    async fn negotiate_replica_hello(&self, link: &ActivePeerLink) -> bool {
+        let gen = link.generation();
+        if let Some((cached_gen, ok)) = self
+            .replica_hello_cache
+            .lock()
+            .expect("replica hello cache")
+            .get(&link.device_id)
+            .copied()
+        {
+            if cached_gen == gen && ok {
+                return true;
+            }
+        }
+        let negotiated = matches!(
+            Self::replica_exchange(link, self, &WireMessage::ReplicaHello).await,
+            Some(WireMessage::ReplicaHello)
+        );
+        if negotiated {
+            self.replica_hello_cache
+                .lock()
+                .expect("replica hello cache")
+                .insert(link.device_id, (gen, true));
+        }
+        negotiated
+    }
+
+    fn relay_circle_context(&self) -> Option<(CircleId, u64, Zeroizing<[u8; 32]>)> {
+        let guard = self.circle.read().expect("circle lock");
+        let circle = guard.as_ref()?;
+        if circle.key_status() == KeyStatus::Stale {
+            return None;
+        }
+        Some((
+            circle.circle_id(),
+            circle.rotation_epoch().body.epoch,
+            Zeroizing::new(*circle.epoch_secret_key()),
+        ))
     }
 
     pub(super) fn replica_peer(&self, id: DeviceId) -> Option<(CircleId, DeviceProfile)> {
@@ -108,16 +153,14 @@ impl UniSyncEngine {
         };
         if legacy {
             // Legacy peers may relay a PushPaste without an audience or a live ACK.
+            // Do NOT clear `browser_relay_offer` here so Web Companion stays reachable.
             if offer.state.scope == SharingScope::Circle && offer.state.mutations.is_empty() {
                 let msg = WireMessage::PushPaste(offer.state.base);
-                let delivered = tokio::time::timeout(
+                let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     self.send_via_link(link, &msg),
                 )
                 .await;
-                if matches!(delivered, Ok(Ok(()))) {
-                    let _ = self.storage.finish_browser_offer(id, &offer.capture_id);
-                }
             }
             return;
         }
@@ -149,27 +192,33 @@ impl UniSyncEngine {
             .collect()
     }
 
-    pub(super) async fn publish_live_replica(&self, id: Uuid, peers: &[DeviceId]) {
+    pub(super) async fn publish_live_replica(self: &Arc<Self>, id: Uuid, peers: &[DeviceId]) {
         let Ok((circle, _)) = self.circle_id_and_epoch() else {
             return;
         };
-        for peer_id in peers {
-            let Some(link) = self.peer_links.read().await.get(peer_id).cloned() else {
-                continue;
-            };
-            let negotiated = matches!(
-                Self::replica_exchange(&link, self, &WireMessage::ReplicaHello).await,
-                Some(WireMessage::ReplicaHello)
-            );
-            let legacy = self
-                .legacy_replica_peers
-                .lock()
-                .expect("legacy replicas")
-                .contains(peer_id);
-            if negotiated || legacy {
-                self.send_live_offer(&link, circle, id, !negotiated).await;
-            }
+        let links: Vec<(DeviceId, ActivePeerLink)> = {
+            let guard = self.peer_links.read().await;
+            peers
+                .iter()
+                .filter_map(|peer_id| guard.get(peer_id).cloned().map(|l| (*peer_id, l)))
+                .collect()
+        };
+        let mut fanout = JoinSet::new();
+        for (peer_id, link) in links {
+            let engine = self.clone();
+            fanout.spawn(async move {
+                let negotiated = engine.negotiate_replica_hello(&link).await;
+                let legacy = engine
+                    .legacy_replica_peers
+                    .lock()
+                    .expect("legacy replicas")
+                    .contains(&peer_id);
+                if negotiated || legacy {
+                    engine.send_live_offer(&link, circle, id, !negotiated).await;
+                }
+            });
         }
+        while fanout.join_next().await.is_some() {}
     }
 
     pub(super) async fn deliver_replica_pages(&self) {
@@ -204,10 +253,7 @@ impl UniSyncEngine {
                 .due_live_offers(circle, peer_id, now_unix_ms() as i64, DIRECT_PAGE)
         {
             if !due.is_empty() {
-                if !matches!(
-                    Self::replica_exchange(&link, self, &WireMessage::ReplicaHello).await,
-                    Some(WireMessage::ReplicaHello)
-                ) {
+                if !self.negotiate_replica_hello(&link).await {
                     return;
                 }
                 negotiated = true;
@@ -231,10 +277,7 @@ impl UniSyncEngine {
                 break;
             }
             if !negotiated {
-                if !matches!(
-                    Self::replica_exchange(&link, self, &WireMessage::ReplicaHello).await,
-                    Some(WireMessage::ReplicaHello)
-                ) {
+                if !self.negotiate_replica_hello(&link).await {
                     return;
                 }
                 negotiated = true;
@@ -298,13 +341,17 @@ impl UniSyncEngine {
         let Some(relay) = self.relay.read().expect("relay lock").clone() else {
             return;
         };
-        let Some(snapshot) = self.circle_snapshot() else {
+        // Refuse ALL offline relay traffic while the local circle key is stale (post-revocation)
+        // so plaintext is never encrypted under a revoked member's key. Key mailbox routes on
+        // `rotation_epoch` so benign member additions/renames never strand pending offline items.
+        let Some((circle, epoch, epoch_key)) = self.relay_circle_context() else {
             return;
         };
-        let circle = snapshot.latest_epoch.body.circle_id;
-        let epoch = snapshot.latest_epoch.body.epoch;
-        let epoch_key = &snapshot.circle_secret_epoch_key;
-        self.publish_browser_offers(&relay, circle, epoch, epoch_key)
+        let same_relay_context = || {
+            self.relay_circle_context()
+                .is_some_and(|(c, e, _)| c == circle && e == epoch)
+        };
+        self.publish_browser_offers(&relay, circle, epoch, &epoch_key)
             .await;
         for peer in self.active_members() {
             let id = peer.device_id;
@@ -312,12 +359,12 @@ impl UniSyncEngine {
                 continue;
             }
             let Some((incoming, incoming_key)) =
-                mailbox_key(&self.identity, circle, epoch_key, &peer, id)
+                mailbox_key(&self.identity, circle, &epoch_key, &peer, id)
             else {
                 continue;
             };
             let Some((outgoing, outgoing_key)) =
-                mailbox_key(&self.identity, circle, epoch_key, &peer, self.device_id())
+                mailbox_key(&self.identity, circle, &epoch_key, &peer, self.device_id())
             else {
                 continue;
             };
@@ -326,7 +373,7 @@ impl UniSyncEngine {
             if let Ok(after) = self.storage.mailbox_checkpoint(&checkpoint) {
                 if let Ok(entries) = relay.poll_mailbox(&tag, after).await {
                     for entry in entries {
-                        if self.circle_id_and_epoch().ok() != Some((circle, epoch)) {
+                        if !same_relay_context() {
                             return;
                         }
                         let envelope = entry.envelope;
@@ -364,7 +411,8 @@ impl UniSyncEngine {
                                     }
                                 }
                                 Ok(WireMessage::ClipboardDownloadPolicyExchange {
-                                    circle_id, update: Some(rule),
+                                    circle_id,
+                                    update: Some(rule),
                                 }) if circle_id == circle => {
                                     if let Err(error) = self.accept_clipboard_rule(circle, rule) {
                                         if matches!(error, EngineError::Storage(_)) {
@@ -395,14 +443,27 @@ impl UniSyncEngine {
             if let Ok(Some(rule)) = self.shared_clipboard_rule(circle) {
                 let key = format!("clipboard-download/mailbox/{route}");
                 let now = now_unix_ms();
-                let last = self.storage.read_config(&key).ok().flatten()
-                    .and_then(|value| serde_json::from_str::<(unisync_protocol::HlcTimestamp, u64)>(&value).ok());
+                let last = self
+                    .storage
+                    .read_config(&key)
+                    .ok()
+                    .flatten()
+                    .and_then(|value| {
+                        serde_json::from_str::<(unisync_protocol::HlcTimestamp, u64)>(&value).ok()
+                    });
                 if !last.is_some_and(|(revision, posted)| {
                     revision == rule.revision && now.saturating_sub(posted) < 12 * 60 * 60 * 1_000
                 }) {
                     let revision = rule.revision;
-                    let message = WireMessage::ClipboardDownloadPolicyExchange { circle_id: circle, update: Some(rule) };
-                    if relay.upload_message(outgoing, epoch, &outgoing_key, &message, 86_400).await.is_ok() {
+                    let message = WireMessage::ClipboardDownloadPolicyExchange {
+                        circle_id: circle,
+                        update: Some(rule),
+                    };
+                    if relay
+                        .upload_message(outgoing, epoch, &outgoing_key, &message, 86_400)
+                        .await
+                        .is_ok()
+                    {
                         if let Ok(value) = serde_json::to_string(&(revision, now)) {
                             let _ = self.storage.write_config(&key, &value);
                         }
@@ -419,7 +480,7 @@ impl UniSyncEngine {
                 continue;
             };
             for state in page {
-                if self.circle_id_and_epoch().ok() != Some((circle, epoch)) {
+                if !same_relay_context() {
                     return;
                 }
                 let Ok(Some(state)) = self.storage.replica_for_delivery(circle, state.base.id)
@@ -452,6 +513,9 @@ impl UniSyncEngine {
         scope: SharingScope,
         record: &PasteRecord,
     ) -> Option<String> {
+        if self.circle_key_freshness() == Some(KeyStatus::Stale) {
+            return None;
+        }
         // The current web reader consumes the inline primary representation.
         if scope != SharingScope::Circle
             || !record
@@ -477,7 +541,10 @@ impl UniSyncEngine {
     ) {
         let key = relay.checkpoint_key("browser");
         for _ in 0..MAILBOX_PAGE {
-            if self.circle_id_and_epoch().ok() != Some((circle, epoch)) {
+            if !self
+                .relay_circle_context()
+                .is_some_and(|(c, e, _)| c == circle && e == epoch)
+            {
                 return;
             }
             let Ok(mut offers) = self.storage.claim_browser_offers(
@@ -524,9 +591,9 @@ fn mailbox_key(
     epoch_key: &[u8; 32],
     peer: &DeviceProfile,
     sender: DeviceId,
-) -> Option<(CircleId, [u8; 32])> {
-    let shared = identity.x25519_dh(&peer.x25519_pub);
-    if shared == [0; 32] {
+) -> Option<(CircleId, Zeroizing<[u8; 32]>)> {
+    let shared = Zeroizing::new(identity.x25519_dh(&peer.x25519_pub));
+    if *shared == [0; 32] {
         return None;
     }
     let mut context = b"unisync-pair-mailbox-v1".to_vec();
@@ -538,8 +605,10 @@ fn mailbox_key(
         identity.device_id()
     };
     context.extend_from_slice(&recipient.0);
-    let key = hkdf_sha256_32(epoch_key, &shared, &context).ok()?;
-    let route = hkdf_sha256_32(&key, &shared, b"unisync-pair-mailbox-route-v1").ok()?;
+    let key = Zeroizing::new(hkdf_sha256_32(epoch_key, &*shared, &context).ok()?);
+    let route = Zeroizing::new(
+        hkdf_sha256_32(&*key, &*shared, b"unisync-pair-mailbox-route-v1").ok()?,
+    );
     Some((CircleId(route[..16].try_into().ok()?), key))
 }
 
@@ -585,9 +654,9 @@ mod tests {
             sender.device_id(),
         )
         .unwrap();
-        assert_eq!((route, key), receive);
+        assert_eq!((route, key.clone()), receive);
         assert_ne!(
-            (route, key),
+            (route, key.clone()),
             mailbox_key(
                 &sender,
                 circle,
@@ -617,5 +686,108 @@ mod tests {
         );
         assert!(open_relay_envelope(route, &other_key, &envelope).is_err());
         assert!(open_relay_envelope(route, &epoch_key, &envelope).is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_key_refuses_relay_context_and_rotation_epoch_is_stable_across_member_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "RelayUnit".into(),
+            PlatformKind::Linux,
+        );
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+
+        let peer = DeviceIdentity::generate();
+        let peer_prof = DeviceProfile {
+            device_id: peer.device_id(),
+            device_name: "PeerA".into(),
+            platform: PlatformKind::Windows,
+            os_version: String::new(),
+            app_version: String::new(),
+            ed25519_pub: peer.ed25519_public_bytes(),
+            x25519_pub: peer.x25519_public_bytes(),
+            iroh_node_id: None,
+            endpoints: Vec::new(),
+        };
+        let other = DeviceIdentity::generate();
+        let other_prof = DeviceProfile {
+            device_id: other.device_id(),
+            device_name: "PeerB".into(),
+            platform: PlatformKind::MacOs,
+            os_version: String::new(),
+            app_version: String::new(),
+            ed25519_pub: other.ed25519_public_bytes(),
+            x25519_pub: other.x25519_public_bytes(),
+            iroh_node_id: None,
+            endpoints: Vec::new(),
+        };
+
+        // AddMember & UpdateProfile MUST NOT bump rotation_epoch used for relay mailboxes.
+        let initial_rot = engine.relay_circle_context().expect("current key").1;
+        {
+            let mut guard = engine.circle.write().unwrap();
+            let c = guard.as_mut().unwrap();
+            c.add_member(&engine.identity, peer_prof.clone()).unwrap();
+            let mut renamed = engine.local_profile();
+            renamed.device_name = "RelayUnitRenamed".into();
+            c.update_profile(&engine.identity, renamed).unwrap();
+        }
+        assert_eq!(engine.relay_circle_context().expect("still current").1, initial_rot);
+
+        // Apply a remote revocation WITHOUT installing the rotated key -> KeyStatus::Stale.
+        let mut peer_circle =
+            CircleManager::from_verified_snapshot(engine.circle_snapshot().unwrap()).unwrap();
+        peer_circle.add_member(&peer, other_prof).unwrap();
+        let (revoke_ep, _) = peer_circle
+            .revoke_member(&peer, other.device_id(), "test-stale")
+            .unwrap();
+        {
+            let mut guard = engine.circle.write().unwrap();
+            let c = guard.as_mut().unwrap();
+            let new_eps: Vec<_> = peer_circle
+                .snapshot()
+                .epoch_chain
+                .iter()
+                .filter(|e| e.body.epoch > c.current_epoch())
+                .cloned()
+                .collect();
+            for ep in new_eps {
+                c.apply_remote_epoch(ep).unwrap();
+            }
+            assert_eq!(c.key_status(), KeyStatus::Stale);
+        }
+        let _ = revoke_ep;
+
+        // While Stale, BOTH native relay context AND browser relay key MUST be refused!
+        assert!(engine.relay_circle_context().is_none());
+        let sample = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: engine.device_id(),
+            created_hlc: unisync_protocol::HlcTimestamp::new(1, 1, engine.device_id()),
+            updated_hlc: unisync_protocol::HlcTimestamp::new(1, 1, engine.device_id()),
+            primary_type: PasteType::Text,
+            content_hash: [1u8; 32],
+            representations: Vec::new(),
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 0,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+        };
+        assert!(engine.browser_relay_key(SharingScope::Circle, &sample).is_none());
+
+        engine.shutdown();
     }
 }

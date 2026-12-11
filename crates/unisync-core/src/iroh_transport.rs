@@ -27,15 +27,78 @@ impl IrohTransport {
     /// Binds an `iroh` P2P QUIC endpoint using the device's Ed25519 secret key.
     pub async fn bind(identity: &DeviceIdentity) -> Result<Self, NetworkError> {
         let secret = SecretKey::from_bytes(&identity.ed25519_secret_bytes());
-        let endpoint = Endpoint::builder(presets::N0)
-            .secret_key(secret)
-            .alpns(vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()])
-            .bind()
+        #[cfg(test)]
+        let endpoint = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret)
+                .alpns(vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()])
+                .bind(),
+        )
+        .await
+        .map_err(|_| NetworkError::Quic("iroh endpoint bind timed out".into()))?
+        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        #[cfg(not(test))]
+        let endpoint = {
+            let ep = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                Endpoint::builder(presets::N0)
+                    .secret_key(secret)
+                    .alpns(vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()])
+                    .bind(),
+            )
             .await
+            .map_err(|_| NetworkError::Quic("iroh endpoint bind timed out".into()))?
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
-        // Wait briefly for relay registration / address discovery so peers can dial immediately.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
+            // Wait briefly for relay registration / address discovery so peers can dial immediately.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), ep.online()).await;
+            ep
+        };
         Ok(Self { endpoint })
+    }
+
+    /// Cancellable variant of [`Self::bind`] that closes any newly bound endpoint cleanly if
+    /// shutdown fires while waiting for `endpoint.online()`.
+    pub(crate) async fn bind_cancellable(
+        identity: &DeviceIdentity,
+        stop: &mut tokio::sync::broadcast::Receiver<()>,
+    ) -> Result<Option<Self>, NetworkError> {
+        let secret = SecretKey::from_bytes(&identity.ed25519_secret_bytes());
+        #[cfg(test)]
+        let bind_fut = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret)
+                .alpns(vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()])
+                .bind(),
+        );
+        #[cfg(not(test))]
+        let bind_fut = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Endpoint::builder(presets::N0)
+                .secret_key(secret)
+                .alpns(vec![UNISYNC_ALPN.to_vec(), UNISYNC_PAIR_ALPN.to_vec()])
+                .bind(),
+        );
+        let endpoint = tokio::select! {
+            _ = stop.recv() => return Ok(None),
+            res = bind_fut => res
+                .map_err(|_| NetworkError::Quic("iroh endpoint bind timed out".into()))?
+                .map_err(|e| NetworkError::Quic(e.to_string()))?,
+        };
+        #[cfg(not(test))]
+        let cancelled = tokio::select! {
+            _ = stop.recv() => true,
+            _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()) => false,
+        };
+        #[cfg(test)]
+        let cancelled = stop.try_recv().is_ok();
+        if cancelled {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), endpoint.close())
+                .await;
+            return Ok(None);
+        }
+        Ok(Some(Self { endpoint }))
     }
 
     /// Returns the string-encoded `EndpointId` advertised in QR codes, mDNS TXT, and Circle profiles.

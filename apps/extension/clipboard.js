@@ -17,6 +17,13 @@ export const labels = {
     file: "Files",
     html: "Rich HTML",
 };
+export function middleTruncate(text, maxLen = 64) {
+    if (text.length <= maxLen)
+        return text;
+    const head = Math.ceil((maxLen - 1) / 2);
+    const tail = Math.floor((maxLen - 1) / 2);
+    return text.slice(0, head) + "…" + text.slice(-tail);
+}
 export function httpUrl(text) {
     try {
         const u = new URL(text);
@@ -50,7 +57,9 @@ function hexColor(text) {
             ? Array.from(hex, (digit) => digit + digit).join("")
             : hex;
     }
-    if (!/^(?:rgb|hsl)a?\([\d\s.,/+%deg-]+\)$/i.test(value) ||
+    if (typeof CSS === "undefined" ||
+        typeof document === "undefined" ||
+        !/^(?:rgb|hsl)a?\([\d\s.,/+%deg-]+\)$/i.test(value) ||
         !CSS.supports("color", value))
         return;
     const canvas = document.createElement("canvas");
@@ -85,12 +94,19 @@ export function clip(text, kind = classify(text), source = "Browser") {
 }
 export function fileClip(file, name) {
     const image = /^image\/(png|jpeg|webp|gif|avif|bmp)$/i.test(file.type);
-    return { ...clip(name, image ? "image" : "file"), blob: file, name };
+    return {
+        ...clip(name, image ? "image" : "file"),
+        blob: file,
+        sizeBytes: file.size,
+        name,
+    };
 }
 // A detached template keeps embedded resources inert, including remote image URLs.
 export function plain(item) {
     if (item.kind !== "html")
         return item.text;
+    if (typeof document === "undefined")
+        return item.text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     const template = document.createElement("template");
     template.innerHTML = item.text;
     template.content
@@ -109,19 +125,48 @@ export function formats(text) {
     let h = 0;
     if (d)
         h = hi === R ? (G - B) / d : hi === G ? (B - R) / d + 2 : (R - G) / d + 4;
-    const alpha = a < 255 ? " / " + Math.round((a / 255) * 100) + "%" : "";
+    const alphaPct = Math.round((a / 255) * 100);
+    const alpha = a < 255 ? " / " + alphaPct + "%" : "";
     return {
         HEX: "#" + hex,
         RGB: `rgb(${r} ${g} ${b}${alpha})`,
         HSL: `hsl(${Math.round((h * 60 + 360) % 360)} ${d ? Math.round((d / (1 - Math.abs(2 * l - 1))) * 100) : 0}% ${Math.round(l * 100)}%${alpha})`,
+        Alpha: `${alphaPct}%`,
+    };
+}
+export function colorContrast(text) {
+    const hex = hexColor(text) || "000000";
+    const [r, g, b, a = 255] = (hex.match(/../g) || []).map((x) => parseInt(x, 16));
+    const alpha = a / 255;
+    const lum = (cr, cg, cb) => {
+        const [lr, lg, lb] = [cr, cg, cb].map((v) => {
+            const x = v / 255;
+            return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+    };
+    const blend = (bg) => lum(Math.round(r * alpha + bg * (1 - alpha)), Math.round(g * alpha + bg * (1 - alpha)), Math.round(b * alpha + bg * (1 - alpha)));
+    const ratio = (l1, l2) => Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
+    const grade = (v) => v >= 7 ? "AAA" : v >= 4.5 ? "AA" : v >= 3 ? "AA Large" : "Fail";
+    const vsWhite = ratio(blend(255), 1);
+    const vsDark = ratio(blend(11), lum(11, 13, 18));
+    return {
+        vsWhite,
+        whiteGrade: grade(vsWhite),
+        vsDark,
+        darkGrade: grade(vsDark),
     };
 }
 export function bytes(n) {
+    if (!Number.isFinite(n) || n <= 0)
+        return "0 B";
     return n < 1024
         ? n + " B"
         : n < 1048576
             ? (n / 1024).toFixed(1) + " KB"
-            : (n / 1048576).toFixed(1) + " MB";
+            : n < 1073741824
+                ? (n / 1048576).toFixed(1) + " MB"
+                : (n / 1073741824).toFixed(1) + " GB";
 }
 export function transferred(data) {
     if (data.files.length)
@@ -137,6 +182,8 @@ export async function readClipboard() {
         for (const item of await navigator.clipboard.read()) {
             const type = item.types.find((t) => t.startsWith("image/")) ||
                 (item.types.includes("text/html") ? "text/html" : item.types[0]);
+            if (!type)
+                continue;
             const blob = await item.getType(type);
             if (type.startsWith("text/"))
                 result.push(clip(await blob.text(), type === "text/html" ? "html" : undefined));
@@ -177,7 +224,12 @@ async function toPng(blob) {
     const canvas = document.createElement("canvas");
     canvas.width = bitmap.width;
     canvas.height = bitmap.height;
-    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+        bitmap.close();
+        throw Error("2D canvas context is unavailable for image conversion.");
+    }
+    ctx.drawImage(bitmap, 0, 0);
     bitmap.close();
     return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(Error("Image conversion failed"))), "image/png"));
 }

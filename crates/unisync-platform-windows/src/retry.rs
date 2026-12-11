@@ -41,6 +41,7 @@ pub enum NextRetryStep {
 #[derive(Debug, Clone)]
 pub struct WindowsRevisionTracker {
     committed_seq: Option<u32>,
+    exhausted_seq: Option<u32>,
     last_self_write_seq: Option<u32>,
     in_flight_seq: Option<u32>,
     pending_seq: Option<u32>,
@@ -51,6 +52,7 @@ impl WindowsRevisionTracker {
     pub fn new(initial_seq: u32, max_retries: u32) -> Self {
         Self {
             committed_seq: Some(initial_seq),
+            exhausted_seq: None,
             last_self_write_seq: None,
             in_flight_seq: None,
             pending_seq: None,
@@ -60,6 +62,20 @@ impl WindowsRevisionTracker {
 
     pub fn committed_seq(&self) -> Option<u32> {
         self.committed_seq
+    }
+
+    pub fn exhausted_seq(&self) -> Option<u32> {
+        self.exhausted_seq
+    }
+
+    /// Returns the most recently settled (either committed or retry-exhausted) sequence number
+    /// so passive remote paste guards do not wedge permanently after contention exhaustion.
+    pub fn settled_seq(&self) -> Option<u32> {
+        self.exhausted_seq.or(self.committed_seq)
+    }
+
+    pub fn is_settled(&self, seq: u32) -> bool {
+        self.committed_seq == Some(seq) || self.exhausted_seq == Some(seq)
     }
 
     pub fn last_self_write_seq(&self) -> Option<u32> {
@@ -87,6 +103,7 @@ impl WindowsRevisionTracker {
     /// never recaptures it.
     pub fn mark_self_write(&mut self, seq: u32) {
         self.committed_seq = Some(seq);
+        self.exhausted_seq = None;
         self.last_self_write_seq = Some(seq);
         if self.in_flight_seq == Some(seq) {
             self.in_flight_seq = None;
@@ -124,6 +141,7 @@ impl WindowsRevisionTracker {
     /// under the same owner).
     pub fn complete_revision(&mut self, expected_seq: u32, final_seq: u32) {
         self.committed_seq = Some(final_seq);
+        self.exhausted_seq = None;
         if self.last_self_write_seq != Some(final_seq) {
             self.last_self_write_seq = None;
         }
@@ -158,6 +176,7 @@ impl WindowsRevisionTracker {
         match outcome {
             AttemptOutcome::Completed => {
                 self.committed_seq = Some(seq);
+                self.exhausted_seq = None;
                 if self.last_self_write_seq != Some(seq) {
                     self.last_self_write_seq = None;
                 }
@@ -182,6 +201,7 @@ impl WindowsRevisionTracker {
                     }
                 } else {
                     self.in_flight_seq = None;
+                    self.exhausted_seq = Some(seq);
                     NextRetryStep::Exhausted
                 }
             }
@@ -311,6 +331,9 @@ mod tests {
             NextRetryStep::Exhausted
         );
         assert_eq!(tracker.committed_seq(), Some(5));
+        assert_eq!(tracker.exhausted_seq(), Some(7));
+        assert!(tracker.is_settled(7));
+        assert_eq!(tracker.settled_seq(), Some(7));
         assert_eq!(tracker.in_flight_seq(), None);
         // If OS later sends another update for rev 7 after app unlocks, we can retry it
         assert!(tracker.begin_update(7));

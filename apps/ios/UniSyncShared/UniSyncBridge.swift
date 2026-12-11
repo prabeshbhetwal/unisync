@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // The native C ABI is available when the XCFramework is linked into the target (`UNISYNC_FFI_LINKED`).
@@ -5,12 +6,61 @@ import Foundation
 import UniSyncFFI
 #endif
 
-enum NativeEvent {
+enum NativeEvent: Sendable {
     case changed, remotePaste(UUID), pairingCompleted
 }
 
 #if UNISYNC_FFI_LINKED
 private typealias NativeEventCallback = @convention(c) (UInt8, UnsafePointer<CChar>?) -> Void
+private typealias KeychainLoadCallback = @convention(c) (
+    UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    UnsafeMutablePointer<Int>?
+) -> Int32
+private typealias KeychainSaveCallback = @convention(c) (UnsafePointer<UInt8>?, Int) -> Int32
+private typealias KeychainFreeCallback = @convention(c) (UnsafeMutablePointer<UInt8>?, Int) -> Void
+
+private let sharedKeychainVaultInstance = SharedKeychainVault()
+
+private let keychainLoadTrampoline: KeychainLoadCallback = { outPtr, outLen in
+    guard let outPtr, let outLen else { return -1 }
+    do {
+        guard var secret = try sharedKeychainVaultInstance.load(), !secret.isEmpty else {
+            outPtr.pointee = nil
+            outLen.pointee = 0
+            return 1
+        }
+        defer { SharedKeychainVault.zeroize(&secret) }
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: secret.count)
+        secret.copyBytes(to: buf, count: secret.count)
+        outPtr.pointee = buf
+        outLen.pointee = secret.count
+        return 0
+    } catch {
+        outPtr.pointee = nil
+        outLen.pointee = 0
+        return -2
+    }
+}
+
+private let keychainSaveTrampoline: KeychainSaveCallback = { dataPtr, len in
+    guard let dataPtr, len > 0 else { return -1 }
+    var secret = Data(bytes: dataPtr, count: len)
+    defer { SharedKeychainVault.zeroize(&secret) }
+    do {
+        try sharedKeychainVaultInstance.save(secret)
+        return 0
+    } catch {
+        return -2
+    }
+}
+
+private let keychainFreeTrampoline: KeychainFreeCallback = { ptr, len in
+    guard let ptr else { return }
+    if len > 0 {
+        _ = memset_s(ptr, len, 0, len)
+    }
+    ptr.deallocate()
+}
 
 private let receiveNativeEvent: NativeEventCallback = { kind, itemID in
     let event: NativeEvent
@@ -26,7 +76,8 @@ private let receiveNativeEvent: NativeEventCallback = { kind, itemID in
 #endif
 
 #if UNISYNC_FFI_LINKED && canImport(UniSyncFFI)
-private let c_start = unisync_ffi_start_ios_with_events
+private let c_register_keychain_vault = unisync_ffi_register_keychain_vault
+private let c_start_with_options = unisync_ffi_start_ios_with_options
 private let c_stop = unisync_ffi_stop_engine
 private let c_status = unisync_ffi_get_status
 private let c_refresh_connectivity = unisync_ffi_refresh_connectivity
@@ -38,12 +89,21 @@ private let c_cleanup_imports = unisync_ffi_cleanup_ios_clipboard_imports
 private let c_item_text = unisync_ffi_item_text
 private let c_materialize = unisync_ffi_materialize_item
 private let c_pin = unisync_ffi_set_pinned
+private let c_delete_item = unisync_ffi_delete_item
+private let c_restore_item = unisync_ffi_restore_item
+private let c_edit_text = unisync_ffi_edit_text
+private let c_set_tags = unisync_ffi_set_tags
+private let c_set_ocr_text = unisync_ffi_set_ocr_text
+private let c_set_device_name = unisync_ffi_set_device_name
+private let c_start_pairing = unisync_ffi_start_pairing
 private let c_offer_pin = unisync_ffi_offer_ios_pin
 private let c_cancel_pin = unisync_ffi_cancel_ios_pin
 private let c_join_pin = unisync_ffi_join_ios_pin
 private let c_pair = unisync_ffi_pair_with_qr
 private let c_request_nearby = unisync_ffi_request_nearby_pairing
 private let c_respond_nearby = unisync_ffi_respond_to_nearby_pairing
+private let c_revoke_device = unisync_ffi_revoke_device
+private let c_configure_relay = unisync_ffi_configure_relay
 private let c_send_files = unisync_ffi_send_files
 private let c_list_transfers = unisync_ffi_list_transfers
 private let c_accept_transfer = unisync_ffi_accept_transfer
@@ -58,7 +118,8 @@ private let c_rebase_clipboard_paths = unisync_ios_rebase_clipboard_paths
 private let c_clipboard_delivery_status = unisync_ios_clipboard_delivery_status
 private let c_free = unisync_ffi_free_string
 #elseif UNISYNC_FFI_LINKED
-@_silgen_name("unisync_ffi_start_ios_with_events") private func c_start(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16, _ callback: NativeEventCallback) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_register_keychain_vault") private func c_register_keychain_vault(_ loadCb: KeychainLoadCallback?, _ saveCb: KeychainSaveCallback?, _ freeCb: KeychainFreeCallback?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_start_ios_with_options") private func c_start_with_options(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16, _ callback: NativeEventCallback?, _ lowMemory: Bool) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_stop_engine") private func c_stop() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_get_status") private func c_status() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_refresh_connectivity") private func c_refresh_connectivity() -> UnsafeMutablePointer<CChar>?
@@ -70,12 +131,21 @@ private let c_free = unisync_ffi_free_string
 @_silgen_name("unisync_ffi_item_text") private func c_item_text(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_materialize_item") private func c_materialize(_ id: UnsafePointer<CChar>, _ path: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_set_pinned") private func c_pin(_ id: UnsafePointer<CChar>, _ pinned: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_delete_item") private func c_delete_item(_ id: UnsafePointer<CChar>, _ localOnly: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_restore_item") private func c_restore_item(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_edit_text") private func c_edit_text(_ id: UnsafePointer<CChar>, _ newText: UnsafePointer<CChar>, _ newHtml: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_set_tags") private func c_set_tags(_ id: UnsafePointer<CChar>, _ tagsJson: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_set_ocr_text") private func c_set_ocr_text(_ id: UnsafePointer<CChar>, _ ocrText: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_set_device_name") private func c_set_device_name(_ deviceName: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_start_pairing") private func c_start_pairing(_ qrMode: Bool) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_offer_ios_pin") private func c_offer_pin() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_cancel_ios_pin") private func c_cancel_pin()
 @_silgen_name("unisync_ffi_join_ios_pin") private func c_join_pin(_ address: UnsafePointer<CChar>, _ pin: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_pair_with_qr") private func c_pair(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_request_nearby_pairing") private func c_request_nearby(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_respond_to_nearby_pairing") private func c_respond_nearby(_ id: UnsafePointer<CChar>, _ approve: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_revoke_device") private func c_revoke_device(_ deviceId: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_configure_relay") private func c_configure_relay(_ url: UnsafePointer<CChar>?, _ token: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_send_files") private func c_send_files(_ peerId: UnsafePointer<CChar>, _ pathsJson: UnsafePointer<CChar>, _ note: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_list_transfers") private func c_list_transfers() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_accept_transfer") private func c_accept_transfer(_ transferId: UnsafePointer<CChar>, _ saveDir: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
@@ -112,10 +182,36 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #endif
     }
 
-    public func start(dataDir: String, deviceName: String) -> String {
+    @discardableResult
+    public func registerSharedKeychainVault() -> Bool {
+        #if UNISYNC_FFI_LINKED
+        // Probe Keychain access first so unsigned test environments without Keychain entitlements
+        // fall back cleanly to the hardened 0600 excluded-from-backup file vault.
+        do {
+            _ = try sharedKeychainVaultInstance.load()
+        } catch {
+            _ = take(c_register_keychain_vault(nil, nil, nil))
+            return false
+        }
+        let resp = take(
+            c_register_keychain_vault(
+                keychainLoadTrampoline,
+                keychainSaveTrampoline,
+                keychainFreeTrampoline
+            )
+        )
+        return resp.contains(#""ok":true"#)
+        #else
+        return false
+        #endif
+    }
+
+    public func start(dataDir: String, deviceName: String, lowMemory: Bool = false) -> String {
         #if UNISYNC_FFI_LINKED
         return dataDir.withCString { dir in
-            deviceName.withCString { take(c_start(dir, $0, 0, receiveNativeEvent)) }
+            deviceName.withCString {
+                take(c_start_with_options(dir, $0, 0, receiveNativeEvent, lowMemory))
+            }
         }
         #else
         return unavailable
@@ -388,6 +484,110 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
             return downloadDir.withCString { take(c_configure_transfers(autoAccept, $0)) }
         }
         return take(c_configure_transfers(autoAccept, nil))
+        #else
+        return unavailable
+        #endif
+    }
+
+    // MARK: - Wave 2 Native FFI Mutations & Pairing Parity
+
+    public var wave2MutationsSupported: Bool { available }
+
+    public func deleteItem(_ id: UUID, localOnly: Bool = false) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_delete_item($0, localOnly)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func restoreItem(_ id: UUID) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_restore_item($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func editText(_ id: UUID, newText: String, newHtml: String? = nil) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { idPtr in
+            newText.withCString { textPtr in
+                if let newHtml {
+                    return newHtml.withCString { htmlPtr in
+                        take(c_edit_text(idPtr, textPtr, htmlPtr))
+                    }
+                }
+                return take(c_edit_text(idPtr, textPtr, nil))
+            }
+        }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func setTags(_ id: UUID, tags: [String]) -> String {
+        #if UNISYNC_FFI_LINKED
+        let jsonData = (try? JSONSerialization.data(withJSONObject: tags)) ?? Data("[]".utf8)
+        let tagsJson = String(data: jsonData, encoding: .utf8) ?? "[]"
+        return id.uuidString.withCString { idPtr in
+            tagsJson.withCString { tagsPtr in take(c_set_tags(idPtr, tagsPtr)) }
+        }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func setOcrText(_ id: UUID, ocrText: String) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { idPtr in
+            ocrText.withCString { ocrPtr in take(c_set_ocr_text(idPtr, ocrPtr)) }
+        }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func setDeviceName(_ deviceName: String) -> String {
+        #if UNISYNC_FFI_LINKED
+        return deviceName.withCString { take(c_set_device_name($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func startPairing(qrMode: Bool) -> String {
+        #if UNISYNC_FFI_LINKED
+        return take(c_start_pairing(qrMode))
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func revokeDevice(_ deviceId: String, reason: String? = nil) -> String {
+        #if UNISYNC_FFI_LINKED
+        return deviceId.withCString { idPtr in
+            if let reason {
+                return reason.withCString { reasonPtr in take(c_revoke_device(idPtr, reasonPtr)) }
+            }
+            return take(c_revoke_device(idPtr, nil))
+        }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func configureRelay(url: String?, token: String?) -> String {
+        #if UNISYNC_FFI_LINKED
+        let call: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> String = { u, t in
+            self.take(c_configure_relay(u, t))
+        }
+        switch (url, token) {
+        case (let u?, let t?): return u.withCString { uPtr in t.withCString { tPtr in call(uPtr, tPtr) } }
+        case (let u?, nil): return u.withCString { call($0, nil) }
+        case (nil, let t?): return t.withCString { call(nil, $0) }
+        case (nil, nil): return call(nil, nil)
+        }
         #else
         return unavailable
         #endif

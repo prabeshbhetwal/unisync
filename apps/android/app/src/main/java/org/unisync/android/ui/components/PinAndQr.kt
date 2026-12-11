@@ -1,5 +1,9 @@
 package org.unisync.android.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.WindowManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -21,6 +25,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,8 +43,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -56,6 +63,12 @@ import org.unisync.android.ui.theme.UniSyncTheme
 
 private const val PIN_LENGTH = 6
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 /** One 6-digit box: `surface.sunken`, radius md, `pin` style (DESIGN.md §6 PIN display). */
 @Composable
 private fun PinBox(
@@ -67,7 +80,7 @@ private fun PinBox(
     val shape = RoundedCornerShape(8.dp)
     Box(
         modifier = modifier
-            .heightIn(max = 60.dp)
+            .heightIn(min = 48.dp, max = 60.dp)
             .aspectRatio(0.8f)
             .clip(shape)
             .background(c.surface.sunken)
@@ -119,7 +132,11 @@ fun PinInput(value: String, onValueChange: (String) -> Unit, modifier: Modifier 
         modifier = modifier
             .fillMaxWidth()
             .focusRequester(focusRequester)
-            .onFocusChanged { focused = it.isFocused },
+            .onFocusChanged { focused = it.isFocused }
+            .semantics {
+                contentDescription = "6-digit pairing PIN"
+                stateDescription = "${digits.length} of $PIN_LENGTH digits entered"
+            },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         textStyle = TextStyle(color = Color.Transparent),
@@ -128,6 +145,7 @@ fun PinInput(value: String, onValueChange: (String) -> Unit, modifier: Modifier 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clickable { focusRequester.requestFocus() }
             ) {
                 Row(
@@ -163,9 +181,29 @@ private fun encodeQr(text: String): BitMatrix? = runCatching {
 /**
  * QR card: always a white plate (even in dark mode) with a 16 dp quiet zone, radius lg,
  * modules `#0B0D12`, brand mark centered (error correction H) — DESIGN.md §6.
+ * Automatically boosts window brightness to 100% while visible for fast camera scanning
+ * and restores the previous brightness immediately on disposal.
  */
 @Composable
 fun QrCodeCard(content: String, modifier: Modifier = Modifier, size: Dp = 240.dp) {
+    val context = LocalContext.current
+    DisposableEffect(Unit) {
+        val window = context.findActivity()?.window
+        val previousBrightness = window?.attributes?.screenBrightness
+        if (window != null) {
+            window.attributes = window.attributes.apply {
+                screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+            }
+        }
+        onDispose {
+            if (window != null && previousBrightness != null) {
+                window.attributes = window.attributes.apply {
+                    screenBrightness = previousBrightness
+                }
+            }
+        }
+    }
+
     val matrix = remember(content) { encodeQr(content) }
     val plate = RoundedCornerShape(12.dp)
     Box(

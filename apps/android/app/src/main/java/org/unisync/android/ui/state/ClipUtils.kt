@@ -4,12 +4,14 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
-import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.nativebridge.PasteItem
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** The 7 clip content types of DESIGN.md §7 (Html and Rtf share the Rich card). */
 enum class ClipKind(val label: String) {
@@ -55,8 +57,44 @@ private val RGB_COLOR_REGEX = Regex(
     RegexOption.IGNORE_CASE
 )
 
-/** A parsed CSS color clip: [color] to paint, [hex] and [rgb] strings to display. */
-data class ParsedColor(val color: Color, val hex: String, val rgb: String)
+/** A parsed CSS color clip: [color] to paint, plus [hex], [rgb], [hsl], and [alpha] readouts. */
+data class ParsedColor(
+    val color: Color,
+    val hex: String,
+    val rgb: String,
+    val hsl: String,
+    val alpha: String
+)
+
+private fun formatHsl(r: Int, g: Int, b: Int, a: Int): String {
+    val rf = r / 255f
+    val gf = g / 255f
+    val bf = b / 255f
+    val max = maxOf(rf, gf, bf)
+    val min = minOf(rf, gf, bf)
+    val d = max - min
+    val l = (max + min) / 2f
+    val s = if (d == 0f) 0f else d / (1f - abs(2f * l - 1f))
+    val hDeg = when {
+        d == 0f -> 0f
+        max == rf -> 60f * (((gf - bf) / d) % 6f)
+        max == gf -> 60f * (((bf - rf) / d) + 2f)
+        else -> 60f * (((rf - gf) / d) + 4f)
+    }.let { if (it < 0f) it + 360f else it }
+    val hInt = hDeg.roundToInt() % 360
+    val sPct = (s * 100f).roundToInt()
+    val lPct = (l * 100f).roundToInt()
+    return if (a >= 255) {
+        "hsl($hInt $sPct% $lPct%)"
+    } else {
+        "hsl($hInt $sPct% $lPct% / ${"%.2f".format(Locale.ROOT, a / 255f)})"
+    }
+}
+
+private fun formatAlpha(a: Int): String {
+    val pct = ((a / 255f) * 100f).roundToInt()
+    return "$pct% (${"%.2f".format(Locale.ROOT, a / 255f)})"
+}
 
 fun parseColorClip(raw: String): ParsedColor? {
     val text = raw.trim()
@@ -72,15 +110,40 @@ fun parseColorClip(raw: String): ParsedColor? {
         return ParsedColor(
             color = Color(r, g, b, a),
             hex = "#" + h.uppercase(Locale.ROOT),
-            rgb = if (a == 255) "rgb($r $g $b)" else "rgb($r $g $b / ${"%.2f".format(Locale.ROOT, a / 255f)})"
+            rgb = if (a == 255) "rgb($r $g $b)" else "rgb($r $g $b / ${"%.2f".format(Locale.ROOT, a / 255f)})",
+            hsl = formatHsl(r, g, b, a),
+            alpha = formatAlpha(a)
         )
     }
     RGB_COLOR_REGEX.matchEntire(text)?.let { m ->
         val r = m.groupValues[1].toInt().coerceIn(0, 255)
         val g = m.groupValues[2].toInt().coerceIn(0, 255)
         val b = m.groupValues[3].toInt().coerceIn(0, 255)
-        val hex = "#%02X%02X%02X".format(Locale.ROOT, r, g, b)
-        return ParsedColor(Color(r, g, b), hex, "rgb($r $g $b)")
+        val alphaRaw = m.groupValues.getOrNull(4).orEmpty().trim()
+        val a = when {
+            alphaRaw.isEmpty() -> 255
+            alphaRaw.endsWith("%") -> {
+                val pct = alphaRaw.dropLast(1).toFloatOrNull()?.coerceIn(0f, 100f) ?: 100f
+                ((pct / 100f) * 255f).roundToInt().coerceIn(0, 255)
+            }
+            else -> {
+                val f = alphaRaw.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+                (f * 255f).roundToInt().coerceIn(0, 255)
+            }
+        }
+        val hex = if (a == 255) {
+            "#%02X%02X%02X".format(Locale.ROOT, r, g, b)
+        } else {
+            "#%02X%02X%02X%02X".format(Locale.ROOT, r, g, b, a)
+        }
+        val rgb = if (a == 255) "rgb($r $g $b)" else "rgb($r $g $b / ${"%.2f".format(Locale.ROOT, a / 255f)})"
+        return ParsedColor(
+            color = Color(r, g, b, a),
+            hex = hex,
+            rgb = rgb,
+            hsl = formatHsl(r, g, b, a),
+            alpha = formatAlpha(a)
+        )
     }
     return null
 }

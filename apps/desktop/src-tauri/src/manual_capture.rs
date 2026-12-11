@@ -3,14 +3,20 @@ use std::path::PathBuf;
 use unisync_core::{evaluate_capture_policy, CaptureDecision};
 use unisync_core::{ClipboardProbe, PrivacyPolicyConfig};
 
+pub type CapturedImageTuple = (Vec<u8>, String, Option<u32>, Option<u32>);
+
 #[derive(Default)]
 pub struct Snapshot {
     pub probe: ClipboardProbe,
     pub text: Option<String>,
     pub html: Option<String>,
     pub rtf: Option<Vec<u8>>,
-    pub image: Option<(Vec<u8>, String, Option<u32>, Option<u32>)>,
+    pub image: Option<CapturedImageTuple>,
     pub files: Vec<PathBuf>,
+    /// On Windows: Win32 clipboard sequence number observed for this snapshot so the background
+    /// listener can mark it captured and avoid duplicate capture.
+    #[cfg(windows)]
+    pub win32_seq: Option<u32>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -81,6 +87,7 @@ pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use std::collections::HashMap;
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::OsStringExt;
     use std::ptr::null_mut;
@@ -133,9 +140,32 @@ mod win {
         }
     }
 
+    pub(super) fn lookup_format_ci(formats: &HashMap<String, u32>, wanted: &str) -> Option<u32> {
+        formats.get(&wanted.to_ascii_lowercase()).copied()
+    }
+
+    pub(super) fn canonicalize_privacy_format_name(name: &str) -> String {
+        if name.eq_ignore_ascii_case("ExcludeClipboardContentFromMonitorProcessing") {
+            "ExcludeClipboardContentFromMonitorProcessing".to_string()
+        } else if name.eq_ignore_ascii_case("Clipboard Viewer Ignore") {
+            "Clipboard Viewer Ignore".to_string()
+        } else if name.eq_ignore_ascii_case(unisync_core::ORIGIN_MARKER_WINDOWS) {
+            unisync_core::ORIGIN_MARKER_WINDOWS.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
     fn source_name() -> Option<String> {
+        let owner = unsafe { GetClipboardOwner() };
+        if owner.is_null() {
+            return None;
+        }
         let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(GetClipboardOwner(), &mut pid) };
+        unsafe { GetWindowThreadProcessId(owner, &mut pid) };
+        if pid == 0 {
+            return None;
+        }
         let process = unsafe { OpenProcess(0x1000, 0, pid) };
         if process.is_null() {
             return None;
@@ -144,7 +174,7 @@ mod win {
         let mut len = name.len() as u32;
         let ok = unsafe { QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) };
         unsafe { CloseHandle(process) };
-        if ok == 0 {
+        if ok == 0 || len == 0 {
             return None;
         }
         PathBuf::from(OsString::from_wide(&name[..len as usize]))
@@ -201,19 +231,21 @@ mod win {
     pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
         use unisync_platform_windows::cf_html::parse_cf_html;
         use unisync_platform_windows::media::{
-            decode_and_normalize_captured_image, parse_dib_to_bmp, select_capture_kind,
-            trim_rtf_nul_padding, CaptureSelection,
+            decode_and_normalize_captured_dib, decode_and_normalize_captured_image,
+            select_capture_kind, text_preempts_image, trim_rtf_nul_padding, CaptureSelection,
         };
 
-        let seq_before = unsafe { GetClipboardSequenceNumber() };
         if !open_clipboard_with_short_retry() {
             return Err("Another app is using the clipboard. Try again.".into());
         }
         let _clipboard = Clipboard;
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
         let owner_before = unsafe { GetClipboardOwner() };
         let source = source_name();
         // When attribution is unavailable, exclusions cannot be checked safely.
-        if source.is_none() && !policy.excluded_app_substrings.is_empty() {
+        if source.is_none()
+            && (!policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty())
+        {
             return Err(
                 "The clipboard source is unknown. Capture was skipped to respect ignored apps."
                     .into(),
@@ -225,7 +257,7 @@ mod win {
             source_app_name: source,
             ..Default::default()
         };
-        let mut formats = std::collections::HashMap::new();
+        let mut formats = HashMap::new();
         let mut has_hdrop_format = false;
         let mut format = 0;
         loop {
@@ -240,14 +272,16 @@ mod win {
             let len =
                 unsafe { GetClipboardFormatNameW(format, name.as_mut_ptr(), name.len() as i32) };
             if len > 0 {
-                let name = String::from_utf16_lossy(&name[..len as usize]);
-                probe.advertised_formats.push(name.clone());
-                formats.insert(name, format);
+                let raw_name = String::from_utf16_lossy(&name[..len as usize]);
+                probe
+                    .advertised_formats
+                    .push(canonicalize_privacy_format_name(&raw_name));
+                formats.insert(raw_name.to_ascii_lowercase(), format);
             }
         }
-        if let Some(format) = formats.get("CanIncludeInClipboardHistory") {
+        if let Some(format) = lookup_format_ci(&formats, "CanIncludeInClipboardHistory") {
             probe.win_can_include_in_history = Some(
-                bytes(*format)
+                bytes(format)
                     .and_then(|data| data.get(..4)?.try_into().ok().map(u32::from_le_bytes))
                     .unwrap_or(0),
             );
@@ -269,33 +303,19 @@ mod win {
             return Ok(Snapshot {
                 probe,
                 files,
+                win32_seq: Some(seq_after),
                 ..Default::default()
             });
         }
-        let registered = |name: &str| formats.get(name).and_then(|format| bytes(*format));
+        let registered = |name: &str| lookup_format_ci(&formats, name).and_then(bytes);
 
-        // MIME-correct image capture (PNG -> JPEG -> TIFF -> CF_DIBV5 -> CF_DIB)
-        let image = ["PNG", "JFIF", "JPEG", "image/jpeg", "TIFF", "image/tiff"]
-            .into_iter()
-            .find_map(|name| {
-                let raw = registered(name)?;
-                decode_and_normalize_captured_image(&raw)
-            })
-            .or_else(|| {
-                bytes(CF_TIFF).and_then(|raw| decode_and_normalize_captured_image(&raw))
-            })
-            .or_else(|| {
-                [CF_DIBV5, CF_DIB].into_iter().find_map(|dib_fmt| {
-                    let dib = bytes(dib_fmt)?;
-                    let bmp = parse_dib_to_bmp(&dib)?;
-                    decode_and_normalize_captured_image(&bmp)
-                })
-            });
-
+        // Read Text/HTML/RTF FIRST so Office/Word/Excel rich text never triggers delayed bitmap renders.
         let text = bytes(CF_UNICODETEXT).and_then(|data| {
             let units: Vec<_> = data
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
                 .take_while(|n| *n != 0)
                 .collect();
             if units.is_empty() {
@@ -306,6 +326,27 @@ mod win {
         });
         let html = registered("HTML Format").and_then(|data| parse_cf_html(&data));
         let rtf = registered("Rich Text Format").and_then(trim_rtf_nul_padding);
+
+        // Only capture image if rich text does not already preempt image capture.
+        let image = if text_preempts_image(text.as_deref(), html.as_deref(), rtf.is_some()) {
+            None
+        } else {
+            ["PNG", "JFIF", "JPEG", "image/jpeg", "TIFF", "image/tiff"]
+                .into_iter()
+                .find_map(|name| {
+                    let raw = registered(name)?;
+                    decode_and_normalize_captured_image(&raw)
+                })
+                .or_else(|| {
+                    bytes(CF_TIFF).and_then(|raw| decode_and_normalize_captured_image(&raw))
+                })
+                .or_else(|| {
+                    [CF_DIBV5, CF_DIB].into_iter().find_map(|dib_fmt| {
+                        let dib = bytes(dib_fmt)?;
+                        decode_and_normalize_captured_dib(&dib)
+                    })
+                })
+        };
 
         let seq_after = unsafe { GetClipboardSequenceNumber() };
         let owner_after = unsafe { GetClipboardOwner() };
@@ -324,6 +365,7 @@ mod win {
             CaptureSelection::Image => Ok(Snapshot {
                 probe,
                 image: image.map(|img| (img.bytes, img.mime_type, img.width, img.height)),
+                win32_seq: Some(seq_after),
                 ..Default::default()
             }),
             CaptureSelection::RichText => Ok(Snapshot {
@@ -331,10 +373,12 @@ mod win {
                 text,
                 html,
                 rtf,
+                win32_seq: Some(seq_after),
                 ..Default::default()
             }),
             _ => Ok(Snapshot {
                 probe,
+                win32_seq: Some(seq_after),
                 ..Default::default()
             }),
         }
@@ -364,7 +408,7 @@ pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn read(policy: &PrivacyPolicyConfig) -> Result<Snapshot, String> {
-    if !policy.excluded_app_substrings.is_empty() {
+    if !policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty() {
         return Err("Clipboard owners cannot be checked on this desktop. Capture was skipped to respect ignored apps.".into());
     }
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
@@ -420,4 +464,33 @@ pub async fn write_linux_text(text: String) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win::{canonicalize_privacy_format_name, lookup_format_ci};
+    use std::collections::HashMap;
+
+    #[test]
+    fn windows_manual_capture_format_lookup_is_case_insensitive() {
+        let mut formats = HashMap::new();
+        formats.insert("canincludeinclipboardhistory".to_string(), 49501);
+        formats.insert("html format".to_string(), 49502);
+        formats.insert("png".to_string(), 49503);
+
+        assert_eq!(
+            lookup_format_ci(&formats, "CanIncludeInClipboardHistory"),
+            Some(49501)
+        );
+        assert_eq!(lookup_format_ci(&formats, "HTML Format"), Some(49502));
+        assert_eq!(lookup_format_ci(&formats, "PNG"), Some(49503));
+        assert_eq!(
+            canonicalize_privacy_format_name("excludeclipboardcontentfrommonitorprocessing"),
+            "ExcludeClipboardContentFromMonitorProcessing"
+        );
+        assert_eq!(
+            canonicalize_privacy_format_name("unisyncorigin"),
+            unisync_core::ORIGIN_MARKER_WINDOWS
+        );
+    }
 }

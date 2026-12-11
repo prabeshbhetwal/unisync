@@ -11,7 +11,7 @@ use thiserror::Error;
 use unisync_protocol::{CircleId, DeviceId, RelayEnvelope, WireMessage};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -51,20 +51,26 @@ pub struct DeviceIdentity {
 
 impl DeviceIdentity {
     pub fn generate() -> Self {
-        let mut ed_bytes = [0u8; 32];
-        let mut x_bytes = [0u8; 32];
-        let mut db_key = [0u8; 32];
-        let mut blob_key = [0u8; 32];
-        OsRng.fill_bytes(&mut ed_bytes);
-        OsRng.fill_bytes(&mut x_bytes);
-        OsRng.fill_bytes(&mut db_key);
-        OsRng.fill_bytes(&mut blob_key);
-        Self::from_secrets(StoredSecrets {
-            ed25519_secret: ed_bytes,
-            x25519_secret: x_bytes,
-            db_master_key: db_key,
-            blob_master_key: blob_key,
-        })
+        let mut secrets = StoredSecrets {
+            ed25519_secret: [0u8; 32],
+            x25519_secret: [0u8; 32],
+            db_master_key: [0u8; 32],
+            blob_master_key: [0u8; 32],
+        };
+        OsRng.fill_bytes(&mut secrets.ed25519_secret);
+        OsRng.fill_bytes(&mut secrets.x25519_secret);
+        OsRng.fill_bytes(&mut secrets.db_master_key);
+        OsRng.fill_bytes(&mut secrets.blob_master_key);
+        Self::from_secrets(secrets)
+    }
+
+    pub fn load_or_create_with_vault(vault: &dyn SecretVault) -> Result<Self, CryptoError> {
+        if let Some(secrets) = vault.load_secrets()? {
+            return Ok(Self::from_secrets(secrets));
+        }
+        let id = Self::generate();
+        vault.save_secrets(id.secrets())?;
+        Ok(id)
     }
 
     pub fn from_secrets(secrets: StoredSecrets) -> Self {
@@ -231,6 +237,20 @@ pub fn compute_relay_routing_tag(circle_id: CircleId, epoch: u64) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Computes a v2 key-mixed relay routing tag bound to `circle_secret_epoch_key`,
+/// preventing former/revoked circle members from predicting or probing future mailbox tags.
+pub fn compute_keyed_relay_routing_tag(
+    circle_id: CircleId,
+    epoch: u64,
+    circle_secret_epoch_key: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(circle_secret_epoch_key);
+    hasher.update(b"unisync-relay-routing-tag-v2");
+    hasher.update(&circle_id.0);
+    hasher.update(&epoch.to_be_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 /// Encrypts a `WireMessage` into a zero-knowledge `RelayEnvelope` for Tier 4 offline mailboxes.
 pub fn seal_relay_envelope(
     circle_id: CircleId,
@@ -258,10 +278,10 @@ pub(crate) fn seal_relay_envelope_with_id(
     let mut info = b"unisync-relay-item-key-v1".to_vec();
     info.extend_from_slice(envelope_id.as_bytes());
     info.extend_from_slice(&epoch.to_be_bytes());
-    let item_key = hkdf_sha256_32(&routing_tag, circle_secret_epoch_key, &info)?;
+    let item_key = Zeroizing::new(hkdf_sha256_32(&routing_tag, circle_secret_epoch_key, &info)?);
 
-    let mut plain = Vec::new();
-    ciborium::into_writer(msg, &mut plain)
+    let mut plain = Zeroizing::new(Vec::new());
+    ciborium::into_writer(msg, &mut *plain)
         .map_err(|e| CryptoError::Serialization(e.to_string()))?;
 
     let mut aad = Vec::with_capacity(32 + 16 + 8);
@@ -294,14 +314,19 @@ pub fn open_relay_envelope(
     let mut info = b"unisync-relay-item-key-v1".to_vec();
     info.extend_from_slice(envelope.envelope_id.as_bytes());
     info.extend_from_slice(&envelope.epoch.to_be_bytes());
-    let item_key = hkdf_sha256_32(&expected_tag, circle_secret_epoch_key, &info)?;
+    let item_key = Zeroizing::new(hkdf_sha256_32(&expected_tag, circle_secret_epoch_key, &info)?);
 
     let mut aad = Vec::with_capacity(32 + 16 + 8);
     aad.extend_from_slice(&expected_tag);
     aad.extend_from_slice(envelope.envelope_id.as_bytes());
     aad.extend_from_slice(&envelope.epoch.to_be_bytes());
 
-    let plain = xchacha_open(&item_key, &envelope.nonce, &aad, &envelope.ciphertext)?;
+    let plain = Zeroizing::new(xchacha_open(
+        &item_key,
+        &envelope.nonce,
+        &aad,
+        &envelope.ciphertext,
+    )?);
     ciborium::from_reader(plain.as_slice()).map_err(|e| CryptoError::Serialization(e.to_string()))
 }
 
@@ -327,12 +352,7 @@ impl PlatformSecretVault {
     }
 
     pub fn load_or_create_identity(&self) -> Result<DeviceIdentity, CryptoError> {
-        if let Some(secrets) = self.load_secrets()? {
-            return Ok(DeviceIdentity::from_secrets(secrets));
-        }
-        let id = DeviceIdentity::generate();
-        self.save_secrets(id.secrets())?;
-        Ok(id)
+        DeviceIdentity::load_or_create_with_vault(self)
     }
 }
 
@@ -342,30 +362,55 @@ impl SecretVault for PlatformSecretVault {
             return Ok(None);
         }
         let raw = std::fs::read(&self.path).map_err(|e| CryptoError::Vault(e.to_string()))?;
-        let plain = platform_unprotect(&raw)?;
+        let plain = Zeroizing::new(platform_unprotect(&raw)?);
         let secrets: StoredSecrets = ciborium::from_reader(plain.as_slice())
             .map_err(|e| CryptoError::Serialization(e.to_string()))?;
         Ok(Some(secrets))
     }
 
     fn save_secrets(&self, secrets: &StoredSecrets) -> Result<(), CryptoError> {
+        use std::io::Write;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| CryptoError::Vault(e.to_string()))?;
         }
-        let mut plain = Vec::new();
-        ciborium::into_writer(secrets, &mut plain)
+        let mut plain = Zeroizing::new(Vec::new());
+        ciborium::into_writer(secrets, &mut *plain)
             .map_err(|e| CryptoError::Serialization(e.to_string()))?;
-        let protected = platform_protect(&plain)?;
-        plain.zeroize();
+        let protected = Zeroizing::new(platform_protect(&plain)?);
+        drop(plain);
 
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &protected).map_err(|e| CryptoError::Vault(e.to_string()))?;
+        let base_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("identity.vault");
+        let tmp = self
+            .path
+            .with_file_name(format!(".{base_name}.{}.tmp", Uuid::new_v4()));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        std::fs::rename(&tmp, &self.path).map_err(|e| CryptoError::Vault(e.to_string()))?;
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&protected)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(e.to_string()));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(e.to_string()));
+        }
         Ok(())
     }
 }
@@ -398,6 +443,7 @@ mod win_dpapi {
     use super::CryptoError;
     use std::ffi::c_void;
     use std::ptr;
+    use zeroize::{Zeroize, Zeroizing};
 
     #[repr(C)]
     struct DataBlob {
@@ -433,12 +479,15 @@ mod win_dpapi {
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> u32;
     }
 
     pub fn protect(input: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut buf = input.to_vec();
+        let len = u32::try_from(input.len())
+            .map_err(|_| CryptoError::Vault("DPAPI input exceeds u32::MAX".into()))?;
+        let mut buf = Zeroizing::new(input.to_vec());
         let in_blob = DataBlob {
-            cb_data: buf.len() as u32,
+            cb_data: len,
             pb_data: buf.as_mut_ptr(),
         };
         let mut out_blob = DataBlob {
@@ -457,7 +506,10 @@ mod win_dpapi {
             )
         };
         if ok == 0 {
-            return Err(CryptoError::Vault("DPAPI CryptProtectData failed".into()));
+            let code = unsafe { GetLastError() };
+            return Err(CryptoError::Vault(format!(
+                "DPAPI CryptProtectData failed (Win32 error {code})"
+            )));
         }
         let result = unsafe {
             let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
@@ -469,9 +521,11 @@ mod win_dpapi {
     }
 
     pub fn unprotect(input: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut buf = input.to_vec();
+        let len = u32::try_from(input.len())
+            .map_err(|_| CryptoError::Vault("DPAPI input exceeds u32::MAX".into()))?;
+        let mut buf = Zeroizing::new(input.to_vec());
         let in_blob = DataBlob {
-            cb_data: buf.len() as u32,
+            cb_data: len,
             pb_data: buf.as_mut_ptr(),
         };
         let mut out_blob = DataBlob {
@@ -490,11 +544,17 @@ mod win_dpapi {
             )
         };
         if ok == 0 {
-            return Err(CryptoError::Vault("DPAPI CryptUnprotectData failed".into()));
+            let code = unsafe { GetLastError() };
+            return Err(CryptoError::Vault(format!(
+                "DPAPI CryptUnprotectData failed (Win32 error {code})"
+            )));
         }
         let result = unsafe {
-            let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+            let slice =
+                std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize);
             let out = slice.to_vec();
+            // Wipe decrypted secret material in the DPAPI-allocated buffer before returning it to the OS heap.
+            slice.zeroize();
             LocalFree(out_blob.pb_data as *mut c_void);
             out
         };

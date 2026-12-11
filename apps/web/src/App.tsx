@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   Check,
@@ -30,7 +30,7 @@ import {
   type Clip,
   type Kind,
 } from "./clips";
-import { loadClips, purge, saveClips } from "./vault";
+import { loadClips, purge, resetVault, saveClips } from "./vault";
 import { receive, send, type Session } from "./relay";
 import { useAppearance } from "./tokens";
 import { Appearance } from "./components/Appearance";
@@ -49,8 +49,9 @@ const destinations = [
 const editable = (el: EventTarget | null) =>
   el instanceof HTMLElement &&
   (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
-function age(timestamp: number) {
-  const mins = Math.max(0, Math.floor((Date.now() - timestamp) / 60000));
+
+function age(timestamp: number, nowMs: number) {
+  const mins = Math.max(0, Math.floor((nowMs - timestamp) / 60000));
   return mins < 1
     ? "Now"
     : mins < 60
@@ -62,11 +63,68 @@ function age(timestamp: number) {
             day: "numeric",
           });
 }
+
+/** Isolated countdown leaf so 1s ticks never re-render the feed and never spam screen readers. */
+function UndoToast({
+  item,
+  onUndo,
+}: {
+  item: Clip;
+  onUndo: () => void;
+}) {
+  const [seconds, setSeconds] = useState(() =>
+    item.removedUntil
+      ? Math.max(0, Math.ceil((item.removedUntil - Date.now()) / 1000))
+      : 0,
+  );
+  useEffect(() => {
+    const expires = item.removedUntil;
+    if (!expires) return;
+    const update = () =>
+      setSeconds(Math.max(0, Math.ceil((expires - Date.now()) / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [item.removedUntil]);
+
+  if (seconds <= 0) return null;
+  return (
+    <div className="undo-toast">
+      <span>
+        Clip removed · <span aria-hidden="true">{seconds}s</span>
+      </span>
+      <button type="button" onClick={onUndo}>
+        Undo
+      </button>
+    </div>
+  );
+}
+
+/** Merge newly loaded clips while keeping stable Blob references for untouched items (prevents ObjectURL flicker). */
+function mergePreservingBlobs(previous: Clip[], next: Clip[]): Clip[] {
+  if (!previous.length) return next;
+  const prevById = new Map(previous.map((c) => [c.id, c]));
+  return next.map((item) => {
+    const prev = prevById.get(item.id);
+    if (
+      prev?.blob &&
+      item.blob &&
+      prev.created === item.created &&
+      prev.blob.size === item.blob.size &&
+      prev.blob.type === item.blob.type
+    ) {
+      return { ...item, blob: prev.blob };
+    }
+    return item;
+  });
+}
+
 export default function App() {
   const appearance = useAppearance();
   const [items, setItems] = useState<Clip[]>([]),
     [ready, setReady] = useState(false),
-    [failure, setFailure] = useState("");
+    [failure, setFailure] = useState(""),
+    [corrupted, setCorrupted] = useState(0);
   const [page, setPage] = useState<Page>("history"),
     [filter, setFilter] = useState<Filter>("all"),
     [query, search] = useState("");
@@ -76,98 +134,237 @@ export default function App() {
     [nav, setNav] = useState(false);
   const [palette, setPalette] = useState(false),
     [notice, notify] = useState(""),
+    [srAnnouncement, setSrAnnouncement] = useState(""),
     [drag, setDrag] = useState(false),
-    [tick, now] = useState(Date.now());
+    [clockNow, setClockNow] = useState(() => Date.now());
   const [session, setSession] = useState<Session>(),
     [syncing, sync] = useState(false);
   const [welcome, setWelcome] = useState(
     () => !localStorage.getItem("unisync.welcomed"),
   );
+  const [confirmRemove, setConfirmRemove] = useState<Clip | null>(null);
+  const [pendingCopy, setPendingCopy] = useState<{
+    items: Clip[];
+    index: number;
+    plainOnly: boolean;
+  } | null>(null);
+
   const dialog = useRef<HTMLDialogElement>(null),
+    confirmDialog = useRef<HTMLDialogElement>(null),
+    popoverRef = useRef<HTMLDivElement>(null),
+    paletteBtnRef = useRef<HTMLButtonElement>(null),
     searchInput = useRef<HTMLInputElement>(null),
     upload = useRef<HTMLInputElement>(null);
   const channel = useRef<BroadcastChannel | null>(null),
     queue = useRef(Promise.resolve()),
-    sessionRef = useRef(session);
+    sessionRef = useRef(session),
+    anchorRef = useRef<string | null>(null),
+    rangeBaseRef = useRef<string[]>([]);
   sessionRef.current = session;
   const [copying, setCopying] = useState(false),
     copyBusy = useRef(false);
-  const active = items
-    .filter((i) => !i.removedUntil)
-    .sort(
-      (a, b) => Number(b.pinned) - Number(a.pinned) || b.created - a.created,
-    );
-  const visible = active.filter(
-    (i) =>
-      (filter === "all" ||
-        (filter === "pinned" ? i.pinned : i.kind === filter)) &&
-      [i.text, i.source, ...i.tags]
-        .join(" ")
-        .toLowerCase()
-        .includes(query.toLowerCase()),
+
+  const active = useMemo(
+    () =>
+      items
+        .filter((i) => !i.removedUntil)
+        .sort(
+          (a, b) => Number(b.pinned) - Number(a.pinned) || b.created - a.created,
+        ),
+    [items],
   );
-  const current = visible.find((i) => i.id === cursor) || visible[0];
-  const removed = items
-    .filter((i) => i.removedUntil && i.removedUntil > tick)
-    .sort((a, b) => b.removedUntil! - a.removedUntil!);
-  const multi = ordered
-    .map((id) => visible.find((i) => i.id === id))
-    .filter((i): i is Clip => !!i);
-  async function reload() {
-    setItems(await loadClips());
+
+  const filterCounts = useMemo(() => {
+    const counts: Record<Filter, number> = {
+      all: active.length,
+      pinned: 0,
+      text: 0,
+      url: 0,
+      code: 0,
+      color: 0,
+      image: 0,
+      file: 0,
+      html: 0,
+    };
+    for (const item of active) {
+      if (item.pinned) counts.pinned += 1;
+      counts[item.kind] += 1;
+    }
+    return counts;
+  }, [active]);
+
+  const visible = useMemo(() => {
+    const q = query.toLowerCase();
+    return active.filter(
+      (i) =>
+        (filter === "all" ||
+          (filter === "pinned" ? i.pinned : i.kind === filter)) &&
+        (!q ||
+          [i.text, i.source, ...i.tags].join(" ").toLowerCase().includes(q)),
+    );
+  }, [active, filter, query]);
+
+  const current = useMemo(
+    () => visible.find((i) => i.id === cursor) || visible[0],
+    [visible, cursor],
+  );
+
+  const removed = useMemo(
+    () =>
+      items
+        .filter((i) => i.removedUntil && i.removedUntil > Date.now())
+        .sort((a, b) => b.removedUntil! - a.removedUntil!),
+    [items],
+  );
+
+  const multi = useMemo(
+    () =>
+      ordered
+        .map((id) => visible.find((i) => i.id === id))
+        .filter((i): i is Clip => Boolean(i)),
+    [ordered, visible],
+  );
+
+  const reload = useCallback(async () => {
+    const { clips, corrupted: bad } = await loadClips();
+    setItems((prev) => mergePreservingBlobs(prev, clips));
+    setCorrupted(bad);
+    setFailure("");
     setReady(true);
-  }
+  }, []);
+
   useEffect(() => {
     void reload().catch((e) =>
-      setFailure("Unable to open the encrypted workspace. " + e.message),
+      setFailure(
+        "Unable to open the encrypted workspace. " +
+          (e instanceof Error ? e.message : String(e)),
+      ),
     );
-    channel.current = new BroadcastChannel("unisync.workspace");
-    channel.current.onmessage = () =>
-      void reload().catch((e) => notify(String(e)));
-    const timer = setInterval(() => now(Date.now()), 1000);
+    if (typeof BroadcastChannel !== "undefined") {
+      channel.current = new BroadcastChannel("unisync.workspace");
+      channel.current.onmessage = () =>
+        void reload().catch((e) => notify(String(e)));
+    }
+    // Low-frequency 30s clock for relative timestamps (never 1s global re-render storm).
+    const timer = window.setInterval(() => setClockNow(Date.now()), 30_000);
     return () => {
       channel.current?.close();
-      clearInterval(timer);
+      channel.current = null;
+      window.clearInterval(timer);
     };
-  }, []);
-  function transaction(work: (latest: Clip[]) => Promise<void>) {
-    const run = async () => {
-      await work(await loadClips());
-      await reload();
-      channel.current?.postMessage("updated");
-    };
-    const next = queue.current.then(async () => {
-      if (navigator.locks)
-        await navigator.locks.request("unisync.workspace.write", run);
-      else await run();
-    });
-    queue.current = next.catch((e) =>
-      notify("Workspace update failed. " + String(e)),
-    );
-    return next;
-  }
-  const expired = items
-    .filter((i) => i.removedUntil && i.removedUntil <= tick)
-    .map((i) => i.id)
-    .join(",");
+  }, [reload]);
+
+  const transaction = useCallback(
+    (work: (latest: Clip[]) => Promise<Clip[] | void>) => {
+      const run = async () => {
+        const { clips: latest } = await loadClips();
+        const optimistic = await work(latest);
+        if (optimistic) {
+          setItems((prev) => mergePreservingBlobs(prev, optimistic));
+        } else {
+          await reload();
+        }
+        channel.current?.postMessage("updated");
+      };
+      const next = queue.current.then(async () => {
+        if (navigator.locks)
+          await navigator.locks.request("unisync.workspace.write", run);
+        else await run();
+      });
+      queue.current = next.catch((e) =>
+        notify("Workspace update failed. " + String(e)),
+      );
+      return next;
+    },
+    [reload],
+  );
+
+  // Schedule a single precise purge timer for the earliest removedUntil deadline.
   useEffect(() => {
-    if (expired)
+    const pending = items.filter((i) => typeof i.removedUntil === "number");
+    if (!pending.length) return;
+    const nowMs = Date.now();
+    const dueNow = pending.filter((i) => i.removedUntil! <= nowMs);
+    const runPurge = () => {
       void transaction(async (latest) => {
-        await purge(
-          latest
-            .filter((i) => i.removedUntil && i.removedUntil <= Date.now())
-            .map((i) => i.id),
-        );
+        const cutoff = Date.now();
+        const dueIds = latest
+          .filter((i) => i.removedUntil && i.removedUntil <= cutoff)
+          .map((i) => i.id);
+        if (!dueIds.length) return latest;
+        await purge(dueIds);
+        const dueSet = new Set(dueIds);
+        return latest.filter((i) => !dueSet.has(i.id));
       }).catch(() => {});
-  }, [expired]);
+    };
+    if (dueNow.length) {
+      runPurge();
+      return;
+    }
+    const earliest = Math.min(...pending.map((i) => i.removedUntil!));
+    const delay = Math.max(0, earliest - nowMs) + 30;
+    const timer = window.setTimeout(runPurge, delay);
+    return () => window.clearTimeout(timer);
+  }, [items, transaction]);
+
   useEffect(() => {
     if (!notice) return;
-    const t = setTimeout(() => notify(""), 3600);
-    return () => clearTimeout(t);
+    const t = window.setTimeout(() => notify(""), 3600);
+    return () => window.clearTimeout(t);
   }, [notice]);
+
   useEffect(() => {
-    if (welcome) dialog.current?.showModal();
+    const el = dialog.current;
+    if (welcome) {
+      if (el && !el.open) el.showModal();
+    } else if (el?.open) {
+      el.close();
+    }
+    return () => {
+      if (el?.open) el.close();
+    };
   }, [welcome]);
+
+  useEffect(() => {
+    const el = confirmDialog.current;
+    if (confirmRemove) {
+      if (el && !el.open) el.showModal();
+    } else if (el?.open) {
+      el.close();
+    }
+    return () => {
+      if (el?.open) el.close();
+    };
+  }, [confirmRemove]);
+
+  // Dismiss Appearance popover on outside click and restore focus to trigger on close.
+  useEffect(() => {
+    if (!palette) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        !popoverRef.current?.contains(target) &&
+        !paletteBtnRef.current?.contains(target)
+      ) {
+        setPalette(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [palette]);
+
+  // Clear stuck drag overlay if drag is cancelled with Escape or window loses focus.
+  useEffect(() => {
+    const clearDrag = () => setDrag(false);
+    window.addEventListener("dragend", clearDrag);
+    window.addEventListener("blur", clearDrag);
+    return () => {
+      window.removeEventListener("dragend", clearDrag);
+      window.removeEventListener("blur", clearDrag);
+    };
+  }, []);
+
   useEffect(() => {
     if (!session) return;
     let timer: ReturnType<typeof setTimeout>;
@@ -187,8 +384,9 @@ export default function App() {
       window.removeEventListener("keydown", reset);
     };
   }, [session]);
+
   function dismiss() {
-    dialog.current?.close();
+    if (dialog.current?.open) dialog.current.close();
     localStorage.setItem("unisync.welcomed", "1");
     setWelcome(false);
   }
@@ -199,6 +397,9 @@ export default function App() {
     detail(false);
     setPalette(false);
     setOrdered([]);
+    setPendingCopy(null);
+    anchorRef.current = null;
+    rangeBaseRef.current = [];
   }
   function focusSearch() {
     go("history");
@@ -208,28 +409,50 @@ export default function App() {
   function update(item: Clip, fields: Partial<Clip>) {
     void transaction(async (latest) => {
       const found = latest.find((i) => i.id === item.id);
-      if (found) await saveClips([{ ...found, ...fields }]);
+      if (!found) return latest;
+      const updated = { ...found, ...fields };
+      await saveClips([updated]);
+      return latest.map((i) => (i.id === item.id ? updated : i));
     }).catch(() => {});
   }
   function toggle(id: string) {
-    setOrdered((old) =>
-      old.includes(id) ? old.filter((n) => n !== id) : [...old, id],
-    );
+    anchorRef.current = id;
+    setOrdered((old) => {
+      const next = old.includes(id)
+        ? old.filter((n) => n !== id)
+        : [...old, id];
+      rangeBaseRef.current = next;
+      return next;
+    });
   }
   function undo() {
-    if (removed[0] && removed[0].removedUntil! > Date.now())
+    if (removed[0] && removed[0].removedUntil! > Date.now()) {
       update(removed[0], { removedUntil: undefined });
+      setSrAnnouncement("Clip restored.");
+    }
   }
-  function remove(item: Clip) {
+  function commitRemove(item: Clip) {
     update(item, { removedUntil: Date.now() + 60000 });
     detail(false);
+    setSrAnnouncement("Clip removed. Undo available for 60 seconds.");
+  }
+  function remove(item: Clip) {
+    if (item.pinned) {
+      setConfirmRemove(item);
+      return;
+    }
+    commitRemove(item);
   }
   async function add(incoming: Clip[]) {
     if (!incoming.length) {
       notify("Clipboard is empty. Paste text or drop a file here.");
       return;
     }
-    await transaction(async () => saveClips(incoming));
+    await transaction(async (latest) => {
+      await saveClips(incoming);
+      const ids = new Set(incoming.map((c) => c.id));
+      return [...incoming, ...latest.filter((c) => !ids.has(c.id))];
+    });
     go("history");
     search("");
     select(incoming[0].id);
@@ -250,20 +473,38 @@ export default function App() {
       );
     }
   }
-  async function copy(list: Clip[], plainOnly = false) {
+  async function copy(list: Clip[], plainOnly = false, startIndex = 0) {
     if (copyBusy.current || !list.length) return;
     copyBusy.current = true;
     setCopying(true);
+    setPendingCopy(null);
     try {
-      for (const [index, item] of list.entries()) {
-        if (index) await new Promise((r) => setTimeout(r, 1000));
-        await copyClip(item, plainOnly);
+      for (let index = startIndex; index < list.length; index++) {
+        if (index > startIndex)
+          await new Promise((r) => setTimeout(r, 1000));
+        try {
+          await copyClip(list[index], plainOnly);
+        } catch (err) {
+          if (
+            err instanceof DOMException &&
+            err.name === "NotAllowedError" &&
+            list.length > 1
+          ) {
+            setPendingCopy({ items: list, index, plainOnly });
+            notify(
+              `Browser paused sequential copy at ${index + 1} of ${list.length}. Click “Copy next” when back in this tab.`,
+            );
+            return;
+          }
+          throw err;
+        }
         notify(
           list.length === 1
             ? "Copied to clipboard"
             : "Copied " + (index + 1) + " of " + list.length,
         );
       }
+      setPendingCopy(null);
     } catch (e) {
       notify(String(e));
     } finally {
@@ -272,14 +513,18 @@ export default function App() {
     }
   }
   async function transfer(item?: Clip) {
-    if (!session || syncing) return;
+    if (!session) return;
+    if (syncing) {
+      notify("A relay sync is already in progress.");
+      return;
+    }
     sync(true);
     try {
       if (item) {
         await send(session, item);
         notify("Sent · E2EE");
       } else {
-        const { clips, skipped } = await receive(session);
+        const { clips, skipped, nextSeq } = await receive(session);
         if (session !== sessionRef.current) return;
         let added = 0;
         await transaction(async (latest) => {
@@ -290,11 +535,17 @@ export default function App() {
             return true;
           });
           added = fresh.length;
+          if (!fresh.length) return latest;
           await saveClips(fresh);
+          return [...fresh, ...latest];
         });
+        if (session !== sessionRef.current) return;
+        if (nextSeq > session.afterSeq) {
+          setSession((prev) => (prev === session ? { ...prev, afterSeq: nextSeq } : prev));
+        }
         notify(
           added +
-            " new clips received" +
+            (added === 1 ? " new clip received" : " new clips received") +
             (skipped
               ? " · " + skipped + " unreadable or unsupported envelopes"
               : ""),
@@ -306,18 +557,26 @@ export default function App() {
       sync(false);
     }
   }
-  useEffect(() => {
-    function paste(e: ClipboardEvent) {
-      if (editable(e.target) || welcome || !e.clipboardData) return;
+
+  // Stable global paste/keydown listener via ref — zero teardown/rebind churn.
+  const eventHandlersRef = useRef<{
+    paste: (e: ClipboardEvent) => void;
+    key: (e: KeyboardEvent) => void;
+  }>({ paste: () => {}, key: () => {} });
+
+  eventHandlersRef.current = {
+    paste(e: ClipboardEvent) {
+      if (editable(e.target) || welcome || confirmRemove || !e.clipboardData)
+        return;
       const clips = transferred(e.clipboardData);
       if (clips.length) {
         e.preventDefault();
         void add(clips).catch(() => {});
       }
-    }
-    function key(e: KeyboardEvent) {
+    },
+    key(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
-      if (welcome) return;
+      if (welcome || confirmRemove) return;
       if (
         (mod && ["k", "f"].includes(e.key.toLowerCase())) ||
         (e.key === "/" && !editable(e.target))
@@ -327,12 +586,24 @@ export default function App() {
         return;
       }
       if (e.key === "Escape") {
-        setPalette(false);
-        setNav(false);
-        detail(false);
-        search("");
-        setOrdered([]);
-        searchInput.current?.blur();
+        // Progressive Escape: popover -> mobile nav -> search -> multi-selection -> mobile detail.
+        if (palette) {
+          setPalette(false);
+          paletteBtnRef.current?.focus();
+        } else if (nav) {
+          setNav(false);
+        } else if (query) {
+          search("");
+        } else if (ordered.length || pendingCopy) {
+          setOrdered([]);
+          setPendingCopy(null);
+          anchorRef.current = null;
+          rangeBaseRef.current = [];
+        } else if (mobileDetail) {
+          detail(false);
+        } else {
+          searchInput.current?.blur();
+        }
         return;
       }
       if (
@@ -340,6 +611,11 @@ export default function App() {
         (editable(e.target) && e.target !== searchInput.current)
       )
         return;
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const isCardHit = Boolean(targetEl?.matches(".card-hit"));
+      const interactive = Boolean(
+        !isCardHit && targetEl?.closest("button,a,summary"),
+      );
       const i = current ? visible.indexOf(current) : 0;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -352,51 +628,71 @@ export default function App() {
           ];
         if (next) {
           select(next.id);
-          if (e.shiftKey)
-            setOrdered((old) =>
-              Array.from(new Set([...old, current.id, next.id])),
-            );
+          if (e.shiftKey) {
+            if (!anchorRef.current) {
+              const startId = current?.id ?? visible[0]?.id ?? next.id;
+              anchorRef.current = startId;
+              rangeBaseRef.current = ordered.filter((id) => id !== startId);
+            }
+            const from = visible.findIndex((c) => c.id === anchorRef.current);
+            const to = visible.findIndex((c) => c.id === next.id);
+            if (from >= 0 && to >= 0) {
+              const span = visible
+                .slice(Math.min(from, to), Math.max(from, to) + 1)
+                .map((c) => c.id);
+              if (from > to) span.reverse();
+              setOrdered(Array.from(new Set([...rangeBaseRef.current, ...span])));
+            }
+          } else {
+            anchorRef.current = next.id;
+            rangeBaseRef.current = [];
+          }
           const row = document.getElementById("clip-" + next.id);
-          row
-            ?.querySelector<HTMLButtonElement>(".card-hit")
-            ?.focus({ preventScroll: true });
+          if (e.target !== searchInput.current) {
+            row
+              ?.querySelector<HTMLButtonElement>(".card-hit")
+              ?.focus({ preventScroll: true });
+          }
           row?.scrollIntoView({ block: "nearest" });
         }
         return;
       }
-      if (
-        e.key === "Enter" &&
-        current &&
-        (!(e.target instanceof Element) ||
-          e.target.matches(".card-hit") ||
-          !e.target.closest("button,a"))
-      ) {
+      if (e.key === "Enter" && current && !interactive) {
         e.preventDefault();
         void copy(multi.length ? multi : [current], e.shiftKey);
         return;
       }
       if (editable(e.target)) return;
       if (mod && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        undo();
+        if (removed[0]) {
+          e.preventDefault();
+          undo();
+        }
+        return;
       }
-      if (!current) return;
-      if (e.key.toLowerCase() === "p") {
+      if (!current || interactive) return;
+      if (e.key.toLowerCase() === "p" && !e.altKey) {
         e.preventDefault();
         update(current, { pinned: !current.pinned });
       }
-      if (e.key === "Delete") {
+      if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
         remove(current);
       }
-    }
-    window.addEventListener("paste", paste);
-    window.addEventListener("keydown", key);
+    },
+  };
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => eventHandlersRef.current.paste(e);
+    const onKey = (e: KeyboardEvent) => eventHandlersRef.current.key(e);
+    window.addEventListener("paste", onPaste);
+    window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("paste", paste);
-      window.removeEventListener("keydown", key);
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("keydown", onKey);
     };
-  });
+  }, []);
+
   const title =
     filter === "all"
       ? "All history"
@@ -404,28 +700,27 @@ export default function App() {
         ? "Pinned"
         : labels[filter];
   const status = syncing
-    ? "Syncing…"
+    ? "E2EE · syncing"
     : session
-      ? "E2EE · Relay connected"
+      ? "E2EE · via relay"
       : "Local only";
+  const statusDetail = session
+    ? `End-to-end encrypted via ${session.base}. Keys stay in this browser tab.`
+    : "End-to-end encrypted locally in this browser. Connect a relay to sync with your Circle.";
   const filters: Filter[] = ["all", "pinned", ...kinds];
   function filterButton(f: Filter) {
     const Icon = f === "all" ? History : f === "pinned" ? Pin : glyphs[f];
     return (
       <button
+        type="button"
         key={f}
         onClick={() => go("history", f)}
+        aria-current={page === "history" && filter === f ? "page" : undefined}
         className={page === "history" && filter === f ? "active" : ""}
       >
-        <Icon />
+        <Icon aria-hidden="true" />
         {f === "all" ? "All history" : f === "pinned" ? "Pinned" : labels[f]}
-        <small>
-          {
-            active.filter(
-              (i) => f === "all" || (f === "pinned" ? i.pinned : i.kind === f),
-            ).length
-          }
-        </small>
+        <small>{filterCounts[f]}</small>
       </button>
     );
   }
@@ -453,64 +748,92 @@ export default function App() {
         if (!welcome) void add(transferred(e.dataTransfer)).catch(() => {});
       }}
     >
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {srAnnouncement}
+      </div>
       <header>
         <button
+          type="button"
           className="icon menu"
           onClick={() => setNav(!nav)}
           aria-label="Show navigation"
+          aria-expanded={nav}
         >
-          <Menu />
+          <Menu aria-hidden="true" />
         </button>
         <div className="brand">
           <img src="./icon.svg" alt="" />
           UniSync <span>Web</span>
         </div>
         <button
+          type="button"
           className={"status " + (session ? "connected" : "")}
+          title={statusDetail}
+          aria-label={statusDetail}
           onClick={() => go("relay")}
         >
-          {session ? <ShieldCheck /> : <LockKeyhole />}
-          {status}
+          {session ? <ShieldCheck aria-hidden="true" /> : <LockKeyhole aria-hidden="true" />}
+          <span>{status}</span>
         </button>
         <div className="header-tools">
-          <button className="header-search" onClick={focusSearch}>
-            <Search />
+          <button type="button" className="header-search" onClick={focusSearch}>
+            <Search aria-hidden="true" />
             Search{" "}
             <kbd>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl"} K</kbd>
           </button>
           <button
+            type="button"
             className="primary"
             aria-label="Capture clipboard"
+            title="Capture clipboard"
             onClick={capture}
             disabled={!ready}
           >
-            <Zap />
+            <Zap aria-hidden="true" />
             <span>Capture clipboard</span>
           </button>
           {session && (
             <button
+              type="button"
               className="icon"
               title="Lock relay"
-              onClick={() => setSession(undefined)}
+              aria-label="Lock relay"
+              onClick={() => {
+                setSession(undefined);
+                notify("Relay locked.");
+              }}
             >
-              <LockKeyhole />
+              <LockKeyhole aria-hidden="true" />
             </button>
           )}
           <button
+            ref={paletteBtnRef}
+            type="button"
             className="icon"
             title="Appearance"
+            aria-label="Appearance"
             aria-expanded={palette}
             onClick={() => setPalette(!palette)}
           >
-            <Palette />
+            <Palette aria-hidden="true" />
           </button>
         </div>
         {palette && (
-          <div className="popover">
+          <div
+            ref={popoverRef}
+            className="popover"
+            role="dialog"
+            aria-label="Appearance settings"
+          >
             <button
+              type="button"
               className="icon pop-close"
-              title="Close appearance"
-              onClick={() => setPalette(false)}
+              title="Close appearance (Esc)"
+              aria-label="Close appearance"
+              onClick={() => {
+                setPalette(false);
+                paletteBtnRef.current?.focus();
+              }}
             >
               <X />
             </button>
@@ -521,6 +844,7 @@ export default function App() {
       <div className="workspace">
         {nav && (
           <button
+            type="button"
             className="backdrop"
             aria-label="Close navigation"
             onClick={() => setNav(false)}
@@ -535,11 +859,13 @@ export default function App() {
             <hr />
             {destinations.map(({ id, name, Icon }) => (
               <button
+                type="button"
                 key={id}
+                aria-current={page === id ? "page" : undefined}
                 className={page === id ? "active" : ""}
                 onClick={() => go(id)}
               >
-                <Icon />
+                <Icon aria-hidden="true" />
                 {name}
               </button>
             ))}
@@ -554,7 +880,7 @@ export default function App() {
                   <span className="count">{visible.length}</span>
                 </div>
                 <label className="search">
-                  <Search />
+                  <Search aria-hidden="true" />
                   <input
                     ref={searchInput}
                     value={query}
@@ -567,14 +893,89 @@ export default function App() {
                 </label>
               </div>
               <div className="feed-list">
-                {failure && <div role="alert">{failure}</div>}
-                {multi.length > 0 && (
+                {failure && (
+                  <div className="vault-alert" role="alert">
+                    <p>{failure}</p>
+                    <div className="actions">
+                      <button type="button" onClick={() => void reload()}>
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() =>
+                          void resetVault()
+                            .then(({ clips }) => {
+                              setItems(clips);
+                              setCorrupted(0);
+                              setFailure("");
+                              setReady(true);
+                              notify("Local encrypted vault reset.");
+                            })
+                            .catch((e) => setFailure(String(e)))
+                        }
+                      >
+                        Reset local vault
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {corrupted > 0 && !failure && (
+                  <div className="vault-alert" role="status">
+                    <p>
+                      {corrupted} unreadable {corrupted === 1 ? "entry was" : "entries were"} skipped while opening local storage. Your other clips are intact.
+                    </p>
+                  </div>
+                )}
+                {(multi.length > 0 || pendingCopy) && (
                   <div className="selection-bar">
-                    <button disabled={copying} onClick={() => void copy(multi)}>
-                      <Copy />
-                      Copy {multi.length} in order
-                    </button>
-                    <button onClick={() => setOrdered([])}>Clear</button>
+                    {pendingCopy ? (
+                      <>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={copying}
+                          onClick={() =>
+                            void copy(
+                              pendingCopy.items,
+                              pendingCopy.plainOnly,
+                              pendingCopy.index,
+                            )
+                          }
+                        >
+                          <Copy aria-hidden="true" />
+                          Copy next ({pendingCopy.index + 1} of {pendingCopy.items.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingCopy(null)}
+                        >
+                          Stop
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={copying}
+                          onClick={() => void copy(multi)}
+                        >
+                          <Copy aria-hidden="true" />
+                          Copy {multi.length} in order
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOrdered([]);
+                            anchorRef.current = null;
+                            rangeBaseRef.current = [];
+                          }}
+                        >
+                          Clear
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
                 {visible.map((item) => {
@@ -591,6 +992,7 @@ export default function App() {
                     >
                       <div className="card-meta">
                         <Icon
+                          aria-hidden="true"
                           style={{
                             color: "var(--contentType-" + item.kind + ")",
                           }}
@@ -603,27 +1005,54 @@ export default function App() {
                               : item.kind}
                         </b>
                         <time dateTime={new Date(item.created).toISOString()}>
-                          {age(item.created)}
+                          {age(item.created, clockNow)}
                         </time>
-                        {item.pinned && <Pin />}
+                        {item.pinned && <Pin aria-label="Pinned" />}
                         <button
+                          type="button"
                           className="order"
                           title="Select for sequential copy"
+                          aria-label={
+                            order >= 0
+                              ? `Selected #${order + 1} for sequential copy`
+                              : "Select for sequential copy"
+                          }
                           aria-pressed={order >= 0}
                           onClick={() => toggle(item.id)}
                         >
-                          {order >= 0 ? order + 1 : <Square />}
+                          {order >= 0 ? order + 1 : <Square aria-hidden="true" />}
                         </button>
                       </div>
                       <button
+                        type="button"
                         className="card-hit"
                         aria-label={
                           "Inspect " + item.kind + " from " + item.source
                         }
                         onClick={(e) => {
                           select(item.id);
-                          if (e.metaKey || e.ctrlKey) toggle(item.id);
-                          else detail(true);
+                          if (e.metaKey || e.ctrlKey) {
+                            toggle(item.id);
+                          } else if (e.shiftKey) {
+                            if (!anchorRef.current) {
+                              const startId = current?.id ?? visible[0]?.id ?? item.id;
+                              anchorRef.current = startId;
+                              rangeBaseRef.current = ordered.filter((id) => id !== startId);
+                            }
+                            const from = visible.findIndex((c) => c.id === anchorRef.current);
+                            const to = visible.findIndex((c) => c.id === item.id);
+                            if (from >= 0 && to >= 0) {
+                              const span = visible
+                                .slice(Math.min(from, to), Math.max(from, to) + 1)
+                                .map((c) => c.id);
+                              if (from > to) span.reverse();
+                              setOrdered(Array.from(new Set([...rangeBaseRef.current, ...span])));
+                            }
+                          } else {
+                            anchorRef.current = item.id;
+                            rangeBaseRef.current = [];
+                            detail(true);
+                          }
                         }}
                       />
                       <div className="card-body">
@@ -631,7 +1060,7 @@ export default function App() {
                       </div>
                       <div className="card-foot">
                         <span>
-                          <Monitor />
+                          <Monitor aria-hidden="true" />
                           {item.source}
                         </span>
                         {item.tags.map((t) => (
@@ -644,23 +1073,36 @@ export default function App() {
                 })}
                 {!visible.length && !failure && (
                   <div className="empty">
-                    <ClipboardList />
-                    <h2>{ready ? "No clips here" : "Opening workspace…"}</h2>
+                    <ClipboardList aria-hidden="true" />
+                    <h2>{ready ? (query ? "No matching clips" : "No clips here") : "Opening workspace…"}</h2>
                     {ready && (
-                      <p>
-                        {query
-                          ? "Try a different search."
-                          : "Capture your clipboard or drop a file below."}
-                      </p>
+                      <>
+                        <p>
+                          {query
+                            ? "Try a different search or clear your filter to browse all clips."
+                            : "Capture your clipboard, paste with Ctrl/⌘+V, or drop a file below."}
+                        </p>
+                        {query ? (
+                          <button type="button" onClick={() => search("")}>
+                            Clear search
+                          </button>
+                        ) : (
+                          <button type="button" className="primary" onClick={capture}>
+                            <Zap aria-hidden="true" />
+                            Capture clipboard
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
               </div>
               <button
+                type="button"
                 className="dropzone"
                 onClick={() => upload.current?.click()}
               >
-                <Upload />
+                <Upload aria-hidden="true" />
                 <span>
                   Paste or drop here <small>or choose a file</small>
                 </span>
@@ -683,6 +1125,7 @@ export default function App() {
               copy={(i, p) => void copy([i], p)}
               remove={remove}
               send={session ? (i) => void transfer(i) : undefined}
+              syncing={syncing}
               notify={notify}
             />
           </>
@@ -691,6 +1134,7 @@ export default function App() {
             {page === "relay" ? (
               <RelayPanel
                 session={session}
+                syncing={syncing}
                 onConnect={setSession}
                 refresh={() => void transfer()}
               />
@@ -699,7 +1143,7 @@ export default function App() {
             ) : (
               <section className="page">
                 <div className="page-icon">
-                  <Settings />
+                  <Settings aria-hidden="true" />
                 </div>
                 <h1>Settings</h1>
                 <div className="panel">
@@ -707,14 +1151,14 @@ export default function App() {
                 </div>
                 <div className="panel">
                   <h2>
-                    <ShieldCheck />
+                    <ShieldCheck aria-hidden="true" />
                     Browser workspace
                   </h2>
                   <p>
                     {active.length} clips stored in encrypted IndexedDB on this
                     device.
                   </p>
-                  <button onClick={() => setWelcome(true)}>
+                  <button type="button" onClick={() => setWelcome(true)}>
                     About local storage
                   </button>
                 </div>
@@ -724,21 +1168,27 @@ export default function App() {
         )}
       </div>
       <footer>
-        <LockKeyhole /> Encrypted on this device <span>UniSync Web</span>
+        <LockKeyhole aria-hidden="true" /> Zero-knowledge: your relay sees encrypted blobs only. Keys never leave this browser. <span>UniSync Web</span>
       </footer>
       <nav className="bottom-nav" aria-label="Mobile tabs">
         <button
-          onClick={() => {
-            go("history");
-            setNav(true);
-          }}
+          type="button"
+          className={page === "history" ? "active" : ""}
+          aria-current={page === "history" ? "page" : undefined}
+          onClick={() => go("history")}
         >
-          <History />
+          <History aria-hidden="true" />
           History
         </button>
         {destinations.map(({ id, name, Icon }) => (
-          <button key={id} onClick={() => go(id)}>
-            <Icon />
+          <button
+            type="button"
+            key={id}
+            className={page === id ? "active" : ""}
+            aria-current={page === id ? "page" : undefined}
+            onClick={() => go(id)}
+          >
+            <Icon aria-hidden="true" />
             {name.split(" ")[0]}
           </button>
         ))}
@@ -757,21 +1207,16 @@ export default function App() {
         }}
       />
       {drag && (
-        <div className="drop-overlay">
+        <div className="drop-overlay" aria-hidden="true">
           <ArrowDownToLine />
           Drop to capture
         </div>
       )}
-      <div className="toasts" aria-live="polite">
-        {removed[0] && (
-          <div>
-            Clip removed · {Math.ceil((removed[0].removedUntil! - tick) / 1000)}
-            s<button onClick={undo}>Undo</button>
-          </div>
-        )}
+      <div className="toasts">
+        {removed[0] && <UndoToast key={removed[0].id} item={removed[0]} onUndo={undo} />}
         {notice && (
-          <div>
-            <Check />
+          <div role="status" aria-live="polite">
+            <Check aria-hidden="true" />
             {notice}
           </div>
         )}
@@ -787,9 +1232,41 @@ export default function App() {
           Explore the sample clips, then paste your own. Connect a self-hosted
           relay when you want to send encrypted clips to your Circle.
         </p>
-        <button className="primary" onClick={dismiss}>
+        <button type="button" className="primary" onClick={dismiss}>
           Open workspace
         </button>
+      </dialog>
+      <dialog
+        ref={confirmDialog}
+        onCancel={(e) => {
+          e.preventDefault();
+          setConfirmRemove(null);
+        }}
+      >
+        <h1>Remove pinned clip?</h1>
+        <p>
+          This clip is pinned. You can undo the removal for 60 seconds.
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            autoFocus
+            onClick={() => setConfirmRemove(null)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              const target = confirmRemove;
+              setConfirmRemove(null);
+              if (target) commitRemove(target);
+            }}
+          >
+            Remove
+          </button>
+        </div>
       </dialog>
     </div>
   );

@@ -454,10 +454,10 @@ public enum SharedImportQueue {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         defer {
-            flock(fd, LOCK_UN)
+            _ = UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_UN)
             close(fd)
         }
-        if flock(fd, LOCK_EX) != 0 {
+        if UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_EX) != 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         return try body()

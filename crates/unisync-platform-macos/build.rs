@@ -49,7 +49,7 @@ fn main() {
             "-static",
             "-parse-as-library",
             "-swift-version",
-            "5",
+            "6",
             opt_flag,
             "-module-name",
             "UniSyncMacosSwift",

@@ -20,10 +20,15 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+
+/// Maximum Sparkle appcast XML size accepted (2 MiB).
+const MAX_APPCAST_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum downloaded update package size accepted (512 MiB).
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Default $0 GitHub Releases Sparkle Appcast URL for UniSync.
 pub const DEFAULT_SPARKLE_FEED_URL: &str =
@@ -533,17 +538,64 @@ fn normalize_arch(raw: &str) -> String {
     }
 }
 
-fn validate_update_url(url: &str) -> Result<(), UpdateError> {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-    {
-        Ok(())
-    } else {
-        Err(UpdateError::InsecureUrl(url.to_string()))
+fn validate_update_url(url: &str) -> Result<reqwest::Url, UpdateError> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|_| UpdateError::InsecureUrl(url.to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UpdateError::InsecureUrl(url.to_string()));
     }
+    let Some(host) = parsed.host_str() else {
+        return Err(UpdateError::InsecureUrl(url.to_string()));
+    };
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" => {
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if is_loopback {
+                Ok(parsed)
+            } else {
+                Err(UpdateError::InsecureUrl(url.to_string()))
+            }
+        }
+        _ => Err(UpdateError::InsecureUrl(url.to_string())),
+    }
+}
+
+fn validate_update_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+) -> Result<(), &'static str> {
+    if previous.len() >= 5 {
+        return Err("too many update redirects");
+    }
+    if validate_update_url(next.as_str()).is_err() {
+        return Err("refusing insecure update redirect");
+    }
+    if previous.iter().any(|u| u.scheme() == "https") && next.scheme() != "https" {
+        return Err("refusing HTTPS-to-HTTP update redirect downgrade");
+    }
+    Ok(())
+}
+
+fn build_update_client(
+    user_agent: String,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, UpdateError> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(user_agent)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            match validate_update_redirect(attempt.previous(), attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(msg) => attempt.error(msg),
+            }
+        }))
+        .build()
+        .map_err(|e| UpdateError::Http(e.to_string()))
 }
 
 // -----------------------------------------------------------------------------
@@ -557,16 +609,15 @@ pub async fn check_sparkle_appcast(
     target: &UpdateTarget,
     public_key_b64: Option<&str>,
 ) -> Result<UpdateCheckResult, UpdateError> {
-    validate_update_url(feed_url)?;
+    let parsed_feed = validate_update_url(feed_url)?;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("UniSync/{current_version} Sparkle/2.0"))
-        .build()
-        .map_err(|e| UpdateError::Http(e.to_string()))?;
+    let client = build_update_client(
+        format!("UniSync/{current_version} Sparkle/2.0"),
+        std::time::Duration::from_secs(15),
+    )?;
 
-    let resp = client
-        .get(feed_url)
+    let mut resp = client
+        .get(parsed_feed)
         .send()
         .await
         .map_err(|e| UpdateError::Http(e.to_string()))?;
@@ -577,11 +628,32 @@ pub async fn check_sparkle_appcast(
             resp.status()
         )));
     }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_APPCAST_BYTES as u64)
+    {
+        return Err(UpdateError::Http(format!(
+            "appcast exceeds {} byte limit",
+            MAX_APPCAST_BYTES
+        )));
+    }
 
-    let xml = resp
-        .text()
+    let mut raw_xml = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| UpdateError::Http(e.to_string()))?;
+        .map_err(|e| UpdateError::Http(e.to_string()))?
+    {
+        if raw_xml.len().saturating_add(chunk.len()) > MAX_APPCAST_BYTES {
+            return Err(UpdateError::Http(format!(
+                "appcast exceeds {} byte limit",
+                MAX_APPCAST_BYTES
+            )));
+        }
+        raw_xml.extend_from_slice(&chunk);
+    }
+    let xml = String::from_utf8(raw_xml)
+        .map_err(|e| UpdateError::Parse(format!("appcast is not valid UTF-8: {e}")))?;
 
     let items = parse_sparkle_appcast(&xml)?;
     let best = select_best_update(&items, target, false);
@@ -650,7 +722,7 @@ where
         .download_url
         .as_deref()
         .ok_or(UpdateError::NoUpdateAvailable)?;
-    validate_update_url(url)?;
+    let parsed_url = validate_update_url(url)?;
 
     let ed_sig = check
         .ed_signature
@@ -660,29 +732,43 @@ where
             UpdateError::InvalidKeyOrSignature("appcast enclosure missing sparkle:edSignature".into())
         })?;
 
-    std::fs::create_dir_all(dest_dir)?;
+    tokio::fs::create_dir_all(dest_dir).await?;
 
-    let file_name = url
-        .split('?')
-        .next()
-        .unwrap_or(url)
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('\\'))
+    let safe_version: String = check
+        .latest_version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let fallback_name = format!(
+        "unisync-update-{}.bin",
+        if safe_version.is_empty() {
+            "latest"
+        } else {
+            safe_version.as_str()
+        }
+    );
+    let file_name = parsed_url
+        .path_segments()
+        .and_then(|mut segs| segs.next_back())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('/')
+                && !s.contains('\\')
+                && unisync_protocol::validate_relative_path(s).is_ok()
+        })
         .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("unisync-update-{}.bin", check.latest_version));
+        .unwrap_or(fallback_name);
 
     let part_path = dest_dir.join(format!(".unisync-update-{}.part", Uuid::now_v7()));
     let final_path = dest_dir.join(&file_name);
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .user_agent(format!("UniSync/{} Sparkle/2.0", check.current_version))
-        .build()
-        .map_err(|e| UpdateError::Http(e.to_string()))?;
+    let client = build_update_client(
+        format!("UniSync/{} Sparkle/2.0", check.current_version),
+        std::time::Duration::from_secs(600),
+    )?;
 
     let mut resp = client
-        .get(url)
+        .get(parsed_url)
         .send()
         .await
         .map_err(|e| UpdateError::Http(e.to_string()))?;
@@ -698,8 +784,14 @@ where
         .content_length()
         .or(check.download_size_bytes)
         .unwrap_or(0);
+    if total_expected > MAX_UPDATE_BYTES {
+        return Err(UpdateError::Http(format!(
+            "update download exceeds {} byte limit",
+            MAX_UPDATE_BYTES
+        )));
+    }
 
-    let mut file = std::fs::File::create(&part_path)?;
+    let mut file = tokio::fs::File::create(&part_path).await?;
     let mut downloaded = 0u64;
 
     let download_res: Result<(), UpdateError> = async {
@@ -708,24 +800,30 @@ where
             .await
             .map_err(|e| UpdateError::Http(e.to_string()))?
         {
-            file.write_all(&chunk)?;
-            downloaded += chunk.len() as u64;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_UPDATE_BYTES {
+                return Err(UpdateError::Http(format!(
+                    "update download exceeds {} byte limit",
+                    MAX_UPDATE_BYTES
+                )));
+            }
+            file.write_all(&chunk).await?;
             on_progress(downloaded, total_expected);
         }
-        file.sync_all()?;
+        file.sync_all().await?;
         Ok(())
     }
     .await;
 
     drop(file);
     if let Err(e) = download_res {
-        let _ = std::fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(e);
     }
 
     if let Some(expected_len) = check.download_size_bytes {
         if expected_len > 0 && downloaded != expected_len {
-            let _ = std::fs::remove_file(&part_path);
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(UpdateError::LengthMismatch {
                 expected: expected_len,
                 actual: downloaded,
@@ -734,17 +832,25 @@ where
     }
 
     // Mandatory Sparkle Ed25519 verification BEFORE committing file to its executable path!
-    let sha256_hex = match verify_sparkle_ed25519_file(public_key_b64, ed_sig, &part_path) {
+    let verify_key = public_key_b64.to_string();
+    let verify_sig = ed_sig.to_string();
+    let verify_path = part_path.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        verify_sparkle_ed25519_file(&verify_key, &verify_sig, &verify_path)
+    })
+    .await
+    .map_err(|e| UpdateError::Install(format!("verification task failed: {e}")))?;
+    let sha256_hex = match verify_res {
         Ok(h) => h,
         Err(e) => {
-            let _ = std::fs::remove_file(&part_path);
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(e);
         }
     };
 
     if let Some(expected_sha) = check.sha256.as_deref().filter(|s| !s.trim().is_empty()) {
         if !sha256_hex.eq_ignore_ascii_case(expected_sha.trim()) {
-            let _ = std::fs::remove_file(&part_path);
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(UpdateError::Sha256Mismatch {
                 expected: expected_sha.to_string(),
                 actual: sha256_hex,
@@ -753,9 +859,9 @@ where
     }
 
     if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
+        let _ = tokio::fs::remove_file(&final_path).await;
     }
-    std::fs::rename(&part_path, &final_path)?;
+    tokio::fs::rename(&part_path, &final_path).await?;
 
     Ok(UpdateDownloadResult {
         version: check.latest_version.clone(),
@@ -806,11 +912,11 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
             .arg(path)
             .spawn()
             .map_err(|e| UpdateError::Install(e.to_string()))?;
-        return Ok(format!(
+        Ok(format!(
             "Verified v{} update saved to {}",
             downloaded.version,
             path.display()
-        ));
+        ))
     }
 
     #[cfg(target_os = "macos")]
@@ -819,11 +925,11 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
             .arg(path)
             .spawn()
             .map_err(|e| UpdateError::Install(e.to_string()))?;
-        return Ok(format!(
+        Ok(format!(
             "Opened verified macOS update package for v{} ({})",
             downloaded.version,
             path.display()
-        ));
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -845,11 +951,11 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
             }
         }
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-        return Ok(format!(
+        Ok(format!(
             "Verified v{} package saved to {}",
             downloaded.version,
             path.display()
-        ));
+        ))
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -1139,5 +1245,44 @@ mod tests {
         assert!(std::fs::read_dir(dir2.path()).unwrap().next().is_none());
 
         srv.abort();
+    }
+
+    #[test]
+    fn validate_update_url_rejects_host_prefix_bypasses_and_credentials() {
+        assert!(validate_update_url("https://github.com/prabeshbhetwal/unisync/releases/latest/download/appcast.xml").is_ok());
+        assert!(validate_update_url("http://127.0.0.1:8080/appcast.xml").is_ok());
+        assert!(validate_update_url("http://localhost:8080/appcast.xml").is_ok());
+        assert!(validate_update_url("http://[::1]:8080/appcast.xml").is_ok());
+
+        for bad in [
+            "http://localhost.evil.com/appcast.xml",
+            "http://127.0.0.1.evil.com/appcast.xml",
+            "http://example.com/appcast.xml",
+            "https://user:pass@github.com/appcast.xml",
+            "ftp://github.com/appcast.xml",
+            "file:///tmp/appcast.xml",
+        ] {
+            assert!(
+                validate_update_url(bad).is_err(),
+                "expected update URL to be rejected: {bad}"
+            );
+        }
+
+        // HTTPS -> loopback HTTP downgrade must be refused on redirect.
+        let https_origin =
+            reqwest::Url::parse("https://github.com/prabeshbhetwal/unisync/releases/appcast.xml")
+                .unwrap();
+        let http_loopback = reqwest::Url::parse("http://127.0.0.1:8080/evil.exe").unwrap();
+        let https_mirror =
+            reqwest::Url::parse("https://objects.githubusercontent.com/release.exe").unwrap();
+        assert!(
+            validate_update_redirect(std::slice::from_ref(&https_origin), &http_loopback).is_err()
+        );
+        assert!(
+            validate_update_redirect(std::slice::from_ref(&https_origin), &https_mirror).is_ok()
+        );
+        assert!(
+            validate_update_redirect(std::slice::from_ref(&http_loopback), &http_loopback).is_ok()
+        );
     }
 }

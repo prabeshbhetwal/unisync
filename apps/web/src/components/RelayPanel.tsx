@@ -4,10 +4,12 @@ import { connect, health, inspectUri, type Session } from "../relay";
 
 export function RelayPanel({
   session,
+  syncing = false,
   onConnect,
   refresh,
 }: {
   session?: Session;
+  syncing?: boolean;
   onConnect: (s?: Session) => void;
   refresh: () => void;
 }) {
@@ -40,7 +42,7 @@ export function RelayPanel({
     } catch (e) {
       setStatus(
         e instanceof TypeError
-          ? "Relay unreachable. Check HTTPS and allow this browser origin in your relay proxy."
+          ? "Relay unreachable. Check the URL (HTTPS or http://localhost) and allow this browser origin in your relay CORS settings."
           : String(e),
       );
     } finally {
@@ -50,7 +52,7 @@ export function RelayPanel({
   return (
     <section className="page">
       <div className="page-icon">
-        <Cable />
+        <Cable aria-hidden="true" />
       </div>
       <h1>Relay &amp; Circle</h1>
       <p>
@@ -59,7 +61,7 @@ export function RelayPanel({
       </p>
       <div className="panel">
         <h2>
-          <ShieldCheck />
+          <ShieldCheck aria-hidden="true" />
           Tier 4 relay
         </h2>
         {session ? (
@@ -69,18 +71,28 @@ export function RelayPanel({
               <dd>{session.base}</dd>
               <dt>Key fingerprint</dt>
               <dd className="mono">{session.fingerprint}</dd>
+              <dt>Cursor</dt>
+              <dd className="mono">
+                {session.afterSeq > 0 ? `Seq #${session.afterSeq}` : "Ready"}
+              </dd>
               <dt>Session</dt>
-              <dd>This tab only</dd>
+              <dd>This tab only · Auto-locks after 15 min idle</dd>
             </dl>
             <div className="actions">
-              <button onClick={refresh}>
-                <RefreshCw />
-                Receive clips
+              <button
+                type="button"
+                className="primary"
+                disabled={syncing}
+                onClick={refresh}
+              >
+                <RefreshCw className={syncing ? "spin" : undefined} aria-hidden="true" />
+                {syncing ? "Receiving…" : "Receive clips"}
               </button>
               <button
+                type="button"
                 onClick={() => {
                   onConnect();
-                  setStatus("Disconnected.");
+                  setStatus("Relay locked.");
                 }}
               >
                 Lock relay
@@ -99,7 +111,7 @@ export function RelayPanel({
               <input
                 value={base}
                 onChange={(e) => url(e.target.value)}
-                placeholder="https://relay.example.org"
+                placeholder="https://relay.example.org or http://127.0.0.1:8787"
                 type="url"
                 required
               />
@@ -151,12 +163,12 @@ export function RelayPanel({
             <p className="muted">
               Use the current routing tag and epoch secret from your Circle.
               HKDF derives a separate XChaCha20-Poly1305 key for each envelope.
-              Session credentials stay in memory.
+              Session credentials stay in memory only.
             </p>
             <div className="actions">
-              <button disabled={busy} className="primary">
-                <KeyRound />
-                Connect
+              <button type="submit" disabled={busy} className="primary">
+                <KeyRound aria-hidden="true" />
+                {busy ? "Connecting…" : "Connect"}
               </button>
               <button
                 disabled={busy}
@@ -172,7 +184,7 @@ export function RelayPanel({
       </div>
       <div className="panel">
         <h2>
-          <QrCode />
+          <QrCode aria-hidden="true" />
           Inspect a pairing invitation
         </h2>
         <form
@@ -199,7 +211,7 @@ export function RelayPanel({
               required
             />
           </label>
-          <button>Inspect locally</button>
+          <button type="submit">Inspect locally</button>
         </form>
         {uriError && <p role="alert">{uriError}</p>}
         {invitation && (

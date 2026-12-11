@@ -44,12 +44,79 @@ impl UniSyncEngine {
             .clone()
     }
 
-    async fn online(&self, id: DeviceId) -> bool {
+    pub(super) async fn online(&self, id: DeviceId) -> bool {
         self.peer_links
             .read()
             .await
             .get(&id)
             .is_some_and(|link| !link.is_closed())
+    }
+
+    async fn current_peer_tier(&self, id: DeviceId) -> Option<TransportTier> {
+        self.peer_links
+            .read()
+            .await
+            .get(&id)
+            .filter(|link| !link.is_closed())
+            .map(|link| link.tier)
+    }
+
+    /// Attempts a non-destructive upgrade to a strictly faster transport tier (e.g. Iroh/VPN -> LAN)
+    /// while leaving the existing live session intact if the direct dial fails.
+    async fn try_upgrade_peer_tier(self: &Arc<Self>, id: DeviceId) {
+        let Some(current_tier) = self.current_peer_tier(id).await else {
+            return;
+        };
+        if current_tier == TransportTier::Lan {
+            return;
+        }
+        let Ok(member) = self.member_profile(id) else {
+            return;
+        };
+        let discovered = self
+            .connectivity
+            .nearby
+            .read()
+            .expect("discovery lock")
+            .get(&id)
+            .cloned();
+        let saved = self.saved_contact(id);
+        let mut candidates = Vec::new();
+        let fresh = discovered
+            .iter()
+            .flat_map(|peer| peer.endpoints.iter())
+            .filter_map(socket_for);
+        for addr in fresh
+            .chain(saved.addresses.iter().copied())
+            .chain(member.endpoints.iter().filter_map(socket_for))
+        {
+            if route_tier(addr.ip()) < current_tier
+                && (addr.is_ipv4() || self.quic.local_addr().is_ipv6())
+                && !candidates.contains(&addr)
+            {
+                candidates.push(addr);
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        {
+            let mut peers = self.connectivity.peers.lock().expect("peer lock");
+            peers.entry(id).or_default().last_upgrade_attempt_ms = Some(now_unix_ms());
+        }
+        let mut attempts = JoinSet::new();
+        for (index, addr) in candidates.into_iter().take(8).enumerate() {
+            let engine = self.clone();
+            attempts.spawn(async move {
+                sleep(Duration::from_millis(120 * index as u64)).await;
+                timeout(Duration::from_secs(4), engine.connect_peer_quic(id, addr)).await
+            });
+        }
+        while let Some(res) = attempts.join_next().await {
+            if matches!(res, Ok(Ok(Ok(())))) {
+                break;
+            }
+        }
     }
 
     pub async fn ensure_connected(self: &Arc<Self>, id: DeviceId) -> Result<(), EngineError> {
@@ -189,7 +256,12 @@ impl UniSyncEngine {
                     let interfaces_changed = !interfaces.is_empty() && interfaces != routes;
                     if resumed || interfaces_changed {
                         for link in self.peer_links.read().await.values() {
-                            if resumed || link.quic.is_some() {
+                            if resumed
+                                || link
+                                    .quic
+                                    .as_ref()
+                                    .is_some_and(|conn| !quic_route_still_valid(conn, &routes))
+                            {
                                 link.close(b"network interfaces changed");
                             }
                         }
@@ -205,6 +277,7 @@ impl UniSyncEngine {
                         .values_mut()
                     {
                         state.diagnostics.next_retry_ms = None;
+                        state.last_upgrade_attempt_ms = None;
                         state.failures = 0;
                     }
                     #[cfg(feature = "iroh-transport")]
@@ -241,12 +314,35 @@ impl UniSyncEngine {
             }
             for peer in self.active_members() {
                 let id = peer.device_id;
-                if id == self.device_id()
-                    || self.online(id).await
-                    || self
-                        .peer_diagnostics(id)
-                        .next_retry_ms
-                        .is_some_and(|at| at > now_unix_ms())
+                if id == self.device_id() {
+                    continue;
+                }
+                if let Some(tier) = self.current_peer_tier(id).await {
+                    if tier > TransportTier::Lan {
+                        let due_upgrade = self
+                            .connectivity
+                            .peers
+                            .lock()
+                            .expect("peer lock")
+                            .get(&id)
+                            .and_then(|s| s.last_upgrade_attempt_ms)
+                            .is_none_or(|at| now_unix_ms().saturating_sub(at) >= 15_000);
+                        if due_upgrade {
+                            if let Ok(guard) = self.dial_lock(id).try_lock_owned() {
+                                let engine = self.clone();
+                                tokio::spawn(async move {
+                                    let _guard = guard;
+                                    engine.try_upgrade_peer_tier(id).await;
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if self
+                    .peer_diagnostics(id)
+                    .next_retry_ms
+                    .is_some_and(|at| at > now_unix_ms())
                 {
                     continue;
                 }
@@ -295,7 +391,11 @@ impl UniSyncEngine {
                     state.diagnostics.last_seen_ms = Some(now_unix_ms());
                     if changed {
                         state.diagnostics.next_retry_ms = None;
+                        state.last_upgrade_attempt_ms = None;
                     }
+                    drop(peers);
+                    // Wake the connectivity loop immediately for reconnect or Tier 1 LAN upgrade.
+                    self.connectivity.wake.notify_one();
                 }
                 let _ = self.events.send(EngineEvent::PeerDiscovered(peer));
             }
@@ -317,17 +417,27 @@ impl UniSyncEngine {
             let endpoint = match existing {
                 Some(endpoint) => endpoint,
                 None => {
-                    let result = tokio::select! { _ = stop.recv() => return, result = IrohTransport::bind(&self.identity) => result };
-                    match result {
-                        Ok(transport) => {
+                    match IrohTransport::bind_cancellable(&self.identity, &mut stop).await {
+                        Ok(Some(transport)) => {
                             let endpoint = Arc::new(transport);
                             let mut slot = self.iroh.write().expect("iroh lock");
                             if self.connectivity.stopped.load(Ordering::Acquire) {
+                                drop(slot);
+                                let _ = timeout(
+                                    Duration::from_millis(1500),
+                                    endpoint.endpoint().close(),
+                                )
+                                .await;
                                 return;
                             }
                             *slot = Some(endpoint.clone());
+                            drop(slot);
+                            // Refresh mDNS TXT records so LAN peers discover the newly bound iroh node ID.
+                            self.connectivity.refresh.store(true, Ordering::Release);
+                            self.connectivity.wake.notify_one();
                             endpoint
                         }
+                        Ok(None) => return,
                         Err(error) => {
                             debug!("iroh unavailable: {error}");
                             tokio::select! { _ = stop.recv() => return, _ = sleep(Duration::from_secs(15)) => continue }
@@ -337,7 +447,11 @@ impl UniSyncEngine {
             };
             loop {
                 tokio::select! {
-                    _ = stop.recv() => return,
+                    _ = stop.recv() => {
+                        self.iroh.write().expect("iroh lock").take();
+                        let _ = timeout(Duration::from_millis(1500), endpoint.endpoint().close()).await;
+                        return;
+                    }
                     incoming = endpoint.endpoint().accept() => {
                         let Some(incoming) = incoming else { break; };
                         let engine = self.clone();
@@ -351,6 +465,7 @@ impl UniSyncEngine {
             }
             self.iroh.write().expect("iroh lock").take();
             if self.connectivity.stopped.load(Ordering::Acquire) {
+                let _ = timeout(Duration::from_millis(1500), endpoint.endpoint().close()).await;
                 return;
             }
         }
@@ -369,6 +484,7 @@ pub struct PeerDiagnostics {
 struct PeerState {
     diagnostics: PeerDiagnostics,
     failures: u8,
+    last_upgrade_attempt_ms: Option<u64>,
     dial: Arc<AsyncMutex<()>>,
 }
 
@@ -406,18 +522,83 @@ fn socket_for(endpoint: &EndpointAddr) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, endpoint.port))
 }
 
+fn quic_route_still_valid(
+    conn: &quinn::Connection,
+    routes: &[(String, u8, Option<String>)],
+) -> bool {
+    let remote_ip = conn.remote_address().ip().to_canonical();
+    if remote_ip.is_loopback() {
+        return true;
+    }
+    if let Some(local_ip) = conn.local_ip().map(|ip| ip.to_canonical()) {
+        if routes.iter().any(|(ip, _, _)| {
+            ip.parse::<IpAddr>().ok().map(|a| a.to_canonical()) == Some(local_ip)
+        }) {
+            return true;
+        }
+        return false;
+    }
+    let target_tier = route_tier(remote_ip);
+    routes.iter().any(|(ip, _, _)| {
+        ip.parse::<IpAddr>()
+            .ok()
+            .map(|a| a.to_canonical())
+            .is_some_and(|local| {
+                local.is_ipv4() == remote_ip.is_ipv4() && route_tier(local) == target_tier
+            })
+    })
+}
+
+const PARALLEL_DIAL_GRACE: Duration = Duration::from_secs(3);
+
+fn session_abandoned(
+    incumbent_session: Uuid,
+    incumbent_remote_boot_id: Option<Uuid>,
+    incumbent_age: Duration,
+    selection_local: Option<Uuid>,
+    selection_remote: Option<Uuid>,
+    selection_remote_boot_id: Option<Uuid>,
+) -> bool {
+    match (incumbent_remote_boot_id, selection_remote_boot_id) {
+        // Different boot_id proves the remote process restarted; replace immediately.
+        (Some(old_boot), Some(new_boot)) if old_boot != new_boot => true,
+        // Same process: ignore nil-incumbent parallel dials raced during the initial burst,
+        // while still replacing older half-open links or links superseded by another session.
+        (Some(_), Some(_)) => {
+            if selection_local != Some(incumbent_session) {
+                return false;
+            }
+            match selection_remote {
+                Some(id) if id == incumbent_session => false,
+                Some(id) if id.is_nil() => incumbent_age >= PARALLEL_DIAL_GRACE,
+                Some(_) => true,
+                None => false,
+            }
+        }
+        _ => {
+            selection_local == Some(incumbent_session)
+                && selection_remote.is_some_and(|id| id != incumbent_session)
+        }
+    }
+}
+
 #[derive(Default)]
 struct SessionSelection {
     local: Option<Uuid>,
     remote: Option<Uuid>,
+    remote_boot_id: Option<Uuid>,
 }
 
 impl SessionSelection {
     fn retain(&self, incumbent: &ActivePeerLink, candidate: &ActivePeerLink) -> bool {
-        // A restarted peer cannot serve a previously selected connection, even
-        // while our UDP endpoint still considers that connection open.
-        let abandoned = self.local == Some(incumbent.session)
-            && self.remote.is_some_and(|id| id != incumbent.session);
+        let abandoned = session_abandoned(
+            incumbent.session,
+            incumbent.remote_boot_id,
+            incumbent.established_at.elapsed(),
+            self.local,
+            self.remote,
+            self.remote_boot_id,
+        );
         let agreed = self.local == Some(incumbent.session) && self.local == self.remote;
         !abandoned
             && !incumbent.is_closed()
@@ -432,7 +613,7 @@ impl ActivePeerLink {
         (self.tier, self.initiator, self.session)
     }
 
-    fn generation(&self) -> (bool, usize) {
+    pub(super) fn generation(&self) -> (bool, usize) {
         if let Some(conn) = &self.quic {
             return (false, conn.stable_id());
         }
@@ -576,6 +757,7 @@ impl UniSyncEngine {
             route: Some(tier),
             head_hash: Some(hash),
             iroh_contact,
+            boot_id: Some(self.boot_id),
         })
     }
 
@@ -689,7 +871,7 @@ impl UniSyncEngine {
             route,
             iroh_contact,
             incumbent,
-            ..
+            boot_id,
         }) = first
         else {
             return Err(EngineError::State(
@@ -758,7 +940,9 @@ impl UniSyncEngine {
                 "older peer has a different circle epoch; update the peer to reconcile".into(),
             ));
         }
+        link.remote_boot_id = boot_id;
         selection.remote = incumbent;
+        selection.remote_boot_id = boot_id;
         if incumbent.is_some() {
             if self
                 .peer_links
@@ -926,6 +1110,7 @@ impl UniSyncEngine {
                 }
                 current.close(b"superseded connection");
             }
+            link.established_at = Instant::now();
             links.insert(id, link.clone());
             info!(peer = %id, route = ?link.tier, session = %link.session, "sync session ready");
             let mut peers = self.connectivity.peers.lock().expect("peer lock");
@@ -975,9 +1160,10 @@ impl UniSyncEngine {
     async fn serve_session(self: Arc<Self>, link: ActivePeerLink) {
         let id = link.device_id;
         let generation = link.generation();
-        let slots = Arc::new(tokio::sync::Semaphore::new(32));
+        let control_slots = Arc::new(tokio::sync::Semaphore::new(32));
+        let transfer_slots = Arc::new(tokio::sync::Semaphore::new(8));
         let reason = loop {
-            let permit = slots
+            let permit = control_slots
                 .clone()
                 .acquire_owned()
                 .await
@@ -987,8 +1173,9 @@ impl UniSyncEngine {
                 Err(e) => break e.to_string(),
             };
             let engine = self.clone();
+            let transfer_slots = transfer_slots.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let control_permit = permit;
                 let Ok(Ok(Some(msg))) = timeout(Duration::from_secs(20), recv.read_wire()).await
                 else {
                     return;
@@ -1011,9 +1198,15 @@ impl UniSyncEngine {
                     wait_for_resume_ready,
                 } = msg
                 {
+                    // Release the control-plane slot immediately so long file transfers never
+                    // starve live clipboard replication or heartbeats.
+                    drop(control_permit);
+                    let Ok(_transfer_permit) = transfer_slots.acquire_owned().await else {
+                        return;
+                    };
                     engine
-                        .handle_incoming_file_stream(
-                            id,
+                        .handle_incoming_file_stream(IncomingFileStream {
+                            peer_id: id,
                             transfer_id,
                             file_index,
                             start_offset,
@@ -1021,7 +1214,7 @@ impl UniSyncEngine {
                             wait_for_resume_ready,
                             send,
                             recv,
-                        )
+                        })
                         .await;
                     return;
                 }
@@ -1046,5 +1239,68 @@ impl UniSyncEngine {
                 .send(EngineEvent::PeerDisconnected { device_id: id });
             self.connectivity.wake.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_abandoned_distinguishes_parallel_dials_from_restarts_and_half_open_drops() {
+        let incumbent = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let boot_a = Uuid::new_v4();
+        let boot_b = Uuid::new_v4();
+
+        // Parallel dial from the same process shortly after install is NOT abandoned.
+        assert!(!session_abandoned(
+            incumbent,
+            Some(boot_a),
+            Duration::from_millis(250),
+            Some(incumbent),
+            Some(Uuid::nil()),
+            Some(boot_a),
+        ));
+
+        // Real peer restart (different boot_id) IS abandoned immediately even at 0ms age.
+        assert!(session_abandoned(
+            incumbent,
+            Some(boot_a),
+            Duration::from_millis(50),
+            Some(incumbent),
+            Some(Uuid::nil()),
+            Some(boot_b),
+        ));
+
+        // Same process reconnecting after an older link went half-open IS abandoned past grace.
+        assert!(session_abandoned(
+            incumbent,
+            Some(boot_a),
+            Duration::from_secs(5),
+            Some(incumbent),
+            Some(Uuid::nil()),
+            Some(boot_a),
+        ));
+
+        // Same process that already moved to another non-nil session IS abandoned immediately.
+        assert!(session_abandoned(
+            incumbent,
+            Some(boot_a),
+            Duration::from_millis(100),
+            Some(incumbent),
+            Some(other),
+            Some(boot_a),
+        ));
+
+        // Same process agreeing on incumbent (e.g. non-destructive tier upgrade) is NOT abandoned.
+        assert!(!session_abandoned(
+            incumbent,
+            Some(boot_a),
+            Duration::from_secs(60),
+            Some(incumbent),
+            Some(incumbent),
+            Some(boot_a),
+        ));
     }
 }

@@ -146,6 +146,7 @@ impl FileTransferStore {
         self.stopped.store(true, Ordering::Release);
         for state in map.values() {
             state.cancel_flag.store(true, Ordering::Release);
+            state.cancel_notify.notify_waiters();
         }
     }
 
@@ -159,6 +160,8 @@ impl FileTransferStore {
                 return true;
             }
             state.cancel_flag.store(true, Ordering::Release);
+            state.cancel_notify.notify_waiters();
+            state.record.discard_parts();
             if let Some(journal) = &self.journal {
                 if let Err(e) = journal.forget(*id) {
                     tracing::warn!("forget revoked transfer receipt: {e}");
@@ -168,14 +171,7 @@ impl FileTransferStore {
         });
     }
 
-    pub(crate) fn recovered_workers(
-        &self,
-        peer: DeviceId,
-    ) -> Vec<(
-        TransferSnapshot,
-        Arc<AtomicBool>,
-        oneshot::Receiver<OfferDecision>,
-    )> {
+    pub(crate) fn recovered_workers(&self, peer: DeviceId) -> Vec<RecoveredTransferWorker> {
         let mut map = self.transfers.write().expect("transfers");
         map.values_mut()
             .filter(|s| s.restart_worker && s.snapshot.peer_device_id == peer && self.authorized(s))
@@ -183,9 +179,50 @@ impl FileTransferStore {
                 state.restart_worker = false;
                 let (tx, rx) = oneshot::channel();
                 state.response_tx = Some(tx);
-                (state.snapshot.clone(), state.cancel_flag.clone(), rx)
+                (
+                    state.snapshot.clone(),
+                    state.cancel_flag.clone(),
+                    state.cancel_notify.clone(),
+                    rx,
+                )
             })
             .collect()
+    }
+
+    /// Re-arms a failed outgoing transfer so the user can manually retry and resume from any
+    /// partial receiver offsets without starting over from scratch.
+    pub(crate) fn prepare_retry(&self, id: Uuid) -> Result<RecoveredTransferWorker, String> {
+        let mut map = self.transfers.write().expect("transfers");
+        let state = map.get_mut(&id).ok_or("transfer not found")?;
+        if !self.authorized(state) {
+            return Err("transfer peer is no longer authorized".into());
+        }
+        if state.snapshot.direction != TransferDirection::Outgoing {
+            return Err("only outgoing transfers can be retried from the sender".into());
+        }
+        if state.snapshot.status != TransferStatus::Failed {
+            return Err("transfer is not in a failed state".into());
+        }
+        let mut next = state.record.clone();
+        next.snapshot.status = TransferStatus::Offered;
+        next.snapshot.error = None;
+        next.snapshot.bytes_per_sec = 0;
+        next.snapshot.eta_secs = None;
+        next.snapshot.updated_at_ms = now_unix_ms();
+        self.save(&next).map_err(|e| e.to_string())?;
+        state.record = next;
+        state.restart_worker = false;
+        state.started_at = Instant::now();
+        state.cancel_flag = Arc::new(AtomicBool::new(false));
+        state.cancel_notify = Arc::new(Notify::new());
+        let (tx, rx) = oneshot::channel();
+        state.response_tx = Some(tx);
+        Ok((
+            state.snapshot.clone(),
+            state.cancel_flag.clone(),
+            state.cancel_notify.clone(),
+            rx,
+        ))
     }
 
     pub(super) fn authorized(&self, state: &TransferEntryState) -> bool {
@@ -252,6 +289,9 @@ impl FileTransferStore {
             state.snapshot.status == TransferStatus::Declined,
             Ordering::Release,
         );
+        if state.snapshot.status == TransferStatus::Declined {
+            state.cancel_notify.notify_waiters();
+        }
         Ok(state.snapshot.clone())
     }
 

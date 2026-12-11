@@ -57,7 +57,7 @@ internal fun attachmentName(name: String?, fallback: String, mime: String): Stri
 }
 
 internal object ClipboardFiles {
-    private val lock = Mutex()
+    internal val lock = Mutex()
     private val materialized = LruCache<String, List<LocalAttachment>>(32)
 
     suspend fun get(context: Context, item: PasteItem): List<LocalAttachment> = withContext(Dispatchers.IO) {
@@ -96,6 +96,39 @@ internal object ClipboardFiles {
             files
         }
     }
+
+    /**
+     * Clears cached clipboard files safely under [lock], skipping active transfer staging
+     * directories and pending APK update downloads.
+     */
+    suspend fun clearTemporaryFiles(
+        context: Context,
+        skipActiveTransfers: Boolean = true,
+        skipPendingUpdates: Boolean = true
+    ) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            materialized.evictAll()
+            val activeTransfers = skipActiveTransfers && (
+                SendStageManager.hasActiveStaging() ||
+                    runCatching {
+                        UniSyncBridge.listTransfers().any { it.status == "offered" || it.status == "transferring" }
+                    }.getOrDefault(false)
+                )
+            context.cacheDir.listFiles()?.forEach { entry ->
+                val skip = (entry.name == "send-stage" && activeTransfers) ||
+                    (entry.name == "updates" && skipPendingUpdates && entry.hasRecentApk())
+                if (!skip) {
+                    runCatching { entry.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    private fun File.hasRecentApk(): Boolean {
+        if (!isDirectory) return false
+        val cutoff = System.currentTimeMillis() - 30 * 60 * 1_000L
+        return listFiles()?.any { it.isFile && it.extension.equals("apk", ignoreCase = true) && it.lastModified() >= cutoff } == true
+    }
 }
 
 internal fun Context.writeOwnedClip(clip: ClipData, sensitive: Boolean = false) {
@@ -133,8 +166,17 @@ private const val REMOTE_CLIP_REVISION = "org.unisync.android.clipboard.REMOTE_C
 internal val PasteItem.canPasteAsText: Boolean
     get() = primaryType in setOf("Text", "Url", "Html", "Rtf", "Color") && previewText.isNotEmpty()
 
-/** Call only when Android permits inspection of the clipboard in this profile. */
-internal fun Context.applyIncomingClipboard(item: PasteItem, revision: Long, allowEmptyClipboard: Boolean) {
+/**
+ * Call only when Android permits inspection of the clipboard in this profile.
+ * Handles Samsung One UI devices that report `ClipDescription.timestamp == 0` via
+ * content-hash + monotonic observation tracking instead of silently skipping incoming pastes forever.
+ */
+internal fun Context.applyIncomingClipboard(
+    item: PasteItem,
+    revision: Long,
+    allowEmptyClipboard: Boolean,
+    nowMs: Long = System.currentTimeMillis()
+) {
     if (!item.canPasteAsText || revision <= 0) return
     val manager = clipboardManager(this)
     val current = manager.primaryClipDescription
@@ -145,12 +187,41 @@ internal fun Context.applyIncomingClipboard(item: PasteItem, revision: Long, all
         if (current.extras?.getBoolean(SENSITIVE_EXTRA) == true) return
         val previousRemote = current.extras?.takeIf { it.getBoolean(OWN_CLIP_EXTRA) }
             ?.getLong(REMOTE_CLIP_REVISION)?.takeIf { it > 0 }
-        val currentRevision = previousRemote ?: current.timestamp
-        if (currentRevision <= 0 || currentRevision >= revision) return
+        when {
+            previousRemote != null -> {
+                if (previousRemote >= revision) return
+            }
+            current.timestamp > 0 -> {
+                if (current.timestamp >= revision) return
+            }
+            else -> {
+                // Samsung One UI and some OEMs return timestamp == 0 for local copies.
+                // Track first-observed monotonic time per content hash so newer local copies still win
+                // while incoming remote pastes are not permanently skipped.
+                val existingClip = runCatching { manager.primaryClip }.getOrNull()
+                val clipHash = existingClip?.let(::computeClipHash).orEmpty()
+                if (clipHash.isEmpty()) {
+                    if (!allowEmptyClipboard) return
+                } else {
+                    val observedMs = ZeroTimestampTracker.firstObservedMs(
+                        context = this,
+                        contentHash = clipHash,
+                        nowMs = nowMs,
+                        recordIfMissing = !allowEmptyClipboard
+                    )
+                    if (observedMs != null) {
+                        if (observedMs >= revision) return
+                    } else if (!allowEmptyClipboard) {
+                        // Brand-new local clip copied while backgrounded on a zero-timestamp device: preserve it.
+                        return
+                    }
+                }
+            }
+        }
     }
     val label = "UniSync (${item.originDeviceName})"
     val clip = if (item.clipboardHtml == null) ClipData.newPlainText(label, item.previewText)
-        else ClipData.newHtmlText(label, item.previewText, item.clipboardHtml)
+    else ClipData.newHtmlText(label, item.previewText, item.clipboardHtml)
     clip.description.extras = PersistableBundle().apply {
         putBoolean(OWN_CLIP_EXTRA, true)
         putLong(REMOTE_CLIP_REVISION, revision)

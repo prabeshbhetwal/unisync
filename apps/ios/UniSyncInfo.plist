@@ -14,16 +14,34 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>org.unisync.ios.pair</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>unisync</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_unisync._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Scan pairing QR codes shown on your other UniSync devices to connect them to your Circle.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find and connect to UniSync devices on your local network.</string>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

@@ -5,9 +5,9 @@ import UIKit
 import UniformTypeIdentifiers
 #endif
 
-enum NativeStoreState: Equatable { case local, starting, ready, suspended, failed }
+enum NativeStoreState: Equatable, Sendable { case local, starting, ready, suspending, suspended, failed }
 
-struct InterruptedTransferRecord: Identifiable, Equatable {
+struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     let id: String
     let direction: String
     let peerName: String
@@ -20,11 +20,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
 }
 
 @MainActor final class UniSyncStore: ObservableObject {
-    private static let automaticClipboardSyncKey = "unisync.automaticClipboardSync"
-
     private struct RemoteArrival: Equatable {
         let id: UUID
         let automaticPasteGeneration: Int?
+        let receivedInstant: ContinuousClock.Instant
     }
 
     @Published var items: [PasteItem] = []
@@ -35,21 +34,31 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     @Published private(set) var offeringPairing = false
     @Published private(set) var joiningPairing = false
     @Published private(set) var pairingSession: PairingSession?
-    @Published private(set) var capturing = false
+    @Published private(set) var capturing = false {
+        didSet { updateCircleSyncingFlag() }
+    }
     @Published var query = ""
     @Published var filter: FeedFilter = .all
     @Published var selected: [UUID] = []
     @Published var pendingDeletes: [PendingDeleteToast] = []
+    @Published var visibleDeleteToast: PendingDeleteToast?
     @Published var arrival: ArrivalToast?
+    @Published var statusToast: StatusToast?
     @Published var message: String?
+    @Published var requestedTab: Int?
+    @Published private(set) var hapticSuccessCount = 0
+    @Published private(set) var hapticSelectionCount = 0
+    @Published private(set) var hapticWarningCount = 0
     @Published var automaticClipboardSync: Bool {
         didSet {
             guard automaticClipboardSync != oldValue else { return }
-            UserDefaults.standard.set(automaticClipboardSync, forKey: Self.automaticClipboardSyncKey)
+            sharedDefaults.set(automaticClipboardSync, forKey: UniSyncSharedContainer.automaticClipboardSyncKey)
             automaticPasteGeneration += 1
         }
     }
-    @Published var transfers: [NativeFileTransfer] = []
+    @Published var transfers: [NativeFileTransfer] = [] {
+        didSet { updateCircleSyncingFlag() }
+    }
     @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = []
     @Published var autoAcceptTransfers = true
     @Published var updateInfo: NativeUpdateCheck?
@@ -64,14 +73,28 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     @Published private(set) var itemErrors: [UUID: String] = [:]
     @Published private(set) var sharedQueueEntries: [SharedQueueEntry] = []
     @Published private(set) var profileResolution: ProfileResolution
+    @Published private(set) var deviceName: String
+    @Published private(set) var relayURL: String
+    @Published private(set) var hasRelayToken: Bool
+
+    private nonisolated static let deviceNameKey = "unisync.deviceName"
+    private nonisolated static let relayURLKey = "unisync.relayURL"
+    private nonisolated static let relayTokenVault = SharedKeychainVault(
+        service: SharedKeychainVault.defaultService,
+        account: "offline-relay-token-v1"
+    )
 
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
+    private var arrivalDismissTask: Task<Void, Never>?
+    private var statusToastDismissTask: Task<Void, Never>?
+    private var deleteToastDismissTask: Task<Void, Never>?
     private var statusGeneration = 0
     private var presencePoll: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
     private var eventRefresh: Task<Void, Never>?
     private var startEngineTask: Task<Void, Never>?
+    private var stopEngineTask: Task<Void, Never>?
     private var suspendTask: Task<Void, Never>?
     private var queueDrainTask: Task<Void, Never>?
     private var pendingArrival: RemoteArrival?
@@ -82,11 +105,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     private var appActive = true
     private var ownPasteboardChange: Int?
     private var lastObservedPasteboardChangeCount: Int?
-    private var localClipboardChangedAt: Date?
+    private var localClipboardChangedInstant: ContinuousClock.Instant?
     private var localDeviceID: String?
+    private var relayConfigured = false
     private var pinUpdates: Set<UUID> = []
     private var materializedItems: [UUID: [URL]] = [:]
-    private var materializationTasks: [UUID: Task<[URL], Error>] = [:]
+    private var materializationTasks: [UUID: Task<[URL], Error>] = [:] {
+        didSet { updateCircleSyncingFlag() }
+    }
     private var transferStages: [String: URL] = [:]
     private var ownerLock: DataDirOwnerLock?
     private var queueObserver: ShareQueueDarwinObserver?
@@ -94,6 +120,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     #endif
 
+    private let sharedDefaults: UserDefaults
     private let profileDirectory: URL
     private let cacheDirectory = URL.cachesDirectory.appending(path: "UniSync", directoryHint: .isDirectory)
     private let bridge = UniSyncIOSBridge.shared
@@ -109,12 +136,32 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         sharedQueueEntries.filter { $0.destination == .directTransfer }
     }
 
+    var pendingClipboardBadgeCount: Int {
+        clipboardQueueEntries.count
+    }
+
+    var pendingTransferBadgeCount: Int {
+        transfers.filter { $0.direction == "incoming" && $0.status == "offered" }.count + transferQueueEntries.count
+    }
+
     var hasActiveTransfers: Bool {
         transfers.contains { $0.status == "offered" || $0.status == "transferring" }
     }
 
     init() {
-        self.automaticClipboardSync = UserDefaults.standard.object(forKey: Self.automaticClipboardSyncKey) as? Bool ?? true
+        let defaults = UniSyncSharedContainer.sharedDefaults()
+        UniSyncSharedContainer.migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(shared: defaults)
+        self.sharedDefaults = defaults
+        self.automaticClipboardSync = defaults.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey) as? Bool ?? true
+        #if canImport(UIKit)
+        let defaultName = UIDevice.current.name
+        #else
+        let defaultName = "iOS device"
+        #endif
+        let storedName = defaults.string(forKey: Self.deviceNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.deviceName = (storedName?.isEmpty == false ? storedName : nil) ?? defaultName
+        self.relayURL = defaults.string(forKey: Self.relayURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.hasRelayToken = ((try? Self.relayTokenVault.load())?.isEmpty == false)
         let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
         self.profileResolution = resolution
         self.profileDirectory = resolution.directory
@@ -143,11 +190,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             filter.matches($0)
                 && (query.isEmpty
                     || $0.text.localizedCaseInsensitiveContains(query)
+                    || ($0.ocrText?.localizedCaseInsensitiveContains(query) ?? false)
+                    || ($0.codeLanguage?.localizedCaseInsensitiveContains(query) ?? false)
                     || $0.tags.contains { $0.localizedCaseInsensitiveContains(query) })
         }
     }
 
-    private nonisolated static func decode<T: Decodable>(_ json: String) throws -> T {
+    private nonisolated static func decode<T: Decodable & Sendable>(_ json: String) throws -> T {
         let result = try JSONDecoder().decode(NativeResult<T>.self, from: Data(json.utf8))
         guard result.ok, let value = result.data else {
             throw NativeError(message: result.error ?? "Unexpected native response")
@@ -155,7 +204,89 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         return value
     }
 
+    // MARK: - Toasts & Deep Links
+
+    func showToast(_ text: String, symbol: String = "checkmark.circle.fill", kind: StatusToastKind = .info, duration: Duration = .milliseconds(3200)) {
+        statusToastDismissTask?.cancel()
+        let toast = StatusToast(text: text, symbol: symbol, kind: kind)
+        statusToast = toast
+        statusToastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self, self.statusToast?.id == toast.id else { return }
+            self.statusToast = nil
+            self.statusToastDismissTask = nil
+        }
+    }
+
+    func dismissStatusToast() {
+        statusToastDismissTask?.cancel()
+        statusToastDismissTask = nil
+        statusToast = nil
+    }
+
+    func presentArrival(_ item: PasteItem) {
+        arrivalDismissTask?.cancel()
+        let toast = ArrivalToast(item: item)
+        arrival = toast
+        arrivalDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(3200))
+            guard !Task.isCancelled, let self, self.arrival?.id == toast.id else { return }
+            self.arrival = nil
+            self.arrivalDismissTask = nil
+        }
+    }
+
+    func dismissArrival() {
+        arrivalDismissTask?.cancel()
+        arrivalDismissTask = nil
+        arrival = nil
+    }
+
+    func dismissDeleteToast() {
+        deleteToastDismissTask?.cancel()
+        deleteToastDismissTask = nil
+        visibleDeleteToast = nil
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "unisync" else { return }
+        requestedTab = 2 // Switch to Circle tab
+        let raw = url.absoluteString
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           components.host?.lowercased() == "pair",
+           components.path == "/v1/pin",
+           let addr = components.queryItems?.first(where: { $0.name == "addr" })?.value,
+           let pin = components.queryItems?.first(where: { $0.name == "pin" })?.value {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.awaitEngineReadyIfStarting()
+                self.joinPairing(pin: pin, address: addr)
+            }
+            return
+        }
+        if raw.hasPrefix("unisync://pair/v1/") {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.awaitEngineReadyIfStarting()
+                self.pairWithQr(raw)
+            }
+        }
+    }
+
+    private func updateCircleSyncingFlag() {
+        let shouldSync = capturing || hasActiveTransfers || !materializationTasks.isEmpty
+        if circle.syncing != shouldSync {
+            circle.syncing = shouldSync
+        }
+    }
+
     // MARK: - Engine Lifecycle, Owner Lock & Background Handoff
+
+    private func awaitEngineReadyIfStarting() async {
+        if nativeState == .starting, let startTask = startEngineTask {
+            await startTask.value
+        }
+    }
 
     private func startNativeEngine(isInitialLaunch: Bool) {
         guard bridge.available else { return }
@@ -164,25 +295,31 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         suspendTask = nil
         endBackgroundTaskIfNeeded()
 
+        let pendingStop = stopEngineTask
         nativeState = .starting
         let directory = profileDirectory
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            UniSyncSharedContainer.hardenProfileDirectory(directory)
         } catch {
             nativeState = .failed
             message = "Could not prepare native storage: \(error.localizedDescription)"
             return
         }
 
-        #if canImport(UIKit)
-        let deviceName = UIDevice.current.name
-        #else
-        let deviceName = "iOS device"
-        #endif
+        let activeDeviceName = deviceName
+        let savedRelayURL = relayURL
         let transferRoot = cacheDirectory.appending(path: "transfer-staging", directoryHint: .isDirectory)
 
         startEngineTask?.cancel()
         startEngineTask = Task { [weak self] in
+            // Serialize with any in-flight engine suspension so stop() + lock.release()
+            // always complete before a new start() can acquire the lock or boot the engine.
+            if let pendingStop {
+                await pendingStop.value
+            }
+            guard !Task.isCancelled else { return }
+
             let outcome: Result<(DataDirOwnerLock, NativeStart), Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     // Wait briefly if the Share Extension is currently finishing a short P2P push and releasing the lock.
@@ -205,6 +342,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
                     }
 
                     let bridge = UniSyncIOSBridge.shared
+                    _ = bridge.registerSharedKeychainVault()
                     // Before starting the engine, rebase legacy SQLCipher file references once while DataDirOwnerLock is held.
                     if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory),
                        !receipt.referencesRebased {
@@ -217,9 +355,20 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
                         }
                     }
 
-                    let response = bridge.start(dataDir: directory.path, deviceName: deviceName)
+                    let response = bridge.start(dataDir: directory.path, deviceName: activeDeviceName)
                     do {
                         let startResult: NativeStart = try Self.decode(response)
+                        if !savedRelayURL.isEmpty {
+                            let storedToken: String?
+                            if var rawToken = try? Self.relayTokenVault.load(), !rawToken.isEmpty {
+                                defer { SharedKeychainVault.zeroize(&rawToken) }
+                                storedToken = String(data: rawToken, encoding: .utf8)
+                            } else {
+                                storedToken = nil
+                            }
+                            _ = bridge.configureRelay(url: savedRelayURL, token: storedToken)
+                        }
+                        UniSyncSharedContainer.hardenProfileDirectory(directory)
                         if startResult.already_running != true {
                             bridge.cleanupClipboardImports()
                             if isInitialLaunch {
@@ -239,8 +388,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
 
             guard let self, !Task.isCancelled else {
                 if case .success(let pair) = outcome {
-                    _ = UniSyncIOSBridge.shared.stop()
-                    pair.0.release()
+                    _ = await Task.detached(priority: .utility) {
+                        _ = UniSyncIOSBridge.shared.stop()
+                        pair.0.release()
+                    }.value
                 }
                 return
             }
@@ -287,7 +438,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             suspendTask = nil
             endBackgroundTaskIfNeeded()
             observePasteboardRevisionOnForeground()
-            if nativeState == .suspended || nativeState == .failed {
+            if nativeState == .suspended || nativeState == .suspending || nativeState == .failed {
                 startNativeEngine(isInitialLaunch: false)
             } else {
                 noteForeground()
@@ -305,9 +456,6 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
 
     /// Releases engine & `instance.lock` ownership cleanly before iOS suspends SQLite WAL in the App Group container,
     /// allowing the Share Extension to run safely when the host app was previously used and minimized.
-    ///
-    /// If file transfers or downloads are actively running, requests a finite iOS background execution window first;
-    /// if iOS expires that window before completion, records truthful interruption state before stopping the engine.
     func handleDidEnterBackground() {
         appActive = false
         cancelPairing()
@@ -319,7 +467,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         presencePoll = nil
         publishRuntimeSnapshot(active: false)
 
-        guard nativeMode, nativeState != .suspended else { return }
+        guard nativeMode, nativeState != .suspended, nativeState != .suspending else { return }
         guard suspendTask == nil else { return }
 
         #if canImport(UIKit)
@@ -357,8 +505,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     }
 
     private func releaseEngineForSuspension(reason: String) async {
+        if let existingStop = stopEngineTask {
+            await existingStop.value
+            return
+        }
+
         // Record truthful interruption state for any transfer still in flight before stopping the engine.
         recordInterruptedTransfers(reason: reason)
+        let inFlightStart = startEngineTask
         startEngineTask?.cancel()
         startEngineTask = nil
         presencePoll?.cancel()
@@ -366,17 +520,35 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         refreshTask?.cancel()
         refreshTask = nil
 
-        let lockToRelease = ownerLock
-        ownerLock = nil
         if nativeState == .ready || nativeState == .starting {
-            nativeState = .suspended
+            nativeState = .suspending
         }
 
-        await Task.detached(priority: .utility) {
-            _ = UniSyncIOSBridge.shared.stop()
-            lockToRelease?.release()
-        }.value
-        publishRuntimeSnapshot(active: false)
+        let stopTask = Task { [weak self] in
+            // Wait for any cancelled startup task to unwind cleanly before stopping.
+            if let inFlightStart {
+                await inFlightStart.value
+            }
+            guard let self else { return }
+            let lockToRelease = self.ownerLock
+            self.ownerLock = nil
+
+            await Task.detached(priority: .utility) {
+                _ = UniSyncIOSBridge.shared.stop()
+                lockToRelease?.release()
+            }.value
+
+            // Only transition to `.suspended` AFTER stop() + lock.release() have completed.
+            if self.nativeState == .suspending {
+                self.nativeState = .suspended
+            }
+            self.publishRuntimeSnapshot(active: false)
+        }
+        stopEngineTask = stopTask
+        await stopTask.value
+        if stopEngineTask == stopTask {
+            stopEngineTask = nil
+        }
     }
 
     private func recordInterruptedTransfers(reason: String) {
@@ -439,7 +611,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         if let previous = lastObservedPasteboardChangeCount,
            current != previous,
            current != ownPasteboardChange {
-            localClipboardChangedAt = Date()
+            localClipboardChangedInstant = ContinuousClock.now
         }
         lastObservedPasteboardChangeCount = current
         #endif
@@ -484,10 +656,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
                     if items != self.items { self.items = items }
                     if self.appActive, let arrival, self.pendingArrival == arrival,
                        let item = items.first(where: { $0.id == arrival.id }) {
-                        self.arrival = ArrivalToast(item: item)
+                        self.presentArrival(item)
                         self.pendingArrival = nil
                         if let generation = arrival.automaticPasteGeneration {
-                            self.maybeAutoApplyRemotePaste(item, generation: generation)
+                            self.maybeAutoApplyRemotePaste(
+                                item,
+                                generation: generation,
+                                receivedInstant: arrival.receivedInstant
+                            )
                         }
                     }
                 } catch {
@@ -576,8 +752,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     }
 
     /// Applies an incoming remote text/link item to `UIPasteboard.general` ONLY when current policy allows text paste
-    /// and no newer local clipboard revision exists. Never auto-pulls full images or applies files if forbidden.
-    private func maybeAutoApplyRemotePaste(_ item: PasteItem, generation: Int) {
+    /// and no newer local clipboard revision exists (compared via monotonic local receipt time, never raw sender wall clock).
+    private func maybeAutoApplyRemotePaste(
+        _ item: PasteItem,
+        generation: Int,
+        receivedInstant: ContinuousClock.Instant
+    ) {
         #if canImport(UIKit)
         guard canAutoApplyRemotePaste(generation: generation) else { return }
         if let localDeviceID, let origin = item.originDeviceId, origin == localDeviceID { return }
@@ -590,10 +770,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
            currentCount != observed,
            currentCount != ownPasteboardChange {
             lastObservedPasteboardChangeCount = currentCount
-            localClipboardChangedAt = Date()
+            localClipboardChangedInstant = ContinuousClock.now
             return
         }
-        if let localChangedAt = localClipboardChangedAt, item.createdAt <= localChangedAt {
+        if let localChangedInstant = localClipboardChangedInstant, receivedInstant <= localChangedInstant {
             return
         }
 
@@ -700,7 +880,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             if appActive {
                 pendingArrival = RemoteArrival(
                     id: id,
-                    automaticPasteGeneration: automaticClipboardSync ? automaticPasteGeneration : nil
+                    automaticPasteGeneration: automaticClipboardSync ? automaticPasteGeneration : nil,
+                    receivedInstant: ContinuousClock.now
                 )
             }
         case .changed: break
@@ -730,9 +911,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         if let id = status.device_id, !id.isEmpty {
             localDeviceID = id
         }
+        if let name = status.device_name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            deviceName = name
+        }
+        let remotePeers = status.peers.filter { !$0.is_self }.map(\.peer)
+        relayConfigured = status.relay_configured ?? !relayURL.isEmpty
+        let viaRelay = relayConfigured || remotePeers.contains { $0.online && $0.transportTier == .relay }
         circle = CircleStatus(
-            peers: status.peers.filter { !$0.is_self }.map(\.peer),
-            epoch: status.circle_id == nil ? nil : status.circle_epoch
+            peers: remotePeers,
+            epoch: status.circle_id == nil ? nil : status.circle_epoch,
+            syncing: capturing || hasActiveTransfers || !materializationTasks.isEmpty,
+            viaRelay: viaRelay
         )
         nearbyDevices = (status.nearby_unpaired ?? []).filter(\.supports_nearby_pairing)
         nearbyPairing = status.nearby_pairing
@@ -880,7 +1069,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             self.requestingPairing = false
             do {
                 let result: NativeNearbyPairingResult = try Self.decode(response)
-                self.message = "Paired with \(result.peer_name)."
+                self.hapticSuccessCount += 1
+                self.showToast("Paired with \(result.peer_name)", symbol: "checkmark.shield.fill", kind: .success)
             } catch { self.message = error.localizedDescription }
             self.refreshPresence()
         }
@@ -917,19 +1107,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         let pasteboard = UIPasteboard.general
         let formats = pasteboard.types
         guard pasteboard.changeCount != ownPasteboardChange, !ClipboardProvider.isProtected(formats) else {
-            message = "This clipboard content is already in UniSync or is marked private."
+            showToast("Already in UniSync or marked private", symbol: "lock.fill", kind: .info)
             return
         }
         captureFromPasteboard(pasteboard.itemProviders, formats: formats)
         #else
-        message = "Clipboard access is unavailable."
+        showToast("Clipboard access is unavailable", symbol: "exclamationmark.triangle", kind: .warning)
         #endif
     }
 
     #if canImport(UIKit)
     func captureFromPasteboard(_ providers: [NSItemProvider]) {
         guard UIPasteboard.general.changeCount != ownPasteboardChange else {
-            message = "This clipboard content is already in UniSync."
+            showToast("Already in UniSync", symbol: "checkmark.circle.fill", kind: .info)
             return
         }
         captureFromPasteboard(providers, formats: providers.flatMap(\.registeredTypeIdentifiers))
@@ -939,10 +1129,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         guard canBeginCapture() else { return }
         let formats = Array(Set(formats + providers.flatMap(\.registeredTypeIdentifiers)))
         guard !ClipboardProvider.isProtected(formats) else {
-            message = "This clipboard content is already in UniSync or is marked private."
+            showToast("Already in UniSync or marked private", symbol: "lock.fill", kind: .info)
             return
         }
-        guard !providers.isEmpty else { message = "No supported content on the clipboard."; return }
+        guard !providers.isEmpty else {
+            showToast("No supported content on clipboard", symbol: "doc.on.clipboard", kind: .warning)
+            return
+        }
         beginCapture { staging in
             var payloads: [ClipboardPayload] = []
             for provider in providers {
@@ -967,19 +1160,31 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
 
     private func canBeginCapture() -> Bool {
         guard appActive, !capturing else { return false }
-        guard !nativeMode || nativeReady else { message = "The native engine is not ready."; return false }
+        guard !nativeMode || nativeReady || nativeState == .starting else {
+            message = "The native engine is not ready."
+            return false
+        }
         return true
     }
 
     private func beginCapture(load: @escaping @MainActor (URL) async throws -> [ClipboardPayload]) {
         capturing = true
-        let native = nativeReady
-        let root = native ? profileDirectory : cacheDirectory
-        let imports = root.appending(path: "clipboard-imports", directoryHint: .isDirectory)
-        let staging = imports.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         Task { [weak self] in
             guard let self else { return }
             defer { self.capturing = false }
+
+            // If a user taps Paste immediately after launch while the engine is still starting,
+            // wait cleanly for startEngineTask rather than failing with "The native engine is not ready."
+            await self.awaitEngineReadyIfStarting()
+            guard !self.nativeMode || self.nativeReady else {
+                self.message = "The native engine is not ready."
+                return
+            }
+
+            let native = self.nativeReady
+            let root = native ? self.profileDirectory : self.cacheDirectory
+            let imports = root.appending(path: "clipboard-imports", directoryHint: .isDirectory)
+            let staging = imports.appending(path: UUID().uuidString, directoryHint: .isDirectory)
             do {
                 if native {
                     try FileManager.default.createDirectory(at: imports, withIntermediateDirectories: true)
@@ -996,6 +1201,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
                 } else {
                     self.captureLocal(payloads)
                 }
+                self.hapticSuccessCount += 1
             } catch {
                 self.message = "Capture failed: \(error.localizedDescription)"
             }
@@ -1032,7 +1238,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             return nil
         }).first { throw error }
         if results.allSatisfy({ (try? $0.get().suppressed) == true }) {
-            message = "This clipboard content was already captured or is protected."
+            showToast("Already captured or protected", symbol: "lock.fill", kind: .info)
         }
     }
 
@@ -1073,6 +1279,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         } catch { message = "Could not show a PIN: \(error.localizedDescription)" }
     }
 
+    func offerQrPairing() {
+        guard nativeReady, appActive, !offeringPairing, !joiningPairing else { return }
+        cancelPairing()
+        offeringPairing = true
+        defer { offeringPairing = false }
+        do {
+            let result: NativeStartPairingResult = try Self.decode(bridge.startPairing(qrMode: true))
+            let session = result.session
+            pairingSession = session
+            pairingExpiration = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, session.expiresAt.timeIntervalSinceNow)))
+                guard !Task.isCancelled else { return }
+                self?.cancelPairing()
+            }
+        } catch { message = "Could not create a pairing QR code: \(error.localizedDescription)" }
+    }
+
     func cancelPairing() {
         pairingExpiration?.cancel()
         pairingExpiration = nil
@@ -1105,13 +1328,37 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             self.joiningPairing = false
             do {
                 let result: NativePair = try Self.decode(response)
-                self.message = "Paired with \(result.peer_name)."
+                self.hapticSuccessCount += 1
+                self.showToast("Paired with \(result.peer_name)", symbol: "checkmark.shield.fill", kind: .success)
                 self.refresh()
             } catch { self.message = "Pairing failed: \(error.localizedDescription)" }
         }
     }
 
     // MARK: - Copy & Attachment Materialization
+
+    /// Writes local-only text to `UIPasteboard.general` tagged with `com.unisync.origin`
+    /// and updates `ownPasteboardChange` + `lastObservedPasteboardChangeCount` so UniSync
+    /// never mistakes its own write for an external local copy or echo.
+    func writeLocalText(_ value: String, expirationDate: Date? = nil, toastMessage: String? = "Copied") {
+        #if canImport(UIKit)
+        let pasteboard = UIPasteboard.general
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        if let expirationDate {
+            options[.expirationDate] = expirationDate
+        }
+        pasteboard.setItems(
+            [[UTType.utf8PlainText.identifier: value, ClipboardProvider.origin: Data([1])]],
+            options: options
+        )
+        ownPasteboardChange = pasteboard.changeCount
+        lastObservedPasteboardChangeCount = pasteboard.changeCount
+        hapticSuccessCount += 1
+        if let toastMessage {
+            showToast(toastMessage, symbol: "doc.on.doc.fill", kind: .success)
+        }
+        #endif
+    }
 
     func copy(_ item: PasteItem) {
         #if canImport(UIKit)
@@ -1144,6 +1391,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
                     if index > 0 { try await Task.sleep(for: .seconds(1)) }
                     try await self.writeClipboard(item, plainText: plainText)
                 }
+                self.hapticSuccessCount += 1
+                self.showToast(
+                    copies.count == 1 ? "Copied" : "Copied \(copies.count) items",
+                    symbol: "doc.on.doc.fill",
+                    kind: .success
+                )
             } catch is CancellationError {
                 return
             } catch { self.message = "Copy failed: \(error.localizedDescription)" }
@@ -1272,19 +1525,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     }
 
     private nonisolated static func imageFilename(_ item: PasteItem) -> String {
-        let base = item.fileName.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? "Image"
-        #if canImport(UIKit)
-        let ext = item.mimeType.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension } ?? "png"
-        #else
-        let ext = "png"
-        #endif
-        return base + "." + ext
+        UniSyncSanitizer.imageFilename(fileName: item.fileName, mimeType: item.mimeType)
     }
 
     // MARK: - Pinning & Local Editing
 
     func togglePin(_ item: PasteItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        hapticSelectionCount += 1
         guard nativeMode else { items[index].pinned.toggle(); return }
         guard nativeReady, pinUpdates.insert(item.id).inserted else { return }
         let pinned = !items[index].pinned
@@ -1301,21 +1549,271 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         }
     }
 
-    func update(_ item: PasteItem) {
-        guard !nativeMode else { return }
-        if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item }
+    func update(_ item: PasteItem, originalText: String? = nil) {
+        let existing = items.first { $0.id == item.id }
+        let isAttachment = item.type == .file || item.type == .image
+        let cleanTags = item.tags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var normalized = item
+        normalized.tags = cleanTags
+
+        guard nativeMode else {
+            if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = normalized }
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+
+        let textChanged = !isAttachment && (originalText.map { $0 != normalized.text } ?? (existing?.text != normalized.text))
+        let tagsChanged = existing?.tags != cleanTags
+        guard textChanged || tagsChanged else { return }
+
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index] = normalized
+        }
+        let itemID = normalized.id
+        let nextText = normalized.text
+        Task { [weak self] in
+            let outcome: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    if textChanged {
+                        let _: NativeEditTextResult = try Self.decode(
+                            UniSyncIOSBridge.shared.editText(itemID, newText: nextText)
+                        )
+                    }
+                    if tagsChanged {
+                        let _: NativeUpdatedResult = try Self.decode(
+                            UniSyncIOSBridge.shared.setTags(itemID, tags: cleanTags)
+                        )
+                    }
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            switch outcome {
+            case .success:
+                self.hapticSuccessCount += 1
+                self.refresh()
+            case .failure(let error):
+                self.message = "Could not save changes: \(error.localizedDescription)"
+                self.refresh()
+            }
+        }
+    }
+
+    func saveOcrText(for itemID: UUID, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let index = items.firstIndex(where: { $0.id == itemID }) {
+            items[index].ocrText = trimmed
+        }
+        guard nativeMode, nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .utility) {
+                UniSyncIOSBridge.shared.setOcrText(itemID, ocrText: trimmed)
+            }.value
+            guard let self else { return }
+            if (try? Self.decode(response) as NativeUpdatedResult) != nil {
+                self.refresh()
+            }
+        }
+    }
+
+    func setDeviceName(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        deviceName = trimmed
+        sharedDefaults.set(trimmed, forKey: Self.deviceNameKey)
+        guard nativeMode else {
+            hapticSuccessCount += 1
+            showToast("Device name updated", symbol: "checkmark.circle.fill", kind: .success)
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.setDeviceName(trimmed)
+            }.value
+            guard let self else { return }
+            do {
+                let updated: NativeDeviceNameResult = try Self.decode(response)
+                self.deviceName = updated.device_name
+                self.sharedDefaults.set(updated.device_name, forKey: Self.deviceNameKey)
+                self.hapticSuccessCount += 1
+                self.showToast("Device name updated", symbol: "checkmark.circle.fill", kind: .success)
+                self.refreshPresence()
+            } catch {
+                self.message = "Could not update device name: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func revokeDevice(_ peer: CirclePeer) {
+        guard nativeMode else {
+            circle.peers.removeAll { $0.deviceId == peer.deviceId }
+            hapticWarningCount += 1
+            showToast("Revoked \(peer.name)", symbol: "person.badge.minus", kind: .info)
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        let targetID = peer.deviceId
+        let targetName = peer.name
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.revokeDevice(targetID, reason: "Revoked from iOS")
+            }.value
+            guard let self else { return }
+            do {
+                let _: NativeRevokeResult = try Self.decode(response)
+                self.hapticWarningCount += 1
+                self.showToast("Revoked \(targetName)", symbol: "checkmark.shield.fill", kind: .success)
+                self.refresh()
+            } catch {
+                self.message = "Could not revoke \(targetName): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func configureRelay(url: String, token: String?) {
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanURL.isEmpty {
+            guard let parsed = URL(string: cleanURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  parsed.host != nil else {
+                message = "Enter a valid http:// or https:// relay URL."
+                return
+            }
+        }
+
+        let effectiveToken: String?
+        if cleanURL.isEmpty {
+            try? Self.relayTokenVault.delete()
+            hasRelayToken = false
+            effectiveToken = nil
+        } else if !cleanToken.isEmpty {
+            do {
+                var raw = Data(cleanToken.utf8)
+                defer { SharedKeychainVault.zeroize(&raw) }
+                try Self.relayTokenVault.save(raw)
+                hasRelayToken = true
+            } catch {
+                // Keep in-memory token for this session even if Keychain is unavailable in an unsigned build.
+            }
+            effectiveToken = cleanToken
+        } else if var stored = try? Self.relayTokenVault.load(), !stored.isEmpty {
+            defer { SharedKeychainVault.zeroize(&stored) }
+            effectiveToken = String(data: stored, encoding: .utf8)
+            hasRelayToken = true
+        } else {
+            effectiveToken = nil
+            hasRelayToken = false
+        }
+
+        relayURL = cleanURL
+        sharedDefaults.set(cleanURL, forKey: Self.relayURLKey)
+
+        guard nativeMode else {
+            relayConfigured = !cleanURL.isEmpty
+            circle.viaRelay = relayConfigured
+            hapticSuccessCount += 1
+            showToast(cleanURL.isEmpty ? "Offline relay cleared" : "Offline relay saved", symbol: "checkmark.circle.fill", kind: .success)
+            return
+        }
+        guard nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.configureRelay(
+                    url: cleanURL.isEmpty ? nil : cleanURL,
+                    token: effectiveToken
+                )
+            }.value
+            guard let self else { return }
+            do {
+                let _: NativeUpdatedResult = try Self.decode(response)
+                self.relayConfigured = !cleanURL.isEmpty
+                self.hapticSuccessCount += 1
+                self.showToast(
+                    cleanURL.isEmpty ? "Offline relay cleared" : "Offline relay saved",
+                    symbol: "checkmark.circle.fill",
+                    kind: .success
+                )
+                self.refreshPresence()
+            } catch {
+                self.message = "Could not configure relay: \(error.localizedDescription)"
+            }
+        }
     }
 
     func delete(_ item: PasteItem) {
-        guard !nativeMode, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard !nativeMode || nativeReady else {
+            message = "The native engine is not ready."
+            return
+        }
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items.remove(at: index)
         selected.removeAll { $0 == item.id }
-        pendingDeletes.append(PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60)))
+        let toast = PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60))
+        pendingDeletes.append(toast)
+        visibleDeleteToast = toast
+        hapticWarningCount += 1
+
+        deleteToastDismissTask?.cancel()
+        deleteToastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, self.visibleDeleteToast?.id == toast.id else { return }
+            self.visibleDeleteToast = nil
+            self.deleteToastDismissTask = nil
+        }
+
         deleteTasks[item.id] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(60))
             guard !Task.isCancelled, let self else { return }
             self.pendingDeletes.removeAll { $0.item.id == item.id }
+            if self.visibleDeleteToast?.id == item.id {
+                self.visibleDeleteToast = nil
+            }
             self.deleteTasks[item.id] = nil
+        }
+
+        if nativeMode {
+            let itemID = item.id
+            Task { [weak self] in
+                let response = await Task.detached(priority: .userInitiated) {
+                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: false)
+                }.value
+                guard let self else { return }
+                do {
+                    let _: NativeDeleteResult = try Self.decode(response)
+                    self.refresh()
+                } catch {
+                    self.deleteTasks[itemID]?.cancel()
+                    self.deleteTasks[itemID] = nil
+                    self.pendingDeletes.removeAll { $0.item.id == itemID }
+                    if self.visibleDeleteToast?.id == toast.id {
+                        self.dismissDeleteToast()
+                    }
+                    if !self.items.contains(where: { $0.id == itemID }) {
+                        self.items.insert(item, at: min(index, self.items.count))
+                    }
+                    self.message = "Could not delete item: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -1323,10 +1821,37 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         guard deletion.expiresAt > Date(), let index = pendingDeletes.firstIndex(where: { $0.item.id == deletion.item.id }) else { return }
         deleteTasks[deletion.item.id]?.cancel(); deleteTasks[deletion.item.id] = nil
         pendingDeletes.remove(at: index)
-        items.insert(deletion.item, at: min(deletion.index, items.count))
+        if visibleDeleteToast?.id == deletion.id {
+            dismissDeleteToast()
+        }
+        if !items.contains(where: { $0.id == deletion.item.id }) {
+            items.insert(deletion.item, at: min(deletion.index, items.count))
+        }
+        guard nativeMode else {
+            hapticSuccessCount += 1
+            showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
+            return
+        }
+        let itemID = deletion.item.id
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.restoreItem(itemID)
+            }.value
+            guard let self else { return }
+            do {
+                let _: NativeRestoreResult = try Self.decode(response)
+                self.hapticSuccessCount += 1
+                self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
+                self.refresh()
+            } catch {
+                self.message = "Could not restore item: \(error.localizedDescription)"
+                self.refresh()
+            }
+        }
     }
 
     func toggleSelection(_ id: UUID) {
+        hapticSelectionCount += 1
         if selected.contains(id) { selected.removeAll { $0 == id } } else { selected.append(id) }
     }
 
@@ -1355,7 +1880,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
         }.value
         transferStages[transfer.id] = staging
         if transfers.contains(where: { $0.id == transfer.id }) { applyTransfers(transfers) }
-        message = "File transfer started."
+        hapticSuccessCount += 1
+        showToast("File transfer started", symbol: "paperplane.fill", kind: .success)
         refresh()
     }
 
@@ -1415,9 +1941,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
             do {
                 let info: NativeUpdateCheck = try Self.decode(response)
                 self.updateInfo = info
-                self.message = info.update_available
-                    ? "Update available: v\(info.latest_version)"
-                    : "UniSync is up to date (v\(info.current_version))."
+                if info.update_available {
+                    self.showToast("Update available: v\(info.latest_version)", symbol: "arrow.down.circle.fill", kind: .info)
+                } else {
+                    self.showToast("Up to date (v\(info.current_version))", symbol: "checkmark.circle.fill", kind: .success)
+                }
             } catch {
                 self.message = "Update check: \(error.localizedDescription)"
             }
@@ -1433,7 +1961,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable {
     }
 }
 
-private struct NativeError: LocalizedError { let message: String; var errorDescription: String? { message } }
+private struct NativeError: LocalizedError, Sendable { let message: String; var errorDescription: String? { message } }
 
 private enum ClipboardPayload: Sendable {
     case text(NativeTextInput)
@@ -1529,7 +2057,14 @@ private enum ClipboardFiles {
             return .file(staged, formats: formats)
         }
         if let advertised = types.first(where: { $0.conforms(to: .image) }) {
-            let bytes = try await data(provider, as: advertised.identifier)
+            let bytes: Data
+            if let loaded = try? await data(provider, as: advertised.identifier), !loaded.isEmpty {
+                bytes = loaded
+            } else if let image = try? await loadUIImage(provider), let png = image.pngData(), !png.isEmpty {
+                bytes = png
+            } else {
+                throw NativeError(message: "Cannot load representation of type \(advertised.identifier)")
+            }
             guard !bytes.isEmpty,
                   let mime = (imageType(bytes) ?? advertised).preferredMIMEType else {
                 throw NativeError(message: "The clipboard image format could not be identified.")
@@ -1546,6 +2081,8 @@ private enum ClipboardFiles {
             return .text(NativeTextInput(text: url.absoluteString, html: nil, rtf: nil, formats: formats))
         }
         let hasText = provider.canLoadObject(ofClass: NSString.self)
+            || provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
         if let fileType = types.first(where: {
             $0.conforms(to: .directory)
                 || ($0.conforms(to: .data) && !$0.conforms(to: .text) && (!hasText || provider.suggestedName != nil))
@@ -1555,18 +2092,29 @@ private enum ClipboardFiles {
             return .file(try await loadFile(provider, as: fileType, into: directory), formats: formats)
         }
         let htmlData = provider.hasItemConformingToTypeIdentifier(UTType.html.identifier)
-            ? try await data(provider, as: UTType.html.identifier) : nil
+            ? try? await data(provider, as: UTType.html.identifier) : nil
         let rtf = provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier)
-            ? try await data(provider, as: UTType.rtf.identifier) : nil
+            ? try? await data(provider, as: UTType.rtf.identifier) : nil
         let html = htmlData.flatMap { String(data: $0, encoding: .utf8) }
-        let text: String
-        if hasText {
-            text = try await loadString(provider)
-        } else if let rtf {
-            text = plainTextFromRTF(rtf) ?? ""
-        } else {
-            text = html?.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression) ?? ""
+        var resolvedText: String?
+        if provider.canLoadObject(ofClass: NSString.self) {
+            resolvedText = try? await loadString(provider)
         }
+        if resolvedText == nil, provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) {
+            resolvedText = (try? await data(provider, as: UTType.utf8PlainText.identifier))
+                .flatMap { String(data: $0, encoding: .utf8) }
+        }
+        if resolvedText == nil, provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            resolvedText = (try? await data(provider, as: UTType.plainText.identifier))
+                .flatMap { String(data: $0, encoding: .utf8) }
+        }
+        if resolvedText == nil, let rtf {
+            resolvedText = plainTextFromRTF(rtf)
+        }
+        if resolvedText == nil, let html {
+            resolvedText = html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        }
+        let text = resolvedText ?? ""
         guard !text.isEmpty || html != nil || rtf != nil else { return nil }
         return .text(NativeTextInput(text: text, html: html, rtf: rtf, formats: formats))
     }
@@ -1638,6 +2186,15 @@ private enum ClipboardFiles {
             provider.loadObject(ofClass: NSString.self) { object, error in
                 if let text = object as? String { continuation.resume(returning: text) }
                 else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard text is unavailable.")) }
+            }
+        }
+    }
+
+    private static func loadUIImage(_ provider: NSItemProvider) async throws -> UIImage {
+        try await withCheckedThrowingContinuation { continuation in
+            provider.loadObject(ofClass: UIImage.self) { object, error in
+                if let image = object as? UIImage { continuation.resume(returning: image) }
+                else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard image is unavailable.")) }
             }
         }
     }

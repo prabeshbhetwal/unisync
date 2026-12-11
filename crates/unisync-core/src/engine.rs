@@ -8,7 +8,7 @@ use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArch
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
 use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
 use crate::clock::{now_unix_ms, HlcClock};
-use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault};
+use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault, SecretVault};
 #[cfg(feature = "iroh-transport")]
 use crate::iroh_transport::{write_iroh_message, IrohTransport};
 use crate::network::{
@@ -25,11 +25,13 @@ use crate::policy::{
 use crate::relay_client::RelayClient;
 use crate::storage::{InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
-    collect_transfer_entries, compute_speed_and_eta, receive_file_part, ack_file, stream_open_file,
-    FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream, TransferDirection,
-    TransferSnapshot, TransferStatus,
+    ack_file, collect_transfer_entries, compute_speed_and_eta, disambiguate_root_name, nack_file,
+    receive_file_part, stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream,
+    PeerSendStream, ReceivePartParams, StreamOpenParams, TransferDirection, TransferSnapshot,
+    TransferStatus,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -79,7 +81,19 @@ pub enum EngineError {
     State(String),
 }
 
-#[derive(Debug, Clone)]
+/// Inline text/HTML/RTF payload threshold (64 KiB) above which representations spill into
+/// `BlobStore` as verified `BlobRef`s so `save_state` (`MAX_BASE_BYTES = 128 KiB`) never aborts.
+const MAX_INLINE_REPLICATION_BYTES: usize = 64 * 1024;
+/// Short UTF-8 preview retained inline for spilled plain text so FTS5 and UI cards still work.
+const MAX_SPILLED_TEXT_PREVIEW_BYTES: usize = 8 * 1024;
+/// Maximum inline thumbnail size attached to an image `BlobRef` (64 KiB).
+const MAX_INLINE_THUMBNAIL_BYTES: usize = 64 * 1024;
+/// Maximum inline CBOR size for `BlobRef::file_manifest` before spilling to a manifest blob.
+const MAX_INLINE_MANIFEST_CBOR_BYTES: usize = 96 * 1024;
+/// MIME type identifying a CBOR-encoded `Vec<FileEntry>` blob for large folder selections.
+pub const SPILLED_MANIFEST_MIME: &str = "application/x-unisync-manifest+cbor";
+
+#[derive(Clone)]
 pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub device_name: String,
@@ -99,6 +113,35 @@ pub struct EngineConfig {
     pub download_dir: PathBuf,
     pub auto_accept_file_transfers: bool,
     pub url_previews_enabled: bool,
+    /// Optional platform secret vault override (e.g. macOS Keychain, Linux libsecret, Android Keystore).
+    /// When `None`, defaults to `PlatformSecretVault` in `data_dir/identity.vault`.
+    pub secret_vault: Option<Arc<dyn SecretVault>>,
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("data_dir", &self.data_dir)
+            .field("device_name", &self.device_name)
+            .field("platform", &self.platform)
+            .field("os_version", &self.os_version)
+            .field("app_version", &self.app_version)
+            .field("bind_addr", &self.bind_addr)
+            .field("enable_mdns", &self.enable_mdns)
+            .field("enable_iroh", &self.enable_iroh)
+            .field("relay_url", &self.relay_url)
+            .field("relay_token", &self.relay_token.as_ref().map(|_| "<redacted>"))
+            .field("privacy", &self.privacy)
+            .field("media_ttl_ms", &self.media_ttl_ms)
+            .field("max_storage_bytes", &self.max_storage_bytes)
+            .field("local_ref_threshold_bytes", &self.local_ref_threshold_bytes)
+            .field("wan_max_file_bytes", &self.wan_max_file_bytes)
+            .field("download_dir", &self.download_dir)
+            .field("auto_accept_file_transfers", &self.auto_accept_file_transfers)
+            .field("url_previews_enabled", &self.url_previews_enabled)
+            .field("secret_vault", &self.secret_vault.as_ref().map(|_| "<custom>"))
+            .finish()
+    }
 }
 
 impl EngineConfig {
@@ -122,7 +165,8 @@ impl EngineConfig {
             wan_max_file_bytes: DEFAULT_WAN_MAX_FILE_BYTES,
             download_dir,
             auto_accept_file_transfers: true,
-            url_previews_enabled: true,
+            url_previews_enabled: false,
+            secret_vault: None,
         }
     }
 }
@@ -239,6 +283,8 @@ struct ActivePeerLink {
     initiator: DeviceId,
     device_id: DeviceId,
     tier: TransportTier,
+    remote_boot_id: Option<Uuid>,
+    established_at: Instant,
     quic: Option<quinn::Connection>,
     #[cfg(feature = "iroh-transport")]
     iroh: Option<iroh::endpoint::Connection>,
@@ -248,6 +294,7 @@ const REMOTE_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration
 const APPLE_UNIVERSAL_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 const LOCAL_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_TRACKED_STAGED_PATHS: usize = 2048;
+const MAX_MATERIALIZED_HISTORY: usize = 16;
 
 struct MaterializedClipboardRecord {
     origin_device_id: DeviceId,
@@ -262,7 +309,7 @@ struct MaterializedClipboardRecord {
 struct MaterializedClipboardGuard {
     staging_roots: Vec<PathBuf>,
     staged_paths: HashSet<PathBuf>,
-    last_materialized: Option<MaterializedClipboardRecord>,
+    recent_materialized: VecDeque<MaterializedClipboardRecord>,
 }
 
 impl MaterializedClipboardGuard {
@@ -291,6 +338,8 @@ impl MaterializedClipboardGuard {
     }
 
     fn note_materialized(&mut self, record: &PasteRecord, plain_text_only: bool) {
+        self.recent_materialized
+            .retain(|entry| entry.materialized_at.elapsed() <= APPLE_UNIVERSAL_ECHO_WINDOW);
         let plain_text_hash = if plain_text_only || !record.primary_type.is_media_or_file() {
             record
                 .plain_text_preview()
@@ -304,7 +353,10 @@ impl MaterializedClipboardGuard {
         } else {
             None
         };
-        self.last_materialized = Some(MaterializedClipboardRecord {
+        if self.recent_materialized.len() >= MAX_MATERIALIZED_HISTORY {
+            self.recent_materialized.pop_front();
+        }
+        self.recent_materialized.push_back(MaterializedClipboardRecord {
             origin_device_id: record.origin_device_id,
             primary_type: record.primary_type,
             content_hash: record.content_hash,
@@ -320,47 +372,80 @@ impl MaterializedClipboardGuard {
         rec: &PasteRecord,
         decision: &CaptureDecision,
     ) -> bool {
-        let Some(last) = self.last_materialized.as_ref() else {
-            return false;
-        };
-        let window = if last.origin_device_id != local_device {
-            if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
-                APPLE_UNIVERSAL_ECHO_WINDOW
+        let rec_file_sig = (rec.primary_type == PasteType::File)
+            .then(|| crate::storage::file_manifest_signature(rec));
+        let rec_plain_hash = (!rec.primary_type.is_media_or_file())
+            .then(|| {
+                rec.plain_text_preview()
+                    .map(|p| *blake3::hash(p.as_bytes()).as_bytes())
+            })
+            .flatten();
+
+        for last in self.recent_materialized.iter().rev() {
+            let window = if last.origin_device_id != local_device {
+                if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
+                    APPLE_UNIVERSAL_ECHO_WINDOW
+                } else {
+                    REMOTE_MATERIALIZED_ECHO_WINDOW
+                }
             } else {
-                REMOTE_MATERIALIZED_ECHO_WINDOW
+                LOCAL_MATERIALIZED_ECHO_WINDOW
+            };
+            if last.materialized_at.elapsed() > window {
+                continue;
             }
-        } else {
-            LOCAL_MATERIALIZED_ECHO_WINDOW
-        };
-        if last.materialized_at.elapsed() > window {
-            return false;
-        }
-        if rec.primary_type == PasteType::File {
-            return last.primary_type == PasteType::File
-                && last.content_hash == rec.content_hash
-                && last.file_signature == crate::storage::file_manifest_signature(rec);
-        }
-        if rec.primary_type == PasteType::Image {
-            return last.primary_type == PasteType::Image && last.content_hash == rec.content_hash;
-        }
-        if last.primary_type == rec.primary_type && last.content_hash == rec.content_hash {
-            return true;
-        }
-        if let Some(expected_plain) = last.plain_text_hash {
-            if let Some(plain) = rec.plain_text_preview() {
-                return *blake3::hash(plain.as_bytes()).as_bytes() == expected_plain;
+            if rec.primary_type == PasteType::File {
+                if last.primary_type == PasteType::File
+                    && last.content_hash == rec.content_hash
+                    && last.file_signature == rec_file_sig.as_ref().and_then(|s| s.clone())
+                {
+                    return true;
+                }
+                continue;
+            }
+            if rec.primary_type == PasteType::Image {
+                if last.primary_type == PasteType::Image && last.content_hash == rec.content_hash {
+                    return true;
+                }
+                continue;
+            }
+            if last.primary_type == rec.primary_type && last.content_hash == rec.content_hash {
+                return true;
+            }
+            if let (Some(expected_plain), Some(actual_plain)) =
+                (last.plain_text_hash, rec_plain_hash)
+            {
+                if actual_plain == expected_plain {
+                    return true;
+                }
             }
         }
         false
     }
 
     fn clear_materialized(&mut self) {
-        self.last_materialized = None;
+        self.recent_materialized.clear();
     }
 }
 
+pub(super) struct IncomingFileStream {
+    pub(super) peer_id: DeviceId,
+    pub(super) transfer_id: Uuid,
+    pub(super) file_index: u32,
+    pub(super) start_offset: u64,
+    pub(super) expected_remaining_bytes: u64,
+    pub(super) wait_for_resume_ready: bool,
+    pub(super) send: PeerSendStream,
+    pub(super) recv: PeerRecvStream,
+}
+
+type LinkGeneration = (bool, usize);
+
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
+    boot_id: Uuid,
+    #[cfg(feature = "iroh-transport")]
+    runtime: tokio::runtime::Handle,
     config: RwLock<EngineConfig>,
     identity: DeviceIdentity,
     clock: HlcClock,
@@ -380,6 +465,7 @@ pub struct UniSyncEngine {
     peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
     connectivity: Connectivity,
     replica_pages: Mutex<HashMap<DeviceId, String>>,
+    replica_hello_cache: Mutex<HashMap<DeviceId, (LinkGeneration, bool)>>,
     replica_wake: Notify,
     legacy_replica_peers: Mutex<HashSet<DeviceId>>,
     clipboard_downloads: clipboard_download::ClipboardDownloads,
@@ -394,8 +480,13 @@ impl UniSyncEngine {
     /// & encrypted blob store, binds QUIC mTLS + optional mDNS/iroh, and launches background tasks.
     pub async fn start(config: EngineConfig) -> Result<Arc<Self>, EngineError> {
         std::fs::create_dir_all(&config.data_dir)?;
-        let vault = PlatformSecretVault::new(config.data_dir.join("identity.vault"));
-        let identity = vault.load_or_create_identity()?;
+        let identity = match &config.secret_vault {
+            Some(vault) => DeviceIdentity::load_or_create_with_vault(vault.as_ref())?,
+            None => {
+                let vault = PlatformSecretVault::new(config.data_dir.join("identity.vault"));
+                vault.load_or_create_identity()?
+            }
+        };
         let device_id = identity.device_id();
 
         let storage = Arc::new(Storage::open(
@@ -466,7 +557,7 @@ impl UniSyncEngine {
             .as_ref()
             .map(|u| RelayClient::new(u.clone(), config.relay_token.clone()));
 
-        let (events, _) = broadcast::channel(512);
+        let (events, _) = broadcast::channel(2048);
         let (shutdown_tx, _) = broadcast::channel(8);
 
         let journal = crate::storage::transfers::TransferJournal::new(
@@ -482,8 +573,12 @@ impl UniSyncEngine {
 
         let mut materialized_guard = MaterializedClipboardGuard::default();
         materialized_guard.register_staging_root(&config.data_dir.join("staging"));
+        materialized_guard.register_staging_root(&config.data_dir.join("clipboard-downloads"));
 
         let engine = Arc::new(Self {
+            boot_id: Uuid::new_v4(),
+            #[cfg(feature = "iroh-transport")]
+            runtime: tokio::runtime::Handle::current(),
             config: RwLock::new(config.clone()),
             identity,
             clock,
@@ -503,6 +598,7 @@ impl UniSyncEngine {
             peer_links: AsyncRwLock::new(HashMap::new()),
             connectivity: Connectivity::default(),
             replica_pages: Mutex::new(HashMap::new()),
+            replica_hello_cache: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
             legacy_replica_peers: Mutex::new(HashSet::new()),
             clipboard_downloads: clipboard_download::ClipboardDownloads::default(),
@@ -552,7 +648,8 @@ impl UniSyncEngine {
                             let _ = eng.process_due_tasks().await;
                         }
                         _ = gc_tick.tick() => {
-                            let _ = eng.run_gc();
+                            let gc_eng = eng.clone();
+                            let _ = tokio::task::spawn_blocking(move || gc_eng.run_gc()).await;
                         }
                     }
                 }
@@ -663,8 +760,16 @@ impl UniSyncEngine {
             .collect()
     }
 
+    pub fn privacy_config(&self) -> PrivacyPolicyConfig {
+        self.config.read().expect("cfg lock").privacy.clone()
+    }
+
     pub fn update_privacy_config(&self, privacy: PrivacyPolicyConfig) {
         self.config.write().expect("cfg lock").privacy = privacy;
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<(), EngineError> {
+        Ok(self.storage.checkpoint_wal()?)
     }
 
     pub fn update_device_name(&self, device_name: String) {
@@ -673,21 +778,55 @@ impl UniSyncEngine {
             return;
         }
         self.config.write().expect("cfg lock").device_name = trimmed;
-        // If this device is still alone in its initial epoch-0 circle, refresh the stored solo profile name
-        let is_solo_epoch0 = self
-            .circle
-            .read()
-            .expect("circle lock")
-            .as_ref()
-            .map(|c| c.current_epoch() == 0 && c.active_members().len() == 1)
-            .unwrap_or(false);
-        if is_solo_epoch0 {
-            let prof = self.local_profile();
-            if let Ok(fresh) = CircleManager::create(&self.identity, prof) {
-                let _ = self.storage.save_circle_snapshot(fresh.snapshot());
-                *self.circle.write().expect("circle lock") = Some(fresh);
+        let prof = self.local_profile();
+        let update_event = {
+            let mut guard = self.circle.write().expect("circle lock");
+            match guard.as_mut() {
+                Some(c) if c.current_epoch() == 0 && c.active_members().len() == 1 => {
+                    if let Ok(fresh) = CircleManager::create(&self.identity, prof) {
+                        let _ = self.storage.save_circle_snapshot(fresh.snapshot());
+                        *c = fresh;
+                    }
+                    None
+                }
+                Some(c) => {
+                    let mut next = c.clone();
+                    if let Ok(ep) = next.update_profile(&self.identity, prof) {
+                        if self.storage.save_circle_snapshot(next.snapshot()).is_ok() {
+                            let info = (ep, next.circle_id(), next.current_epoch(), next.active_members().len());
+                            *c = next;
+                            Some(info)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        if let Some((epoch, circle_id, epoch_num, member_count)) = update_event {
+            let _ = self.events.send(EngineEvent::CircleUpdated {
+                circle_id,
+                epoch: epoch_num,
+                member_count,
+            });
+            if let Ok(links_guard) = self.peer_links.try_read() {
+                let links: Vec<ActivePeerLink> = links_guard.values().cloned().collect();
+                if !links.is_empty() {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let msg = WireMessage::CircleUpdate(epoch);
+                        rt.spawn(async move {
+                            for link in links {
+                                let _ = send_via_link_static(&link, &msg).await;
+                            }
+                        });
+                    }
+                }
             }
         }
+        self.refresh_connectivity();
     }
 
     pub fn configure_relay(&self, url: Option<String>, token: Option<String>) {
@@ -732,20 +871,59 @@ impl UniSyncEngine {
     }
 
     /// Shuts down mDNS, QUIC, and background workers gracefully.
+    #[cfg(feature = "iroh-transport")]
+    fn close_iroh_transport(&self, transport: Arc<IrohTransport>) {
+        // Always spawn the actual `Endpoint::close()` on the engine runtime so it is never
+        // cancelled mid-flight if a caller's bounded wait expires or on a `CurrentThread` runtime.
+        let close_task = self.runtime.spawn(async move {
+            transport.endpoint().close().await;
+        });
+        if self.runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            // `Handle::block_on` does not drive a `CurrentThread` runtime's I/O or timer driver;
+            // the spawned task will close the endpoint as soon as the owning runtime polls.
+            drop(close_task);
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Err(_) => {
+                // Non-Tokio caller (e.g. Tauri UI thread or FFI) targeting a MultiThread engine
+                // runtime: wait cleanly so `Endpoint::close()` completes before process exit.
+                self.runtime.block_on(async move {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), close_task)
+                        .await;
+                });
+            }
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| {
+                    self.runtime.block_on(async move {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(3), close_task)
+                                .await;
+                    });
+                });
+            }
+            Ok(_) => {
+                // Do not block a foreign `CurrentThread` runtime; `close_task` is already spawned.
+                drop(close_task);
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
         self.transfers.stop();
         self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
         #[cfg(feature = "iroh-transport")]
         if let Some(transport) = self.iroh.write().expect("iroh lock").take() {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move { transport.endpoint().close().await; });
-            }
+            self.close_iroh_transport(transport);
         }
         if let Some(mdns) = self.mdns.lock().expect("mdns lock").take() {
             mdns.shutdown();
         }
         self.quic.endpoint().close(0u32.into(), b"shutdown");
+        let _ = self.storage.checkpoint_wal();
     }
 
     // -------------------------------------------------------------------------
@@ -856,6 +1034,9 @@ impl UniSyncEngine {
             .map(str::to_string);
         if let Ok(sock) = trimmed.parse::<SocketAddr>() {
             seeds.push(sock);
+        } else if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+            // Bare IPv4 / IPv6 address without explicit port defaults to DEFAULT_QUIC_PORT.
+            seeds.push(SocketAddr::new(ip, DEFAULT_QUIC_PORT));
         } else if let Some((host, port)) = split_host_port(trimmed) {
             if let Ok(Ok(addrs)) = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
@@ -920,7 +1101,8 @@ impl UniSyncEngine {
         uri: &str,
     ) -> Result<DeviceProfile, EngineError> {
         let payload = QrPairingPayload::from_uri(uri)?;
-        if now_unix_ms() > payload.expires_at_ms {
+        // Allow up to 60 s of local wall-clock skew; the acceptor enforces authoritative expiry.
+        if now_unix_ms() > payload.expires_at_ms.saturating_add(60_000) {
             return Err(PairingError::CredentialConsumed.into());
         }
         let seeds: Vec<SocketAddr> = payload
@@ -1151,6 +1333,14 @@ impl UniSyncEngine {
     // Local Clipboard Capture & Outbound Broadcast
     // -------------------------------------------------------------------------
 
+    fn evaluate_capture(&self, probe: &ClipboardProbe, manual: bool) -> CaptureDecision {
+        let mut privacy = self.config.read().expect("cfg lock").privacy.clone();
+        if manual {
+            privacy.capture_enabled = true;
+        }
+        evaluate_capture_policy(probe, &privacy)
+    }
+
     /// Captures a local multi-representation text/URL/HTML/RTF/Color clipboard event,
     /// enforces privacy & loop policies, persists to SQLCipher + FTS5, and syncs live.
     pub async fn capture_local_text(
@@ -1160,70 +1350,220 @@ impl UniSyncEngine {
         rtf: Option<Vec<u8>>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        let decision = {
-            let cfg = self.config.read().expect("cfg lock");
-            evaluate_capture_policy(probe, &cfg.privacy)
-        };
+        self.capture_text_inner(plain_text, html, rtf, probe, false)
+            .await
+    }
+
+    /// Explicitly captures a user-initiated text/HTML/RTF paste even when automatic clipboard
+    /// capture is paused (`privacy.capture_enabled == false`), while still enforcing self-origin,
+    /// concealed/password-manager, and excluded-app policies.
+    pub async fn capture_manual_text(
+        self: &Arc<Self>,
+        plain_text: String,
+        html: Option<String>,
+        rtf: Option<Vec<u8>>,
+        probe: &ClipboardProbe,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_text_inner(plain_text, html, rtf, probe, true)
+            .await
+    }
+
+    async fn capture_text_inner(
+        self: &Arc<Self>,
+        plain_text: String,
+        html: Option<String>,
+        rtf: Option<Vec<u8>>,
+        probe: &ClipboardProbe,
+        manual: bool,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) {
             return Ok(None);
         }
 
-        let inline_bytes = plain_text.len()
+        let total_raw_bytes = plain_text
+            .len()
             .saturating_add(html.as_ref().map_or(0, String::len))
             .saturating_add(rtf.as_ref().map_or(0, Vec::len));
-        if inline_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES {
-            return Err(EngineError::State("clipboard text payload exceeds limit".into()));
+        if total_raw_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES {
+            return Err(EngineError::State(
+                "clipboard text payload exceeds limit".into(),
+            ));
         }
+
         let (mut primary_type, is_code, code_lang, color_info) = classify_text(&plain_text);
-        let mut reps = Vec::new();
-        let mut total_size = 0u64;
-
-        if let Some(html_str) = html {
-            let bytes = html_str.into_bytes();
-            total_size += bytes.len() as u64;
-            if primary_type == PasteType::Text && !is_code {
-                primary_type = PasteType::Html;
-            }
-            reps.push(PasteRepresentation {
-                rep_type: PasteType::Html,
-                mime_type: "text/html".into(),
-                size_bytes: bytes.len() as u64,
-                inline_data: Some(bytes),
-                blob_ref: None,
-            });
-        }
-        if let Some(rtf_bytes) = rtf {
-            total_size += rtf_bytes.len() as u64;
-            if primary_type == PasteType::Text && !is_code {
-                primary_type = PasteType::Rtf;
-            }
-            reps.push(PasteRepresentation {
-                rep_type: PasteType::Rtf,
-                mime_type: "text/rtf".into(),
-                size_bytes: rtf_bytes.len() as u64,
-                inline_data: Some(rtf_bytes),
-                blob_ref: None,
-            });
-        }
-
         let text_bytes = plain_text.into_bytes();
-        let content_hash = crate::storage::text_content_hash(
-            &text_bytes,
-            reps.iter().filter_map(|rep| rep.inline_data.as_deref().map(|bytes| (rep.rep_type, bytes))),
-        );
-        total_size += text_bytes.len() as u64;
+        let html_bytes = html.map(String::into_bytes);
+        let rtf_bytes = rtf;
+
+        let mut rich_for_hash: Vec<(PasteType, &[u8])> = Vec::new();
+        if let Some(ref b) = html_bytes {
+            rich_for_hash.push((PasteType::Html, b.as_slice()));
+        }
+        if let Some(ref b) = rtf_bytes {
+            rich_for_hash.push((PasteType::Rtf, b.as_slice()));
+        }
+        let content_hash = crate::storage::text_content_hash(&text_bytes, rich_for_hash);
+
+        if html_bytes.is_some() && primary_type == PasteType::Text && !is_code {
+            primary_type = PasteType::Html;
+        }
+        if rtf_bytes.is_some() && primary_type == PasteType::Text && !is_code {
+            primary_type = PasteType::Rtf;
+        }
+
         let text_rep_type = match primary_type {
             PasteType::Url => PasteType::Url,
             PasteType::Color => PasteType::Color,
             _ => PasteType::Text,
         };
-        reps.push(PasteRepresentation {
-            rep_type: text_rep_type,
-            mime_type: "text/plain; charset=utf-8".into(),
-            size_bytes: text_bytes.len() as u64,
-            inline_data: Some(text_bytes),
-            blob_ref: None,
-        });
+
+        // Decide which representations must spill to `BlobStore` so the replicated `PasteRecord`
+        // stays comfortably below `MAX_BASE_BYTES` (128 KiB) even for multi-MiB text/HTML/RTF.
+        let mut spill_html = html_bytes
+            .as_ref()
+            .is_some_and(|b| b.len() > MAX_INLINE_REPLICATION_BYTES);
+        let mut spill_rtf = rtf_bytes
+            .as_ref()
+            .is_some_and(|b| b.len() > MAX_INLINE_REPLICATION_BYTES);
+        let mut spill_text = text_bytes.len() > MAX_INLINE_REPLICATION_BYTES;
+
+        let remaining_inline = |sh: bool, sr: bool, st: bool| -> usize {
+            let h = if sh {
+                0
+            } else {
+                html_bytes.as_ref().map_or(0, Vec::len)
+            };
+            let r = if sr {
+                0
+            } else {
+                rtf_bytes.as_ref().map_or(0, Vec::len)
+            };
+            let t = if st {
+                text_bytes.len().min(MAX_SPILLED_TEXT_PREVIEW_BYTES)
+            } else {
+                text_bytes.len()
+            };
+            h.saturating_add(r).saturating_add(t)
+        };
+        if remaining_inline(spill_html, spill_rtf, spill_text) > MAX_INLINE_REPLICATION_BYTES
+            && rtf_bytes.is_some()
+        {
+            spill_rtf = true;
+        }
+        if remaining_inline(spill_html, spill_rtf, spill_text) > MAX_INLINE_REPLICATION_BYTES
+            && html_bytes.is_some()
+        {
+            spill_html = true;
+        }
+        if remaining_inline(spill_html, spill_rtf, spill_text) > MAX_INLINE_REPLICATION_BYTES {
+            spill_text = true;
+        }
+
+        let blob_store = self.blob_store.clone();
+        let (reps, total_size) = tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
+            let mut reps = Vec::new();
+            let mut total_size = 0u64;
+
+            if let Some(bytes) = html_bytes {
+                let len = bytes.len() as u64;
+                total_size += len;
+                if spill_html {
+                    let hash = blob_store.put_bytes(&bytes)?;
+                    reps.push(PasteRepresentation {
+                        rep_type: PasteType::Html,
+                        mime_type: "text/html".into(),
+                        size_bytes: len,
+                        inline_data: None,
+                        blob_ref: Some(BlobRef {
+                            blob_hash: hash,
+                            total_size_bytes: len,
+                            file_name: None,
+                            image_width: None,
+                            image_height: None,
+                            thumbnail_bytes: None,
+                            file_manifest: Vec::new(),
+                        }),
+                    });
+                } else {
+                    reps.push(PasteRepresentation {
+                        rep_type: PasteType::Html,
+                        mime_type: "text/html".into(),
+                        size_bytes: len,
+                        inline_data: Some(bytes),
+                        blob_ref: None,
+                    });
+                }
+            }
+
+            if let Some(bytes) = rtf_bytes {
+                let len = bytes.len() as u64;
+                total_size += len;
+                if spill_rtf {
+                    let hash = blob_store.put_bytes(&bytes)?;
+                    reps.push(PasteRepresentation {
+                        rep_type: PasteType::Rtf,
+                        mime_type: "text/rtf".into(),
+                        size_bytes: len,
+                        inline_data: None,
+                        blob_ref: Some(BlobRef {
+                            blob_hash: hash,
+                            total_size_bytes: len,
+                            file_name: None,
+                            image_width: None,
+                            image_height: None,
+                            thumbnail_bytes: None,
+                            file_manifest: Vec::new(),
+                        }),
+                    });
+                } else {
+                    reps.push(PasteRepresentation {
+                        rep_type: PasteType::Rtf,
+                        mime_type: "text/rtf".into(),
+                        size_bytes: len,
+                        inline_data: Some(bytes),
+                        blob_ref: None,
+                    });
+                }
+            }
+
+            let text_len = text_bytes.len() as u64;
+            total_size += text_len;
+            if spill_text {
+                let hash = blob_store.put_bytes(&text_bytes)?;
+                let preview = match std::str::from_utf8(&text_bytes) {
+                    Ok(s) => utf8_prefix_bytes(s, MAX_SPILLED_TEXT_PREVIEW_BYTES),
+                    Err(_) => text_bytes[..text_bytes.len().min(MAX_SPILLED_TEXT_PREVIEW_BYTES)].to_vec(),
+                };
+                reps.push(PasteRepresentation {
+                    rep_type: text_rep_type,
+                    mime_type: "text/plain; charset=utf-8".into(),
+                    size_bytes: text_len,
+                    inline_data: Some(preview),
+                    blob_ref: Some(BlobRef {
+                        blob_hash: hash,
+                        total_size_bytes: text_len,
+                        file_name: None,
+                        image_width: None,
+                        image_height: None,
+                        thumbnail_bytes: None,
+                        file_manifest: Vec::new(),
+                    }),
+                });
+            } else {
+                reps.push(PasteRepresentation {
+                    rep_type: text_rep_type,
+                    mime_type: "text/plain; charset=utf-8".into(),
+                    size_bytes: text_len,
+                    inline_data: Some(text_bytes),
+                    blob_ref: None,
+                });
+            }
+
+            Ok((reps, total_size))
+        })
+        .await
+        .map_err(|e| EngineError::State(e.to_string()))??;
 
         let hlc = self.clock.tick();
         let rec = PasteRecord {
@@ -1250,7 +1590,7 @@ impl UniSyncEngine {
         };
 
         let saved_opt = self.commit_and_broadcast_local(rec, &[], decision).await?;
-        // Opt-in async URL <title> preview fetch (matches CrossPaste while staying non-blocking)
+        // Opt-in async URL <title> preview fetch (disabled by default for privacy)
         if let Some(ref saved) = saved_opt {
             if saved.primary_type == PasteType::Url
                 && saved.url_title.is_none()
@@ -1270,6 +1610,27 @@ impl UniSyncEngine {
         Ok(saved_opt)
     }
 
+    /// Loads the full bytes of a `PasteRepresentation` (resolving spilled `BlobRef`s from local
+    /// `BlobStore` or connected circle peers before falling back to `inline_data`).
+    pub async fn load_representation_bytes(
+        self: &Arc<Self>,
+        item_id: Uuid,
+        rep: &PasteRepresentation,
+        preferred_peer: Option<DeviceId>,
+    ) -> Result<Vec<u8>, EngineError> {
+        if let Some(bref) = &rep.blob_ref {
+            return self
+                .pull_remote_blob(item_id, bref.blob_hash, bref.total_size_bytes, preferred_peer)
+                .await;
+        }
+        if let Some(inline) = &rep.inline_data {
+            return Ok(inline.clone());
+        }
+        Err(EngineError::State(
+            "representation contains neither blob_ref nor inline_data".into(),
+        ))
+    }
+
     /// Captures a local image, seals it in `BlobStore`, persists metadata, and syncs live.
     pub async fn capture_local_image(
         self: &Arc<Self>,
@@ -1280,16 +1641,63 @@ impl UniSyncEngine {
         thumbnail_bytes: Option<Vec<u8>>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        let decision = {
-            let cfg = self.config.read().expect("cfg lock");
-            evaluate_capture_policy(probe, &cfg.privacy)
-        };
+        self.capture_image_inner(
+            raw_bytes,
+            mime_type,
+            width,
+            height,
+            thumbnail_bytes,
+            probe,
+            false,
+        )
+        .await
+    }
+
+    /// Explicitly captures a user-initiated image paste even when automatic capture is paused,
+    /// while still enforcing privacy/exclusion policies.
+    pub async fn capture_manual_image(
+        self: &Arc<Self>,
+        raw_bytes: Vec<u8>,
+        mime_type: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        thumbnail_bytes: Option<Vec<u8>>,
+        probe: &ClipboardProbe,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_image_inner(
+            raw_bytes,
+            mime_type,
+            width,
+            height,
+            thumbnail_bytes,
+            probe,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn capture_image_inner(
+        self: &Arc<Self>,
+        raw_bytes: Vec<u8>,
+        mime_type: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        thumbnail_bytes: Option<Vec<u8>>,
+        probe: &ClipboardProbe,
+        manual: bool,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) {
             return Ok(None);
         }
 
-        let blob_hash = self.blob_store.put_bytes(&raw_bytes)?;
         let size = raw_bytes.len() as u64;
+        let blob_store = self.blob_store.clone();
+        let blob_hash = tokio::task::spawn_blocking(move || blob_store.put_bytes(&raw_bytes))
+            .await
+            .map_err(|e| EngineError::State(e.to_string()))??;
+        let thumbnail_bytes = thumbnail_bytes.filter(|b| b.len() <= MAX_INLINE_THUMBNAIL_BYTES);
         let hlc = self.clock.tick();
 
         let rec = PasteRecord {
@@ -1383,10 +1791,26 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        let decision = {
-            let cfg = self.config.read().expect("cfg lock");
-            evaluate_capture_policy(probe, &cfg.privacy)
-        };
+        self.capture_files_inner(paths, probe, false).await
+    }
+
+    /// Explicitly captures user-selected local files even when automatic capture is paused,
+    /// while still enforcing privacy/exclusion policies.
+    pub async fn capture_manual_files(
+        self: &Arc<Self>,
+        paths: Vec<PathBuf>,
+        probe: &ClipboardProbe,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_files_inner(paths, probe, true).await
+    }
+
+    async fn capture_files_inner(
+        self: &Arc<Self>,
+        paths: Vec<PathBuf>,
+        probe: &ClipboardProbe,
+        manual: bool,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) || paths.is_empty() {
             return Ok(None);
         }
@@ -1413,82 +1837,176 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
-        let mut manifest = Vec::new();
-        let mut local_refs = Vec::new();
-        let mut total_size = 0u64;
-        let mut primary_hash = [0u8; 32];
-        let mut single_name = None;
-
-        let mut flat_files: Vec<(String, PathBuf, bool)> = Vec::new();
-        for (idx, path) in unique_paths.iter().enumerate() {
-            let root_name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .filter(|s| !s.is_empty() && s != "." && s != "..")
-                .unwrap_or_else(|| format!("item-{idx}"));
-            if path.is_file() {
-                flat_files.push((root_name, path.clone(), false));
-            } else if path.is_dir() {
-                collect_clipboard_dir_entries(path, &root_name, &mut flat_files);
-            }
+        let blob_store = self.blob_store.clone();
+        struct IngestedBundle {
+            manifest: Vec<FileEntry>,
+            local_refs: Vec<(usize, PathBuf)>,
+            spilled_components: Vec<([u8; 32], PathBuf)>,
+            spilled_manifest: Option<([u8; 32], u64)>,
+            child_hashes: Vec<[u8; 32]>,
+            total_size: u64,
+            bundle_hash: [u8; 32],
+            file_name: Option<String>,
         }
 
-        let mut names = std::collections::HashSet::new();
-        for (idx, (rel_path, path, is_dir)) in flat_files.iter().enumerate() {
-            if validate_relative_path(rel_path).is_err() {
-                continue;
+        let ingested = tokio::task::spawn_blocking(move || -> Result<Option<IngestedBundle>, EngineError> {
+            let mut manifest = Vec::new();
+            let mut local_refs = Vec::new();
+            let mut spilled_components = Vec::new();
+            let mut total_size = 0u64;
+            let mut primary_hash = [0u8; 32];
+            let mut single_name = None;
+
+            let mut used_roots = HashSet::new();
+            let mut flat_files: Vec<(String, PathBuf, bool)> = Vec::new();
+            for (idx, path) in unique_paths.iter().enumerate() {
+                let raw_root = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty() && s != "." && s != "..")
+                    .unwrap_or_else(|| format!("item-{idx}"));
+                if validate_relative_path(&raw_root).is_err() {
+                    continue;
+                }
+                if path.is_file() {
+                    let root_name = disambiguate_root_name(&raw_root, false, &mut used_roots);
+                    flat_files.push((root_name, path.clone(), false));
+                } else if path.is_dir() {
+                    let root_name = disambiguate_root_name(&raw_root, true, &mut used_roots);
+                    collect_clipboard_dir_entries(path, &root_name, &mut flat_files);
+                }
             }
-            if !names.insert(rel_path) {
-                return Err(EngineError::State(format!(
-                    "duplicate clipboard path {rel_path}"
-                )));
-            }
-            if *is_dir {
-                if idx == 0 {
+
+            let mut names = std::collections::HashSet::new();
+            for (idx, (rel_path, path, is_dir)) in flat_files.iter().enumerate() {
+                if validate_relative_path(rel_path).is_err() {
+                    continue;
+                }
+                if !names.insert(rel_path) {
+                    return Err(EngineError::State(format!(
+                        "duplicate clipboard path {rel_path}"
+                    )));
+                }
+                if *is_dir {
+                    if idx == 0 {
+                        single_name = Some(rel_path.clone());
+                    }
+                    manifest.push(FileEntry {
+                        relative_path: rel_path.clone(),
+                        size_bytes: 0,
+                        blake3: [0u8; 32],
+                        is_dir: true,
+                        unix_mode: None,
+                    });
+                    continue;
+                }
+                let (hash, size, ref_path) = blob_store.ingest_local_file(path)?;
+                if single_name.is_none() || (idx == 0) {
+                    primary_hash = hash;
                     single_name = Some(rel_path.clone());
                 }
+                if let Some(rp) = ref_path {
+                    local_refs.push((manifest.len(), rp.clone()));
+                    spilled_components.push((hash, rp));
+                }
+                total_size = total_size.saturating_add(size);
                 manifest.push(FileEntry {
                     relative_path: rel_path.clone(),
-                    size_bytes: 0,
-                    blake3: [0u8; 32],
-                    is_dir: true,
+                    size_bytes: size,
+                    blake3: hash,
+                    is_dir: false,
                     unix_mode: None,
                 });
-                continue;
             }
-            let (hash, size, ref_path) = self.blob_store.ingest_local_file(path)?;
-            if single_name.is_none() || (idx == 0) {
-                primary_hash = hash;
-                single_name = Some(rel_path.clone());
+
+            if manifest.is_empty() {
+                return Ok(None);
             }
-            if let Some(rp) = ref_path {
-                local_refs.push((manifest.len(), rp));
+
+            let bundle_hash = if manifest.len() == 1 {
+                primary_hash
+            } else {
+                let mut h = blake3::Hasher::new();
+                for e in &manifest {
+                    h.update(e.relative_path.as_bytes());
+                    h.update(&e.blake3);
+                }
+                *h.finalize().as_bytes()
+            };
+
+            let file_name = if manifest.len() == 1 {
+                single_name
+            } else {
+                Some(format!("{} files", manifest.len()))
+            };
+
+            let mut manifest_cbor = Vec::new();
+            ciborium::into_writer(&manifest, &mut manifest_cbor)
+                .map_err(|e| EngineError::State(format!("manifest encode failed: {e}")))?;
+            let mut spilled_manifest = None;
+            let mut child_hashes = Vec::new();
+            if manifest_cbor.len() > MAX_INLINE_MANIFEST_CBOR_BYTES {
+                let manifest_hash = blob_store.put_bytes(&manifest_cbor)?;
+                child_hashes = manifest
+                    .iter()
+                    .filter(|e| !e.is_dir)
+                    .map(|e| e.blake3)
+                    .collect();
+                spilled_manifest = Some((manifest_hash, manifest_cbor.len() as u64));
+                manifest.clear();
+                local_refs.clear();
             }
-            total_size += size;
-            manifest.push(FileEntry {
-                relative_path: rel_path.clone(),
-                size_bytes: size,
-                blake3: hash,
-                is_dir: false,
-                unix_mode: None,
+
+            Ok(Some(IngestedBundle {
+                manifest,
+                local_refs,
+                spilled_components,
+                spilled_manifest,
+                child_hashes,
+                total_size,
+                bundle_hash,
+                file_name,
+            }))
+        })
+        .await
+        .map_err(|e| EngineError::State(e.to_string()))??;
+
+        let Some(bundle) = ingested else {
+            return Ok(None);
+        };
+
+        let mut reps = vec![PasteRepresentation {
+            rep_type: PasteType::File,
+            mime_type: "application/octet-stream".into(),
+            inline_data: None,
+            blob_ref: Some(BlobRef {
+                blob_hash: bundle.bundle_hash,
+                total_size_bytes: bundle.total_size,
+                file_name: bundle.file_name,
+                image_width: None,
+                image_height: None,
+                thumbnail_bytes: None,
+                file_manifest: bundle.manifest,
+            }),
+            size_bytes: bundle.total_size,
+        }];
+        if let Some((manifest_hash, manifest_size)) = bundle.spilled_manifest {
+            reps.push(PasteRepresentation {
+                rep_type: PasteType::File,
+                mime_type: SPILLED_MANIFEST_MIME.into(),
+                inline_data: None,
+                blob_ref: Some(BlobRef {
+                    blob_hash: manifest_hash,
+                    total_size_bytes: manifest_size,
+                    file_name: Some("manifest.cbor".into()),
+                    image_width: None,
+                    image_height: None,
+                    thumbnail_bytes: None,
+                    file_manifest: Vec::new(),
+                }),
+                size_bytes: manifest_size,
             });
         }
-
-        if manifest.is_empty() {
-            return Ok(None);
-        }
-
-        // For multi-file bundles, compute deterministic manifest hash
-        let bundle_hash = if manifest.len() == 1 {
-            primary_hash
-        } else {
-            let mut h = blake3::Hasher::new();
-            for e in &manifest {
-                h.update(e.relative_path.as_bytes());
-                h.update(&e.blake3);
-            }
-            *h.finalize().as_bytes()
-        };
 
         let hlc = self.clock.tick();
         let rec = PasteRecord {
@@ -1497,26 +2015,8 @@ impl UniSyncEngine {
             created_hlc: hlc,
             updated_hlc: hlc,
             primary_type: PasteType::File,
-            content_hash: bundle_hash,
-            representations: vec![PasteRepresentation {
-                rep_type: PasteType::File,
-                mime_type: "application/octet-stream".into(),
-                inline_data: None,
-                blob_ref: Some(BlobRef {
-                    blob_hash: bundle_hash,
-                    total_size_bytes: total_size,
-                    file_name: if manifest.len() == 1 {
-                        single_name
-                    } else {
-                        Some(format!("{} files", manifest.len()))
-                    },
-                    image_width: None,
-                    image_height: None,
-                    thumbnail_bytes: None,
-                    file_manifest: manifest,
-                }),
-                size_bytes: total_size,
-            }],
+            content_hash: bundle.bundle_hash,
+            representations: reps,
             source_app_id: probe.source_app_id.clone(),
             source_app_name: probe.source_app_name.clone(),
             is_code_snippet: false,
@@ -1527,14 +2027,23 @@ impl UniSyncEngine {
             tags: Vec::new(),
             ocr_text: None,
             url_title: None,
-            total_size_bytes: total_size,
+            total_size_bytes: bundle.total_size,
             expires_at_ms: None,
             relay_seen: vec![self.device_id()],
         };
 
         unisync_protocol::encode_frame(&WireMessage::PushPaste(rec.clone()))
             .map_err(NetworkError::from)?;
-        self.commit_and_broadcast_local(rec, &local_refs, decision)
+        let spilled_components = if bundle.spilled_manifest.is_some() {
+            bundle.spilled_components.as_slice()
+        } else {
+            &[]
+        };
+        let extra = crate::storage::PasteSideIndex {
+            manifest_hashes: &bundle.child_hashes,
+            component_sources: spilled_components,
+        };
+        self.commit_and_broadcast_local_with_index(rec, &bundle.local_refs, &extra, decision)
             .await
     }
 
@@ -1542,6 +2051,22 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         rec: PasteRecord,
         local_refs: &[(usize, PathBuf)],
+        decision: CaptureDecision,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.commit_and_broadcast_local_with_index(
+            rec,
+            local_refs,
+            &crate::storage::PasteSideIndex::default(),
+            decision,
+        )
+        .await
+    }
+
+    async fn commit_and_broadcast_local_with_index(
+        self: &Arc<Self>,
+        rec: PasteRecord,
+        local_refs: &[(usize, PathBuf)],
+        extra: &crate::storage::PasteSideIndex<'_>,
         decision: CaptureDecision,
     ) -> Result<Option<PasteRecord>, EngineError> {
         if self
@@ -1564,7 +2089,15 @@ impl UniSyncEngine {
         };
         let peers = self.live_replica_recipients(scope).await;
         let browser_relay_key = self.browser_relay_key(scope, &rec);
-        let outcome = self.storage.insert_paste_with_offers(&rec, local_refs, true, scope, &peers, browser_relay_key.as_deref())?;
+        let outcome = self.storage.insert_paste_with_offers_and_index(
+            &rec,
+            local_refs,
+            extra,
+            true,
+            scope,
+            &peers,
+            browser_relay_key.as_deref(),
+        )?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             InsertOutcome::SuppressedDuplicateImage
@@ -1696,27 +2229,39 @@ impl UniSyncEngine {
         Ok(changed)
     }
 
-    /// Restores a deleted item (supports 60-second Undo window for both local-only and synced deletes).
+    /// Restores a deleted item (supports 60-second Undo window for local-only, synced,
+    /// and dual-deleted items).
     pub async fn restore_item(self: &Arc<Self>, item_id: Uuid) -> Result<bool, EngineError> {
-        if self.storage.restore_local_only_deleted(item_id)? {
+        let local_restored = self.storage.restore_local_only_deleted(item_id)?;
+        let needs_synced_restore = self
+            .storage
+            .get_item(item_id)?
+            .is_some_and(|rec| rec.is_deleted);
+        let synced_restored = if needs_synced_restore {
+            let mutation = PasteMutation::Restore {
+                item_id,
+                hlc: self.clock.tick(),
+            };
+            let changed = self.storage.apply_mutation(&mutation, false)?;
+            if changed {
+                let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            }
+            changed
+        } else {
+            false
+        };
+        if local_restored && !synced_restored {
             let mutation = PasteMutation::Restore {
                 item_id,
                 hlc: self.clock.tick(),
             };
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+        }
+        if local_restored || synced_restored {
             self.replica_wake.notify_one();
             return Ok(true);
         }
-        let mutation = PasteMutation::Restore {
-            item_id,
-            hlc: self.clock.tick(),
-        };
-        let changed = self.storage.apply_mutation(&mutation, false)?;
-        if changed {
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
-            self.replica_wake.notify_one();
-        }
-        Ok(changed)
+        Ok(false)
     }
 
     /// Revokes a device from the Signed Device Circle, rotates the epoch secret key,
@@ -1842,9 +2387,37 @@ impl UniSyncEngine {
         let blob = record
             .representations
             .iter()
-            .find(|r| r.rep_type == PasteType::File)
+            .find(|r| r.rep_type == PasteType::File && r.mime_type != SPILLED_MANIFEST_MIME)
             .and_then(|r| r.blob_ref.as_ref())
             .ok_or_else(|| EngineError::State("missing file representation".into()))?;
+        let spilled_manifest_ref = record
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::File && r.mime_type == SPILLED_MANIFEST_MIME)
+            .and_then(|r| r.blob_ref.as_ref());
+
+        // Resolve manifest entries: inline or pulled from spilled CBOR manifest blob.
+        let resolved_manifest: Vec<FileEntry> = if !blob.file_manifest.is_empty() {
+            blob.file_manifest.clone()
+        } else if let Some(mref) = spilled_manifest_ref {
+            let manifest_bytes = self
+                .pull_remote_blob(
+                    record.id,
+                    mref.blob_hash,
+                    mref.total_size_bytes,
+                    Some(record.origin_device_id),
+                )
+                .await?;
+            let entries: Vec<FileEntry> = ciborium::from_reader(manifest_bytes.as_slice())
+                .map_err(|e| EngineError::State(format!("invalid spilled manifest: {e}")))?;
+            for entry in &entries {
+                validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
+            }
+            entries
+        } else {
+            Vec::new()
+        };
+
         std::fs::create_dir_all(root)?;
         self.register_staging_root(root);
         let stage = root.join(Uuid::new_v4().to_string());
@@ -1853,10 +2426,11 @@ impl UniSyncEngine {
             let mut roots = Vec::new();
             let mut seen = std::collections::HashSet::new();
             let mut files = Vec::new();
-            if blob.file_manifest.is_empty() {
+            let mut child_hashes = Vec::new();
+            if resolved_manifest.is_empty() {
                 let name = blob.file_name.as_deref().unwrap_or("file.bin");
                 validate_relative_path(name).map_err(EngineError::State)?;
-                let path = stage.join(name);
+                let path = join_relative_path(&stage, name);
                 self.pull_remote_blob_to_path(
                     record.id,
                     blob.blob_hash,
@@ -1868,9 +2442,9 @@ impl UniSyncEngine {
                 files.push((blob.blob_hash, path.clone()));
                 roots.push(path);
             }
-            for entry in &blob.file_manifest {
+            for entry in &resolved_manifest {
                 validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
-                let path = stage.join(&entry.relative_path);
+                let path = join_relative_path(&stage, &entry.relative_path);
                 if entry.is_dir {
                     std::fs::create_dir_all(&path)?;
                 } else {
@@ -1886,11 +2460,15 @@ impl UniSyncEngine {
                     )
                     .await?;
                     files.push((entry.blake3, path));
+                    child_hashes.push(entry.blake3);
                 }
                 let top = stage.join(entry.relative_path.split('/').next().unwrap());
                 if seen.insert(top.clone()) {
                     roots.push(top);
                 }
+            }
+            if spilled_manifest_ref.is_some() && !child_hashes.is_empty() {
+                self.storage.index_manifest_hashes(record.id, &child_hashes)?;
             }
             self.storage.remember_components(record.id, &files)?;
             if record.origin_device_id != self.device_id() {
@@ -1911,7 +2489,7 @@ impl UniSyncEngine {
     }
 
     pub fn bundle_available(&self, blob: &BlobRef) -> bool {
-        let available = |hash| {
+        let available = |hash: &[u8; 32]| {
             self.blob_store.has_blob(hash)
                 || self
                     .storage
@@ -1921,7 +2499,15 @@ impl UniSyncEngine {
                     .is_some_and(|p| p.is_file())
         };
         if blob.file_manifest.is_empty() {
-            return available(&blob.blob_hash);
+            if available(&blob.blob_hash) {
+                return true;
+            }
+            if let Ok(hashes) = self.storage.manifest_hashes_for_bundle(&blob.blob_hash) {
+                if !hashes.is_empty() {
+                    return hashes.iter().all(available);
+                }
+            }
+            return false;
         }
         blob.file_manifest
             .iter()
@@ -1940,31 +2526,46 @@ impl UniSyncEngine {
     ) -> Result<PathBuf, EngineError> {
         let dest = dest_path.as_ref().to_path_buf();
         if self.blob_store.has_blob(&blob_hash) {
-            if let Ok(path) = self
-                .blob_store
-                .materialize_sized(&blob_hash, expected_size, &dest)
+            let store = self.blob_store.clone();
+            let dest_clone = dest.clone();
+            if let Ok(Ok(path)) = tokio::task::spawn_blocking(move || {
+                store.materialize_sized(&blob_hash, expected_size, &dest_clone)
+            })
+            .await
             {
                 return Ok(path);
             }
         }
-        for path in self.storage.local_ref_paths(&blob_hash)? {
-            let verified_copy = || -> Result<PathBuf, BlobError> {
+        let local_paths = self.storage.local_ref_paths(&blob_hash)?;
+        if !local_paths.is_empty() {
+            let dest_clone = dest.clone();
+            if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
                 use std::io::Read;
-                let mut file = std::fs::File::open(path)?;
-                let mut output = FileChunkAssembler::new(blob_hash, expected_size, &dest)?;
-                let mut buf = vec![0; FILE_CHUNK_SIZE];
-                let mut offset = 0;
-                loop {
-                    let n = file.read(&mut buf)?;
-                    if n == 0 {
-                        break;
+                for path in local_paths {
+                    let verified_copy = || -> Result<PathBuf, BlobError> {
+                        let mut file = std::fs::File::open(&path)?;
+                        let mut output =
+                            FileChunkAssembler::new(blob_hash, expected_size, &dest_clone)?;
+                        let mut buf = vec![0; FILE_CHUNK_SIZE];
+                        let mut offset = 0;
+                        loop {
+                            let n = file.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            output.push_chunk(offset, &buf[..n])?;
+                            offset += n as u64;
+                        }
+                        output.finalize_and_verify()
+                    };
+                    if let Ok(out) = verified_copy() {
+                        return Some(out);
                     }
-                    output.push_chunk(offset, &buf[..n])?;
-                    offset += n as u64;
                 }
-                output.finalize_and_verify()
-            };
-            if let Ok(path) = verified_copy() {
+                None
+            })
+            .await
+            {
                 return Ok(path);
             }
         }
@@ -2075,7 +2676,7 @@ impl UniSyncEngine {
         };
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        let cancel_flag = self
+        let (cancel_flag, cancel_notify) = self
             .transfers
             .insert_outgoing(snapshot.clone(), source_map, resp_tx)?;
         let _ = self
@@ -2151,7 +2752,106 @@ impl UniSyncEngine {
         tokio::spawn(async move {
             tokio::select! {
                 _ = stop.recv() => {},
-                _ = eng.run_outgoing_transfer_worker(transfer_id, peer_id, entries, cancel_flag, resp_rx, false) => {}
+                _ = eng.run_outgoing_transfer_worker(
+                    transfer_id,
+                    peer_id,
+                    entries,
+                    cancel_flag,
+                    cancel_notify,
+                    resp_rx,
+                    false,
+                ) => {}
+            }
+        });
+
+        Ok(snapshot)
+    }
+
+    /// Retries a previously failed outgoing direct file transfer, resuming from any
+    /// partial bytes already verified on the recipient.
+    pub async fn retry_transfer(
+        self: &Arc<Self>,
+        transfer_id: Uuid,
+    ) -> Result<TransferSnapshot, EngineError> {
+        let existing = self
+            .transfers
+            .get_snapshot(transfer_id)
+            .ok_or_else(|| EngineError::State("transfer not found".into()))?;
+        if existing.direction != TransferDirection::Outgoing {
+            return Err(EngineError::State(
+                "only outgoing transfers can be retried from the sender".into(),
+            ));
+        }
+        if existing.status != TransferStatus::Failed {
+            return Err(EngineError::State(
+                "transfer is not in a failed state".into(),
+            ));
+        }
+        let peer_id = existing.peer_device_id;
+
+        // Verify peer connectivity BEFORE transitioning `Failed -> Offered` so an offline
+        // peer never leaves the transfer stranded in `Offered` without a worker.
+        self.ensure_connected(peer_id).await?;
+
+        let (snapshot, cancel_flag, cancel_notify, resp_rx) = self
+            .transfers
+            .prepare_retry(transfer_id)
+            .map_err(EngineError::State)?;
+        let _ = self
+            .events
+            .send(EngineEvent::FileTransferUpdated(snapshot.clone()));
+
+        // Re-deliver offer if the receiver never persisted it (idempotent if already accepted).
+        let offer = WireMessage::FileTransferOffer {
+            transfer_id,
+            sender_device_id: self.device_id(),
+            sender_device_name: self.local_profile().device_name,
+            entries: snapshot.entries.clone(),
+            total_bytes: snapshot.total_bytes,
+            note: snapshot.note.clone(),
+            created_at_ms: snapshot.created_at_ms,
+        };
+        if let Ok(link) = self.transfer_link(peer_id).await {
+            if let Ok((mut send, mut recv)) = self.open_bi_on_link(&link).await {
+                if send.write_wire(&offer).await.is_ok() {
+                    send.finish().await;
+                    if let Ok(Some(WireMessage::FileTransferResponse {
+                        transfer_id: id,
+                        accepted,
+                        reason,
+                        resume_offsets,
+                    })) = recv.read_wire().await
+                    {
+                        if id == transfer_id {
+                            self.transfers.deliver_offer_response(
+                                id,
+                                OfferDecision {
+                                    accepted,
+                                    reason,
+                                    resume_offsets,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let eng = self.clone();
+        let entries = snapshot.entries.clone();
+        let mut stop = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.recv() => {},
+                _ = eng.run_outgoing_transfer_worker(
+                    transfer_id,
+                    peer_id,
+                    entries,
+                    cancel_flag,
+                    cancel_notify,
+                    resp_rx,
+                    true,
+                ) => {}
             }
         });
 
@@ -2255,24 +2955,34 @@ impl UniSyncEngine {
     }
 
     fn resume_peer_transfers(self: &Arc<Self>, peer: DeviceId) {
-        for (snapshot, flag, rx) in self.transfers.recovered_workers(peer) {
+        for (snapshot, flag, notify, rx) in self.transfers.recovered_workers(peer) {
             let engine = self.clone();
             let mut stop = self.shutdown_tx.subscribe();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = stop.recv() => {},
-                    _ = engine.run_outgoing_transfer_worker(snapshot.transfer_id, peer, snapshot.entries, flag, rx, true) => {}
+                    _ = engine.run_outgoing_transfer_worker(
+                        snapshot.transfer_id,
+                        peer,
+                        snapshot.entries,
+                        flag,
+                        notify,
+                        rx,
+                        true,
+                    ) => {}
                 }
             });
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_outgoing_transfer_worker(
         self: &Arc<Self>,
         transfer_id: Uuid,
         peer_id: DeviceId,
         entries: Vec<unisync_protocol::TransferFileEntry>,
         cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+        cancel_notify: Arc<Notify>,
         resp_rx: oneshot::Receiver<OfferDecision>,
         recovering: bool,
     ) {
@@ -2435,13 +3145,16 @@ impl UniSyncEngine {
                     stream_open_file(
                         &mut send,
                         &mut recv,
-                        transfer_id,
-                        entry.file_index,
-                        &local_path,
                         file,
-                        start_offset,
-                        resume_ready,
-                        &cancel_flag,
+                        StreamOpenParams {
+                            transfer_id,
+                            file_index: entry.file_index,
+                            local_path: &local_path,
+                            start_offset,
+                            resume_ready,
+                            cancel_flag: &cancel_flag,
+                            cancel_notify: Some(&cancel_notify),
+                        },
                         |file_bytes_sent| {
                             let should_emit =
                                 last_emit.elapsed() >= std::time::Duration::from_millis(120);
@@ -2470,11 +3183,16 @@ impl UniSyncEngine {
                     .await
                 }
                 .await;
-                if result.is_ok() || attempt == 4 {
+                if result.is_ok() || cancel_flag.load(Ordering::Acquire) || attempt >= 8 {
                     break result;
                 }
                 attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(250 * attempt)).await;
+                let delay_ms = (250u64 << attempt.min(5)).min(5_000);
+                tokio::select! {
+                    biased;
+                    _ = cancel_notify.notified() => break Err("transfer cancelled".into()),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                }
             };
 
             match res {
@@ -2651,62 +3369,52 @@ impl UniSyncEngine {
         Ok(())
     }
 
-    async fn handle_incoming_file_stream(
-        self: &Arc<Self>,
-        from_peer: DeviceId,
-        transfer_id: Uuid,
-        file_index: u32,
-        start_offset: u64,
-        expected_remaining_bytes: u64,
-        wait_for_resume_ready: bool,
-        mut send: PeerSendStream,
-        mut recv: PeerRecvStream,
-    ) {
+    async fn handle_incoming_file_stream(self: &Arc<Self>, stream: IncomingFileStream) {
+        let IncomingFileStream {
+            peer_id: from_peer,
+            transfer_id,
+            file_index,
+            start_offset,
+            expected_remaining_bytes,
+            wait_for_resume_ready,
+            mut send,
+            mut recv,
+        } = stream;
+
         let Some(lock) = self.transfers.receive_lock(transfer_id, from_peer) else {
+            nack_file(&mut send, transfer_id, file_index, "unknown transfer_id".into()).await;
             return;
         };
         let _guard = lock.lock().await;
-        if self.transfers.reconcile_install(transfer_id).is_err() {
+        if let Err(err) = self.transfers.reconcile_install(transfer_id) {
+            nack_file(&mut send, transfer_id, file_index, err).await;
             return;
         }
         let Some(snap) = self.transfers.get_snapshot(transfer_id) else {
-            let _ = send
-                .write_wire(&WireMessage::FileTransferAck {
-                    transfer_id,
-                    file_index: Some(file_index),
-                    ok: false,
-                    error: Some("unknown transfer_id".into()),
-                })
-                .await;
-            send.finish().await;
+            nack_file(&mut send, transfer_id, file_index, "unknown transfer_id".into()).await;
             return;
         };
 
         if snap.peer_device_id != from_peer || snap.direction != TransferDirection::Incoming {
-            let _ = send
-                .write_wire(&WireMessage::FileTransferAck {
-                    transfer_id,
-                    file_index: Some(file_index),
-                    ok: false,
-                    error: Some("unauthorized peer for transfer".into()),
-                })
-                .await;
-            send.finish().await;
+            nack_file(
+                &mut send,
+                transfer_id,
+                file_index,
+                "unauthorized peer for transfer".into(),
+            )
+            .await;
             return;
         }
 
         let Some(entry) = snap.entries.iter().find(|e| e.file_index == file_index).cloned() else {
-            let _ = send
-                .write_wire(&WireMessage::FileTransferAck {
-                    transfer_id,
-                    file_index: Some(file_index),
-                    ok: false,
-                    error: Some("unknown file_index".into()),
-                })
-                .await;
-            send.finish().await;
+            nack_file(&mut send, transfer_id, file_index, "unknown file_index".into()).await;
             return;
         };
+
+        if self.transfers.file_finished(transfer_id, file_index) {
+            ack_file(&mut send, transfer_id, file_index).await;
+            return;
+        }
 
         if snap.save_dir.is_none()
             || !matches!(
@@ -2715,17 +3423,31 @@ impl UniSyncEngine {
             )
             || entry.is_dir
             || start_offset.checked_add(expected_remaining_bytes) != Some(entry.size_bytes)
-            || self.transfers.file_finished(transfer_id, file_index)
         {
+            nack_file(
+                &mut send,
+                transfer_id,
+                file_index,
+                "transfer stream rejected by receiver state".into(),
+            )
+            .await;
             return;
         }
         let Some(part_path) = self.transfers.partial_path(transfer_id, file_index) else {
+            nack_file(
+                &mut send,
+                transfer_id,
+                file_index,
+                "missing partial transfer path".into(),
+            )
+            .await;
             return;
         };
         let cancel_flag = self
             .transfers
             .cancel_flag(transfer_id)
             .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let cancel_notify = self.transfers.cancel_notify(transfer_id);
 
         let _ = self.transfers.update_state(transfer_id, |st| {
             st.snapshot.status = TransferStatus::Transferring;
@@ -2735,18 +3457,21 @@ impl UniSyncEngine {
         });
 
         let mut last_emit = Instant::now();
-        let res = receive_file_part(
+        let recv_res = receive_file_part(
             &mut send,
             &mut recv,
-            transfer_id,
-            file_index,
-            &entry.relative_path,
-            &part_path,
-            start_offset,
-            expected_remaining_bytes,
-            entry.unix_mode,
-            &cancel_flag,
-            wait_for_resume_ready,
+            ReceivePartParams {
+                transfer_id,
+                file_index,
+                relative_path: &entry.relative_path,
+                part_path: &part_path,
+                start_offset,
+                expected_remaining_bytes,
+                unix_mode: entry.unix_mode,
+                cancel_flag: &cancel_flag,
+                cancel_notify: cancel_notify.as_deref(),
+                wait_for_resume_ready,
+            },
             |file_bytes_recv| {
                 let should_emit = last_emit.elapsed() >= std::time::Duration::from_millis(120);
                 if !should_emit {
@@ -2771,16 +3496,28 @@ impl UniSyncEngine {
         )
         .await;
 
-        match res.and_then(|digest| {
-            self.transfers
+        let outcome = match recv_res {
+            Ok(digest) => match self
+                .transfers
                 .install_file(transfer_id, file_index, &part_path, digest)
-        }) {
+            {
+                Ok(updated) => Ok(updated),
+                Err(err) => {
+                    // `receive_file_part` succeeded, so the sender is awaiting our ACK/NACK!
+                    nack_file(&mut send, transfer_id, file_index, err.clone()).await;
+                    Err(err)
+                }
+            },
+            Err(err) => Err(err),
+        };
+
+        match outcome {
             Ok(updated) => {
                 let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
                 ack_file(&mut send, transfer_id, file_index).await;
             }
             Err(err) => {
-                let is_cancel = cancel_flag.load(Ordering::Relaxed);
+                let is_cancel = cancel_flag.load(Ordering::Acquire);
                 if is_cancel
                     && self
                         .transfers
@@ -2922,17 +3659,42 @@ impl UniSyncEngine {
     }
 
     pub fn export_backup(&self, passphrase: &str) -> Result<Vec<u8>, EngineError> {
-        let items = self.storage.all_visible_items()?;
+        let items = self.storage.export_all_visible_items()?;
         let mut blobs = Vec::new();
+        let mut exported_hashes: HashSet<[u8; 32]> = HashSet::new();
+        let mut collect_blob = |hash: [u8; 32]| {
+            if !exported_hashes.insert(hash) {
+                return;
+            }
+            if self.blob_store.has_blob(&hash) {
+                if let Ok(bytes) = self.blob_store.get_bytes(&hash) {
+                    blobs.push(BackupBlob {
+                        blake3: hash,
+                        bytes,
+                    });
+                }
+            }
+        };
+
         for item in &items {
             for rep in &item.representations {
-                if let Some(bref) = &rep.blob_ref {
-                    if self.blob_store.has_blob(&bref.blob_hash) {
-                        if let Ok(bytes) = self.blob_store.get_bytes(&bref.blob_hash) {
-                            blobs.push(BackupBlob {
-                                blake3: bref.blob_hash,
-                                bytes,
-                            });
+                let Some(bref) = &rep.blob_ref else {
+                    continue;
+                };
+                collect_blob(bref.blob_hash);
+                for entry in &bref.file_manifest {
+                    if !entry.is_dir {
+                        collect_blob(entry.blake3);
+                    }
+                }
+                if rep.mime_type == SPILLED_MANIFEST_MIME && self.blob_store.has_blob(&bref.blob_hash) {
+                    if let Ok(raw) = self.blob_store.get_bytes(&bref.blob_hash) {
+                        if let Ok(entries) = ciborium::from_reader::<Vec<FileEntry>, _>(raw.as_slice()) {
+                            for entry in entries {
+                                if !entry.is_dir {
+                                    collect_blob(entry.blake3);
+                                }
+                            }
                         }
                     }
                 }
@@ -2954,10 +3716,30 @@ impl UniSyncEngine {
         }
         let mut imported = 0;
         for item in &archive.items {
+            self.clock.observe(item.updated_hlc);
             if matches!(
                 self.storage.insert_or_merge_paste(item, &[], false)?,
                 InsertOutcome::Inserted(_) | InsertOutcome::PromotedExisting(_)
             ) {
+                for rep in &item.representations {
+                    if rep.mime_type == SPILLED_MANIFEST_MIME {
+                        if let Some(mref) = &rep.blob_ref {
+                            if let Ok(raw) = self.blob_store.get_bytes(&mref.blob_hash) {
+                                if let Ok(entries) =
+                                    ciborium::from_reader::<Vec<FileEntry>, _>(raw.as_slice())
+                                {
+                                    let child_hashes: Vec<[u8; 32]> = entries
+                                        .iter()
+                                        .filter(|e| !e.is_dir)
+                                        .map(|e| e.blake3)
+                                        .collect();
+                                    let _ =
+                                        self.storage.index_manifest_hashes(item.id, &child_hashes);
+                                }
+                            }
+                        }
+                    }
+                }
                 imported += 1;
             }
         }
@@ -2978,8 +3760,13 @@ impl UniSyncEngine {
         let peer = self.member_profile(peer_id)?;
         let conn = self.quic.connect_trusted_peer(addr, peer.ed25519_pub).await?;
         let link = ActivePeerLink {
-            device_id: peer_id, initiator: self.device_id(), session: Uuid::new_v4(),
-            tier: connectivity::route_tier(addr.ip()), quic: Some(conn),
+            device_id: peer_id,
+            initiator: self.device_id(),
+            session: Uuid::new_v4(),
+            tier: connectivity::route_tier(addr.ip()),
+            remote_boot_id: None,
+            established_at: Instant::now(),
+            quic: Some(conn),
             #[cfg(feature = "iroh-transport")]
             iroh: None,
         };
@@ -3014,8 +3801,13 @@ impl UniSyncEngine {
         };
 
         let link = ActivePeerLink {
-            device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
-            tier: connectivity::route_tier(conn.remote_address().ip()), quic: Some(conn),
+            device_id: peer_id,
+            initiator: peer_id,
+            session: Uuid::nil(),
+            tier: connectivity::route_tier(conn.remote_address().ip()),
+            remote_boot_id: None,
+            established_at: Instant::now(),
+            quic: Some(conn),
             #[cfg(feature = "iroh-transport")]
             iroh: None,
         };
@@ -3051,36 +3843,40 @@ impl UniSyncEngine {
         let session_id = intent.session_id;
 
         let offer_res: Result<PairingOffer, String> = {
-            let now = now_unix_ms();
-            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
-            let pending = self
-                .pending_pairing
-                .lock()
-                .expect("pairing lock")
-                .as_ref()
-                .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
-            let mut guard = self.pairing_guard.lock().expect("guard lock");
-            table.prune_with_guard(now, &mut guard);
-            match table.lookup_intent(now, &intent) {
-                Some(replayed) => replayed.map_err(|e| e.to_string()),
-                None => match pending {
-                    None => Err("pairing not active on acceptor".to_string()),
-                    Some((_, _, expires_at_ms)) if now > expires_at_ms => {
-                        Err("pairing code expired".to_string())
-                    }
-                    Some((mode, secret, expires_at_ms)) => table
-                        .handle_intent(
-                            now,
-                            &self.identity,
-                            self.local_profile(),
-                            mode,
-                            &secret,
-                            expires_at_ms,
-                            &mut guard,
-                            &intent,
-                        )
-                        .map_err(|e| e.to_string()),
-                },
+            if self.circle_key_freshness() == Some(KeyStatus::Stale) {
+                Err("circle key is stale; sync with an active member before pairing".to_string())
+            } else {
+                let now = now_unix_ms();
+                let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+                let pending = self
+                    .pending_pairing
+                    .lock()
+                    .expect("pairing lock")
+                    .as_ref()
+                    .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
+                let mut guard = self.pairing_guard.lock().expect("guard lock");
+                table.prune_with_guard(now, &mut guard);
+                match table.lookup_intent(now, &intent) {
+                    Some(replayed) => replayed.map_err(|e| e.to_string()),
+                    None => match pending {
+                        None => Err("pairing not active on acceptor".to_string()),
+                        Some((_, _, expires_at_ms)) if now > expires_at_ms => {
+                            Err("pairing code expired".to_string())
+                        }
+                        Some((mode, secret, expires_at_ms)) => table
+                            .handle_intent(
+                                now,
+                                &self.identity,
+                                self.local_profile(),
+                                mode,
+                                &secret,
+                                expires_at_ms,
+                                &mut guard,
+                                &intent,
+                            )
+                            .map_err(|e| e.to_string()),
+                    },
+                }
             }
         };
         let offer = match offer_res {
@@ -3104,14 +3900,19 @@ impl UniSyncEngine {
         };
 
         let outcome = {
+            let now = now_unix_ms();
             let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut pguard = self.pairing_guard.lock().expect("guard lock");
-            table.prune_with_guard(now_unix_ms(), &mut pguard);
             let mut circle_guard = self.circle.write().expect("circle lock");
-            let res = table.handle_proof(&proof, &mut pguard, |identity, profile| {
+            let res = table.handle_proof_at(now, &proof, &mut pguard, |identity, profile| {
                 let current = circle_guard
                     .as_ref()
                     .ok_or_else(|| PairingError::Spake2("missing local circle".into()))?;
+                if current.key_status() == KeyStatus::Stale {
+                    return Err(PairingError::Spake2(
+                        "circle key is stale; sync with an active member before pairing".into(),
+                    ));
+                }
                 let mut next = current.clone();
                 next.add_member(identity, profile.clone())?;
                 self.storage
@@ -3188,8 +3989,14 @@ impl UniSyncEngine {
             return Err(NetworkError::UntrustedPeer(peer_id).into());
         }
         let link = ActivePeerLink {
-            device_id: peer_id, initiator: self.device_id(), session: Uuid::new_v4(),
-            tier: TransportTier::P2pIroh, quic: None, iroh: Some(conn),
+            device_id: peer_id,
+            initiator: self.device_id(),
+            session: Uuid::new_v4(),
+            tier: TransportTier::P2pIroh,
+            remote_boot_id: None,
+            established_at: Instant::now(),
+            quic: None,
+            iroh: Some(conn),
         };
         self.establish_session(link, None).await
     }
@@ -3211,8 +4018,14 @@ impl UniSyncEngine {
 
 
         let link = ActivePeerLink {
-            device_id: peer_id, initiator: peer_id, session: Uuid::nil(),
-            tier: TransportTier::P2pIroh, quic: None, iroh: Some(conn),
+            device_id: peer_id,
+            initiator: peer_id,
+            session: Uuid::nil(),
+            tier: TransportTier::P2pIroh,
+            remote_boot_id: None,
+            established_at: Instant::now(),
+            quic: None,
+            iroh: Some(conn),
         };
         if let Err(error) = self.accept_authenticated_peer(link, remote_pub).await {
             self.record_connect_error(peer_id, &error);
@@ -3279,9 +4092,14 @@ impl UniSyncEngine {
                 None
             }
             WireMessage::StateMutation(mutation) => {
-                if let Ok(true) = self.storage.apply_mutation_inner(&mutation, false, true) {
-                    self.clock.observe(mutation.hlc());
-                    let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+                if let Some((_, peer)) = self.replica_peer(from_peer) {
+                    if let Ok(true) = self
+                        .storage
+                        .apply_legacy_remote_mutation(&mutation, peer.platform)
+                    {
+                        self.clock.observe(mutation.hlc());
+                        let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+                    }
                 }
                 None
             }
@@ -4052,7 +4870,16 @@ impl UniSyncEngine {
                     let backoff = 2_000u64 * (1u64 << task.attempts.min(5));
                     self.storage.retry_task(task.id, backoff)?;
                 }
-                Err(_) => self.storage.complete_task(task.id)?,
+                Err(err) => {
+                    warn!(
+                        task_id = task.id,
+                        kind = ?task.kind,
+                        attempts = task.attempts,
+                        error = %err,
+                        "dropping durable task after max retry attempts"
+                    );
+                    self.storage.complete_task(task.id)?;
+                }
             }
         }
         Ok(())
@@ -4068,6 +4895,48 @@ fn split_host_port(target: &str) -> Option<(&str, u16)> {
         return None;
     }
     Some((host, port))
+}
+
+fn utf8_prefix_bytes(s: &str, max_bytes: usize) -> Vec<u8> {
+    if s.len() <= max_bytes {
+        return s.as_bytes().to_vec();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.as_bytes()[..end].to_vec()
+}
+
+fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in relative_path.split('/') {
+        out.push(seg);
+    }
+    out
+}
+
+async fn send_via_link_static(link: &ActivePeerLink, msg: &WireMessage) -> Result<(), NetworkError> {
+    if let Some(conn) = &link.quic {
+        let (mut send, _recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        write_wire_message(&mut send, msg).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    #[cfg(feature = "iroh-transport")]
+    if let Some(conn) = &link.iroh {
+        let (mut send, _recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        write_iroh_message(&mut send, msg).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    Err(NetworkError::Quic("no active transport on link".into()))
 }
 
 /// Network-level failures move on to the next pairing route; protocol / credential / crypto
@@ -4298,7 +5167,7 @@ mod transfer_recovery_tests {
         snapshot.status = TransferStatus::Offered;
         let entries = snapshot.entries.clone();
         let (tx, rx) = oneshot::channel();
-        let flag = a
+        let (flag, notify) = a
             .transfers
             .insert_outgoing(snapshot, HashMap::from([(0, path)]), tx)
             .unwrap();
@@ -4317,7 +5186,7 @@ mod transfer_recovery_tests {
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            a.run_outgoing_transfer_worker(id, peer, entries, flag, rx, false),
+            a.run_outgoing_transfer_worker(id, peer, entries, flag, notify, rx, false),
         )
         .await
         .unwrap();
@@ -4353,13 +5222,13 @@ mod transfer_recovery_tests {
         incoming.peer_device_id = peer;
         let entries = incoming.entries.clone();
         let (tx, rx) = oneshot::channel();
-        let flag = a
+        let (flag, notify) = a
             .transfers
             .insert_outgoing(incoming, HashMap::from([(0, src.path().join("file"))]), tx)
             .unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(12),
-            a.run_outgoing_transfer_worker(next, peer, entries, flag, rx, false),
+            a.run_outgoing_transfer_worker(next, peer, entries, flag, notify, rx, false),
         )
         .await
         .unwrap();
@@ -4857,5 +5726,192 @@ mod pairing_rotation_tests {
 
         host.shutdown();
         attacker.shutdown();
+    }
+
+    #[tokio::test]
+    async fn retry_transfer_against_offline_peer_stays_failed_until_peer_returns() {
+        let sender_dir = tempdir().unwrap();
+        let recv_dir = tempdir().unwrap();
+        let download_dir = tempdir().unwrap();
+
+        let mut recv_cfg = config(recv_dir.path(), "RetryReceiver");
+        recv_cfg.download_dir = download_dir.path().to_path_buf();
+        recv_cfg.auto_accept_file_transfers = true;
+
+        let sender = UniSyncEngine::start(config(sender_dir.path(), "RetrySender"))
+            .await
+            .unwrap();
+        let receiver = UniSyncEngine::start(recv_cfg.clone()).await.unwrap();
+        let receiver_id = receiver.device_id();
+
+        let pin = sender
+            .start_pairing_acceptor(PairingMode::Pin6, 60)
+            .unwrap()
+            .pin6
+            .unwrap();
+        receiver
+            .pair_with_pin(sender.local_quic_addr(), &pin)
+            .await
+            .unwrap();
+
+        // Shut down receiver and wait for sender to see the disconnect.
+        receiver.shutdown();
+        drop(receiver);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !sender.connected_peers().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Seed a Failed outgoing transfer on sender.
+        let payload_path = sender_dir.path().join("retry_payload.bin");
+        std::fs::write(&payload_path, b"retry-content-verified").unwrap();
+        let (entries, source_map, total_bytes) =
+            collect_transfer_entries(std::slice::from_ref(&payload_path)).unwrap();
+        let transfer_id = Uuid::now_v7();
+        let now = now_unix_ms();
+        let failed_snap = TransferSnapshot {
+            transfer_id,
+            direction: TransferDirection::Outgoing,
+            peer_device_id: receiver_id,
+            peer_device_name: "RetryReceiver".into(),
+            entries,
+            total_files: 1,
+            completed_files: 0,
+            total_bytes,
+            transferred_bytes: 0,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            current_file: None,
+            status: TransferStatus::Failed,
+            note: None,
+            save_dir: None,
+            saved_paths: Vec::new(),
+            error: Some("initial network drop".into()),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        sender
+            .transfers
+            .insert_outgoing(failed_snap, source_map, tx)
+            .unwrap();
+
+        // Retrying while receiver is offline must return Err AND keep status == Failed!
+        assert!(sender.retry_transfer(transfer_id).await.is_err());
+        assert_eq!(
+            sender.get_transfer(transfer_id).unwrap().status,
+            TransferStatus::Failed,
+            "failed retry against offline peer must not strand transfer in Offered"
+        );
+
+        // Once receiver restarts and reconnects, retry_transfer succeeds and delivers the file.
+        let restarted = UniSyncEngine::start(recv_cfg).await.unwrap();
+        let mut rx_events = restarted.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while sender.connected_peers().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("peer reconnected");
+
+        let retried = sender.retry_transfer(transfer_id).await.unwrap();
+        assert_eq!(retried.status, TransferStatus::Offered);
+
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Ok(EngineEvent::FileTransferUpdated(snap)) = rx_events.recv().await {
+                    if snap.transfer_id == transfer_id && snap.status == TransferStatus::Completed {
+                        return snap;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("retried transfer completed");
+        assert_eq!(completed.saved_paths.len(), 1);
+        assert_eq!(
+            std::fs::read(&completed.saved_paths[0]).unwrap(),
+            b"retry-content-verified"
+        );
+
+        restarted.shutdown();
+        sender.shutdown();
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    #[test]
+    fn shutdown_closes_iroh_endpoint_cleanly_from_non_tokio_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "IrohShutdownNode");
+        cfg.enable_iroh = true;
+        let engine = rt.block_on(UniSyncEngine::start(cfg)).unwrap();
+        let transport = engine
+            .iroh
+            .read()
+            .expect("iroh lock")
+            .clone()
+            .expect("iroh transport must bind with Minimal preset");
+        assert!(!transport.endpoint().is_closed());
+
+        // Invoke shutdown directly from a plain non-Tokio OS thread (matching Tauri's main UI
+        // thread / FFI) without blocking any of the MultiThread runtime's worker threads.
+        engine.shutdown();
+        assert!(
+            transport.endpoint().is_closed(),
+            "iroh::Endpoint must be closed before MultiThread shutdown() returns"
+        );
+        drop(transport);
+        drop(engine);
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    #[test]
+    fn shutdown_from_non_tokio_thread_does_not_deadlock_current_thread_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "IrohCurrentThreadNode");
+        cfg.enable_iroh = true;
+        let engine = rt.block_on(UniSyncEngine::start(cfg)).unwrap();
+        let transport = engine
+            .iroh
+            .read()
+            .expect("iroh lock")
+            .clone()
+            .expect("iroh transport must bind with Minimal preset");
+
+        // While the CurrentThread runtime is idle (not polling), calling shutdown() from a plain
+        // OS thread must return immediately without deadlocking in `Handle::block_on`.
+        let engine_for_thread = engine.clone();
+        std::thread::spawn(move || {
+            engine_for_thread.shutdown();
+        })
+        .join()
+        .expect("shutdown thread panicked");
+
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !transport.endpoint().is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("spawned close task closes iroh endpoint once runtime polls");
+        });
+        drop(transport);
+        drop(engine);
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
     }
 }

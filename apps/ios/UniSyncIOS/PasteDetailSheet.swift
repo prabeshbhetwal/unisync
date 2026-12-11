@@ -1,8 +1,13 @@
 import SwiftUI
 import QuickLook
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct PasteDetailSheet: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var item: PasteItem
     @State private var tag = ""
@@ -15,44 +20,76 @@ struct PasteDetailSheet: View {
     @State private var recognition: String?
     @State private var attachments: [URL] = []
     @State private var previewURL: URL?
-    @State private var presentation: DetailPresentation?
 
     init(item: PasteItem) { _item = State(initialValue: item) }
 
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var attachment: Bool { item.type == .file || item.type == .image }
     private var liveItem: PasteItem { store.items.first { $0.id == item.id } ?? item }
     private var available: Bool { liveItem.cached || !attachments.isEmpty || imageBytes != nil }
-    private var editing: Bool { !store.nativeMode && !attachment }
+    private var editing: Bool { !attachment && (!store.nativeMode || fullText != nil) }
+    private var hasUnsavedChanges: Bool {
+        let originalText = fullText ?? liveItem.text
+        let textChanged = editing && item.text != originalText
+        let tagsChanged = item.tags != liveItem.tags
+        return textChanged || tagsChanged
+    }
     private var activeError: String? { errorText ?? store.itemErrors[item.id] }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    ContentTypeBadge(type: item.type)
+                    HStack {
+                        ContentTypeBadge(type: item.type)
+                        Spacer()
+                        if let lang = item.codeLanguage, !lang.isEmpty {
+                            UniSyncPill(text: lang.lowercased(), variant: .neutral)
+                        } else if item.type == .richHtml {
+                            UniSyncPill(text: "Rich", variant: .accent)
+                        }
+                    }
                     switch item.type {
                     case .file:
                         Label(item.fileName ?? item.text, systemImage: "doc")
-                            .font(.headline).textSelection(.enabled)
+                            .font(.headline)
+                            .textSelection(.enabled)
                     case .image:
                         if let image = original ?? item.data.flatMap({ UIImage(data: $0) }) {
                             Button { operation = .viewImage } label: {
-                                Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 240)
-                            }.accessibilityLabel("View image at actual size")
-                        } else { Label("Image", systemImage: "photo") }
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: .infinity, maxHeight: 240)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .accessibilityLabel("View image at actual size")
+                        } else {
+                            Label("Image", systemImage: "photo")
+                        }
                     default:
                         textContent
                     }
                     if attachment {
-                        Label(available ? "On this device" : availabilityLabel,
-                              systemImage: available ? "internaldrive" : "icloud.and.arrow.down")
+                        Label(
+                            available ? "On this device" : availabilityLabel,
+                            systemImage: available ? "internaldrive" : "icloud.and.arrow.down"
+                        )
                         if liveItem.keptOffline {
                             Label("Kept offline", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(.tint)
+                                .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
                                 .accessibilityIdentifier("detail.keptOfflineBadge")
                         }
+                        if let w = item.imageWidth, let h = item.imageHeight, w > 0, h > 0 {
+                            LabeledContent("Dimensions", value: "\(w) × \(h)")
+                                .monospacedDigit()
+                        }
                         if let bytes = item.byteSize {
-                            LabeledContent("Size", value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+                            LabeledContent(
+                                "Size",
+                                value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+                            )
+                            .monospacedDigit()
                         }
                     }
                 } footer: {
@@ -60,6 +97,7 @@ struct PasteDetailSheet: View {
                         Text(attachmentFooterText)
                     }
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
                 if attachment {
                     Section("Actions") {
@@ -78,30 +116,56 @@ struct PasteDetailSheet: View {
                         }
                         Button("Save to Files", systemImage: "folder") { operation = .save }
                         Button("Share", systemImage: "square.and.arrow.up") { operation = .share }
-                    }.disabled(operation != nil || store.keepingOfflineIDs.contains(item.id))
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                    .disabled(operation != nil || store.keepingOfflineIDs.contains(item.id))
                 }
-                if let recognition {
+
+                if let ocr = recognition ?? item.ocrText, !ocr.isEmpty || recognition != nil {
                     Section("Extracted text") {
-                        if recognition.isEmpty { Text("No text found in this image.").foregroundStyle(.secondary) }
-                        else {
-                            Text(recognition).textSelection(.enabled)
-                            Button("Copy Text", systemImage: "doc.on.doc") { copyText(recognition) }
+                        if ocr.isEmpty {
+                            Text("No text found in this image.").foregroundStyle(.secondary)
+                        } else {
+                            Text(ocr).textSelection(.enabled)
+                            Button("Copy Text", systemImage: "doc.on.doc") { copyText(ocr) }
                         }
                     }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
+
                 if let operation {
-                    ProgressView(operation.progressLabel)
-                } else if store.keepingOfflineIDs.contains(item.id) {
-                    ProgressView("Saving for offline use…")
-                }
-                if let activeError {
-                    Text(activeError).foregroundStyle(.red).accessibilityLabel("Error: \(activeError)")
-                }
-                if !store.nativeMode { tagsSection }
-                Section {
-                    Button("Copy \(item.type.title)", systemImage: "doc.on.doc") {
-                        store.copy(editing ? item : liveItem)
+                    Section {
+                        ProgressView(operation.progressLabel)
                     }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                } else if store.keepingOfflineIDs.contains(item.id) {
+                    Section {
+                        ProgressView("Saving for offline use…")
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
+                if let activeError {
+                    Section {
+                        Text(activeError)
+                            .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+                            .accessibilityLabel("Error: \(activeError)")
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
+                tagsSection
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
+                Section {
+                    Button {
+                        store.copy(editing ? item : liveItem)
+                    } label: {
+                        Label("Copy \(item.type.title)", systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+
                     if !attachment {
                         if editing {
                             ShareLink(item: item.text)
@@ -112,24 +176,35 @@ struct PasteDetailSheet: View {
                     Button((store.nativeMode ? liveItem.pinned : item.pinned) ? "Unpin" : "Pin", systemImage: "pin") {
                         if store.nativeMode { store.togglePin(liveItem) } else { item.pinned.toggle() }
                     }
-                    if !store.nativeMode {
-                        Button("Delete", role: .destructive) { store.delete(item); dismiss() }
+                    Button("Remove", systemImage: "trash", role: .destructive) {
+                        store.delete(liveItem)
+                        dismiss()
                     }
+                    .disabled(store.nativeMode && !store.nativeReady)
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
                 Section("Source") {
                     LabeledContent("Device", value: item.sourceDevice)
                     if let app = item.sourceApp { LabeledContent("App", value: app) }
                     LabeledContent("Captured", value: item.createdAt.formatted())
+                        .monospacedDigit()
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             }
-            .navigationTitle("\(item.type.title) details").navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+            .navigationTitle("\(item.type.title) details")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !store.nativeMode {
+                if hasUnsavedChanges || !store.nativeMode {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(store.nativeMode ? "Done" : "Save") {
-                        if !store.nativeMode { store.update(item) }
+                    Button(hasUnsavedChanges || !store.nativeMode ? "Save" : "Done") {
+                        if hasUnsavedChanges || !store.nativeMode {
+                            store.update(item, originalText: fullText ?? liveItem.text)
+                        }
                         dismiss()
                     }
                 }
@@ -147,12 +222,6 @@ struct PasteDetailSheet: View {
                 if !Task.isCancelled { operation = nil }
             }
             .quickLookPreview($previewURL, in: attachments)
-            .sheet(item: $presentation) { destination in
-                switch destination {
-                case .export: DocumentExport(urls: attachments) { presentation = nil }.ignoresSafeArea()
-                case .share: ActivitySheet(items: attachments) { presentation = nil }.presentationDetents([.medium, .large])
-                }
-            }
             .fullScreenCover(isPresented: $showingImage) {
                 if let original { ImageDetailView(image: original) }
             }
@@ -189,19 +258,43 @@ struct PasteDetailSheet: View {
 
     @ViewBuilder private var textContent: some View {
         if item.type == .color, let color = ParsedColor(fullText ?? item.text) {
-            RoundedRectangle(cornerRadius: 12).fill(color.color).frame(height: 96)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(color.color)
+                .frame(height: 96)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
+                )
+            HStack {
+                let onWhite = color.contrastRatio(againstWhite: true)
+                let onBlack = color.contrastRatio(againstWhite: false)
+                Text(String(format: "On white %.1f:1%@", onWhite, onWhite >= 4.5 ? " · AA" : ""))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "On black %.1f:1%@", onBlack, onBlack >= 4.5 ? " · AA" : ""))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             ForEach([color.hex, color.rgb, color.hsl], id: \.self) { value in
-                Button(value) { copyText(value) }.font(.system(.body, design: .monospaced))
+                Button(value) { copyText(value) }
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 44)
             }
         }
         if editing {
-            TextEditor(text: $item.text).frame(minHeight: 120)
+            TextEditor(text: $item.text)
+                .frame(minHeight: 120)
                 .font(item.type == .code ? .system(.body, design: .monospaced) : .body)
         } else {
             if fullText == nil { Text("Preview").font(.caption).foregroundStyle(.secondary) }
-            Text(fullText ?? item.text).textSelection(.enabled)
+            Text(fullText ?? item.text)
+                .textSelection(.enabled)
                 .font(item.type == .code ? .system(.body, design: .monospaced) : .body)
-            if fullText == nil && operation == nil { Button("Load Full Text") { operation = .readText } }
+            if fullText == nil && operation == nil {
+                Button("Load Full Text") { operation = .readText }
+                    .frame(minHeight: 44)
+            }
         }
     }
 
@@ -211,8 +304,11 @@ struct PasteDetailSheet: View {
                 HStack {
                     Text(existing)
                     Spacer()
-                    Button("Remove \(existing)", systemImage: "xmark.circle") { item.tags.removeAll { $0 == existing } }
-                        .labelStyle(.iconOnly)
+                    Button("Remove \(existing)", systemImage: "xmark.circle") {
+                        item.tags.removeAll { $0 == existing }
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
                 }
             }
             HStack {
@@ -222,6 +318,7 @@ struct PasteDetailSheet: View {
                     if !clean.isEmpty && !item.tags.contains(clean) { item.tags.append(clean) }
                     tag = ""
                 }
+                .frame(minWidth: 44, minHeight: 44)
             }
         }
     }
@@ -232,6 +329,7 @@ struct PasteDetailSheet: View {
             let text = try await store.fullText(item)
             try Task.checkCancellation()
             fullText = text
+            item.text = text
         case .keepOffline:
             try await store.keepItemOffline(liveItem)
             try Task.checkCancellation()
@@ -247,6 +345,9 @@ struct PasteDetailSheet: View {
                 let text = try await Task.detached(priority: .userInitiated) { try ClipboardImageOCR.recognise(data) }.value
                 try Task.checkCancellation()
                 recognition = text
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    store.saveOcrText(for: item.id, text: text)
+                }
             } else {
                 guard let image = UIImage(data: data) else { throw ClipboardImageError.unreadable }
                 original = image
@@ -260,17 +361,55 @@ struct PasteDetailSheet: View {
                 attachments = files
             }
             switch action {
-            case .open: previewURL = attachments.first
-            case .save: presentation = .export
-            case .share: presentation = .share
-            default: break
+            case .open:
+                previewURL = attachments.first
+            case .save:
+                presentDocumentExporter(urls: attachments)
+            case .share:
+                presentActivityController(items: attachments)
+            default:
+                break
             }
         }
     }
 
     private func copyText(_ value: String) {
-        UIPasteboard.general.setItems([["public.utf8-plain-text": value, "com.unisync.origin": Data()]])
+        store.writeLocalText(value, toastMessage: "Copied")
     }
+
+    private func presentDocumentExporter(urls: [URL]) {
+        #if canImport(UIKit)
+        guard let host = Self.topViewController() else { return }
+        let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
+        host.present(picker, animated: true)
+        #endif
+    }
+
+    private func presentActivityController(items: [Any]) {
+        #if canImport(UIKit)
+        guard let host = Self.topViewController() else { return }
+        let activity = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = activity.popoverPresentationController {
+            popover.sourceView = host.view
+            popover.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        host.present(activity, animated: true)
+        #endif
+    }
+
+    #if canImport(UIKit)
+    private static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        var controller = scene?.windows.first(where: \.isKeyWindow)?.rootViewController
+        while let presented = controller?.presentedViewController {
+            controller = presented
+        }
+        return controller
+    }
+    #endif
 }
 
 private enum DetailAction {
@@ -284,11 +423,6 @@ private enum DetailAction {
         default: "Preparing files…"
         }
     }
-}
-
-private enum DetailPresentation: Int, Identifiable {
-    case export, share
-    var id: Int { rawValue }
 }
 
 struct ClipboardShareView: View {
@@ -306,8 +440,12 @@ struct ClipboardShareView: View {
                 VStack(spacing: 16) {
                     Text(errorText)
                     Button("Done") { dismiss() }
-                }.padding()
-            } else { ProgressView("Preparing to share…") }
+                        .frame(minHeight: 44)
+                }
+                .padding()
+            } else {
+                ProgressView("Preparing to share…")
+            }
         }
         .presentationDetents([.medium, .large])
         .task {
@@ -325,25 +463,6 @@ struct ClipboardShareView: View {
                 }
             } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
         }
-    }
-}
-
-private struct DocumentExport: UIViewControllerRepresentable {
-    let urls: [URL]
-    let finish: () -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
-        picker.delegate = context.coordinator
-        return picker
-    }
-    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let finish: () -> Void
-        init(finish: @escaping () -> Void) { self.finish = finish }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish() }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finish() }
     }
 }
 

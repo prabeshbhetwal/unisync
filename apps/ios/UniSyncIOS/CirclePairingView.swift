@@ -1,10 +1,18 @@
+import AVFoundation
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UniformTypeIdentifiers
+import VisionKit
 
 struct CirclePairingView: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingOffer = false
+    @State private var peerToRevoke: CirclePeer?
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     var body: some View {
         NavigationStack {
@@ -12,20 +20,27 @@ struct CirclePairingView: View {
                 Section {
                     if let prompt = store.nearbyPairing, !prompt.incoming {
                         Text("Waiting for \(prompt.device_name). Match the code \(prompt.verification_code) on both devices.")
+                            .font(.subheadline.monospacedDigit())
                     }
                     if store.nearbyDevices.isEmpty {
-                        Text("No unpaired UniSync devices found on this network.").foregroundStyle(.secondary)
+                        Text("No unpaired UniSync devices found on this network.")
+                            .foregroundStyle(.secondary)
                     }
                     ForEach(store.nearbyDevices) { peer in
-                        HStack {
-                            Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(.tint)
-                            VStack(alignment: .leading) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(peer.device_name)
-                                Text(peer.platform).font(.caption).foregroundStyle(.secondary)
+                                    .font(.body)
+                                Text(peer.platform)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                             Spacer()
                             Button("Pair") { store.requestNearbyPairing(peer) }
-                                .buttonStyle(.bordered).frame(minHeight: 44)
+                                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                                 .accessibilityLabel("Pair with \(peer.device_name)")
                                 .disabled(!store.nativeReady || store.requestingPairing || store.nearbyPairing != nil)
                         }
@@ -34,39 +49,108 @@ struct CirclePairingView: View {
                     Label("Nearby on this network", systemImage: "antenna.radiowaves.left.and.right")
                         .symbolEffect(.bounce, options: .nonRepeating, value: reduceMotion ? [] : store.nearbyDevices.map(\.id))
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.nearbyDevices.map(\.id))
 
                 Section("Pair a device") {
-                    Button("Show 6-digit PIN", systemImage: "number") { showingOffer = true }
-                        .accessibilityIdentifier("circle.showPIN")
-                    NavigationLink { JoinCircleView() } label: { Label("Join a Circle", systemImage: "link") }
+                    Button {
+                        showingOffer = true
+                    } label: {
+                        Label("Show QR code & 6-digit PIN", systemImage: "qrcode")
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("circle.showPIN")
+
+                    NavigationLink {
+                        JoinCircleView()
+                    } label: {
+                        Label("Join a Circle", systemImage: "qrcode.viewfinder")
+                            .frame(minHeight: 44)
+                    }
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(!store.nativeReady)
 
                 Section("Signed Device Circle") {
-                    E2EEStatusChip(status: store.circle)
+                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
                     if store.circle.peers.isEmpty {
-                        Text("Your paired devices will appear here.").foregroundStyle(.secondary)
+                        Text("Your paired devices will appear here.")
+                            .foregroundStyle(.secondary)
                     }
                     ForEach(store.circle.peers) { peer in
                         DisclosureGroup {
-                            Text(peer.diagnosticsLine).font(.footnote).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(peer.diagnosticsLine)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                Button(role: .destructive) {
+                                    peerToRevoke = peer
+                                } label: {
+                                    Label("Revoke Device", systemImage: "person.badge.minus")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(minHeight: 44)
+                                .disabled(store.nativeMode && !store.nativeReady)
+                                .accessibilityIdentifier("circle.revoke.\(peer.deviceId)")
+                            }
+                            .padding(.top, 4)
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(peer.name)
                                 ViewThatFits(in: .horizontal) {
-                                    HStack { Text(peer.platform); TransportTierBadge(tier: peer.badgeTier) }
-                                    VStack(alignment: .leading) { Text(peer.platform); TransportTierBadge(tier: peer.badgeTier) }
-                                }.font(.caption).foregroundStyle(.secondary)
+                                    HStack {
+                                        Text(peer.platform)
+                                        TransportTierBadge(tier: peer.badgeTier)
+                                    }
+                                    VStack(alignment: .leading) {
+                                        Text(peer.platform)
+                                        TransportTierBadge(tier: peer.badgeTier)
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             }
                         }
                     }
-                    if let epoch = store.circle.epoch { LabeledContent("Circle epoch", value: "\(epoch)").font(.footnote) }
+                    if let epoch = store.circle.epoch {
+                        LabeledContent("Circle epoch", value: "\(epoch)")
+                            .font(.footnote.monospacedDigit())
+                    }
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             }
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Circle")
+            .toolbar {
+                e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
+            }
             .refreshable { store.refresh() }
-            .sheet(isPresented: $showingOffer) { PairingOfferView().presentationDragIndicator(.visible) }
+            .sheet(isPresented: $showingOffer) {
+                PairingOfferView()
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+            }
+            .confirmationDialog(
+                "Revoke \(peerToRevoke?.name ?? "Device")?",
+                isPresented: Binding(
+                    get: { peerToRevoke != nil },
+                    set: { if !$0 { peerToRevoke = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let peer = peerToRevoke {
+                    Button("Revoke Device", role: .destructive) {
+                        store.revokeDevice(peer)
+                        peerToRevoke = nil
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    peerToRevoke = nil
+                }
+            } message: {
+                Text("This device will be removed from your Signed Device Circle and the Circle encryption epoch key will rotate immediately.")
+            }
         }
     }
 }
@@ -74,97 +158,312 @@ struct CirclePairingView: View {
 private struct JoinCircleView: View {
     private enum Field { case link, pin, address }
 
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     @FocusState private var field: Field?
     @State private var useLink = false
     @State private var link = ""
     @State private var pin = ""
     @State private var address = ""
+    @State private var showingScanner = false
+    @State private var cameraDenied = false
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedLink: String { link.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         Form {
-            Picker("Join with", selection: $useLink) {
-                Text("6-digit PIN").tag(false)
-                Text("Pairing link").tag(true)
-            }.pickerStyle(.segmented)
+            Section {
+                Button {
+                    requestCameraAndScan()
+                } label: {
+                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+                .disabled(store.joiningPairing || !store.nativeReady)
+                .accessibilityIdentifier("circle.scanQR")
+
+                if cameraDenied {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Camera permission is required to scan a pairing QR code.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                            Link("Open Settings", destination: settingsURL)
+                                .font(.footnote.weight(.semibold))
+                                .frame(minHeight: 44)
+                        }
+                    }
+                }
+            }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
+            Section {
+                Picker("Join with", selection: $useLink) {
+                    Text("6-digit PIN").tag(false)
+                    Text("Pairing link").tag(true)
+                }
+                .pickerStyle(.segmented)
+            }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
             if useLink {
                 Section("Pairing link") {
                     TextField("unisync://…", text: $link, axis: .vertical)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .focused($field, equals: .link)
                     Button("Join with Link") {
                         field = nil
                         store.pairWithQr(trimmedLink)
-                    }.disabled(trimmedLink.isEmpty || store.joiningPairing)
+                    }
+                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+                    .disabled(trimmedLink.isEmpty || store.joiningPairing)
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             } else {
                 Section {
-                    TextField("6-digit PIN", text: $pin).keyboardType(.numberPad).textContentType(.oneTimeCode)
+                    TextField("6-digit PIN", text: $pin)
+                        .keyboardType(.numberPad)
+                        .textContentType(.oneTimeCode)
                         .focused($field, equals: .pin)
-                        .onChange(of: pin) { _, value in pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6)) }
+                        .onChange(of: pin) { _, value in
+                            pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
+                        }
                     TextField("Host:port or device ID", text: $address, axis: .vertical)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .focused($field, equals: .address)
                     Button(store.joiningPairing ? "Joining…" : "Join with PIN") {
                         field = nil
                         store.joinPairing(pin: pin, address: trimmedAddress)
-                    }.disabled(pin.count != 6 || trimmedAddress.isEmpty || store.joiningPairing)
-                } footer: { Text("Use the PIN and connection address shown on the inviting device.") }
+                    }
+                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+                    .disabled(pin.count != 6 || trimmedAddress.isEmpty || store.joiningPairing)
+                } footer: {
+                    Text("Use the PIN and connection address shown on the inviting device.")
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .disabled(!store.nativeReady)
-        .navigationTitle("Join a Circle").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Join a Circle")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showingScanner) {
+            QRScannerSheetView { scanned in
+                showingScanner = false
+                handleScannedPayload(scanned)
+            }
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func requestCameraAndScan() {
+        cameraDenied = false
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            showingScanner = true
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                Task { @MainActor in
+                    if granted {
+                        showingScanner = true
+                    } else {
+                        cameraDenied = true
+                    }
+                }
+            }
+        default:
+            cameraDenied = true
+        }
+    }
+
+    private func handleScannedPayload(_ payload: String) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: trimmed), url.scheme?.lowercased() == "unisync" {
+            store.handleIncomingURL(url)
+        } else {
+            link = trimmed
+            useLink = true
+            store.pairWithQr(trimmed)
+        }
     }
 }
 
 private struct PairingOfferView: View {
+    private enum OfferMethod: Hashable { case pin, qr }
+
+    @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @State private var method: OfferMethod = .pin
     @State private var visible = false
     @State private var startingPeers: Set<String> = []
     @State private var joined = false
     @State private var copied: String?
+    @State private var savedBrightness: CGFloat?
 
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var active: Bool { visible && scenePhase == .active && store.nativeReady && !joined }
+
+    private func startCurrentOffer() {
+        switch method {
+        case .pin: store.offerPairing()
+        case .qr: store.offerQrPairing()
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if !joined {
+                    Section {
+                        Picker("Pairing method", selection: $method) {
+                            Text("6-digit PIN").tag(OfferMethod.pin)
+                            Text("QR Code").tag(OfferMethod.qr)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
                 if joined {
                     Label("Device paired", systemImage: "checkmark.shield")
+                        .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
+                        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 } else if active, let offer = store.pairingSession {
-                    pinRow(offer)
-                    addressSection(offer)
+                    if method == .pin {
+                        Section("6-digit PIN") {
+                            pinRow(offer)
+                        }
+                        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        addressSection(offer)
+                            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        if let payload = offer.qrPayload {
+                            Section("Scan QR code") {
+                                HStack {
+                                    Spacer()
+                                    QRCodeCardView(payload: payload)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 8)
+                            }
+                            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        }
+                    } else {
+                        if let payload = offer.qrPayload {
+                            Section("Scan QR code") {
+                                HStack {
+                                    Spacer()
+                                    QRCodeCardView(payload: payload)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 8)
+                                Button(copied == "qr" ? "Pairing Link Copied" : "Copy Pairing Link", systemImage: "doc.on.doc") {
+                                    copy(payload, field: "qr", offer: offer)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                        }
+                        Section("Expiration") {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                let seconds = max(0, Int(ceil(offer.expiresAt.timeIntervalSince(context.date))))
+                                Text(seconds > 0 ? "Expires in \(seconds)s" : "Preparing a fresh QR code…")
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                    }
                 } else if active && !store.offeringPairing {
-                    if let message = store.message { Text(message).foregroundStyle(.secondary) }
-                    Button("Try Again", systemImage: "arrow.clockwise") { store.offerPairing() }
+                    Section {
+                        if let message = store.message { Text(message).foregroundStyle(.secondary) }
+                        Button("Try Again", systemImage: "arrow.clockwise") { startCurrentOffer() }
+                            .frame(minHeight: 44)
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 } else if active {
-                    ProgressView("Preparing PIN…")
+                    Section {
+                        ProgressView(method == .pin ? "Preparing PIN…" : "Preparing QR code…")
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
             }
-            .navigationTitle("6-digit PIN").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+            .navigationTitle(method == .pin ? "6-digit PIN" : "Pairing QR Code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
-        .onAppear { startingPeers = Set(store.circle.peers.map(\.id)); visible = true }
-        .onDisappear { visible = false; store.cancelPairing() }
+        .onAppear {
+            startingPeers = Set(store.circle.peers.map(\.id))
+            visible = true
+            boostBrightnessForQR()
+        }
+        .onDisappear {
+            visible = false
+            restoreBrightness()
+            store.cancelPairing()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                restoreBrightness()
+            } else if visible && !joined {
+                boostBrightnessForQR()
+            }
+        }
+        .onChange(of: method) { _, _ in
+            copied = nil
+            store.cancelPairing()
+            if active { startCurrentOffer() }
+        }
         .task(id: active) {
             copied = nil
             guard active else { store.cancelPairing(); return }
-            // Let the app finish forwarding this scene transition to the engine.
             await Task.yield()
-            if active && !Task.isCancelled { store.offerPairing() }
+            if active && !Task.isCancelled { startCurrentOffer() }
         }
         .onChange(of: store.circle.peers.map(\.id)) { _, peers in
-            if !Set(peers).isSubset(of: startingPeers) { joined = true }
+            if !Set(peers).isSubset(of: startingPeers) {
+                joined = true
+                restoreBrightness()
+            }
         }
         .onChange(of: store.pairingSession?.expiresAt) { old, current in
             copied = nil
-            // Only the native timer's expiry renews an offer. Dismissal and completed handshakes disarm it.
-            if active, current == nil, let old, old <= Date() { store.offerPairing() }
+            if active, current == nil, let old, old <= Date() { startCurrentOffer() }
         }
+    }
+
+    private func boostBrightnessForQR() {
+        guard savedBrightness == nil else { return }
+        let screen = currentScreen()
+        savedBrightness = screen?.brightness
+        screen?.brightness = 1.0
+    }
+
+    private func restoreBrightness() {
+        guard let original = savedBrightness else { return }
+        savedBrightness = nil
+        currentScreen()?.brightness = original
+    }
+
+    private func currentScreen() -> UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }?
+            .screen
     }
 
     private func pinRow(_ offer: PairingSession) -> some View {
@@ -173,39 +472,265 @@ private struct PairingOfferView: View {
             let seconds = max(0, Int(ceil(offer.expiresAt.timeIntervalSince(context.date))))
             if seconds > 0 {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(offer.pin).font(.system(.largeTitle, design: .monospaced, weight: .semibold))
+                    Text(offer.pin)
+                        .font(.system(.largeTitle, design: .monospaced, weight: .semibold))
+                        .monospacedDigit()
                         .accessibilityLabel(Text(verbatim: "PIN " + spokenPIN))
                         .accessibilityValue(Text(verbatim: offer.pin))
                         .accessibilityIdentifier("circle.activePIN")
                         .privacySensitive()
-                    Text("New PIN in \(seconds)s").font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("New PIN in \(seconds)s")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
                     Button(copied == "pin" ? "PIN Copied" : "Copy PIN", systemImage: "doc.on.doc") {
                         copy(offer.pin, field: "pin", offer: offer)
-                    }.frame(minHeight: 44)
+                    }
+                    .frame(minHeight: 44)
                 }
-            } else { ProgressView("Preparing the next PIN…") }
+            } else {
+                ProgressView("Preparing the next PIN…")
+            }
         }
     }
 
     private func addressSection(_ offer: PairingSession) -> some View {
         Section {
             if let address = offer.address, !address.isEmpty {
-                Text(address).font(.system(.body, design: .monospaced))
+                Text(address)
+                    .font(.system(.body, design: .monospaced))
                     .accessibilityIdentifier("circle.connectionAddress")
                 Button(copied == "address" ? "Address Copied" : "Copy Address", systemImage: "doc.on.doc") {
                     copy(address, field: "address", offer: offer)
                 }
+                .frame(minHeight: 44)
                 .accessibilityIdentifier("circle.copyAddress")
             } else {
-                Text("No connection address available. Check your network or pair using Nearby.").foregroundStyle(.secondary)
+                Text("No connection address available. Check your network or pair using Nearby.")
+                    .foregroundStyle(.secondary)
             }
-        } header: { Text("Connection address") } footer: { Text("Enter this address and the current PIN on the other device.") }
+        } header: {
+            Text("Connection address")
+        } footer: {
+            Text("Enter this address and the current PIN on the other device, or scan the QR code below.")
+        }
     }
 
     private func copy(_ text: String, field: String, offer: PairingSession) {
         guard active, store.pairingSession?.expiresAt == offer.expiresAt, offer.expiresAt > Date() else { return }
-        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text, "com.unisync.origin": Data()]],
-                                      options: [.localOnly: true, .expirationDate: offer.expiresAt])
+        store.writeLocalText(
+            text,
+            expirationDate: offer.expiresAt,
+            toastMessage: field == "pin" ? "PIN copied" : "Address copied"
+        )
         copied = field
+    }
+}
+
+/// High-contrast white-plate QR code card per `DESIGN.md` §6 (always white quiet zone, even in Dark Mode).
+private struct QRCodeCardView: View {
+    let payload: String
+
+    var body: some View {
+        if let qrImage = Self.generateQRCode(from: payload) {
+            ZStack {
+                Image(uiImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 200, height: 200)
+                UniSyncLogoMark()
+                    .frame(width: 34, height: 34)
+                    .padding(4)
+                    .background(Color(hex: "#FFFFFF"), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .padding(16)
+            .background(Color(hex: "#FFFFFF"), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("UniSync pairing QR code")
+        }
+    }
+
+    private static func generateQRCode(from string: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "H"
+        guard let output = filter.outputImage else { return nil }
+        let colorFilter = CIFilter.falseColor()
+        colorFilter.inputImage = output
+        colorFilter.color0 = CIColor(color: UIColor(UniSyncTokens.color("surface.canvas", .dark)))
+        colorFilter.color1 = CIColor(color: UIColor(UniSyncTokens.color("surface.raised", .light)))
+        let colored = colorFilter.outputImage ?? output
+        let scaled = colored.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+private struct QRScannerSheetView: View {
+    let onScan: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
+                    VisionKitQRScanner(onScan: onScan)
+                } else if AVCaptureDevice.default(for: .video) != nil {
+                    AVFoundationQRScanner(onScan: onScan)
+                } else {
+                    ContentUnavailableView(
+                        "Camera Unavailable",
+                        systemImage: "camera.fill",
+                        description: Text("This device does not have an available camera. Use the 6-digit PIN or pairing link instead.")
+                    )
+                }
+            }
+            .navigationTitle("Scan QR Code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct VisionKitQRScanner: UIViewControllerRepresentable {
+    let onScan: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan) }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let controller = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            qualityLevel: .balanced,
+            recognizesMultipleItems: false,
+            isPinchToZoomEnabled: true,
+            isGuidanceEnabled: true,
+            isHighlightingEnabled: true
+        )
+        controller.delegate = context.coordinator
+        try? controller.startScanning()
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: DataScannerViewController, coordinator: Coordinator) {
+        uiViewController.stopScanning()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onScan: (String) -> Void
+        private var delivered = false
+
+        init(onScan: @escaping (String) -> Void) { self.onScan = onScan }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+            guard !delivered else { return }
+            for item in addedItems {
+                if case .barcode(let barcode) = item, let payload = barcode.payloadStringValue, !payload.isEmpty {
+                    delivered = true
+                    dataScanner.stopScanning()
+                    onScan(payload)
+                    return
+                }
+            }
+        }
+    }
+}
+
+private struct AVFoundationQRScanner: UIViewControllerRepresentable {
+    let onScan: (String) -> Void
+
+    func makeUIViewController(context: Context) -> AVQRScannerViewController {
+        AVQRScannerViewController(onScan: onScan)
+    }
+
+    func updateUIViewController(_ uiViewController: AVQRScannerViewController, context: Context) {}
+}
+
+private final class SendableCaptureSession: @unchecked Sendable {
+    let session = AVCaptureSession()
+}
+
+private final class AVQRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let onScan: (String) -> Void
+    private let captureBox = SendableCaptureSession()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var delivered = false
+
+    init(onScan: @escaping (String) -> Void) {
+        self.onScan = onScan
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        let session = captureBox.session
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            return
+        }
+        session.addInput(input)
+        let metadataOutput = AVCaptureMetadataOutput()
+        guard session.canAddOutput(metadataOutput) else { return }
+        session.addOutput(metadataOutput)
+        metadataOutput.setMetadataObjectsDelegate(self, queue: .main)
+        metadataOutput.metadataObjectTypes = [.qr]
+
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.bounds
+        view.layer.addSublayer(preview)
+        previewLayer = preview
+
+        let box = captureBox
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.session.startRunning()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        let box = captureBox
+        DispatchQueue.global(qos: .userInitiated).async {
+            if box.session.isRunning {
+                box.session.stopRunning()
+            }
+        }
+    }
+
+    nonisolated func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        let code = metadataObjects
+            .compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
+            .first { !$0.isEmpty }
+        guard let code else { return }
+        Task { @MainActor [weak self] in
+            guard let self, !self.delivered else { return }
+            self.delivered = true
+            let box = self.captureBox
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.session.stopRunning()
+            }
+            self.onScan(code)
+        }
     }
 }
