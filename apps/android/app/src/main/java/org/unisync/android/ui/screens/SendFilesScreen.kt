@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,10 +88,19 @@ fun SendFilesScreen(
         ?: recipients.firstOrNull()?.deviceId
     var pickerPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
+    val stateVersion by UniSyncBridge.stateVersion.collectAsState()
     var note by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
 
     val downloadDir = remember(context) { receivedFilesDirectory(context).absolutePath }
+
+    LaunchedEffect(stateVersion) {
+        transfers = withContext(Dispatchers.IO) {
+            val list = runCatching { UniSyncBridge.listTransfers() }.getOrDefault(emptyList())
+            SendStageManager.cleanupCompletedTransfers(context, list)
+            list
+        }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {

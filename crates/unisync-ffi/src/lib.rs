@@ -740,6 +740,10 @@ pub mod core_bridge {
             if on_ios_event.is_some() {
                 cbs.on_ios_event = on_ios_event;
             }
+            drop(cbs);
+            if !device_name.trim().is_empty() {
+                let _ = mr.engine.try_update_device_name(device_name);
+            }
             return ok_str(engine_info_json(&mr.engine, true));
         }
 
@@ -1739,15 +1743,13 @@ pub mod core_bridge {
     }
 
     pub fn set_device_name(device_name: String) -> String {
-        let trimmed = device_name.trim().to_string();
-        if trimmed.is_empty() {
-            return err_str("device_name must not be empty");
-        }
-        match with_engine(|engine| {
-            engine.update_device_name(trimmed.clone());
-            ok_str(serde_json::json!({ "device_name": trimmed }))
-        }) {
-            Ok(resp) => resp,
+        let clean = match unisync_protocol::validate_device_name(&device_name) {
+            Ok(valid) => valid,
+            Err(e) => return err_str(e.to_string()),
+        };
+        match on_runtime(move |engine| async move { engine.update_device_name_async(clean).await }) {
+            Ok(Ok(updated)) => ok_str(serde_json::json!({ "device_name": updated })),
+            Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
         }
     }
@@ -4235,5 +4237,96 @@ mod clipboard_tests {
         let missing = data(take(unsafe { unisync_ffi_promote_item(missing_c.as_ptr()) }));
         assert_eq!(missing["promoted"], false);
         assert!(missing["item"].is_null());
+    }
+
+    #[test]
+    fn ffi_set_device_name_propagates_live_to_paired_peer_and_rejects_invalid_names() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let peer_profile = dir.path().join("mac-peer");
+        let mobile_profile = dir.path().join("android-mobile");
+
+        let mut peer_cfg = EngineConfig::default_for(
+            peer_profile,
+            "PraBookPro".into(),
+            PlatformKind::MacOs,
+        );
+        peer_cfg.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        peer_cfg.enable_mdns = false;
+        peer_cfg.enable_iroh = false;
+        peer_cfg.url_previews_enabled = false;
+
+        let rt = Runtime::new().unwrap();
+        let mac = rt.block_on(UniSyncEngine::start(peer_cfg)).unwrap();
+        let pin = mac
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap();
+
+        let started: serde_json::Value = serde_json::from_str(&core_bridge::start_engine(
+            mobile_profile.to_string_lossy().to_string(),
+            "samsung SM-S928B".into(),
+            PlatformKind::Android,
+            0,
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(started["ok"], true);
+        let _stop = StopEngine;
+        let mobile_id = DeviceId::from_hex(started["data"]["device_id"].as_str().unwrap()).unwrap();
+
+        let paired: serde_json::Value = serde_json::from_str(&core_bridge::pair_with_pin(
+            mac.local_quic_addr().to_string(),
+            pin,
+        ))
+        .unwrap();
+        assert_eq!(paired["ok"], true, "pairing failed: {paired}");
+
+        // Wait for live peer session on Mac before renaming via FFI (from this non-Tokio thread!).
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rt.block_on(mac.connected_peers()).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for FFI mobile engine to connect to Mac peer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        // Reject empty, control-char, and oversized (>256 byte) device names cleanly.
+        for bad in ["", "   ", "Bad\nName", "Bad\x1bName", &"z".repeat(257)] {
+            let resp: serde_json::Value =
+                serde_json::from_str(&core_bridge::set_device_name(bad.into())).unwrap();
+            assert_eq!(resp["ok"], false, "expected error for invalid name {bad:?}");
+        }
+
+        // Rename via FFI from non-Tokio thread -> must propagate LIVE to Mac peer immediately!
+        let renamed_resp: serde_json::Value = serde_json::from_str(&core_bridge::set_device_name(
+            "Prabesh24Ultra".into(),
+        ))
+        .unwrap();
+        assert_eq!(renamed_resp["ok"], true, "rename failed: {renamed_resp}");
+        assert_eq!(renamed_resp["data"]["device_name"], "Prabesh24Ultra");
+
+        let status: serde_json::Value = serde_json::from_str(&core_bridge::get_status()).unwrap();
+        assert_eq!(status["data"]["device_name"], "Prabesh24Ultra");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !mac
+            .active_members()
+            .iter()
+            .any(|m| m.device_id == mobile_id && m.device_name == "Prabesh24Ultra")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Mac peer did not receive live rename from FFI: {:?}",
+                mac.active_members()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        mac.shutdown();
     }
 }

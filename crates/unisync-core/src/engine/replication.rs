@@ -337,7 +337,7 @@ impl UniSyncEngine {
         }))
     }
 
-    pub(super) async fn exchange_mailboxes(&self) {
+    pub(super) async fn exchange_mailboxes(self: &Arc<Self>) {
         let Some(relay) = self.relay.read().expect("relay lock").clone() else {
             return;
         };
@@ -421,6 +421,50 @@ impl UniSyncEngine {
                                         debug!("mailbox clipboard download rule rejected: {error}");
                                     }
                                 }
+                                Ok(WireMessage::CircleUpdate(ep))
+                                    if ep.body.circle_id == circle =>
+                                {
+                                    if let Err(error) = self
+                                        .apply_circle_sync(
+                                            id,
+                                            circle,
+                                            false,
+                                            vec![ep],
+                                            None,
+                                            CircleSyncMode::Push,
+                                        )
+                                        .await
+                                    {
+                                        if matches!(error, EngineError::Storage(_)) {
+                                            break;
+                                        }
+                                        debug!("mailbox circle update rejected: {error}");
+                                    }
+                                }
+                                Ok(WireMessage::CircleSyncResponse {
+                                    circle_id,
+                                    full_chain,
+                                    epochs,
+                                    ..
+                                }) if circle_id == circle => {
+                                    // Never install circle secret key grants from an offline relay.
+                                    if let Err(error) = self
+                                        .apply_circle_sync(
+                                            id,
+                                            circle,
+                                            full_chain,
+                                            epochs,
+                                            None,
+                                            CircleSyncMode::Push,
+                                        )
+                                        .await
+                                    {
+                                        if matches!(error, EngineError::Storage(_)) {
+                                            break;
+                                        }
+                                        debug!("mailbox circle sync rejected: {error}");
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -440,6 +484,64 @@ impl UniSyncEngine {
             }
             let route =
                 relay.checkpoint_key(&hex::encode(compute_relay_routing_tag(outgoing, epoch)));
+            let circle_head_snapshot = {
+                let guard = self.circle.read().expect("circle lock");
+                guard
+                    .as_ref()
+                    .filter(|c| c.circle_id() == circle)
+                    .and_then(|c| {
+                        let hash = c.head_hash().ok()?;
+                        Some((
+                            c.current_epoch(),
+                            hex::encode(hash),
+                            c.snapshot().epoch_chain.clone(),
+                        ))
+                    })
+            };
+            if let Some((head_epoch, head_hash_hex, chain)) = circle_head_snapshot {
+                let key = format!("circle-head/mailbox/{route}");
+                let now = now_unix_ms();
+                let last = self
+                    .storage
+                    .read_config(&key)
+                    .ok()
+                    .flatten()
+                    .and_then(|value| {
+                        serde_json::from_str::<(u64, String, u64)>(&value).ok()
+                    });
+                if !last.is_some_and(|(ep_num, hash_hex, posted)| {
+                    ep_num == head_epoch
+                        && hash_hex == head_hash_hex
+                        && now.saturating_sub(posted) < 12 * 60 * 60 * 1_000
+                }) {
+                    let message = WireMessage::CircleSyncResponse {
+                        circle_id: circle,
+                        full_chain: true,
+                        epochs: chain.clone(),
+                        key_grant: None,
+                    };
+                    let fits_relay = unisync_protocol::encode_frame(&message)
+                        .map(|f| f.len() <= 200 * 1024)
+                        .unwrap_or(false);
+                    let outbound = if fits_relay {
+                        Some(message)
+                    } else {
+                        chain.last().cloned().map(WireMessage::CircleUpdate)
+                    };
+                    if let Some(outbound) = outbound {
+                        if relay
+                            .upload_message(outgoing, epoch, &outgoing_key, &outbound, 86_400)
+                            .await
+                            .is_ok()
+                        {
+                            if let Ok(value) = serde_json::to_string(&(head_epoch, head_hash_hex, now))
+                            {
+                                let _ = self.storage.write_config(&key, &value);
+                            }
+                        }
+                    }
+                }
+            }
             if let Ok(Some(rule)) = self.shared_clipboard_rule(circle) {
                 let key = format!("clipboard-download/mailbox/{route}");
                 let now = now_unix_ms();

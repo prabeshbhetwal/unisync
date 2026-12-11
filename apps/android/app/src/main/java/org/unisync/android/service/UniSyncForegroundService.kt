@@ -89,6 +89,14 @@ class UniSyncForegroundService : Service() {
         if (key == null || key == UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC) {
             incomingPasteQueue.onAutomaticSyncChanged(UniSyncPrefs.automaticClipboardSync(this))
         }
+        if (key == UniSyncPrefs.KEY_DEVICE_NAME && mutableEngineState.value == EngineState.READY) {
+            val clean = UniSyncPrefs.deviceName(this).trim()
+            if (clean.isNotEmpty()) {
+                scope.launch {
+                    runCatching { UniSyncBridge.setDeviceName(clean) }
+                }
+            }
+        }
     }
 
     private val legacyClipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -386,6 +394,11 @@ class UniSyncForegroundService : Service() {
 
     private fun applyPersistedEngineSettings() {
         runCatching { SendStageManager.cleanupOrphanedOnStartup(this) }
+
+        val savedDeviceName = UniSyncPrefs.deviceName(this).trim()
+        if (savedDeviceName.isNotEmpty()) {
+            runCatching { UniSyncBridge.setDeviceName(savedDeviceName) }
+        }
 
         val savedRelayUrl = UniSyncPrefs.relayUrl(this)
         if (savedRelayUrl.isNotBlank()) {

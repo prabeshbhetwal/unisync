@@ -1660,6 +1660,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func setDeviceName(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if trimmed.utf8.count > 256 || trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            hapticWarningCount += 1
+            message = "Device name must be 256 bytes or fewer and cannot contain control characters."
+            return
+        }
+        let previousName = deviceName
         deviceName = trimmed
         sharedDefaults.set(trimmed, forKey: Self.deviceNameKey)
         guard nativeMode else {
@@ -1667,23 +1673,26 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             showToast("Device name updated", symbol: "checkmark.circle.fill", kind: .success)
             return
         }
-        guard nativeReady else {
-            message = "The native engine is not ready."
-            return
-        }
         Task { [weak self] in
+            guard let self else { return }
+            await self.awaitEngineReadyIfStarting()
+            guard self.nativeReady else {
+                self.message = "The native engine is not ready."
+                return
+            }
             let response = await Task.detached(priority: .userInitiated) {
                 UniSyncIOSBridge.shared.setDeviceName(trimmed)
             }.value
-            guard let self else { return }
             do {
                 let updated: NativeDeviceNameResult = try Self.decode(response)
                 self.deviceName = updated.device_name
                 self.sharedDefaults.set(updated.device_name, forKey: Self.deviceNameKey)
                 self.hapticSuccessCount += 1
                 self.showToast("Device name updated", symbol: "checkmark.circle.fill", kind: .success)
-                self.refreshPresence()
+                self.refresh()
             } catch {
+                self.deviceName = previousName
+                self.sharedDefaults.set(previousName, forKey: Self.deviceNameKey)
                 self.message = "Could not update device name: \(error.localizedDescription)"
             }
         }

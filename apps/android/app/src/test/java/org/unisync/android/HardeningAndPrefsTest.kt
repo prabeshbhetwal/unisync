@@ -440,6 +440,44 @@ class HardeningAndPrefsTest {
         assertEquals(UniSyncForegroundService::class.java.name, started.component?.className)
     }
 
+    @Test
+    fun deviceNamePrefsPersistAndStatusReflectsRenamedPeers() {
+        UniSyncPrefs.setDeviceName(context, "  Prabesh24Ultra  ")
+        assertEquals("Prabesh24Ultra", UniSyncPrefs.deviceName(context))
+
+        val status = UniSyncBridge.parseEngineStatus(
+            JSONObject(
+                """{
+                    "device_id": "android-1",
+                    "device_name": "Prabesh24Ultra",
+                    "circle_id": "circle-1",
+                    "circle_epoch": 4,
+                    "quic_addr": "127.0.0.1:14129",
+                    "peers": [
+                        {
+                            "device_id": "android-1",
+                            "device_name": "Prabesh24Ultra",
+                            "platform": "Android",
+                            "is_self": true,
+                            "connected": true
+                        },
+                        {
+                            "device_id": "mac-1",
+                            "device_name": "PraBookPro",
+                            "platform": "macOS",
+                            "is_self": false,
+                            "connected": true,
+                            "transport_tier": "Lan"
+                        }
+                    ]
+                }"""
+            )
+        )
+        assertEquals("Prabesh24Ultra", status.deviceName)
+        assertEquals(2, status.peers.size)
+        assertEquals("PraBookPro", status.peers.first { !it.isSelf }.deviceName)
+    }
+
     private fun setClipTimestamp(ts: Long) {
         ReflectionHelpers.callInstanceMethod<Void>(
             clipboard.primaryClipDescription,

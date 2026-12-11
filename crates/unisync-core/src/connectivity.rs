@@ -33,6 +33,31 @@ impl UniSyncEngine {
         self.connectivity.wake.notify_one();
     }
 
+    /// Re-advertises mDNS TXT metadata (e.g. updated local device name) without disrupting
+    /// live peer connections or iroh transports.
+    pub(super) fn refresh_mdns_advertisement(&self) {
+        self.connectivity.mdns_refresh.store(true, Ordering::Release);
+        self.connectivity.wake.notify_one();
+    }
+
+    /// Keeps cached LAN discovery rows aligned with verified signed circle member names.
+    pub(super) fn update_discovered_member_names(&self, members: &[DeviceProfile]) {
+        let mut nearby = self.connectivity.nearby.write().expect("discovery lock");
+        let mut updated = false;
+        for member in members {
+            if let Some(peer) = nearby.get_mut(&member.device_id) {
+                if peer.device_name != member.device_name {
+                    peer.device_name = member.device_name.clone();
+                    updated = true;
+                }
+            }
+        }
+        drop(nearby);
+        if updated {
+            let _ = self.events.send(EngineEvent::PeerDiscoveryChanged);
+        }
+    }
+
     fn dial_lock(&self, id: DeviceId) -> Arc<AsyncMutex<()>> {
         self.connectivity
             .peers
@@ -239,7 +264,10 @@ impl UniSyncEngine {
                     else { discovery = None; self.reset_discovery(); }
                     false
                 }
-                _ = self.connectivity.wake.notified() => self.connectivity.refresh.load(Ordering::Acquire),
+                _ = self.connectivity.wake.notified() => {
+                    self.connectivity.refresh.load(Ordering::Acquire)
+                        || self.connectivity.mdns_refresh.load(Ordering::Acquire)
+                }
                 _ = timer.tick() => true,
             };
             if check_network {
@@ -250,6 +278,7 @@ impl UniSyncEngine {
                     .collect();
                 let resumed = now.abs_diff(last_tick) > 12_000;
                 let requested = self.connectivity.refresh.swap(false, Ordering::AcqRel);
+                let mdns_requested = self.connectivity.mdns_refresh.swap(false, Ordering::AcqRel);
                 let changed = requested || interfaces != routes || resumed;
                 last_tick = now;
                 if changed {
@@ -285,6 +314,13 @@ impl UniSyncEngine {
                         tokio::spawn(async move {
                             transport.endpoint().network_change().await;
                         });
+                    }
+                } else if mdns_requested {
+                    // Re-register mDNS with updated local profile metadata (e.g. new device_name)
+                    // without dropping live links or kicking iroh's network_change path.
+                    discovery = None;
+                    if let Some(daemon) = self.mdns.lock().expect("mdns lock").take() {
+                        daemon.shutdown();
                     }
                 }
                 let config = self.config.read().expect("config lock").clone();
@@ -494,6 +530,7 @@ pub(super) struct Connectivity {
     nearby: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
     wake: Notify,
     refresh: AtomicBool,
+    mdns_refresh: AtomicBool,
     pub(super) stopped: AtomicBool,
 }
 
@@ -1102,7 +1139,7 @@ impl UniSyncEngine {
                     "circle or engine changed during handshake".into(),
                 ));
             }
-            self.member_profile(id)?;
+            let verified_member = self.member_profile(id)?;
             if let Some(current) = links.get(&id) {
                 if selection.retain(current, &link) {
                     link.close(b"duplicate connection");
@@ -1121,7 +1158,7 @@ impl UniSyncEngine {
             state.diagnostics.next_retry_ms = None;
             let _ = self.events.send(EngineEvent::PeerConnected {
                 device_id: id,
-                device_name: profile.device_name.clone(),
+                device_name: verified_member.device_name,
                 tier: link.tier,
             });
         }

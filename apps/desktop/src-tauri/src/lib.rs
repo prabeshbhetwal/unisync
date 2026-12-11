@@ -2857,15 +2857,23 @@ async fn complete_setup(
             .map_err(|e| e.to_string())??;
     }
     let clean_name = device_name.trim().to_string();
-    if !clean_name.is_empty() {
-        state.engine.update_device_name(clean_name.clone());
-    }
+    let updated_name = if !clean_name.is_empty() {
+        Some(
+            state
+                .engine
+                .update_device_name_async(clean_name)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let (policy, snapshot) = {
         let mut prefs = write_unpoisoned(&state.prefs);
         prefs.setup_completed = true;
         prefs.capture_enabled = enable_capture;
-        if !clean_name.is_empty() {
-            prefs.device_name = Some(clean_name);
+        if let Some(name) = updated_name {
+            prefs.device_name = Some(name);
         }
         prefs.autostart = autostart;
         let policy = PrivacyPolicyConfig {
@@ -2888,17 +2896,18 @@ async fn set_device_name(
     state: State<'_, Arc<AppState>>,
     device_name: String,
 ) -> Result<(), String> {
-    let clean = device_name.trim().to_string();
-    if clean.is_empty() {
-        return Ok(());
-    }
-    state.engine.update_device_name(clean.clone());
+    let clean = state
+        .engine
+        .update_device_name_async(device_name)
+        .await
+        .map_err(|e| e.to_string())?;
     let snapshot = {
         let mut prefs = write_unpoisoned(&state.prefs);
         prefs.device_name = Some(clean);
         prefs.clone()
     };
     persist_prefs_async(state.inner(), snapshot).await?;
+    refresh_tray(&app, state.inner()).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -3369,14 +3378,6 @@ pub fn run() {
             ))
             .map_err(|error| format!("failed to publish the CLI endpoint: {error}"))?;
 
-            if engine.active_members().len() == 1 {
-                let real_name = prefs
-                    .device_name
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(detect_os_device_name);
-                engine.update_device_name(real_name);
-            }
             if !prefs.setup_completed && engine.active_members().len() > 1 {
                 prefs.setup_completed = true;
                 engine.update_privacy_config(PrivacyPolicyConfig {
