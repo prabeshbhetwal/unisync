@@ -121,6 +121,7 @@ func e2eeToolbarItem(
     status: CircleStatus,
     accessibilityID: String? = "app.encryptionHelp"
 ) -> some ToolbarContent {
+#if compiler(>=6.2)
     if #available(iOS 26.0, *) {
         ToolbarItem(placement: placement) {
             E2EEStatusChip(status: status, accessibilityID: accessibilityID)
@@ -131,6 +132,11 @@ func e2eeToolbarItem(
             E2EEStatusChip(status: status, accessibilityID: accessibilityID)
         }
     }
+#else
+    ToolbarItem(placement: placement) {
+        E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+    }
+#endif
 }
 
 struct TransportTierBadge: View {
