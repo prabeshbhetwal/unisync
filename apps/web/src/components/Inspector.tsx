@@ -25,6 +25,7 @@ interface Props {
   item?: Clip;
   change: (item: Clip) => void;
   copy: (item: Clip, plain?: boolean) => void;
+  promote?: (item: Clip) => void;
   remove: (item: Clip) => void;
   close: () => void;
   send?: (item: Clip) => void;
@@ -35,6 +36,7 @@ export function Inspector({
   item,
   change,
   copy,
+  promote,
   remove,
   close,
   send,
@@ -167,6 +169,7 @@ export function Inspector({
                       navigator.clipboard.writeText(value).then(
                         () => {
                           flashCopied("fmt-" + name);
+                          promote?.(item);
                           notify(name + " copied");
                         },
                         () => notify("Clipboard permission required"),
@@ -248,6 +251,12 @@ export function Inspector({
               <dd>{item.source}</dd>
               <dt>Captured</dt>
               <dd>{new Date(item.created).toLocaleString()}</dd>
+              {(item.updated ?? item.created) > item.created + 1000 && (
+                <>
+                  <dt>Last copied</dt>
+                  <dd>{new Date(item.updated!).toLocaleString()}</dd>
+                </>
+              )}
               <dt>Size</dt>
               <dd>
                 {bytes(

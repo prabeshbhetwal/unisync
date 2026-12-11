@@ -99,7 +99,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var queueDrainTask: Task<Void, Never>?
     private var pendingArrival: RemoteArrival?
     private var automaticPasteGeneration = 0
-    private var lastAutoAppliedRemoteID: UUID?
+    private var lastAutoAppliedRemote: (id: UUID, updatedAt: Date)?
     private var pairingExpiration: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
     private var appActive = true
@@ -760,10 +760,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     ) {
         #if canImport(UIKit)
         guard canAutoApplyRemotePaste(generation: generation) else { return }
-        if let localDeviceID, let origin = item.originDeviceId, origin == localDeviceID { return }
+        if let localDeviceID, let sender = item.updatedDeviceId ?? item.originDeviceId, sender == localDeviceID { return }
         // Never auto-pull a full image or apply a file/image to system clipboard on arrival.
         guard item.type != .file, item.type != .image else { return }
-        guard lastAutoAppliedRemoteID != item.id else { return }
+        if let last = lastAutoAppliedRemote, last.id == item.id, item.updatedAt <= last.updatedAt { return }
 
         let currentCount = UIPasteboard.general.changeCount
         if let observed = lastObservedPasteboardChangeCount,
@@ -777,7 +777,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             return
         }
 
-        lastAutoAppliedRemoteID = item.id
+        lastAutoAppliedRemote = (item.id, item.updatedAt)
         copyTask?.cancel()
         copyTask = Task { [weak self] in
             guard let self else { return }
@@ -1340,7 +1340,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     /// Writes local-only text to `UIPasteboard.general` tagged with `com.unisync.origin`
     /// and updates `ownPasteboardChange` + `lastObservedPasteboardChangeCount` so UniSync
     /// never mistakes its own write for an external local copy or echo.
-    func writeLocalText(_ value: String, expirationDate: Date? = nil, toastMessage: String? = "Copied") {
+    func writeLocalText(
+        _ value: String,
+        expirationDate: Date? = nil,
+        toastMessage: String? = "Copied",
+        promoteItemID: UUID? = nil
+    ) {
         #if canImport(UIKit)
         let pasteboard = UIPasteboard.general
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
@@ -1356,6 +1361,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         hapticSuccessCount += 1
         if let toastMessage {
             showToast(toastMessage, symbol: "doc.on.doc.fill", kind: .success)
+        }
+        if let promoteItemID {
+            Task { [weak self] in
+                await self?.promoteRecopiedItem(promoteItemID)
+            }
         }
         #endif
     }
@@ -1380,6 +1390,28 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         #endif
     }
 
+    private func promoteRecopiedItem(_ itemID: UUID) async {
+        guard nativeMode, nativeReady else {
+            if let existing = items.first(where: { $0.id == itemID }) {
+                var promoted = existing
+                promoted.updatedAt = Date()
+                items = PasteItem.promoteInList(items, promoted: promoted)
+            }
+            return
+        }
+        do {
+            let result: NativePromoteResult = try await Task.detached {
+                try Self.decode(UniSyncIOSBridge.shared.promoteItem(itemID))
+            }.value
+            if let record = result.item {
+                items = PasteItem.promoteInList(items, promoted: record.item)
+            }
+        } catch {
+            // Best-effort promotion; the local clipboard write already succeeded.
+        }
+        refresh()
+    }
+
     #if canImport(UIKit)
     private func copyItems(_ copies: [PasteItem], plainText: Bool = false) {
         guard appActive, !copies.isEmpty else { return }
@@ -1390,6 +1422,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 for (index, item) in copies.enumerated() {
                     if index > 0 { try await Task.sleep(for: .seconds(1)) }
                     try await self.writeClipboard(item, plainText: plainText)
+                    await self.promoteRecopiedItem(item.id)
                 }
                 self.hapticSuccessCount += 1
                 self.showToast(

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha";
 import { encode } from "cborg";
-import { clip, colorContrast, middleTruncate } from "../src/clips";
+import { clip, clipTimestamp, colorContrast, middleTruncate, promoteClipInList } from "../src/clips";
 import {
   endpoint,
   inspectUri,
@@ -107,6 +107,15 @@ describe("relay crypto and wire compatibility", () => {
     const opened = await openClip(access, sealed);
     expect(opened?.text).toBe("Hello from UniSync Web");
     expect(opened?.kind).toBe("text");
+
+    // Promoted clip preserves distinct created (yesterday) and updated (today) timestamps over relay.
+    const now = Date.now();
+    const yesterday = now - 24 * 60 * 60 * 1000;
+    const promoted = { ...original, created: yesterday, updated: now };
+    const sealedPromoted = await sealClip(access, promoted);
+    const openedPromoted = await openClip(access, sealedPromoted);
+    expect(openedPromoted?.created).toBe(yesterday);
+    expect(openedPromoted?.updated).toBe(now);
 
     // 70,000 4-byte emoji = 140,000 UTF-16 code units (< 200,000) but 280,000 UTF-8 bytes (> 200,000)
     const multiByte = clip("🚀".repeat(70_000), "text", "Browser");
@@ -389,5 +398,22 @@ describe("web clip presentation helpers", () => {
     expect(white.darkGrade).toBe("AAA");
     expect(white.vsWhite).toBe(1);
     expect(white.whiteGrade).toBe("Fail");
+  });
+
+  test("promoteClipInList promotes older clips to the top without duplicating rows", () => {
+    const now = 2_000_000_000;
+    const yesterday = now - 86_400_000;
+    const pinnedOld = { ...clip("pinned old"), id: "p-old", pinned: true, created: yesterday, updated: yesterday };
+    const pinnedNew = { ...clip("pinned new"), id: "p-new", pinned: true, created: now - 10, updated: now - 10 };
+    const today = { ...clip("today"), id: "today", created: now - 5, updated: now - 5 };
+    const old = { ...clip("yesterday"), id: "old", created: yesterday, updated: yesterday };
+
+    const afterUnpinned = promoteClipInList([pinnedNew, pinnedOld, today, old], "old", now);
+    expect(afterUnpinned.map((c) => c.id)).toEqual(["p-new", "p-old", "old", "today"]);
+    expect(afterUnpinned.find((c) => c.id === "old")?.created).toBe(yesterday);
+    expect(clipTimestamp(afterUnpinned.find((c) => c.id === "old")!)).toBeGreaterThanOrEqual(now);
+
+    const afterPinned = promoteClipInList(afterUnpinned, "p-old", now);
+    expect(afterPinned.map((c) => c.id)).toEqual(["p-old", "p-new", "old", "today"]);
   });
 });

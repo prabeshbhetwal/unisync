@@ -57,14 +57,19 @@ export const api = {
   fileItemAction: (itemId: string, action: "open" | "download") =>
     invoke<string | null>("file_item_action", { itemId, action }),
   openLink: (itemId: string) => invoke<void>("open_link", { itemId }),
-  copyValue: (value: string) => invoke<void>("copy_value", { value }),
+  copyValue: (value: string, promoteItemId?: string | null) =>
+    invoke<PasteItemDto | null>("copy_value", {
+      value,
+      promoteItemId: promoteItemId ?? null,
+    }),
   setRemoteArrivals: (enabled: boolean) => invoke<void>("set_remote_arrivals", { enabled }),
 
-  pasteItem: (itemId: string, plainTextOnly = false, autoPaste = true) =>
-    invoke<void>("paste_item", {
+  pasteItem: (itemId: string, plainTextOnly = false, autoPaste = true, promote = true) =>
+    invoke<PasteItemDto | null>("paste_item", {
       itemId,
       plainTextOnly,
       autoPaste,
+      promote,
     }),
 
   pasteSequential: (itemIds: string[], plainTextOnly = false) =>

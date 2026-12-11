@@ -39,7 +39,8 @@ data class PasteItem(
     val keptOffline: Boolean = false,
     val thumbnailB64: String? = null,
     val ocrText: String? = null,
-    val urlTitle: String? = null
+    val urlTitle: String? = null,
+    val updatedDeviceId: String? = null
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
 }
@@ -243,6 +244,7 @@ object UniSyncBridge {
     private external fun nativeRespondToNearbyPairing(requestId: String, approve: Boolean): String
     private external fun nativeDeleteItem(itemId: String, localOnly: Boolean): String
     private external fun nativeRestoreItem(itemId: String): String
+    private external fun nativePromoteItem(itemId: String): String
     private external fun nativeEditText(itemId: String, newText: String, newHtml: String): String
     private external fun nativeSetTags(itemId: String, tagsJson: String): String
     private external fun nativeSetOcrText(itemId: String, ocrText: String): String
@@ -634,6 +636,22 @@ object UniSyncBridge {
         return res
     }
 
+    fun promoteItem(itemId: String): PasteItem? {
+        if (!libraryLoaded) return null
+        return try {
+            val resp = JSONObject(nativePromoteItem(itemId))
+            if (!resp.optBoolean("ok", false)) return null
+            val data = resp.optJSONObject("data") ?: return null
+            val promoted = data.optJSONObject("item")?.let { parsePasteItem(it) }
+            if (data.optBoolean("promoted", false)) {
+                bumpStateVersion()
+            }
+            promoted
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        }
+    }
+
     fun editText(itemId: String, newText: String, newHtml: String? = null): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeEditText(itemId, newText, newHtml ?: ""))
@@ -722,7 +740,8 @@ object UniSyncBridge {
             keptOffline = o.optBoolean("kept_offline"),
             thumbnailB64 = o.optNonBlankString("thumbnail_b64"),
             ocrText = o.optNonBlankString("ocr_text"),
-            urlTitle = o.optNonBlankString("url_title")
+            urlTitle = o.optNonBlankString("url_title"),
+            updatedDeviceId = o.optNonBlankString("updated_device_id")
         )
     }
 }

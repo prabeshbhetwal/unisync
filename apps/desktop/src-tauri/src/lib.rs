@@ -1780,10 +1780,29 @@ async fn paste_item(
     item_id: String,
     plain_text_only: bool,
     auto_paste: bool,
-) -> Result<(), String> {
+    promote: Option<bool>,
+) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
     let rec = state.record(&item_id)?;
+    let rec_id = rec.id;
     state.write_to_os_clipboard(rec, plain_text_only).await?;
+
+    let promoted_dto = if promote.unwrap_or(true) {
+        match state.engine.promote_item(rec_id).await {
+            Ok(Some(promoted)) => Some(state.record_to_dto(&promoted)),
+            Ok(None) => None,
+            Err(err) => {
+                warn!(
+                    item_id = %rec_id,
+                    error = %err,
+                    "failed to promote re-copied clipboard item"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     if auto_paste {
         let target_hwnd = state.last_external_hwnd.load(Ordering::Relaxed);
@@ -1792,11 +1811,15 @@ async fn paste_item(
         }
         send_paste_keystroke(target_hwnd).await?;
     }
-    Ok(())
+    Ok(promoted_dto)
 }
 
 #[tauri::command]
-async fn copy_value(state: State<'_, Arc<AppState>>, value: String) -> Result<(), String> {
+async fn copy_value(
+    state: State<'_, Arc<AppState>>,
+    value: String,
+    promote_item_id: Option<String>,
+) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
     let device = state.engine.device_id();
     let stamp = HlcTimestamp::zero(device);
@@ -1830,7 +1853,15 @@ async fn copy_value(state: State<'_, Arc<AppState>>, value: String) -> Result<()
         expires_at_ms: None,
         relay_seen: Vec::new(),
     };
-    state.write_to_os_clipboard(record, true).await
+    state.write_to_os_clipboard(record, true).await?;
+    if let Some(item_id) = promote_item_id {
+        if let Ok(uuid) = Uuid::parse_str(&item_id) {
+            if let Ok(Some(promoted)) = state.engine.promote_item(uuid).await {
+                return Ok(Some(state.record_to_dto(&promoted)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[tauri::command]
@@ -1856,7 +1887,15 @@ async fn paste_sequential(
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     for (index, record) in records.into_iter().enumerate() {
+        let rec_id = record.id;
         state.write_to_os_clipboard(record, plain_text_only).await?;
+        if let Err(err) = state.engine.promote_item(rec_id).await {
+            warn!(
+                item_id = %rec_id,
+                error = %err,
+                "failed to promote sequentially pasted clipboard item"
+            );
+        }
         send_paste_keystroke(target_hwnd).await?;
         if index + 1 < count {
             tokio::time::sleep(Duration::from_millis(920)).await;
@@ -3556,7 +3595,7 @@ pub fn run() {
                         let mut mark_changed = false;
                         match res {
                             Ok(EngineEvent::RemotePasteReceived(record)) => {
-                                let name = st.peer_name_for(record.origin_device_id);
+                                let name = st.peer_name_for(record.updated_hlc.node_id);
                                 let preview = match record.primary_type {
                                     PasteType::Image => "Image".into(),
                                     PasteType::File => {

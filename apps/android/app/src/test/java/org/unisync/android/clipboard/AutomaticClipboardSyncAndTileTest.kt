@@ -30,6 +30,7 @@ import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.service.quickTileCaptureIntent
 import org.unisync.android.ui.ClipboardGrabActivity
 import org.unisync.android.ui.MainActivity
+import org.unisync.android.ui.state.promotePasteItemInList
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncPrefsState
 
@@ -312,6 +313,74 @@ class AutomaticClipboardSyncAndTileTest {
         assertTrue(controller.get().isFinishing)
     }
 
+    @Test
+    fun incomingPasteQueueAcceptsPromotedOlderRemoteClipAndRepeatedRecopies() {
+        val queue = IncomingPasteQueue()
+
+        // Newer clip B arrives first (revision 30).
+        val first = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-b", "Today clip", createdMs = 30, updatedMs = 30),
+                nowMs = 40,
+                automaticSyncEnabled = true,
+                accessVersion = 1L
+            )
+        )
+        assertEquals(30L, first.revision)
+
+        // Older clip A (created yesterday = 10) is re-copied on Mac -> arrives with updatedMs = 50.
+        val promoted = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-a", "Yesterday clip", createdMs = 10, updatedMs = 50),
+                nowMs = 55,
+                automaticSyncEnabled = true,
+                accessVersion = 1L
+            )
+        )
+        assertEquals("id-a", promoted.item.id)
+        assertEquals(50L, promoted.revision)
+
+        // Duplicate delivery of the exact same revision is ignored.
+        val duplicate = queue.onRemotePaste(
+            item = textItem("id-a", "Yesterday clip", createdMs = 10, updatedMs = 50),
+            nowMs = 56,
+            automaticSyncEnabled = true,
+            accessVersion = 1L
+        )
+        assertNull(duplicate)
+
+        // Re-copying clip A a second time with a newer updatedMs = 60 IS accepted!
+        val promotedAgain = requireNotNull(
+            queue.onRemotePaste(
+                item = textItem("id-a", "Yesterday clip", createdMs = 10, updatedMs = 60),
+                nowMs = 65,
+                automaticSyncEnabled = true,
+                accessVersion = 1L
+            )
+        )
+        assertEquals("id-a", promotedAgain.item.id)
+        assertEquals(60L, promotedAgain.revision)
+    }
+
+    @Test
+    fun promotePasteItemInListReordersWithoutDuplicationAndRespectsPins() {
+        val pinnedOld = textItem("p-old", "Pinned old", createdMs = 100, updatedMs = 100).copy(isPinned = true)
+        val pinnedNew = textItem("p-new", "Pinned new", createdMs = 200, updatedMs = 200).copy(isPinned = true)
+        val today = textItem("today", "Today", createdMs = 300, updatedMs = 300)
+        val yesterday = textItem("yesterday", "Yesterday", createdMs = 50, updatedMs = 50)
+
+        val bumpedYesterday = yesterday.copy(updatedMs = 400)
+        val afterUnpinned = promotePasteItemInList(
+            listOf(pinnedNew, pinnedOld, today, yesterday),
+            bumpedYesterday
+        )
+        assertEquals(listOf("p-new", "p-old", "yesterday", "today"), afterUnpinned.map { it.id })
+
+        val bumpedPinned = pinnedOld.copy(updatedMs = 500)
+        val afterPinned = promotePasteItemInList(afterUnpinned, bumpedPinned)
+        assertEquals(listOf("p-old", "p-new", "yesterday", "today"), afterPinned.map { it.id })
+    }
+
     private fun setLocalClipboard(text: String, revision: Long) {
         clipboard.setPrimaryClip(ClipData.newPlainText("Other app", text))
         ReflectionHelpers.callInstanceMethod<Void>(
@@ -321,11 +390,16 @@ class AutomaticClipboardSyncAndTileTest {
         )
     }
 
-    private fun textItem(id: String, text: String, createdMs: Long) = PasteItem(
+    private fun textItem(
+        id: String,
+        text: String,
+        createdMs: Long,
+        updatedMs: Long = createdMs
+    ) = PasteItem(
         id = id,
         originDeviceId = "peer-1",
         originDeviceName = "Synthetic Mac",
-        updatedMs = createdMs,
+        updatedMs = updatedMs,
         primaryType = "Text",
         previewText = text,
         sourceAppName = null,

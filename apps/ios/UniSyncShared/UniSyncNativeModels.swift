@@ -12,6 +12,8 @@ struct NativeRecord: Decodable, Sendable {
     let origin_device_id: String?
     let origin_device_name: String
     let created_ms: Double
+    let updated_ms: Double?
+    let updated_device_id: String?
     let primary_type: String
     let preview_text: String
     let source_app_name: String?
@@ -40,6 +42,8 @@ struct NativeRecord: Decodable, Sendable {
         case "File": type = .file
         default: type = .plainText
         }
+        let createdDate = Date(timeIntervalSince1970: created_ms / 1000)
+        let updatedDate = Date(timeIntervalSince1970: (updated_ms ?? created_ms) / 1000)
         return PasteItem(
             id: id,
             type: type,
@@ -47,9 +51,11 @@ struct NativeRecord: Decodable, Sendable {
             pinned: is_pinned,
             tags: tags,
             originDeviceId: origin_device_id,
+            updatedDeviceId: updated_device_id,
             sourceDevice: origin_device_name,
             sourceApp: source_app_name,
-            createdAt: Date(timeIntervalSince1970: created_ms / 1000),
+            createdAt: createdDate,
+            updatedAt: updatedDate,
             cached: blob_cached,
             keptOffline: kept_offline ?? false,
             byteSize: total_size_bytes,
@@ -146,6 +152,10 @@ struct NativeRebasePathsResult: Decodable, Sendable {
 }
 struct NativeClipboardDeliveryStatus: Decodable, Sendable {
     let acknowledged_device_ids: [String]
+}
+struct NativePromoteResult: Decodable, Sendable {
+    let promoted: Bool
+    let item: NativeRecord?
 }
 
 struct NativeTextInput: Encodable, Sendable {

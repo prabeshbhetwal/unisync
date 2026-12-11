@@ -65,6 +65,7 @@ char *unisync_ffi_materialize_item(const char *item_id, const char *out_path);
 char *unisync_ffi_set_pinned(const char *item_id, bool pinned);
 char *unisync_ffi_delete_item(const char *item_id, bool local_only);
 char *unisync_ffi_restore_item(const char *item_id);
+char *unisync_ffi_promote_item(const char *item_id);
 char *unisync_ffi_edit_text(const char *item_id, const char *new_text, const char *new_html);
 char *unisync_ffi_set_tags(const char *item_id, const char *tags_json);
 char *unisync_ffi_set_ocr_text(const char *item_id, const char *ocr_text);

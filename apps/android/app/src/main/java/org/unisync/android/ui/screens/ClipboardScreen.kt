@@ -56,7 +56,9 @@ import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.ClipFilter
+import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.isToday
+import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -268,7 +270,12 @@ fun ClipboardScreen(
             onSaveEdit = { text -> actions.editClip(detailItem, text) },
             attachmentRequest = actions.attachmentRequest(detailItem),
             onRequestAttachment = { actions.requestAttachment(detailItem, it) },
-            onCopyValue = actions::copyValue
+            onCopyValue = { value ->
+                actions.copyValue(
+                    value,
+                    sourceItem = detailItem.takeIf { it.kind() == ClipKind.COLOR }
+                )
+            }
         )
     }
 

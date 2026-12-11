@@ -189,6 +189,10 @@ struct PasteDetailSheet: View {
                     if let app = item.sourceApp { LabeledContent("App", value: app) }
                     LabeledContent("Captured", value: item.createdAt.formatted())
                         .monospacedDigit()
+                    if liveItem.updatedAt.timeIntervalSince(item.createdAt) > 1 {
+                        LabeledContent("Last copied", value: liveItem.updatedAt.formatted())
+                            .monospacedDigit()
+                    }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             }
@@ -277,7 +281,7 @@ struct PasteDetailSheet: View {
                     .foregroundStyle(.secondary)
             }
             ForEach([color.hex, color.rgb, color.hsl], id: \.self) { value in
-                Button(value) { copyText(value) }
+                Button(value) { copyText(value, promoteItemID: item.id) }
                     .font(.system(.body, design: .monospaced))
                     .frame(minHeight: 44)
             }
@@ -373,8 +377,8 @@ struct PasteDetailSheet: View {
         }
     }
 
-    private func copyText(_ value: String) {
-        store.writeLocalText(value, toastMessage: "Copied")
+    private func copyText(_ value: String, promoteItemID: UUID? = nil) {
+        store.writeLocalText(value, toastMessage: "Copied", promoteItemID: promoteItemID)
     }
 
     private func presentDocumentExporter(urls: [URL]) {

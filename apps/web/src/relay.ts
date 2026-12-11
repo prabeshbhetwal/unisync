@@ -218,12 +218,17 @@ export async function sealClip(session: Session, item: Clip) {
   if (item.kind === "html" || item.blob)
     reps.push(rep("Text", "text/plain", utf8.encode(plain(item))));
   const node = origin(),
-    clock = { physical_ms: item.created, logical: 0, node_id: node };
+    createdClock = { physical_ms: item.created, logical: 0, node_id: node },
+    updatedClock = {
+      physical_ms: Math.max(item.created, item.updated ?? item.created),
+      logical: 0,
+      node_id: node,
+    };
   const record = {
     id: unhex(item.id.replaceAll("-", ""), 16),
     origin_device_id: node,
-    created_hlc: clock,
-    updated_hlc: clock,
+    created_hlc: createdClock,
+    updated_hlc: updatedClock,
     primary_type: type,
     content_hash: Array.from(blake3(data)),
     representations: reps,
@@ -331,6 +336,10 @@ export async function openClip(
   if (!(r.id instanceof Uint8Array) || r.id.length !== 16) return;
   const captured = Number(r.created_hlc?.physical_ms);
   if (!Number.isFinite(new Date(captured).getTime())) return;
+  const updatedRaw = Number(r.updated_hlc?.physical_ms);
+  const updated = Number.isFinite(new Date(updatedRaw).getTime())
+    ? Math.max(captured, updatedRaw)
+    : captured;
   const raw = hex(r.id);
   const reps = Array.isArray(r.representations) ? r.representations : [];
   const rep = reps.find(
@@ -345,6 +354,7 @@ export async function openClip(
   const common = {
     id: formatUuid(raw),
     created: captured,
+    updated,
     source,
     pinned: Boolean(r.is_pinned),
     tags: Array.isArray(r.tags)

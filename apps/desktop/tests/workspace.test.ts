@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ClipCard, colorContrast, Inspector, type ClipActions } from "../src/clips";
-import { computeRangeSelection } from "../src/history";
+import { computeRangeSelection, historySectionFor, promoteClipInList } from "../src/history";
 import {
   applyPinInputEdit,
   bestLocalAddress,
@@ -472,6 +472,63 @@ describe("workspace pure helpers", () => {
     expect(white.vsBlack).toBeGreaterThan(19);
     expect(white.blackGrade).toBe("AAA");
   });
+
+  test("promoteClipInList and historySectionFor promote older clips to Today index 0 without duplication", () => {
+    const now = new Date(2026, 6, 15, 14, 30, 0).getTime();
+    const yesterday = now - 24 * 60 * 60 * 1000;
+    const pinnedOld = makeClip({
+      id: "pinned-old",
+      is_pinned: true,
+      created_ms: yesterday - 10_000,
+      updated_ms: yesterday - 10_000,
+    });
+    const pinnedNew = makeClip({
+      id: "pinned-new",
+      is_pinned: true,
+      created_ms: now - 5_000,
+      updated_ms: now - 5_000,
+    });
+    const todayClip = makeClip({
+      id: "today-clip",
+      is_pinned: false,
+      created_ms: now - 2_000,
+      updated_ms: now - 2_000,
+    });
+    const yesterdayClip = makeClip({
+      id: "yesterday-clip",
+      is_pinned: false,
+      created_ms: yesterday,
+      updated_ms: yesterday,
+    });
+
+    expect(historySectionFor(yesterdayClip, now)).toBe("Yesterday");
+    expect(historySectionFor(todayClip, now)).toBe("Today");
+    expect(historySectionFor(pinnedOld, now)).toBe("Pinned");
+
+    // Promote yesterday's unpinned clip to now: stays unpinned (after pinned), beats todayClip, groups under Today.
+    const bumpedYesterday: PasteItemDto = { ...yesterdayClip, updated_ms: now };
+    expect(historySectionFor(bumpedYesterday, now)).toBe("Today");
+    const afterUnpinned = promoteClipInList(
+      [pinnedNew, pinnedOld, todayClip, yesterdayClip],
+      bumpedYesterday,
+    );
+    expect(afterUnpinned.map(c => c.id)).toEqual([
+      "pinned-new",
+      "pinned-old",
+      "yesterday-clip",
+      "today-clip",
+    ]);
+
+    // Promote older pinned clip to now + 1000: moves to index 0 among pinned items with no duplicate.
+    const bumpedPinned: PasteItemDto = { ...pinnedOld, updated_ms: now + 1000 };
+    const afterPinned = promoteClipInList(afterUnpinned, bumpedPinned);
+    expect(afterPinned.map(c => c.id)).toEqual([
+      "pinned-old",
+      "pinned-new",
+      "yesterday-clip",
+      "today-clip",
+    ]);
+  });
 });
 
 describe("workspace SSR regressions", () => {
@@ -864,6 +921,48 @@ describe("workspace SSR regressions", () => {
     expect(inspectorHtml).toContain("vs White");
     expect(inspectorHtml).toContain("vs Dark");
     expect(inspectorHtml).toContain("Token Formatter");
+
+    // Promoted clip created yesterday and re-copied now displays "Just now" on ClipCard
+    // and both "Captured" and "Last copied" in Inspector.
+    const now = Date.now();
+    const promotedClip = makeClip({
+      id: "clip-promoted-1",
+      primary_type: "Text",
+      preview_text: "Re-copied text from yesterday",
+      file_name: null,
+      file_entries: [],
+      mime_type: null,
+      total_size_bytes: 29,
+      created_ms: now - 36 * 60 * 60 * 1000,
+      updated_ms: now - 1000,
+    });
+    const promotedCardHtml = renderToStaticMarkup(
+      React.createElement(ClipCard, {
+        item: promotedClip,
+        selfId: "dev-self",
+        active: false,
+        sequence: 0,
+        fresh: false,
+        now,
+        onSelect: () => {},
+        onToggle: () => {},
+        actions: noopClipActions,
+        onOcr: () => {},
+        dragItems: [],
+      }),
+    );
+    expect(promotedCardHtml).toContain(">Just now<");
+    const promotedInspectorHtml = renderToStaticMarkup(
+      React.createElement(Inspector, {
+        item: promotedClip,
+        actions: noopClipActions,
+        onClose: () => {},
+        startAction: null,
+        nativeClipboard: true,
+      }),
+    );
+    expect(promotedInspectorHtml).toContain("<dt>Captured</dt>");
+    expect(promotedInspectorHtml).toContain("<dt>Last copied</dt>");
   });
 
   test("design/tokens.json maintains WCAG AA >= 4.5:1 contrast for light tertiary text and code comments", () => {

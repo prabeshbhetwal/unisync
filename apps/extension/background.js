@@ -412,14 +412,28 @@ async function dispatchVault(msg) {
       );
       const previous = existing >= 0 ? items.splice(existing, 1)[0] : null;
       const id = previous?.id || crypto.randomUUID();
+      const stamp = Date.now();
       createdId = id;
       items.unshift({
         ...item,
         id,
         pinned: previous?.pinned || false,
-        createdAt: Date.now(),
+        createdAt: previous?.createdAt || stamp,
+        updatedAt: stamp,
       });
       changed = true;
+      break;
+    }
+    case "PROMOTE_ITEM": {
+      const item = items.find((i) => i.id === msg.id && !i.removedUntil);
+      if (item) {
+        const maxTs = items.reduce(
+          (max, entry) => Math.max(max, entry.updatedAt ?? entry.createdAt ?? 0),
+          0,
+        );
+        item.updatedAt = Math.max(Date.now(), maxTs + 1);
+        changed = true;
+      }
       break;
     }
     case "TOGGLE_PIN":
@@ -439,7 +453,9 @@ async function dispatchVault(msg) {
   }
 
   items.sort(
-    (a, b) => Number(b.pinned) - Number(a.pinned) || b.createdAt - a.createdAt,
+    (a, b) =>
+      Number(b.pinned) - Number(a.pinned) ||
+      (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt),
   );
   let recent = 0;
   const kept = items.filter(

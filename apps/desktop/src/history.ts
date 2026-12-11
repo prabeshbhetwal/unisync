@@ -71,6 +71,30 @@ export function computeRangeSelection(params: {
   return out;
 }
 
+/** Promotes a re-copied clip into canonical history order (`is_pinned DESC, updated_ms DESC`) without duplicates. */
+export function promoteClipInList(
+  records: readonly PasteItemDto[],
+  promoted: PasteItemDto,
+): PasteItemDto[] {
+  const next = [promoted, ...records.filter(record => record.id !== promoted.id)];
+  return next.sort(
+    (a, b) =>
+      Number(b.is_pinned) - Number(a.is_pinned) ||
+      b.updated_ms - a.updated_ms,
+  );
+}
+
+/** Groups a clip into Pinned / Today / Yesterday / Earlier using its recency (`updated_ms`). */
+export function historySectionFor(item: Pick<PasteItemDto, "is_pinned" | "updated_ms">, now: number) {
+  if (item.is_pinned) return "Pinned";
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const yesterday = new Date(today);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (item.updated_ms >= today.getTime()) return "Today";
+  return item.updated_ms >= yesterday.getTime() ? "Yesterday" : "Earlier";
+}
+
 export function useHistory({ enabled, version, localOnly, nativeClipboard, refresh, notify, confirm }: {
   enabled: boolean;
   version: number;
@@ -268,6 +292,14 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     });
   }, []);
 
+  // Immediately promote a re-copied clip to the top of its section (Pinned or Today) without waiting for reload.
+  const promoteItem = useCallback((promoted: PasteItemDto) => {
+    setNow(Date.now());
+    setResult(previous =>
+      previous ? { ...previous, records: promoteClipInList(previous.records, promoted) } : previous,
+    );
+  }, []);
+
   const filters = useCallback((next: { query?: string; kind?: ClipKind | null; tag?: string; pinned?: boolean }) => {
     if (next.query !== undefined) setQuery(next.query);
     if (next.kind !== undefined) setKind(next.kind);
@@ -361,13 +393,18 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
 
   const copy = useCallback(async (item: PasteItemDto, plain = false, auto = false) => {
     try {
-      await api.pasteItem(item.id, plain, auto && nativeClipboard);
-      if (item.primary_type === "Image" || item.primary_type === "File") refresh();
+      const promoted = await api.pasteItem(item.id, plain, auto && nativeClipboard, true);
+      if (promoted) {
+        promoteItem(promoted);
+      } else {
+        setNow(Date.now());
+      }
+      refresh();
       if (!auto || !nativeClipboard) notify(plain ? "Copied plain text" : "Copied to clipboard");
     } catch (error) {
       notify(auto ? "Couldn’t paste clip" : "Couldn’t copy clip", String(error));
     }
-  }, [nativeClipboard, notify, refresh]);
+  }, [nativeClipboard, notify, promoteItem, refresh]);
 
   const queueRemove = useCallback((targets: PasteItemDto[], cut = false) => {
     const filtered = targets.filter(item => !hidden.has(item.id));
@@ -378,7 +415,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
           if (filtered.length > 1 && filtered.every(item => item.primary_type !== "Image" && item.primary_type !== "File")) {
             await api.copyValue(filtered.map(item => item.preview_text).join("\n"));
           } else {
-            await api.pasteItem(filtered[0].id, false, false);
+            await api.pasteItem(filtered[0].id, false, false, false);
           }
         }
         const stamp = Date.now();
@@ -446,6 +483,8 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     setPasting(true);
     try {
       await api.pasteSequential(multi, plain);
+      setNow(Date.now());
+      refresh();
       setSelectedIds([]);
       rangeBase.current = [];
     } catch (error) {
@@ -453,7 +492,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     } finally {
       setPasting(false);
     }
-  }, [pasting, multi, nativeClipboard, notify]);
+  }, [pasting, multi, nativeClipboard, notify, refresh]);
 
   const pin = useCallback((item: PasteItemDto) => {
     void api.setPinned(item.id, !item.is_pinned).then(
@@ -472,7 +511,8 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     notify,
     refresh,
     patchItem,
-  }), [copy, pin, queueRemove, notify, refresh, patchItem]);
+    promoteItem,
+  }), [copy, pin, queueRemove, notify, refresh, patchItem, promoteItem]);
 
   const clearSelection = useCallback(() => {
     setSelectedIds([]);

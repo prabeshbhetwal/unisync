@@ -323,6 +323,9 @@ class UniSyncImeService : InputMethodService() {
                         Toast.LENGTH_SHORT
                     ).show()
                 }
+                withContext(Dispatchers.IO) {
+                    runCatching { UniSyncBridge.promoteItem(item.id) }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -382,8 +385,13 @@ class UniSyncImeService : InputMethodService() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
             setOnClickListener {
-                if (item.isAttachment) pasteAttachment(item)
-                else currentInputConnection?.commitText(item.previewText, 1)
+                if (item.isAttachment) {
+                    pasteAttachment(item)
+                } else if (currentInputConnection?.commitText(item.previewText, 1) == true) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { UniSyncBridge.promoteItem(item.id) }
+                    }
+                }
             }
             // Long-press = pin / unpin (await JNI completion before refreshing UI).
             setOnLongClickListener {

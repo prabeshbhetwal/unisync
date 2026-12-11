@@ -2120,6 +2120,64 @@ impl UniSyncEngine {
         Ok(Some(saved))
     }
 
+    /// Promotes an existing visible clipboard item to the top of history after an
+    /// in-app re-copy, preserving its identity, pin, tags, edits, and attachments,
+    /// while broadcasting the recency bump to paired Circle devices without creating
+    /// duplicate rows or echo loops.
+    pub async fn promote_item(
+        self: &Arc<Self>,
+        item_id: Uuid,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let Some(existing) = self.storage.get_item(item_id)? else {
+            return Ok(None);
+        };
+        if existing.is_deleted {
+            return Ok(None);
+        }
+        self.clock.observe(existing.updated_hlc);
+        if let Some(max_hlc) = self.storage.max_visible_updated_hlc()? {
+            self.clock.observe(max_hlc);
+        }
+        let promoted_hlc = self.clock.tick();
+        let scope = self.storage.item_replication_scope(item_id)?;
+        let (peers, browser_relay_key) = match scope {
+            Some(scope) if scope != SharingScope::Local => (
+                self.live_replica_recipients(scope).await,
+                self.browser_relay_key(scope, &existing),
+            ),
+            _ => (Vec::new(), None),
+        };
+        let capture_id = Uuid::now_v7();
+        let Some(promoted) = self.storage.promote_item_with_offers(
+            item_id,
+            promoted_hlc,
+            capture_id,
+            &peers,
+            browser_relay_key.as_deref(),
+        )? else {
+            return Ok(None);
+        };
+
+        // Keep self-write echo suppression active for the promoted clip so the OS
+        // clipboard write that triggered this promotion is never recaptured as a duplicate.
+        self.note_clipboard_materialized(&promoted, false);
+
+        let _ = self
+            .events
+            .send(EngineEvent::LocalPasteCaptured(promoted.clone()));
+        self.replica_wake.notify_one();
+
+        if !peers.is_empty() {
+            let engine = Arc::clone(self);
+            let promoted_id = promoted.id;
+            tokio::spawn(async move {
+                engine.publish_live_replica(promoted_id, &peers).await;
+            });
+        }
+
+        Ok(Some(promoted))
+    }
+
     // -------------------------------------------------------------------------
     // Cross-Device Mutations (Delete, Pin, Tag, Edit, OCR)
     // -------------------------------------------------------------------------

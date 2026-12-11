@@ -466,12 +466,12 @@ struct PasteCard: View {
                         Text(app)
                     }
                     Spacer()
-                    Text(item.createdAt, style: .relative)
+                    Text(item.updatedAt, style: .relative)
                         .monospacedDigit()
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.sourceDevice)
-                    Text(item.createdAt, style: .relative)
+                    Text(item.updatedAt, style: .relative)
                         .monospacedDigit()
                 }
             }

@@ -9,10 +9,10 @@ import { api } from "./api";
 import { capitalize, defaults, useAppearance } from "./appearance";
 import { Brand } from "./brand";
 import { ClipCard, formatSize, Inspector, kinds } from "./clips";
-import { useHistory, type PendingRemoval } from "./history";
+import { historySectionFor, useHistory, type PendingRemoval } from "./history";
 import { CircleHub, Modal, PairingRequest, SendFilesPage, Settings, Setup } from "./workspace";
 import type {
-  Appearance, Arrival, ClipKind, DiscoveredPeerDto, FileTransferDto, PasteItemDto,
+  Appearance, Arrival, ClipKind, DiscoveredPeerDto, FileTransferDto,
   PluginDto, StatusDto, UpdateCheckDto, UpdateProgressDto,
 } from "./types";
 
@@ -37,14 +37,6 @@ function encryption(status: StatusDto, syncing: boolean) {
   if (connected.length) return { label: "E2EE · " + connected.length + " online", style: "online", Icon: ShieldCheck, detail };
   if (status.relay_url) return { label: "E2EE · via relay", style: "syncing", Icon: Cloud, detail };
   return { label: "E2EE · 0 online", style: "local-only", Icon: Shield, detail };
-}
-
-function sectionFor(item: PasteItemDto, now: number) {
-  if (item.is_pinned) return "Pinned";
-  const today = new Date(now); today.setHours(0, 0, 0, 0);
-  const yesterday = new Date(today); yesterday.setDate(yesterday.getDate() - 1);
-  if (item.created_ms >= today.getTime()) return "Today";
-  return item.created_ms >= yesterday.getTime() ? "Yesterday" : "Earlier";
 }
 
 function formatSecCountdown(seconds: number) {
@@ -772,13 +764,13 @@ export default function App() {
               ) : null)}
             </div>}
             {history.items.map((item, index) => {
-              const section = sectionFor(item, history.now);
+              const section = historySectionFor(item, history.now);
               const previous = history.items[index - 1];
               return <div className="clip-row" key={item.id}>
-                {!history.pinned && (!previous || sectionFor(previous, history.now) !== section) &&
+                {!history.pinned && (!previous || historySectionFor(previous, history.now) !== section) &&
                   <h2 className="feed-section">{section}</h2>}
                 <ClipCard item={item} selfId={status.device_id} active={activeItem?.id === item.id} now={history.now}
-                  sequence={history.multi.indexOf(item.id) + 1} fresh={Boolean(syncUntil && item.origin_device_id !== status.device_id && history.now - item.created_ms < 2000)}
+                  sequence={history.multi.indexOf(item.id) + 1} fresh={Boolean(syncUntil && history.now - item.updated_ms < 2000)}
                   dragItems={history.multi.includes(item.id) ? history.multi.map(id => history.items.find(clip => clip.id === id)!).filter(Boolean) : []}
                   actions={history.actions} onToggle={() => history.toggle(item.id)}
                   onOcr={() => { history.setActive(item.id); showDetails("ocr", item.id); }}

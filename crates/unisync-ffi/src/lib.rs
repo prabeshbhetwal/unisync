@@ -391,6 +391,7 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "origin_device_name": origin_name,
         "created_ms": rec.created_hlc.physical_ms,
         "updated_ms": rec.updated_hlc.physical_ms,
+        "updated_device_id": rec.updated_hlc.node_id.to_hex(),
         "primary_type": format!("{:?}", rec.primary_type),
         "preview_text": rec.plain_text_preview().unwrap_or_default(),
         "source_app_name": rec.source_app_name,
@@ -1683,6 +1684,23 @@ pub mod core_bridge {
         }
     }
 
+    pub fn promote_item(item_id: String) -> String {
+        let Ok(id) = Uuid::parse_str(&item_id) else {
+            return err_str("invalid uuid");
+        };
+        match on_runtime(move |eng| async move {
+            let promoted = eng.promote_item(id).await?;
+            Ok::<_, unisync_core::EngineError>(promoted.map(|rec| record_to_json(&eng, &rec)))
+        }) {
+            Ok(Ok(Some(item))) => ok_str(serde_json::json!({ "promoted": true, "item": item })),
+            Ok(Ok(None)) => {
+                ok_str(serde_json::json!({ "promoted": false, "item": serde_json::Value::Null }))
+            }
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
     pub fn edit_text(item_id: String, new_text: String, new_html: Option<String>) -> String {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
@@ -2272,6 +2290,19 @@ pub unsafe extern "C" fn unisync_ffi_delete_item(
 pub unsafe extern "C" fn unisync_ffi_restore_item(item_id: *const c_char) -> *mut c_char {
     into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
         Ok(id) => core_bridge::restore_item(id),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// Promotes an existing clipboard item to the top of history after an in-app re-copy
+/// and broadcasts the recency bump across the Circle.
+///
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_promote_item(item_id: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(id) => core_bridge::promote_item(id),
         Err(e) => err_str(e),
     }))
 }
@@ -3344,6 +3375,19 @@ mod android_jni {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativePromoteItem(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::promote_item(id)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeEditText(
         mut env: JNIEnv,
         _class: JClass,
@@ -4131,5 +4175,65 @@ mod clipboard_tests {
         raw[last] ^= 0xFF;
         std::fs::write(&sealed_path, &raw).unwrap();
         assert!(vault.load_secrets().is_err());
+    }
+
+    #[test]
+    fn ffi_promote_item_reorders_history_without_duplication_and_exposes_updated_device_id() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let prof_c = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let name_c = CString::new("iPhone Promote").unwrap();
+        let started = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, false)
+        }));
+        let _stop = StopEngine;
+        let self_device_id = started["device_id"].as_str().unwrap().to_string();
+
+        let cap1 = data(core_bridge::capture_text(
+            "Older first clip".into(),
+            None,
+            Some("Notes".into()),
+            false,
+        ));
+        let first_id = cap1["id"].as_str().unwrap().to_string();
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        let cap2 = data(core_bridge::capture_text(
+            "Newer second clip".into(),
+            None,
+            Some("Safari".into()),
+            false,
+        ));
+        let second_id = cap2["id"].as_str().unwrap().to_string();
+
+        let before = data(core_bridge::search_items(None, false, 10));
+        let before_arr = before.as_array().unwrap();
+        assert_eq!(before_arr.len(), 2);
+        assert_eq!(before_arr[0]["id"], second_id);
+        assert_eq!(before_arr[1]["id"], first_id);
+
+        // Promote first clip via C-ABI unisync_ffi_promote_item
+        let first_id_c = CString::new(first_id.as_str()).unwrap();
+        let promoted = data(take(unsafe { unisync_ffi_promote_item(first_id_c.as_ptr()) }));
+        assert_eq!(promoted["promoted"], true);
+        assert_eq!(promoted["item"]["id"], first_id);
+        assert_eq!(promoted["item"]["updated_device_id"], self_device_id);
+        assert!(
+            promoted["item"]["updated_ms"].as_u64().unwrap()
+                >= promoted["item"]["created_ms"].as_u64().unwrap()
+        );
+
+        let after = data(core_bridge::search_items(None, false, 10));
+        let after_arr = after.as_array().unwrap();
+        assert_eq!(after_arr.len(), 2, "FFI promote must not duplicate rows");
+        assert_eq!(after_arr[0]["id"], first_id);
+        assert_eq!(after_arr[1]["id"], second_id);
+
+        // Unknown UUID returns promoted: false cleanly
+        let missing_c = CString::new(Uuid::now_v7().to_string()).unwrap();
+        let missing = data(take(unsafe { unisync_ffi_promote_item(missing_c.as_ptr()) }));
+        assert_eq!(missing["promoted"], false);
+        assert!(missing["item"].is_null());
     }
 }

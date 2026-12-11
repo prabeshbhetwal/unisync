@@ -407,6 +407,136 @@ impl Storage {
         Ok(changed)
     }
 
+    pub(crate) fn max_visible_updated_hlc(&self) -> Result<Option<HlcTimestamp>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let row: Option<(i64, i64, String)> = conn
+            .query_row(
+                "SELECT updated_phys_ms, updated_logical, updated_node_id
+                 FROM paste_items
+                 WHERE is_deleted = 0 AND local_only_deleted = 0
+                 ORDER BY updated_phys_ms DESC, updated_logical DESC
+                 LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(phys, logical, node_hex)| {
+            let node = DeviceId::from_hex(&node_hex)
+                .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+            Ok(HlcTimestamp::new(phys as u64, logical as u32, node))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn item_replication_scope(
+        &self,
+        item_id: Uuid,
+    ) -> Result<Option<SharingScope>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let scope: Option<i64> = conn
+            .query_row(
+                "SELECT s.scope
+                 FROM replica_state s
+                 JOIN paste_items p ON p.id = s.item_id
+                 WHERE s.item_id = ?1
+                   AND p.is_deleted = 0 AND p.local_only_deleted = 0
+                   AND s.scope > 0
+                   AND s.circle_id != ''
+                   AND s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), '')",
+                [item_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match scope {
+            Some(1) => Some(SharingScope::NonApple),
+            Some(2) => Some(SharingScope::Circle),
+            _ => None,
+        })
+    }
+
+    /// Promotes an existing visible clipboard item's `updated_hlc` without creating a
+    /// duplicate row, preserving pin, tags, edits, OCR, URL title, and attachment refs.
+    pub fn promote_item(
+        &self,
+        item_id: Uuid,
+        promoted_hlc: HlcTimestamp,
+    ) -> Result<Option<PasteRecord>, StorageError> {
+        self.promote_item_with_offers(item_id, promoted_hlc, Uuid::now_v7(), &[], None)
+    }
+
+    pub(crate) fn promote_item_with_offers(
+        &self,
+        item_id: Uuid,
+        promoted_hlc: HlcTimestamp,
+        capture_id: Uuid,
+        live_peers: &[DeviceId],
+        browser_relay_key: Option<&str>,
+    ) -> Result<Option<PasteRecord>, StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let id_str = item_id.to_string();
+        let raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT record_cbor FROM paste_items
+                 WHERE id = ?1 AND is_deleted = 0 AND local_only_deleted = 0",
+                [&id_str],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let existing: PasteRecord = decode(&raw)?;
+        let effective_hlc = if promoted_hlc > existing.updated_hlc {
+            promoted_hlc
+        } else if let Some(next_logical) = existing.updated_hlc.logical.checked_add(1) {
+            HlcTimestamp::new(
+                existing.updated_hlc.physical_ms,
+                next_logical,
+                promoted_hlc.node_id,
+            )
+        } else {
+            HlcTimestamp::new(
+                existing.updated_hlc.physical_ms.saturating_add(1),
+                0,
+                promoted_hlc.node_id,
+            )
+        };
+
+        let promoted = if let Some(mut state) = replica_state(&tx, item_id)? {
+            state.base.updated_hlc = effective_hlc;
+            save_state(&tx, &state)?;
+            let in_current_circle: bool = tx.query_row(
+                "SELECT s.circle_id != '' AND s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), '')
+                 FROM replica_state s WHERE s.item_id = ?1",
+                [&id_str],
+                |row| row.get(0),
+            )?;
+            if state.scope != SharingScope::Local && in_current_circle {
+                live::replace_live_offers(
+                    &tx,
+                    item_id,
+                    capture_id,
+                    live_peers,
+                    browser_relay_key,
+                )?;
+            }
+            materialize(&state)
+        } else {
+            let mut rec = existing;
+            rec.updated_hlc = effective_hlc;
+            rec
+        };
+
+        write_paste_row(&tx, &promoted, &[])?;
+        update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
+        if promoted.updated_hlc.node_id != promoted.origin_device_id {
+            update_cursor(&tx, promoted.updated_hlc.node_id, promoted.updated_hlc)?;
+        }
+        tx.commit()?;
+        Ok(Some(promoted))
+    }
+
     pub(crate) fn accept_replica(
         &self,
         incoming: &ReplicaState,
@@ -513,9 +643,12 @@ impl Storage {
                 live::clear_live_offers(&tx, rec.id)?;
             }
             update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
+            if rec.updated_hlc.node_id != rec.origin_device_id {
+                update_cursor(&tx, rec.updated_hlc.node_id, rec.updated_hlc)?;
+            }
         }
         let applied_live = !local_only_deleted
-            && live_from == Some(rec.origin_device_id)
+            && live_from == Some(state.base.updated_hlc.node_id)
             && !rec.is_deleted
             && incoming.base.updated_hlc == state.base.updated_hlc
             && live::record_live_receipt(&tx, &state.base)?;

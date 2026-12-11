@@ -175,6 +175,12 @@ async function copy(item, plainOnly = false) {
   }
   const blob = dataUrlToBlob(item.data);
   await copyClip({ ...item, blob }, plainOnly);
+  cursor = item.id;
+  try {
+    await message("PROMOTE_ITEM", { id: item.id });
+  } catch {
+    /* Clipboard write already succeeded. */
+  }
   toast(plainOnly ? "Copied plain text" : "Copied");
   setTimeout(() => window.close(), 180);
 }
@@ -270,7 +276,7 @@ function render() {
       el(
         "time",
         "",
-        new Date(item.createdAt).toLocaleTimeString([], {
+        new Date(item.updatedAt ?? item.createdAt).toLocaleTimeString([], {
           hour: "2-digit",
           minute: "2-digit",
         }),

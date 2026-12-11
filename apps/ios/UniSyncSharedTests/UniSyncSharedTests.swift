@@ -430,6 +430,58 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(item.imageHeight, 1800)
         XCTAssertEqual(item.tags, ["design", "qa"])
         XCTAssertTrue(item.keptOffline)
+        XCTAssertEqual(item.updatedAt, item.createdAt)
+    }
+
+    func testNativeRecordDecodesUpdatedTimestampAndPromoteInListReordersWithoutDuplicates() throws {
+        let id = UUID()
+        let json = """
+        {
+          "id": "\(id.uuidString)",
+          "origin_device_id": "mac-1",
+          "origin_device_name": "PraBookPro",
+          "created_ms": 1730000000000,
+          "updated_ms": 1730086400000,
+          "updated_device_id": "iphone-2",
+          "primary_type": "Text",
+          "preview_text": "Older note re-copied today",
+          "source_app_name": "Notes",
+          "is_code_snippet": false,
+          "code_language": null,
+          "is_pinned": false,
+          "tags": ["work"],
+          "total_size_bytes": 26,
+          "file_name": null,
+          "thumbnail_b64": null,
+          "blob_cached": true,
+          "kept_offline": false,
+          "mime_type": "text/plain",
+          "ocr_text": null,
+          "image_width": null,
+          "image_height": null
+        }
+        """
+        let record = try JSONDecoder().decode(NativeRecord.self, from: Data(json.utf8))
+        let decoded = record.item
+        XCTAssertEqual(decoded.createdAt.timeIntervalSince1970, 1_730_000_000, accuracy: 0.001)
+        XCTAssertEqual(decoded.updatedAt.timeIntervalSince1970, 1_730_086_400, accuracy: 0.001)
+        XCTAssertEqual(decoded.originDeviceId, "mac-1")
+        XCTAssertEqual(decoded.updatedDeviceId, "iphone-2")
+
+        let now = Date(timeIntervalSince1970: 1_730_086_400)
+        let yesterday = Date(timeIntervalSince1970: 1_730_000_000)
+        let pinnedOld = PasteItem(text: "Pinned old", pinned: true, createdAt: yesterday, updatedAt: yesterday)
+        let pinnedNew = PasteItem(text: "Pinned new", pinned: true, createdAt: now.addingTimeInterval(-60), updatedAt: now.addingTimeInterval(-60))
+        let today = PasteItem(text: "Today", pinned: false, createdAt: now.addingTimeInterval(-10), updatedAt: now.addingTimeInterval(-10))
+        let old = PasteItem(id: id, text: "Yesterday", pinned: false, createdAt: yesterday, updatedAt: yesterday)
+
+        let afterUnpinned = PasteItem.promoteInList([pinnedNew, pinnedOld, today, old], promoted: decoded)
+        XCTAssertEqual(afterUnpinned.map(\.id), [pinnedNew.id, pinnedOld.id, id, today.id])
+
+        var bumpedPinned = pinnedOld
+        bumpedPinned.updatedAt = now.addingTimeInterval(10)
+        let afterPinned = PasteItem.promoteInList(afterUnpinned, promoted: bumpedPinned)
+        XCTAssertEqual(afterPinned.map(\.id), [pinnedOld.id, pinnedNew.id, id, today.id])
     }
 }
 

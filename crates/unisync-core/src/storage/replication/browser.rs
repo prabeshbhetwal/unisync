@@ -76,7 +76,8 @@ impl Storage {
                 "SELECT o.capture_id, p.record_cbor
                  FROM browser_relay_offer o JOIN replica_state s ON s.item_id = o.item_id
                  JOIN paste_items p ON p.id = o.item_id
-                 WHERE s.circle_id = ?1 AND o.relay_key = ?2 AND p.origin_device_id = ?3
+                 WHERE s.circle_id = ?1 AND o.relay_key = ?2
+                   AND (p.origin_device_id = ?3 OR p.updated_node_id = ?3)
                    AND s.scope = 2 AND p.is_deleted = 0 AND p.local_only_deleted = 0
                    AND o.next_attempt_ms <= ?4
                  ORDER BY o.capture_id LIMIT ?5",

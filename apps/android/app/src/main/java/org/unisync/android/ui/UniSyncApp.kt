@@ -254,6 +254,9 @@ private fun MainScaffold(
         }
     }
 
+    var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
     val actions = remember(context, view, scope, snackbar, prefs, savePicker) {
         ClipActions(
             context = context,
@@ -262,7 +265,11 @@ private fun MainScaffold(
             prefs = prefs,
             hasWindowFocus = view::hasWindowFocus,
             hapticConfirm = { UniSyncHaptics.confirm(view) },
-            hapticReject = { UniSyncHaptics.reject(view) }
+            hapticReject = { UniSyncHaptics.reject(view) },
+            onItemPromoted = { promoted ->
+                nowMs = System.currentTimeMillis()
+                items = org.unisync.android.ui.state.promotePasteItemInList(items, promoted)
+            }
         ) { files, action ->
             if (files.size == 1 && action == FileAction.SAVE) chooseDestination(files.first())
             else {
@@ -305,9 +312,7 @@ private fun MainScaffold(
     var query by rememberSaveable { mutableStateOf("") }
     var filterOrdinal by rememberSaveable { mutableIntStateOf(ClipFilter.ALL.ordinal) }
     val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
-    var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
     var syncing by remember { mutableStateOf(false) }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     // Predictive Back: clear active search/filter first, then return to Clipboard from other tabs.
     BackHandler(enabled = tab != AppTab.CLIPBOARD || query.isNotEmpty() || filter != ClipFilter.ALL) {
@@ -392,7 +397,11 @@ private fun MainScaffold(
                 batch.clear()
                 if (snapshot.isEmpty()) return@launch
                 val latest = snapshot.last()
-                val device = latest.originDeviceName.ifBlank { "Paired device" }
+                val actorName = latest.updatedDeviceId?.let { actorId ->
+                    status?.peers?.firstOrNull { it.deviceId == actorId }?.deviceName
+                }
+                val device = actorName?.ifBlank { null }
+                    ?: latest.originDeviceName.ifBlank { "Paired device" }
                 val message = if (snapshot.size == 1) {
                     "↓ From $device · ${latest.kind().label}"
                 } else {
