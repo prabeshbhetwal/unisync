@@ -48,7 +48,9 @@ import org.unisync.android.security.AndroidKeystoreVault
 import org.unisync.android.security.VaultKeyProvider
 import org.unisync.android.service.BootReceiver
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.AppTab
 import org.unisync.android.ui.ClipboardGrabActivity
+import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -476,6 +478,13 @@ class HardeningAndPrefsTest {
         assertEquals("Prabesh24Ultra", status.deviceName)
         assertEquals(2, status.peers.size)
         assertEquals("PraBookPro", status.peers.first { !it.isSelf }.deviceName)
+    }
+
+    @Test
+    fun transfersTabUsesBidirectionalLabelAndIcon() {
+        assertEquals("Transfers", AppTab.SEND.label)
+        assertEquals(UniSyncIcons.Transfers, AppTab.SEND.selectedIcon)
+        assertEquals(UniSyncIcons.TransfersOutlined, AppTab.SEND.unselectedIcon)
     }
 
     private fun setClipTimestamp(ts: Long) {

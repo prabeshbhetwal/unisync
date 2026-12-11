@@ -317,7 +317,7 @@ class UniSyncForegroundService : Service() {
                     val body = if (incomingOffers.size == 1) {
                         "${first.totalFiles} file(s) waiting for your approval"
                     } else {
-                        "Open UniSync Send tab to accept or decline"
+                        "Open UniSync Transfers tab to accept or decline"
                     }
                     val openSend = PendingIntent.getActivity(
                         this@UniSyncForegroundService,

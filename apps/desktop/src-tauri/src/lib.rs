@@ -3812,7 +3812,7 @@ pub fn run() {
             )?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let send_item =
-                MenuItem::with_id(app, "send", "Send Files…", true, None::<&str>)?;
+                MenuItem::with_id(app, "send", "File Transfers…", true, None::<&str>)?;
             let circle_item =
                 MenuItem::with_id(app, "circle", "Add a device…", true, None::<&str>)?;
             let updates_item = MenuItem::with_id(

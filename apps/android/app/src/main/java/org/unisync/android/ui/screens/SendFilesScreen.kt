@@ -177,19 +177,19 @@ fun SendFilesScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item {
-            SettingsGroup("Direct E2EE File Transfer", UniSyncIcons.Share) {
+            SettingsGroup("File Transfers", UniSyncIcons.Transfers) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "Send any size file directly to connected Circle devices with streaming BLAKE3 verification.",
+                        "Send and receive files of any size directly with connected Circle devices using streaming BLAKE3 verification.",
                         style = MaterialTheme.typography.bodySmall,
                         color = c.text.secondary
                     )
                     if (recipients.isEmpty()) {
                         Text(
-                            "No other devices are paired. Pair one in Circle before sending files.",
+                            "No other devices are paired. Pair one in Circle to send or receive files.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.text.tertiary
                         )
@@ -259,7 +259,7 @@ fun SendFilesScreen(
                                     sending -> "Preparing stream…"
                                     recipients.any { it.deviceId == selectedPeerId && !it.connected } ->
                                         "Reconnect and send"
-                                    else -> "Pick & Send Files (Any Size)"
+                                    else -> "Choose files to send (any size)"
                                 }
                             )
                         }
@@ -291,7 +291,7 @@ fun SendFilesScreen(
         if (transfers.isNotEmpty()) {
             item {
                 Text(
-                    "Transfers (${transfers.size})",
+                    "Active & recent transfers (${transfers.size})",
                     style = MaterialTheme.typography.titleSmall,
                     color = c.text.secondary,
                     modifier = Modifier.padding(horizontal = 4.dp)

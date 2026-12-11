@@ -1693,8 +1693,8 @@ export function SendFilesPage({
     <div className="ws-shell">
       <div className="page-title">
         <div>
-          <h1>Send Files</h1>
-          <p>Send files and folders directly to paired devices.</p>
+          <h1>File Transfers</h1>
+          <p>Send and receive files and folders directly with paired devices.</p>
         </div>
         <details ref={receiveMenu} className="ws-receive-menu" onKeyDown={event => {
           if (event.key !== "Escape" || !event.currentTarget.open) return;
@@ -1801,7 +1801,7 @@ export function SendFilesPage({
           </div>
           {recipients.length === 0 ? (
             <p className="muted">
-              No other devices are paired yet. Pair a device in Device Circle to send files.
+              No other devices are paired yet. Pair a device in Device Circle to send or receive files.
             </p>
           ) : (
             <div className="ws-recipient-grid" role="group" aria-label="Select recipient devices">
@@ -1906,7 +1906,7 @@ export function SendFilesPage({
         }
       >
         {transfers.length === 0 ? (
-          <p className="muted">No transfers yet. Drop files or folders above and choose a recipient.</p>
+          <p className="muted">No transfers yet. Drop files or folders above to send, or incoming transfers from your Circle will appear here.</p>
         ) : (
           <div className="stack">
             {transfers.map(t => {

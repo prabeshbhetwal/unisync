@@ -595,6 +595,10 @@ describe("workspace SSR regressions", () => {
         notify: noopNotify,
       }),
     );
+    expect(activeHtml).toContain("<h1>File Transfers</h1>");
+    expect(activeHtml).toContain("Send and receive files and folders directly with paired devices.");
+    expect(activeHtml).toContain("No transfers yet. Drop files or folders above to send, or incoming transfers from your Circle will appear here.");
+    expect(activeHtml).not.toContain("Send Files");
     expect(activeHtml).toContain('data-drag-active="true"');
     expect(activeHtml).toContain("Release to add to transfer queue");
     expect(activeHtml).toContain("Quick Save from Circle");
@@ -618,6 +622,29 @@ describe("workspace SSR regressions", () => {
     );
     expect(idleHtml).toContain('data-drag-active="false"');
     expect(idleHtml).toContain("Drop files or folders here");
+
+    const unpairedHtml = renderToStaticMarkup(
+      React.createElement(SendFilesPage, {
+        status: makeStatus({ peers: status.peers.filter(p => p.is_self) }),
+        transfers,
+        droppedPaths: [],
+        clearDroppedPaths: () => {},
+        nativeDragActive: false,
+        run: noopRun,
+        notify: noopNotify,
+      }),
+    );
+    expect(unpairedHtml).toContain("Pair a device in Device Circle to send or receive files.");
+  });
+
+  test("Desktop sidebar navigation and tray menu label File Transfers consistently", () => {
+    const appSource = readFileSync(resolve(import.meta.dir, "../src/App.tsx"), "utf8");
+    expect(appSource).toContain('{ label: "Transfers", Icon: ArrowLeftRight');
+    expect(appSource).not.toContain("Send Files");
+
+    const traySource = readFileSync(resolve(import.meta.dir, "../src-tauri/src/lib.rs"), "utf8");
+    expect(traySource).toContain('MenuItem::with_id(app, "send", "File Transfers…"');
+    expect(traySource).not.toContain("Send Files");
   });
 
   test("Settings renders responsive multi-column layout and preserves all sections", () => {

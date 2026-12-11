@@ -19,7 +19,7 @@ struct RootTabView: View {
                 .badge(store.pendingClipboardBadgeCount)
                 .tag(0)
             SendFilesView()
-                .tabItem { Label("Send", systemImage: "paperplane") }
+                .tabItem { Label("Transfers", systemImage: "arrow.left.arrow.right") }
                 .badge(store.pendingTransferBadgeCount)
                 .tag(1)
             CirclePairingView()

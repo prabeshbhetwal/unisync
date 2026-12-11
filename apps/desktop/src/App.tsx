@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
-  ArrowDownToLine, Check, ClipboardList, Clock3, Cloud, Download, Lock,
-  PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Pin, Play, RefreshCw, Search, Send,
+  ArrowDownToLine, ArrowLeftRight, Check, ClipboardList, Clock3, Cloud, Download, Lock,
+  PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Pin, Play, RefreshCw, Search,
   Settings as SettingsIcon, Shield, ShieldCheck, Tag, Trash2, Upload, UsersRound, X, Zap,
 } from "lucide-react";
 import { api } from "./api";
@@ -420,7 +420,7 @@ export default function App() {
     };
   }, [refresh, notify, checkUpdates, showView]);
 
-  // Native OS file/folder drag-and-drop IN: strictly gated to Send Files or History (post-setup).
+  // Native OS file/folder drag-and-drop IN: strictly gated to File Transfers or History (post-setup).
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -684,7 +684,7 @@ export default function App() {
   const nav = [
     { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.kind, click: () => { showView("history"); history.filters({ pinned: false, kind: null, tag: "", query: "" }); } },
     { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, tag: "", query: "" }); } },
-    { label: "Send Files", Icon: Send, count: activeTransfers > 0 ? activeTransfers : undefined, active: view === "send", click: () => showView("send") },
+    { label: "Transfers", Icon: ArrowLeftRight, count: activeTransfers > 0 ? activeTransfers : undefined, active: view === "send", click: () => showView("send") },
     { label: "Circle", Icon: UsersRound, count: peerCount, active: view === "circle", click: () => showView("circle") },
   ];
   const activeItem = history.activeItem;

@@ -99,10 +99,10 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
-/** Top-level destinations (Clipboard · Send · Circle · Capture · Settings) with filled & outlined icons. */
+/** Top-level destinations (Clipboard · Transfers · Circle · Capture · Settings) with filled & outlined icons. */
 enum class AppTab(val label: String) {
     CLIPBOARD("Clipboard"),
-    SEND("Send"),
+    SEND("Transfers"),
     CIRCLE("Circle"),
     CAPTURE("Capture"),
     SETTINGS("Settings");
@@ -110,7 +110,7 @@ enum class AppTab(val label: String) {
     val selectedIcon: ImageVector
         get() = when (this) {
             CLIPBOARD -> UniSyncIcons.Clipboard
-            SEND -> UniSyncIcons.Share
+            SEND -> UniSyncIcons.Transfers
             CIRCLE -> UniSyncIcons.Circle
             CAPTURE -> UniSyncIcons.Capture
             SETTINGS -> UniSyncIcons.Settings
@@ -119,7 +119,7 @@ enum class AppTab(val label: String) {
     val unselectedIcon: ImageVector
         get() = when (this) {
             CLIPBOARD -> UniSyncIcons.ClipboardOutlined
-            SEND -> UniSyncIcons.SendOutlined
+            SEND -> UniSyncIcons.TransfersOutlined
             CIRCLE -> UniSyncIcons.CircleOutlined
             CAPTURE -> UniSyncIcons.CaptureOutlined
             SETTINGS -> UniSyncIcons.SettingsOutlined
