@@ -22,13 +22,10 @@ final class ClipboardAndCircleTests: XCTestCase {
         let clip = app.staticTexts[fixture]
         XCTAssertTrue(clip.waitForExistence(timeout: 10))
 
-        let library = app.buttons["clipboard.libraryView"]
-        library.tap()
-        app.buttons["Pinned"].firstMatch.tap()
+        selectLibraryFilter("Pinned", in: app)
         XCTAssertFalse(clip.exists)
 
-        library.tap()
-        app.buttons["All History"].firstMatch.tap()
+        selectLibraryFilter("All History", in: app)
         XCTAssertTrue(clip.waitForExistence(timeout: 5))
     }
 
@@ -134,15 +131,13 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
         waitForEnabled(paste, timeout: 10)
         paste.tap()
-        let library = app.buttons["clipboard.libraryView"]
-        library.tap()
-        app.buttons["Images"].firstMatch.tap()
+        selectLibraryFilter("Images", in: app)
         let clip = app.staticTexts["Image"].firstMatch
         XCTAssertTrue(clip.waitForExistence(timeout: 10))
         clip.tap()
 
         let view = app.buttons["View Actual Size"].firstMatch
-        XCTAssertTrue(view.waitForExistence(timeout: 5))
+        scrollToHittable(view, in: app)
         view.tap()
         XCTAssertTrue(app.buttons["Fit to Screen"].waitForExistence(timeout: 5))
         app.buttons["Fit to Screen"].tap()
@@ -151,10 +146,13 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Image details"].waitForExistence(timeout: 10))
         let extract = app.buttons["Extract Text"].firstMatch
-        for _ in 0..<3 where !extract.isHittable { app.swipeUp() }
-        XCTAssertTrue(extract.isHittable)
+        scrollToHittable(extract, in: app)
         extract.tap()
-        XCTAssertTrue(app.staticTexts[sampleText].firstMatch.waitForExistence(timeout: 10))
+        let extracted = app.staticTexts[sampleText].firstMatch
+        if !extracted.waitForExistence(timeout: 10) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(extracted.waitForExistence(timeout: 10))
     }
 
     @MainActor
@@ -234,6 +232,21 @@ final class ClipboardAndCircleTests: XCTestCase {
         }
         XCTAssertTrue(app.staticTexts["On this device"].firstMatch.waitForExistence(timeout: 10)
                       || app.buttons["Done"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    private func selectLibraryFilter(_ title: String, in app: XCUIApplication) {
+        let library = app.buttons["clipboard.libraryView"].firstMatch
+        XCTAssertTrue(library.waitForExistence(timeout: 10))
+        let innerButton = library.buttons.firstMatch
+        if innerButton.exists && innerButton.isHittable {
+            innerButton.tap()
+        } else {
+            library.tap()
+        }
+        let option = app.buttons[title].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        option.tap()
     }
 
     @MainActor

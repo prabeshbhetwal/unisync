@@ -102,12 +102,12 @@ set -e
 if [[ "$test_status" -ne 0 ]]; then
     printf 'xcodebuild UI tests failed (exit %d).\n' "$test_status" >&2
     if [[ -d "$results" ]]; then
-        printf '--- xcresulttool test summary ---\n' >&2
+        printf '%s\n' '--- xcresulttool test summary ---' >&2
         xcrun xcresulttool get test-results summary --path "$results" >&2 || true
-        printf '--- xcresulttool test failures ---\n' >&2
+        printf '%s\n' '--- xcresulttool test failures ---' >&2
         xcrun xcresulttool get test-results tests --path "$results" >&2 || true
     fi
-    printf '--- xcodebuild tail ---\n' >&2
+    printf '%s\n' '--- xcodebuild tail ---' >&2
     tail -n 120 "$test_log" >&2
     exit "$test_status"
 fi

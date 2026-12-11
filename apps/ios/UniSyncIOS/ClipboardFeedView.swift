@@ -81,49 +81,31 @@ struct ClipboardFeedView: View {
                         }
                     }
                 } header: {
-                    HStack {
-                        Menu {
-                            Picker("Library", selection: $store.filter) {
-                                ForEach(FeedFilter.allCases) { destination in
-                                    Label(destination.title, systemImage: destination.symbol).tag(destination)
-                                }
+                    Menu {
+                        Picker("Library", selection: $store.filter) {
+                            ForEach(FeedFilter.allCases) { destination in
+                                Label(destination.title, systemImage: destination.symbol).tag(destination)
                             }
-                            .pickerStyle(.inline)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Label(store.filter.title, systemImage: store.filter.symbol)
-                                    .font(.headline)
-                                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption)
-                                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                                    .accessibilityHidden(true)
-                                Spacer()
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
                         }
-                        .accessibilityIdentifier("clipboard.libraryView")
-                        .textCase(nil)
-                        .accessibilityLabel("Library view, \(store.filter.title)")
-                        .accessibilityHint("Choose history, pinned items, or a content type")
-
-                        if let latestDeleted = store.pendingDeletes.last, store.visibleDeleteToast == nil {
-                            Button {
-                                store.undo(latestDeleted)
-                            } label: {
-                                Label("Undo", systemImage: "arrow.uturn.backward")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 32)
-                                    .foregroundStyle(appearance.accent.color("fg", for: effectiveScheme))
-                                    .background(appearance.accent.color("subtle", for: effectiveScheme), in: Capsule())
-                                    .overlay(Capsule().stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .frame(minHeight: 44)
+                        .pickerStyle(.inline)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Label(store.filter.title, systemImage: store.filter.symbol)
+                                .font(.headline)
+                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                                .accessibilityHidden(true)
+                            Spacer()
                         }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .accessibilityIdentifier("clipboard.libraryView")
+                    .textCase(nil)
+                    .accessibilityLabel("Library view, \(store.filter.title)")
+                    .accessibilityHint("Choose history, pinned items, or a content type")
                 }
             }
             .listStyle(.plain)
@@ -166,6 +148,22 @@ struct ClipboardFeedView: View {
             .safeAreaInset(edge: .bottom) {
                 if !selecting {
                     HStack {
+                        if let latestDeleted = store.pendingDeletes.last, store.visibleDeleteToast == nil {
+                            Button {
+                                store.undo(latestDeleted)
+                            } label: {
+                                Label("Undo", systemImage: "arrow.uturn.backward")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 36)
+                                    .foregroundStyle(appearance.accent.color("fg", for: effectiveScheme))
+                                    .background(appearance.accent.color("subtle", for: effectiveScheme), in: Capsule())
+                                    .overlay(Capsule().stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("clipboard.undoDelete")
+                        }
                         Spacer()
                         PasteButton(supportedContentTypes: [.item]) { providers in
                             store.captureFromPasteboard(providers)
