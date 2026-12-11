@@ -12,6 +12,7 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,10 +91,13 @@ fn launch_xdg_open(target: &OsStr) -> Result<(), LinuxPlatformError> {
         })?;
 
     // Drain stderr continuously in a helper thread and keep the read-end open until EOF even
-    // after XDG_OPEN_GRACE, so GUI apps inheriting stderr never receive SIGPIPE and exit cleanly.
+    // after XDG_OPEN_GRACE or exit 0, so GUI apps inheriting stderr never receive SIGPIPE and
+    // launch_xdg_open never hangs waiting for a detached GUI app to close stderr.
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_done = Arc::new(AtomicBool::new(false));
     let stderr_reader = child.stderr.take().map(|mut pipe| {
         let capture = stderr_buf.clone();
+        let done = stderr_done.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
             loop {
@@ -109,6 +113,7 @@ fn launch_xdg_open(target: &OsStr) -> Result<(), LinuxPlatformError> {
                     }
                 }
             }
+            done.store(true, Ordering::Release);
         })
     });
 
@@ -116,12 +121,16 @@ fn launch_xdg_open(target: &OsStr) -> Result<(), LinuxPlatformError> {
     loop {
         match child.try_wait()? {
             Some(status) => {
-                if let Some(h) = stderr_reader {
-                    let _ = h.join();
-                }
                 if status.success() {
+                    // Detach stderr_reader so any forked GUI app inheriting stderr keeps draining.
+                    let _ = stderr_reader;
                     return Ok(());
                 }
+                let drain_deadline = Instant::now() + Duration::from_millis(250);
+                while !stderr_done.load(Ordering::Acquire) && Instant::now() < drain_deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = stderr_reader;
                 let raw = stderr_buf
                     .lock()
                     .map(|g| g.clone())

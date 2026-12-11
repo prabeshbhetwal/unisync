@@ -13,9 +13,10 @@ use crate::media::{
 };
 use crate::state::{classify_backend_stderr, BackendFailureKind};
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unisync_core::{
@@ -40,28 +41,43 @@ fn map_spawn_err(e: std::io::Error) -> LinuxPlatformError {
     }
 }
 
-fn run_wl_command(
+fn open_unlinked_stderr_file() -> std::io::Result<std::fs::File> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("unisync-wl-stderr-{}-{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                // Unlink immediately while fd stays open: zero disk residue even on crash.
+                let _ = std::fs::remove_file(&path);
+                return Ok(file);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "failed to allocate unique temp file for wl-copy stderr",
+    ))
+}
+
+fn run_wl_read_command(
     mut cmd: Command,
-    stdin_payload: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<BoundedOutput, LinuxPlatformError> {
-    cmd.stdin(if stdin_payload.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(map_spawn_err)?;
-
-    let write_handle = if let (Some(payload), Some(mut stdin)) = (stdin_payload, child.stdin.take())
-    {
-        let owned = payload.to_vec();
-        Some(std::thread::spawn(move || stdin.write_all(&owned)))
-    } else {
-        None
-    };
 
     let stdout_handle = child.stdout.take().map(|stdout| {
         std::thread::spawn(move || {
@@ -89,9 +105,6 @@ fn run_wl_command(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = write_handle {
-                        let _ = h.join();
-                    }
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
@@ -107,15 +120,6 @@ fn run_wl_command(
         }
     };
 
-    // Wait for pipes to drain; ignore BrokenPipe on stdin so wl-copy stderr (e.g.
-    // "Compositor does not support the data-control protocol") is preserved and classified!
-    if let Some(h) = write_handle {
-        if let Ok(Err(err)) = h.join() {
-            if err.kind() != ErrorKind::BrokenPipe && status.success() {
-                return Err(LinuxPlatformError::Io(err));
-            }
-        }
-    }
     let stdout = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -128,6 +132,78 @@ fn run_wl_command(
         stdout,
         stderr,
     })
+}
+
+/// Runs `wl-copy` safely without blocking on inherited pipes from its forked selection daemon.
+///
+/// On success, `wl-copy` forks a long-lived background process that inherits `stdout`/`stderr`
+/// until another app overwrites the clipboard; piping `stderr` would deadlock `read_to_end`.
+/// Redirecting `stdout` to `/dev/null` and `stderr` to an immediately-unlinked `0600` temp file
+/// lets successful writes return immediately while still capturing full `stderr` on failure
+/// (e.g. GNOME Wayland reporting missing `zwlr_data_control`).
+fn run_wl_copy_command(
+    mut cmd: Command,
+    stdin_payload: &[u8],
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>), LinuxPlatformError> {
+    let stderr_file = open_unlinked_stderr_file().ok();
+    let stderr_stdio = stderr_file
+        .as_ref()
+        .and_then(|f| f.try_clone().ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
+
+    let mut child = cmd.spawn().map_err(map_spawn_err)?;
+
+    let write_handle = child.stdin.take().map(|mut stdin| {
+        let owned = stdin_payload.to_vec();
+        std::thread::spawn(move || stdin.write_all(&owned))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = write_handle {
+                        let _ = h.join();
+                    }
+                    return Err(LinuxPlatformError::BackendUnavailable(
+                        "Wayland clipboard utility timed out".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    // Wait for stdin writer; ignore BrokenPipe so wl-copy stderr (e.g.
+    // "Compositor does not support the data-control protocol") is preserved and classified.
+    if let Some(h) = write_handle {
+        if let Ok(Err(err)) = h.join() {
+            if err.kind() != ErrorKind::BrokenPipe && status.success() {
+                return Err(LinuxPlatformError::Io(err));
+            }
+        }
+    }
+
+    let mut stderr = Vec::new();
+    if !status.success() {
+        if let Some(mut file) = stderr_file {
+            if file.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = file.take(64 * 1024).read_to_end(&mut stderr);
+            }
+        }
+    }
+
+    Ok((status, stderr))
 }
 
 fn handle_wl_output(output: BoundedOutput) -> Result<Option<Vec<u8>>, LinuxPlatformError> {
@@ -153,7 +229,7 @@ fn handle_wl_output(output: BoundedOutput) -> Result<Option<Vec<u8>>, LinuxPlatf
 fn wl_list_types() -> Result<Option<Vec<String>>, LinuxPlatformError> {
     let mut cmd = Command::new("wl-paste");
     cmd.arg("--list-types");
-    let output = run_wl_command(cmd, None, WL_SUBPROCESS_TIMEOUT)?;
+    let output = run_wl_read_command(cmd, WL_SUBPROCESS_TIMEOUT)?;
     let Some(bytes) = handle_wl_output(output)? else {
         return Ok(None);
     };
@@ -176,7 +252,7 @@ fn wl_read_type(mime: &str, no_newline: bool) -> Result<Option<Vec<u8>>, LinuxPl
         cmd.arg("--no-newline");
     }
     cmd.args(["--type", mime]);
-    let output = run_wl_command(cmd, None, WL_SUBPROCESS_TIMEOUT)?;
+    let output = run_wl_read_command(cmd, WL_SUBPROCESS_TIMEOUT)?;
     handle_wl_output(output)
 }
 
@@ -467,23 +543,17 @@ pub fn read_wayland_snapshot(
 pub fn write_wayland_mime(mime: &str, data: &[u8]) -> Result<(), LinuxPlatformError> {
     let mut cmd = Command::new("wl-copy");
     cmd.args(["--type", mime]);
-    let output = run_wl_command(cmd, Some(data), WL_SUBPROCESS_TIMEOUT)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let (status, raw_stderr) = run_wl_copy_command(cmd, data, WL_SUBPROCESS_TIMEOUT)?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&raw_stderr).trim().to_string();
         return match classify_backend_stderr(&stderr) {
             BackendFailureKind::CompositorUnsupported => {
                 Err(LinuxPlatformError::CompositorUnsupported(stderr))
             }
-            BackendFailureKind::DisplayOrBackendUnavailable => {
+            BackendFailureKind::DisplayOrBackendUnavailable
+            | BackendFailureKind::EmptyOrUnsupportedType => {
                 Err(LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
-                    format!("wl-copy --type {mime} exited with status {}", output.status)
-                } else {
-                    stderr
-                }))
-            }
-            BackendFailureKind::EmptyOrUnsupportedType => {
-                Err(LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
-                    format!("wl-copy --type {mime} exited with status {}", output.status)
+                    format!("wl-copy --type {mime} exited with status {status}")
                 } else {
                     stderr
                 }))
