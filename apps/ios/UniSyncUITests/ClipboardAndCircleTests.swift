@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import XCTest
 
 final class ClipboardAndCircleTests: XCTestCase {
-    @MainActor private var launchedApps: [XCUIApplication] = []
+    @MainActor private static var launchedApps: [XCUIApplication] = []
 
     override func setUp() {
         super.setUp()
@@ -12,10 +12,10 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     override func tearDown() async throws {
         await MainActor.run {
-            for app in launchedApps {
+            for app in Self.launchedApps {
                 app.terminate()
             }
-            launchedApps.removeAll()
+            Self.launchedApps.removeAll()
         }
         try await super.tearDown()
     }
@@ -309,7 +309,7 @@ final class ClipboardAndCircleTests: XCTestCase {
             app.launchEnvironment["UNISYNC_DISABLE_MDNS"] = "1"
             app.launchEnvironment["UNISYNC_DISABLE_IROH"] = "1"
         }
-        launchedApps.append(app)
+        Self.launchedApps.append(app)
         app.launch()
         let startLocal = app.buttons["Start Local"]
         if startLocal.waitForExistence(timeout: 5) { startLocal.tap() }
