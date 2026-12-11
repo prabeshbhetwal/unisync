@@ -485,16 +485,25 @@ fn send_selection_notify(
     let _ = conn.flush();
 }
 
-fn fulfill_single_target(
-    conn: &RustConnection,
-    atoms: X11Atoms,
+struct TargetRequest {
     requestor: Window,
     target: Atom,
     property: Atom,
+}
+
+fn fulfill_single_target(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    req: TargetRequest,
     served: &ServedPayload,
     incr_transfers: &mut HashMap<(Window, Atom), ActiveIncrTransfer>,
     max_chunk: usize,
 ) -> bool {
+    let TargetRequest {
+        requestor,
+        target,
+        property,
+    } = req;
     if target == atoms.targets {
         return conn
             .change_property32(
@@ -587,16 +596,18 @@ fn handle_selection_request(
             send_selection_notify(conn, req, NONE);
             return;
         };
-        for chunk in pairs.chunks_exact_mut(2) {
+        for chunk in pairs.as_chunks_mut::<2>().0 {
             let sub_target = chunk[0];
             let sub_prop = chunk[1];
             if sub_prop == NONE
                 || !fulfill_single_target(
                     conn,
                     atoms,
-                    req.requestor,
-                    sub_target,
-                    sub_prop,
+                    TargetRequest {
+                        requestor: req.requestor,
+                        target: sub_target,
+                        property: sub_prop,
+                    },
                     served,
                     incr_transfers,
                     max_chunk,
@@ -625,9 +636,11 @@ fn handle_selection_request(
     if fulfill_single_target(
         conn,
         atoms,
-        req.requestor,
-        req.target,
-        dest_prop,
+        TargetRequest {
+            requestor: req.requestor,
+            target: req.target,
+            property: dest_prop,
+        },
         served,
         incr_transfers,
         max_chunk,
@@ -774,7 +787,7 @@ fn read_selection_target_raw(
         }
         // Fast bail-out if selection owner changed or exited while waiting (prevents 1.5s stall)
         checks += 1;
-        if checks % 4 == 0 {
+        if checks.is_multiple_of(4) {
             let cur_owner = conn
                 .get_selection_owner(atoms.clipboard)
                 .ok()
@@ -1189,7 +1202,7 @@ fn read_x11_snapshot_with_window(
         for fallback_name in ["UTF8_STRING", "STRING"] {
             if let Ok(atom_reply) = conn
                 .intern_atom(false, fallback_name.as_bytes())
-                .and_then(|c| Ok(c.reply()))
+                .map(|c| c.reply())
             {
                 if let Ok(atom) = atom_reply.map(|r| r.atom) {
                     if let Some((_, _, bytes)) =

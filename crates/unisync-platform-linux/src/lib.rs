@@ -73,7 +73,7 @@ mod platform {
     use super::wayland_backend;
     use super::x11_backend;
     use super::{DisplayBackend, LinuxPlatformError};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -450,7 +450,7 @@ mod platform {
 
     async fn prepare_record_write(
         engine: &Arc<UniSyncEngine>,
-        staging_root: &PathBuf,
+        staging_root: &Path,
         record: &PasteRecord,
         plain_text_only: bool,
         is_passive_remote: bool,
@@ -776,10 +776,8 @@ mod platform {
                     w.mark_pending();
                 }
             }
-            let (poll_input, err_reason): (
-                Result<Option<(LinuxClipboardSnapshot, [u8; 32])>, String>,
-                Option<String>,
-            ) = match poll_res {
+            type PollSnapshotResult = Result<Option<(LinuxClipboardSnapshot, [u8; 32])>, String>;
+            let (poll_input, err_reason): (PollSnapshotResult, Option<String>) = match poll_res {
                 Ok(Some(snap)) => match snap.fingerprint() {
                     Some(hash) => (Ok(Some((snap, hash))), None),
                     None => (Ok(None), None),

@@ -873,32 +873,40 @@ impl UniSyncEngine {
     /// Shuts down mDNS, QUIC, and background workers gracefully.
     #[cfg(feature = "iroh-transport")]
     fn close_iroh_transport(&self, transport: Arc<IrohTransport>) {
-        let close_fut = async move {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(1500),
-                transport.endpoint().close(),
-            )
-            .await;
-        };
+        // Always spawn the actual `Endpoint::close()` on the engine runtime so it is never
+        // cancelled mid-flight if a caller's bounded wait expires or on a `CurrentThread` runtime.
+        let close_task = self.runtime.spawn(async move {
+            transport.endpoint().close().await;
+        });
         if self.runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
             // `Handle::block_on` does not drive a `CurrentThread` runtime's I/O or timer driver;
-            // schedule close on the owning runtime without blocking the caller.
-            self.runtime.spawn(close_fut);
+            // the spawned task will close the endpoint as soon as the owning runtime polls.
+            drop(close_task);
             return;
         }
         match tokio::runtime::Handle::try_current() {
             Err(_) => {
                 // Non-Tokio caller (e.g. Tauri UI thread or FFI) targeting a MultiThread engine
-                // runtime: block cleanly so `Endpoint::close()` completes before process exit.
-                self.runtime.block_on(close_fut);
+                // runtime: wait cleanly so `Endpoint::close()` completes before process exit.
+                self.runtime.block_on(async move {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+                        .await;
+                });
             }
             Ok(handle)
                 if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
             {
-                tokio::task::block_in_place(|| self.runtime.block_on(close_fut));
+                tokio::task::block_in_place(|| {
+                    self.runtime.block_on(async move {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+                                .await;
+                    });
+                });
             }
             Ok(_) => {
-                self.runtime.spawn(close_fut);
+                // Do not block a foreign `CurrentThread` runtime; `close_task` is already spawned.
+                drop(close_task);
             }
         }
     }
@@ -5877,7 +5885,7 @@ mod pairing_rotation_tests {
         .join()
         .expect("shutdown thread panicked");
         if let Some(transport) = transport {
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while !transport.endpoint().is_closed() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }

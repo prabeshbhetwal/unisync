@@ -189,10 +189,12 @@ fn find_mime<'a>(advertised: &'a [String], candidates: &[&str]) -> Option<&'a st
     None
 }
 
+type DecodedImageCache = Mutex<Option<([u8; 32], CapturedLinuxImage)>>;
+
 /// Caches the most recently decoded Wayland image keyed by raw-byte BLAKE3 hash so fallback
 /// polling never wastes CPU re-decoding the exact same multi-MB PNG/JPEG repeatedly.
 fn decode_wayland_image_cached(bytes: &[u8]) -> Option<CapturedLinuxImage> {
-    static CACHE: OnceLock<Mutex<Option<([u8; 32], CapturedLinuxImage)>>> = OnceLock::new();
+    static CACHE: OnceLock<DecodedImageCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     let raw_hash = *blake3::hash(bytes).as_bytes();
     if let Ok(guard) = cache.lock() {
