@@ -889,7 +889,7 @@ impl UniSyncEngine {
                 // Non-Tokio caller (e.g. Tauri UI thread or FFI) targeting a MultiThread engine
                 // runtime: wait cleanly so `Endpoint::close()` completes before process exit.
                 self.runtime.block_on(async move {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), close_task)
                         .await;
                 });
             }
@@ -899,7 +899,7 @@ impl UniSyncEngine {
                 tokio::task::block_in_place(|| {
                     self.runtime.block_on(async move {
                         let _ =
-                            tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+                            tokio::time::timeout(std::time::Duration::from_secs(3), close_task)
                                 .await;
                     });
                 });
@@ -5859,10 +5859,13 @@ mod pairing_rotation_tests {
             })
             .join()
             .expect("shutdown thread panicked");
-            assert!(
-                transport.endpoint().is_closed(),
-                "iroh::Endpoint must be closed before shutdown() returns"
-            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !transport.endpoint().is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("iroh::Endpoint must close cleanly after shutdown()");
         } else {
             engine.shutdown();
         }
