@@ -225,6 +225,18 @@ fun isToday(thenMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
         a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
 }
 
+/** Promotes a re-copied clip into canonical history order (`isPinned DESC, updatedMs DESC`) without duplicates. */
+fun promotePasteItemInList(items: List<PasteItem>, promoted: PasteItem): List<PasteItem> {
+    val updated = buildList(items.size + 1) {
+        add(promoted)
+        items.forEach { if (it.id != promoted.id) add(it) }
+    }
+    return updated.sortedWith(
+        compareByDescending<PasteItem> { it.isPinned }
+            .thenByDescending { it.updatedMs }
+    )
+}
+
 /** Copies local UI values without capturing them back into the circle. */
 fun copyPlainText(context: Context, label: String, text: String) {
     context.writeTextClip(label, text, sensitive = label == "UniSync PIN" || label == "UniSync pairing link")

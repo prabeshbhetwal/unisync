@@ -1556,7 +1556,7 @@ async fn run_remote_paste_applier(
                         if let Err(reason) = poller_state
                             .lock()
                             .expect("poller state lock")
-                            .can_accept_remote_paste(baseline_cc, record.created_hlc)
+                            .can_accept_remote_paste(baseline_cc, record.updated_hlc)
                         {
                             debug!(
                                 item_id = %record.id,
@@ -1608,7 +1608,7 @@ async fn run_remote_paste_applier(
                             if let Err(reason) = poller_state
                                 .lock()
                                 .expect("poller state lock")
-                                .can_commit_remote_paste(baseline_cc, current_cc, record.created_hlc)
+                                .can_commit_remote_paste(baseline_cc, current_cc, record.updated_hlc)
                             {
                                 debug!(
                                     item_id = %record.id,
@@ -1650,7 +1650,7 @@ async fn run_remote_paste_applier(
                                     poller_state
                                         .lock()
                                         .expect("poller state lock")
-                                        .record_remote_applied(change_count, record.created_hlc);
+                                        .record_remote_applied(change_count, record.updated_hlc);
                                 }
                                 Err(err) => {
                                     warn!(

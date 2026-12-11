@@ -131,18 +131,29 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
+                val trimmedDraft = deviceNameDraft.trim()
+                val validDraft = trimmedDraft.isNotEmpty()
+                    && trimmedDraft.encodeToByteArray().size <= 256
+                    && trimmedDraft.none { it.isISOControl() }
                 TextButton(
-                    enabled = deviceNameDraft.isNotBlank(),
+                    enabled = validDraft,
                     onClick = {
-                        val clean = deviceNameDraft.trim()
+                        val clean = trimmedDraft
                         prefs.updateDeviceName(clean)
                         editingDeviceName = false
                         scope.launch {
-                            withContext(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.setDeviceName(clean) }
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.setDeviceName(clean) }.getOrNull()
                             }
-                            actions.confirmFeedback()
-                            actions.message("Device name updated")
+                            val ok = result?.optBoolean("ok", false) == true
+                            val err = result?.optString("error").orEmpty()
+                            if (ok || err.equals("engine not started", ignoreCase = true)) {
+                                actions.confirmFeedback()
+                                actions.message("Device name updated")
+                            } else {
+                                actions.rejectFeedback()
+                                actions.message(err.ifBlank { "Couldn't update device name" })
+                            }
                         }
                     }
                 ) { Text("Save", color = c.accent.fg) }

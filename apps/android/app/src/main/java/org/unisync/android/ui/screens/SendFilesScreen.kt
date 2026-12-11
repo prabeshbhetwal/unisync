@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,10 +88,19 @@ fun SendFilesScreen(
         ?: recipients.firstOrNull()?.deviceId
     var pickerPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
+    val stateVersion by UniSyncBridge.stateVersion.collectAsState()
     var note by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
 
     val downloadDir = remember(context) { receivedFilesDirectory(context).absolutePath }
+
+    LaunchedEffect(stateVersion) {
+        transfers = withContext(Dispatchers.IO) {
+            val list = runCatching { UniSyncBridge.listTransfers() }.getOrDefault(emptyList())
+            SendStageManager.cleanupCompletedTransfers(context, list)
+            list
+        }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -167,19 +177,19 @@ fun SendFilesScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item {
-            SettingsGroup("Direct E2EE File Transfer", UniSyncIcons.Share) {
+            SettingsGroup("File Transfers", UniSyncIcons.Transfers) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "Send any size file directly to connected Circle devices with streaming BLAKE3 verification.",
+                        "Send and receive files of any size directly with connected Circle devices using streaming BLAKE3 verification.",
                         style = MaterialTheme.typography.bodySmall,
                         color = c.text.secondary
                     )
                     if (recipients.isEmpty()) {
                         Text(
-                            "No other devices are paired. Pair one in Circle before sending files.",
+                            "No other devices are paired. Pair one in Circle to send or receive files.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.text.tertiary
                         )
@@ -249,7 +259,7 @@ fun SendFilesScreen(
                                     sending -> "Preparing stream…"
                                     recipients.any { it.deviceId == selectedPeerId && !it.connected } ->
                                         "Reconnect and send"
-                                    else -> "Pick & Send Files (Any Size)"
+                                    else -> "Choose files to send (any size)"
                                 }
                             )
                         }
@@ -281,7 +291,7 @@ fun SendFilesScreen(
         if (transfers.isNotEmpty()) {
             item {
                 Text(
-                    "Transfers (${transfers.size})",
+                    "Active & recent transfers (${transfers.size})",
                     style = MaterialTheme.typography.titleSmall,
                     color = c.text.secondary,
                     modifier = Modifier.padding(horizontal = 4.dp)

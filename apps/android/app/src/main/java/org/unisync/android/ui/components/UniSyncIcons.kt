@@ -7,7 +7,7 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BrightnessAuto
@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Warning
@@ -76,7 +77,8 @@ object UniSyncIcons {
     val CaptureOutlined: ImageVector get() = Icons.Outlined.Bolt
     val Settings: ImageVector get() = Icons.Rounded.Settings
     val SettingsOutlined: ImageVector get() = Icons.Outlined.Settings
-    val SendOutlined: ImageVector get() = Icons.Outlined.Share
+    val Transfers: ImageVector get() = Icons.Rounded.SwapHoriz
+    val TransfersOutlined: ImageVector get() = Icons.Outlined.SwapHoriz
     val E2eeOnline: ImageVector get() = Icons.Rounded.VerifiedUser
     val LocalOnly: ImageVector get() = Icons.Rounded.Lock
     val ShieldIdle: ImageVector get() = Icons.Rounded.Shield

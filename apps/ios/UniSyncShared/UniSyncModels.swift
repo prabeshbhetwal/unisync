@@ -45,9 +45,11 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var pinned = false
     public var tags: [String] = []
     public var originDeviceId: String? = nil
+    public var updatedDeviceId: String? = nil
     public var sourceDevice = "This device"
     public var sourceApp: String? = nil
     public var createdAt = Date()
+    public var updatedAt = Date()
     public var cached = true
     public var keptOffline = false
     public var byteSize: Int? = nil
@@ -68,9 +70,11 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         pinned: Bool = false,
         tags: [String] = [],
         originDeviceId: String? = nil,
+        updatedDeviceId: String? = nil,
         sourceDevice: String = "This device",
         sourceApp: String? = nil,
         createdAt: Date = Date(),
+        updatedAt: Date? = nil,
         cached: Bool = true,
         keptOffline: Bool = false,
         byteSize: Int? = nil,
@@ -90,9 +94,11 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.pinned = pinned
         self.tags = tags
         self.originDeviceId = originDeviceId
+        self.updatedDeviceId = updatedDeviceId
         self.sourceDevice = sourceDevice
         self.sourceApp = sourceApp
         self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
         self.cached = cached
         self.keptOffline = keptOffline
         self.byteSize = byteSize
@@ -105,6 +111,18 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.imageHeight = imageHeight
         self.clipboardHTML = clipboardHTML
         self.clipboardRTF = clipboardRTF
+    }
+
+    /// Promotes a re-copied clip into canonical history order (`pinned DESC, updatedAt DESC`) without duplicates.
+    public static func promoteInList(_ items: [PasteItem], promoted: PasteItem) -> [PasteItem] {
+        var next = items.filter { $0.id != promoted.id }
+        next.insert(promoted, at: 0)
+        return next.sorted { lhs, rhs in
+            if lhs.pinned != rhs.pinned {
+                return lhs.pinned && !rhs.pinned
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
     }
 }
 

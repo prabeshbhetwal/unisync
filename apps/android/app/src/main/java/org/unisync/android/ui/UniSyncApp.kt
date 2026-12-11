@@ -95,14 +95,15 @@ import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.UniSyncHaptics
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.promotePasteItemInList
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
-/** Top-level destinations (Clipboard · Send · Circle · Capture · Settings) with filled & outlined icons. */
+/** Top-level destinations (Clipboard · Transfers · Circle · Capture · Settings) with filled & outlined icons. */
 enum class AppTab(val label: String) {
     CLIPBOARD("Clipboard"),
-    SEND("Send"),
+    SEND("Transfers"),
     CIRCLE("Circle"),
     CAPTURE("Capture"),
     SETTINGS("Settings");
@@ -110,7 +111,7 @@ enum class AppTab(val label: String) {
     val selectedIcon: ImageVector
         get() = when (this) {
             CLIPBOARD -> UniSyncIcons.Clipboard
-            SEND -> UniSyncIcons.Share
+            SEND -> UniSyncIcons.Transfers
             CIRCLE -> UniSyncIcons.Circle
             CAPTURE -> UniSyncIcons.Capture
             SETTINGS -> UniSyncIcons.Settings
@@ -119,7 +120,7 @@ enum class AppTab(val label: String) {
     val unselectedIcon: ImageVector
         get() = when (this) {
             CLIPBOARD -> UniSyncIcons.ClipboardOutlined
-            SEND -> UniSyncIcons.SendOutlined
+            SEND -> UniSyncIcons.TransfersOutlined
             CIRCLE -> UniSyncIcons.CircleOutlined
             CAPTURE -> UniSyncIcons.CaptureOutlined
             SETTINGS -> UniSyncIcons.SettingsOutlined
@@ -254,6 +255,9 @@ private fun MainScaffold(
         }
     }
 
+    var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
     val actions = remember(context, view, scope, snackbar, prefs, savePicker) {
         ClipActions(
             context = context,
@@ -262,7 +266,11 @@ private fun MainScaffold(
             prefs = prefs,
             hasWindowFocus = view::hasWindowFocus,
             hapticConfirm = { UniSyncHaptics.confirm(view) },
-            hapticReject = { UniSyncHaptics.reject(view) }
+            hapticReject = { UniSyncHaptics.reject(view) },
+            onItemPromoted = { promoted ->
+                nowMs = System.currentTimeMillis()
+                items = org.unisync.android.ui.state.promotePasteItemInList(items, promoted)
+            }
         ) { files, action ->
             if (files.size == 1 && action == FileAction.SAVE) chooseDestination(files.first())
             else {
@@ -305,9 +313,7 @@ private fun MainScaffold(
     var query by rememberSaveable { mutableStateOf("") }
     var filterOrdinal by rememberSaveable { mutableIntStateOf(ClipFilter.ALL.ordinal) }
     val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
-    var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
     var syncing by remember { mutableStateOf(false) }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     // Predictive Back: clear active search/filter first, then return to Clipboard from other tabs.
     BackHandler(enabled = tab != AppTab.CLIPBOARD || query.isNotEmpty() || filter != ClipFilter.ALL) {
@@ -392,7 +398,11 @@ private fun MainScaffold(
                 batch.clear()
                 if (snapshot.isEmpty()) return@launch
                 val latest = snapshot.last()
-                val device = latest.originDeviceName.ifBlank { "Paired device" }
+                val actorName = latest.updatedDeviceId?.let { actorId ->
+                    status?.peers?.firstOrNull { it.deviceId == actorId }?.deviceName
+                }
+                val device = actorName?.ifBlank { null }
+                    ?: latest.originDeviceName.ifBlank { "Paired device" }
                 val message = if (snapshot.size == 1) {
                     "↓ From $device · ${latest.kind().label}"
                 } else {

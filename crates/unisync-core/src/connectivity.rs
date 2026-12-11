@@ -33,6 +33,45 @@ impl UniSyncEngine {
         self.connectivity.wake.notify_one();
     }
 
+    /// Re-advertises mDNS TXT metadata (e.g. updated local device name) without disrupting
+    /// live peer connections or iroh transports.
+    pub(super) fn refresh_mdns_advertisement(&self) {
+        self.connectivity.mdns_refresh.store(true, Ordering::Release);
+        self.connectivity.wake.notify_one();
+    }
+
+    /// Keeps cached LAN discovery rows aligned with verified signed circle member names.
+    pub(super) fn update_discovered_member_names(&self, members: &[DeviceProfile]) {
+        let mut nearby = self.connectivity.nearby.write().expect("discovery lock");
+        let mut updated = false;
+        for member in members {
+            if let Some(peer) = nearby.get_mut(&member.device_id) {
+                if peer.device_name != member.device_name {
+                    peer.device_name = member.device_name.clone();
+                    updated = true;
+                }
+            }
+        }
+        drop(nearby);
+        if updated {
+            let _ = self.events.send(EngineEvent::PeerDiscoveryChanged);
+        }
+    }
+
+    /// Returns whether LAN mDNS discovery is enabled in this engine's configuration.
+    pub fn mdns_enabled(&self) -> bool {
+        self.config.read().expect("config lock").enable_mdns
+    }
+
+    /// Proactively asks mDNS to re-verify a discovered peer (RFC 6762 §10.4) after a direct dial
+    /// failure so dead or ungracefully shut-down peers are evicted promptly instead of waiting
+    /// for their full SRV record TTL to expire.
+    pub(super) fn verify_discovered_peer(&self, id: DeviceId) {
+        if let Some(mdns) = self.mdns.lock().expect("mdns lock").as_ref() {
+            mdns.verify_peer(id, Duration::from_secs(3));
+        }
+    }
+
     fn dial_lock(&self, id: DeviceId) -> Arc<AsyncMutex<()>> {
         self.connectivity
             .peers
@@ -239,7 +278,10 @@ impl UniSyncEngine {
                     else { discovery = None; self.reset_discovery(); }
                     false
                 }
-                _ = self.connectivity.wake.notified() => self.connectivity.refresh.load(Ordering::Acquire),
+                _ = self.connectivity.wake.notified() => {
+                    self.connectivity.refresh.load(Ordering::Acquire)
+                        || self.connectivity.mdns_refresh.load(Ordering::Acquire)
+                }
                 _ = timer.tick() => true,
             };
             if check_network {
@@ -250,6 +292,7 @@ impl UniSyncEngine {
                     .collect();
                 let resumed = now.abs_diff(last_tick) > 12_000;
                 let requested = self.connectivity.refresh.swap(false, Ordering::AcqRel);
+                let mdns_requested = self.connectivity.mdns_refresh.swap(false, Ordering::AcqRel);
                 let changed = requested || interfaces != routes || resumed;
                 last_tick = now;
                 if changed {
@@ -285,6 +328,13 @@ impl UniSyncEngine {
                         tokio::spawn(async move {
                             transport.endpoint().network_change().await;
                         });
+                    }
+                } else if mdns_requested {
+                    // Re-register mDNS with updated local profile metadata (e.g. new device_name)
+                    // without dropping live links or kicking iroh's network_change path.
+                    discovery = None;
+                    if let Some(daemon) = self.mdns.lock().expect("mdns lock").take() {
+                        daemon.shutdown();
                     }
                 }
                 let config = self.config.read().expect("config lock").clone();
@@ -494,6 +544,7 @@ pub(super) struct Connectivity {
     nearby: RwLock<HashMap<DeviceId, DiscoveredPeer>>,
     wake: Notify,
     refresh: AtomicBool,
+    mdns_refresh: AtomicBool,
     pub(super) stopped: AtomicBool,
 }
 
@@ -1102,7 +1153,7 @@ impl UniSyncEngine {
                     "circle or engine changed during handshake".into(),
                 ));
             }
-            self.member_profile(id)?;
+            let verified_member = self.member_profile(id)?;
             if let Some(current) = links.get(&id) {
                 if selection.retain(current, &link) {
                     link.close(b"duplicate connection");
@@ -1121,7 +1172,7 @@ impl UniSyncEngine {
             state.diagnostics.next_retry_ms = None;
             let _ = self.events.send(EngineEvent::PeerConnected {
                 device_id: id,
-                device_name: profile.device_name.clone(),
+                device_name: verified_member.device_name,
                 tier: link.tier,
             });
         }
@@ -1302,5 +1353,82 @@ mod tests {
             Some(incumbent),
             Some(boot_a),
         ));
+    }
+
+    #[tokio::test]
+    async fn nearby_discovery_evicts_on_removed_and_refresh_connectivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "Local Mac".into(),
+            PlatformKind::MacOs,
+        );
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        assert!(!engine.mdns_enabled());
+
+        let mut events = engine.subscribe();
+        let sim_a = DeviceId::from_ed25519_pub(&[0xA1; 32]);
+        let sim_b = DeviceId::from_ed25519_pub(&[0xB2; 32]);
+        let mk_peer = |id: DeviceId, name: &str, port: u16| DiscoveredPeer {
+            device_id: id,
+            device_name: name.into(),
+            platform: PlatformKind::Ios,
+            iroh_node_id: None,
+            endpoints: vec![EndpointAddr {
+                ip: "10.0.0.50".into(),
+                port,
+                prefix_len: 24,
+                tier: TransportTier::Lan,
+                interface_name: None,
+                last_seen_ms: now_unix_ms(),
+            }],
+            protocol_version: PROTOCOL_VERSION,
+            supports_nearby_pairing: true,
+        };
+
+        engine.observe(DiscoveryUpdate::Resolved(mk_peer(
+            sim_a,
+            "UniSync iOS QA",
+            14129,
+        )));
+        engine.observe(DiscoveryUpdate::Resolved(mk_peer(
+            sim_b,
+            "UniSync CI iPhone",
+            53169,
+        )));
+        assert_eq!(engine.discovered_peers().len(), 2);
+
+        // Explicit ServiceRemoved evicts only the departing device.
+        engine.observe(DiscoveryUpdate::Removed(sim_a));
+        let remaining = engine.discovered_peers();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].device_id, sim_b);
+
+        // refresh_connectivity() flushes stale cached discovery entries and notifies UI listeners.
+        engine.refresh_connectivity();
+        timeout(Duration::from_secs(3), async {
+            while !engine.discovered_peers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("refresh_connectivity should evict stale nearby peers");
+
+        let saw_change = timeout(Duration::from_secs(1), async {
+            while let Ok(ev) = events.recv().await {
+                if matches!(ev, EngineEvent::PeerDiscoveryChanged) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_change, "expected PeerDiscoveryChanged event on eviction");
+
+        engine.shutdown();
     }
 }

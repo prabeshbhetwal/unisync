@@ -78,7 +78,10 @@ pub(super) fn record_live_receipt(
     let Some((circle, true)) = target else {
         return Ok(false);
     };
-    let origin = base.origin_device_id.to_hex();
+    // Key live receipts by the acting device (`updated_hlc.node_id`), which equals
+    // `origin_device_id` on initial capture and identifies the re-copying peer on
+    // cross-device promotions.
+    let origin = base.updated_hlc.node_id.to_hex();
     let previous: Option<Vec<u8>> = tx
         .query_row(
             "SELECT capture_cbor FROM replica_live_receipt WHERE circle_id = ?1 AND origin_id = ?2",

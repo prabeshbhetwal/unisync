@@ -1780,10 +1780,29 @@ async fn paste_item(
     item_id: String,
     plain_text_only: bool,
     auto_paste: bool,
-) -> Result<(), String> {
+    promote: Option<bool>,
+) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
     let rec = state.record(&item_id)?;
+    let rec_id = rec.id;
     state.write_to_os_clipboard(rec, plain_text_only).await?;
+
+    let promoted_dto = if promote.unwrap_or(true) {
+        match state.engine.promote_item(rec_id).await {
+            Ok(Some(promoted)) => Some(state.record_to_dto(&promoted)),
+            Ok(None) => None,
+            Err(err) => {
+                warn!(
+                    item_id = %rec_id,
+                    error = %err,
+                    "failed to promote re-copied clipboard item"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     if auto_paste {
         let target_hwnd = state.last_external_hwnd.load(Ordering::Relaxed);
@@ -1792,11 +1811,15 @@ async fn paste_item(
         }
         send_paste_keystroke(target_hwnd).await?;
     }
-    Ok(())
+    Ok(promoted_dto)
 }
 
 #[tauri::command]
-async fn copy_value(state: State<'_, Arc<AppState>>, value: String) -> Result<(), String> {
+async fn copy_value(
+    state: State<'_, Arc<AppState>>,
+    value: String,
+    promote_item_id: Option<String>,
+) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
     let device = state.engine.device_id();
     let stamp = HlcTimestamp::zero(device);
@@ -1830,7 +1853,15 @@ async fn copy_value(state: State<'_, Arc<AppState>>, value: String) -> Result<()
         expires_at_ms: None,
         relay_seen: Vec::new(),
     };
-    state.write_to_os_clipboard(record, true).await
+    state.write_to_os_clipboard(record, true).await?;
+    if let Some(item_id) = promote_item_id {
+        if let Ok(uuid) = Uuid::parse_str(&item_id) {
+            if let Ok(Some(promoted)) = state.engine.promote_item(uuid).await {
+                return Ok(Some(state.record_to_dto(&promoted)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[tauri::command]
@@ -1856,7 +1887,15 @@ async fn paste_sequential(
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     for (index, record) in records.into_iter().enumerate() {
+        let rec_id = record.id;
         state.write_to_os_clipboard(record, plain_text_only).await?;
+        if let Err(err) = state.engine.promote_item(rec_id).await {
+            warn!(
+                item_id = %rec_id,
+                error = %err,
+                "failed to promote sequentially pasted clipboard item"
+            );
+        }
         send_paste_keystroke(target_hwnd).await?;
         if index + 1 < count {
             tokio::time::sleep(Duration::from_millis(920)).await;
@@ -2193,7 +2232,14 @@ async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Resul
 #[tauri::command]
 async fn get_discovered_peers(
     state: State<'_, Arc<AppState>>,
+    refresh: Option<bool>,
 ) -> Result<Vec<DiscoveredPeerDto>, String> {
+    if refresh.unwrap_or(false) {
+        state.engine.refresh_connectivity();
+        if state.engine.mdns_enabled() {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        }
+    }
     let mut peers: Vec<DiscoveredPeerDto> = live_presence(&state.engine)
         .await
         .nearby_unpaired
@@ -2818,15 +2864,23 @@ async fn complete_setup(
             .map_err(|e| e.to_string())??;
     }
     let clean_name = device_name.trim().to_string();
-    if !clean_name.is_empty() {
-        state.engine.update_device_name(clean_name.clone());
-    }
+    let updated_name = if !clean_name.is_empty() {
+        Some(
+            state
+                .engine
+                .update_device_name_async(clean_name)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let (policy, snapshot) = {
         let mut prefs = write_unpoisoned(&state.prefs);
         prefs.setup_completed = true;
         prefs.capture_enabled = enable_capture;
-        if !clean_name.is_empty() {
-            prefs.device_name = Some(clean_name);
+        if let Some(name) = updated_name {
+            prefs.device_name = Some(name);
         }
         prefs.autostart = autostart;
         let policy = PrivacyPolicyConfig {
@@ -2849,17 +2903,18 @@ async fn set_device_name(
     state: State<'_, Arc<AppState>>,
     device_name: String,
 ) -> Result<(), String> {
-    let clean = device_name.trim().to_string();
-    if clean.is_empty() {
-        return Ok(());
-    }
-    state.engine.update_device_name(clean.clone());
+    let clean = state
+        .engine
+        .update_device_name_async(device_name)
+        .await
+        .map_err(|e| e.to_string())?;
     let snapshot = {
         let mut prefs = write_unpoisoned(&state.prefs);
         prefs.device_name = Some(clean);
         prefs.clone()
     };
     persist_prefs_async(state.inner(), snapshot).await?;
+    refresh_tray(&app, state.inner()).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -3330,14 +3385,6 @@ pub fn run() {
             ))
             .map_err(|error| format!("failed to publish the CLI endpoint: {error}"))?;
 
-            if engine.active_members().len() == 1 {
-                let real_name = prefs
-                    .device_name
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(detect_os_device_name);
-                engine.update_device_name(real_name);
-            }
             if !prefs.setup_completed && engine.active_members().len() > 1 {
                 prefs.setup_completed = true;
                 engine.update_privacy_config(PrivacyPolicyConfig {
@@ -3556,7 +3603,7 @@ pub fn run() {
                         let mut mark_changed = false;
                         match res {
                             Ok(EngineEvent::RemotePasteReceived(record)) => {
-                                let name = st.peer_name_for(record.origin_device_id);
+                                let name = st.peer_name_for(record.updated_hlc.node_id);
                                 let preview = match record.primary_type {
                                     PasteType::Image => "Image".into(),
                                     PasteType::File => {
@@ -3765,7 +3812,7 @@ pub fn run() {
             )?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let send_item =
-                MenuItem::with_id(app, "send", "Send Files…", true, None::<&str>)?;
+                MenuItem::with_id(app, "send", "File Transfers…", true, None::<&str>)?;
             let circle_item =
                 MenuItem::with_id(app, "circle", "Add a device…", true, None::<&str>)?;
             let updates_item = MenuItem::with_id(

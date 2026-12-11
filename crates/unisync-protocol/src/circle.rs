@@ -1,5 +1,40 @@
 use crate::types::{CircleId, DeviceId, EndpointAddr, PlatformKind};
+use crate::wire::ProtocolError;
 use serde::{Deserialize, Serialize};
+
+/// Maximum UTF-8 byte length permitted for a device display name across wire frames and storage.
+pub const MAX_DEVICE_NAME_BYTES: usize = 256;
+
+/// Validates and normalizes a local or user-supplied device display name.
+///
+/// Trims surrounding whitespace and rejects empty names, control characters,
+/// and names exceeding [`MAX_DEVICE_NAME_BYTES`] UTF-8 bytes.
+pub fn validate_device_name(raw: &str) -> Result<String, ProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::InvalidMessage(
+            "device_name must not be empty".into(),
+        ));
+    }
+    if trimmed.len() > MAX_DEVICE_NAME_BYTES {
+        return Err(ProtocolError::InvalidMessage(format!(
+            "device_name exceeds {MAX_DEVICE_NAME_BYTES} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ProtocolError::InvalidMessage(
+            "device_name must not contain control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a wire-received `DeviceProfile::device_name` without altering its exact signed bytes.
+pub fn is_valid_wire_device_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= MAX_DEVICE_NAME_BYTES
+        && !name.chars().any(char::is_control)
+}
 
 /// Public identity and connectivity descriptor for a device in the Signed Device Circle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,5 +168,35 @@ impl std::fmt::Debug for CircleKeyGrant {
             .field("circle_secret_epoch_key", &"[REDACTED]")
             .field("verified", &self.verified)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_device_name_trims_and_rejects_invalid_inputs() {
+        assert_eq!(
+            validate_device_name("  Prabesh24Ultra  ").unwrap(),
+            "Prabesh24Ultra"
+        );
+        assert_eq!(
+            validate_device_name("PraBookPro — M4").unwrap(),
+            "PraBookPro — M4"
+        );
+        assert!(validate_device_name("").is_err());
+        assert!(validate_device_name("   \t ").is_err());
+        assert!(validate_device_name("Bad\nName").is_err());
+        assert!(validate_device_name("Bad\x00Name").is_err());
+        assert!(validate_device_name("Bad\x1b[31mName").is_err());
+        assert!(validate_device_name(&"a".repeat(MAX_DEVICE_NAME_BYTES)).is_ok());
+        assert!(validate_device_name(&"a".repeat(MAX_DEVICE_NAME_BYTES + 1)).is_err());
+
+        assert!(is_valid_wire_device_name("Prabesh24Ultra"));
+        assert!(!is_valid_wire_device_name(""));
+        assert!(!is_valid_wire_device_name("   "));
+        assert!(!is_valid_wire_device_name("bad\rname"));
+        assert!(!is_valid_wire_device_name(&"x".repeat(MAX_DEVICE_NAME_BYTES + 1)));
     }
 }

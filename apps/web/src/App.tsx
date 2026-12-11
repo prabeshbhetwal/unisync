@@ -10,20 +10,20 @@ import {
   LockKeyhole,
   Menu,
   Monitor,
-  Palette,
   Pin,
   Search,
   Settings,
   ShieldCheck,
   Square,
   Upload,
-  X,
   Zap,
 } from "lucide-react";
 import {
+  clipTimestamp,
   copyClip,
   kinds,
   labels,
+  promoteClipInList,
   readClipboard,
   transferred,
   fileClip,
@@ -132,8 +132,7 @@ export default function App() {
     [ordered, setOrdered] = useState<string[]>([]),
     [mobileDetail, detail] = useState(false),
     [nav, setNav] = useState(false);
-  const [palette, setPalette] = useState(false),
-    [notice, notify] = useState(""),
+  const [notice, notify] = useState(""),
     [srAnnouncement, setSrAnnouncement] = useState(""),
     [drag, setDrag] = useState(false),
     [clockNow, setClockNow] = useState(() => Date.now());
@@ -151,8 +150,6 @@ export default function App() {
 
   const dialog = useRef<HTMLDialogElement>(null),
     confirmDialog = useRef<HTMLDialogElement>(null),
-    popoverRef = useRef<HTMLDivElement>(null),
-    paletteBtnRef = useRef<HTMLButtonElement>(null),
     searchInput = useRef<HTMLInputElement>(null),
     upload = useRef<HTMLInputElement>(null);
   const channel = useRef<BroadcastChannel | null>(null),
@@ -169,7 +166,9 @@ export default function App() {
       items
         .filter((i) => !i.removedUntil)
         .sort(
-          (a, b) => Number(b.pinned) - Number(a.pinned) || b.created - a.created,
+          (a, b) =>
+            Number(b.pinned) - Number(a.pinned) ||
+            clipTimestamp(b) - clipTimestamp(a),
         ),
     [items],
   );
@@ -337,23 +336,6 @@ export default function App() {
     };
   }, [confirmRemove]);
 
-  // Dismiss Appearance popover on outside click and restore focus to trigger on close.
-  useEffect(() => {
-    if (!palette) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (
-        target &&
-        !popoverRef.current?.contains(target) &&
-        !paletteBtnRef.current?.contains(target)
-      ) {
-        setPalette(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [palette]);
-
   // Clear stuck drag overlay if drag is cancelled with Escape or window loses focus.
   useEffect(() => {
     const clearDrag = () => setDrag(false);
@@ -395,7 +377,6 @@ export default function App() {
     setFilter(f);
     setNav(false);
     detail(false);
-    setPalette(false);
     setOrdered([]);
     setPendingCopy(null);
     anchorRef.current = null;
@@ -473,6 +454,16 @@ export default function App() {
       );
     }
   }
+  async function promote(item: Clip) {
+    const now = Date.now();
+    setClockNow(now);
+    await transaction(async (latest) => {
+      const next = promoteClipInList(latest, item.id, now);
+      const updated = next.find((i) => i.id === item.id);
+      if (updated) await saveClips([updated]);
+      return next;
+    });
+  }
   async function copy(list: Clip[], plainOnly = false, startIndex = 0) {
     if (copyBusy.current || !list.length) return;
     copyBusy.current = true;
@@ -498,6 +489,7 @@ export default function App() {
           }
           throw err;
         }
+        await promote(list[index]);
         notify(
           list.length === 1
             ? "Copied to clipboard"
@@ -527,25 +519,42 @@ export default function App() {
         const { clips, skipped, nextSeq } = await receive(session);
         if (session !== sessionRef.current) return;
         let added = 0;
+        let updatedCount = 0;
         await transaction(async (latest) => {
-          const ids = new Set(latest.map((i) => i.id));
-          const fresh = clips.filter((i) => {
-            if (ids.has(i.id)) return false;
-            ids.add(i.id);
-            return true;
-          });
-          added = fresh.length;
-          if (!fresh.length) return latest;
-          await saveClips(fresh);
-          return [...fresh, ...latest];
+          const byId = new Map(latest.map((i) => [i.id, i]));
+          const toSave: Clip[] = [];
+          for (const incoming of clips) {
+            const existing = byId.get(incoming.id);
+            if (!existing) {
+              byId.set(incoming.id, incoming);
+              toSave.push(incoming);
+              added += 1;
+            } else if (clipTimestamp(incoming) > clipTimestamp(existing)) {
+              const merged: Clip = {
+                ...existing,
+                updated: clipTimestamp(incoming),
+                pinned: incoming.pinned,
+                tags: incoming.tags,
+              };
+              byId.set(incoming.id, merged);
+              toSave.push(merged);
+              updatedCount += 1;
+            }
+          }
+          if (!toSave.length) return latest;
+          await saveClips(toSave);
+          return Array.from(byId.values());
         });
         if (session !== sessionRef.current) return;
         if (nextSeq > session.afterSeq) {
           setSession((prev) => (prev === session ? { ...prev, afterSeq: nextSeq } : prev));
         }
+        if (added || updatedCount) setClockNow(Date.now());
         notify(
-          added +
-            (added === 1 ? " new clip received" : " new clips received") +
+          (added || !updatedCount
+            ? added + (added === 1 ? " new clip received" : " new clips received")
+            : updatedCount + (updatedCount === 1 ? " clip updated" : " clips updated")) +
+            (added && updatedCount ? ` · ${updatedCount} updated` : "") +
             (skipped
               ? " · " + skipped + " unreadable or unsupported envelopes"
               : ""),
@@ -585,12 +594,14 @@ export default function App() {
         focusSearch();
         return;
       }
+      if (mod && !e.altKey && e.key === ",") {
+        e.preventDefault();
+        go("settings");
+        return;
+      }
       if (e.key === "Escape") {
-        // Progressive Escape: popover -> mobile nav -> search -> multi-selection -> mobile detail.
-        if (palette) {
-          setPalette(false);
-          paletteBtnRef.current?.focus();
-        } else if (nav) {
+        // Progressive Escape: mobile nav -> search -> multi-selection -> mobile detail.
+        if (nav) {
           setNav(false);
         } else if (query) {
           search("");
@@ -806,40 +817,7 @@ export default function App() {
               <LockKeyhole aria-hidden="true" />
             </button>
           )}
-          <button
-            ref={paletteBtnRef}
-            type="button"
-            className="icon"
-            title="Appearance"
-            aria-label="Appearance"
-            aria-expanded={palette}
-            onClick={() => setPalette(!palette)}
-          >
-            <Palette aria-hidden="true" />
-          </button>
         </div>
-        {palette && (
-          <div
-            ref={popoverRef}
-            className="popover"
-            role="dialog"
-            aria-label="Appearance settings"
-          >
-            <button
-              type="button"
-              className="icon pop-close"
-              title="Close appearance (Esc)"
-              aria-label="Close appearance"
-              onClick={() => {
-                setPalette(false);
-                paletteBtnRef.current?.focus();
-              }}
-            >
-              <X />
-            </button>
-            <Appearance value={appearance} />
-          </div>
-        )}
       </header>
       <div className="workspace">
         {nav && (
@@ -1004,8 +982,8 @@ export default function App() {
                               ? "Link"
                               : item.kind}
                         </b>
-                        <time dateTime={new Date(item.created).toISOString()}>
-                          {age(item.created, clockNow)}
+                        <time dateTime={new Date(clipTimestamp(item)).toISOString()}>
+                          {age(clipTimestamp(item), clockNow)}
                         </time>
                         {item.pinned && <Pin aria-label="Pinned" />}
                         <button
@@ -1123,6 +1101,7 @@ export default function App() {
                 update(item, changes);
               }}
               copy={(i, p) => void copy([i], p)}
+              promote={(i) => void promote(i)}
               remove={remove}
               send={session ? (i) => void transfer(i) : undefined}
               syncing={syncing}

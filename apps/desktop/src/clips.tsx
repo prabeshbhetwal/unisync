@@ -308,10 +308,23 @@ export interface ClipActions {
   notify: Notify;
   refresh: () => void;
   patchItem?: (item: PasteItemDto) => void;
+  promoteItem?: (item: PasteItemDto) => void;
 }
 
-export function copyValue(value: string, notify: Notify, label = "Copied to clipboard") {
-  void api.copyValue(value).then(() => notify(label), error => notify("Couldn’t copy", String(error)));
+export function copyValue(
+  value: string,
+  notify: Notify,
+  label = "Copied to clipboard",
+  promote?: { itemId: string; onPromoted?: (item: PasteItemDto) => void; refresh?: () => void },
+) {
+  void api.copyValue(value, promote?.itemId).then(
+    promoted => {
+      if (promoted) promote?.onPromoted?.(promoted);
+      if (promote) promote.refresh?.();
+      notify(label);
+    },
+    error => notify("Couldn’t copy", String(error)),
+  );
 }
 
 function linkOpen(item: PasteItemDto, notify: Notify) {
@@ -327,7 +340,7 @@ export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence,
   const { Icon, tint } = kinds[kind];
   const remote = item.origin_device_id !== selfId;
   const source = item.source_app_name || "Clipboard";
-  const relative = timeAgo(item.created_ms, now);
+  const relative = timeAgo(item.updated_ms, now);
   const color = useMemo(() => (item.color_info ? colorValues(item.color_info) : null), [item.color_info]);
   const domain = kind === "Url" ? linkDetails(item.preview_text)?.hostname : null;
   const canDrag = kind !== "File" && kind !== "Image";
@@ -383,7 +396,7 @@ export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence,
       <span className="source-pill" title={source + " · " + item.origin_device_name}>
         {remote && <ArrowDownToLine size={12} aria-hidden="true" />}<span>{source}{remote && " · " + item.origin_device_name}</span>
       </span>
-      <time dateTime={new Date(item.created_ms).toISOString()}>{relative}</time>
+      <time dateTime={new Date(item.updated_ms).toISOString()}>{relative}</time>
       {item.is_pinned && <Pin className="pinned-icon" size={13} aria-label="Pinned" />}
     </div>
     <div className="clip-body">
@@ -689,7 +702,11 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
           <div className="color-swatch detail-swatch checker"><span style={{ background: values.RGB }} /></div>
           {Object.entries(values).map(([label, value]) => <button type="button" key={label} className="format-row" title={"Copy " + label}
             onClick={() => {
-              copyValue(value, actions.notify, label + " copied");
+              copyValue(value, actions.notify, label + " copied", {
+                itemId: item.id,
+                onPromoted: actions.promoteItem,
+                refresh: actions.refresh,
+              });
               setCopiedFormat(label);
               window.clearTimeout(formatTimer.current);
               formatTimer.current = window.setTimeout(() => setCopiedFormat(null), 1400);
@@ -785,6 +802,9 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
         <div><dt>Source app</dt><dd>{item.source_app_name || "Clipboard"}</dd></div>
         <div><dt>Device</dt><dd>{item.origin_device_name}{origin?.is_self ? <span className="pill">This device</span> : <Transport peer={origin} />}</dd></div>
         <div><dt>Captured</dt><dd>{new Date(item.created_ms).toLocaleString()}</dd></div>
+        {item.updated_ms > item.created_ms + 1000 && (
+          <div><dt>Last copied</dt><dd>{new Date(item.updated_ms).toLocaleString()}</dd></div>
+        )}
         <div><dt>Size</dt><dd>{formatSize(item.total_size_bytes)}</dd></div>
       </dl>
       {matchingPlugins.length > 0 && <div className="stack plugin-actions">

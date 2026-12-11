@@ -3,9 +3,21 @@ import UniformTypeIdentifiers
 import XCTest
 
 final class ClipboardAndCircleTests: XCTestCase {
+    @MainActor private static var launchedApps: [XCUIApplication] = []
+
     override func setUp() {
         super.setUp()
         continueAfterFailure = false
+    }
+
+    override func tearDown() async throws {
+        await MainActor.run {
+            for app in Self.launchedApps {
+                app.terminate()
+            }
+            Self.launchedApps.removeAll()
+        }
+        try await super.tearDown()
     }
 
     @MainActor
@@ -42,7 +54,8 @@ final class ClipboardAndCircleTests: XCTestCase {
         app.tabBars.buttons["Circle"].tap()
         let nearby = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Nearby on this network"))
         XCTAssertTrue(nearby.firstMatch.waitForExistence(timeout: 5))
-        app.tabBars.buttons["Send"].tap()
+        app.tabBars.buttons["Transfers"].tap()
+        XCTAssertTrue(app.navigationBars["File Transfers"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["send.chooseFiles"].firstMatch.waitForExistence(timeout: 5))
         app.tabBars.buttons["Settings"].tap()
         let appearance = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Appearance"))
@@ -289,6 +302,14 @@ final class ClipboardAndCircleTests: XCTestCase {
     @MainActor
     private func launchApp() -> XCUIApplication {
         let app = XCUIApplication()
+        // Keep automated simulator UI tests off the real LAN mDNS bus, public iroh relays,
+        // and host UDP port 14129 unless explicitly opted in for live LAN QA.
+        if ProcessInfo.processInfo.environment["UNISYNC_QA_ALLOW_LAN"] != "1" {
+            app.launchEnvironment["UNISYNC_LOOPBACK_ONLY"] = "1"
+            app.launchEnvironment["UNISYNC_DISABLE_MDNS"] = "1"
+            app.launchEnvironment["UNISYNC_DISABLE_IROH"] = "1"
+        }
+        Self.launchedApps.append(app)
         app.launch()
         let startLocal = app.buttons["Start Local"]
         if startLocal.waitForExistence(timeout: 5) { startLocal.tap() }

@@ -48,7 +48,9 @@ import org.unisync.android.security.AndroidKeystoreVault
 import org.unisync.android.security.VaultKeyProvider
 import org.unisync.android.service.BootReceiver
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.AppTab
 import org.unisync.android.ui.ClipboardGrabActivity
+import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -438,6 +440,51 @@ class HardeningAndPrefsTest {
         val started = shadowOf(RuntimeEnvironment.getApplication()).nextStartedService
         assertNotNull(started)
         assertEquals(UniSyncForegroundService::class.java.name, started.component?.className)
+    }
+
+    @Test
+    fun deviceNamePrefsPersistAndStatusReflectsRenamedPeers() {
+        UniSyncPrefs.setDeviceName(context, "  Prabesh24Ultra  ")
+        assertEquals("Prabesh24Ultra", UniSyncPrefs.deviceName(context))
+
+        val status = UniSyncBridge.parseEngineStatus(
+            JSONObject(
+                """{
+                    "device_id": "android-1",
+                    "device_name": "Prabesh24Ultra",
+                    "circle_id": "circle-1",
+                    "circle_epoch": 4,
+                    "quic_addr": "127.0.0.1:14129",
+                    "peers": [
+                        {
+                            "device_id": "android-1",
+                            "device_name": "Prabesh24Ultra",
+                            "platform": "Android",
+                            "is_self": true,
+                            "connected": true
+                        },
+                        {
+                            "device_id": "mac-1",
+                            "device_name": "PraBookPro",
+                            "platform": "macOS",
+                            "is_self": false,
+                            "connected": true,
+                            "transport_tier": "Lan"
+                        }
+                    ]
+                }"""
+            )
+        )
+        assertEquals("Prabesh24Ultra", status.deviceName)
+        assertEquals(2, status.peers.size)
+        assertEquals("PraBookPro", status.peers.first { !it.isSelf }.deviceName)
+    }
+
+    @Test
+    fun transfersTabUsesBidirectionalLabelAndIcon() {
+        assertEquals("Transfers", AppTab.SEND.label)
+        assertEquals(UniSyncIcons.Transfers, AppTab.SEND.selectedIcon)
+        assertEquals(UniSyncIcons.TransfersOutlined, AppTab.SEND.unselectedIcon)
     }
 
     private fun setClipTimestamp(ts: Long) {

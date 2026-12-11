@@ -412,3 +412,224 @@ async fn e2e_pairing_circle_sync_lazy_files_mutations_revocation_and_backup() {
     android.shutdown();
     fresh.shutdown();
 }
+
+#[tokio::test]
+async fn recopy_promote_bumps_older_clip_and_syncs_bidirectionally_without_duplicates_or_echo() {
+    let mac_dir = tempdir().unwrap();
+    let android_dir = tempdir().unwrap();
+
+    let mac = UniSyncEngine::start(test_config(mac_dir.path(), "PraBookPro", PlatformKind::MacOs))
+        .await
+        .unwrap();
+    let android = UniSyncEngine::start(test_config(
+        android_dir.path(),
+        "Pixel9",
+        PlatformKind::Android,
+    ))
+    .await
+    .unwrap();
+
+    let mut mac_events = mac.subscribe();
+    let mut android_events = android.subscribe();
+
+    let pin = mac
+        .start_pairing_acceptor(PairingMode::Pin6, 60)
+        .unwrap()
+        .pin6
+        .unwrap();
+    android
+        .pair_with_pin(mac.local_quic_addr(), &pin)
+        .await
+        .expect("Android pairs with Mac");
+
+    // 1. Mac captures clip A (with a tag) and then clip B so history is [B, A].
+    let clip_a = mac
+        .capture_local_text(
+            "Older clip from yesterday".into(),
+            None,
+            None,
+            &ClipboardProbe {
+                source_app_name: Some("Notes".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("clip_a captured");
+    mac.set_tags(clip_a.id, vec!["archive".into()])
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let clip_b = mac
+        .capture_local_text(
+            "Newer clip from today".into(),
+            None,
+            None,
+            &ClipboardProbe {
+                source_app_name: Some("Safari".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("clip_b captured");
+
+    // Wait for Android to receive both clips and clip A's tag mutation.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let items = android
+                .search(&SearchFilter {
+                    limit: 20,
+                    ..Default::default()
+                })
+                .unwrap();
+            if items.len() == 2
+                && items[0].id == clip_b.id
+                && items[1].id == clip_a.id
+                && items[1].tags == vec!["archive".to_string()]
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("Android should have [clip_b, clip_a] with archive tag");
+
+    // Drain any earlier events on Mac before Android promotes clip A.
+    while mac_events.try_recv().is_ok() {}
+    while android_events.try_recv().is_ok() {}
+
+    // 2. Android (non-origin peer!) re-copies older clip A from inside UniSync.
+    let promoted_on_android = android
+        .promote_item(clip_a.id)
+        .await
+        .unwrap()
+        .expect("Android should promote clip A");
+    assert_eq!(promoted_on_android.id, clip_a.id);
+    assert_eq!(promoted_on_android.origin_device_id, mac.device_id());
+    assert_eq!(promoted_on_android.updated_hlc.node_id, android.device_id());
+    assert_eq!(promoted_on_android.created_hlc, clip_a.created_hlc);
+    assert!(promoted_on_android.updated_hlc > clip_b.updated_hlc);
+    assert_eq!(promoted_on_android.tags, vec!["archive".to_string()]);
+
+    // Android's local history immediately has [clip_a, clip_b] with NO duplicates.
+    let android_items = android
+        .search(&SearchFilter {
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(android_items.len(), 2);
+    assert_eq!(android_items[0].id, clip_a.id);
+    assert_eq!(android_items[1].id, clip_b.id);
+
+    // Immediate echo capture on Android after promote_item must be suppressed (no duplicate!).
+    let echo = android
+        .capture_local_text(
+            "Older clip from yesterday".into(),
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        echo.is_none(),
+        "immediate OS clipboard echo after in-app re-copy must be suppressed"
+    );
+
+    // 3. Mac MUST receive a live RemotePasteReceived for clip A (even though Mac was its origin!)
+    //    and immediately reorder clip A to index 0 without duplicating it.
+    let mac_received = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::RemotePasteReceived(rec)) = mac_events.recv().await {
+                if rec.id == clip_a.id {
+                    return rec;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Mac should receive live RemotePasteReceived when Android promotes Mac's older clip");
+    assert_eq!(mac_received.updated_hlc.node_id, android.device_id());
+    assert_eq!(mac_received.origin_device_id, mac.device_id());
+    assert_eq!(mac_received.created_hlc, clip_a.created_hlc);
+    assert_eq!(mac_received.tags, vec!["archive".to_string()]);
+
+    let mac_items = mac
+        .search(&SearchFilter {
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(mac_items.len(), 2, "Mac must not duplicate promoted clip");
+    assert_eq!(mac_items[0].id, clip_a.id);
+    assert_eq!(mac_items[1].id, clip_b.id);
+
+    // 4. Reverse direction: Mac promotes clip B -> Android receives live RemotePasteReceived & bumps B to index 0!
+    let promoted_on_mac = mac
+        .promote_item(clip_b.id)
+        .await
+        .unwrap()
+        .expect("Mac should promote clip B");
+    assert!(promoted_on_mac.updated_hlc > promoted_on_android.updated_hlc);
+
+    let android_received = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::RemotePasteReceived(rec)) = android_events.recv().await {
+                if rec.id == clip_b.id {
+                    return rec;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Android should receive live RemotePasteReceived when Mac promotes clip B");
+    assert_eq!(android_received.updated_hlc.node_id, mac.device_id());
+
+    let android_after = android
+        .search(&SearchFilter {
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(android_after.len(), 2);
+    assert_eq!(android_after[0].id, clip_b.id);
+    assert_eq!(android_after[1].id, clip_a.id);
+
+    // 5. Repeated promotion: Android promotes clip A a SECOND time -> Mac receives live event again!
+    let promoted_again = android
+        .promote_item(clip_a.id)
+        .await
+        .unwrap()
+        .expect("Android promotes clip A second time");
+    assert!(promoted_again.updated_hlc > promoted_on_mac.updated_hlc);
+
+    let mac_received_again = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::RemotePasteReceived(rec)) = mac_events.recv().await {
+                if rec.id == clip_a.id && rec.updated_hlc == promoted_again.updated_hlc {
+                    return rec;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Mac should receive live RemotePasteReceived on repeated promotion of the same clip");
+    assert_eq!(mac_received_again.id, clip_a.id);
+
+    let mac_final = mac
+        .search(&SearchFilter {
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(mac_final.len(), 2);
+    assert_eq!(mac_final[0].id, clip_a.id);
+
+    mac.shutdown();
+    android.shutdown();
+}

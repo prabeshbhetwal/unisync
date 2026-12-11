@@ -418,6 +418,10 @@
   color: var(--us-e2ee-attention-fg);
 }
 
+.ws-lockout-card > .button {
+  align-self: flex-start;
+}
+
 .ws-device-list {
   display: flex;
   flex-direction: column;
@@ -506,7 +510,7 @@
 }
 
 /* --------------------------------------------------------------------------
- * Send Files — Centered drop target, file queue, avatar recipients, compact prefs
+ * File Transfers — Centered drop target, file queue, avatar recipients, compact prefs
  * -------------------------------------------------------------------------- */
 
 .ws-send-page .page-title {
@@ -994,6 +998,19 @@
 .work-page.settings-page.ws-settings-page .section {
   max-width: none;
   margin-bottom: 0;
+  padding: var(--us-space-4);
+}
+
+:root[data-density="compact"] .work-page.settings-page.ws-settings-page .section {
+  padding: var(--us-space-3);
+}
+
+:root[data-density="compact"] .ws-settings-page .section-body {
+  gap: var(--us-space-2);
+}
+
+:root[data-density="compact"] .ws-policy-option {
+  padding: var(--us-space-1_5) var(--us-space-2);
 }
 
 .ws-settings-nav {
@@ -1007,8 +1024,8 @@
   min-height: var(--us-control-sm);
   padding: 0 var(--us-space-2);
   border-radius: var(--us-radius-full);
-  background: var(--us-surface-base);
-  border: var(--hairline);
+  background: var(--us-surface-raised);
+  border: var(--control-border);
   color: var(--us-text-secondary);
   font-size: var(--us-type-caption-size);
   font-weight: 500;
@@ -1021,9 +1038,15 @@
 @media (hover: hover) and (pointer: fine) {
   .ws-settings-nav button:hover {
     background: var(--us-surface-overlay);
-    border-color: var(--us-border-default);
+    border-color: var(--us-border-strong);
     color: var(--us-text-primary);
   }
+}
+
+.ws-settings-nav button[aria-current="location"] {
+  background: var(--us-accent-subtle);
+  border-color: var(--us-accent-border);
+  color: var(--us-accent-fg);
 }
 
 .ws-settings-columns {
@@ -1040,7 +1063,7 @@
   min-width: 0;
 }
 
-@container (min-width: 720px) {
+@container (min-width: 840px) {
   .ws-settings-columns {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1050,6 +1073,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--us-space-2);
+  align-items: end;
 }
 
 @container (min-width: 1080px) {
@@ -1058,15 +1082,45 @@
   }
 }
 
+.ws-settings-page form.row > .button,
+.ws-settings-page .ws-retention-form > .button {
+  min-height: var(--us-control-md);
+}
+
 .ws-settings-page .ws-retention-form {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
   gap: var(--us-space-2);
   align-items: end;
 }
 
-.ws-settings-page .ws-retention-form button {
-  justify-self: start;
+.ws-settings-page .ws-retention-form > label {
+  min-width: 0;
+}
+
+.ws-settings-page .ws-retention-form > .button {
+  align-self: end;
+  justify-self: end;
+}
+
+@container (max-width: 420px) {
+  .ws-settings-page .ws-retention-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ws-settings-page .ws-retention-form > .button {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}
+
+.ws-settings-divider {
+  border-top: var(--hairline);
+  padding-top: var(--us-space-3);
+}
+
+.ws-settings-page details > :not(summary) {
+  margin-top: var(--us-space-2);
 }
 
 .ws-settings-page .appearance-controls .setting-row {
@@ -1082,6 +1136,11 @@
   border-radius: var(--us-radius-md);
   background: var(--us-surface-base);
   border: var(--hairline);
+}
+
+.ws-policy-summary .setting-row {
+  flex-wrap: wrap;
+  gap: var(--us-space-1_5) var(--us-space-2);
 }
 
 .ws-policy-options {
@@ -1105,16 +1164,31 @@
 }
 
 .ws-policy-option input[type="radio"] {
-  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  padding: 0;
   flex: none;
+  cursor: pointer;
   accent-color: var(--us-accent-solid);
 }
 
 .ws-policy-option-copy {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+}
+
+.ws-policy-option-copy strong {
+  color: var(--us-text-primary);
+  line-height: var(--us-type-label-line);
+}
+
+.ws-policy-option-copy small {
+  color: var(--us-text-secondary);
+  line-height: var(--us-type-footnote-line);
 }
 
 .ws-policy-option.is-selected {
@@ -1122,20 +1196,31 @@
   border-color: var(--us-accent-solid);
 }
 
+.ws-policy-option:has(input[type="radio"]:focus-visible) {
+  outline: 2px solid var(--us-accent-ring);
+  outline-offset: 2px;
+}
+
+.ws-policy-option input[type="radio"]:focus-visible {
+  outline: none;
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .ws-policy-option:hover {
+  .ws-policy-option:not(.is-selected):hover {
+    background: var(--us-surface-overlay);
     border-color: var(--us-border-strong);
+  }
+
+  .ws-policy-option.is-selected:hover {
+    background: var(--us-accent-subtle-hover);
+    border-color: var(--us-accent-solid);
   }
 }
 
 .ws-policy-presets {
   display: flex;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
   gap: var(--us-space-1_5);
-  padding-inline-end: var(--us-space-3);
-  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
 }
 
 .ws-policy-actions {

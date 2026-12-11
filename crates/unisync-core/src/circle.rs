@@ -5,8 +5,8 @@ use rand::RngCore;
 use std::fmt;
 use thiserror::Error;
 use unisync_protocol::{
-    CircleAction, CircleEpoch, CircleEpochBody, CircleId, CircleKeyGrant, CircleSnapshot, DeviceId,
-    DeviceProfile,
+    is_valid_wire_device_name, CircleAction, CircleEpoch, CircleEpochBody, CircleId,
+    CircleKeyGrant, CircleSnapshot, DeviceId, DeviceProfile,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -97,6 +97,8 @@ pub enum ReplayOp {
     Revoke { target: DeviceId, reason: String },
     /// Re-admit a device this node itself paired on the losing branch.
     Add(DeviceProfile),
+    /// Re-apply this node's latest profile update (e.g. device rename) from a losing branch.
+    UpdateProfile(DeviceProfile),
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -313,9 +315,15 @@ impl CircleManager {
         }
         if updated_profile.device_id != author_identity.device_id()
             || updated_profile.ed25519_pub != author_identity.ed25519_public_bytes()
+            || updated_profile.x25519_pub != author_identity.x25519_public_bytes()
         {
             return Err(CircleError::InvalidState(
                 "updated profile does not match author identity".into(),
+            ));
+        }
+        if !is_valid_wire_device_name(&updated_profile.device_name) {
+            return Err(CircleError::InvalidState(
+                "invalid device_name in profile update".into(),
             ));
         }
         let prev = &self.snapshot.latest_epoch;
@@ -779,6 +787,25 @@ impl CircleManager {
                 _ => {}
             }
         }
+        // Preserve this device's latest self-authored profile update (e.g. an offline rename)
+        // if our branch lost a concurrent fork while we remain an active circle member.
+        if self.is_active_member(&self_id) {
+            if let Some(latest_self_profile) = orphaned.iter().rev().find_map(|ep| {
+                if ep.body.author_device_id != self_id {
+                    return None;
+                }
+                match &ep.body.action {
+                    CircleAction::UpdateProfile { profile } if profile.device_id == self_id => {
+                        Some(profile)
+                    }
+                    _ => None,
+                }
+            }) {
+                if self.find_member(&self_id) != Some(latest_self_profile) {
+                    ops.push(ReplayOp::UpdateProfile(latest_self_profile.clone()));
+                }
+            }
+        }
         ops
     }
 
@@ -922,8 +949,16 @@ pub fn verify_next_epoch(prev: &CircleEpoch, next: &CircleEpoch) -> Result<(), C
             }
         }
         CircleAction::UpdateProfile { profile } => {
-            if profile.device_id != author.device_id || profile.ed25519_pub != author.ed25519_pub {
+            if profile.device_id != author.device_id
+                || profile.ed25519_pub != author.ed25519_pub
+                || profile.x25519_pub != author.x25519_pub
+            {
                 return Err(CircleError::InvalidState("invalid profile update author".into()));
+            }
+            if !is_valid_wire_device_name(&profile.device_name) {
+                return Err(CircleError::InvalidState(
+                    "invalid device_name in profile update".into(),
+                ));
             }
             members.retain(|m| m.device_id != author.device_id);
             members.push(profile.clone());
@@ -1437,5 +1472,106 @@ mod tests {
         // did NOT re-revoke phone at/after fork_epoch, win's orphaned re-pair MUST be replayed!
         let plan = win_c.replay_plan(&orphaned, did(&win));
         assert_eq!(plan, vec![ReplayOp::Add(phone.prof.clone())]);
+    }
+
+    #[test]
+    fn update_profile_rejects_spoofing_and_invalid_names() {
+        let (mac, win) = (dev("mac"), dev("win"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        let prev = mac_c.snapshot().latest_epoch.clone();
+
+        // Local validation rejects empty, control characters, >256 bytes, and identity mismatch.
+        for bad in ["", "   ", "Bad\nName", "Bad\0Name", &"x".repeat(257)] {
+            let mut p = mac.prof.clone();
+            p.device_name = bad.into();
+            assert!(matches!(
+                mac_c.update_profile(&mac.id, p),
+                Err(CircleError::InvalidState(_))
+            ));
+        }
+
+        // Spoofed UpdateProfile: win attempts to sign an UpdateProfile targeting mac's device_id.
+        let mut spoofed_profile = mac.prof.clone();
+        spoofed_profile.device_name = "HijackedMac".into();
+        let mut members = prev.body.members.clone();
+        members.retain(|m| m.device_id != did(&mac));
+        members.push(spoofed_profile.clone());
+        members.sort_by_key(|m| m.device_id);
+        let spoofed_epoch = sign_epoch(
+            CircleEpochBody {
+                circle_id: prev.body.circle_id,
+                epoch: prev.body.epoch + 1,
+                prev_epoch_hash: prev.epoch_hash().unwrap(),
+                author_device_id: did(&win),
+                timestamp_ms: now_unix_ms(),
+                action: CircleAction::UpdateProfile {
+                    profile: spoofed_profile,
+                },
+                members,
+                revoked_ids: prev.body.revoked_ids.clone(),
+            },
+            &win.id,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_next_epoch(&prev, &spoofed_epoch),
+            Err(CircleError::InvalidState(_))
+        ));
+
+        // Wire epoch with control chars in device_name signed by legitimate author is also rejected.
+        let mut ctrl_profile = win.prof.clone();
+        ctrl_profile.device_name = "Win\x1b[31mEvil".into();
+        let mut members2 = prev.body.members.clone();
+        members2.retain(|m| m.device_id != did(&win));
+        members2.push(ctrl_profile.clone());
+        members2.sort_by_key(|m| m.device_id);
+        let ctrl_epoch = sign_epoch(
+            CircleEpochBody {
+                circle_id: prev.body.circle_id,
+                epoch: prev.body.epoch + 1,
+                prev_epoch_hash: prev.epoch_hash().unwrap(),
+                author_device_id: did(&win),
+                timestamp_ms: now_unix_ms(),
+                action: CircleAction::UpdateProfile {
+                    profile: ctrl_profile,
+                },
+                members: members2,
+                revoked_ids: prev.body.revoked_ids.clone(),
+            },
+            &win.id,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_next_epoch(&prev, &ctrl_epoch),
+            Err(CircleError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn replay_plan_preserves_latest_orphaned_self_rename_across_concurrent_fork() {
+        let (mac, phone) = (dev("mac"), dev("samsung SM-S928B"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, phone.prof.clone()).unwrap();
+        let mut phone_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+
+        // Both rename concurrently while disconnected: phone renames twice, founder renames once.
+        let mut intermediate = phone.prof.clone();
+        intermediate.device_name = "GalaxyS24".into();
+        phone_c.update_profile(&phone.id, intermediate).unwrap();
+        let mut final_phone = phone.prof.clone();
+        final_phone.device_name = "Prabesh24Ultra".into();
+        phone_c.update_profile(&phone.id, final_phone.clone()).unwrap();
+
+        let mut renamed_mac = mac.prof.clone();
+        renamed_mac.device_name = "PraBookPro".into();
+        mac_c.update_profile(&mac.id, renamed_mac).unwrap();
+
+        let ChainMerge::SwitchedFork { orphaned, .. } = pull(&mut phone_c, &mac_c, did(&mac))
+        else {
+            panic!("founder's branch must win");
+        };
+        let plan = phone_c.replay_plan(&orphaned, did(&phone));
+        assert_eq!(plan, vec![ReplayOp::UpdateProfile(final_phone)]);
     }
 }

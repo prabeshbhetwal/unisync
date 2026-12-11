@@ -949,21 +949,6 @@ footer span {
   outline: 2px solid var(--accent-ring);
   outline-offset: 2px;
 }
-.popover {
-  position: absolute;
-  right: 12px;
-  top: 54px;
-  background: var(--surface-floating);
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-e3);
-  padding: 16px;
-  border-radius: 12px;
-}
-.pop-close {
-  float: right;
-  background: transparent;
-  border: 0;
-}
 .toasts {
   position: fixed;
   bottom: 44px;
@@ -1175,9 +1160,6 @@ dialog::backdrop {
   }
   .toasts {
     bottom: calc(86px + env(safe-area-inset-bottom));
-  }
-  .popover {
-    top: 58px;
   }
   .status {
     font-size: 10px;

@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ClipCard, colorContrast, Inspector, type ClipActions } from "../src/clips";
-import { computeRangeSelection } from "../src/history";
+import { computeRangeSelection, historySectionFor, promoteClipInList } from "../src/history";
 import {
   applyPinInputEdit,
   bestLocalAddress,
@@ -472,6 +472,63 @@ describe("workspace pure helpers", () => {
     expect(white.vsBlack).toBeGreaterThan(19);
     expect(white.blackGrade).toBe("AAA");
   });
+
+  test("promoteClipInList and historySectionFor promote older clips to Today index 0 without duplication", () => {
+    const now = new Date(2026, 6, 15, 14, 30, 0).getTime();
+    const yesterday = now - 24 * 60 * 60 * 1000;
+    const pinnedOld = makeClip({
+      id: "pinned-old",
+      is_pinned: true,
+      created_ms: yesterday - 10_000,
+      updated_ms: yesterday - 10_000,
+    });
+    const pinnedNew = makeClip({
+      id: "pinned-new",
+      is_pinned: true,
+      created_ms: now - 5_000,
+      updated_ms: now - 5_000,
+    });
+    const todayClip = makeClip({
+      id: "today-clip",
+      is_pinned: false,
+      created_ms: now - 2_000,
+      updated_ms: now - 2_000,
+    });
+    const yesterdayClip = makeClip({
+      id: "yesterday-clip",
+      is_pinned: false,
+      created_ms: yesterday,
+      updated_ms: yesterday,
+    });
+
+    expect(historySectionFor(yesterdayClip, now)).toBe("Yesterday");
+    expect(historySectionFor(todayClip, now)).toBe("Today");
+    expect(historySectionFor(pinnedOld, now)).toBe("Pinned");
+
+    // Promote yesterday's unpinned clip to now: stays unpinned (after pinned), beats todayClip, groups under Today.
+    const bumpedYesterday: PasteItemDto = { ...yesterdayClip, updated_ms: now };
+    expect(historySectionFor(bumpedYesterday, now)).toBe("Today");
+    const afterUnpinned = promoteClipInList(
+      [pinnedNew, pinnedOld, todayClip, yesterdayClip],
+      bumpedYesterday,
+    );
+    expect(afterUnpinned.map(c => c.id)).toEqual([
+      "pinned-new",
+      "pinned-old",
+      "yesterday-clip",
+      "today-clip",
+    ]);
+
+    // Promote older pinned clip to now + 1000: moves to index 0 among pinned items with no duplicate.
+    const bumpedPinned: PasteItemDto = { ...pinnedOld, updated_ms: now + 1000 };
+    const afterPinned = promoteClipInList(afterUnpinned, bumpedPinned);
+    expect(afterPinned.map(c => c.id)).toEqual([
+      "pinned-old",
+      "pinned-new",
+      "yesterday-clip",
+      "today-clip",
+    ]);
+  });
 });
 
 describe("workspace SSR regressions", () => {
@@ -538,6 +595,10 @@ describe("workspace SSR regressions", () => {
         notify: noopNotify,
       }),
     );
+    expect(activeHtml).toContain("<h1>File Transfers</h1>");
+    expect(activeHtml).toContain("Send and receive files and folders directly with paired devices.");
+    expect(activeHtml).toContain("No transfers yet. Drop files or folders above to send, or incoming transfers from your Circle will appear here.");
+    expect(activeHtml).not.toContain("Send Files");
     expect(activeHtml).toContain('data-drag-active="true"');
     expect(activeHtml).toContain("Release to add to transfer queue");
     expect(activeHtml).toContain("Quick Save from Circle");
@@ -561,6 +622,29 @@ describe("workspace SSR regressions", () => {
     );
     expect(idleHtml).toContain('data-drag-active="false"');
     expect(idleHtml).toContain("Drop files or folders here");
+
+    const unpairedHtml = renderToStaticMarkup(
+      React.createElement(SendFilesPage, {
+        status: makeStatus({ peers: status.peers.filter(p => p.is_self) }),
+        transfers,
+        droppedPaths: [],
+        clearDroppedPaths: () => {},
+        nativeDragActive: false,
+        run: noopRun,
+        notify: noopNotify,
+      }),
+    );
+    expect(unpairedHtml).toContain("Pair a device in Device Circle to send or receive files.");
+  });
+
+  test("Desktop sidebar navigation and tray menu label File Transfers consistently", () => {
+    const appSource = readFileSync(resolve(import.meta.dir, "../src/App.tsx"), "utf8");
+    expect(appSource).toContain('{ label: "Transfers", Icon: ArrowLeftRight');
+    expect(appSource).not.toContain("Send Files");
+
+    const traySource = readFileSync(resolve(import.meta.dir, "../src-tauri/src/lib.rs"), "utf8");
+    expect(traySource).toContain('MenuItem::with_id(app, "send", "File Transfers…"');
+    expect(traySource).not.toContain("Send Files");
   });
 
   test("Settings renders responsive multi-column layout and preserves all sections", () => {
@@ -864,6 +948,48 @@ describe("workspace SSR regressions", () => {
     expect(inspectorHtml).toContain("vs White");
     expect(inspectorHtml).toContain("vs Dark");
     expect(inspectorHtml).toContain("Token Formatter");
+
+    // Promoted clip created yesterday and re-copied now displays "Just now" on ClipCard
+    // and both "Captured" and "Last copied" in Inspector.
+    const now = Date.now();
+    const promotedClip = makeClip({
+      id: "clip-promoted-1",
+      primary_type: "Text",
+      preview_text: "Re-copied text from yesterday",
+      file_name: null,
+      file_entries: [],
+      mime_type: null,
+      total_size_bytes: 29,
+      created_ms: now - 36 * 60 * 60 * 1000,
+      updated_ms: now - 1000,
+    });
+    const promotedCardHtml = renderToStaticMarkup(
+      React.createElement(ClipCard, {
+        item: promotedClip,
+        selfId: "dev-self",
+        active: false,
+        sequence: 0,
+        fresh: false,
+        now,
+        onSelect: () => {},
+        onToggle: () => {},
+        actions: noopClipActions,
+        onOcr: () => {},
+        dragItems: [],
+      }),
+    );
+    expect(promotedCardHtml).toContain(">Just now<");
+    const promotedInspectorHtml = renderToStaticMarkup(
+      React.createElement(Inspector, {
+        item: promotedClip,
+        actions: noopClipActions,
+        onClose: () => {},
+        startAction: null,
+        nativeClipboard: true,
+      }),
+    );
+    expect(promotedInspectorHtml).toContain("<dt>Captured</dt>");
+    expect(promotedInspectorHtml).toContain("<dt>Last copied</dt>");
   });
 
   test("design/tokens.json maintains WCAG AA >= 4.5:1 contrast for light tertiary text and code comments", () => {
@@ -894,6 +1020,62 @@ describe("workspace SSR regressions", () => {
     expect(contrast(tokens.color.dark.transport.offline, tokens.accent.palettes.amber.dark.subtle)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(tokens.color.dark.transport.offline, tokens.accent.palettes.teal.dark.subtle)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(tokens.color.dark.code.comment, tokens.color.dark.code.bg)).toBeGreaterThanOrEqual(4.5);
+    // Disabled secondary buttons use text.tertiary on surface.base at full opacity (WCAG 2.2 AA)
+    expect(contrast(tokens.color.light.text.tertiary, tokens.color.light.surface.base)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokens.color.dark.text.tertiary, tokens.color.dark.surface.base)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  test("Settings radio option cards and retention/backup form markup & CSS prevent layout regressions", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(Settings, {
+        status: makeStatus(),
+        appearance: defaultAppearance,
+        changeAppearance: () => {},
+        updateInfo: null,
+        updateProgress: null,
+        checkingUpdate: false,
+        installingUpdate: false,
+        onCheckUpdates: async () => {},
+        onInstallUpdate: async () => {},
+        run: noopRun,
+        notify: noopNotify,
+        removeUnpinned: () => {},
+      }),
+    );
+
+    // Automatic paste & downloads radio option cards
+    const radioOptionMatches = html.match(/class="ws-policy-option(?:\s+is-selected)?"/g) ?? [];
+    expect(radioOptionMatches.length).toBe(3);
+    expect(html).toContain('class="ws-policy-option is-selected"');
+    const radioInputMatches = html.match(/type="radio" name="clipboard-download-mode"/g) ?? [];
+    expect(radioInputMatches.length).toBe(3);
+    const copyMatches = html.match(/class="ws-policy-option-copy"/g) ?? [];
+    expect(copyMatches.length).toBe(3);
+
+    // Data, retention & backup markup & passphrase placeholder
+    expect(html).toContain('class="ws-retention-form"');
+    expect(html).toContain("Media TTL (days)");
+    expect(html).toContain("Max cache (MB)");
+    expect(html).toContain("Save retention");
+    expect(html).toContain('placeholder="Enter a passphrase to encrypt or decrypt backups"');
+    expect(html).toContain("Export backup");
+    expect(html).toContain("Import backup");
+
+    // styles.css excludes radio inputs from text-input/full-width label rules & scopes form button alignment to form.stack
+    const stylesCss = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");
+    expect(stylesCss).toContain("input:not([type=checkbox]):not([type=radio])");
+    expect(stylesCss).toContain("label:not(.clip-check):not(.setting-row) > input:not([type=checkbox]):not([type=radio])");
+    expect(stylesCss).toContain("input[type=checkbox], input[type=radio] { width: 16px; height: 16px; }");
+    expect(stylesCss).toContain(".section-body > .button, .section-body form.stack > .button { align-self: flex-start; }");
+    expect(stylesCss).not.toContain(".section-body form > .button { align-self: flex-start; }");
+    expect(stylesCss).toContain("button.secondary:disabled");
+
+    // workspace.css pins radio sizing, copy flex growth, and retention bottom-alignment + control height
+    const workspaceCss = readFileSync(resolve(import.meta.dir, "../src/workspace.css"), "utf8");
+    expect(workspaceCss).toMatch(/\.ws-policy-option input\[type="radio"\][\s\S]*width:\s*16px;[\s\S]*height:\s*16px;/);
+    expect(workspaceCss).toMatch(/\.ws-policy-option-copy[\s\S]*flex:\s*1;[\s\S]*min-width:\s*0;/);
+    expect(workspaceCss).toMatch(/\.ws-settings-page \.ws-retention-form[\s\S]*align-items:\s*end;/);
+    expect(workspaceCss).toMatch(/\.ws-settings-page \.ws-retention-form > \.button[\s\S]*align-self:\s*end;/);
   });
 
   test("workspace.css respects tokens, container queries, reduced motion, and avoids transition: all", () => {

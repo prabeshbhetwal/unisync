@@ -10,9 +10,9 @@ use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus,
 use crate::clock::{now_unix_ms, HlcClock};
 use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault, SecretVault};
 #[cfg(feature = "iroh-transport")]
-use crate::iroh_transport::{write_iroh_message, IrohTransport};
+use crate::iroh_transport::{read_iroh_message, write_iroh_message, IrohTransport};
 use crate::network::{
-    enumerate_ranked_endpoints, write_wire_message, DiscoveredPeer,
+    enumerate_ranked_endpoints, read_wire_message, write_wire_message, DiscoveredPeer,
     MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT, UNISYNC_PAIR_ALPN,
 };
 use crate::pairing::{
@@ -43,8 +43,8 @@ use thiserror::Error;
 use tokio::sync::{broadcast, oneshot, Notify, RwLock as AsyncRwLock};
 use tracing::{debug, info, warn};
 use unisync_protocol::{
-    validate_relative_path, BlobRef, CircleEpoch, CircleId, CircleKeyGrant, DeviceId,
-    DeviceProfile, EndpointAddr, FileEntry, PairingCancel, PairingMessage, PairingMode,
+    validate_device_name, validate_relative_path, BlobRef, CircleEpoch, CircleId, CircleKeyGrant,
+    DeviceId, DeviceProfile, EndpointAddr, FileEntry, PairingCancel, PairingMessage, PairingMode,
     PairingOffer, PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind,
     QrPairingPayload, SharingScope, TransportTier, WireMessage,
     DEFAULT_LOCAL_REF_THRESHOLD_BYTES, DEFAULT_WAN_MAX_FILE_BYTES, FILE_CHUNK_SIZE,
@@ -441,10 +441,12 @@ pub(super) struct IncomingFileStream {
 
 type LinkGeneration = (bool, usize);
 
+const LOCAL_DEVICE_NAME_KEY: &str = "local_device_name";
+const LAST_CONFIG_DEVICE_NAME_KEY: &str = "last_config_device_name";
+
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
     boot_id: Uuid,
-    #[cfg(feature = "iroh-transport")]
     runtime: tokio::runtime::Handle,
     config: RwLock<EngineConfig>,
     identity: DeviceIdentity,
@@ -462,11 +464,12 @@ pub struct UniSyncEngine {
     pairing_sessions: Mutex<AcceptorSessionTable>,
     nearby_pairing: NearbyPairing,
     reconcile_inflight: Mutex<HashSet<DeviceId>>,
-    peer_links: AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>,
+    peer_links: Arc<AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>>,
     connectivity: Connectivity,
     replica_pages: Mutex<HashMap<DeviceId, String>>,
     replica_hello_cache: Mutex<HashMap<DeviceId, (LinkGeneration, bool)>>,
     replica_wake: Notify,
+    mailbox_wake: Arc<Notify>,
     legacy_replica_peers: Mutex<HashSet<DeviceId>>,
     clipboard_downloads: clipboard_download::ClipboardDownloads,
     transfers: Arc<FileTransferStore>,
@@ -478,7 +481,7 @@ pub struct UniSyncEngine {
 impl UniSyncEngine {
     /// Boots the complete UniSync engine: loads/creates identity via OS vault, opens SQLCipher DB
     /// & encrypted blob store, binds QUIC mTLS + optional mDNS/iroh, and launches background tasks.
-    pub async fn start(config: EngineConfig) -> Result<Arc<Self>, EngineError> {
+    pub async fn start(mut config: EngineConfig) -> Result<Arc<Self>, EngineError> {
         std::fs::create_dir_all(&config.data_dir)?;
         let identity = match &config.secret_vault {
             Some(vault) => DeviceIdentity::load_or_create_with_vault(vault.as_ref())?,
@@ -535,9 +538,69 @@ impl UniSyncEngine {
             }
         };
 
-        // Load existing circle from SQLCipher or found a fresh circle (epoch 0)
-        let circle_mgr = match storage.load_circle_snapshot()? {
-            Some(snap) => CircleManager::from_verified_snapshot(snap)?,
+        // Reconcile local device name persistence across restarts and upgrades:
+        // - If the caller restarted with the same default config name after a runtime rename,
+        //   preserve the persisted runtime rename.
+        // - If the caller explicitly changed config.device_name (e.g. OS prefs edited before start
+        //   or upgrading from an earlier version whose prefs diverged from circle_state), adopt it
+        //   and sign an UpdateProfile epoch so paired peers immediately learn the new name on sync.
+        let existing_snapshot = storage.load_circle_snapshot()?;
+        let existing_circle = match existing_snapshot {
+            Some(snap) => Some(CircleManager::from_verified_snapshot(snap)?),
+            None => None,
+        };
+        let cfg_name = validate_device_name(&config.device_name).ok();
+        let persisted_name = storage
+            .read_config(LOCAL_DEVICE_NAME_KEY)?
+            .and_then(|s| validate_device_name(&s).ok());
+        let last_cfg_name = storage
+            .read_config(LAST_CONFIG_DEVICE_NAME_KEY)?
+            .and_then(|s| validate_device_name(&s).ok());
+        let circle_member_name = existing_circle
+            .as_ref()
+            .and_then(|c| c.find_member(&device_id))
+            .and_then(|m| validate_device_name(&m.device_name).ok());
+        let effective_name = match (&cfg_name, &last_cfg_name, &persisted_name) {
+            (Some(cfg_n), Some(last_n), Some(saved_n)) if cfg_n == last_n => saved_n.clone(),
+            (Some(cfg_n), _, _) => cfg_n.clone(),
+            (None, _, Some(saved_n)) => saved_n.clone(),
+            (None, _, None) => circle_member_name.unwrap_or_else(|| "UniSync Device".to_string()),
+        };
+        config.device_name = effective_name.clone();
+        if let Some(ref cfg_n) = cfg_name {
+            let _ = storage.write_config(LAST_CONFIG_DEVICE_NAME_KEY, cfg_n);
+        }
+        let _ = storage.write_config(LOCAL_DEVICE_NAME_KEY, &effective_name);
+
+        // Load existing circle from SQLCipher (reconciling local device_name if needed)
+        // or found a fresh circle (epoch 0).
+        let circle_mgr = match existing_circle {
+            Some(mut mgr) => {
+                let needs_name_sync = mgr
+                    .find_member(&device_id)
+                    .is_some_and(|m| m.device_name != effective_name);
+                if needs_name_sync {
+                    let prof = build_local_profile(
+                        &identity,
+                        &config,
+                        quic.local_addr(),
+                        iroh_node_id.clone(),
+                    );
+                    if mgr.current_epoch() == 0 && mgr.active_members().len() == 1 {
+                        let fresh = CircleManager::create(&identity, prof)?;
+                        storage.save_circle_snapshot(fresh.snapshot())?;
+                        mgr = fresh;
+                    } else if mgr.is_active_member(&device_id) {
+                        let mut next = mgr.clone();
+                        if next.update_profile(&identity, prof).is_ok()
+                            && storage.save_circle_snapshot(next.snapshot()).is_ok()
+                        {
+                            mgr = next;
+                        }
+                    }
+                }
+                mgr
+            }
             None => {
                 let prof = build_local_profile(
                     &identity,
@@ -577,7 +640,6 @@ impl UniSyncEngine {
 
         let engine = Arc::new(Self {
             boot_id: Uuid::new_v4(),
-            #[cfg(feature = "iroh-transport")]
             runtime: tokio::runtime::Handle::current(),
             config: RwLock::new(config.clone()),
             identity,
@@ -595,11 +657,12 @@ impl UniSyncEngine {
             pairing_sessions: Mutex::new(AcceptorSessionTable::new()),
             nearby_pairing: NearbyPairing::default(),
             reconcile_inflight: Mutex::new(HashSet::new()),
-            peer_links: AsyncRwLock::new(HashMap::new()),
+            peer_links: Arc::new(AsyncRwLock::new(HashMap::new())),
             connectivity: Connectivity::default(),
             replica_pages: Mutex::new(HashMap::new()),
             replica_hello_cache: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
+            mailbox_wake: Arc::new(Notify::new()),
             legacy_replica_peers: Mutex::new(HashSet::new()),
             clipboard_downloads: clipboard_download::ClipboardDownloads::default(),
             transfers,
@@ -679,6 +742,7 @@ impl UniSyncEngine {
                     tokio::select! {
                         _ = stop.recv() => break,
                         _ = tick.tick() => eng.exchange_mailboxes().await,
+                        _ = eng.mailbox_wake.notified() => eng.exchange_mailboxes().await,
                     }
                 }
             });
@@ -773,60 +837,144 @@ impl UniSyncEngine {
     }
 
     pub fn update_device_name(&self, device_name: String) {
-        let trimmed = device_name.trim().to_string();
-        if trimmed.is_empty() {
-            return;
+        let _ = self.try_update_device_name(device_name);
+    }
+
+    /// Validates, persists, signs into the Device Circle, re-advertises over mDNS, and
+    /// immediately broadcasts the local device rename to all connected Circle peers.
+    ///
+    /// Safe to call from any thread (including non-Tokio JNI / C-FFI threads): peer broadcasts
+    /// are always spawned onto the engine's owning Tokio runtime.
+    pub fn try_update_device_name(&self, device_name: String) -> Result<String, EngineError> {
+        let (clean, _broadcast_task) = self.apply_local_device_name(device_name)?;
+        Ok(clean)
+    }
+
+    /// Async counterpart to [`Self::try_update_device_name`] that also flushes live peer delivery
+    /// (bounded to 1.5 s) before returning so short-lived callers (e.g. mobile FFI / Desktop)
+    /// deliver the signed rename epoch before control returns.
+    pub async fn update_device_name_async(
+        &self,
+        device_name: String,
+    ) -> Result<String, EngineError> {
+        let (clean, broadcast_task) = self.apply_local_device_name(device_name)?;
+        if let Some(handle) = broadcast_task {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), handle).await;
         }
-        self.config.write().expect("cfg lock").device_name = trimmed;
+        Ok(clean)
+    }
+
+    fn apply_local_device_name(
+        &self,
+        device_name: String,
+    ) -> Result<(String, Option<tokio::task::JoinHandle<()>>), EngineError> {
+        let clean = validate_device_name(&device_name)?;
+        let prev_name = self.config.read().expect("cfg lock").device_name.clone();
+        let self_id = self.device_id();
+        let circle_already_matches = self
+            .circle
+            .read()
+            .expect("circle lock")
+            .as_ref()
+            .and_then(|c| c.find_member(&self_id))
+            .is_some_and(|m| m.device_name == clean);
+
+        self.storage.write_config(LOCAL_DEVICE_NAME_KEY, &clean)?;
+        if prev_name == clean && circle_already_matches {
+            return Ok((clean, None));
+        }
+
+        self.config.write().expect("cfg lock").device_name = clean.clone();
         let prof = self.local_profile();
-        let update_event = {
+        struct LocalRenameOutcome {
+            epoch: Option<CircleEpoch>,
+            circle_id: CircleId,
+            epoch_num: u64,
+            member_count: usize,
+        }
+
+        let update_result: Result<Option<LocalRenameOutcome>, EngineError> = {
             let mut guard = self.circle.write().expect("circle lock");
             match guard.as_mut() {
                 Some(c) if c.current_epoch() == 0 && c.active_members().len() == 1 => {
-                    if let Ok(fresh) = CircleManager::create(&self.identity, prof) {
-                        let _ = self.storage.save_circle_snapshot(fresh.snapshot());
-                        *c = fresh;
-                    }
-                    None
+                    let fresh = CircleManager::create(&self.identity, prof)?;
+                    self.storage.save_circle_snapshot(fresh.snapshot())?;
+                    let info = LocalRenameOutcome {
+                        epoch: None,
+                        circle_id: fresh.circle_id(),
+                        epoch_num: fresh.current_epoch(),
+                        member_count: fresh.active_members().len(),
+                    };
+                    *c = fresh;
+                    Ok(Some(info))
                 }
-                Some(c) => {
+                Some(c) if c.is_active_member(&self_id) => {
                     let mut next = c.clone();
-                    if let Ok(ep) = next.update_profile(&self.identity, prof) {
-                        if self.storage.save_circle_snapshot(next.snapshot()).is_ok() {
-                            let info = (ep, next.circle_id(), next.current_epoch(), next.active_members().len());
-                            *c = next;
-                            Some(info)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    let ep = next.update_profile(&self.identity, prof)?;
+                    self.storage.save_circle_snapshot(next.snapshot())?;
+                    let info = LocalRenameOutcome {
+                        epoch: Some(ep),
+                        circle_id: next.circle_id(),
+                        epoch_num: next.current_epoch(),
+                        member_count: next.active_members().len(),
+                    };
+                    *c = next;
+                    Ok(Some(info))
                 }
-                None => None,
+                Some(_) | None => Ok(None),
             }
         };
-        if let Some((epoch, circle_id, epoch_num, member_count)) = update_event {
+
+        let update_event = match update_result {
+            Ok(ev) => ev,
+            Err(err) => {
+                self.config.write().expect("cfg lock").device_name = prev_name;
+                return Err(err);
+            }
+        };
+
+        let mut broadcast_handle = None;
+        if let Some(LocalRenameOutcome {
+            epoch: epoch_opt,
+            circle_id,
+            epoch_num,
+            member_count,
+        }) = update_event
+        {
             let _ = self.events.send(EngineEvent::CircleUpdated {
                 circle_id,
                 epoch: epoch_num,
                 member_count,
             });
-            if let Ok(links_guard) = self.peer_links.try_read() {
-                let links: Vec<ActivePeerLink> = links_guard.values().cloned().collect();
-                if !links.is_empty() {
-                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                        let msg = WireMessage::CircleUpdate(epoch);
-                        rt.spawn(async move {
-                            for link in links {
-                                let _ = send_via_link_static(&link, &msg).await;
-                            }
+            if let Some(epoch) = epoch_opt {
+                let peer_links = self.peer_links.clone();
+                let msg = WireMessage::CircleUpdate(epoch);
+                let handle = self.runtime.spawn(async move {
+                    let links: Vec<ActivePeerLink> = peer_links
+                        .read()
+                        .await
+                        .values()
+                        .filter(|link| !link.is_closed())
+                        .cloned()
+                        .collect();
+                    if links.is_empty() {
+                        return;
+                    }
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for link in links {
+                        let msg = msg.clone();
+                        tasks.spawn(async move {
+                            let _ = send_via_link_static(&link, &msg).await;
                         });
                     }
-                }
+                    while tasks.join_next().await.is_some() {}
+                });
+                broadcast_handle = Some(handle);
+                self.mailbox_wake.notify_one();
             }
         }
-        self.refresh_connectivity();
+        self.refresh_mdns_advertisement();
+        Ok((clean, broadcast_handle))
     }
 
     pub fn configure_relay(&self, url: Option<String>, token: Option<String>) {
@@ -858,12 +1006,50 @@ impl UniSyncEngine {
         cfg.max_storage_bytes = max_storage_bytes;
     }
 
+    fn resolve_transfer_snapshot(&self, mut snap: TransferSnapshot) -> TransferSnapshot {
+        if let Some(name) = self
+            .circle
+            .read()
+            .expect("circle lock")
+            .as_ref()
+            .and_then(|c| c.find_member(&snap.peer_device_id))
+            .map(|m| m.device_name.clone())
+            .filter(|n| !n.trim().is_empty())
+        {
+            snap.peer_device_name = name;
+        }
+        snap
+    }
+
+    fn emit_transfer_updated(&self, snap: TransferSnapshot) {
+        let _ = self
+            .events
+            .send(EngineEvent::FileTransferUpdated(self.resolve_transfer_snapshot(snap)));
+    }
+
     pub fn list_transfers(&self) -> Vec<TransferSnapshot> {
-        self.transfers.list_snapshots()
+        let names: HashMap<DeviceId, String> = self
+            .active_members()
+            .into_iter()
+            .filter(|m| !m.device_name.trim().is_empty())
+            .map(|m| (m.device_id, m.device_name))
+            .collect();
+        self.transfers
+            .list_snapshots()
+            .into_iter()
+            .map(|mut snap| {
+                if let Some(name) = names.get(&snap.peer_device_id) {
+                    snap.peer_device_name = name.clone();
+                }
+                snap
+            })
+            .collect()
     }
 
     pub fn get_transfer(&self, transfer_id: Uuid) -> Option<TransferSnapshot> {
-        self.transfers.get_snapshot(transfer_id)
+        self.transfers
+            .get_snapshot(transfer_id)
+            .map(|snap| self.resolve_transfer_snapshot(snap))
     }
 
     pub fn clear_finished_transfers(&self) {
@@ -2120,6 +2306,64 @@ impl UniSyncEngine {
         Ok(Some(saved))
     }
 
+    /// Promotes an existing visible clipboard item to the top of history after an
+    /// in-app re-copy, preserving its identity, pin, tags, edits, and attachments,
+    /// while broadcasting the recency bump to paired Circle devices without creating
+    /// duplicate rows or echo loops.
+    pub async fn promote_item(
+        self: &Arc<Self>,
+        item_id: Uuid,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let Some(existing) = self.storage.get_item(item_id)? else {
+            return Ok(None);
+        };
+        if existing.is_deleted {
+            return Ok(None);
+        }
+        self.clock.observe(existing.updated_hlc);
+        if let Some(max_hlc) = self.storage.max_visible_updated_hlc()? {
+            self.clock.observe(max_hlc);
+        }
+        let promoted_hlc = self.clock.tick();
+        let scope = self.storage.item_replication_scope(item_id)?;
+        let (peers, browser_relay_key) = match scope {
+            Some(scope) if scope != SharingScope::Local => (
+                self.live_replica_recipients(scope).await,
+                self.browser_relay_key(scope, &existing),
+            ),
+            _ => (Vec::new(), None),
+        };
+        let capture_id = Uuid::now_v7();
+        let Some(promoted) = self.storage.promote_item_with_offers(
+            item_id,
+            promoted_hlc,
+            capture_id,
+            &peers,
+            browser_relay_key.as_deref(),
+        )? else {
+            return Ok(None);
+        };
+
+        // Keep self-write echo suppression active for the promoted clip so the OS
+        // clipboard write that triggered this promotion is never recaptured as a duplicate.
+        self.note_clipboard_materialized(&promoted, false);
+
+        let _ = self
+            .events
+            .send(EngineEvent::LocalPasteCaptured(promoted.clone()));
+        self.replica_wake.notify_one();
+
+        if !peers.is_empty() {
+            let engine = Arc::clone(self);
+            let promoted_id = promoted.id;
+            tokio::spawn(async move {
+                engine.publish_live_replica(promoted_id, &peers).await;
+            });
+        }
+
+        Ok(Some(promoted))
+    }
+
     // -------------------------------------------------------------------------
     // Cross-Device Mutations (Delete, Pin, Tag, Edit, OCR)
     // -------------------------------------------------------------------------
@@ -2679,9 +2923,7 @@ impl UniSyncEngine {
         let (cancel_flag, cancel_notify) = self
             .transfers
             .insert_outgoing(snapshot.clone(), source_map, resp_tx)?;
-        let _ = self
-            .events
-            .send(EngineEvent::FileTransferUpdated(snapshot.clone()));
+        self.emit_transfer_updated(snapshot.clone());
 
         let sender_name = self.local_profile().device_name;
         let offer = WireMessage::FileTransferOffer {
@@ -2741,7 +2983,7 @@ impl UniSyncEngine {
                 st.snapshot.status = TransferStatus::Failed;
                 st.snapshot.error = Some(reason.clone());
             }) {
-                let _ = self.events.send(EngineEvent::FileTransferUpdated(failed));
+                self.emit_transfer_updated(failed);
             }
             return Err(EngineError::State(reason));
         }
@@ -2797,9 +3039,7 @@ impl UniSyncEngine {
             .transfers
             .prepare_retry(transfer_id)
             .map_err(EngineError::State)?;
-        let _ = self
-            .events
-            .send(EngineEvent::FileTransferUpdated(snapshot.clone()));
+        self.emit_transfer_updated(snapshot.clone());
 
         // Re-deliver offer if the receiver never persisted it (idempotent if already accepted).
         let offer = WireMessage::FileTransferOffer {
@@ -3008,7 +3248,7 @@ impl UniSyncEngine {
                         st.snapshot.error = Some("transfer cancelled".into());
                     }
                 }) {
-                    let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                    self.emit_transfer_updated(snap);
                 }
                 return;
             }
@@ -3018,7 +3258,7 @@ impl UniSyncEngine {
                     st.sender_accepted = false;
                     st.snapshot.error = Some("timed out waiting for recipient to accept".into());
                 }) {
-                    let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                    self.emit_transfer_updated(snap);
                 }
                 self.send_to_peer(
                     peer_id,
@@ -3048,7 +3288,7 @@ impl UniSyncEngine {
                     st.snapshot.error = decision.reason.clone();
                 }
             }) {
-                let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                self.emit_transfer_updated(snap);
             }
             return;
         }
@@ -3068,7 +3308,7 @@ impl UniSyncEngine {
             }
             st.snapshot.status = TransferStatus::Transferring;
         }) {
-            let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+            self.emit_transfer_updated(snap);
         } else {
             return;
         }
@@ -3176,7 +3416,7 @@ impl UniSyncEngine {
                                 st.snapshot.eta_secs = eta;
                             }) {
                                 last_emit = Instant::now();
-                                let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                                self.emit_transfer_updated(snap);
                             }
                         },
                     )
@@ -3212,7 +3452,7 @@ impl UniSyncEngine {
                         st.snapshot.bytes_per_sec = bps;
                         st.snapshot.eta_secs = eta;
                     }) {
-                        let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                        self.emit_transfer_updated(snap);
                     }
                 }
                 Err(err) => {
@@ -3230,7 +3470,7 @@ impl UniSyncEngine {
                             st.snapshot.eta_secs = None;
                         }
                     }) {
-                        let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                        self.emit_transfer_updated(snap);
                     }
                     return;
                 }
@@ -3245,7 +3485,7 @@ impl UniSyncEngine {
                 st.snapshot.eta_secs = Some(0);
             }
         }) {
-            let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+            self.emit_transfer_updated(snap);
         }
     }
 
@@ -3290,13 +3530,12 @@ impl UniSyncEngine {
             std::fs::create_dir_all(dir)?;
         }
 
-        let updated = self
-            .transfers
-            .decide_incoming(transfer_id, Some(save_dir), None)
-            .map_err(EngineError::State)?;
-        let _ = self
-            .events
-            .send(EngineEvent::FileTransferUpdated(updated.clone()));
+        let updated = self.resolve_transfer_snapshot(
+            self.transfers
+                .decide_incoming(transfer_id, Some(save_dir), None)
+                .map_err(EngineError::State)?,
+        );
+        self.emit_transfer_updated(updated.clone());
 
         self.send_to_peer(
             peer_id,
@@ -3331,9 +3570,7 @@ impl UniSyncEngine {
             .transfers
             .decide_incoming(transfer_id, None, reason.clone())
             .map_err(EngineError::State)?;
-        let _ = self
-            .events
-            .send(EngineEvent::FileTransferUpdated(snap.clone()));
+        self.emit_transfer_updated(snap.clone());
         self.send_to_peer(
             snap.peer_device_id,
             &WireMessage::FileTransferResponse {
@@ -3357,7 +3594,7 @@ impl UniSyncEngine {
             .transfers
             .mark_cancelled(transfer_id, reason.clone())
             .ok_or_else(|| EngineError::State("transfer not found".into()))?;
-        let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+        self.emit_transfer_updated(snap);
         self.send_to_peer(
             peer_id,
             &WireMessage::FileTransferCancel {
@@ -3490,7 +3727,7 @@ impl UniSyncEngine {
                     st.snapshot.eta_secs = eta;
                 }) {
                     last_emit = Instant::now();
-                    let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
+                    self.emit_transfer_updated(updated);
                 }
             },
         )
@@ -3513,7 +3750,7 @@ impl UniSyncEngine {
 
         match outcome {
             Ok(updated) => {
-                let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
+                self.emit_transfer_updated(updated);
                 ack_file(&mut send, transfer_id, file_index).await;
             }
             Err(err) => {
@@ -3538,7 +3775,7 @@ impl UniSyncEngine {
                         st.snapshot.eta_secs = None;
                     }
                 }) {
-                    let _ = self.events.send(EngineEvent::FileTransferUpdated(updated));
+                    self.emit_transfer_updated(updated);
                 }
             }
         }
@@ -4310,15 +4547,20 @@ impl UniSyncEngine {
                 }
                 let total_files = entries.iter().filter(|e| !e.is_dir).count() as u32;
                 let now = now_unix_ms();
+                let resolved_peer_name = self
+                    .member_profile(from_peer)
+                    .map(|m| m.device_name)
+                    .ok()
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| {
+                        unisync_protocol::validate_device_name(&sender_device_name).ok()
+                    })
+                    .unwrap_or_else(|| from_peer.to_hex()[..8].to_string());
                 let snapshot = TransferSnapshot {
                     transfer_id,
                     direction: TransferDirection::Incoming,
                     peer_device_id: from_peer,
-                    peer_device_name: if sender_device_name.trim().is_empty() {
-                        from_peer.to_hex()[..8].to_string()
-                    } else {
-                        sender_device_name
-                    },
+                    peer_device_name: resolved_peer_name,
                     entries,
                     total_files,
                     completed_files: 0,
@@ -4348,7 +4590,7 @@ impl UniSyncEngine {
                         });
                     }
                 }
-                let _ = self.events.send(EngineEvent::FileTransferUpdated(snapshot));
+                self.emit_transfer_updated(snapshot);
 
                 // Seamless Circle Quick-Save: auto-accept from trusted Circle devices when enabled!
                 if self.transfers.auto_accept_from_circle() {
@@ -4392,7 +4634,7 @@ impl UniSyncEngine {
                     return None;
                 }
                 if let Some((_, snap)) = self.transfers.mark_cancelled(transfer_id, reason) {
-                    let _ = self.events.send(EngineEvent::FileTransferUpdated(snap));
+                    self.emit_transfer_updated(snap);
                 }
                 None
             }
@@ -4541,7 +4783,7 @@ impl UniSyncEngine {
         mode: CircleSyncMode,
     ) -> Result<CircleReconcileOutcome, EngineError> {
         let self_id = self.device_id();
-        let (merge, replayed, self_revoked, changed, peer_push, info) = {
+        let (merge, replayed, self_revoked, changed, peer_push, gossip_epochs, active_members, info) = {
             let mut guard = self.circle.write().expect("circle lock");
             let current = guard
                 .as_ref()
@@ -4576,6 +4818,10 @@ impl UniSyncEngine {
                                 let ep = next.add_member(&self.identity, member)?;
                                 replayed.push((ep, false));
                             }
+                            ReplayOp::UpdateProfile(profile) => {
+                                let ep = next.update_profile(&self.identity, profile)?;
+                                replayed.push((ep, false));
+                            }
                         }
                     }
                 }
@@ -4589,6 +4835,16 @@ impl UniSyncEngine {
                 || matches!(key_res, Some(KeyApply::Installed))
                 || !replayed.is_empty()
                 || self_revoked;
+            let gossip_epochs: Vec<CircleEpoch> = if mode == CircleSyncMode::Push && !self_revoked {
+                if let ChainMerge::FastForward { applied } = merge {
+                    let chain = &next.snapshot().epoch_chain;
+                    chain[chain.len().saturating_sub(applied)..].to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             let peer_push = if merge.peer_needs_ours() && !self_revoked {
                 let grant = if next.is_active_member(&from_peer) {
                     next.key_grant()
@@ -4603,15 +4859,25 @@ impl UniSyncEngine {
                 // Atomic persistence: nothing is installed (or acknowledged) unless durable.
                 self.storage.save_circle_snapshot(next.snapshot())?;
             }
+            let active_members = next.active_members().to_vec();
             let info = (
                 next.circle_id(),
                 next.current_epoch(),
-                next.active_members().len(),
+                active_members.len(),
                 next.key_status(),
             );
             // Install even when unchanged so buffered out-of-order key grants are retained.
             *guard = Some(next);
-            (merge, replayed, self_revoked, changed, peer_push, info)
+            (
+                merge,
+                replayed,
+                self_revoked,
+                changed,
+                peer_push,
+                gossip_epochs,
+                active_members,
+                info,
+            )
         };
         let (new_circle_id, epoch, member_count, key_status) = info;
 
@@ -4623,6 +4889,23 @@ impl UniSyncEngine {
         }
         // 2. Revoke every live session not authorized by the adopted head.
         let sessions_closed = self.enforce_live_membership().await;
+        // 2b. Gossip fast-forwarded epochs to other connected circle peers (multi-hop mesh).
+        if !gossip_epochs.is_empty() {
+            let other_links: Vec<ActivePeerLink> = self
+                .peer_links
+                .read()
+                .await
+                .values()
+                .filter(|link| link.device_id != from_peer && !link.is_closed())
+                .cloned()
+                .collect();
+            for ep in gossip_epochs {
+                let msg = WireMessage::CircleUpdate(ep);
+                for link in &other_links {
+                    let _ = self.send_via_link(link, &msg).await;
+                }
+            }
+        }
         // 3. A rotated key only goes to the remaining authorized sessions.
         if replayed.iter().any(|(_, rotated)| *rotated) {
             self.send_current_key_to_live_members().await;
@@ -4641,11 +4924,13 @@ impl UniSyncEngine {
             .await;
         }
         if changed {
+            self.update_discovered_member_names(&active_members);
             let _ = self.events.send(EngineEvent::CircleUpdated {
                 circle_id: new_circle_id,
                 epoch,
                 member_count,
             });
+            self.mailbox_wake.notify_one();
         }
         // 5. Delivery recovery: still missing the current key -> ask this peer explicitly.
         if mode == CircleSyncMode::Push && key_status == KeyStatus::Stale && !self_revoked {
@@ -4917,23 +5202,32 @@ fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
 }
 
 async fn send_via_link_static(link: &ActivePeerLink, msg: &WireMessage) -> Result<(), NetworkError> {
+    let wait = std::time::Duration::from_secs(5);
     if let Some(conn) = &link.quic {
-        let (mut send, _recv) = conn
-            .open_bi()
+        let (mut send, mut recv) = tokio::time::timeout(wait, conn.open_bi())
             .await
+            .map_err(|_| NetworkError::Quic("open_bi timed out".into()))?
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
-        write_wire_message(&mut send, msg).await?;
+        tokio::time::timeout(wait, write_wire_message(&mut send, msg))
+            .await
+            .map_err(|_| NetworkError::Quic("write_wire_message timed out".into()))??;
         let _ = send.finish();
+        // Wait briefly for the peer to process the stream and close its half so dropping
+        // `recv` never aborts delivery with STOP_SENDING.
+        let _ = tokio::time::timeout(wait, read_wire_message(&mut recv)).await;
         return Ok(());
     }
     #[cfg(feature = "iroh-transport")]
     if let Some(conn) = &link.iroh {
-        let (mut send, _recv) = conn
-            .open_bi()
+        let (mut send, mut recv) = tokio::time::timeout(wait, conn.open_bi())
             .await
+            .map_err(|_| NetworkError::Quic("iroh open_bi timed out".into()))?
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
-        write_iroh_message(&mut send, msg).await?;
+        tokio::time::timeout(wait, write_iroh_message(&mut send, msg))
+            .await
+            .map_err(|_| NetworkError::Quic("write_iroh_message timed out".into()))??;
         let _ = send.finish();
+        let _ = tokio::time::timeout(wait, read_iroh_message(&mut recv)).await;
         return Ok(());
     }
     Err(NetworkError::Quic("no active transport on link".into()))

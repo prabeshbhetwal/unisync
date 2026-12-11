@@ -32,7 +32,6 @@ use unisync_core::{
     EngineEvent, PlatformSecretVault, SearchFilter, SecretVault, StoredSecrets, TransferSnapshot,
     UniSyncEngine, UpdateTarget, DEFAULT_SPARKLE_FEED_URL,
 };
-#[cfg(not(test))]
 use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
@@ -391,6 +390,7 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "origin_device_name": origin_name,
         "created_ms": rec.created_hlc.physical_ms,
         "updated_ms": rec.updated_hlc.physical_ms,
+        "updated_device_id": rec.updated_hlc.node_id.to_hex(),
         "primary_type": format!("{:?}", rec.primary_type),
         "preview_text": rec.plain_text_preview().unwrap_or_default(),
         "source_app_name": rec.source_app_name,
@@ -628,6 +628,46 @@ fn build_runtime(low_memory: bool) -> std::io::Result<Runtime> {
     }
 }
 
+fn parse_env_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(not(test))]
+fn env_flag_enabled(name: &str) -> bool {
+    parse_env_flag(std::env::var(name).ok().as_deref())
+}
+
+/// Applies explicit opt-in network-isolation flags (used by automated iOS/Android UI tests so
+/// headless test runs bind ephemeral loopback ports without broadcasting fake test simulators
+/// over real LAN mDNS or opening public iroh relay connections). Production and interactive
+/// developer Simulator QA launches leave all flags unset and keep full LAN + iroh discovery.
+fn configure_mobile_network(
+    cfg: &mut EngineConfig,
+    port: u16,
+    loopback_only: bool,
+    disable_mdns: bool,
+    disable_iroh: bool,
+) {
+    if loopback_only {
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+    } else {
+        cfg.bind_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            if port == 0 { DEFAULT_QUIC_PORT } else { port },
+        );
+        if disable_mdns {
+            cfg.enable_mdns = false;
+        }
+        if disable_iroh {
+            cfg.enable_iroh = false;
+        }
+    }
+}
+
 /// Core shared command dispatcher used by BOTH Android JNI and iOS C-ABI.
 pub mod core_bridge {
     use super::*;
@@ -739,6 +779,10 @@ pub mod core_bridge {
             if on_ios_event.is_some() {
                 cbs.on_ios_event = on_ios_event;
             }
+            drop(cbs);
+            if !device_name.trim().is_empty() {
+                let _ = mr.engine.try_update_device_name(device_name);
+            }
             return ok_str(engine_info_json(&mr.engine, true));
         }
 
@@ -762,9 +806,12 @@ pub mod core_bridge {
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
         #[cfg(not(test))]
         {
-            cfg.bind_addr = SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                if port == 0 { DEFAULT_QUIC_PORT } else { port },
+            configure_mobile_network(
+                &mut cfg,
+                port,
+                env_flag_enabled("UNISYNC_LOOPBACK_ONLY"),
+                env_flag_enabled("UNISYNC_DISABLE_MDNS"),
+                env_flag_enabled("UNISYNC_DISABLE_IROH"),
             );
         }
         #[cfg(test)]
@@ -1683,6 +1730,23 @@ pub mod core_bridge {
         }
     }
 
+    pub fn promote_item(item_id: String) -> String {
+        let Ok(id) = Uuid::parse_str(&item_id) else {
+            return err_str("invalid uuid");
+        };
+        match on_runtime(move |eng| async move {
+            let promoted = eng.promote_item(id).await?;
+            Ok::<_, unisync_core::EngineError>(promoted.map(|rec| record_to_json(&eng, &rec)))
+        }) {
+            Ok(Ok(Some(item))) => ok_str(serde_json::json!({ "promoted": true, "item": item })),
+            Ok(Ok(None)) => {
+                ok_str(serde_json::json!({ "promoted": false, "item": serde_json::Value::Null }))
+            }
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
     pub fn edit_text(item_id: String, new_text: String, new_html: Option<String>) -> String {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
@@ -1721,15 +1785,13 @@ pub mod core_bridge {
     }
 
     pub fn set_device_name(device_name: String) -> String {
-        let trimmed = device_name.trim().to_string();
-        if trimmed.is_empty() {
-            return err_str("device_name must not be empty");
-        }
-        match with_engine(|engine| {
-            engine.update_device_name(trimmed.clone());
-            ok_str(serde_json::json!({ "device_name": trimmed }))
-        }) {
-            Ok(resp) => resp,
+        let clean = match unisync_protocol::validate_device_name(&device_name) {
+            Ok(valid) => valid,
+            Err(e) => return err_str(e.to_string()),
+        };
+        match on_runtime(move |engine| async move { engine.update_device_name_async(clean).await }) {
+            Ok(Ok(updated)) => ok_str(serde_json::json!({ "device_name": updated })),
+            Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
         }
     }
@@ -2272,6 +2334,19 @@ pub unsafe extern "C" fn unisync_ffi_delete_item(
 pub unsafe extern "C" fn unisync_ffi_restore_item(item_id: *const c_char) -> *mut c_char {
     into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
         Ok(id) => core_bridge::restore_item(id),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// Promotes an existing clipboard item to the top of history after an in-app re-copy
+/// and broadcasts the recency bump across the Circle.
+///
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_promote_item(item_id: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(id) => core_bridge::promote_item(id),
         Err(e) => err_str(e),
     }))
 }
@@ -3344,6 +3419,19 @@ mod android_jni {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativePromoteItem(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::promote_item(id)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeEditText(
         mut env: JNIEnv,
         _class: JClass,
@@ -4131,5 +4219,211 @@ mod clipboard_tests {
         raw[last] ^= 0xFF;
         std::fs::write(&sealed_path, &raw).unwrap();
         assert!(vault.load_secrets().is_err());
+    }
+
+    #[test]
+    fn ffi_promote_item_reorders_history_without_duplication_and_exposes_updated_device_id() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let prof_c = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let name_c = CString::new("iPhone Promote").unwrap();
+        let started = data(take(unsafe {
+            unisync_ffi_start_ios_with_options(prof_c.as_ptr(), name_c.as_ptr(), 0, None, false)
+        }));
+        let _stop = StopEngine;
+        let self_device_id = started["device_id"].as_str().unwrap().to_string();
+
+        let cap1 = data(core_bridge::capture_text(
+            "Older first clip".into(),
+            None,
+            Some("Notes".into()),
+            false,
+        ));
+        let first_id = cap1["id"].as_str().unwrap().to_string();
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        let cap2 = data(core_bridge::capture_text(
+            "Newer second clip".into(),
+            None,
+            Some("Safari".into()),
+            false,
+        ));
+        let second_id = cap2["id"].as_str().unwrap().to_string();
+
+        let before = data(core_bridge::search_items(None, false, 10));
+        let before_arr = before.as_array().unwrap();
+        assert_eq!(before_arr.len(), 2);
+        assert_eq!(before_arr[0]["id"], second_id);
+        assert_eq!(before_arr[1]["id"], first_id);
+
+        // Promote first clip via C-ABI unisync_ffi_promote_item
+        let first_id_c = CString::new(first_id.as_str()).unwrap();
+        let promoted = data(take(unsafe { unisync_ffi_promote_item(first_id_c.as_ptr()) }));
+        assert_eq!(promoted["promoted"], true);
+        assert_eq!(promoted["item"]["id"], first_id);
+        assert_eq!(promoted["item"]["updated_device_id"], self_device_id);
+        assert!(
+            promoted["item"]["updated_ms"].as_u64().unwrap()
+                >= promoted["item"]["created_ms"].as_u64().unwrap()
+        );
+
+        let after = data(core_bridge::search_items(None, false, 10));
+        let after_arr = after.as_array().unwrap();
+        assert_eq!(after_arr.len(), 2, "FFI promote must not duplicate rows");
+        assert_eq!(after_arr[0]["id"], first_id);
+        assert_eq!(after_arr[1]["id"], second_id);
+
+        // Unknown UUID returns promoted: false cleanly
+        let missing_c = CString::new(Uuid::now_v7().to_string()).unwrap();
+        let missing = data(take(unsafe { unisync_ffi_promote_item(missing_c.as_ptr()) }));
+        assert_eq!(missing["promoted"], false);
+        assert!(missing["item"].is_null());
+    }
+
+    #[test]
+    fn ffi_set_device_name_propagates_live_to_paired_peer_and_rejects_invalid_names() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let peer_profile = dir.path().join("mac-peer");
+        let mobile_profile = dir.path().join("android-mobile");
+
+        let mut peer_cfg = EngineConfig::default_for(
+            peer_profile,
+            "PraBookPro".into(),
+            PlatformKind::MacOs,
+        );
+        peer_cfg.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        peer_cfg.enable_mdns = false;
+        peer_cfg.enable_iroh = false;
+        peer_cfg.url_previews_enabled = false;
+
+        let rt = Runtime::new().unwrap();
+        let mac = rt.block_on(UniSyncEngine::start(peer_cfg)).unwrap();
+        let pin = mac
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap();
+
+        let started: serde_json::Value = serde_json::from_str(&core_bridge::start_engine(
+            mobile_profile.to_string_lossy().to_string(),
+            "samsung SM-S928B".into(),
+            PlatformKind::Android,
+            0,
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(started["ok"], true);
+        let _stop = StopEngine;
+        let mobile_id = DeviceId::from_hex(started["data"]["device_id"].as_str().unwrap()).unwrap();
+
+        let paired: serde_json::Value = serde_json::from_str(&core_bridge::pair_with_pin(
+            mac.local_quic_addr().to_string(),
+            pin,
+        ))
+        .unwrap();
+        assert_eq!(paired["ok"], true, "pairing failed: {paired}");
+
+        // Wait for live peer session on Mac before renaming via FFI (from this non-Tokio thread!).
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rt.block_on(mac.connected_peers()).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for FFI mobile engine to connect to Mac peer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        // Reject empty, control-char, and oversized (>256 byte) device names cleanly.
+        for bad in ["", "   ", "Bad\nName", "Bad\x1bName", &"z".repeat(257)] {
+            let resp: serde_json::Value =
+                serde_json::from_str(&core_bridge::set_device_name(bad.into())).unwrap();
+            assert_eq!(resp["ok"], false, "expected error for invalid name {bad:?}");
+        }
+
+        // Rename via FFI from non-Tokio thread -> must propagate LIVE to Mac peer immediately!
+        let renamed_resp: serde_json::Value = serde_json::from_str(&core_bridge::set_device_name(
+            "Prabesh24Ultra".into(),
+        ))
+        .unwrap();
+        assert_eq!(renamed_resp["ok"], true, "rename failed: {renamed_resp}");
+        assert_eq!(renamed_resp["data"]["device_name"], "Prabesh24Ultra");
+
+        let status: serde_json::Value = serde_json::from_str(&core_bridge::get_status()).unwrap();
+        assert_eq!(status["data"]["device_name"], "Prabesh24Ultra");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !mac
+            .active_members()
+            .iter()
+            .any(|m| m.device_id == mobile_id && m.device_name == "Prabesh24Ultra")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Mac peer did not receive live rename from FFI: {:?}",
+                mac.active_members()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        mac.shutdown();
+    }
+
+    #[test]
+    fn mobile_network_isolation_flags_keep_production_defaults_and_isolate_ui_tests() {
+        assert!(!parse_env_flag(None));
+        assert!(!parse_env_flag(Some("0")));
+        assert!(!parse_env_flag(Some("false")));
+        assert!(parse_env_flag(Some("1")));
+        assert!(parse_env_flag(Some("true")));
+        assert!(parse_env_flag(Some("YES")));
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Production / interactive Simulator QA default: binds 0.0.0.0:14129 with mDNS + iroh enabled.
+        let mut prod = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "UniSync iOS QA".into(),
+            PlatformKind::Ios,
+        );
+        configure_mobile_network(&mut prod, 0, false, false, false);
+        assert_eq!(
+            prod.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_QUIC_PORT)
+        );
+        assert!(prod.enable_mdns);
+        assert!(prod.enable_iroh);
+
+        // Automated UI test isolation (UNISYNC_LOOPBACK_ONLY=1): binds ephemeral loopback port 0
+        // and disables both real LAN mDNS broadcasting and public iroh relay dials.
+        let mut isolated = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "UniSync CI iPhone".into(),
+            PlatformKind::Ios,
+        );
+        configure_mobile_network(&mut isolated, 0, true, false, false);
+        assert_eq!(
+            isolated.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        );
+        assert!(!isolated.enable_mdns);
+        assert!(!isolated.enable_iroh);
+
+        // Selective disable flags leave non-disabled transports intact.
+        let mut mdns_off = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "iPhone".into(),
+            PlatformKind::Ios,
+        );
+        configure_mobile_network(&mut mdns_off, 15555, false, true, false);
+        assert_eq!(
+            mdns_off.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 15555)
+        );
+        assert!(!mdns_off.enable_mdns);
+        assert!(mdns_off.enable_iroh);
     }
 }

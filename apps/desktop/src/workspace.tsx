@@ -690,7 +690,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
   const refreshNearby = useCallback(async () => {
     setRefreshingNearby(true);
     try {
-      const discovered = await api.getDiscoveredPeers();
+      const discovered = await api.getDiscoveredPeers(true);
       if (mountedRef.current) setLiveNearby(discovered);
     } catch (error) {
       notify("Couldn’t refresh nearby devices", String(error));
@@ -1693,8 +1693,8 @@ export function SendFilesPage({
     <div className="ws-shell">
       <div className="page-title">
         <div>
-          <h1>Send Files</h1>
-          <p>Send files and folders directly to paired devices.</p>
+          <h1>File Transfers</h1>
+          <p>Send and receive files and folders directly with paired devices.</p>
         </div>
         <details ref={receiveMenu} className="ws-receive-menu" onKeyDown={event => {
           if (event.key !== "Escape" || !event.currentTarget.open) return;
@@ -1801,7 +1801,7 @@ export function SendFilesPage({
           </div>
           {recipients.length === 0 ? (
             <p className="muted">
-              No other devices are paired yet. Pair a device in Device Circle to send files.
+              No other devices are paired yet. Pair a device in Device Circle to send or receive files.
             </p>
           ) : (
             <div className="ws-recipient-grid" role="group" aria-label="Select recipient devices">
@@ -1906,7 +1906,7 @@ export function SendFilesPage({
         }
       >
         {transfers.length === 0 ? (
-          <p className="muted">No transfers yet. Drop files or folders above and choose a recipient.</p>
+          <p className="muted">No transfers yet. Drop files or folders above to send, or incoming transfers from your Circle will appear here.</p>
         ) : (
           <div className="stack">
             {transfers.map(t => {
@@ -2112,6 +2112,7 @@ export function Settings({
   const [localPlugins, setLocalPlugins] = useState<PluginDto[]>([]);
   const [refreshingPlugins, setRefreshingPlugins] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [activeAnchor, setActiveAnchor] = useState<string>(focusSection ?? settingsAnchors[0][0]);
   const plugins = sharedPlugins ?? localPlugins;
 
   const policyState: ClipboardDownloadPolicyState = status.clipboard_download_policy ?? {
@@ -2158,6 +2159,7 @@ export function Settings({
 
   useEffect(() => {
     if (!focusSection) return;
+    setActiveAnchor(focusSection);
     window.requestAnimationFrame(() => {
       scrollToElement(document.getElementById(focusSection));
       onFocusSectionHandled?.();
@@ -2262,7 +2264,11 @@ export function Settings({
           <button
             type="button"
             key={id}
-            onClick={() => scrollToElement(document.getElementById(id))}
+            aria-current={activeAnchor === id ? "location" : undefined}
+            onClick={() => {
+              setActiveAnchor(id);
+              scrollToElement(document.getElementById(id));
+            }}
           >
             {label}
           </button>
@@ -2457,7 +2463,7 @@ export function Settings({
               e.preventDefault();
               if (deviceName.trim()) void run(() => api.setDeviceName(deviceName.trim()), "Device name updated");
             }}>
-              <input value={deviceName} onChange={e => setDeviceName(e.target.value)} maxLength={64} aria-label="Device name" />
+              <input value={deviceName} onChange={e => setDeviceName(e.target.value)} maxLength={64} placeholder="Device name" aria-label="Device name" />
               <button className="button secondary" type="submit">Rename</button>
             </form>
             <label className="setting-row">
@@ -2560,7 +2566,9 @@ export function Settings({
               </div>
             </details>
           </Section>
+        </div>
 
+        <div className="ws-settings-col">
           <Section id="settings-privacy" title="Privacy & ignored apps">
             <label className="setting-row">
               <span>Automatic clipboard capture</span>
@@ -2632,9 +2640,7 @@ export function Settings({
               {excludedHint && <small role="status">{excludedHint}</small>}
             </div>
           </Section>
-        </div>
 
-        <div className="ws-settings-col">
           <Section
             id="settings-updates"
             title="Software Updates (Sparkle)"
@@ -2870,12 +2876,13 @@ export function Settings({
                 <Trash2 size={15} />Clear unpinned…
               </button>
             </div>
-            <div className="stack">
+            <div className="stack ws-settings-divider">
               <label>
                 Encrypted backup passphrase
                 <input
                   type="password"
                   autoComplete="new-password"
+                  placeholder="Enter a passphrase to encrypt or decrypt backups"
                   value={passphrase}
                   onChange={event => setPassphrase(event.target.value)}
                 />
@@ -2905,7 +2912,7 @@ export function Settings({
                 </button>
               </div>
             </div>
-            <div className="setting-row">
+            <div className="setting-row ws-settings-divider">
               <div className="row"><Brand size={20} /><strong>UniSync v{status.app_version}</strong></div>
               <span className="pill">100% free · GPL-3.0</span>
             </div>

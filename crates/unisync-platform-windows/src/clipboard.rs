@@ -216,7 +216,7 @@ fn check_passive_remote_accept(
             settled_seq,
             has_pending_or_in_flight,
             has_origin,
-            record.created_hlc,
+            record.updated_hlc,
         )
     };
     if let Err("newer_unprocessed_local_clipboard_sequence") = check_res {
@@ -249,7 +249,7 @@ fn check_passive_remote_commit(
         current_seq,
         last_self_write_seq,
         has_pending_or_in_flight,
-        record.created_hlc,
+        record.updated_hlc,
     )
 }
 
@@ -1953,7 +1953,7 @@ fn write_to_open_clipboard(
     lock_unpoisoned(&state.revision_tracker)
         .mark_self_write(unsafe { GetClipboardSequenceNumber() });
     if is_passive_remote {
-        lock_unpoisoned(&state.remote_revision).note_remote_applied(record.created_hlc);
+        lock_unpoisoned(&state.remote_revision).note_remote_applied(record.updated_hlc);
     }
     state
         .engine

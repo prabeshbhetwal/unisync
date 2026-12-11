@@ -82,15 +82,35 @@ export function classify(text) {
     return language(text) !== "code" ? "code" : "text";
 }
 export function clip(text, kind = classify(text), source = "Browser") {
+    const now = Date.now();
     return {
         id: crypto.randomUUID(),
         kind,
         text,
-        created: Date.now(),
+        created: now,
+        updated: now,
         pinned: false,
         tags: [],
         source,
     };
+}
+export function clipTimestamp(item) {
+    return item.updated ?? item.created;
+}
+export function promoteClipInList(clips, id, now = Date.now()) {
+    const maxTs = clips.reduce((max, item) => Math.max(max, clipTimestamp(item)), 0);
+    const bumped = Math.max(now, maxTs + 1);
+    let matched = false;
+    const next = clips.map((item) => {
+        if (item.id !== id)
+            return item;
+        matched = true;
+        return { ...item, updated: bumped };
+    });
+    if (!matched)
+        return [...clips];
+    return next.sort((a, b) => Number(b.pinned) - Number(a.pinned) ||
+        clipTimestamp(b) - clipTimestamp(a));
 }
 export function fileClip(file, name) {
     const image = /^image\/(png|jpeg|webp|gif|avif|bmp)$/i.test(file.type);

@@ -31,7 +31,7 @@ struct SendFilesView: View {
                 }
                 Section("Recipient") {
                     if store.circle.peers.isEmpty {
-                        Label("Pair a device in Circle to send files.", systemImage: "laptopcomputer.and.iphone")
+                        Label("Pair a device in Circle to send or receive files.", systemImage: "laptopcomputer.and.iphone")
                             .foregroundStyle(.secondary)
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], alignment: .leading, spacing: 12) {
@@ -140,22 +140,26 @@ struct SendFilesView: View {
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
-                if !store.transfers.isEmpty {
-                    Section {
+                Section {
+                    if store.transfers.isEmpty {
+                        Text("No transfers yet. Send files above, or incoming transfers from your Circle will appear here.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
                         ForEach(store.transfers) { TransferRow(transfer: $0) }
-                    } header: {
-                        Text("Transfers")
-                    } footer: {
-                        if store.hasActiveTransfers {
-                            Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
-                        }
                     }
-                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                } header: {
+                    Text("Active & Recent Transfers")
+                } footer: {
+                    if store.hasActiveTransfers {
+                        Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
+                    }
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             }
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .navigationTitle("Send Files")
+            .navigationTitle("File Transfers")
             .toolbar {
                 e2eeToolbarItem(placement: .topBarLeading, status: store.circle, accessibilityID: nil)
                 ToolbarItem(placement: .topBarTrailing) {

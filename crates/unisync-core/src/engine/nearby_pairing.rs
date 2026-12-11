@@ -302,6 +302,7 @@ impl UniSyncEngine {
                 return Ok(connection);
             }
         }
+        self.verify_discovered_peer(expected);
         Err(pairing_error(
             "Could not reach this device on the local network. Try pairing with a PIN or QR code.",
         ))

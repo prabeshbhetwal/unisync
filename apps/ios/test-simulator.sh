@@ -29,6 +29,18 @@ if [[ -z "$simulator_id" ]]; then
     exit 1
 fi
 simulator="platform=iOS Simulator,id=$simulator_id"
+simulator_was_booted=0
+if xcrun simctl list devices booted --json 2>/dev/null | python3 -c '
+import json
+import sys
+
+udid = sys.argv[1]
+groups = json.load(sys.stdin).get("devices", {}).values()
+booted = any(d.get("udid") == udid and d.get("state") == "Booted" for group in groups for d in group)
+raise SystemExit(0 if booted else 1)
+' "$simulator_id"; then
+    simulator_was_booted=1
+fi
 build_log="$fixture_dir/xcodebuild-build.log"
 if ! xcodebuild -project "$project" -scheme UniSync -destination "$simulator" \
     -derivedDataPath "$derived_data" build-for-testing > "$build_log" 2>&1; then
@@ -45,7 +57,16 @@ stop_fixture() {
     if [[ -n "$sender_pid" ]]; then
         kill "$sender_pid" 2>/dev/null || true
     fi
-    kill "$peer_pid" 2>/dev/null || true
+    if [[ -n "$peer_pid" ]]; then
+        kill "$peer_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$simulator_id" ]]; then
+        # Never leave a test UniSync app running in the simulator foreground after QA completes.
+        xcrun simctl terminate "$simulator_id" org.unisync.ios 2>/dev/null || true
+        if [[ "$simulator_was_booted" -eq 0 && "${UNISYNC_QA_KEEP_SIMULATOR_BOOTED:-0}" != "1" ]]; then
+            xcrun simctl shutdown "$simulator_id" 2>/dev/null || true
+        fi
+    fi
 }
 trap stop_fixture EXIT
 
@@ -63,6 +84,7 @@ test "${#runs[@]}" -eq 1
 test_run="${runs[0]}"
 python3 - "$test_run" "$fixture_dir/offer.json" "$file_name" <<'PY'
 import json
+import os
 import plistlib
 import sys
 from pathlib import Path
@@ -77,6 +99,8 @@ environment.update(
     UNISYNC_QA_PEER_PIN=offer["pin6"],
     UNISYNC_QA_FILE_NAME=file_name,
 )
+if os.environ.get("UNISYNC_QA_ALLOW_LAN") == "1":
+    environment["UNISYNC_QA_ALLOW_LAN"] = "1"
 run.write_bytes(plistlib.dumps(settings))
 PY
 

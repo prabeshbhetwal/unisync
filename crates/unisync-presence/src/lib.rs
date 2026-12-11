@@ -173,9 +173,12 @@ pub fn assemble_presence(
                     transport_tier.as_deref(),
                 )
             };
+            let device_name = valid_nonempty_name(&member.device_name)
+                .or_else(|| seen.and_then(|peer| valid_nonempty_name(&peer.device_name)))
+                .unwrap_or_else(|| member.device_name.clone());
             PeerPresence {
                 device_id: member.device_id.clone(),
-                device_name: member.device_name.clone(),
+                device_name,
                 platform: member.platform.clone(),
                 is_self,
                 connected: connected_now,
@@ -263,9 +266,17 @@ fn merge_discovered_view(existing: &mut DiscoveredView, incoming: &DiscoveredVie
     }
     existing.has_direct_endpoint |= incoming.has_direct_endpoint;
     existing.supports_nearby_pairing |= incoming.supports_nearby_pairing;
-    if existing.device_name.is_empty() && !incoming.device_name.is_empty() {
-        existing.device_name = incoming.device_name.clone();
+    if let Some(updated_name) = valid_nonempty_name(&incoming.device_name) {
+        existing.device_name = updated_name;
     }
+}
+
+fn valid_nonempty_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Splits `peer_diagnostics.last_error` into direct and iroh close reasons.
@@ -772,5 +783,50 @@ mod tests {
         assert!(paired.direct_lookup_ready);
         assert!(paired.iroh_lookup_ready);
         assert_eq!(paired.iroh_node_id.as_deref(), Some("node-paired"));
+    }
+
+    #[test]
+    fn newer_non_empty_discovered_name_updates_existing_nearby_device() {
+        let members = vec![member("self", &[], None)];
+        let mut initial = discovered("samsung", Some("192.168.1.30:14129"), true, None);
+        initial.device_name = "samsung SM-S928B".into();
+        let mut renamed = discovered("samsung", Some("192.168.1.30:14129"), true, Some("node-s24"));
+        renamed.device_name = "Prabesh24Ultra".into();
+        let mut blank = discovered("samsung", None, false, None);
+        blank.device_name = "   ".into();
+        let mut control = discovered("samsung", None, false, None);
+        control.device_name = "Evil\nInject".into();
+
+        let snap = assemble_presence(
+            "self",
+            &members,
+            &[],
+            &[initial, renamed, blank, control],
+            &HashMap::new(),
+        );
+        assert_eq!(snap.nearby_unpaired.len(), 1);
+        assert_eq!(snap.nearby_unpaired[0].device_name, "Prabesh24Ultra");
+        assert_eq!(
+            snap.nearby_unpaired[0].iroh_node_id.as_deref(),
+            Some("node-s24")
+        );
+    }
+
+    #[test]
+    fn paired_member_signed_name_takes_precedence_over_unauthenticated_discovery() {
+        let mut paired_member = member("peer", &["192.168.1.31:14129"], None);
+        paired_member.device_name = "Prabesh24Ultra".into();
+        let mut spoofed_mdns = discovered("peer", Some("192.168.1.31:14129"), true, None);
+        spoofed_mdns.device_name = "SpoofedLANName".into();
+
+        let snap = assemble_presence(
+            "self",
+            &[member("self", &[], None), paired_member],
+            &[("peer".into(), "Lan".into())],
+            &[spoofed_mdns],
+            &HashMap::new(),
+        );
+        let peer = snap.peers.iter().find(|p| p.device_id == "peer").unwrap();
+        assert_eq!(peer.device_name, "Prabesh24Ultra");
     }
 }

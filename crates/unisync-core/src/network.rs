@@ -552,11 +552,52 @@ pub async fn read_wire_message(recv: &mut RecvStream) -> Result<Option<WireMessa
 pub struct MdnsDiscovery {
     daemon: ServiceDaemon,
     fullname: String,
+    peer_fullnames: Arc<std::sync::Mutex<HashMap<DeviceId, String>>>,
 }
 
 pub enum DiscoveryUpdate {
     Resolved(DiscoveredPeer),
     Removed(DeviceId),
+}
+
+/// Case-insensitive mDNS service-instance tracker mapping DNS fullnames to `DeviceId`s.
+#[derive(Default)]
+struct MdnsInstanceIndex {
+    by_instance: HashMap<String, DeviceId>,
+    latest_fullname: HashMap<DeviceId, String>,
+}
+
+impl MdnsInstanceIndex {
+    fn record(&mut self, fullname: &str, peer_id: DeviceId) {
+        self.by_instance
+            .insert(fullname.to_ascii_lowercase(), peer_id);
+        self.latest_fullname.insert(peer_id, fullname.to_owned());
+    }
+
+    /// Removes `fullname` (case-insensitively) and returns `Some(peer_id)` only when no
+    /// other active service instance for the same `DeviceId` remains registered.
+    fn remove(&mut self, fullname: &str) -> Option<DeviceId> {
+        let key = fullname.to_ascii_lowercase();
+        let peer_id = self.by_instance.remove(&key)?;
+        if self.by_instance.values().any(|&other| other == peer_id) {
+            if self
+                .latest_fullname
+                .get(&peer_id)
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(fullname))
+            {
+                if let Some((remaining, _)) = self
+                    .by_instance
+                    .iter()
+                    .find(|(_, &other)| other == peer_id)
+                {
+                    self.latest_fullname.insert(peer_id, remaining.clone());
+                }
+            }
+            return None;
+        }
+        self.latest_fullname.remove(&peer_id);
+        Some(peer_id)
+    }
 }
 
 impl MdnsDiscovery {
@@ -602,12 +643,18 @@ impl MdnsDiscovery {
 
         let (tx, rx) = mpsc::channel(64);
         let own_id = device_id;
+        let peer_fullnames = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let peer_fullnames_bg = peer_fullnames.clone();
 
         std::thread::spawn(move || {
-            let mut instances = HashMap::new();
+            let mut instances = MdnsInstanceIndex::default();
             while let Ok(event) = receiver.recv() {
                 if let ServiceEvent::ServiceRemoved(_, ref name) = event {
                     if let Some(id) = instances.remove(name) {
+                        peer_fullnames_bg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id);
                         if tx.blocking_send(DiscoveryUpdate::Removed(id)).is_err() { break; }
                     }
                 }
@@ -645,7 +692,11 @@ impl MdnsDiscovery {
                     let iroh_node_id = props
                         .get_property_val_str("iroh")
                         .map(|s| s.to_string());
-                    instances.insert(info.get_fullname().to_owned(), peer_id);
+                    instances.record(info.get_fullname(), peer_id);
+                    peer_fullnames_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(peer_id, info.get_fullname().to_owned());
                     let now = now_unix_ms();
                     let mut endpoints: Vec<EndpointAddr> = info
                         .get_addresses()
@@ -703,11 +754,73 @@ impl MdnsDiscovery {
             }
         });
 
-        Ok((Self { daemon, fullname }, rx))
+        Ok((
+            Self {
+                daemon,
+                fullname,
+                peer_fullnames,
+            },
+            rx,
+        ))
+    }
+
+    /// Proactively confirms whether a discovered peer is still alive on the LAN (RFC 6762 §10.4).
+    /// If the peer does not respond within `timeout`, `mdns-sd` flushes its stale cache records
+    /// and emits `ServiceRemoved`, evicting the ghost entry without waiting for the 120s TTL.
+    pub fn verify_peer(&self, peer_id: DeviceId, timeout: std::time::Duration) {
+        let fullname = self
+            .peer_fullnames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                format!("unisync-{}.{MDNS_SERVICE_TYPE}", &peer_id.to_hex()[..12])
+            });
+        let _ = self.daemon.verify(fullname, timeout);
     }
 
     pub fn shutdown(self) {
-        let _ = self.daemon.unregister(&self.fullname);
-        let _ = self.daemon.shutdown();
+        let grace = std::time::Duration::from_millis(250);
+        // Wait briefly for the mDNS daemon thread to flush its TTL=0 goodbye packet and exit
+        // before process teardown or an immediate restart registers the same instance name.
+        if let Ok(rx) = self.daemon.unregister(&self.fullname) {
+            let _ = rx.recv_timeout(grace);
+        }
+        if let Ok(rx) = self.daemon.shutdown() {
+            let _ = rx.recv_timeout(grace);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mdns_tests {
+    use super::*;
+
+    #[test]
+    fn instance_index_matches_case_insensitively_and_preserves_renamed_live_instance() {
+        let mut idx = MdnsInstanceIndex::default();
+        let peer_a = DeviceId::from_ed25519_pub(&[0x11; 32]);
+        let peer_b = DeviceId::from_ed25519_pub(&[0x22; 32]);
+
+        idx.record("UniSync-1111._unisync._tcp.local.", peer_a);
+        idx.record("unisync-2222._unisync._tcp.local.", peer_b);
+
+        // DNS names are case-insensitive: lowercase ServiceRemoved evicts mixed-case record.
+        assert_eq!(idx.remove("unisync-1111._unisync._tcp.local."), Some(peer_a));
+        assert_eq!(idx.remove("unisync-1111._unisync._tcp.local."), None);
+
+        // Conflict rename: removing old instance must not evict peer_b while new instance is live.
+        idx.record("unisync-2222-2._unisync._tcp.local.", peer_b);
+        assert_eq!(idx.remove("unisync-2222._unisync._tcp.local."), None);
+        assert_eq!(
+            idx.latest_fullname.get(&peer_b).map(String::as_str),
+            Some("unisync-2222-2._unisync._tcp.local.")
+        );
+        assert_eq!(
+            idx.remove("UNISYNC-2222-2._UNISYNC._TCP.LOCAL."),
+            Some(peer_b)
+        );
+        assert!(idx.latest_fullname.is_empty());
     }
 }

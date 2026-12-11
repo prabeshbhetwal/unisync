@@ -3254,4 +3254,154 @@ mod tests {
         assert_eq!(edited_color.primary_type, PasteType::Color);
         assert!(edited_color.color_info.is_some());
     }
+
+    #[test]
+    fn promote_item_moves_older_clip_to_top_without_duplication_and_preserves_metadata() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("promote.db"), &[0x88u8; 32]).unwrap();
+        let mac = DeviceId::from_ed25519_pub(&[11u8; 32]);
+        let android = DeviceId::from_ed25519_pub(&[22u8; 32]);
+
+        let now = now_unix_ms();
+        let yesterday = now.saturating_sub(24 * 60 * 60 * 1000);
+
+        // 1. Yesterday unpinned text clip with tags + edit
+        let old_text = make_text_record(mac, "yesterday draft", yesterday, 1);
+        storage
+            .insert_scoped_paste(&old_text, &[], true, SharingScope::Circle)
+            .unwrap();
+        storage
+            .apply_mutation(
+                &PasteMutation::SetTags {
+                    item_id: old_text.id,
+                    tags: vec!["work".into(), "urgent".into()],
+                    hlc: HlcTimestamp::new(yesterday + 100, 2, mac),
+                },
+                false,
+            )
+            .unwrap();
+        storage
+            .apply_mutation(
+                &PasteMutation::EditText {
+                    item_id: old_text.id,
+                    new_text: "yesterday edited".into(),
+                    new_html: None,
+                    hlc: HlcTimestamp::new(yesterday + 200, 3, mac),
+                },
+                false,
+            )
+            .unwrap();
+
+        // 2. Yesterday pinned file clip with local ref + kept_offline
+        let old_pinned_file = make_file_record(
+            mac,
+            "spec.pdf",
+            b"pdf-payload",
+            false,
+            yesterday + 300,
+            4,
+            Some("Finder"),
+        );
+        let ref_path = dir.path().join("spec.pdf");
+        std::fs::write(&ref_path, b"pdf-payload").unwrap();
+        storage
+            .insert_scoped_paste(&old_pinned_file, &[(0, ref_path.clone())], true, SharingScope::Circle)
+            .unwrap();
+        storage
+            .apply_mutation(
+                &PasteMutation::SetPinned {
+                    item_id: old_pinned_file.id,
+                    pinned: true,
+                    hlc: HlcTimestamp::new(yesterday + 400, 5, mac),
+                },
+                false,
+            )
+            .unwrap();
+        storage.finish_clipboard_download(old_pinned_file.id, true, 11).unwrap();
+
+        // 3. Today's newer pinned and unpinned clips
+        let newer_pinned = make_text_record(mac, "today pinned", now - 5_000, 6);
+        storage
+            .insert_scoped_paste(&newer_pinned, &[], true, SharingScope::Circle)
+            .unwrap();
+        storage
+            .apply_mutation(
+                &PasteMutation::SetPinned {
+                    item_id: newer_pinned.id,
+                    pinned: true,
+                    hlc: HlcTimestamp::new(now - 4_000, 7, mac),
+                },
+                false,
+            )
+            .unwrap();
+
+        let today_text = make_text_record(mac, "today fresh", now - 1_000, 8);
+        storage
+            .insert_scoped_paste(&today_text, &[], true, SharingScope::Circle)
+            .unwrap();
+
+        // Verify initial ordering: [newer_pinned, old_pinned_file, today_text, old_text]
+        let before = storage.all_visible_items().unwrap();
+        assert_eq!(before.len(), 4);
+        assert_eq!(
+            before.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![newer_pinned.id, old_pinned_file.id, today_text.id, old_text.id]
+        );
+
+        // Promote yesterday's unpinned clip from another acting device (android)
+        let promoted = storage
+            .promote_item(old_text.id, HlcTimestamp::new(now + 100, 1, android))
+            .unwrap()
+            .expect("old_text promoted");
+        assert_eq!(promoted.id, old_text.id);
+        assert_eq!(promoted.origin_device_id, mac);
+        assert_eq!(promoted.created_hlc, old_text.created_hlc);
+        assert_eq!(promoted.updated_hlc, HlcTimestamp::new(now + 100, 1, android));
+        assert_eq!(promoted.tags, vec!["work".to_string(), "urgent".to_string()]);
+        assert_eq!(promoted.plain_text_preview().as_deref(), Some("yesterday edited"));
+
+        let after_unpinned = storage.all_visible_items().unwrap();
+        assert_eq!(after_unpinned.len(), 4, "promotion must never duplicate rows");
+        assert_eq!(
+            after_unpinned.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![newer_pinned.id, old_pinned_file.id, old_text.id, today_text.id]
+        );
+
+        // Promote yesterday's pinned file clip -> moves to index 0 among pinned items while keeping pin + kept_offline + local ref!
+        let promoted_file = storage
+            .promote_item(old_pinned_file.id, HlcTimestamp::new(now + 200, 2, android))
+            .unwrap()
+            .expect("old_pinned_file promoted");
+        assert!(promoted_file.is_pinned);
+        assert_eq!(promoted_file.created_hlc, old_pinned_file.created_hlc);
+        assert!(storage.is_clipboard_download_kept(old_pinned_file.id).unwrap());
+        let file_hash = old_pinned_file.representations[0]
+            .blob_ref
+            .as_ref()
+            .unwrap()
+            .blob_hash;
+        assert_eq!(storage.find_local_ref_path(&file_hash).unwrap(), Some(ref_path));
+
+        let after_pinned = storage.all_visible_items().unwrap();
+        assert_eq!(after_pinned.len(), 4);
+        assert_eq!(
+            after_pinned.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![old_pinned_file.id, newer_pinned.id, old_text.id, today_text.id]
+        );
+
+        // Deleted items cannot be promoted or resurrected.
+        storage
+            .apply_mutation(
+                &PasteMutation::Delete {
+                    item_id: today_text.id,
+                    hlc: HlcTimestamp::new(now + 300, 3, mac),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(storage
+            .promote_item(today_text.id, HlcTimestamp::new(now + 400, 4, mac))
+            .unwrap()
+            .is_none());
+    }
 }

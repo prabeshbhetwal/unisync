@@ -909,7 +909,7 @@ mod platform {
                                 .while_active(probe_live_clipboard_fingerprint(&privacy_policy, session.clone()))
                                 .await else { continue };
                             let baseline_gen = match lock_unpoisoned(&revision_guard)
-                                .can_accept_remote_paste(live_hash_before, record.created_hlc)
+                                .can_accept_remote_paste(live_hash_before, record.updated_hlc)
                             {
                                 Ok(baseline) => baseline,
                                 Err(reason) => {
@@ -962,7 +962,7 @@ mod platform {
                                                 return Ok(());
                                             }
                                             if let Err(reason) = lock_unpoisoned(&revision_guard)
-                                                .can_commit_remote_paste(baseline_gen, live_hash_commit, commit_record.created_hlc)
+                                                .can_commit_remote_paste(baseline_gen, live_hash_commit, commit_record.updated_hlc)
                                             {
                                                 debug!(item_id = %commit_record.id, reason, "aborted Linux remote paste due to newer local clipboard revision");
                                                 return Ok(());
@@ -971,7 +971,7 @@ mod platform {
                                             // Record materialization only AFTER the OS clipboard write succeeded.
                                             commit_engine.note_clipboard_materialized(&commit_record, false);
                                             lock_unpoisoned(&revision_guard)
-                                                .note_self_write(written_hashes, Some(commit_record.created_hlc));
+                                                .note_self_write(written_hashes, Some(commit_record.updated_hlc));
                                             Ok::<_, LinuxPlatformError>(())
                                         }).unwrap_or(Ok(()))
                                     }).await;
