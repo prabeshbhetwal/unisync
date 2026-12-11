@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
-  ArrowDownToLine, Check, ChevronDown, ClipboardList, Clock3, Cloud, Download, Lock,
+  ArrowDownToLine, Check, ClipboardList, Clock3, Cloud, Download, Lock,
   PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Pin, Play, RefreshCw, Search, Send,
-  Settings2, Shield, ShieldCheck, Tag, Trash2, Upload, UsersRound, X, Zap,
+  Settings as SettingsIcon, Shield, ShieldCheck, Tag, Trash2, Upload, UsersRound, X, Zap,
 } from "lucide-react";
 import { api } from "./api";
-import { capitalize, defaults, useAppearance } from "./appearance";
+import { defaults, useAppearance } from "./appearance";
 import { Brand } from "./brand";
 import { ClipCard, formatSize, Inspector, kinds } from "./clips";
 import { historySectionFor, useHistory, type PendingRemoval } from "./history";
@@ -22,6 +22,13 @@ type Confirmation = Omit<React.ComponentProps<typeof Modal>, "cancel">;
 const categories = Object.entries(kinds) as [ClipKind, typeof kinds[ClipKind]][];
 const isMac = /Mac/i.test(navigator.platform);
 const hotkey = isMac ? "⌘K" : "Ctrl+K";
+const settingsHotkey = isMac ? "⌘," : "Ctrl+,";
+
+export function shouldOpenSettingsShortcut(
+  event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "key" | "isComposing">,
+): boolean {
+  return !event.isComposing && !event.altKey && (event.metaKey || event.ctrlKey) && event.key === ",";
+}
 
 function encryption(status: StatusDto, syncing: boolean) {
   const others = status.peers.filter(peer => !peer.is_self);
@@ -107,6 +114,56 @@ function EncryptionDetails({ detail, onClose }: { detail: string; onClose: () =>
     <div className="encryption-status"><span className="status-dot" aria-hidden="true" />{detail}</div>
     <div className="row end"><button type="button" className="button secondary" autoFocus onClick={close}>Done</button></div>
   </dialog>;
+}
+
+export function RailFooter({
+  view,
+  encryptedDetail,
+  peerCount,
+  onlinePeers,
+  settingsShortcut = settingsHotkey,
+  settingsKeyShortcuts = isMac ? "Meta+," : "Control+,",
+  onOpenCircle,
+  onOpenSettings,
+}: {
+  view: View;
+  encryptedDetail: string;
+  peerCount: number;
+  onlinePeers: number;
+  settingsShortcut?: string;
+  settingsKeyShortcuts?: string;
+  onOpenCircle: () => void;
+  onOpenSettings: () => void;
+}) {
+  const statusCopy = peerCount ? onlinePeers + " online" : "Local only";
+  return <div className="rail-footer">
+    <button
+      type="button"
+      className={"circle-summary" + (view === "circle" ? " is-active" : "")}
+      title={encryptedDetail}
+      aria-label={"Device Circle, " + statusCopy}
+      onClick={onOpenCircle}
+    >
+      <span className="circle-icon"><UsersRound size={16} aria-hidden="true" /></span>
+      <span className="circle-copy">
+        <strong>Device Circle</strong>
+        <small className={onlinePeers > 0 ? "is-online" : "is-local"}>{statusCopy}</small>
+      </span>
+    </button>
+    <button
+      type="button"
+      className="nav-item rail-settings"
+      title={`Settings (${settingsShortcut})`}
+      aria-label="Settings"
+      aria-keyshortcuts={settingsKeyShortcuts}
+      aria-current={view === "settings" ? "page" : undefined}
+      onClick={onOpenSettings}
+    >
+      <SettingsIcon size={17} aria-hidden="true" />
+      <span>Settings</span>
+      <kbd aria-hidden="true">{settingsShortcut}</kbd>
+    </button>
+  </div>;
 }
 
 export default function App() {
@@ -487,7 +544,7 @@ export default function App() {
       window.requestAnimationFrame(() => { search.current?.focus(); search.current?.select(); });
       return;
     }
-    if (mod && key === ",") { event.preventDefault(); showView("settings"); return; }
+    if (shouldOpenSettingsShortcut(event)) { event.preventDefault(); showView("settings"); return; }
     if (mod && key === "\\") { event.preventDefault(); setCollapsed(value => !value); return; }
     if (view !== "history") return;
     if (key === "escape" && (!input || searchInput)) {
@@ -629,7 +686,6 @@ export default function App() {
     { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, tag: "", query: "" }); } },
     { label: "Send Files", Icon: Send, count: activeTransfers > 0 ? activeTransfers : undefined, active: view === "send", click: () => showView("send") },
     { label: "Circle", Icon: UsersRound, count: peerCount, active: view === "circle", click: () => showView("circle") },
-    { label: "Settings", Icon: Settings2, active: view === "settings", click: () => showView("settings") },
   ];
   const activeItem = history.activeItem;
 
@@ -682,43 +738,42 @@ export default function App() {
           }}>
           {capturePaused ? <Play size={16} /> : <Pause size={16} />}
         </button>
-        <button type="button" className="appearance-indicator" title={capitalize(appearance.theme) + " theme · " + capitalize(appearance.accent) + " (Settings)"}
-          aria-label="Appearance settings" onClick={() => showView("settings", { anchor: "settings-appearance" })}><span /><ChevronDown size={13} aria-hidden="true" /></button>
       </div>
     </header>
     <div className="app-body">
       <nav className="rail" aria-label="Clipboard and settings">
-        <div className="rail-heading"><span>Workspace</span><button type="button" className="icon-button"
-          title={(collapsed ? "Expand navigation" : "Collapse navigation") + (isMac ? " (⌘\\)" : " (Ctrl+\\)")}
-          aria-label={collapsed ? "Expand navigation" : "Collapse navigation"} onClick={() => setCollapsed(value => !value)}>
-          {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-        </button></div>
-        <div className="nav-group">{nav.map(({ label, Icon, count, active, click }) =>
-          <button type="button" className="nav-item" key={label} title={label} aria-current={active ? "page" : undefined} onClick={click}>
-            <Icon size={17} aria-hidden="true" /><span>{label}</span>{count !== undefined && <small>{count}</small>}
-          </button>)}</div>
-        <div className="rail-heading"><span>Content types</span></div>
-        <div className="nav-group">{categories.map(([key, { name, Icon, tint }]) =>
-          <button type="button" className="nav-item" key={key} title={name} aria-current={view === "history" && !history.pinned && key === history.kind ? "page" : undefined} onClick={() => {
-            showView("history");
-            history.filters({ kind: key, pinned: false, tag: "", query: "" });
-          }}><Icon size={16} className={"type-" + tint} aria-hidden="true" /><span>{name}</span><small>{history.summary?.counts[key] ?? 0}</small></button>)}</div>
-        {!!history.summary?.tags.length && <div className="rail-tags">
-          <div className="rail-heading"><span>Quick tags</span></div>
-          <div className="nav-group">{history.summary.tags.slice(0, 6).map(([tag, count]) =>
-            <button type="button" className="nav-item" key={tag} title={tag} aria-pressed={view === "history" && history.tag === tag} onClick={() => {
-              showView("history"); history.filters({ tag: tag === history.tag ? "" : tag });
-            }}><Tag size={14} aria-hidden="true" /><span>{tag}</span><small>{count}</small></button>)}</div>
-        </div>}
-        <button type="button" className="circle-summary" title={encrypted.detail} onClick={() => showView("circle")}>
-          <span className="circle-icon"><UsersRound size={16} aria-hidden="true" /></span>
-          <span>
-            <strong>Device Circle</strong>
-            <small className={onlinePeers > 0 ? "is-online" : "is-local"}>
-              {peerCount ? onlinePeers + " online" : "Local only"}
-            </small>
-          </span>
-        </button>
+        <div className="rail-scroll">
+          <div className="rail-heading"><span>Workspace</span><button type="button" className="icon-button"
+            title={(collapsed ? "Expand navigation" : "Collapse navigation") + (isMac ? " (⌘\\)" : " (Ctrl+\\)")}
+            aria-label={collapsed ? "Expand navigation" : "Collapse navigation"} onClick={() => setCollapsed(value => !value)}>
+            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </button></div>
+          <div className="nav-group">{nav.map(({ label, Icon, count, active, click }) =>
+            <button type="button" className="nav-item" key={label} title={label} aria-current={active ? "page" : undefined} onClick={click}>
+              <Icon size={17} aria-hidden="true" /><span>{label}</span>{count !== undefined && <small>{count}</small>}
+            </button>)}</div>
+          <div className="rail-heading"><span>Content types</span></div>
+          <div className="nav-group">{categories.map(([key, { name, Icon, tint }]) =>
+            <button type="button" className="nav-item" key={key} title={name} aria-current={view === "history" && !history.pinned && key === history.kind ? "page" : undefined} onClick={() => {
+              showView("history");
+              history.filters({ kind: key, pinned: false, tag: "", query: "" });
+            }}><Icon size={16} className={"type-" + tint} aria-hidden="true" /><span>{name}</span><small>{history.summary?.counts[key] ?? 0}</small></button>)}</div>
+          {!!history.summary?.tags.length && <div className="rail-tags">
+            <div className="rail-heading"><span>Quick tags</span></div>
+            <div className="nav-group">{history.summary.tags.slice(0, 6).map(([tag, count]) =>
+              <button type="button" className="nav-item" key={tag} title={tag} aria-pressed={view === "history" && history.tag === tag} onClick={() => {
+                showView("history"); history.filters({ tag: tag === history.tag ? "" : tag });
+              }}><Tag size={14} aria-hidden="true" /><span>{tag}</span><small>{count}</small></button>)}</div>
+          </div>}
+        </div>
+        <RailFooter
+          view={view}
+          encryptedDetail={encrypted.detail}
+          peerCount={peerCount}
+          onlinePeers={onlinePeers}
+          onOpenCircle={() => showView("circle")}
+          onOpenSettings={() => showView("settings")}
+        />
       </nav>
       {view === "history" && <main className="history-workspace">
         <section className="history-feed" aria-label="Clipboard history">

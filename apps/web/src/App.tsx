@@ -10,14 +10,12 @@ import {
   LockKeyhole,
   Menu,
   Monitor,
-  Palette,
   Pin,
   Search,
   Settings,
   ShieldCheck,
   Square,
   Upload,
-  X,
   Zap,
 } from "lucide-react";
 import {
@@ -134,8 +132,7 @@ export default function App() {
     [ordered, setOrdered] = useState<string[]>([]),
     [mobileDetail, detail] = useState(false),
     [nav, setNav] = useState(false);
-  const [palette, setPalette] = useState(false),
-    [notice, notify] = useState(""),
+  const [notice, notify] = useState(""),
     [srAnnouncement, setSrAnnouncement] = useState(""),
     [drag, setDrag] = useState(false),
     [clockNow, setClockNow] = useState(() => Date.now());
@@ -153,8 +150,6 @@ export default function App() {
 
   const dialog = useRef<HTMLDialogElement>(null),
     confirmDialog = useRef<HTMLDialogElement>(null),
-    popoverRef = useRef<HTMLDivElement>(null),
-    paletteBtnRef = useRef<HTMLButtonElement>(null),
     searchInput = useRef<HTMLInputElement>(null),
     upload = useRef<HTMLInputElement>(null);
   const channel = useRef<BroadcastChannel | null>(null),
@@ -341,23 +336,6 @@ export default function App() {
     };
   }, [confirmRemove]);
 
-  // Dismiss Appearance popover on outside click and restore focus to trigger on close.
-  useEffect(() => {
-    if (!palette) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (
-        target &&
-        !popoverRef.current?.contains(target) &&
-        !paletteBtnRef.current?.contains(target)
-      ) {
-        setPalette(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [palette]);
-
   // Clear stuck drag overlay if drag is cancelled with Escape or window loses focus.
   useEffect(() => {
     const clearDrag = () => setDrag(false);
@@ -399,7 +377,6 @@ export default function App() {
     setFilter(f);
     setNav(false);
     detail(false);
-    setPalette(false);
     setOrdered([]);
     setPendingCopy(null);
     anchorRef.current = null;
@@ -617,12 +594,14 @@ export default function App() {
         focusSearch();
         return;
       }
+      if (mod && !e.altKey && e.key === ",") {
+        e.preventDefault();
+        go("settings");
+        return;
+      }
       if (e.key === "Escape") {
-        // Progressive Escape: popover -> mobile nav -> search -> multi-selection -> mobile detail.
-        if (palette) {
-          setPalette(false);
-          paletteBtnRef.current?.focus();
-        } else if (nav) {
+        // Progressive Escape: mobile nav -> search -> multi-selection -> mobile detail.
+        if (nav) {
           setNav(false);
         } else if (query) {
           search("");
@@ -838,40 +817,7 @@ export default function App() {
               <LockKeyhole aria-hidden="true" />
             </button>
           )}
-          <button
-            ref={paletteBtnRef}
-            type="button"
-            className="icon"
-            title="Appearance"
-            aria-label="Appearance"
-            aria-expanded={palette}
-            onClick={() => setPalette(!palette)}
-          >
-            <Palette aria-hidden="true" />
-          </button>
         </div>
-        {palette && (
-          <div
-            ref={popoverRef}
-            className="popover"
-            role="dialog"
-            aria-label="Appearance settings"
-          >
-            <button
-              type="button"
-              className="icon pop-close"
-              title="Close appearance (Esc)"
-              aria-label="Close appearance"
-              onClick={() => {
-                setPalette(false);
-                paletteBtnRef.current?.focus();
-              }}
-            >
-              <X />
-            </button>
-            <Appearance value={appearance} />
-          </div>
-        )}
       </header>
       <div className="workspace">
         {nav && (
