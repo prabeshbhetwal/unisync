@@ -53,6 +53,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         didSet {
             guard automaticClipboardSync != oldValue else { return }
             sharedDefaults.set(automaticClipboardSync, forKey: UniSyncSharedContainer.automaticClipboardSyncKey)
+            _ = sharedDefaults.synchronize()
             automaticPasteGeneration += 1
         }
     }
