@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-12
+
+### Improved
+- Replaced the **Receive settings** dropdown on Desktop **File Transfers** with a 1-click inline bar — toggle **Quick Save**, click the folder chip to open your downloads folder, or click **Change…** without opening a menu.
+- Formatted Desktop **Software Updates** release notes with clean section headers, indented bullet lists, and a scrollable view so the **Update** button stays immediately reachable.
+- Show clear error indicators on failed notifications instead of a checkmark icon, and clear the update progress bar if an install fails.
+
+### Fixed
+- Fixed Windows in-app updates failing with `Access is denied (os error 5)` after downloading by reusing already-verified installers, retrying transient antivirus file locks, and falling back to a unique installer filename when needed.
+- Fixed Windows installer handoff by launching verified `.exe` / `.msi` installers through the Windows Shell and cleanly closing UniSync so the installer can replace the running app without file-in-use conflicts.
+- Fixed Windows and non-macOS release feeds embedding raw HTML/CSS inside `<description>` — macOS Sparkle continues to receive styled Light/Dark HTML while Windows, Linux, Android, iOS, and Browser feeds receive clean plain-text release notes.
+
 ## [0.5.2] - 2026-12-12
 
 ### Added
