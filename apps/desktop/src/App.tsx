@@ -35,15 +35,15 @@ function encryption(status: StatusDto, syncing: boolean) {
   const connected = others.filter(peer => peer.connected);
   const seen = others.filter(peer => !peer.connected && peer.seen_on_lan).length;
   const detail = others.length
-    ? "End-to-end encrypted. " + connected.length + " of " + others.length + " peers online" +
-      (seen ? " · " + seen + " seen on LAN" : "") +
+    ? "End-to-end encrypted. " + connected.length + " of " + others.length + " devices online" +
+      (seen ? " · " + seen + " nearby" : "") +
       (connected.length ? " · " + connected.map(peer => peer.device_name).join(", ") : "")
     : "Clipboard history stays on this device";
   if (!others.length) return { label: "Local only", style: "local-only", Icon: Lock, detail };
-  if (syncing) return { label: "E2EE · syncing", style: "syncing", Icon: RefreshCw, detail };
-  if (connected.length) return { label: "E2EE · " + connected.length + " online", style: "online", Icon: ShieldCheck, detail };
-  if (status.relay_url) return { label: "E2EE · via relay", style: "syncing", Icon: Cloud, detail };
-  return { label: "E2EE · 0 online", style: "local-only", Icon: Shield, detail };
+  if (syncing) return { label: "Encrypted · syncing", style: "syncing", Icon: RefreshCw, detail };
+  if (connected.length) return { label: "Encrypted · " + connected.length + " online", style: "online", Icon: ShieldCheck, detail };
+  if (status.relay_url) return { label: "Encrypted · via relay", style: "syncing", Icon: Cloud, detail };
+  return { label: "Encrypted · 0 online", style: "local-only", Icon: Shield, detail };
 }
 
 function formatSecCountdown(seconds: number) {
@@ -314,15 +314,15 @@ export default function App() {
     return () => { disposed = true; };
   }, [view, version]);
 
-  const checkUpdates = useCallback(async (feedOverride?: string, interactiveNative = false) => {
+  const checkUpdates = useCallback(async (interactiveNative = false) => {
     setCheckingUpdate(true);
     try {
-      const info = await api.checkForUpdates(feedOverride ?? null, interactiveNative);
+      const info = await api.checkForUpdates(null, interactiveNative);
       setUpdateInfo(info);
       if (interactiveNative) {
         notify(
           info.update_available ? "Update available: v" + info.latest_version : "UniSync is up to date",
-          info.update_available ? "Signed with Sparkle Ed25519" : "v" + info.current_version,
+          info.update_available ? "Ready to install" : "v" + info.current_version,
         );
       }
     } catch (error) {
@@ -332,12 +332,12 @@ export default function App() {
     }
   }, [notify]);
 
-  const installUpdate = useCallback(async (feedOverride?: string) => {
+  const installUpdate = useCallback(async () => {
     setInstallingUpdate(true);
     setUpdateProgress(null);
     try {
-      const msg = await api.downloadAndInstallUpdate(feedOverride ?? null);
-      notify("Update verified & launched", msg);
+      const msg = await api.downloadAndInstallUpdate(null);
+      notify("Update ready", msg);
     } catch (error) {
       notify("Update install failed", String(error));
     } finally {
@@ -348,7 +348,7 @@ export default function App() {
   useEffect(() => {
     if (status?.setup_completed && status.auto_check_updates && !updateCheckedOnBoot.current) {
       updateCheckedOnBoot.current = true;
-      void checkUpdates(undefined, false);
+      void checkUpdates(false);
     }
   }, [status?.setup_completed, status?.auto_check_updates, checkUpdates]);
 
@@ -410,7 +410,7 @@ export default function App() {
       api.onUpdateProgress(p => setUpdateProgress(p)),
       api.onShowUpdateTab(() => {
         showView("settings", { anchor: "settings-updates" });
-        void checkUpdates(undefined, true);
+        void checkUpdates(true);
       }),
     ];
     for (const listener of stop) void listener.catch(() => {});
@@ -706,16 +706,16 @@ export default function App() {
         {history.query ? <button type="button" className="icon-button" title="Clear search (Esc)" aria-label="Clear search" onClick={() => { history.filters({ query: "" }); search.current?.focus(); }}><X size={14} /></button> : <kbd>{hotkey}</kbd>}
       </div>}
       <div className="header-actions">
-        {updateInfo?.update_available && <button type="button" className="pill accent-pill" title={"Update to v" + updateInfo.latest_version + " via Sparkle"}
+        {updateInfo?.update_available && <button type="button" className="pill accent-pill" title={"Update to v" + updateInfo.latest_version}
           onClick={() => showView("settings", { anchor: "settings-updates" })}>
           <Download size={13} aria-hidden="true" />v{updateInfo.latest_version}
         </button>}
-        {status.capture_now_available && <button
+        {status.capture_now_available && capturePaused && <button
           type="button"
-          className={"button capture-button " + (capturePaused ? "primary" : "secondary")}
+          className="button capture-button primary"
           onClick={() => void capture()}
           disabled={captureBusy}
-          title={capturePaused ? "Capture current clipboard now (automatic capture is paused)" : "Capture current clipboard now"}
+          title="Capture current clipboard now (automatic capture is paused)"
           aria-label="Capture now"
         >
           <Zap size={15} aria-hidden="true" /><span>{captureBusy ? "Capturing…" : "Capture now"}</span>
@@ -786,11 +786,10 @@ export default function App() {
                 onClick={() => setInspector(value => !value)}><PanelRight size={17} /></button>}
             </div>
           </div>
-          {(history.tag || capturePaused || status.wayland_exclusion_limited) && <div className="feed-filters">
+          {(history.tag || capturePaused) && <div className="feed-filters">
             {history.tag && <button type="button" className="filter" aria-pressed="true" onClick={() => history.filters({ tag: "" })}>{history.tag}<X size={12} aria-hidden="true" /></button>}
             {!status.capture_enabled && <span className="pill paused"><Pause size={12} aria-hidden="true" />Capture paused</span>}
-            {status.capture_enabled && !status.automatic_clipboard_sync && <button type="button" className="pill paused" title="Automatic clipboard sync is off. Click to open Sync settings." onClick={() => showView("settings", { anchor: "settings-sync" })}><Pause size={12} aria-hidden="true" />Manual sync only</button>}
-            {status.wayland_exclusion_limited && <span className="pill" title="Wayland does not expose the active source window to clipboard tools, so per-app exclusions are limited.">Wayland source attribution limited</span>}
+            {status.capture_enabled && !status.automatic_clipboard_sync && <button type="button" className="pill paused" title="Automatic clipboard sync is off. Click to open Sync & Clipboard settings." onClick={() => showView("settings", { anchor: "settings-clipboard" })}><Pause size={12} aria-hidden="true" />Manual sync only</button>}
           </div>}
           <div className="history-scroll" aria-busy={history.loading || history.searching}>
             {history.listError && <div className={history.items.length ? "history-error" : "empty"} role="alert">

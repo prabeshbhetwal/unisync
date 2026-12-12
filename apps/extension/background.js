@@ -81,7 +81,7 @@ async function checkSparkleUpdates(customUrl) {
       ok: false,
       currentVersion,
       updateAvailable: false,
-      error: "Appcast URL must use HTTPS.",
+      error: "Update URL must use HTTPS.",
     };
   }
   try {
@@ -94,7 +94,7 @@ async function checkSparkleUpdates(customUrl) {
         ok: false,
         currentVersion,
         updateAvailable: false,
-        error: `Appcast HTTP ${resp.status}`,
+        error: `Update server returned HTTP ${resp.status}`,
       };
     }
     const xml = await resp.text();

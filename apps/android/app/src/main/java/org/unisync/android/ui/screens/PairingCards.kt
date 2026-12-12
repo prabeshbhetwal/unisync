@@ -248,14 +248,6 @@ internal fun AddDeviceCard(status: EngineStatus?, actions: ClipActions, active: 
                             color = c.text.secondary,
                             modifier = Modifier.padding(top = 6.dp)
                         )
-                        Text(
-                            uri,
-                            style = UniSyncCaption,
-                            fontFamily = FontFamily.Monospace,
-                            color = c.text.tertiary,
-                            maxLines = 3,
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
                             OutlinedButton(
                                 onClick = {
@@ -488,7 +480,7 @@ internal fun JoinCircleCard(
         OutlinedTextField(
             value = addr,
             onValueChange = { addr = it },
-            label = { Text("Host:Port or iroh NodeId") },
+            label = { Text("Device address") },
             singleLine = true,
             shape = RoundedCornerShape(8.dp),
             colors = uniSyncFieldColors(),
@@ -534,7 +526,7 @@ internal fun JoinCircleCard(
         OutlinedTextField(
             value = uri,
             onValueChange = { uri = it },
-            label = { Text("unisync://pair/v1/… link") },
+            label = { Text("Pairing link") },
             singleLine = true,
             shape = RoundedCornerShape(8.dp),
             colors = uniSyncFieldColors(),

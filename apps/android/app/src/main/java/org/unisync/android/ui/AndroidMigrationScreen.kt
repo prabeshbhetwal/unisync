@@ -155,14 +155,14 @@ internal fun AndroidMigrationScreen(
                 }
                 UniSyncMark(size = 40.dp)
                 Text(
-                    "Restore v0.2.0 backup",
+                    "Restore backup",
                     style = MaterialTheme.typography.titleLarge,
                     color = c.text.primary
                 )
             }
 
             Text(
-                "Restore an encrypted Android migration backup to keep your clipboard history and Signed Device Circle.",
+                "Restore an encrypted backup to keep your clipboard history and paired devices.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = c.text.secondary
             )
@@ -178,7 +178,7 @@ internal fun AndroidMigrationScreen(
                             .heightIn(min = 48.dp)
                     ) {
                         Text(
-                            if (archive == null) "Choose migration backup" else "Change migration backup",
+                            if (archive == null) "Choose backup file" else "Change backup file",
                             color = c.text.primary
                         )
                     }
@@ -187,7 +187,7 @@ internal fun AndroidMigrationScreen(
                         OutlinedTextField(
                             value = passphrase,
                             onValueChange = { passphrase = it },
-                            label = { Text("Migration passphrase") },
+                            label = { Text("Backup passphrase") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             enabled = !model.restoring,

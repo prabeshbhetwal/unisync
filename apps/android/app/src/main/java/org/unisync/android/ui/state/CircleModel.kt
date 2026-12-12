@@ -5,13 +5,13 @@ import org.unisync.android.nativebridge.PeerInfo
 import java.util.Locale
 
 /** `TransportTier` badges — DESIGN.md §3.5. */
-enum class TransportTier(val label: String) {
-    LAN("LAN"),
-    MESH("Tailscale"),
-    P2P("P2P"),
-    RELAY("Relay"),
-    SEEN_LAN("Seen on LAN"),
-    OFFLINE("Offline");
+enum class TransportTier(val label: String, val statusLabel: String) {
+    LAN("LAN", "Online"),
+    MESH("Tailscale", "Online"),
+    P2P("P2P", "Online"),
+    RELAY("Relay", "Online"),
+    SEEN_LAN("Seen on LAN", "Nearby"),
+    OFFLINE("Offline", "Offline");
 
     companion object {
         /** Maps the engine's wire value (`Lan`, `MeshVpn`, `P2pIroh`, `OfflineRelay`, null). */
@@ -69,15 +69,15 @@ fun buildE2eeChip(
     }
     val online = others.filter { it.connected }
     val seen = others.count { it.seenOnLan && !it.connected }
-    val detail = online.joinToString(", ") { "${it.deviceName} (${it.tier().label})" }
+    val detail = online.joinToString(", ") { it.deviceName }
     val summary = "End-to-end encrypted. ${online.size} of ${others.size} devices online" +
-        (if (seen > 0) " · $seen seen on LAN" else "") +
+        (if (seen > 0) " · $seen nearby" else "") +
         if (detail.isEmpty()) "." else ": $detail."
     return when {
-        syncing -> E2eeChipModel(E2eeState.SYNCING, "E2EE · syncing", summary)
-        online.isNotEmpty() -> E2eeChipModel(E2eeState.ONLINE, "E2EE · ${online.size} online", summary)
-        relayConfigured -> E2eeChipModel(E2eeState.VIA_RELAY, "E2EE · via relay", summary)
-        else -> E2eeChipModel(E2eeState.IDLE, "E2EE · 0 online", summary)
+        syncing -> E2eeChipModel(E2eeState.SYNCING, "Encrypted · syncing", summary)
+        online.isNotEmpty() -> E2eeChipModel(E2eeState.ONLINE, "Encrypted · ${online.size} online", summary)
+        relayConfigured -> E2eeChipModel(E2eeState.VIA_RELAY, "Encrypted · via relay", summary)
+        else -> E2eeChipModel(E2eeState.IDLE, "Encrypted · 0 online", summary)
     }
 }
 

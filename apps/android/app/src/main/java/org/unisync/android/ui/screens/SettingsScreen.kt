@@ -1,7 +1,12 @@
 package org.unisync.android.ui.screens
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -23,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -35,8 +41,10 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -98,8 +106,78 @@ fun SettingsScreen(
     var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var installingUpdate by remember { mutableStateOf(false) }
+    var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingInstallVersion by rememberSaveable { mutableStateOf<String?>(null) }
     var editingDeviceName by remember { mutableStateOf(false) }
     var deviceNameDraft by remember(prefs.deviceName) { mutableStateOf(prefs.deviceName) }
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+
+    fun launchVerifiedApkInstaller(apkFile: File): Boolean {
+        if (!apkFile.isFile) {
+            pendingInstallApkPath = null
+            pendingInstallVersion = null
+            actions.rejectFeedback()
+            actions.message("Downloaded update file is missing. Tap Install to try again.")
+            return false
+        }
+        val contentUri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+        }.getOrElse { err ->
+            actions.rejectFeedback()
+            actions.message("Couldn't prepare installer package: ${err.message}")
+            return false
+        }
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, "application/vnd.android.package-archive")
+            clipData = ClipData.newRawUri("UniSync update", contentUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(installIntent)
+            true
+        }.getOrElse { err ->
+            actions.rejectFeedback()
+            actions.message("Couldn't open Android installer: ${err.message}")
+            false
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pendingPath = pendingInstallApkPath ?: return@rememberLauncherForActivityResult
+        if (context.packageManager.canRequestPackageInstalls()) {
+            if (launchVerifiedApkInstaller(File(pendingPath))) {
+                pendingInstallApkPath = null
+                pendingInstallVersion = null
+            }
+        } else {
+            actions.message("Enable “Install unknown apps” for UniSync to install this update.")
+        }
+    }
+
+    fun installVerifiedApkOrRequestPermission(apkFile: File, version: String) {
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = apkFile.absolutePath
+            pendingInstallVersion = version
+            actions.message("Allow UniSync to install updates in Settings, then return here.")
+            val permissionIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            )
+            runCatching { unknownSourcesLauncher.launch(permissionIntent) }
+                .onFailure {
+                    actions.rejectFeedback()
+                    actions.message("Open Android Settings → Apps → UniSync → Install unknown apps to continue.")
+                }
+            return
+        }
+        if (launchVerifiedApkInstaller(apkFile)) {
+            pendingInstallApkPath = null
+            pendingInstallVersion = null
+        }
+    }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -118,7 +196,7 @@ fun SettingsScreen(
             title = { Text("Device name") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Shown to other devices in your Signed Device Circle.")
+                    Text("Shown to other devices in your Circle.")
                     OutlinedTextField(
                         value = deviceNameDraft,
                         onValueChange = { deviceNameDraft = it },
@@ -232,11 +310,6 @@ fun SettingsScreen(
                     )
                     Text("Accent", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
                     AccentPicker(selected = prefs.accent, onSelect = prefs::updateAccent)
-                    Text(
-                        "Accents look identical on every device — Material You wallpaper colors are intentionally off.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.text.tertiary
-                    )
                 }
             }
         }
@@ -248,104 +321,6 @@ fun SettingsScreen(
                     subtitle = "Removing a clip here won't remove it from your other devices.",
                     trailing = { UniSyncSwitch(prefs.localOnlyDeletes, prefs::updateLocalOnlyDeletes) }
                 )
-                SettingsDivider()
-                Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Offline relay (optional)", style = MaterialTheme.typography.bodyLarge, color = c.text.primary)
-                        if (prefs.relayActive) {
-                            UniSyncPill("Active", style = PillStyle.INFO, icon = UniSyncIcons.CloudLock)
-                        }
-                    }
-                    Text(
-                        "Your own self-hosted relay. It only ever sees ciphertext. Tokens are encrypted with Android Keystore.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.text.secondary
-                    )
-                    OutlinedTextField(
-                        value = relayUrlDraft,
-                        onValueChange = { relayUrlDraft = it },
-                        label = { Text("Relay URL") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(8.dp),
-                        colors = uniSyncFieldColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = relayToken,
-                        onValueChange = { relayToken = it },
-                        label = { Text("Access token") },
-                        placeholder = if (prefs.hasRelayToken) {
-                            { Text("Token saved (encrypted)") }
-                        } else null,
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        shape = RoundedCornerShape(8.dp),
-                        colors = uniSyncFieldColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                val trimmedUrl = relayUrlDraft.trim()
-                                val enteredToken = relayToken.trim()
-                                scope.launch {
-                                    val saved = withContext(Dispatchers.IO) {
-                                        if (trimmedUrl.isEmpty()) {
-                                            prefs.updateRelayUrl("")
-                                            prefs.updateRelayToken("")
-                                            val ok = runCatching {
-                                                UniSyncBridge.configureRelay("", "").optBoolean("ok", true)
-                                            }.getOrDefault(false)
-                                            prefs.updateRelayActive(false)
-                                            ok to "Relay disabled"
-                                        } else {
-                                            val effectiveToken = if (enteredToken.isNotEmpty()) {
-                                                if (!prefs.updateRelayToken(enteredToken)) {
-                                                    return@withContext false to "Couldn't encrypt relay token in Android Keystore"
-                                                }
-                                                enteredToken
-                                            } else {
-                                                prefs.readRelayToken()
-                                            }
-                                            prefs.updateRelayUrl(trimmedUrl)
-                                            val ok = runCatching {
-                                                UniSyncBridge.configureRelay(trimmedUrl, effectiveToken).optBoolean("ok", true)
-                                            }.getOrDefault(false)
-                                            prefs.updateRelayActive(ok)
-                                            ok to if (ok) "Relay saved" else "Couldn't apply relay"
-                                        }
-                                    }
-                                    relayToken = ""
-                                    if (saved.first) actions.confirmFeedback() else actions.rejectFeedback()
-                                    actions.message(saved.second)
-                                }
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) { Text("Save relay") }
-
-                        if (prefs.relayUrl.isNotBlank() || prefs.hasRelayToken) {
-                            TextButton(
-                                onClick = {
-                                    relayUrlDraft = ""
-                                    relayToken = ""
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            prefs.updateRelayUrl("")
-                                            prefs.updateRelayToken("")
-                                            prefs.updateRelayActive(false)
-                                            runCatching { UniSyncBridge.configureRelay("", "") }
-                                        }
-                                        actions.message("Relay cleared")
-                                    }
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Clear", color = c.status.danger.fg) }
-                        }
-                    }
-                }
             }
         }
 
@@ -395,28 +370,22 @@ fun SettingsScreen(
                 )
                 SettingsDivider()
                 SettingRow(
-                    title = "Skip sensitive items",
-                    subtitle = "Passwords and items marked sensitive are never stored. Always on.",
-                    trailing = { UniSyncSwitch(checked = true, onCheckedChange = null, enabled = false) }
-                )
-                SettingsDivider()
-                SettingRow(
-                    title = "Link previews",
-                    subtitle = "Off — UniSync never contacts sites unless you enable previews.",
-                    trailing = { UniSyncPill("Off") }
+                    title = "Sensitive items skipped",
+                    subtitle = "Passwords and items marked sensitive are never stored or synced.",
+                    trailing = { UniSyncPill("Protected", style = PillStyle.SUCCESS, uppercase = false) }
                 )
             }
         }
 
         item {
-            SettingsGroup("Software Updates (Sparkle)", UniSyncIcons.Lazy) {
+            SettingsGroup("Software Updates", UniSyncIcons.Lazy) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     SettingRow(
-                        title = "Sparkle Appcast 2.0 (Ed25519)",
-                        subtitle = "Installed v${appVersion(context)} · Signed APK verification",
+                        title = "UniSync",
+                        subtitle = "Installed version v${appVersion(context)}",
                         trailing = { UniSyncPill("v${appVersion(context)}", uppercase = false) }
                     )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -429,6 +398,10 @@ fun SettingsScreen(
                                         checkingUpdate = false
                                         res.onSuccess { info ->
                                             updateInfo = info
+                                            if (pendingInstallVersion != info.latestVersion) {
+                                                pendingInstallApkPath = null
+                                                pendingInstallVersion = null
+                                            }
                                             actions.message(
                                                 if (info.updateAvailable) "Update available: v${info.latestVersion}"
                                                 else "UniSync is up to date (v${info.currentVersion})"
@@ -448,34 +421,36 @@ fun SettingsScreen(
                         if (info != null && info.updateAvailable) {
                             Button(
                                 onClick = {
-                                    installingUpdate = true
-                                    scope.launch(Dispatchers.IO) {
-                                        val updateDir = File(context.cacheDir, "updates").apply { mkdirs() }
-                                        val res = runCatching {
-                                            UniSyncBridge.downloadVerifiedUpdate(updateDir.absolutePath)
-                                        }.getOrNull()
-                                        withContext(Dispatchers.Main) {
-                                            installingUpdate = false
-                                            if (res?.optBoolean("ok", false) == true) {
-                                                val apkPath = res.optJSONObject("data")?.optString("path").orEmpty()
-                                                if (apkPath.isNotBlank()) {
-                                                    val apkFile = File(apkPath)
-                                                    val contentUri = FileProvider.getUriForFile(
-                                                        context,
-                                                        "${context.packageName}.fileprovider",
-                                                        apkFile
-                                                    )
-                                                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                                                        setDataAndType(contentUri, "application/vnd.android.package-archive")
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    val cachedPath = pendingInstallApkPath
+                                    if (cachedPath != null &&
+                                        pendingInstallVersion == info.latestVersion &&
+                                        File(cachedPath).isFile
+                                    ) {
+                                        installVerifiedApkOrRequestPermission(File(cachedPath), info.latestVersion)
+                                    } else {
+                                        installingUpdate = true
+                                        scope.launch(Dispatchers.IO) {
+                                            val updateDir = File(context.cacheDir, "updates").apply { mkdirs() }
+                                            val res = runCatching {
+                                                UniSyncBridge.downloadVerifiedUpdate(updateDir.absolutePath)
+                                            }.getOrNull()
+                                            withContext(Dispatchers.Main) {
+                                                installingUpdate = false
+                                                if (res?.optBoolean("ok", false) == true) {
+                                                    val apkPath = UniSyncBridge.parseVerifiedUpdatePath(res)
+                                                    if (!apkPath.isNullOrBlank()) {
+                                                        installVerifiedApkOrRequestPermission(File(apkPath), info.latestVersion)
+                                                    } else {
+                                                        actions.rejectFeedback()
+                                                        actions.message("Couldn't locate verified update package. Please try again.")
                                                     }
-                                                    runCatching { context.startActivity(installIntent) }
-                                                        .onFailure { actions.message("Open installer failed: ${it.message}") }
+                                                } else {
+                                                    actions.rejectFeedback()
+                                                    actions.message(
+                                                        res?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
+                                                            ?: "Update verification failed"
+                                                    )
                                                 }
-                                            } else {
-                                                actions.rejectFeedback()
-                                                actions.message(res?.optString("error", "Verification failed") ?: "Verification failed")
                                             }
                                         }
                                     }
@@ -486,7 +461,7 @@ fun SettingsScreen(
                                     contentColor = c.accent.onSolid
                                 ),
                                 modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text(if (installingUpdate) "Verifying…" else "Install v${info.latestVersion}") }
+                            ) { Text(if (installingUpdate) "Downloading & verifying…" else "Install v${info.latestVersion}") }
                         }
                     }
                     updateInfo?.releaseNotes?.takeIf { it.isNotBlank() }?.let { notes ->
@@ -511,9 +486,9 @@ fun SettingsScreen(
                 )
                 SettingsDivider()
                 SettingRow(
-                    title = "100% Free & Open Source",
-                    subtitle = "Licensed GPL-3.0-or-later. No accounts, no ads, no tracking, nothing gated.",
-                    trailing = { UniSyncPill("GPL-3.0-or-later", uppercase = false) }
+                    title = "Free & Open Source",
+                    subtitle = "No accounts, no ads, no tracking.",
+                    trailing = { UniSyncPill("GPL-3.0", uppercase = false) }
                 )
                 SettingsDivider()
                 SettingRow(
@@ -522,6 +497,120 @@ fun SettingsScreen(
                     onClick = { openUrl(context, SOURCE_URL) }
                 )
                 Spacer(Modifier.height(4.dp))
+            }
+        }
+
+        item {
+            SettingsGroup("Advanced", UniSyncIcons.Settings) {
+                SettingRow(
+                    title = "Custom Relay Server",
+                    subtitle = if (prefs.relayActive) "Connected to your self-hosted relay." else "Optional self-hosted relay for offline syncing.",
+                    onClick = { advancedExpanded = !advancedExpanded },
+                    trailing = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (prefs.relayActive) {
+                                UniSyncPill("Active", style = PillStyle.INFO, icon = UniSyncIcons.CloudLock)
+                            }
+                            Icon(
+                                UniSyncIcons.Expand,
+                                contentDescription = if (advancedExpanded) "Collapse" else "Expand",
+                                tint = c.text.secondary,
+                                modifier = Modifier.rotate(if (advancedExpanded) 180f else 0f)
+                            )
+                        }
+                    }
+                )
+                if (advancedExpanded) {
+                    SettingsDivider()
+                    Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Your relay only sees encrypted data. Access tokens are encrypted on this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.text.secondary
+                        )
+                        OutlinedTextField(
+                            value = relayUrlDraft,
+                            onValueChange = { relayUrlDraft = it },
+                            label = { Text("Relay URL") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(8.dp),
+                            colors = uniSyncFieldColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = relayToken,
+                            onValueChange = { relayToken = it },
+                            label = { Text("Access token (optional)") },
+                            placeholder = if (prefs.hasRelayToken) {
+                                { Text("Token saved") }
+                            } else null,
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = uniSyncFieldColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val trimmedUrl = relayUrlDraft.trim()
+                                    val enteredToken = relayToken.trim()
+                                    scope.launch {
+                                        val saved = withContext(Dispatchers.IO) {
+                                            if (trimmedUrl.isEmpty()) {
+                                                prefs.updateRelayUrl("")
+                                                prefs.updateRelayToken("")
+                                                val ok = runCatching {
+                                                    UniSyncBridge.configureRelay("", "").optBoolean("ok", true)
+                                                }.getOrDefault(false)
+                                                prefs.updateRelayActive(false)
+                                                ok to "Relay disabled"
+                                            } else {
+                                                val effectiveToken = if (enteredToken.isNotEmpty()) {
+                                                    if (!prefs.updateRelayToken(enteredToken)) {
+                                                        return@withContext false to "Couldn't save relay token securely"
+                                                    }
+                                                    enteredToken
+                                                } else {
+                                                    prefs.readRelayToken()
+                                                }
+                                                prefs.updateRelayUrl(trimmedUrl)
+                                                val ok = runCatching {
+                                                    UniSyncBridge.configureRelay(trimmedUrl, effectiveToken).optBoolean("ok", true)
+                                                }.getOrDefault(false)
+                                                prefs.updateRelayActive(ok)
+                                                ok to if (ok) "Relay saved" else "Couldn't apply relay"
+                                            }
+                                        }
+                                        relayToken = ""
+                                        if (saved.first) actions.confirmFeedback() else actions.rejectFeedback()
+                                        actions.message(saved.second)
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Save relay") }
+
+                            if (prefs.relayUrl.isNotBlank() || prefs.hasRelayToken) {
+                                TextButton(
+                                    onClick = {
+                                        relayUrlDraft = ""
+                                        relayToken = ""
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                prefs.updateRelayUrl("")
+                                                prefs.updateRelayToken("")
+                                                prefs.updateRelayActive(false)
+                                                runCatching { UniSyncBridge.configureRelay("", "") }
+                                            }
+                                            actions.message("Relay cleared")
+                                        }
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) { Text("Clear", color = c.status.danger.fg) }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

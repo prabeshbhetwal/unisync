@@ -141,8 +141,8 @@ export function Inspector({
             {item.lazy && (
               <p className="muted" style={{ marginBottom: 12 }}>
                 {item.kind === "image"
-                  ? "Preview synced over your Tier 4 relay. View or copy the full-resolution image on a paired desktop or mobile device."
-                  : "File metadata synced over your Tier 4 relay. Open or download the full file on a paired desktop or mobile device."}
+                  ? "Preview synced over your relay. View or copy the full-resolution image on a paired desktop or mobile device."
+                  : "File details synced over your relay. Open or download the full file on a paired desktop or mobile device."}
               </p>
             )}
             {item.fileManifest && item.fileManifest.length > 0 && (

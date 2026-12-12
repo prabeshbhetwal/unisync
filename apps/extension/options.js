@@ -16,14 +16,14 @@ function sendRuntimeMessage(payload) {
 
 async function check(force = false) {
   const result = document.getElementById("bridge");
-  result.textContent = "Checking desktop bridge…";
+  result.textContent = "Checking UniSync Desktop…";
   try {
     const reply = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force });
     result.textContent = reply?.desktopActive
       ? "Desktop active · Capture hands off to UniSync Desktop."
       : "Local only · Capture uses the browser clipboard.";
   } catch {
-    result.textContent = "Desktop bridge unavailable.";
+    result.textContent = "UniSync Desktop not detected.";
   }
 }
 

@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Cable, KeyRound, QrCode, RefreshCw, ShieldCheck } from "lucide-react";
-import { connect, health, inspectUri, type Session } from "../relay";
+import { Cable, KeyRound, RefreshCw, ShieldCheck } from "lucide-react";
+import { connect, health, type Session } from "../relay";
 
 export function RelayPanel({
   session,
@@ -23,10 +23,7 @@ export function RelayPanel({
     [secret, key] = useState(""),
     [epoch, setEpoch] = useState("1");
   const [status, setStatus] = useState(""),
-    [busy, setBusy] = useState(false),
-    [uri, setUri] = useState("");
-  const [invitation, setInvitation] = useState<ReturnType<typeof inspectUri>>();
-  const [uriError, setUriError] = useState("");
+    [busy, setBusy] = useState(false);
   async function test(link: boolean) {
     setBusy(true);
     try {
@@ -62,7 +59,7 @@ export function RelayPanel({
       <div className="panel">
         <h2>
           <ShieldCheck aria-hidden="true" />
-          Tier 4 relay
+          Relay sync
         </h2>
         {session ? (
           <>
@@ -71,10 +68,8 @@ export function RelayPanel({
               <dd>{session.base}</dd>
               <dt>Key fingerprint</dt>
               <dd className="mono">{session.fingerprint}</dd>
-              <dt>Cursor</dt>
-              <dd className="mono">
-                {session.afterSeq > 0 ? `Seq #${session.afterSeq}` : "Ready"}
-              </dd>
+              <dt>Sync state</dt>
+              <dd>{session.afterSeq > 0 ? "Synced" : "Ready"}</dd>
               <dt>Session</dt>
               <dd>This tab only · Auto-locks after 15 min idle</dd>
             </dl>
@@ -117,7 +112,7 @@ export function RelayPanel({
               />
             </label>
             <label>
-              Bearer token · optional
+              Access token (optional)
               <input
                 type="password"
                 autoComplete="off"
@@ -126,7 +121,7 @@ export function RelayPanel({
               />
             </label>
             <label>
-              Circle routing tag
+              Circle ID
               <input
                 className="mono"
                 value={tag}
@@ -138,7 +133,7 @@ export function RelayPanel({
             </label>
             <div className="form-row">
               <label>
-                Circle epoch key
+                Encryption key
                 <input
                   type="password"
                   autoComplete="off"
@@ -150,7 +145,7 @@ export function RelayPanel({
                 />
               </label>
               <label>
-                Epoch
+                Key version
                 <input
                   type="number"
                   value={epoch}
@@ -161,9 +156,8 @@ export function RelayPanel({
               </label>
             </div>
             <p className="muted">
-              Use the current routing tag and epoch secret from your Circle.
-              HKDF derives a separate XChaCha20-Poly1305 key for each envelope.
-              Session credentials stay in memory only.
+              End-to-end encrypted in your browser before upload. Session
+              credentials stay in memory for this tab only.
             </p>
             <div className="actions">
               <button type="submit" disabled={busy} className="primary">
@@ -181,53 +175,6 @@ export function RelayPanel({
           </form>
         )}
         {status && <p role="status">{status}</p>}
-      </div>
-      <div className="panel">
-        <h2>
-          <QrCode aria-hidden="true" />
-          Inspect a pairing invitation
-        </h2>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            try {
-              setInvitation(inspectUri(uri));
-              setUriError("");
-              setUri("");
-            } catch (err) {
-              setInvitation(undefined);
-              setUriError(String(err));
-            }
-          }}
-        >
-          <label>
-            Pairing URI
-            <input
-              type="password"
-              autoComplete="off"
-              value={uri}
-              onChange={(e) => setUri(e.target.value)}
-              placeholder="unisync://pair/v1/…"
-              required
-            />
-          </label>
-          <button type="submit">Inspect locally</button>
-        </form>
-        {uriError && <p role="alert">{uriError}</p>}
-        {invitation && (
-          <dl>
-            <dt>Device</dt>
-            <dd>{invitation.device}</dd>
-            <dt>Device fingerprint</dt>
-            <dd>{invitation.fingerprint}</dd>
-            <dt>Circle fingerprint</dt>
-            <dd>{invitation.circle}</dd>
-            <dt>Relay hint</dt>
-            <dd>{invitation.hint}</dd>
-            <dt>{invitation.expired ? "Expired" : "Expires"}</dt>
-            <dd>{invitation.expires}</dd>
-          </dl>
-        )}
       </div>
     </section>
   );

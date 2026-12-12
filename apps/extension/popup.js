@@ -537,7 +537,7 @@ function renderUpdateBanner(info) {
     } catch {}
   }
   if (info && info.updateAvailable && safeHref) {
-    $("update-banner-text").textContent = `UniSync v${info.latestVersion} available${info.hasSparkleSignature ? " (Sparkle signed)" : ""}`;
+    $("update-banner-text").textContent = `UniSync v${info.latestVersion} available`;
     $("update-download-link").href = safeHref;
     banner.hidden = false;
   } else {

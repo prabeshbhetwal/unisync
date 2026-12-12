@@ -27,7 +27,7 @@ struct OnboardingView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             Label("End-to-end encrypted with keys only your devices hold.", systemImage: "checkmark.shield")
                                 .font(.subheadline)
-                            Label("iOS asks before reading your pasteboard. Capture happens when you choose it.", systemImage: "doc.on.clipboard")
+                            Label("iOS asks before reading your clipboard. Capture happens only when you choose it.", systemImage: "doc.on.clipboard")
                                 .font(.subheadline)
                             Label("Sensitive items and unpaired devices are never synced.", systemImage: "lock")
                                 .font(.subheadline)

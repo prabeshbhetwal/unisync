@@ -55,7 +55,7 @@ private fun String.asLimitBytes(): Long? = runCatching {
 }.getOrNull()
 
 private fun ClipboardDownloadPolicy.label(): String =
-    if (mode == ClipboardDownloadMode.SIZE_LIMIT) "Up to ${limitBytes.asMiB()} MiB"
+    if (mode == ClipboardDownloadMode.SIZE_LIMIT) "Up to ${limitBytes.asMiB()} MB"
     else mode.label
 
 @Composable
@@ -102,8 +102,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
     val limitBytes = if (mode == ClipboardDownloadMode.SIZE_LIMIT) limit.asLimitBytes() else 0L
     val policy = limitBytes?.let { ClipboardDownloadPolicy(mode, it) }
 
-    fun save(applyToCircle: Boolean) {
-        val selected = policy ?: return
+    fun savePolicy(selected: ClipboardDownloadPolicy, applyToCircle: Boolean) {
         saving = true
         feedback = null
         scope.launch {
@@ -120,6 +119,15 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
         }
     }
 
+    fun save(applyToCircle: Boolean) {
+        val selected = policy ?: return
+        savePolicy(selected, applyToCircle)
+    }
+
+    val limitDirty = mode == ClipboardDownloadMode.SIZE_LIMIT &&
+        limitBytes != null &&
+        (current.effective.mode != ClipboardDownloadMode.SIZE_LIMIT || current.effective.limitBytes != limitBytes)
+
     Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val source = if (current.usesShared) "Paired devices" else "This device"
         Text("Active rule · ${current.effective.label()} · $source", style = MaterialTheme.typography.titleSmall)
@@ -135,6 +143,10 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                             onClick = {
                                 modeDraft = option
                                 feedback = null
+                                val nextBytes = if (option == ClipboardDownloadMode.SIZE_LIMIT) limit.asLimitBytes() else 0L
+                                if (nextBytes != null) {
+                                    savePolicy(ClipboardDownloadPolicy(option, nextBytes), applyToCircle = false)
+                                }
                             },
                             enabled = !saving,
                             role = Role.RadioButton
@@ -149,20 +161,33 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
             }
         }
         if (mode == ClipboardDownloadMode.SIZE_LIMIT) {
-            OutlinedTextField(
-                value = limit,
-                onValueChange = {
-                    limitDraft = it
-                    feedback = null
-                },
-                label = { Text("Limit per clipboard item (MiB)") },
-                singleLine = true,
-                isError = limitBytes == null,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                colors = uniSyncFieldColors(),
-                enabled = !saving,
-                modifier = Modifier.fillMaxWidth()
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = limit,
+                    onValueChange = {
+                        limitDraft = it
+                        feedback = null
+                    },
+                    label = { Text("Limit per clipboard item (MB)") },
+                    singleLine = true,
+                    isError = limitBytes == null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    colors = uniSyncFieldColors(),
+                    enabled = !saving,
+                    modifier = Modifier.weight(1f)
+                )
+                if (limitDirty) {
+                    OutlinedButton(
+                        onClick = { save(applyToCircle = false) },
+                        enabled = !saving,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Save") }
+                }
+            }
         }
         Text(
             when (mode) {
@@ -184,22 +209,13 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                 color = c.text.secondary
             )
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = { save(applyToCircle = false) },
-                enabled = policy != null && !saving,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-            ) { Text("Use on this device", textAlign = TextAlign.Center) }
-            OutlinedButton(
-                onClick = { save(applyToCircle = true) },
-                enabled = policy != null && !saving,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-            ) { Text("Apply to all paired devices", textAlign = TextAlign.Center) }
-        }
+        OutlinedButton(
+            onClick = { save(applyToCircle = true) },
+            enabled = policy != null && !saving,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+        ) { Text("Apply to all paired devices", textAlign = TextAlign.Center) }
         (if (saving) "Saving rule…" else feedback)?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = c.text.secondary)
         }

@@ -145,18 +145,15 @@ fun UniSyncPill(
 
 @Composable
 fun transportColor(tier: TransportTier): Color {
-    val t = UniSyncTheme.colors.transport
+    val c = UniSyncTheme.colors
     return when (tier) {
-        TransportTier.LAN -> t.lan
-        TransportTier.MESH -> t.meshVpn
-        TransportTier.P2P -> t.p2p
-        TransportTier.RELAY -> t.relay
-        TransportTier.SEEN_LAN -> t.lan
-        TransportTier.OFFLINE -> t.offline
+        TransportTier.LAN, TransportTier.MESH, TransportTier.P2P, TransportTier.RELAY -> c.status.success.fg
+        TransportTier.SEEN_LAN -> c.accent.fg
+        TransportTier.OFFLINE -> c.transport.offline
     }
 }
 
-/** Transport badge: 6 dp dot + `micro` label on `surface.overlay`, min height 18 dp, radius full. */
+/** Connection status badge: 6 dp dot + `micro` label on `surface.overlay`, min height 18 dp, radius full. */
 @Composable
 fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
     val color = transportColor(tier)
@@ -166,7 +163,7 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
             .clip(CircleShape)
             .background(UniSyncTheme.colors.surface.overlay)
             .padding(horizontal = 7.dp, vertical = 2.dp)
-            .semantics { contentDescription = "Transport: ${tier.label}" },
+            .semantics { contentDescription = "Status: ${tier.statusLabel}" },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
@@ -176,7 +173,7 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
                 .clip(CircleShape)
                 .background(color)
         )
-        Text(text = tier.label.uppercase(Locale.ROOT), style = UniSyncMicro, color = color, maxLines = 1)
+        Text(text = tier.statusLabel.uppercase(Locale.ROOT), style = UniSyncMicro, color = color, maxLines = 1)
     }
 }
 

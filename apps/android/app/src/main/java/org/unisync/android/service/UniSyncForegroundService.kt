@@ -536,7 +536,7 @@ class UniSyncForegroundService : Service() {
         val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
         return when (chip.label) {
             "Local only" -> "Local only · pair a device in Circle to sync"
-            else -> "${chip.label} · encrypted clipboard sync"
+            else -> "${chip.label} · clipboard sync"
         }
     }
 
