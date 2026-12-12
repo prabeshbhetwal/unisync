@@ -55,6 +55,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.ui.components.AccentPicker
@@ -94,6 +95,9 @@ fun SettingsScreen(
     status: EngineStatus?,
     actions: ClipActions,
     modifier: Modifier = Modifier,
+    otpConfig: OtpConfig = OtpConfig(),
+    onOtpConfigUpdated: (OtpConfig) -> Unit = {},
+    onOpenCodes: () -> Unit = {},
     listState: LazyListState = rememberLazyListState()
 ) {
     val c = UniSyncTheme.colors
@@ -288,6 +292,16 @@ fun SettingsScreen(
             SettingsGroup("Clipboard downloads", UniSyncIcons.Lazy) {
                 ClipboardDownloadControls(automaticClipboardSync = prefs.automaticClipboardSync)
             }
+        }
+
+        item {
+            OtpSettingsSection(
+                prefs = prefs,
+                otpConfig = otpConfig,
+                onOtpConfigUpdated = onOtpConfigUpdated,
+                actions = actions,
+                onOpenCodes = onOpenCodes
+            )
         }
 
         item {

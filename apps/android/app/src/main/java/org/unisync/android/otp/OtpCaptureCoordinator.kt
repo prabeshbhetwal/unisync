@@ -1,0 +1,100 @@
+package org.unisync.android.otp
+
+import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.unisync.android.nativebridge.OtpCaptureRequest
+import org.unisync.android.nativebridge.OtpChannel
+import org.unisync.android.nativebridge.OtpConfig
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.theme.UniSyncPrefs
+import java.security.SecureRandom
+
+/**
+ * Coordinates transient in-memory OTP extraction from Android capture layers
+ * (NotificationListenerService and opt-in SMS BroadcastReceiver) into the native Rust engine.
+ *
+ * Privacy invariant: NEVER logs or persists raw SMS, email, or notification bodies.
+ */
+object OtpCaptureCoordinator {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val random = SecureRandom()
+
+    private val _redactionDetected = MutableStateFlow(false)
+    val redactionDetected: StateFlow<Boolean> = _redactionDetected.asStateFlow()
+
+    @Volatile
+    internal var captureDispatcherForTesting: ((OtpCaptureRequest) -> Unit)? = null
+
+    fun recordRedactionDetected(context: Context) {
+        _redactionDetected.value = true
+        UniSyncPrefs.setOtpRedactionDetected(context, true)
+    }
+
+    fun clearRedactionDetected(context: Context) {
+        _redactionDetected.value = false
+        UniSyncPrefs.setOtpRedactionDetected(context, false)
+    }
+
+    fun syncConfigPrefs(context: Context, config: OtpConfig) {
+        UniSyncPrefs.setOtpSyncEnabled(context, config.enabled)
+        UniSyncPrefs.setOtpMaskByDefault(context, config.maskByDefault)
+        UniSyncPrefs.setOtpBurnAfterPaste(context, config.burnAfterPaste)
+        UniSyncPrefs.setOtpAutoCopyIncoming(context, config.autoCopyIncoming)
+    }
+
+    /**
+     * Submits a transient [OtpCaptureRequest] to the Rust OTP engine on a background thread.
+     * Ensures [UniSyncForegroundService] is started when a local profile exists.
+     */
+    fun submit(context: Context, request: OtpCaptureRequest) {
+        val appContext = context.applicationContext
+        if (!UniSyncPrefs.otpSyncEnabled(appContext)) return
+        if (request.rawText.isBlank()) return
+
+        captureDispatcherForTesting?.let { sink ->
+            sink(request)
+            return
+        }
+
+        scope.launch {
+            if (!UniSyncForegroundService.hasProfile(appContext)) return@launch
+            if (!UniSyncForegroundService.start(appContext)) return@launch
+            if (!UniSyncForegroundService.awaitEngine()) return@launch
+            runCatching { UniSyncBridge.captureOtp(request) }
+        }
+    }
+
+    /**
+     * Runs a local diagnostic test SMS through the real Rust `extract_otp` + Circle sync pipeline
+     * so users and QA can verify end-to-end OTP capture immediately.
+     */
+    suspend fun runDiagnosticTestCapture(context: Context): Result<PasteItem?> = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (!UniSyncForegroundService.hasProfile(appContext)) {
+            return@withContext Result.failure(IllegalStateException("UniSync profile is not initialized yet."))
+        }
+        if (!UniSyncForegroundService.start(appContext) || !UniSyncForegroundService.awaitEngine()) {
+            return@withContext Result.failure(IllegalStateException("UniSync sync engine is not running."))
+        }
+        val code = (100_000 + random.nextInt(900_000)).toString()
+        val request = OtpCaptureRequest(
+            rawText = "Your UniSync verification code is $code. It expires in 5 minutes.",
+            title = "UniSync Test",
+            sender = "UniSync Diagnostics",
+            appId = appContext.packageName,
+            appName = "OTP Health Check",
+            channel = OtpChannel.SMS,
+            receivedAtMs = System.currentTimeMillis()
+        )
+        UniSyncBridge.captureOtp(request)
+    }
+}

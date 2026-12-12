@@ -50,8 +50,11 @@ import org.unisync.android.clipboard.applyIncomingClipboard
 import org.unisync.android.clipboard.canAutoCaptureLegacy
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.receivedFilesDirectory
+import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.otp.OtpCaptureCoordinator
+import org.unisync.android.otp.OtpNotificationManager
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
@@ -202,9 +205,23 @@ class UniSyncForegroundService : Service() {
 
         scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
+                val now = System.currentTimeMillis()
+                if (item.isOtp && !item.isExpired(now)) {
+                    OtpNotificationManager.postIncomingOtp(this@UniSyncForegroundService, item, now)
+                    val otpCode = item.otpInfo?.normalizedCode
+                    if (!otpCode.isNullOrBlank() &&
+                        UniSyncPrefs.otpAutoCopyIncoming(this@UniSyncForegroundService) &&
+                        canInspectClipboard()
+                    ) {
+                        runCatching {
+                            this@UniSyncForegroundService.writeTextClip("UniSync Code", otpCode, sensitive = true)
+                        }
+                    }
+                    return@collect
+                }
                 incomingPasteQueue.onRemotePaste(
                     item = item,
-                    nowMs = System.currentTimeMillis(),
+                    nowMs = now,
                     automaticSyncEnabled = UniSyncPrefs.automaticClipboardSync(this@UniSyncForegroundService),
                     accessVersion = clipboardAccessVersion.value.takeIf { canInspectClipboard() }
                 )
@@ -414,6 +431,9 @@ class UniSyncForegroundService : Service() {
         val autoAccept = UniSyncPrefs.autoAcceptTransfers(this)
         val downloadDir = receivedFilesDirectory(this).apply { mkdirs() }.absolutePath
         runCatching { UniSyncBridge.configureTransfers(autoAccept, downloadDir) }
+        runCatching {
+            UniSyncBridge.getOtpConfig()?.let { OtpCaptureCoordinator.syncConfigPrefs(this, it) }
+        }
     }
 
     override fun onDestroy() {
@@ -528,6 +548,7 @@ class UniSyncForegroundService : Service() {
         nm.createNotificationChannel(syncChannel)
         nm.createNotificationChannel(pairingChannel)
         nm.createNotificationChannel(transferChannel)
+        OtpNotificationManager.ensureChannel(this)
     }
 
     private fun formatNotificationText(status: EngineStatus?, relayActive: Boolean, state: EngineState): String {
@@ -577,6 +598,7 @@ class UniSyncForegroundService : Service() {
         const val EXTRA_OPEN_TAB = "org.unisync.android.extra.OPEN_TAB"
         const val TAB_SEND = "send"
         const val TAB_CIRCLE = "circle"
+        const val TAB_CODES = "codes"
         const val TRANSFERS_CHANNEL_ID = "unisync_file_transfers"
 
         private val nativeLifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)

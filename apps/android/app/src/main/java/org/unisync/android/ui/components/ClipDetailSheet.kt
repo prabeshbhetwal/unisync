@@ -55,6 +55,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.unisync.android.nativebridge.DetectedEntity
+import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.state.AttachmentRequest
@@ -62,7 +64,10 @@ import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.absoluteTime
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
+import org.unisync.android.ui.state.formatOtpCode
+import org.unisync.android.ui.state.formatOtpCountdown
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.rememberFullImageBitmap
 import org.unisync.android.ui.state.textStats
@@ -143,6 +148,7 @@ private fun DetailBody(
                     }
                 }
                 CopyChipRow("HSL", parsed.hsl, onCopyValue)
+                CopyChipRow("OKLCH", parsed.oklch, onCopyValue)
                 CopyChipRow("Alpha", parsed.alpha, onCopyValue)
                 val onWhite = contrastRatio(parsed.color, Color.White)
                 val onBlack = contrastRatio(parsed.color, Color.Black)
@@ -270,6 +276,46 @@ private fun DetailBody(
             }
         }
 
+        ClipKind.OTP -> {
+            val otp = item.otpInfo
+            var revealed by remember(item.id) { mutableStateOf(true) }
+            if (otp != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.surface.overlay)
+                        .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (revealed) formatOtpCode(otp.code) else maskOtpCode(otp.code),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = c.text.primary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    UniSyncIconButton(
+                        icon = if (revealed) UniSyncIcons.VisibilityOff else UniSyncIcons.Visibility,
+                        contentDescription = if (revealed) "Hide code" else "Reveal code",
+                        onClick = { revealed = !revealed }
+                    )
+                }
+                Text(
+                    text = listOfNotNull(
+                        otp.serviceName,
+                        otp.channel.displayLabel,
+                        otp.senderLabel,
+                        "Expires in ${formatOtpCountdown(item.expiresAtMs)}"
+                    ).joinToString(" · "),
+                    style = UniSyncCaption,
+                    color = c.text.secondary
+                )
+            } else {
+                SelectionContainer { Text(text, style = MaterialTheme.typography.bodyLarge, color = c.text.primary) }
+            }
+        }
+
         else -> {
             if (kind == ClipKind.URL && !item.urlTitle.isNullOrBlank()) {
                 Text(item.urlTitle, style = MaterialTheme.typography.titleSmall, color = c.text.primary)
@@ -304,7 +350,10 @@ fun ClipDetailSheet(
     onSaveEdit: (String) -> Unit,
     attachmentRequest: AttachmentRequest?,
     onRequestAttachment: (AttachmentRequest) -> Unit,
-    onCopyValue: (String) -> Unit
+    onCopyValue: (String) -> Unit,
+    onActivateEntity: (DetectedEntity) -> Unit = {},
+    onBurnOtp: (() -> Unit)? = null,
+    onDismissOtp: (() -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     val kind = item.kind()
@@ -381,6 +430,15 @@ fun ClipDetailSheet(
                 draft = draft,
                 onDraftChange = { draft = it },
                 onCopyValue = onCopyValue
+            )
+
+            item.detectedEntities
+                .filter { it.kind == DetectedEntityKind.JWT }
+                .forEach { jwtEntity -> JwtDecodedClaimsCard(jwtEntity) }
+
+            SmartEntityChipsRow(
+                entities = item.detectedEntities,
+                onActivate = onActivateEntity
             )
 
             if (item.tags.isNotEmpty()) {
@@ -521,6 +579,30 @@ fun ClipDetailSheet(
                                 onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Keep offline") }
+                        }
+                    }
+                }
+                if (item.isOtp && onBurnOtp != null && onDismissOtp != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = onBurnOtp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = CircleShape
+                        ) {
+                            Icon(UniSyncIcons.Burn, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(8.dp))
+                            Text("Burn code", color = c.status.danger.fg)
+                        }
+                        OutlinedButton(
+                            onClick = onDismissOtp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = CircleShape
+                        ) {
+                            Text("Not an OTP", color = c.text.secondary)
                         }
                     }
                 }

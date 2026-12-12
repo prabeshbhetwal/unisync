@@ -75,8 +75,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.LocalAttachment
 import org.unisync.android.clipboard.saveAttachment
+import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.E2eeStatusChip
 import org.unisync.android.ui.components.UniSyncIconButton
@@ -140,6 +142,7 @@ fun UniSyncApp(
 ) {
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
+        var openCodesRequested by remember { mutableStateOf(false) }
 
         LaunchedEffect(requestedTab) {
             when (requestedTab) {
@@ -149,6 +152,11 @@ fun UniSyncApp(
                 }
                 UniSyncForegroundService.TAB_CIRCLE -> {
                     tabOrdinal = AppTab.CIRCLE.ordinal
+                    onConsumeRequestedTab()
+                }
+                UniSyncForegroundService.TAB_CODES -> {
+                    tabOrdinal = AppTab.CLIPBOARD.ordinal
+                    openCodesRequested = true
                     onConsumeRequestedTab()
                 }
             }
@@ -174,7 +182,9 @@ fun UniSyncApp(
                 prefs = prefs,
                 widthSizeClass = widthSizeClass,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
-                onTabChange = { tabOrdinal = it.ordinal }
+                onTabChange = { tabOrdinal = it.ordinal },
+                openCodesRequested = openCodesRequested,
+                onConsumeOpenCodes = { openCodesRequested = false }
             )
         }
     }
@@ -185,7 +195,9 @@ private fun MainScaffold(
     prefs: UniSyncPrefsState,
     widthSizeClass: WindowWidthSizeClass,
     tab: AppTab,
-    onTabChange: (AppTab) -> Unit
+    onTabChange: (AppTab) -> Unit,
+    openCodesRequested: Boolean = false,
+    onConsumeOpenCodes: () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -313,7 +325,15 @@ private fun MainScaffold(
     var query by rememberSaveable { mutableStateOf("") }
     var filterOrdinal by rememberSaveable { mutableIntStateOf(ClipFilter.ALL.ordinal) }
     val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
+    var otpConfig by remember { mutableStateOf(OtpConfig()) }
     var syncing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openCodesRequested) {
+        if (openCodesRequested) {
+            filterOrdinal = ClipFilter.CODES.ordinal
+            onConsumeOpenCodes()
+        }
+    }
 
     // Predictive Back: clear active search/filter first, then return to Clipboard from other tabs.
     BackHandler(enabled = tab != AppTab.CLIPBOARD || query.isNotEmpty() || filter != ClipFilter.ALL) {
@@ -371,8 +391,15 @@ private fun MainScaffold(
 
     LaunchedEffect(stateVersion, query) {
         if (query.isNotEmpty()) delay(120) // search debounce
-        items = withContext(Dispatchers.IO) {
-            runCatching { UniSyncBridge.searchItems(query, false, 200) }.getOrDefault(emptyList())
+        val (loadedItems, loadedOtpConfig) = withContext(Dispatchers.IO) {
+            val list = runCatching { UniSyncBridge.searchItems(query, false, 200) }.getOrDefault(emptyList())
+            val cfg = runCatching { UniSyncBridge.getOtpConfig() }.getOrNull()
+            list to cfg
+        }
+        items = loadedItems
+        if (loadedOtpConfig != null) {
+            otpConfig = loadedOtpConfig
+            OtpCaptureCoordinator.syncConfigPrefs(context, loadedOtpConfig)
         }
     }
 
@@ -430,10 +457,12 @@ private fun MainScaffold(
         }
     }
 
-    // Relative times tick every 30 s; every second while the undo countdown is visible.
-    LaunchedEffect(pending.isNotEmpty()) {
+    val hasActiveOtps = items.any { it.isOtp && !it.isExpired(nowMs) }
+
+    // Relative times tick every 30 s; every second while an undo countdown or live OTP timer is visible.
+    LaunchedEffect(pending.isNotEmpty(), hasActiveOtps) {
         while (true) {
-            delay(if (pending.isNotEmpty()) 1_000L else 30_000L)
+            delay(if (pending.isNotEmpty() || hasActiveOtps) 1_000L else 30_000L)
             nowMs = System.currentTimeMillis()
         }
     }
@@ -463,7 +492,9 @@ private fun MainScaffold(
         )
     }
 
-    val visibleItems = items.filter { it.id !in pending && filter.matches(it) }
+    val nonExpiredItems = items.filter { it.id !in pending && !it.isExpired(nowMs) }
+    val activeOtpCount = nonExpiredItems.count { it.isOtp }
+    val visibleItems = nonExpiredItems.filter { filter.matches(it) }
     val secondsLeft = pending.values.maxOrNull()?.let { ((it - nowMs) / 1000L).toInt() } ?: 0
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
 
@@ -597,6 +628,8 @@ private fun MainScaffold(
                             nowMs = nowMs,
                             actions = actions,
                             onUndoRemovals = PendingDeletes::undoAll,
+                            otpConfig = otpConfig,
+                            activeOtpCount = activeOtpCount,
                             listState = clipboardListState
                         )
                         AppTab.SEND -> SendFilesScreen(
@@ -620,6 +653,12 @@ private fun MainScaffold(
                             prefs = prefs,
                             status = status,
                             actions = actions,
+                            otpConfig = otpConfig,
+                            onOtpConfigUpdated = { otpConfig = it },
+                            onOpenCodes = {
+                                filterOrdinal = ClipFilter.CODES.ordinal
+                                onTabChange(AppTab.CLIPBOARD)
+                            },
                             listState = settingsListState
                         )
                     }

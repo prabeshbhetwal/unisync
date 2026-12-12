@@ -12,9 +12,13 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
 
     <uses-feature
         android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.telephony"
         android:required="false" />
 
     <application
@@ -122,5 +126,31 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- Layer 1 OTP Bridge: Official Android NotificationListenerService for SMS/Email/App OTPs -->
+        <service
+            android:name=".otp.UniSyncNotificationListenerService"
+            android:exported="true"
+            android:label="UniSync OTP Bridge"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Layer 2 Optional Opt-In SMS OTP Fallback Receiver (active only when user opts in & grants RECEIVE_SMS) -->
+        <receiver
+            android:name=".otp.OtpSmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Ephemeral Incoming OTP Notification Actions (Copy Code / Burn) -->
+        <receiver
+            android:name=".otp.OtpNotificationActionReceiver"
+            android:exported="false" />
     </application>
 </manifest>
