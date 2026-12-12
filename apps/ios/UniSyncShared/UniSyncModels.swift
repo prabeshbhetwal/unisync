@@ -4,6 +4,392 @@ import SwiftUI
 import UniformTypeIdentifiers
 #endif
 
+public enum OtpChannel: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case sms
+    case email
+    case notification
+    case clipboard
+    case imap
+    case shortcut
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .sms: "SMS"
+        case .email: "Email"
+        case .notification: "Notification"
+        case .clipboard: "Clipboard"
+        case .imap: "IMAP"
+        case .shortcut: "Shortcut"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .sms: "message.fill"
+        case .email: "envelope.fill"
+        case .notification: "bell.badge.fill"
+        case .clipboard: "doc.on.clipboard"
+        case .imap: "tray.full.fill"
+        case .shortcut: "bolt.horizontal.fill"
+        }
+    }
+}
+
+public struct OtpInfo: Codable, Hashable, Sendable {
+    public var code: String
+    public var normalizedCode: String
+    public var serviceName: String?
+    public var domainHint: String?
+    public var channel: OtpChannel
+    public var senderLabel: String?
+    public var confidence: Int
+    public var consumedAtMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case normalizedCode = "normalized_code"
+        case serviceName = "service_name"
+        case domainHint = "domain_hint"
+        case channel
+        case senderLabel = "sender_label"
+        case confidence
+        case consumedAtMs = "consumed_at_ms"
+    }
+
+    public init(
+        code: String,
+        normalizedCode: String? = nil,
+        serviceName: String? = nil,
+        domainHint: String? = nil,
+        channel: OtpChannel = .shortcut,
+        senderLabel: String? = nil,
+        confidence: Int = 90,
+        consumedAtMs: UInt64? = nil
+    ) {
+        self.code = code
+        self.normalizedCode = normalizedCode ?? code.filter { $0.isLetter || $0.isNumber }
+        self.serviceName = serviceName
+        self.domainHint = domainHint
+        self.channel = channel
+        self.senderLabel = senderLabel
+        self.confidence = confidence
+        self.consumedAtMs = consumedAtMs
+    }
+
+    public var displayServiceName: String {
+        if let serviceName, !serviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return serviceName
+        }
+        if let senderLabel, !senderLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return senderLabel
+        }
+        if let domainHint, !domainHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return domainHint
+        }
+        return "Verification Code"
+    }
+
+    public var formattedDisplayCode: String {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count == 6 && trimmed.allSatisfy(\.isNumber) {
+            let split = trimmed.index(trimmed.startIndex, offsetBy: 3)
+            return "\(trimmed[..<split]) \(trimmed[split...])"
+        }
+        if trimmed.count == 8 && trimmed.allSatisfy(\.isNumber) {
+            let split = trimmed.index(trimmed.startIndex, offsetBy: 4)
+            return "\(trimmed[..<split]) \(trimmed[split...])"
+        }
+        return trimmed
+    }
+
+    public var maskedDisplayCode: String {
+        let count = max(4, min(8, normalizedCode.count))
+        if count == 6 {
+            return "••• •••"
+        }
+        if count == 8 {
+            return "•••• ••••"
+        }
+        return String(repeating: "•", count: count)
+    }
+}
+
+public enum SmartLens: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case codes = "codes"
+    case notes = "notes"
+    case webContacts = "web_contacts"
+    case devDesign = "dev_design"
+    case media = "media"
+    case files = "files"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .codes: "Codes"
+        case .notes: "Notes & Docs"
+        case .webContacts: "Web & Contacts"
+        case .devDesign: "Dev & Design"
+        case .media: "Media"
+        case .files: "Files"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .codes: "key.fill"
+        case .notes: "doc.richtext"
+        case .webContacts: "globe"
+        case .devDesign: "chevron.left.forwardslash.chevron.right"
+        case .media: "photo"
+        case .files: "doc"
+        }
+    }
+}
+
+public enum DetectedEntityKind: String, Codable, Hashable, Sendable {
+    case otp
+    case email
+    case phone
+    case trackingNumber = "tracking_number"
+    case jwt
+    case uuid
+    case json
+    case color
+    case url
+}
+
+public struct DetectedEntity: Codable, Hashable, Identifiable, Sendable {
+    public var kind: DetectedEntityKind
+    public var value: String
+    public var label: String
+    public var actionUrl: String?
+    public var metadata: String?
+
+    public var id: String { "\(kind.rawValue):\(value)" }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case value
+        case label
+        case actionUrl = "action_url"
+        case metadata
+    }
+
+    public init(
+        kind: DetectedEntityKind,
+        value: String,
+        label: String,
+        actionUrl: String? = nil,
+        metadata: String? = nil
+    ) {
+        self.kind = kind
+        self.value = value
+        self.label = label
+        self.actionUrl = actionUrl
+        self.metadata = metadata
+    }
+}
+
+public struct CustomOtpRule: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var pattern: String
+    public var serviceHint: String?
+    public var enabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case pattern
+        case serviceHint = "service_hint"
+        case enabled
+    }
+
+    public init(id: String = UUID().uuidString, name: String, pattern: String, serviceHint: String? = nil, enabled: Bool = true) {
+        self.id = id
+        self.name = name
+        self.pattern = pattern
+        self.serviceHint = serviceHint
+        self.enabled = enabled
+    }
+}
+
+public struct OtpConfig: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var autoCopyIncoming: Bool
+    public var autoClearClipboardOnExpiry: Bool
+    public var burnAfterPaste: Bool
+    public var maskByDefault: Bool
+    public var defaultTtlSecs: UInt64
+    public var dedupWindowSecs: UInt64
+    public var suppressedSenders: [String]
+    public var suppressedApps: [String]
+    public var allowlistSenders: [String]
+    public var customRules: [CustomOtpRule]
+
+    public static let `default` = OtpConfig(
+        enabled: true,
+        autoCopyIncoming: true,
+        autoClearClipboardOnExpiry: true,
+        burnAfterPaste: false,
+        maskByDefault: false,
+        defaultTtlSecs: 300,
+        dedupWindowSecs: 90,
+        suppressedSenders: [],
+        suppressedApps: [],
+        allowlistSenders: [],
+        customRules: []
+    )
+
+    public static let ttlPresetSeconds: [UInt64] = [60, 180, 300, 600, 900]
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case autoCopyIncoming = "auto_copy_incoming"
+        case autoClearClipboardOnExpiry = "auto_clear_clipboard_on_expiry"
+        case burnAfterPaste = "burn_after_paste"
+        case maskByDefault = "mask_by_default"
+        case defaultTtlSecs = "default_ttl_secs"
+        case dedupWindowSecs = "dedup_window_secs"
+        case suppressedSenders = "suppressed_senders"
+        case suppressedApps = "suppressed_apps"
+        case allowlistSenders = "allowlist_senders"
+        case customRules = "custom_rules"
+    }
+
+    public init(
+        enabled: Bool = true,
+        autoCopyIncoming: Bool = true,
+        autoClearClipboardOnExpiry: Bool = true,
+        burnAfterPaste: Bool = false,
+        maskByDefault: Bool = false,
+        defaultTtlSecs: UInt64 = 300,
+        dedupWindowSecs: UInt64 = 90,
+        suppressedSenders: [String] = [],
+        suppressedApps: [String] = [],
+        allowlistSenders: [String] = [],
+        customRules: [CustomOtpRule] = []
+    ) {
+        self.enabled = enabled
+        self.autoCopyIncoming = autoCopyIncoming
+        self.autoClearClipboardOnExpiry = autoClearClipboardOnExpiry
+        self.burnAfterPaste = burnAfterPaste
+        self.maskByDefault = maskByDefault
+        self.defaultTtlSecs = min(3600, max(60, defaultTtlSecs))
+        self.dedupWindowSecs = min(600, max(10, dedupWindowSecs))
+        self.suppressedSenders = suppressedSenders
+        self.suppressedApps = suppressedApps
+        self.allowlistSenders = allowlistSenders
+        self.customRules = customRules
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.autoCopyIncoming = try c.decodeIfPresent(Bool.self, forKey: .autoCopyIncoming) ?? true
+        self.autoClearClipboardOnExpiry = try c.decodeIfPresent(Bool.self, forKey: .autoClearClipboardOnExpiry) ?? true
+        self.burnAfterPaste = try c.decodeIfPresent(Bool.self, forKey: .burnAfterPaste) ?? false
+        self.maskByDefault = try c.decodeIfPresent(Bool.self, forKey: .maskByDefault) ?? false
+        self.defaultTtlSecs = min(3600, max(60, try c.decodeIfPresent(UInt64.self, forKey: .defaultTtlSecs) ?? 300))
+        self.dedupWindowSecs = min(600, max(10, try c.decodeIfPresent(UInt64.self, forKey: .dedupWindowSecs) ?? 90))
+        self.suppressedSenders = try c.decodeIfPresent([String].self, forKey: .suppressedSenders) ?? []
+        self.suppressedApps = try c.decodeIfPresent([String].self, forKey: .suppressedApps) ?? []
+        self.allowlistSenders = try c.decodeIfPresent([String].self, forKey: .allowlistSenders) ?? []
+        self.customRules = try c.decodeIfPresent([CustomOtpRule].self, forKey: .customRules) ?? []
+    }
+}
+
+public struct OtpCaptureInput: Codable, Equatable, Sendable {
+    public var rawText: String
+    public var title: String?
+    public var sender: String?
+    public var appId: String?
+    public var appName: String?
+    public var channel: OtpChannel
+    public var receivedAtMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case rawText = "raw_text"
+        case title
+        case sender
+        case appId = "app_id"
+        case appName = "app_name"
+        case channel
+        case receivedAtMs = "received_at_ms"
+    }
+
+    public init(
+        rawText: String,
+        title: String? = nil,
+        sender: String? = nil,
+        appId: String? = nil,
+        appName: String? = nil,
+        channel: OtpChannel = .shortcut,
+        receivedAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.rawText = rawText
+        self.title = title
+        self.sender = sender
+        self.appId = appId
+        self.appName = appName
+        self.channel = channel
+        self.receivedAtMs = receivedAtMs
+    }
+}
+
+public struct SmartLensCounts: Codable, Equatable, Sendable {
+    public var codes: Int
+    public var notes: Int
+    public var webContacts: Int
+    public var devDesign: Int
+    public var media: Int
+    public var files: Int
+
+    public static let empty = SmartLensCounts(codes: 0, notes: 0, webContacts: 0, devDesign: 0, media: 0, files: 0)
+
+    enum CodingKeys: String, CodingKey {
+        case codes
+        case notes
+        case webContacts = "web_contacts"
+        case devDesign = "dev_design"
+        case media
+        case files
+    }
+
+    public init(codes: Int = 0, notes: Int = 0, webContacts: Int = 0, devDesign: Int = 0, media: Int = 0, files: Int = 0) {
+        self.codes = codes
+        self.notes = notes
+        self.webContacts = webContacts
+        self.devDesign = devDesign
+        self.media = media
+        self.files = files
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.codes = try c.decodeIfPresent(Int.self, forKey: .codes) ?? 0
+        self.notes = try c.decodeIfPresent(Int.self, forKey: .notes) ?? 0
+        self.webContacts = try c.decodeIfPresent(Int.self, forKey: .webContacts) ?? 0
+        self.devDesign = try c.decodeIfPresent(Int.self, forKey: .devDesign) ?? 0
+        self.media = try c.decodeIfPresent(Int.self, forKey: .media) ?? 0
+        self.files = try c.decodeIfPresent(Int.self, forKey: .files) ?? 0
+    }
+
+    public func count(for lens: SmartLens) -> Int {
+        switch lens {
+        case .codes: codes
+        case .notes: notes
+        case .webContacts: webContacts
+        case .devDesign: devDesign
+        case .media: media
+        case .files: files
+        }
+    }
+}
+
 public enum PasteContentType: String, CaseIterable, Codable, Identifiable, Sendable {
     case plainText, code, url, color, image, file, richHtml
     public var id: String { rawValue }
@@ -62,6 +448,18 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var imageHeight: Int? = nil
     public var clipboardHTML: String? = nil
     public var clipboardRTF: Data? = nil
+    public var otpInfo: OtpInfo? = nil
+    public var expiresAtMs: UInt64? = nil
+    public var smartLens: SmartLens? = nil
+    public var detectedEntities: [DetectedEntity] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, text, pinned, tags, originDeviceId, updatedDeviceId
+        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline
+        case byteSize, data, fileName, mimeType, codeLanguage, ocrText
+        case imageWidth, imageHeight, clipboardHTML, clipboardRTF
+        case otpInfo, expiresAtMs, smartLens, detectedEntities
+    }
 
     public init(
         id: UUID = UUID(),
@@ -86,7 +484,11 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         imageWidth: Int? = nil,
         imageHeight: Int? = nil,
         clipboardHTML: String? = nil,
-        clipboardRTF: Data? = nil
+        clipboardRTF: Data? = nil,
+        otpInfo: OtpInfo? = nil,
+        expiresAtMs: UInt64? = nil,
+        smartLens: SmartLens? = nil,
+        detectedEntities: [DetectedEntity] = []
     ) {
         self.id = id
         self.type = type
@@ -111,6 +513,148 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.imageHeight = imageHeight
         self.clipboardHTML = clipboardHTML
         self.clipboardRTF = clipboardRTF
+        self.otpInfo = otpInfo
+        self.expiresAtMs = expiresAtMs
+        self.smartLens = smartLens
+        self.detectedEntities = detectedEntities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.type = try c.decodeIfPresent(PasteContentType.self, forKey: .type) ?? .plainText
+        self.text = try c.decode(String.self, forKey: .text)
+        self.pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        self.originDeviceId = try c.decodeIfPresent(String.self, forKey: .originDeviceId)
+        self.updatedDeviceId = try c.decodeIfPresent(String.self, forKey: .updatedDeviceId)
+        self.sourceDevice = try c.decodeIfPresent(String.self, forKey: .sourceDevice) ?? "This device"
+        self.sourceApp = try c.decodeIfPresent(String.self, forKey: .sourceApp)
+        let created = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.createdAt = created
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? created
+        self.cached = try c.decodeIfPresent(Bool.self, forKey: .cached) ?? true
+        self.keptOffline = try c.decodeIfPresent(Bool.self, forKey: .keptOffline) ?? false
+        self.byteSize = try c.decodeIfPresent(Int.self, forKey: .byteSize)
+        self.data = try c.decodeIfPresent(Data.self, forKey: .data)
+        self.fileName = try c.decodeIfPresent(String.self, forKey: .fileName)
+        self.mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
+        self.codeLanguage = try c.decodeIfPresent(String.self, forKey: .codeLanguage)
+        self.ocrText = try c.decodeIfPresent(String.self, forKey: .ocrText)
+        self.imageWidth = try c.decodeIfPresent(Int.self, forKey: .imageWidth)
+        self.imageHeight = try c.decodeIfPresent(Int.self, forKey: .imageHeight)
+        self.clipboardHTML = try c.decodeIfPresent(String.self, forKey: .clipboardHTML)
+        self.clipboardRTF = try c.decodeIfPresent(Data.self, forKey: .clipboardRTF)
+        self.otpInfo = try c.decodeIfPresent(OtpInfo.self, forKey: .otpInfo)
+        self.expiresAtMs = try c.decodeIfPresent(UInt64.self, forKey: .expiresAtMs)
+        self.smartLens = try c.decodeIfPresent(SmartLens.self, forKey: .smartLens)
+        self.detectedEntities = try c.decodeIfPresent([DetectedEntity].self, forKey: .detectedEntities) ?? []
+    }
+
+    public var isOtp: Bool { otpInfo != nil }
+
+    public var expiresAt: Date? {
+        expiresAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+    }
+
+    public func remainingOtpSeconds(at now: Date = Date()) -> Int? {
+        guard let expiresAt else { return nil }
+        return Int(ceil(expiresAt.timeIntervalSince(now)))
+    }
+
+    public func isOtpExpired(at now: Date = Date()) -> Bool {
+        guard let remaining = remainingOtpSeconds(at: now) else { return false }
+        return remaining <= 0
+    }
+
+    public func formattedOtpCountdown(at now: Date = Date()) -> String? {
+        guard let remaining = remainingOtpSeconds(at: now) else { return nil }
+        if remaining <= 0 { return "Expired" }
+        let minutes = remaining / 60
+        let seconds = remaining % 60
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+
+    public var resolvedSmartLens: SmartLens {
+        if let smartLens { return smartLens }
+        if otpInfo != nil { return .codes }
+        switch type {
+        case .image: return .media
+        case .file: return .files
+        case .code, .color: return .devDesign
+        case .url: return .webContacts
+        case .richHtml: return .notes
+        case .plainText:
+            let entities = resolvedDetectedEntities
+            if entities.contains(where: { $0.kind == .jwt || $0.kind == .json || $0.kind == .uuid || $0.kind == .color }) {
+                return .devDesign
+            }
+            if entities.contains(where: { $0.kind == .email || $0.kind == .phone || $0.kind == .url }) {
+                return .webContacts
+            }
+            return .notes
+        }
+    }
+
+    public var resolvedDetectedEntities: [DetectedEntity] {
+        if !detectedEntities.isEmpty { return detectedEntities }
+        return Self.detectFallbackEntities(for: text, type: type)
+    }
+
+    private static func detectFallbackEntities(for raw: String, type: PasteContentType) -> [DetectedEntity] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, type != .image, type != .file else { return [] }
+        var entities: [DetectedEntity] = []
+
+        if let parsed = ParsedColor(trimmed) {
+            entities.append(DetectedEntity(kind: .color, value: parsed.hex, label: parsed.hex, metadata: parsed.oklch))
+        }
+
+        // JWT detection (header.payload.signature)
+        let jwtParts = trimmed.split(separator: ".")
+        if jwtParts.count == 3 && trimmed.hasPrefix("eyJ") && !trimmed.contains(where: \.isWhitespace) {
+            let summary = decodeJwtSummary(String(jwtParts[1]))
+            entities.append(DetectedEntity(kind: .jwt, value: trimmed, label: "JWT", metadata: summary))
+        }
+
+        // Email detection
+        if let emailRange = trimmed.range(of: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, options: .regularExpression) {
+            let email = String(trimmed[emailRange])
+            entities.append(DetectedEntity(kind: .email, value: email, label: email, actionUrl: "mailto:\(email)"))
+        }
+
+        // Phone detection (requires at least 7 digits and phone-like punctuation or leading +)
+        if let phoneRange = trimmed.range(of: #"(?<!\d)(\+?\d{1,3}[\s.\-]?)?(\(?\d{3}\)?[\s.\-])\d{3}[\s.\-]\d{4}(?!\d)"#, options: .regularExpression) {
+            let phone = String(trimmed[phoneRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let digits = phone.filter { $0.isNumber || $0 == "+" }
+            if digits.count >= 7 {
+                entities.append(DetectedEntity(kind: .phone, value: phone, label: phone, actionUrl: "tel:\(digits)"))
+            }
+        }
+
+        return entities
+    }
+
+    private static func decodeJwtSummary(_ payloadSegment: String) -> String? {
+        var padded = payloadSegment
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = padded.count % 4
+        if remainder > 0 {
+            padded += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let data = Data(base64Encoded: padded),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        var parts: [String] = []
+        if let sub = json["sub"] as? String { parts.append("sub: \(sub)") }
+        if let iss = json["iss"] as? String { parts.append("iss: \(iss)") }
+        if let exp = json["exp"] as? Double {
+            let date = Date(timeIntervalSince1970: exp)
+            parts.append(date > Date() ? "valid" : "expired")
+        }
+        return parts.isEmpty ? "JWT payload" : parts.joined(separator: " · ")
     }
 
     /// Promotes a re-copied clip into canonical history order (`pinned DESC, updatedAt DESC`) without duplicates.
@@ -256,18 +800,39 @@ public struct StatusToast: Identifiable, Equatable, Sendable {
 }
 
 public enum FeedFilter: String, CaseIterable, Identifiable, Sendable {
-    case all = "All", pinned = "Pinned", text = "Text", links = "Links", code = "Code", images = "Images", files = "Files", colors = "Colors"
+    case all = "All"
+    case pinned = "Pinned"
+    case codes = "Codes"
+    case notes = "Notes & Docs"
+    case webContacts = "Web & Contacts"
+    case devDesign = "Dev & Design"
+    case media = "Media"
+    case files = "Files"
+
     public var id: String { rawValue }
+
+    public var smartLens: SmartLens? {
+        switch self {
+        case .all, .pinned: nil
+        case .codes: .codes
+        case .notes: .notes
+        case .webContacts: .webContacts
+        case .devDesign: .devDesign
+        case .media: .media
+        case .files: .files
+        }
+    }
+
     public func matches(_ item: PasteItem) -> Bool {
         switch self {
         case .all: true
         case .pinned: item.pinned
-        case .text: item.type == .plainText || item.type == .richHtml
-        case .links: item.type == .url
-        case .code: item.type == .code
-        case .images: item.type == .image
-        case .files: item.type == .file
-        case .colors: item.type == .color
+        case .codes: item.resolvedSmartLens == .codes
+        case .notes: item.resolvedSmartLens == .notes
+        case .webContacts: item.resolvedSmartLens == .webContacts
+        case .devDesign: item.resolvedSmartLens == .devDesign
+        case .media: item.resolvedSmartLens == .media
+        case .files: item.resolvedSmartLens == .files
         }
     }
 }
@@ -360,6 +925,30 @@ public struct ParsedColor: Equatable, Sendable {
             return String(format: "hsla(%d, %d%%, %d%%, %.2f)", h, s, l, alpha)
         }
         return "hsl(\(h), \(s)%, \(l)%)"
+    }
+
+    public var oklch: String {
+        func srgbToLinear(_ channel: Int) -> Double {
+            let c = Double(channel) / 255.0
+            return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        let r = srgbToLinear(red)
+        let g = srgbToLinear(green)
+        let b = srgbToLinear(blue)
+        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        let okL = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        let okA = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        let okB = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        let chroma = sqrt(okA * okA + okB * okB)
+        var hue = atan2(okB, okA) * 180.0 / .pi
+        if hue < 0 { hue += 360.0 }
+        let lPct = max(0.0, min(100.0, okL * 100.0))
+        if alpha < 0.999 {
+            return String(format: "oklch(%.1f%% %.3f %.1f / %.2f)", lPct, chroma, hue, alpha)
+        }
+        return String(format: "oklch(%.1f%% %.3f %.1f)", lPct, chroma, hue)
     }
 
     public var relativeLuminance: Double {

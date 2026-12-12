@@ -483,6 +483,145 @@ final class UniSyncSharedTests: XCTestCase {
         let afterPinned = PasteItem.promoteInList(afterUnpinned, promoted: bumpedPinned)
         XCTAssertEqual(afterPinned.map(\.id), [pinnedOld.id, pinnedNew.id, id, today.id])
     }
+
+    func testSmartViewsFilterClassifiesItemsAndPreservesBackwardsCompatibleDecoding() throws {
+        let now = Date()
+        let futureMs = UInt64((now.timeIntervalSince1970 + 180) * 1000)
+        let otpItem = PasteItem(
+            type: .plainText,
+            text: "482910",
+            otpInfo: OtpInfo(code: "482910", serviceName: "GitHub", channel: .sms),
+            expiresAtMs: futureMs,
+            smartLens: .codes
+        )
+        let richNote = PasteItem(type: .richHtml, text: "Meeting notes", pinned: true, clipboardHTML: "<p>Meeting notes</p>")
+        let linkItem = PasteItem(type: .url, text: "https://github.com/prabeshbhetwal/unisync")
+        let emailNote = PasteItem(type: .plainText, text: "Reach out at security@unisync.org")
+        let colorItem = PasteItem(type: .color, text: "#14B8A6")
+        let codeItem = PasteItem(type: .code, text: "let x = 42", codeLanguage: "swift")
+        let imageItem = PasteItem(type: .image, text: "Screenshot.png")
+        let fileItem = PasteItem(type: .file, text: "report.pdf", fileName: "report.pdf")
+
+        XCTAssertTrue(FeedFilter.codes.matches(otpItem))
+        XCTAssertFalse(FeedFilter.notes.matches(otpItem))
+        XCTAssertTrue(FeedFilter.notes.matches(richNote))
+        XCTAssertTrue(FeedFilter.pinned.matches(richNote))
+        XCTAssertTrue(FeedFilter.webContacts.matches(linkItem))
+        XCTAssertTrue(FeedFilter.webContacts.matches(emailNote))
+        XCTAssertTrue(FeedFilter.devDesign.matches(colorItem))
+        XCTAssertTrue(FeedFilter.devDesign.matches(codeItem))
+        XCTAssertTrue(FeedFilter.media.matches(imageItem))
+        XCTAssertTrue(FeedFilter.files.matches(fileItem))
+
+        // Backwards-compatible decoding of legacy PasteItem JSON missing OTP/SmartLens fields.
+        let legacyJSON = """
+        {"id":"\(UUID().uuidString)","type":"plainText","text":"Legacy clip","pinned":false,"tags":[],"sourceDevice":"Mac","createdAt":0,"updatedAt":0,"cached":true,"keptOffline":false}
+        """
+        let decodedLegacy = try JSONDecoder().decode(PasteItem.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.text, "Legacy clip")
+        XCTAssertNil(decodedLegacy.otpInfo)
+        XCTAssertNil(decodedLegacy.expiresAtMs)
+        XCTAssertEqual(decodedLegacy.resolvedSmartLens, .notes)
+
+        // Verify ParsedColor OKLCH output for Dev & Design copy actions.
+        let parsed = try XCTUnwrap(ParsedColor("#14B8A6"))
+        XCTAssertEqual(parsed.hex, "#14B8A6")
+        XCTAssertTrue(parsed.oklch.hasPrefix("oklch("))
+    }
+
+    func testOtpDecodingMaskingCountdownAndExpiry() throws {
+        let now = Date()
+        let activeMs = UInt64((now.timeIntervalSince1970 + 150) * 1000)
+        let expiredMs = UInt64((now.timeIntervalSince1970 - 5) * 1000)
+
+        let nativeJSON = """
+        {
+          "id": "\(UUID().uuidString)",
+          "origin_device_name": "iPhone 16 Pro",
+          "created_ms": 1700000000000,
+          "primary_type": "Text",
+          "preview_text": "482910",
+          "is_code_snippet": false,
+          "is_pinned": false,
+          "tags": [],
+          "total_size_bytes": 6,
+          "blob_cached": true,
+          "expires_at_ms": \(activeMs),
+          "otp_info": {
+            "code": "482910",
+            "normalized_code": "482910",
+            "service_name": "GitHub",
+            "domain_hint": "github.com",
+            "channel": "sms",
+            "sender_label": "GitHub",
+            "confidence": 96
+          },
+          "smart_lens": "codes",
+          "detected_entities": [
+            {"kind": "otp", "value": "482910", "label": "GitHub"}
+          ]
+        }
+        """
+        let record = try JSONDecoder().decode(NativeRecord.self, from: Data(nativeJSON.utf8))
+        let item = record.item
+        XCTAssertTrue(item.isOtp)
+        XCTAssertEqual(item.otpInfo?.displayServiceName, "GitHub")
+        XCTAssertEqual(item.otpInfo?.channel, .sms)
+        XCTAssertEqual(item.otpInfo?.formattedDisplayCode, "482 910")
+        XCTAssertEqual(item.otpInfo?.maskedDisplayCode, "••• •••")
+        XCTAssertEqual(item.resolvedSmartLens, .codes)
+        XCTAssertFalse(item.isOtpExpired(at: now))
+        XCTAssertEqual(item.formattedOtpCountdown(at: now), "2:30")
+
+        var expired = item
+        expired.expiresAtMs = expiredMs
+        XCTAssertTrue(expired.isOtpExpired(at: now))
+        XCTAssertEqual(expired.formattedOtpCountdown(at: now), "Expired")
+    }
+
+    func testCaptureOtpPipelineQueuesValidOtpAndRejectsNonOtpWithoutWritingToDisk() throws {
+        let queueRoot = tempRoot.appending(path: "otp-queue-root", directoryHint: .isDirectory)
+
+        // 1. Non-OTP message must return .noCodeFound and never touch disk.
+        let nonOtp = OtpCapturePipeline.capture(
+            messageText: "Hey, are we still meeting for lunch at 1230?",
+            sender: "Alex",
+            channel: .sms,
+            overrideQueueRoot: queueRoot
+        )
+        XCTAssertEqual(nonOtp, .noCodeFound)
+        XCTAssertEqual(nonOtp.dialogMessage, "No verification code found")
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: queueRoot), 0)
+
+        // 2. Valid OTP message queues sanitized code-only request when engine is unavailable.
+        let captured = OtpCapturePipeline.capture(
+            messageText: "Your GitHub verification code is 739204. Do not share this message.",
+            sender: "GitHub",
+            channel: .sms,
+            overrideQueueRoot: queueRoot
+        )
+        XCTAssertEqual(captured, .queuedForSync(serviceName: "GitHub"))
+        XCTAssertTrue(captured.dialogMessage.contains("GitHub"))
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: queueRoot), 1)
+
+        // 3. Draining returns the sanitized request (never full raw body) and deletes it from disk.
+        let drained = SharedOtpQueue.drainAll(overrideRoot: queueRoot)
+        XCTAssertEqual(drained.count, 1)
+        XCTAssertEqual(drained[0].input.sender, "GitHub")
+        XCTAssertEqual(drained[0].input.channel, .sms)
+        XCTAssertTrue(drained[0].input.rawText.contains("739204"))
+        XCTAssertFalse(drained[0].input.rawText.contains("Do not share this message"))
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: queueRoot), 0)
+
+        // 4. Expired entries are automatically pruned.
+        let oldDate = Date().addingTimeInterval(-600)
+        _ = try SharedOtpQueue.enqueue(
+            OtpCaptureInput(rawText: "Verification code: 112233", channel: .email),
+            overrideRoot: queueRoot,
+            now: oldDate
+        )
+        XCTAssertTrue(SharedOtpQueue.drainAll(overrideRoot: queueRoot, now: Date()).isEmpty)
+    }
 }
 
 private final class InMemoryKeychainBackend: KeychainStorageBackend, @unchecked Sendable {
