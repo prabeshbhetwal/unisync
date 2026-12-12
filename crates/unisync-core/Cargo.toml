@@ -45,6 +45,10 @@ if-addrs.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 rustls-webpki = { version = "0.103", features = ["std"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0"
+regex = "1.11"
 socket2 = "0.6"
 rcgen.workspace = true
 reqwest.workspace = true

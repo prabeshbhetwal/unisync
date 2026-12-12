@@ -69,6 +69,8 @@ fn field(mutation: &PasteMutation) -> i64 {
         PasteMutation::EditText { .. } => 3,
         PasteMutation::SetOcrText { .. } => 4,
         PasteMutation::SetUrlTitle { .. } => 5,
+        PasteMutation::ConsumeOtp { .. } => 6,
+        PasteMutation::DismissOtp { .. } => 7,
     }
 }
 
@@ -154,6 +156,18 @@ fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
             if rec.primary_type == PasteType::Url {
                 rec.url_title = Some(url_title.clone());
             }
+        }
+        PasteMutation::ConsumeOtp { consumed_at_ms, .. } => {
+            if let Some(otp) = rec.otp_info.as_mut() {
+                otp.consumed_at_ms = Some(
+                    otp.consumed_at_ms
+                        .map_or(*consumed_at_ms, |prev| prev.max(*consumed_at_ms)),
+                );
+            }
+        }
+        PasteMutation::DismissOtp { .. } => {
+            rec.otp_info = None;
+            rec.expires_at_ms = None;
         }
     }
     rec.updated_hlc = rec.updated_hlc.max(mutation.hlc());
@@ -552,7 +566,7 @@ impl Storage {
             || bytes.len() > MAX_REPLICA_BYTES
             || encode(&incoming.base)?.len() > MAX_BASE_BYTES
             || incoming.base.updated_hlc < incoming.base.created_hlc
-            || incoming.mutations.len() > 6
+            || incoming.mutations.len() > 8
             || incoming
                 .mutations
                 .windows(2)

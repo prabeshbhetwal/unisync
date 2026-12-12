@@ -1127,6 +1127,7 @@ mod tests {
             total_size_bytes: bytes,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
 
         let text = make_rec(3000, PasteType::Text, 5);

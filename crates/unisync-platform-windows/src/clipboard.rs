@@ -2298,6 +2298,7 @@ mod tests {
             total_size_bytes: 512,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
         let fetch_res =
             prepare_clipboard_write_async(&state, &missing_blob_rec, false, true, false).await;
@@ -2334,6 +2335,7 @@ mod tests {
             total_size_bytes: 23,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
         let decode_res =
             prepare_clipboard_write_async(&state, &corrupt_rec, false, true, false).await;
@@ -2380,6 +2382,7 @@ mod tests {
             total_size_bytes: tiff_bytes.len() as u64,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
         let prepared =
             prepare_clipboard_write_async(&state, &valid_tiff_rec, false, true, false)
@@ -2463,6 +2466,7 @@ mod tests {
             total_size_bytes: 24,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
 
         // Passive remote write keeps lazy delayed CF_HDROP without eagerly pulling bytes
@@ -2800,6 +2804,7 @@ mod tests {
             total_size_bytes: text_payload.len() as u64,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
         receiver_svc
             .write_record_and_wait(text_rec, true)
@@ -3454,6 +3459,7 @@ mod tests {
             total_size_bytes: 4096,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
 
         // Install delayed CF_HDROP for an unreachable remote file, then stop immediately.

@@ -7,7 +7,8 @@
 - **100% Free & Open Source (`GPL-3.0-or-later`)** — Zero paywalls, zero subscriptions, zero ads, zero telemetry, $0 hosting cost.
 - **Always-On E2EE & Encrypted Local Storage** — RFC 9382 SPAKE2 pairing (6-digit PIN / QR) with `k_handshake_aead`-encrypted identity exchange into a **Signed Device Circle**, mandatory QUIC TLS 1.3 mTLS transport, and SQLCipher 4 encrypted local history (protected by Win32 DPAPI on Windows, Apple Keychain on macOS, and injectable `SecretVault` / `0600` private vault files for headless and mobile shells).
 - **4-Tier $0 Connectivity** — Tier 1 mDNS LAN P2P → Tier 2 Tailscale / WireGuard / ZeroTier mesh NICs → Tier 3 built-in `iroh 1.6` QUIC NAT/firewall traversal → Tier 4 optional self-hosted zero-knowledge offline mailbox relay (Docker / free Cloudflare Worker with SQLite Durable Objects).
-- **Native OS Fidelity** — 7 multi-representation clipboard types (Text, URL with opt-in title previews, HTML, RTF, Image, File/Folder, Color), lazy on-demand 1 MiB BLAKE3-verified remote file streaming, Standard App Window with drag-and-drop in/out, direct auto-paste, native OS OCR (Apple Vision, WinRT OCR, Linux Tesseract), 60-second delete undo, and CRDT cross-device deletes/pins/tags/edits.
+- **Native OS Fidelity & Intent-Driven Smart Views** — Lossless 7-representation clipboard fidelity under the hood (`Text`, `Url`, `Html`, `Rtf`, `Image`, `File`/`Folder`, `Color`), surfaced through UniSync's **Smart Lenses** (`Live Stream`, `Codes (OTP)`, `Notes & Docs`, `Web & Contacts`, `Dev & Design`, `Media`, `Files`) and **Actionable Smart Cards (Data Detectors)** (one-click OTP paste, `mailto:`/`tel:` actions, parcel tracking, local JWT header/payload inspection, JSON summaries, HEX/OKLCH/WCAG color contrast), plus lazy on-demand 1 MiB BLAKE3-verified remote file streaming, drag-and-drop in/out, direct auto-paste, native OS OCR (Apple Vision, WinRT OCR, Linux Tesseract), 60-second delete undo, and CRDT cross-device deletes/pins/tags/edits.
+- **Ephemeral Cross-Device OTP Sync** — Context-aware local extraction of one-time verification codes (WebOTP, multi-language SMS/notification/clipboard codes, Shortcuts, and opt-in local-only IMAP email polling via `BODY.PEEK`) with strict privacy isolation (only the code and safe service metadata sync — never full message bodies), cross-source deduplication, automatic TTL expiry, optional burn-after-paste, and CRDT consume/dismiss convergence across your Circle.
 - **Unlimited-Size Direct File & Folder Sharing** — SendAnywhere / LocalSend-style streaming transfer directly between any connected Circle devices over LAN, Tailscale, or Tier 3 `iroh` P2P in constant < 1 MiB RAM with live MB/s speed, ETA, auto-accept Quick Save, and streaming BLAKE3-256 verification.
 - **Sparkle 2.0 Self-Update Across All Platforms** — Native `Sparkle.framework` (`SPUStandardUpdaterController`) on packaged macOS builds + unified pure Ed25519 Sparkle Appcast (`appcast.xml`) verification & update checks across Windows, Linux, Android, iOS, CLI, and Browser Extension.
 
@@ -50,6 +51,11 @@ cargo run -p unisync-cli -- pair pin <host:port-or-iroh-node-id> <6-DIGIT-PIN>
 # Send any-size file or folder directly to a connected Circle device
 cargo run -p unisync-cli -- send "PraBookPro" ./4k-video.mkv --note "Raw export"
 cargo run -p unisync-cli -- transfers
+
+# Ephemeral OTP commands & browser Native Messaging host
+cargo run -p unisync-cli -- otp list
+cargo run -p unisync-cli -- otp capture "Your GitHub verification code is 482910"
+cargo run -p unisync-cli -- native-host
 
 # Sparkle 2.0 self-update & Ed25519 signing tools
 cargo run -p unisync-cli -- update check
@@ -124,5 +130,4 @@ docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 - [DESIGN.md](DESIGN.md) — Cross-platform visual design language and token specification (`design/tokens.json`).
 - [apps/android/MIGRATION.md](apps/android/MIGRATION.md) — Encrypted profile migration guide from legacy debug-signed Android builds.
 - [apps/ios/README.md](apps/ios/README.md) — iOS Xcode build, App Group Share Extension, and Simulator QA guide.
-- [research/INDEX.md](research/INDEX.md) — Clean-room research dossier that informed UniSync's design.
 - [LICENSE](LICENSE) — GNU General Public License v3.0 or later.
