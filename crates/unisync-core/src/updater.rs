@@ -744,6 +744,7 @@ where
         })?;
 
     tokio::fs::create_dir_all(dest_dir).await?;
+    cleanup_stale_part_files(dest_dir).await;
 
     let safe_version: String = check
         .latest_version
@@ -770,8 +771,24 @@ where
         .map(|s| s.to_string())
         .unwrap_or(fallback_name);
 
-    let part_path = dest_dir.join(format!(".unisync-update-{}.part", Uuid::now_v7()));
     let final_path = dest_dir.join(&file_name);
+
+    // If the verified installer for this release is already staged on disk, verify its Ed25519
+    // signature and SHA-256 and reuse it directly instead of re-downloading or trying to overwrite
+    // a file that Windows Defender or a previous installer window may still hold open.
+    if let Some(reused) = try_reuse_verified_update(
+        &final_path,
+        check,
+        public_key_b64,
+        ed_sig,
+    )
+    .await
+    {
+        on_progress(reused.size_bytes, reused.size_bytes);
+        return Ok(reused);
+    }
+
+    let part_path = dest_dir.join(format!(".unisync-update-{}.part", Uuid::now_v7()));
 
     let client = build_update_client(
         format!("UniSync/{} Sparkle/2.0", check.current_version),
@@ -869,18 +886,170 @@ where
         }
     }
 
-    if final_path.exists() {
-        let _ = tokio::fs::remove_file(&final_path).await;
-    }
-    tokio::fs::rename(&part_path, &final_path).await?;
+    let saved_path = match commit_verified_update_file(&part_path, &final_path).await {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(UpdateError::Io(e));
+        }
+    };
 
     Ok(UpdateDownloadResult {
         version: check.latest_version.clone(),
-        saved_path: final_path,
+        saved_path,
         size_bytes: downloaded,
         verified_ed25519: true,
         sha256_hex,
     })
+}
+
+async fn cleanup_stale_part_files(dest_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".unisync-update-") && name.ends_with(".part") {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+async fn try_reuse_verified_update(
+    final_path: &Path,
+    check: &UpdateCheckResult,
+    public_key_b64: &str,
+    ed_sig: &str,
+) -> Option<UpdateDownloadResult> {
+    let meta = tokio::fs::metadata(final_path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size_bytes = meta.len();
+    if size_bytes == 0 || size_bytes > MAX_UPDATE_BYTES {
+        return None;
+    }
+    if let Some(expected_len) = check.download_size_bytes {
+        if expected_len > 0 && size_bytes != expected_len {
+            return None;
+        }
+    }
+
+    let verify_key = public_key_b64.to_string();
+    let verify_sig = ed_sig.to_string();
+    let verify_path = final_path.to_path_buf();
+    let sha256_hex = tokio::task::spawn_blocking(move || {
+        verify_sparkle_ed25519_file(&verify_key, &verify_sig, &verify_path)
+    })
+    .await
+    .ok()?
+    .ok()?;
+
+    if let Some(expected_sha) = check.sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+        if !sha256_hex.eq_ignore_ascii_case(expected_sha.trim()) {
+            return None;
+        }
+    }
+
+    Some(UpdateDownloadResult {
+        version: check.latest_version.clone(),
+        saved_path: final_path.to_path_buf(),
+        size_bytes,
+        verified_ed25519: true,
+        sha256_hex,
+    })
+}
+
+fn is_retryable_replace_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn unique_fallback_update_path(final_path: &Path) -> PathBuf {
+    let short_id = Uuid::now_v7().simple().to_string();
+    let suffix = &short_id[..8];
+    let stem = final_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unisync-update");
+    let file_name = match final_path.extension().and_then(|s| s.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{stem}-{suffix}.{ext}"),
+        _ => format!("{stem}-{suffix}"),
+    };
+    final_path.with_file_name(file_name)
+}
+
+async fn commit_verified_update_file(
+    part_path: &Path,
+    final_path: &Path,
+) -> Result<PathBuf, std::io::Error> {
+    const REPLACE_BACKOFF_MS: [u64; 5] = [0, 100, 250, 500, 1_000];
+    let mut last_err: Option<std::io::Error> = None;
+
+    for delay_ms in REPLACE_BACKOFF_MS {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        if final_path.exists() {
+            if let Err(err) = tokio::fs::remove_file(final_path).await {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    if is_retryable_replace_error(&err) {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        match tokio::fs::rename(part_path, final_path).await {
+            Ok(()) => return Ok(final_path.to_path_buf()),
+            Err(err) if is_retryable_replace_error(&err) => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // On Windows, if the canonical target filename is still held open (e.g. a previous installer
+    // instance or antivirus scanner), commit the verified bytes to a sibling filename preserving
+    // the exact installer extension (`.exe` / `.msi`) instead of failing with Access Denied.
+    let alt_path = unique_fallback_update_path(final_path);
+    for delay_ms in [0u64, 150, 400] {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        match tokio::fs::rename(part_path, &alt_path).await {
+            Ok(()) => return Ok(alt_path),
+            Err(err) if is_retryable_replace_error(&err) => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // Final fallback when a real-time AV scanner holds a read-only handle on `part_path` without
+    // FILE_SHARE_DELETE: copying only needs read access on `part_path`.
+    if tokio::fs::copy(part_path, &alt_path).await.is_ok() {
+        let _ = tokio::fs::remove_file(part_path).await;
+        return Ok(alt_path);
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "failed to commit verified update file",
+        )
+    }))
 }
 
 /// Launches or stages a cryptographically verified update package for the host OS.
@@ -898,21 +1067,22 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
 
     #[cfg(windows)]
     {
+        let clean_path = strip_windows_verbatim_prefix(path);
+        let work_dir = clean_path.parent().map(Path::as_os_str);
         if ext == "msi" {
-            std::process::Command::new("msiexec")
-                .arg("/i")
-                .arg(path)
-                .spawn()
-                .map_err(|e| UpdateError::Install(e.to_string()))?;
+            let params = format!("/i \"{}\"", clean_path.display());
+            windows_shell_execute(
+                std::ffi::OsStr::new("msiexec.exe"),
+                Some(std::ffi::OsStr::new(&params)),
+                work_dir,
+            )?;
             return Ok(format!(
                 "Launched verified MSI installer for v{}",
                 downloaded.version
             ));
         }
         if ext == "exe" {
-            std::process::Command::new(path)
-                .spawn()
-                .map_err(|e| UpdateError::Install(e.to_string()))?;
+            windows_shell_execute(clean_path.as_os_str(), None, work_dir)?;
             return Ok(format!(
                 "Launched verified installer for v{}",
                 downloaded.version
@@ -920,13 +1090,13 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
         }
         std::process::Command::new("explorer")
             .arg("/select,")
-            .arg(path)
+            .arg(&clean_path)
             .spawn()
             .map_err(|e| UpdateError::Install(e.to_string()))?;
         Ok(format!(
             "Verified v{} update saved to {}",
             downloaded.version,
-            path.display()
+            clean_path.display()
         ))
     }
 
@@ -978,6 +1148,73 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
             path.display()
         ))
     }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        if !stripped.to_ascii_lowercase().starts_with(r"unc\") && stripped.len() < 260 {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn windows_shell_execute(
+    file: &std::ffi::OsStr,
+    params: Option<&std::ffi::OsStr>,
+    work_dir: Option<&std::ffi::OsStr>,
+) -> Result<(), UpdateError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = to_wide_nul(std::ffi::OsStr::new("open"));
+    let file_w = to_wide_nul(file);
+    let params_w = params.map(to_wide_nul);
+    let dir_w = work_dir.map(to_wide_nul);
+
+    let com_hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null_mut(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let hinst = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file_w.as_ptr(),
+            params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if com_hr >= 0 {
+        unsafe { CoUninitialize() };
+    }
+
+    let code = hinst as isize;
+    if code <= 32 {
+        let reason = match code {
+            2 => "installer file was not found".to_string(),
+            3 => "installer folder was not found".to_string(),
+            5 => "Windows denied permission to launch the installer (check antivirus or Controlled Folder Access)".to_string(),
+            31 => "no Windows installer handler is registered for this file".to_string(),
+            other => format!("Windows could not launch the installer (ShellExecute error {other})"),
+        };
+        return Err(UpdateError::Install(reason));
+    }
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -1196,7 +1433,9 @@ pub fn release_notes_to_plain_text(raw: &str) -> String {
     // Convert structural HTML tags into line breaks and bullet markers before stripping tags.
     for (needle, repl) in [
         ("</h1>", "\n\n"),
+        ("<h2>", "\n\n"),
         ("</h2>", "\n"),
+        ("<h3>", "\n\n"),
         ("</h3>", "\n"),
         ("</p>", "\n"),
         ("<br>", "\n"),
@@ -1362,6 +1601,7 @@ fn xml_unescape(input: &str) -> String {
     input
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
@@ -1693,5 +1933,100 @@ mod tests {
             json.get("saved_path").and_then(|v| v.as_str()),
             Some("/cache/updates/UniSync-0.5.2-android.apk")
         );
+    }
+
+    #[tokio::test]
+    async fn download_reuses_verified_cached_installer_and_cleans_stale_parts() {
+        let kp = generate_sparkle_keypair();
+        let artifact = vec![0x5Au8; 16 * 1024];
+        let sig = sign_update_bytes(&kp.private_seed_b64, &artifact).unwrap();
+        let sha = hex::encode(Sha256::digest(&artifact));
+
+        let dir = tempdir().unwrap();
+        let cached_path = dir.path().join("UniSync_0.5.3_x64-setup.exe");
+        let stale_part = dir.path().join(".unisync-update-stale-test.part");
+        std::fs::write(&cached_path, &artifact).unwrap();
+        std::fs::write(&stale_part, b"aborted partial").unwrap();
+
+        // Point download_url at an unreachable loopback port to prove no network fetch occurs.
+        let check = UpdateCheckResult {
+            current_version: "0.5.2".into(),
+            latest_version: "0.5.3".into(),
+            update_available: true,
+            feed_url: "http://127.0.0.1:1/appcast.xml".into(),
+            backend: "Automatic updates (Windows)".into(),
+            signature_verification_ready: true,
+            release_notes: None,
+            pub_date: None,
+            download_url: Some("http://127.0.0.1:1/UniSync_0.5.3_x64-setup.exe".into()),
+            download_size_bytes: Some(artifact.len() as u64),
+            ed_signature: Some(sig),
+            sha256: Some(sha.clone()),
+        };
+
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let p_clone = progress.clone();
+        let res = download_and_verify_update(&check, &kp.public_key_b64, dir.path(), move |done, _| {
+            p_clone.store(done, std::sync::atomic::Ordering::Relaxed);
+        })
+        .await
+        .expect("should reuse already-verified cached installer");
+
+        assert_eq!(res.saved_path, cached_path);
+        assert!(res.verified_ed25519);
+        assert_eq!(res.sha256_hex, sha);
+        assert_eq!(
+            progress.load(std::sync::atomic::Ordering::Relaxed),
+            artifact.len() as u64
+        );
+        assert!(
+            !stale_part.exists(),
+            "stale .unisync-update-*.part files must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn unique_fallback_update_path_preserves_installer_extension() {
+        let exe = PathBuf::from("updates/UniSync_0.5.2_x64-setup.exe");
+        let alt = unique_fallback_update_path(&exe);
+        assert_eq!(alt.parent(), exe.parent());
+        assert_eq!(alt.extension().and_then(|s| s.to_str()), Some("exe"));
+        assert!(alt
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .starts_with("UniSync_0.5.2_x64-setup-"));
+        assert_ne!(alt, exe);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn commit_verified_update_falls_back_when_target_is_locked_on_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir().unwrap();
+        let final_path = dir.path().join("UniSync_0.5.2_x64-setup.exe");
+        let part_path = dir.path().join(".unisync-update-locked-test.part");
+        std::fs::write(&final_path, b"old running installer").unwrap();
+        std::fs::write(&part_path, b"fresh verified installer bytes").unwrap();
+
+        // Hold `final_path` open with FILE_SHARE_READ only (no FILE_SHARE_DELETE), matching how
+        // Windows holds a running .exe or Defender scan handle.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&final_path)
+            .unwrap();
+
+        let committed = commit_verified_update_file(&part_path, &final_path)
+            .await
+            .expect("commit must fall back instead of failing with Access Denied");
+        assert_ne!(committed, final_path);
+        assert_eq!(committed.extension().and_then(|s| s.to_str()), Some("exe"));
+        assert_eq!(
+            std::fs::read(&committed).unwrap(),
+            b"fresh verified installer bytes"
+        );
+        assert!(!part_path.exists(), "committed .part file must not leak");
     }
 }

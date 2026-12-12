@@ -156,6 +156,157 @@ export function formatCountdown(seconds: number): string {
   return `${Math.floor(clamped / 60)}:${String(clamped % 60).padStart(2, "0")}`;
 }
 
+export type ReleaseNotesBlock =
+  | { kind: "heading"; text: string }
+  | { kind: "list"; items: string[] }
+  | { kind: "paragraph"; text: string };
+
+const CHANGELOG_SECTION_HEADINGS = new Set([
+  "added",
+  "improved",
+  "fixed",
+  "changed",
+  "deprecated",
+  "removed",
+  "security",
+  "notes",
+]);
+
+function stripHtmlBlock(input: string, tag: string): string {
+  return input.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi"), "");
+}
+
+function normalizeReleaseNotesText(raw: string): string {
+  let text = raw.trim();
+  if (!text) return "";
+  if (/<\/?[a-z!][\s\S]*?>/i.test(text)) {
+    text = stripHtmlBlock(text, "style");
+    text = stripHtmlBlock(text, "head");
+    text = stripHtmlBlock(text, "script");
+    text = text
+      .replace(/<\/h1>/gi, "\n\n")
+      .replace(/<h[23]\b[^>]*>/gi, "\n\n")
+      .replace(/<\/h[23]>/gi, "\n")
+      .replace(/<\/p>/gi, "\n")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<li\b[^>]*>/gi, "• ")
+      .replace(/<\/li>/gi, "\n")
+      .replace(/<\/[uo]l>/gi, "\n")
+      .replace(/<[^>]+>/g, "");
+    text = text
+      .replace(/&quot;/g, "\"")
+      .replace(/&apos;|&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&amp;/g, "&");
+  }
+  return text;
+}
+
+export function parseReleaseNotes(raw: string): ReleaseNotesBlock[] {
+  const normalized = normalizeReleaseNotesText(raw);
+  if (!normalized) return [];
+
+  const blocks: ReleaseNotesBlock[] = [];
+  let currentList: string[] | null = null;
+
+  const flushList = () => {
+    if (currentList && currentList.length > 0) {
+      blocks.push({ kind: "list", items: currentList });
+    }
+    currentList = null;
+  };
+
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+
+    const mdHeading = line.match(/^#{1,4}\s+(.+)$/);
+    if (mdHeading) {
+      flushList();
+      blocks.push({ kind: "heading", text: mdHeading[1].trim() });
+      continue;
+    }
+
+    const bullet = line.match(/^(?:•|-|\*)\s+(.+)$/);
+    if (bullet) {
+      if (!currentList) currentList = [];
+      currentList.push(bullet[1].trim());
+      continue;
+    }
+
+    if (CHANGELOG_SECTION_HEADINGS.has(line.toLowerCase())) {
+      flushList();
+      blocks.push({ kind: "heading", text: line });
+      continue;
+    }
+
+    flushList();
+    blocks.push({ kind: "paragraph", text: line });
+  }
+  flushList();
+
+  if (
+    blocks.length > 1 &&
+    (blocks[0].kind === "paragraph" || blocks[0].kind === "heading") &&
+    /^what['’]s new in unisync\b/i.test(blocks[0].text)
+  ) {
+    blocks.shift();
+  }
+
+  return blocks;
+}
+
+function renderInlineReleaseText(text: string): ReactNode[] {
+  const parts: ReactNode[] = [];
+  const tokenPattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  let lastIndex = 0;
+  let key = 0;
+  for (const match of text.matchAll(tokenPattern)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) parts.push(text.slice(lastIndex, idx));
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) {
+      parts.push(<code key={key++}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      parts.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+    } else {
+      parts.push(token);
+    }
+    lastIndex = idx + token.length;
+  }
+  if (lastIndex < text.length) parts.push(text.slice(lastIndex));
+  return parts;
+}
+
+function ReleaseNotes({ notes }: { notes: string }) {
+  const blocks = useMemo(() => parseReleaseNotes(notes), [notes]);
+  if (blocks.length === 0) return null;
+  return (
+    <div className="ws-release-notes" role="region" aria-label="Release notes">
+      {blocks.map((block, index) => {
+        if (block.kind === "heading") {
+          return <h4 key={index}>{block.text}</h4>;
+        }
+        if (block.kind === "list") {
+          return (
+            <ul key={index}>
+              {block.items.map((item, itemIdx) => (
+                <li key={itemIdx}>{renderInlineReleaseText(item)}</li>
+              ))}
+            </ul>
+          );
+        }
+        return <p key={index}>{renderInlineReleaseText(block.text)}</p>;
+      })}
+    </div>
+  );
+}
+
 export function deviceInitials(name: string): string {
   const cleaned = name.trim();
   if (!cleaned) return "?";
@@ -1406,7 +1557,6 @@ export function SendFilesPage({
   const [localNativeDrag, setLocalNativeDrag] = useState(false);
   const [webDragActive, setWebDragActive] = useState(false);
   const webDragDepth = useRef(0);
-  const receiveMenu = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
     setSelectedPeers(prev => {
@@ -1418,17 +1568,6 @@ export function SendFilesPage({
       return valid.length === prev.length ? prev : valid;
     });
   }, [recipients]);
-
-  useEffect(() => {
-    const dismissReceiveMenu = (event: PointerEvent) => {
-      const menu = receiveMenu.current;
-      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) {
-        menu.open = false;
-      }
-    };
-    document.addEventListener("pointerdown", dismissReceiveMenu);
-    return () => document.removeEventListener("pointerdown", dismissReceiveMenu);
-  }, []);
 
   useEffect(() => {
     if (droppedPaths.length > 0) {
@@ -1652,29 +1791,45 @@ export function SendFilesPage({
           <h1>File Transfers</h1>
           <p>Send and receive files and folders directly with paired devices.</p>
         </div>
-        <details ref={receiveMenu} className="ws-receive-menu" onKeyDown={event => {
-          if (event.key !== "Escape" || !event.currentTarget.open) return;
-          event.preventDefault();
-          event.currentTarget.open = false;
-          event.currentTarget.querySelector("summary")?.focus();
-        }}>
-          <summary className="button secondary"><Settings2 size={16} />Receive settings</summary>
-          <div className="ws-receive-bar" role="region" aria-label="Receive preferences">
-            <label className="ws-receive-toggle" title="Auto-accept files from trusted Circle devices">
-              <input className="switch" type="checkbox" role="switch" checked={status.auto_accept_files}
-                onChange={event => void run(() => api.setTransferPrefs(event.target.checked, status.download_dir))} />
-              <span>Quick Save from Circle</span>
-            </label>
-            <div className="ws-receive-folder">
-              <span className="ws-receive-path" title={status.download_dir}>
-                <FolderOpen size={13} aria-hidden="true" />
-                <span>{downloadSummary.displayName}</span>
-              </span>
-              <button type="button" className="button secondary" onClick={() => void pickDownloadFolder()}>Change…</button>
-              <button type="button" className="button ghost" onClick={() => void run(() => api.openPath(status.download_dir))}>Open</button>
-            </div>
+        <div className="ws-receive-bar" role="region" aria-label="Receive preferences">
+          <label
+            className="ws-receive-toggle"
+            title="Automatically accept and save incoming files from paired devices"
+          >
+            <input
+              className="switch"
+              type="checkbox"
+              role="switch"
+              aria-label="Quick Save from Circle"
+              checked={status.auto_accept_files}
+              onChange={event =>
+                void run(() => api.setTransferPrefs(event.target.checked, status.download_dir))
+              }
+            />
+            <span>Quick Save</span>
+          </label>
+          <span className="ws-receive-divider" aria-hidden="true" />
+          <div className="ws-receive-folder">
+            <button
+              type="button"
+              className="ws-receive-path"
+              title={`Open folder: ${status.download_dir}`}
+              aria-label={`Open receive folder ${downloadSummary.displayName}`}
+              onClick={() => void run(() => api.openPath(status.download_dir))}
+            >
+              <FolderOpen size={13} aria-hidden="true" />
+              <span>{downloadSummary.displayName}</span>
+            </button>
+            <button
+              type="button"
+              className="button ghost ws-receive-change"
+              title="Choose receive folder"
+              onClick={() => void pickDownloadFolder()}
+            >
+              Change…
+            </button>
           </div>
-        </details>
+        </div>
       </div>
 
       <section className="ws-send-stage" aria-label="Compose file transfer">
@@ -2706,7 +2861,7 @@ export function Settings({
                   {!updateInfo.update_available && <span className="pill cached">Up to date</span>}
                 </div>
                 {updateInfo.release_notes && (
-                  <small className="ws-release-notes">{updateInfo.release_notes}</small>
+                  <ReleaseNotes notes={updateInfo.release_notes} />
                 )}
                 {updateInfo.update_available && (
                   <button

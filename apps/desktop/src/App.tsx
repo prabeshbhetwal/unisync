@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
-  ArrowDownToLine, ArrowLeftRight, Check, ClipboardList, Clock3, Cloud, Download, Lock,
+  AlertCircle, ArrowDownToLine, ArrowLeftRight, Check, ClipboardList, Clock3, Cloud, Download, Lock,
   PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Pin, Play, RefreshCw, Search,
   Settings as SettingsIcon, Shield, ShieldCheck, Tag, Trash2, Upload, UsersRound, X, Zap,
 } from "lucide-react";
@@ -17,7 +17,8 @@ import type {
 } from "./types";
 
 type View = "history" | "send" | "circle" | "settings";
-type Toast = { id: number; title: string; detail?: string; arrival?: Arrival };
+type ToastTone = "info" | "error";
+type Toast = { id: number; title: string; detail?: string; arrival?: Arrival; tone?: ToastTone };
 type Confirmation = Omit<React.ComponentProps<typeof Modal>, "cancel">;
 const categories = Object.entries(kinds) as [ClipKind, typeof kinds[ClipKind]][];
 const isMac = /Mac/i.test(navigator.platform);
@@ -227,10 +228,10 @@ export default function App() {
     setToasts(previous => previous.filter(toast => toast.id !== id));
   }, []);
 
-  const notify = useCallback((title: string, detail?: string, arrival?: Arrival) => {
+  const notify = useCallback((title: string, detail?: string, arrival?: Arrival, tone: ToastTone = "info") => {
     const id = ++toastId.current;
     setToasts(previous => {
-      const next = [...previous, { id, title, detail, arrival }];
+      const next = [...previous, { id, title, detail, arrival, tone }];
       if (next.length > 3) {
         const dropped = next.slice(0, next.length - 3);
         for (const item of dropped) {
@@ -326,7 +327,7 @@ export default function App() {
         );
       }
     } catch (error) {
-      if (interactiveNative) notify("Update check failed", String(error));
+      if (interactiveNative) notify("Update check failed", String(error), undefined, "error");
     } finally {
       setCheckingUpdate(false);
     }
@@ -339,7 +340,8 @@ export default function App() {
       const msg = await api.downloadAndInstallUpdate(null);
       notify("Update ready", msg);
     } catch (error) {
-      notify("Update install failed", String(error));
+      setUpdateProgress(null);
+      notify("Update install failed", String(error), undefined, "error");
     } finally {
       setInstallingUpdate(false);
     }
@@ -638,8 +640,17 @@ export default function App() {
       <button type="button" className="button ghost danger-text" onClick={() => void run(() => api.declineTransfer(offer.transfer_id, "Declined"))}>Decline</button>
     </div>)}
     {undo && <UndoToast key={undo.id} batch={undo} onUndo={history.undo} />}
-    {toasts.map(toast => <div className="toast" key={toast.id} role="status" aria-live="polite">
-      {toast.arrival ? <ArrowDownToLine size={16} aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
+    {toasts.map(toast => <div
+      className={"toast" + (toast.tone === "error" ? " toast-error" : "")}
+      key={toast.id}
+      role={toast.tone === "error" ? "alert" : "status"}
+      aria-live={toast.tone === "error" ? "assertive" : "polite"}
+    >
+      {toast.tone === "error"
+        ? <AlertCircle size={16} aria-hidden="true" />
+        : toast.arrival
+          ? <ArrowDownToLine size={16} aria-hidden="true" />
+          : <Check size={16} aria-hidden="true" />}
       <div className="grow overflow"><strong>{toast.title}</strong>{toast.detail && <small className="toast-detail" title={toast.detail}>{toast.detail}</small>}</div>
       {toast.arrival && <button type="button" className="button ghost accent-text" onClick={() => {
         const arrival = toast.arrival!;
