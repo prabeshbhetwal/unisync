@@ -2641,10 +2641,47 @@ async fn download_and_install_update(
         },
     );
 
-    tokio::task::spawn_blocking(move || apply_verified_update(&downloaded))
+    let ext = downloaded
+        .saved_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let version = downloaded.version.clone();
+    let should_exit_for_windows_installer = cfg!(windows) && matches!(ext.as_str(), "exe" | "msi");
+
+    let message = tokio::task::spawn_blocking(move || apply_verified_update(&downloaded))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if should_exit_for_windows_installer {
+        // Release the running executable, tray icon, and data-dir lock cleanly so the Windows
+        // NSIS/MSI installer can replace `unisync-desktop.exe` without hitting a file-in-use block.
+        let exit_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let handle = exit_app.clone();
+            if exit_app
+                .run_on_main_thread(move || {
+                    shutdown_app_services(&handle);
+                    handle.exit(0);
+                })
+                .is_err()
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    shutdown_app_services(&exit_app);
+                    exit_app.exit(0);
+                })
+                .await;
+            }
+        });
+        return Ok(format!(
+            "Installer launched for v{version} — UniSync is closing to complete the update."
+        ));
+    }
+
+    Ok(message)
 }
 
 #[tauri::command]
@@ -3965,8 +4002,14 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                let _ = window.hide();
+                let shutting_down = window
+                    .app_handle()
+                    .try_state::<Arc<AppState>>()
+                    .is_some_and(|s| s.shutting_down.load(Ordering::Acquire));
+                if !shutting_down {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
             WindowEvent::Focused(true) => {
                 let app = window.app_handle();

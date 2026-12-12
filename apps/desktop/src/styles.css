@@ -504,7 +504,7 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
 .setup-brand, .trust-card { display: flex; align-items: center; gap: var(--us-space-3); }
 .setup-brand span { font-size: var(--us-type-title-small-size); font-weight: 600; }
 .trust-card { padding: var(--us-space-3); border: var(--control-border); border-radius: var(--us-radius-md); background: var(--us-surface-raised); }
-.trust-card svg { flex: none; color: var(--us-e2ee-online-fg); }
+.trust-card > svg { flex: none; color: var(--us-e2ee-online-fg); }
 
 .toast-stack {
   position: fixed; z-index: 60; bottom: var(--us-space-4); left: 50%; transform: translateX(-50%);
@@ -523,6 +523,8 @@ progress { accent-color: var(--us-accent-solid); block-size: 3px; width: 100%; }
   overflow: hidden; overflow-wrap: anywhere;
 }
 .toast > svg { flex: none; color: var(--us-accent-fg); }
+.toast-error { border-color: color-mix(in srgb, var(--us-status-danger-solid) 45%, var(--us-surface-floating)); }
+.toast-error > svg { color: var(--us-status-danger-fg); }
 .undo-toast progress { position: absolute; inset: auto 0 0; }
 .confirm-dialog {
   position: fixed; inset: 0; margin: auto; width: min(420px, calc(100vw - 36px)); padding: var(--us-space-4);

@@ -24,6 +24,7 @@ import {
   middleTruncatePath,
   PairingRequest,
   parseLimitMibInput,
+  parseReleaseNotes,
   peerPresenceSummary,
   PIN_ROTATION_DEFAULT_SECS,
   QR_OFFER_DEFAULT_SECS,
@@ -606,6 +607,11 @@ describe("workspace SSR regressions", () => {
     expect(activeHtml).toContain('data-drag-active="true"');
     expect(activeHtml).toContain("Release to add to transfer queue");
     expect(activeHtml).toContain("Quick Save from Circle");
+    expect(activeHtml).toContain('class="ws-receive-bar"');
+    expect(activeHtml).toContain("Open receive folder");
+    expect(activeHtml).toContain("Change…");
+    expect(activeHtml).not.toContain("Receive settings");
+    expect(activeHtml).not.toContain("ws-receive-menu");
     expect(activeHtml).toContain("LW");
     expect(activeHtml).toContain("PP");
     expect(activeHtml).toContain("A0");
@@ -708,6 +714,74 @@ describe("workspace SSR regressions", () => {
     expect(html).not.toContain("Dev Keyless");
     expect(html).not.toContain("Media TTL (days)");
     expect(html).not.toContain("Use on this device");
+  });
+
+  test("Settings renders structured release notes cleanly for both plain-text and raw HTML payloads", () => {
+    const rawHtmlNotes = [
+      "<!doctype html><html><head><style>:root { color-scheme: light dark; }</style></head>",
+      "<body><h1>What&apos;s New in UniSync 0.5.2</h1>",
+      "<h3>Added</h3><ul><li>Detailed release notes &amp; dark mode.</li></ul>",
+      "<h3>Fixed</h3><ul><li>Windows &quot;Access is denied&quot; installer lock.</li></ul>",
+      "</body></html>",
+    ].join("\n");
+
+    const parsed = parseReleaseNotes(rawHtmlNotes);
+    expect(parsed).toEqual([
+      { kind: "heading", text: "Added" },
+      { kind: "list", items: ["Detailed release notes & dark mode."] },
+      { kind: "heading", text: "Fixed" },
+      { kind: "list", items: ['Windows "Access is denied" installer lock.'] },
+    ]);
+
+    const plainNotes = [
+      "What's New in UniSync 0.5.3",
+      "",
+      "Added",
+      "• Structured release notes in **Windows** `Settings`.",
+      "",
+      "Fixed",
+      "• Clean installer handoff on Windows.",
+    ].join("\n");
+
+    for (const notes of [rawHtmlNotes, plainNotes]) {
+      const html = renderToStaticMarkup(
+        React.createElement(Settings, {
+          status: makeStatus({ platform: "Windows" }),
+          appearance: defaultAppearance,
+          changeAppearance: () => {},
+          updateInfo: {
+            current_version: "0.5.2",
+            latest_version: "0.5.3",
+            update_available: true,
+            feed_url: "https://example.invalid/appcast.xml",
+            backend: "Automatic updates (Windows)",
+            native_sparkle_active: false,
+            signature_verification_ready: true,
+            release_notes: notes,
+            pub_date: null,
+            download_url: "https://example.invalid/UniSync_0.5.3_x64-setup.exe",
+            download_size_bytes: 10_377_590,
+            ed_signature: "sig",
+            sha256: null,
+          },
+          updateProgress: null,
+          checkingUpdate: false,
+          installingUpdate: false,
+          onCheckUpdates: async () => {},
+          onInstallUpdate: async () => {},
+          run: noopRun,
+          notify: noopNotify,
+          removeUnpinned: () => {},
+        }),
+      );
+      expect(html).toContain('class="ws-release-notes"');
+      expect(html).toContain("<h4>Added</h4>");
+      expect(html).toContain("<h4>Fixed</h4>");
+      expect(html).toContain("<ul><li>");
+      expect(html).not.toContain("<!doctype html");
+      expect(html).not.toContain("color-scheme");
+      expect(html).not.toContain("&lt;h3&gt;");
+    }
   });
 
   test("Settings shows shared rule badge vs local override of shared rule clearly", () => {

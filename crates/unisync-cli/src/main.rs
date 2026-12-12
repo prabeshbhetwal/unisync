@@ -709,7 +709,7 @@ async fn run_update_command(
             notes_file,
             changelog,
         } => {
-            let resolved_notes: Option<String> = if let Some(changelog_path) = changelog {
+            let html_notes: Option<String> = if let Some(changelog_path) = changelog {
                 let raw = std::fs::read_to_string(&changelog_path)?;
                 let section = unisync_core::extract_changelog_section(&raw, &version)
                     .ok_or_else(|| {
@@ -737,6 +737,10 @@ async fn run_update_command(
             } else {
                 notes
             };
+            let plain_notes: Option<String> = html_notes
+                .as_deref()
+                .map(unisync_core::release_notes_to_plain_text)
+                .filter(|s| !s.is_empty());
             let pub_date = unisync_core::format_rfc2822_utc_now();
 
             let priv_b64 = private_key
@@ -790,7 +794,11 @@ async fn run_update_command(
                     channel: None,
                     minimum_system_version: min_sys.map(String::from),
                     pub_date: Some(pub_date.clone()),
-                    release_notes: resolved_notes.clone(),
+                    release_notes: release_notes_for_target(
+                        os,
+                        html_notes.as_deref(),
+                        plain_notes.as_deref(),
+                    ),
                     enclosure: SparkleEnclosure {
                         url: format!("{clean_base}/{file_name}"),
                         length,
@@ -923,4 +931,45 @@ fn classify_release_asset(
         return Some(("ios", "aarch64", "application/octet-stream", None, priority));
     }
     None
+}
+
+/// Only macOS uses Sparkle 2's native WebView for `<description>`; all other platforms
+/// (Windows, Linux, Android, iOS, Browser) receive clean plain-text release notes so both
+/// current and older clients render readable changelogs instead of raw HTML/CSS.
+fn release_notes_for_target(
+    os: &str,
+    html_notes: Option<&str>,
+    plain_notes: Option<&str>,
+) -> Option<String> {
+    if os == "macos" {
+        html_notes.map(str::to_string)
+    } else {
+        plain_notes.or(html_notes).map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appcast_release_notes_use_html_only_for_macos() {
+        let html = unisync_core::render_sparkle_release_notes_html(
+            "0.5.3",
+            "### Fixed\n- Fixed Windows updater lock handling.\n",
+        );
+        let plain = unisync_core::release_notes_to_plain_text(&html);
+
+        let mac = release_notes_for_target("macos", Some(&html), Some(&plain)).unwrap();
+        assert!(mac.starts_with("<!doctype html>"));
+        assert!(mac.contains("<style>"));
+
+        for os in ["windows", "linux", "android", "ios", "browser"] {
+            let notes = release_notes_for_target(os, Some(&html), Some(&plain)).unwrap();
+            assert!(!notes.contains("<!doctype html>"), "{os} should not receive raw HTML");
+            assert!(!notes.contains("<style>"), "{os} should not receive raw CSS");
+            assert!(notes.contains("Fixed"));
+            assert!(notes.contains("• Fixed Windows updater lock handling."));
+        }
+    }
 }
