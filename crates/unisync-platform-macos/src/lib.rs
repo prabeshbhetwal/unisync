@@ -15,8 +15,9 @@
 pub mod clipboard_logic;
 
 pub use clipboard_logic::{
-    evaluate_remote_clipboard_policy, is_attachment_record, record_attachment_bytes,
-    RemotePastePolicyDecision,
+    evaluate_remote_clipboard_policy, is_attachment_record, normalize_otp_pasteboard_code,
+    otp_pasteboard_matches, record_attachment_bytes, RemotePastePolicyDecision,
+    AUTO_GENERATED_PASTEBOARD_TYPE, TRANSIENT_PASTEBOARD_TYPE, UNISYNC_ORIGIN_PASTEBOARD_TYPE,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
 
@@ -28,6 +29,8 @@ pub mod clipboard;
 mod ffi;
 #[cfg(target_os = "macos")]
 pub mod keychain;
+#[cfg(target_os = "macos")]
+pub mod messages_otp;
 #[cfg(target_os = "macos")]
 pub mod ocr;
 #[cfg(target_os = "macos")]
@@ -72,15 +75,22 @@ pub use autostart::{
 };
 #[cfg(target_os = "macos")]
 pub use clipboard::{
-    clean_staging_item, current_change_count, default_staging_root, fulfill_lazy_file_token,
-    probe_pasteboard, read_pasteboard_snapshot, register_lazy_remote_files,
-    write_image_with_origin, write_record_plain_text_to_pasteboard, write_record_to_pasteboard,
+    clean_staging_item, clear_pasteboard_if_matches, current_change_count, default_staging_root,
+    fulfill_lazy_file_token, probe_pasteboard, read_pasteboard_snapshot,
+    register_lazy_remote_files, write_image_with_origin, write_otp_to_pasteboard,
+    write_record_plain_text_to_pasteboard, write_record_to_pasteboard,
     write_record_to_pasteboard_with_staging, write_text_with_origin,
     write_text_with_origin_and_url, CapturedImage, LazyFileRegistration, MacosClipboardService,
     PasteboardBackupGuard, PasteboardProbeResult, PasteboardSnapshot,
 };
 #[cfg(target_os = "macos")]
 pub use keychain::KeychainSecretVault;
+#[cfg(target_os = "macos")]
+pub use messages_otp::{
+    apple_message_date_to_unix_ms, check_messages_access, check_messages_access_at,
+    default_messages_db_path, extract_text_from_attributed_body, MessagesAccessStatus,
+    MessagesOtpPoller, MessagesOtpWatcher,
+};
 #[cfg(target_os = "macos")]
 pub use ocr::{recognize_text_from_image_bytes, recognize_text_thoroughly, render_text_png};
 #[cfg(target_os = "macos")]
@@ -89,7 +99,7 @@ pub use updater::{
 };
 #[cfg(target_os = "macos")]
 pub use window::{
-    deactivate_and_restore_previous_app, get_cursor_screen_pos, is_accessibility_trusted,
-    make_window_non_activating, remember_frontmost_app, resolve_paste_keycode,
-    simulate_paste_cmd_v,
+    configure_non_activating_floating_panel, deactivate_and_restore_previous_app,
+    get_cursor_screen_pos, is_accessibility_trusted, make_window_non_activating,
+    remember_frontmost_app, resolve_paste_keycode, simulate_paste_cmd_v,
 };

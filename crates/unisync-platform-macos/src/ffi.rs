@@ -27,6 +27,22 @@ extern "C" {
         rtf_len: usize,
     ) -> i64;
 
+    pub fn unisync_macos_pb_write_otp(
+        origin_ptr: *const u8,
+        origin_len: usize,
+        code_ptr: *const u8,
+        code_len: usize,
+    ) -> i64;
+
+    pub fn unisync_macos_pb_clear_if_matches(code_ptr: *const u8, code_len: usize) -> i32;
+
+    pub fn unisync_macos_decode_attributed_body(
+        data_ptr: *const u8,
+        data_len: usize,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+
     pub fn unisync_macos_pb_write_image(
         origin_ptr: *const u8,
         origin_len: usize,
@@ -56,6 +72,7 @@ extern "C" {
     pub fn unisync_macos_pb_restore(handle: *mut c_void);
 
     pub fn unisync_macos_make_window_non_activating(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_configure_non_activating_floating_panel(window_ptr: *mut c_void) -> i32;
     pub fn unisync_macos_get_cursor_pos(out_x: *mut f64, out_y: *mut f64) -> i32;
     pub fn unisync_macos_is_accessibility_trusted(prompt: bool) -> bool;
     pub fn unisync_macos_remember_frontmost_app() -> i32;

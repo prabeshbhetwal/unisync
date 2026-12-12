@@ -177,6 +177,296 @@ struct ContentTypeBadge: View {
     }
 }
 
+struct SmartLensBadge: View {
+    let lens: SmartLens
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+
+    private var tintColor: Color {
+        switch lens {
+        case .codes: appearance.accent.fg(for: effectiveScheme)
+        case .notes: UniSyncTokens.color("contentType.text", effectiveScheme)
+        case .webContacts: UniSyncTokens.color("contentType.url", effectiveScheme)
+        case .devDesign: UniSyncTokens.color("contentType.code", effectiveScheme)
+        case .media: UniSyncTokens.color("contentType.image", effectiveScheme)
+        case .files: UniSyncTokens.color("contentType.file", effectiveScheme)
+        }
+    }
+
+    var body: some View {
+        Label(lens.title, systemImage: lens.symbol)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tintColor)
+    }
+}
+
+struct OtpSmartCard: View {
+    let item: PasteItem
+    let masked: Bool
+    let onToggleMask: () -> Void
+    let onCopy: () -> Void
+    let onBurn: () -> Void
+    let onDismissNotOtp: () -> Void
+    var onOpenDetails: (() -> Void)? = nil
+
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+
+    var body: some View {
+        if let otp = item.otpInfo {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let now = context.date
+                let remaining = item.remainingOtpSeconds(at: now)
+                let countdown = item.formattedOtpCountdown(at: now) ?? "5:00"
+                let isExpiringSoon = (remaining ?? 300) <= 60
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "key.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
+                                .accessibilityHidden(true)
+                            Text(otp.displayServiceName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                                .lineLimit(1)
+                        }
+                        UniSyncPill(text: otp.channel.title, symbol: otp.channel.symbol, variant: .accent)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 4) {
+                            Image(systemName: "timer")
+                                .font(.caption2.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text(countdown)
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(
+                            isExpiringSoon
+                                ? UniSyncTokens.color("status.warning.fg", effectiveScheme)
+                                : UniSyncTokens.color("status.info.fg", effectiveScheme)
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            isExpiringSoon
+                                ? UniSyncTokens.color("status.warning.bg", effectiveScheme)
+                                : UniSyncTokens.color("surface.overlay", effectiveScheme),
+                            in: Capsule()
+                        )
+                        .accessibilityIdentifier("otp.countdown")
+                    }
+
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(masked ? otp.maskedDisplayCode : otp.formattedDisplayCode)
+                            .font(.system(.title2, design: .monospaced).weight(.bold))
+                            .tracking(2)
+                            .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                            .accessibilityIdentifier("otp.codeText")
+                            .accessibilityLabel(masked ? "Hidden verification code" : "Verification code \(otp.code)")
+
+                        Spacer()
+
+                        Button(action: onToggleMask) {
+                            Image(systemName: masked ? "eye" : "eye.slash")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("otp.toggleMask")
+                        .accessibilityLabel(masked ? "Reveal verification code" : "Mask verification code")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        UniSyncTokens.color("code.bg", effectiveScheme),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+
+                    HStack(spacing: 8) {
+                        Button(action: onCopy) {
+                            Label("Copy", systemImage: "doc.on.doc.fill")
+                                .font(.footnote.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                        }
+                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
+                        .accessibilityIdentifier("otp.copy")
+
+                        Button(action: onBurn) {
+                            Label("Burn", systemImage: "flame.fill")
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 38)
+                                .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+                                .background(
+                                    UniSyncTokens.color("surface.overlay", effectiveScheme),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("otp.burn")
+
+                        Button(action: onDismissNotOtp) {
+                            Text("Not an OTP")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 38)
+                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                                .background(
+                                    UniSyncTokens.color("surface.overlay", effectiveScheme),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("otp.notAnOtp")
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(item.sourceDevice)
+                        if let sender = otp.senderLabel, !sender.isEmpty, sender != otp.displayServiceName {
+                            Text("·")
+                            Text(sender)
+                        }
+                        Spacer()
+                        if let onOpenDetails {
+                            Button("Details", action: onOpenDetails)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
+                                .buttonStyle(.plain)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    UniSyncTokens.color("surface.raised", effectiveScheme),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1.5)
+                )
+            }
+        }
+    }
+}
+
+struct DetectedEntityActionsBar: View {
+    let entities: [DetectedEntity]
+    let onCopy: (String, String) -> Void
+
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.openURL) private var openURL
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+
+    private var actionableEntities: [DetectedEntity] {
+        entities.filter { entity in
+            switch entity.kind {
+            case .email, .phone, .jwt, .color:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    var body: some View {
+        if !actionableEntities.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(actionableEntities.prefix(4)) { entity in
+                        entityChip(for: entity)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func entityChip(for entity: DetectedEntity) -> some View {
+        switch entity.kind {
+        case .email:
+            Button {
+                let target = entity.actionUrl ?? "mailto:\(entity.value)"
+                if let url = URL(string: target) {
+                    openURL(url)
+                }
+            } label: {
+                UniSyncPill(text: entity.label, symbol: "envelope.fill", variant: .accent)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Email \(entity.value)")
+
+        case .phone:
+            Button {
+                let digits = entity.value.filter { $0.isNumber || $0 == "+" }
+                let target = entity.actionUrl ?? "tel:\(digits)"
+                if let url = URL(string: target) {
+                    openURL(url)
+                }
+            } label: {
+                UniSyncPill(text: entity.label, symbol: "phone.fill", variant: .accent)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Call \(entity.value)")
+
+        case .jwt:
+            Button {
+                onCopy(entity.metadata ?? entity.value, "Copied JWT summary")
+            } label: {
+                UniSyncPill(
+                    text: entity.metadata ?? "JWT Token",
+                    symbol: "key.viewfinder",
+                    variant: .status("syncing")
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("JWT claims: \(entity.metadata ?? entity.label)")
+
+        case .color:
+            let parsed = ParsedColor(entity.value)
+            HStack(spacing: 4) {
+                Button {
+                    onCopy(parsed?.hex ?? entity.value, "Copied HEX")
+                } label: {
+                    UniSyncPill(text: parsed?.hex ?? entity.label, symbol: "eyedropper", variant: .neutral)
+                }
+                .buttonStyle(.plain)
+
+                if let oklch = entity.metadata ?? parsed?.oklch {
+                    Button {
+                        onCopy(oklch, "Copied OKLCH")
+                    } label: {
+                        UniSyncPill(text: "OKLCH", symbol: "paintpalette", variant: .accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+        default:
+            EmptyView()
+        }
+    }
+}
+
 struct UniSyncPill: View {
     enum Variant {
         case neutral

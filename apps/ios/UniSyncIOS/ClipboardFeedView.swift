@@ -41,78 +41,87 @@ struct ClipboardFeedView: View {
                         .listRowSeparator(.hidden)
                     }
                     ForEach(store.filtered) { item in
-                        Button {
-                            if selecting { store.toggleSelection(item.id) } else { detail = item }
-                        } label: {
-                            PasteCard(
+                        if item.isOtp && !selecting {
+                            OtpSmartCard(
                                 item: item,
-                                selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
-                                status: cardAttachmentStatus(for: item)
+                                masked: store.isOtpMasked(item),
+                                onToggleMask: { store.toggleRevealOtp(item) },
+                                onCopy: { store.copyOtp(item) },
+                                onBurn: { store.burnOtp(item) },
+                                onDismissNotOtp: { store.dismissOtp(item, suppressSender: true) },
+                                onOpenDetails: { detail = item }
                             )
-                        }
-                        .buttonStyle(.plain)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .swipeActions(edge: .leading) {
-                            pinButton(item)
-                                .tint(UniSyncTokens.color("status.warning.solid", effectiveScheme))
-                        }
-                        .swipeActions {
-                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
-                                .disabled(store.nativeMode && !store.nativeReady)
-                        }
-                        .contextMenu {
-                            Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
-                            if item.type == .richHtml || item.type == .url {
-                                Button("Copy Plain Text", systemImage: "text.alignleft") { store.copyPlainText(item) }
-                            }
-                            if (item.type == .file || item.type == .image) && !item.keptOffline {
-                                Button("Keep Offline", systemImage: "arrow.down.to.line.circle") {
-                                    store.keepItemOfflineInBackground(item)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .swipeActions {
+                                Button("Burn", systemImage: "flame.fill", role: .destructive) {
+                                    store.burnOtp(item)
                                 }
-                                .disabled(store.keepingOfflineIDs.contains(item.id))
                             }
-                            Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
-                            Button("Show Details", systemImage: "info.circle") { detail = item }
-                            pinButton(item)
-                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
-                                .disabled(store.nativeMode && !store.nativeReady)
+                            .contextMenu {
+                                Button("Copy Code", systemImage: "doc.on.doc") { store.copyOtp(item) }
+                                Button(store.isOtpMasked(item) ? "Reveal Code" : "Mask Code", systemImage: store.isOtpMasked(item) ? "eye" : "eye.slash") {
+                                    store.toggleRevealOtp(item)
+                                }
+                                Button("Burn Code", systemImage: "flame", role: .destructive) { store.burnOtp(item) }
+                                Button("Not an OTP", systemImage: "hand.raised.slash") { store.dismissOtp(item, suppressSender: true) }
+                                Button("Show Details", systemImage: "info.circle") { detail = item }
+                            }
+                        } else {
+                            Button {
+                                if selecting { store.toggleSelection(item.id) } else { detail = item }
+                            } label: {
+                                PasteCard(
+                                    item: item,
+                                    selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
+                                    status: cardAttachmentStatus(for: item),
+                                    onCopyFormatted: { store.copy(item) },
+                                    onCopyPlainText: { store.copyPlainText(item) },
+                                    onCopyEntityValue: { value, toast in
+                                        store.writeLocalText(value, toastMessage: toast, promoteItemID: item.id)
+                                    }
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .swipeActions(edge: .leading) {
+                                pinButton(item)
+                                    .tint(UniSyncTokens.color("status.warning.solid", effectiveScheme))
+                            }
+                            .swipeActions {
+                                Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                    .disabled(store.nativeMode && !store.nativeReady)
+                            }
+                            .contextMenu {
+                                Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
+                                if item.type == .richHtml || item.type == .url {
+                                    Button("Copy Plain Text", systemImage: "text.alignleft") { store.copyPlainText(item) }
+                                }
+                                if (item.type == .file || item.type == .image) && !item.keptOffline {
+                                    Button("Keep Offline", systemImage: "arrow.down.to.line.circle") {
+                                        store.keepItemOfflineInBackground(item)
+                                    }
+                                    .disabled(store.keepingOfflineIDs.contains(item.id))
+                                }
+                                Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
+                                Button("Show Details", systemImage: "info.circle") { detail = item }
+                                pinButton(item)
+                                Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                    .disabled(store.nativeMode && !store.nativeReady)
+                            }
                         }
                     }
-                } header: {
-                    Menu {
-                        Picker("Library", selection: $store.filter) {
-                            ForEach(FeedFilter.allCases) { destination in
-                                Label(destination.title, systemImage: destination.symbol).tag(destination)
-                            }
-                        }
-                        .pickerStyle(.inline)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Label(store.filter.title, systemImage: store.filter.symbol)
-                                .font(.headline)
-                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption)
-                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                                .accessibilityHidden(true)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .listRowInsets(EdgeInsets())
-                    .accessibilityIdentifier("clipboard.libraryView")
-                    .textCase(nil)
-                    .accessibilityLabel("Library view, \(store.filter.title)")
-                    .accessibilityHint("Choose history, pinned items, or a content type")
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+            .safeAreaInset(edge: .top, spacing: 0) {
+                smartViewsBar
+            }
             .navigationTitle("Clipboard")
             .searchable(text: $store.query, prompt: "Search \(store.filter.title.lowercased())")
             .onChange(of: store.filter) { _, _ in
@@ -200,6 +209,81 @@ struct ClipboardFeedView: View {
         }
     }
 
+    private var smartViewsBar: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(FeedFilter.allCases) { destination in
+                        let isSelected = store.filter == destination
+                        let count = store.smartLensCount(for: destination)
+                        Button {
+                            store.filter = destination
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: destination.symbol)
+                                    .font(.caption.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text(destination.rawValue)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                if destination != .all && count > 0 {
+                                    Text("\(count)")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(
+                                            isSelected
+                                                ? appearance.accent.onSolid(for: effectiveScheme).opacity(0.22)
+                                                : UniSyncTokens.color("surface.overlay", effectiveScheme),
+                                            in: Capsule()
+                                        )
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .foregroundStyle(
+                                isSelected
+                                    ? appearance.accent.onSolid(for: effectiveScheme)
+                                    : UniSyncTokens.color("text.primary", effectiveScheme)
+                            )
+                            .background(
+                                isSelected
+                                    ? appearance.accent.solid(for: effectiveScheme)
+                                    : UniSyncTokens.color("surface.raised", effectiveScheme),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().stroke(
+                                    isSelected
+                                        ? appearance.accent.solid(for: effectiveScheme)
+                                        : UniSyncTokens.color("border.subtle", effectiveScheme),
+                                    lineWidth: 1
+                                )
+                            )
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .id(destination)
+                        .accessibilityIdentifier("smartView.\(destination.id)")
+                        .accessibilityLabel(destination.rawValue)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+            }
+            .onChange(of: store.filter) { _, newValue in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(newValue, anchor: .center)
+                }
+            }
+        }
+        .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+        .overlay(alignment: .bottom) {
+            Divider().opacity(0.4)
+        }
+    }
+
     private var cardRowBackground: some View {
         UniSyncTokens.color("surface.raised", effectiveScheme)
     }
@@ -233,16 +317,25 @@ struct ClipboardFeedView: View {
         switch store.filter {
         case .all: return "No clipboard items"
         case .pinned: return "No pinned items"
-        case .text: return "No text items"
-        case .code: return "No code snippets"
-        default: return "No \(store.filter.title.lowercased())"
+        case .codes: return "No active verification codes"
+        case .notes: return "No notes or documents"
+        case .webContacts: return "No links or contacts"
+        case .devDesign: return "No developer or design items"
+        case .media: return "No media items"
+        case .files: return "No files"
         }
     }
 
     private var emptyDescription: String {
-        if !store.query.isEmpty { return "Try another word in this view." }
-        if store.filter == .pinned { return "Pin a clipboard item to find it here." }
-        return "Paste from the clipboard, share from another app, or import a file using Clipboard Actions."
+        if !store.query.isEmpty { return "Try another word in this Smart View." }
+        switch store.filter {
+        case .pinned:
+            return "Pin a clipboard item to find it here."
+        case .codes:
+            return "Set up the Apple Shortcuts automation in Settings to sync incoming SMS and email verification codes automatically."
+        default:
+            return "Paste from the clipboard, share from another app, or import a file using Clipboard Actions."
+        }
     }
 }
 
@@ -312,17 +405,17 @@ struct SharedQueueEntryRow: View {
 }
 
 private extension FeedFilter {
-    var title: String { self == .all ? "All History" : rawValue }
+    var title: String { self == .all ? "All" : rawValue }
     var symbol: String {
         switch self {
-        case .all: "clock"
+        case .all: "square.grid.2x2"
         case .pinned: "pin"
-        case .text: "text.alignleft"
-        case .links: "link"
-        case .code: "chevron.left.forwardslash.chevron.right"
-        case .images: "photo"
+        case .codes: "key.fill"
+        case .notes: "doc.richtext"
+        case .webContacts: "globe"
+        case .devDesign: "chevron.left.forwardslash.chevron.right"
+        case .media: "photo"
         case .files: "doc"
-        case .colors: "paintpalette"
         }
     }
 }
@@ -340,8 +433,12 @@ struct PasteCard: View {
     let item: PasteItem
     var selection: Int? = nil
     var status: PasteCardAttachmentStatus? = nil
+    var onCopyFormatted: (() -> Void)? = nil
+    var onCopyPlainText: (() -> Void)? = nil
+    var onCopyEntityValue: ((String, String) -> Void)? = nil
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
+    @State private var preferPlainRichCopy = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var isSelected: Bool { selection != nil }
@@ -357,7 +454,25 @@ struct PasteCard: View {
                         .background(appearance.accent.solid(for: effectiveScheme), in: Circle())
                         .accessibilityLabel("Selection \(selection)")
                 }
-                ContentTypeBadge(type: item.type)
+                SmartLensBadge(lens: item.resolvedSmartLens)
+                if item.type == .richHtml {
+                    Button {
+                        preferPlainRichCopy.toggle()
+                        if preferPlainRichCopy {
+                            onCopyPlainText?()
+                        } else {
+                            onCopyFormatted?()
+                        }
+                    } label: {
+                        UniSyncPill(
+                            text: preferPlainRichCopy ? "Plain" : "Formatted",
+                            symbol: preferPlainRichCopy ? "text.alignleft" : "textformat",
+                            variant: preferPlainRichCopy ? .neutral : .accent
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("card.richFormatToggle")
+                }
                 Spacer()
                 if item.pinned {
                     Image(systemName: "pin.fill")
@@ -410,7 +525,14 @@ struct PasteCard: View {
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                             )
                     } else {
-                        Text(item.type == .file ? (item.fileName ?? item.text) : item.text)
+                        let displayText: String = {
+                            if item.type == .file { return item.fileName ?? item.text }
+                            if item.type == .image && item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                return item.fileName ?? "Image"
+                            }
+                            return item.text
+                        }()
+                        Text(displayText)
                             .font(.body)
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                             .lineLimit(4)
@@ -430,6 +552,13 @@ struct PasteCard: View {
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     }
                 }
+            }
+
+            if let onCopyEntityValue, !item.resolvedDetectedEntities.isEmpty {
+                DetectedEntityActionsBar(
+                    entities: item.resolvedDetectedEntities,
+                    onCopy: onCopyEntityValue
+                )
             }
 
             if hasFooterPills {
