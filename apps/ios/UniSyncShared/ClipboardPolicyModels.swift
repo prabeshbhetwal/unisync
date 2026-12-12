@@ -114,21 +114,21 @@ public struct ClipboardDownloadPolicy: Codable, Equatable, Sendable {
         let gib: UInt64 = 1_073_741_824
         let kib: UInt64 = 1_024
         if bytes >= gib && bytes % gib == 0 {
-            return "\(bytes / gib) GiB"
+            return "\(bytes / gib) GB"
         }
         if bytes >= mib {
             if bytes % mib == 0 {
-                return "\(bytes / mib) MiB"
+                return "\(bytes / mib) MB"
             }
             let value = Double(bytes) / Double(mib)
-            return String(format: "%.1f MiB", value)
+            return String(format: "%.1f MB", value)
         }
         if bytes >= kib {
             if bytes % kib == 0 {
-                return "\(bytes / kib) KiB"
+                return "\(bytes / kib) KB"
             }
             let value = Double(bytes) / Double(kib)
-            return String(format: "%.1f KiB", value)
+            return String(format: "%.1f KB", value)
         }
         return "\(bytes) B"
     }

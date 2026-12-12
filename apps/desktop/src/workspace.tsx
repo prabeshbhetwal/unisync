@@ -85,12 +85,12 @@ export function defaultLimitMibForPlatform(platform: string): number {
 export function formatPolicyLimit(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const gib = 1024 * 1024 * 1024;
-  if (bytes >= gib && bytes % gib === 0) return `${bytes / gib} GiB`;
+  if (bytes >= gib && bytes % gib === 0) return `${bytes / gib} GB`;
   if (bytes >= MIB_BYTES) {
-    const mib = bytes / MIB_BYTES;
-    return Number.isInteger(mib) ? `${mib} MiB` : `${Number(mib.toFixed(1))} MiB`;
+    const mb = bytes / MIB_BYTES;
+    return Number.isInteger(mb) ? `${mb} MB` : `${Number(mb.toFixed(1))} MB`;
   }
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${Math.round(bytes)} B`;
 }
 
@@ -115,17 +115,17 @@ export function limitBytesToMibInput(bytes: number, platform: string): string {
 
 export function parseLimitMibInput(raw: string): { bytes: number; error: string | null } {
   const trimmed = raw.trim();
-  if (!trimmed) return { bytes: 0, error: "Enter an attachment size limit in MiB." };
+  if (!trimmed) return { bytes: 0, error: "Enter an attachment size limit in MB." };
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed <= 0) {
-    return { bytes: 0, error: "Enter a size limit greater than 0 MiB." };
+    return { bytes: 0, error: "Enter a size limit greater than 0 MB." };
   }
   if (parsed > 1_048_576) {
-    return { bytes: 0, error: "Size limit is too large. Enter 1,048,576 MiB (1 TiB) or less." };
+    return { bytes: 0, error: "Size limit is too large. Enter 1,048,576 MB (1 TB) or less." };
   }
   const bytes = Math.round(parsed * MIB_BYTES);
   if (bytes < 1) {
-    return { bytes: 0, error: "Enter a size limit greater than 0 MiB." };
+    return { bytes: 0, error: "Enter a size limit greater than 0 MB." };
   }
   return { bytes, error: null };
 }
@@ -221,48 +221,17 @@ export function peerPresenceSummary(
     };
   }
   if (peer.connected) {
-    switch (peer.transport_tier) {
-      case "Lan":
-        return {
-          statusLabel: "LAN",
-          detail: `${peer.platform} · Online on LAN`,
-          dotClass: "is-lan",
-          stateClass: "is-lan",
-        };
-      case "MeshVpn":
-        return {
-          statusLabel: "Tailscale",
-          detail: `${peer.platform} · Online via Tailscale`,
-          dotClass: "is-vpn",
-          stateClass: "is-vpn",
-        };
-      case "P2pIroh":
-        return {
-          statusLabel: "P2P",
-          detail: `${peer.platform} · Online via P2P`,
-          dotClass: "is-p2p",
-          stateClass: "is-p2p",
-        };
-      case "OfflineRelay":
-        return {
-          statusLabel: "Relay",
-          detail: `${peer.platform} · Online via Relay`,
-          dotClass: "is-relay",
-          stateClass: "is-relay",
-        };
-      default:
-        return {
-          statusLabel: "Online",
-          detail: `${peer.platform} · Connected`,
-          dotClass: "is-lan",
-          stateClass: "is-lan",
-        };
-    }
+    return {
+      statusLabel: "Online",
+      detail: `${peer.platform} · Online`,
+      dotClass: "is-lan",
+      stateClass: "is-lan",
+    };
   }
   if (peer.seen_on_lan) {
     return {
-      statusLabel: "Seen on LAN",
-      detail: `${peer.platform} · Seen on LAN`,
+      statusLabel: "Nearby",
+      detail: `${peer.platform} · Nearby on this network`,
       dotClass: "is-lan",
       stateClass: "is-lan",
     };
@@ -911,9 +880,12 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
       <div className="page-title">
         <div>
           <h1>Device Circle</h1>
-          <p>Discover unpaired devices on this network first, or pair via QR code and rotating PIN.</p>
+          <p>Discover nearby devices on this network, or pair with a QR code or 6-digit PIN.</p>
         </div>
-        <span className="pill accent-pill"><ShieldCheck size={14} />Signed epoch {status.circle_epoch}</span>
+        <span className="pill accent-pill">
+          <ShieldCheck size={14} />
+          {connected} online · {peers.length} {peers.length === 1 ? "device" : "devices"}
+        </span>
       </div>
 
       <Section
@@ -925,7 +897,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
             <span className={"pill " + (onlyUnpaired.length > 0 ? "accent-pill" : "")} role="status">
               {onlyUnpaired.length > 0
                 ? `${onlyUnpaired.length} nearby`
-                : "Listening on LAN"}
+                : "Listening"}
             </span>
             <button
               type="button"
@@ -969,7 +941,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
             <div>
               <strong>No unpaired devices found on this network</strong>
               <small>
-                Open UniSync on another device connected to the same Wi-Fi or LAN, or pair below with a QR code or 6-digit PIN.
+                Open UniSync on another device connected to the same Wi-Fi or local network, or pair below with a QR code or 6-digit PIN.
               </small>
             </div>
           </div>
@@ -981,9 +953,7 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
                 <div className="device-icon"><PlatformIcon platform={peer.platform} size={18} /></div>
                 <div className="grow overflow">
                   <strong className="single-line" title={peer.device_name}>{peer.device_name}</strong>
-                  <small className="single-line" title={`${peer.platform} · ${peer.addr}`}>
-                    {peer.platform} · <span className="mono">{peer.addr}</span>
-                  </small>
+                  <small className="single-line">{peer.platform}</small>
                 </div>
                 <button
                   type="button"
@@ -1238,49 +1208,52 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
             </div>
           )}
 
-          <div className="ws-address-card" aria-label="Connection details">
-            <div className="ws-address-row">
-              <div className="ws-address-value">
-                <span className="ws-address-label">Connection address</span>
-                <span className="ws-address-code" title={displayAddress}>{displayAddress}</span>
-              </div>
-              <button
-                type="button"
-                className="button secondary"
-                onClick={() =>
-                  copyWithFeedback("listen_addr", displayAddress, notify, "Connection address copied")
-                }
-              >
-                {copiedKey === "listen_addr" ? <Check size={14} /> : <Copy size={14} />}
-                {copiedKey === "listen_addr" ? "Copied" : "Copy address"}
-              </button>
-            </div>
-            {status.iroh_node_id && (
+          <details className="ws-manual-pair">
+            <summary>Pair manually with device address</summary>
+            <div className="ws-address-card" aria-label="Manual connection details">
               <div className="ws-address-row">
                 <div className="ws-address-value">
-                  <span className="ws-address-label">P2P Node ID (fallback)</span>
-                  <span className="ws-address-code" title={status.iroh_node_id}>
-                    {status.iroh_node_id}
-                  </span>
+                  <span className="ws-address-label">Device address</span>
+                  <span className="ws-address-code" title={displayAddress}>{displayAddress}</span>
                 </div>
                 <button
                   type="button"
-                  className="button ghost"
+                  className="button secondary"
                   onClick={() =>
-                    copyWithFeedback("self_iroh", status.iroh_node_id!, notify, "Node ID copied")
+                    copyWithFeedback("listen_addr", displayAddress, notify, "Device address copied")
                   }
                 >
-                  {copiedKey === "self_iroh" ? <Check size={14} /> : <Copy size={14} />}
-                  {copiedKey === "self_iroh" ? "Copied" : "Copy ID"}
+                  {copiedKey === "listen_addr" ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === "listen_addr" ? "Copied" : "Copy address"}
                 </button>
               </div>
-            )}
-          </div>
+              {status.iroh_node_id && (
+                <div className="ws-address-row">
+                  <div className="ws-address-value">
+                    <span className="ws-address-label">Remote device ID</span>
+                    <span className="ws-address-code" title={status.iroh_node_id}>
+                      {status.iroh_node_id}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="button ghost"
+                    onClick={() =>
+                      copyWithFeedback("self_iroh", status.iroh_node_id!, notify, "Device ID copied")
+                    }
+                  >
+                    {copiedKey === "self_iroh" ? <Check size={14} /> : <Copy size={14} />}
+                    {copiedKey === "self_iroh" ? "Copied" : "Copy ID"}
+                  </button>
+                </div>
+              )}
+            </div>
+          </details>
         </Section>
 
         <div ref={joinSection}>
           <Section title="Join a circle" icon={<CircleDot size={17} />}>
-            <p>Enter the connection address and rotating PIN, or paste a pairing link from another device.</p>
+            <p>Enter the device address and 6-digit PIN, or paste a pairing link from another device.</p>
             <div className="segments" role="group" aria-label="Join method">
               <button type="button" aria-pressed={joinMode === "pin"} onClick={() => setJoinMode("pin")}>
                 <KeyRound size={15} />Address + PIN
@@ -1292,11 +1265,11 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
             <form className="stack" onSubmit={event => { event.preventDefault(); void join(); }}>
               {joinMode === "pin" ? <>
                 <label>
-                  Address or iroh Node ID
+                  Device address
                   <input
                     value={addr}
                     onChange={event => setAddr(event.target.value)}
-                    placeholder="IP address and port"
+                    placeholder="Address or device ID"
                   />
                 </label>
                 <PinInput value={pin} setValue={setPin} first={first} shake={pinShake} />
@@ -1324,13 +1297,10 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
         title="Your devices"
         icon={<UsersRound size={17} />}
         headerRight={
-          <>
-            <small className="mono">Circle {status.circle_id.slice(0, 12) || "—"}</small>
-            <span className="pill">
-              {connected} online{seenOnLan > 0 ? ` · ${seenOnLan} on LAN` : ""} · {peers.length}{" "}
-              {peers.length === 1 ? "device" : "devices"}
-            </span>
-          </>
+          <span className="pill">
+            {connected} online{seenOnLan > 0 ? ` · ${seenOnLan} nearby` : ""} · {peers.length}{" "}
+            {peers.length === 1 ? "device" : "devices"}
+          </span>
         }
       >
         {peers.length === 1 && peers[0]?.is_self && (
@@ -1339,38 +1309,24 @@ export function CircleHub({ status, nearby, run, notify, pairOnOpen }: {
         <div className="ws-device-list">
           {peers.map(peer => {
             const summary = peerPresenceSummary(peer, statusTime);
-            const diagnostics = presenceDetail(peer);
             return <div className="ws-device-row" key={peer.device_id}>
               <div className="ws-device-avatar">
                 <PlatformIcon platform={peer.platform} size={17} />
                 <span className={"ws-device-dot " + summary.dotClass} aria-hidden="true" />
               </div>
-              <div className="grow overflow" title={diagnostics || undefined}>
+              <div className="grow overflow">
                 <strong className="single-line">{peer.device_name}</strong>
                 <small className="single-line">{summary.detail}</small>
               </div>
               {peer.is_self
                 ? <span className="pill cached"><Check size={12} />This device</span>
                 : <Transport peer={peer} />}
-              {peer.iroh_node_id && (
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label={"Copy iroh Node ID for " + peer.device_name}
-                  title="Copy iroh Node ID"
-                  onClick={() =>
-                    copyWithFeedback("peer-" + peer.device_id, peer.iroh_node_id!, notify, "Node ID copied")
-                  }
-                >
-                  {copiedKey === "peer-" + peer.device_id ? <Check size={15} /> : <Copy size={15} />}
-                </button>
-              )}
               {!peer.is_self && (
                 <button
                   type="button"
                   className="icon-button danger-text"
-                  title="Revoke device"
-                  aria-label={"Revoke " + peer.device_name}
+                  title="Remove device"
+                  aria-label={"Remove " + peer.device_name}
                   onClick={() => setRevoke(peer)}
                 >
                   <Trash2 size={16} />
@@ -1814,7 +1770,7 @@ export function SendFilesPage({
                   key={peer.device_id}
                   className="ws-recipient-tile"
                   aria-pressed={active}
-                  title={presenceDetail(peer) || summary.detail}
+                  title={summary.detail}
                   onClick={() =>
                     setSelectedPeers(prev => {
                       const selected = prev ?? [];
@@ -1842,7 +1798,7 @@ export function SendFilesPage({
             </div>
           )}
           {recipients.some(peer => !peer.connected) && (
-            <small>Sending to an offline or LAN-discovered device reconnects over LAN and P2P first.</small>
+            <small>Sending to an offline device reconnects automatically when it’s reachable.</small>
           )}
         </div>
 
@@ -2039,14 +1995,11 @@ export function SendFilesPage({
 }
 
 const settingsAnchors = [
-  ["settings-appearance", "Appearance"],
-  ["settings-clipboard", "Clipboard Rules"],
-  ["settings-sync", "Device & Sync"],
+  ["settings-general", "General"],
+  ["settings-clipboard", "Sync & Clipboard"],
   ["settings-privacy", "Privacy"],
-  ["settings-updates", "Updates"],
-  ["settings-shortcuts", "Shortcuts"],
-  ["settings-plugins", "AI & Plugins"],
-  ["settings-data", "Data & Backup"],
+  ["settings-updates", "Updates & About"],
+  ["settings-advanced", "Advanced"],
 ] as const;
 
 function passphraseStrength(passphrase: string): { label: string; level: "weak" | "good" | "strong" } | null {
@@ -2061,6 +2014,73 @@ function passphraseStrength(passphrase: string): { label: string; level: "weak" 
   if (trimmed.length < 8 || score <= 1) return { label: "Weak passphrase (use 12+ characters)", level: "weak" };
   if (score <= 3) return { label: "Good passphrase", level: "good" };
   return { label: "Strong passphrase", level: "strong" };
+}
+
+function BackupPassphraseModal({
+  mode,
+  busy,
+  onSubmit,
+  onCancel,
+}: {
+  mode: "export" | "import";
+  busy: boolean;
+  onSubmit: (passphrase: string) => void;
+  onCancel: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [passphrase, setPassphrase] = useState("");
+  const strength = mode === "export" ? passphraseStrength(passphrase) : null;
+
+  useEffect(() => {
+    const el = dialog.current;
+    if (el && !el.open) el.showModal();
+    return () => { if (el?.open) el.close(); };
+  }, []);
+
+  function close() {
+    if (dialog.current?.open) dialog.current.close();
+    onCancel();
+  }
+
+  return <dialog ref={dialog} className="confirm-dialog" aria-labelledby="backup-dialog-title"
+    onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
+    <h2 id="backup-dialog-title">
+      {mode === "export" ? "Export encrypted backup" : "Import encrypted backup"}
+    </h2>
+    <p>
+      {mode === "export"
+        ? "Choose a passphrase to encrypt your backup file. You’ll need this passphrase to restore it later."
+        : "Enter the passphrase used when this backup file was created."}
+    </p>
+    <form className="stack" onSubmit={event => {
+      event.preventDefault();
+      if (passphrase.trim() && !busy) onSubmit(passphrase);
+    }}>
+      <label>
+        Backup passphrase
+        <input
+          type="password"
+          autoFocus
+          autoComplete={mode === "export" ? "new-password" : "current-password"}
+          placeholder="Enter backup passphrase"
+          value={passphrase}
+          onChange={event => setPassphrase(event.target.value)}
+        />
+      </label>
+      {strength && (
+        <div className={"ws-passphrase-meter is-" + strength.level} role="status">
+          <span className="ws-passphrase-bar" aria-hidden="true"><i /></span>
+          <small>{strength.label}</small>
+        </div>
+      )}
+      <div className="row end">
+        <button type="button" className="button secondary" disabled={busy} onClick={close}>Cancel</button>
+        <button type="submit" className="button primary" disabled={busy || !passphrase.trim()}>
+          {mode === "export" ? "Choose destination…" : "Choose backup file…"}
+        </button>
+      </div>
+    </form>
+  </dialog>;
 }
 
 export function Settings({
@@ -2088,8 +2108,8 @@ export function Settings({
   updateProgress: UpdateProgressDto | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
-  onCheckUpdates: (feedOverride?: string, interactiveNative?: boolean) => Promise<void>;
-  onInstallUpdate: (feedOverride?: string) => Promise<void>;
+  onCheckUpdates: (interactiveNative?: boolean) => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
   focusSection?: string | null;
   onFocusSectionHandled?: () => void;
   plugins?: PluginDto[];
@@ -2100,18 +2120,18 @@ export function Settings({
 }) {
   const [deviceName, setDeviceName] = useState(status.device_name);
   const [hotkeyVal, setHotkeyVal] = useState(status.hotkey);
-  const [feedUrl, setFeedUrl] = useState(status.sparkle_feed_url);
   const [ttlDays, setTtlDays] = useState(String(status.media_ttl_days));
   const [maxMb, setMaxMb] = useState(String(status.max_storage_mb));
   const [excluded, setExcluded] = useState("");
   const [excludedHint, setExcludedHint] = useState("");
   const [relay, setRelay] = useState(status.relay_url ?? "");
   const [token, setToken] = useState("");
-  const [passphrase, setPassphrase] = useState("");
-  const [importPath, setImportPath] = useState("");
+  const [backupModal, setBackupModal] = useState<"export" | "import" | null>(null);
+  const [importRequest, setImportRequest] = useState<{ path: string; passphrase: string } | null>(null);
   const [localPlugins, setLocalPlugins] = useState<PluginDto[]>([]);
   const [refreshingPlugins, setRefreshingPlugins] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(focusSection === "settings-advanced");
   const [activeAnchor, setActiveAnchor] = useState<string>(focusSection ?? settingsAnchors[0][0]);
   const plugins = sharedPlugins ?? localPlugins;
 
@@ -2152,13 +2172,13 @@ export function Settings({
 
   useEffect(() => { setDeviceName(status.device_name); }, [status.device_name]);
   useEffect(() => { setHotkeyVal(status.hotkey); }, [status.hotkey]);
-  useEffect(() => { setFeedUrl(status.sparkle_feed_url); }, [status.sparkle_feed_url]);
   useEffect(() => { setTtlDays(String(status.media_ttl_days)); }, [status.media_ttl_days]);
   useEffect(() => { setMaxMb(String(status.max_storage_mb)); }, [status.max_storage_mb]);
   useEffect(() => { setRelay(status.relay_url ?? ""); }, [status.relay_url]);
 
   useEffect(() => {
     if (!focusSection) return;
+    if (focusSection === "settings-advanced") setAdvancedOpen(true);
     setActiveAnchor(focusSection);
     window.requestAnimationFrame(() => {
       scrollToElement(document.getElementById(focusSection));
@@ -2185,10 +2205,18 @@ export function Settings({
     void api.listPlugins().then(setLocalPlugins, () => {});
   }, [status.device_id, sharedPlugins]);
 
-  async function saveClipboardPolicy(applyToCircle: boolean) {
-    const built = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib);
+  async function saveClipboardPolicy(
+    applyToCircle: boolean,
+    modeOverride: ClipboardDownloadMode = draftPolicyMode,
+    limitOverride: string = draftPolicyLimitMib,
+  ) {
+    const built = buildClipboardPolicy(modeOverride, limitOverride);
     if (!built.policy) {
       setPolicyError(built.error ?? "Invalid clipboard download policy.");
+      return;
+    }
+    if (!applyToCircle && clipboardPoliciesEqual(built.policy, policyState.effective)) {
+      setPolicyError("");
       return;
     }
     setPolicyError("");
@@ -2198,7 +2226,7 @@ export function Settings({
       notify(
         applyToCircle
           ? "Clipboard rule applied to all paired devices"
-          : "Clipboard rule updated on this device",
+          : "Clipboard rule updated",
       );
       await run(async () => {});
     } catch (error) {
@@ -2211,29 +2239,24 @@ export function Settings({
   }
 
   const draftBuilt = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib);
-  const policyDirty =
-    !draftBuilt.policy || !clipboardPoliciesEqual(draftBuilt.policy, policyState.effective);
   const selectedPresetMib =
     draftPolicyMode === "size_limit" && draftBuilt.policy
       ? draftBuilt.policy.limit_bytes / MIB_BYTES
       : null;
 
-  async function backup(importing: boolean) {
-    if (!passphrase.trim()) {
-      notify("Enter a backup passphrase first");
-      return;
-    }
+  async function handleBackupSubmit(mode: "export" | "import", secret: string) {
     setBusy(true);
     try {
       const filters = [{ name: "UniSync backup", extensions: ["unisync"] }];
-      if (importing) {
+      if (mode === "import") {
         const source = await open({ filters, multiple: false, directory: false });
-        if (typeof source === "string") setImportPath(source);
+        setBackupModal(null);
+        if (typeof source === "string") setImportRequest({ path: source, passphrase: secret });
       } else {
         const destination = await save({ defaultPath: "unisync-backup.unisync", filters });
+        setBackupModal(null);
         if (destination) {
-          const ok = await run(() => api.exportBackup(destination, passphrase), "Encrypted backup saved");
-          if (ok) setPassphrase("");
+          await run(() => api.exportBackup(destination, secret), "Encrypted backup saved");
         }
       }
     } catch (error) {
@@ -2243,7 +2266,6 @@ export function Settings({
     }
   }
 
-  const strength = passphraseStrength(passphrase);
   const dlPct =
     updateProgress && updateProgress.total_bytes > 0
       ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
@@ -2254,7 +2276,7 @@ export function Settings({
       <div className="page-title">
         <div>
           <h1>Settings</h1>
-          <p>Configure sync rules, appearance, shortcuts, and encrypted storage.</p>
+          <p>Configure your device, sync behavior, privacy, and updates.</p>
         </div>
         <span className="pill">v{status.app_version}</span>
       </div>
@@ -2266,6 +2288,7 @@ export function Settings({
             key={id}
             aria-current={activeAnchor === id ? "location" : undefined}
             onClick={() => {
+              if (id === "settings-advanced") setAdvancedOpen(true);
               setActiveAnchor(id);
               scrollToElement(document.getElementById(id));
             }}
@@ -2277,178 +2300,84 @@ export function Settings({
 
       <div className="ws-settings-columns">
         <div className="ws-settings-col">
-          <Section id="settings-appearance" title="Appearance">
-            <AppearanceControls value={appearance} change={changeAppearance} />
+          <Section id="settings-general" title="General">
+            <form className="row" onSubmit={e => {
+              e.preventDefault();
+              if (deviceName.trim()) void run(() => api.setDeviceName(deviceName.trim()), "Device name updated");
+            }}>
+              <input value={deviceName} onChange={e => setDeviceName(e.target.value)} maxLength={64} placeholder="Device name" aria-label="Device name" />
+              <button className="button secondary" type="submit">Rename</button>
+            </form>
+            <label className="setting-row">
+              <span>Launch at login</span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.autostart}
+                onChange={event => void run(() => api.setAutostart(event.target.checked))}
+              />
+            </label>
+            <div className="stack ws-settings-divider">
+              <strong>Global shortcut</strong>
+              <form className="row" onSubmit={e => {
+                e.preventDefault();
+                if (hotkeyVal.trim()) void run(() => api.setHotkey(hotkeyVal.trim()), "Global hotkey updated");
+              }}>
+                <input value={hotkeyVal} onChange={e => setHotkeyVal(e.target.value)} aria-label="Global toggle shortcut" />
+                <button className="button secondary" type="submit">Apply</button>
+              </form>
+              {status.hotkey_registered === false && (
+                <small className="danger-text" role="alert">
+                  This global shortcut couldn’t be registered (another app may already use it). Try a different combination.
+                </small>
+              )}
+              <details>
+                <summary>All keyboard shortcuts</summary>
+                <dl className="shortcuts">
+                  {shortcuts.map(([key, label]) => (
+                    <div className="setting-row" key={key}>
+                      <dt>{label}</dt>
+                      <dd><kbd>{key}</kbd></dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            </div>
+            <div className="stack ws-settings-divider">
+              <strong>Appearance</strong>
+              <AppearanceControls value={appearance} change={changeAppearance} />
+            </div>
           </Section>
 
           <Section
             id="settings-clipboard"
-            title="Automatic paste & downloads"
+            title="Sync & Clipboard"
             icon={<Settings2 size={17} />}
             headerRight={
-              <>
-                {policyDirty && <span className="pill paused">Unsaved changes</span>}
-                <span className={policyState.uses_shared ? "pill accent-pill" : "pill"}>
-                  {policyState.uses_shared ? "Shared rule" : "This device"}
-                </span>
-              </>
+              <span className={policyState.uses_shared ? "pill accent-pill" : "pill"}>
+                {policyState.uses_shared ? "Shared rule" : "This device"}
+              </span>
             }
           >
-            {!status.automatic_clipboard_sync && (
-              <div className="ws-lockout-card" role="status">
-                <strong>Automatic clipboard sync is turned off</strong>
-                <small>Incoming clips are saved to history, but automatic clipboard updates and auto-downloads stay paused on this device until Automatic clipboard sync is enabled in Device &amp; Sync.</small>
-                <button
-                  type="button"
-                  className="button secondary"
-                  onClick={() => void run(() => api.setAutomaticClipboardSync(true), "Automatic clipboard sync enabled")}
-                >
-                  Enable automatic sync
-                </button>
-              </div>
-            )}
-            <div className="ws-policy-summary">
-              <div className="setting-row">
-                <strong>Effective on this device</strong>
-                <span className="pill">{describeClipboardPolicy(policyState.effective)}</span>
-              </div>
-              <small>
-                {policyState.uses_shared
-                  ? "Following your Circle’s shared rule. Saving locally overrides it on this device until a newer shared rule is applied."
-                  : policyState.shared
-                    ? `Using this device’s rule (${describeClipboardPolicy(policyState.local)}), overriding the shared Circle rule (${describeClipboardPolicy(policyState.shared)}) until a newer shared rule is applied.`
-                    : `Using this device’s rule. Default for ${status.platform}: ${defaultLimitMibForPlatform(status.platform)} MiB.`}
-              </small>
-            </div>
-
-            <div className="ws-policy-options" role="radiogroup" aria-label="Incoming clipboard rule">
-              {(
-                [
-                  {
-                    mode: "off",
-                    title: "Off (history only)",
-                    detail:
-                      "Keep incoming clips in UniSync history without changing this device’s clipboard or auto-downloading attachments.",
-                  },
-                  {
-                    mode: "text_only",
-                    title: "Text and links only",
-                    detail:
-                      "Automatically paste ordinary text and links when no newer local copy exists. Images and files stay on demand.",
-                  },
-                  {
-                    mode: "size_limit",
-                    title: "Text + attachments up to limit",
-                    detail:
-                      "Automatically paste incoming text and eligible images/files whose per-item total attachment size fits the cap below.",
-                  },
-                ] as const
-              ).map(option => {
-                const selected = draftPolicyMode === option.mode;
-                return (
-                  <label
-                    key={option.mode}
-                    className={"ws-policy-option" + (selected ? " is-selected" : "")}
-                  >
-                    <input
-                      type="radio"
-                      name="clipboard-download-mode"
-                      value={option.mode}
-                      checked={selected}
-                      onChange={() => {
-                        setDraftPolicyMode(option.mode);
-                        setPolicyError("");
-                      }}
-                    />
-                    <span className="ws-policy-option-copy">
-                      <strong>{option.title}</strong>
-                      <small>{option.detail}</small>
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-
-            {draftPolicyMode === "size_limit" && (
-              <div className="ws-policy-limit stack">
-                <div className="ws-policy-presets" role="group" aria-label="Attachment size presets">
-                  {CLIPBOARD_POLICY_PRESETS_MIB.map(mib => (
-                    <button
-                      key={mib}
-                      type="button"
-                      className="filter"
-                      aria-pressed={selectedPresetMib === mib}
-                      onClick={() => {
-                        setDraftPolicyLimitMib(String(mib));
-                        setPolicyError("");
-                      }}
-                    >
-                      {mib} MiB
-                    </button>
-                  ))}
-                </div>
-                <label>
-                  Per-item attachment limit (MiB)
-                  <input
-                    type="number"
-                    inputMode="decimal"
-                    min={0.1}
-                    max={1048576}
-                    step="any"
-                    value={draftPolicyLimitMib}
-                    onChange={event => {
-                      setDraftPolicyLimitMib(event.target.value);
-                      setPolicyError("");
-                    }}
-                  />
-                </label>
-                <small>
-                  Checked on this receiving device against each copied item’s total attachment bytes. Larger items remain available on demand.
-                </small>
-              </div>
-            )}
-
-            <div className="ws-policy-actions">
-              <button
-                type="button"
-                className="button secondary"
-                disabled={policySavingTarget !== null}
-                onClick={() => void saveClipboardPolicy(false)}
-              >
-                {policySavingTarget === "local" ? "Saving for this device…" : "Use on this device"}
-              </button>
-              <button
-                type="button"
-                className="button primary"
-                disabled={policySavingTarget !== null}
-                onClick={() => void saveClipboardPolicy(true)}
-              >
-                {policySavingTarget === "circle"
-                  ? "Applying to paired devices…"
-                  : "Apply to all paired devices"}
-              </button>
-            </div>
-            {policySavingTarget && (
-              <small role="status">
-                {policySavingTarget === "circle"
-                  ? "Signing and sharing this clipboard rule across paired devices…"
-                  : "Updating this device’s clipboard rule…"}
-              </small>
-            )}
-            {policyError && <small role="alert">{policyError}</small>}
-            <small>
-              “Use on this device” overrides only this machine. “Apply to all paired devices” propagates the chosen rule to every paired device, including devices previously set locally.
-            </small>
-            <small>
-              Background clipboard history continues while the window is minimized or closed to the tray; choose Quit UniSync in the tray to stop. Automatic paste never overwrites a newer local copy, and manual copy, open, download, and Keep offline actions always remain available.
-            </small>
-          </Section>
-
-          <Section id="settings-sync" title="Device & Sync">
             <label className="setting-row">
               <span>
-                Automatic clipboard sync
-                <small style={{ display: "block" }}>Automatically capture local copies and apply incoming clips on this device.</small>
+                Save clipboard history
+                <small style={{ display: "block" }}>Automatically record items you copy on this device.</small>
+              </span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                aria-label="Save clipboard history"
+                checked={status.capture_enabled}
+                onChange={event => void run(() => api.setCaptureEnabled(event.target.checked))}
+              />
+            </label>
+            <label className="setting-row">
+              <span>
+                Sync clipboard with paired devices
+                <small style={{ display: "block" }}>Share new copies and apply incoming clips across your Circle.</small>
               </span>
               <input
                 className="switch"
@@ -2459,129 +2388,193 @@ export function Settings({
                 onChange={event => void run(() => api.setAutomaticClipboardSync(event.target.checked))}
               />
             </label>
-            <form className="row" onSubmit={e => {
-              e.preventDefault();
-              if (deviceName.trim()) void run(() => api.setDeviceName(deviceName.trim()), "Device name updated");
-            }}>
-              <input value={deviceName} onChange={e => setDeviceName(e.target.value)} maxLength={64} placeholder="Device name" aria-label="Device name" />
-              <button className="button secondary" type="submit">Rename</button>
-            </form>
-            <label className="setting-row">
-              <span>Keep removals on this device</span>
-              <input
-                className="switch"
-                type="checkbox"
-                role="switch"
-                checked={status.local_only_delete}
-                onChange={event => void run(() => api.setLocalOnlyDelete(event.target.checked))}
-              />
-            </label>
-            <label className="setting-row">
-              <span>Fetch safe URL page titles</span>
-              <input
-                className="switch"
-                type="checkbox"
-                role="switch"
-                checked={status.url_previews_enabled}
-                onChange={event => void run(() => api.setUrlPreviewsEnabled(event.target.checked))}
-              />
-            </label>
-            <form className="stack" onSubmit={event => {
-              event.preventDefault();
-              const cleanUrl = relay.trim();
-              if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
-                notify("Enter an HTTP or HTTPS relay address");
-                return;
-              }
-              const nextToken = token.trim();
-              void run(
-                () => api.configureRelay(cleanUrl || null, nextToken || null, false),
-                cleanUrl ? "Relay settings saved" : "Relay cleared",
-              ).then(ok => { if (ok) setToken(""); });
-            }}>
-              <div className="ws-field-grid">
-                <label>
-                  Offline relay URL
-                  <input value={relay} onChange={event => setRelay(event.target.value)} placeholder="https://relay.example.com" />
-                </label>
-                <label>
-                  <span>
-                    Relay token {status.relay_token_configured ? <span className="pill cached" style={{ marginInlineStart: 6 }}>Saved</span> : null}
-                  </span>
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    value={token}
-                    placeholder={status.relay_token_configured ? "Leave blank to keep saved token" : "Optional bearer token"}
-                    onChange={event => setToken(event.target.value)}
-                  />
-                </label>
-              </div>
-              <div className="setting-row wrap-row">
-                <small>The relay only sees encrypted data. Leaving the token blank preserves your saved token.</small>
-                <div className="row">
-                  {status.relay_token_configured && (
-                    <button
-                      type="button"
-                      className="button ghost danger-text"
-                      onClick={() =>
-                        void run(
-                          () => api.configureRelay(status.relay_url, null, true),
-                          "Saved relay token cleared",
-                        )
-                      }
-                    >
-                      Clear token
-                    </button>
-                  )}
-                  <button className="button secondary" type="submit">Save relay</button>
-                </div>
-              </div>
-            </form>
-            <details>
-              <summary>Transport diagnostics</summary>
-              <p className="mono break-word">{status.quic_addr}</p>
-              {status.iroh_node_id && (
+            {!status.automatic_clipboard_sync && (
+              <div className="ws-lockout-card" role="status">
+                <strong>Automatic clipboard sync is turned off</strong>
+                <small>Incoming clips still appear in history, while automatic clipboard updates stay paused on this device.</small>
                 <button
                   type="button"
                   className="button secondary"
-                  onClick={() => copyValue(status.iroh_node_id!, notify, "Node ID copied")}
+                  onClick={() => void run(() => api.setAutomaticClipboardSync(true), "Automatic clipboard sync enabled")}
                 >
-                  <Copy size={14} />Copy iroh Node ID
+                  Enable automatic sync
                 </button>
-              )}
-              <div className="stack">
-                {status.peers.filter(peer => !peer.is_self).map(peer => (
-                  <div className="setting-row" key={peer.device_id}>
-                    <span>
-                      {peer.device_name}
-                      <small style={{ display: "block" }}>{presenceDetail(peer)}</small>
-                    </span>
-                    <Transport peer={peer} />
-                  </div>
-                ))}
-                {status.peers.filter(peer => !peer.is_self).length === 0 && (
-                  <p>No paired devices. This list stays empty until you pair one.</p>
-                )}
               </div>
-            </details>
+            )}
+
+            <div className="stack ws-settings-divider">
+              <div className="ws-policy-summary">
+                <div className="setting-row">
+                  <strong>Automatic paste &amp; downloads</strong>
+                  <span className="pill">{describeClipboardPolicy(policyState.effective)}</span>
+                </div>
+                <small>
+                  {policyState.uses_shared
+                    ? "Following your Circle’s shared rule. Any change here overrides it on this device."
+                    : policyState.shared
+                      ? `Using this device’s rule (${describeClipboardPolicy(policyState.local)}), overriding the shared Circle rule (${describeClipboardPolicy(policyState.shared)}).`
+                      : `Default for ${status.platform}: ${defaultLimitMibForPlatform(status.platform)} MB. Larger items stay available on demand.`}
+                </small>
+              </div>
+
+              <div className="ws-policy-options" role="radiogroup" aria-label="Incoming clipboard rule">
+                {(
+                  [
+                    {
+                      mode: "off",
+                      title: "Off (history only)",
+                      detail:
+                        "Save incoming clips to history without changing this device’s clipboard.",
+                    },
+                    {
+                      mode: "text_only",
+                      title: "Text and links only",
+                      detail:
+                        "Automatically apply incoming text and links. Images and files download on demand.",
+                    },
+                    {
+                      mode: "size_limit",
+                      title: "Text + attachments up to limit",
+                      detail:
+                        "Automatically apply incoming text and images or files up to the size limit below.",
+                    },
+                  ] as const
+                ).map(option => {
+                  const selected = draftPolicyMode === option.mode;
+                  return (
+                    <label
+                      key={option.mode}
+                      className={"ws-policy-option" + (selected ? " is-selected" : "")}
+                    >
+                      <input
+                        type="radio"
+                        name="clipboard-download-mode"
+                        value={option.mode}
+                        checked={selected}
+                        disabled={policySavingTarget !== null}
+                        onChange={() => {
+                          setDraftPolicyMode(option.mode);
+                          setPolicyError("");
+                          void saveClipboardPolicy(false, option.mode, draftPolicyLimitMib);
+                        }}
+                      />
+                      <span className="ws-policy-option-copy">
+                        <strong>{option.title}</strong>
+                        <small>{option.detail}</small>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {draftPolicyMode === "size_limit" && (
+                <div className="ws-policy-limit stack">
+                  <div className="ws-policy-presets" role="group" aria-label="Attachment size presets">
+                    {CLIPBOARD_POLICY_PRESETS_MIB.map(mb => (
+                      <button
+                        key={mb}
+                        type="button"
+                        className="filter"
+                        aria-pressed={selectedPresetMib === mb}
+                        disabled={policySavingTarget !== null}
+                        onClick={() => {
+                          const next = String(mb);
+                          setDraftPolicyLimitMib(next);
+                          setPolicyError("");
+                          void saveClipboardPolicy(false, "size_limit", next);
+                        }}
+                      >
+                        {mb} MB
+                      </button>
+                    ))}
+                  </div>
+                  <form className="row" onSubmit={event => {
+                    event.preventDefault();
+                    void saveClipboardPolicy(false, "size_limit", draftPolicyLimitMib);
+                  }}>
+                    <label className="grow">
+                      Custom limit (MB)
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min={0.1}
+                        max={1048576}
+                        step="any"
+                        value={draftPolicyLimitMib}
+                        onChange={event => {
+                          setDraftPolicyLimitMib(event.target.value);
+                          setPolicyError("");
+                        }}
+                        onBlur={() => {
+                          void saveClipboardPolicy(false, "size_limit", draftPolicyLimitMib);
+                        }}
+                      />
+                    </label>
+                  </form>
+                </div>
+              )}
+
+              <div className="ws-policy-actions">
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={policySavingTarget !== null}
+                  onClick={() => void saveClipboardPolicy(true)}
+                >
+                  {policySavingTarget === "circle"
+                    ? "Applying to paired devices…"
+                    : "Apply to all paired devices"}
+                </button>
+              </div>
+              {policySavingTarget && (
+                <small role="status">
+                  {policySavingTarget === "circle"
+                    ? "Sharing this clipboard rule with your paired devices…"
+                    : "Saving clipboard rule…"}
+                </small>
+              )}
+              {policyError && <small role="alert" className="danger-text">{policyError}</small>}
+            </div>
+
+            <div className="stack ws-settings-divider">
+              <strong>Storage &amp; retention</strong>
+              <form className="ws-retention-form" onSubmit={e => {
+                e.preventDefault();
+                const parsedDays = Number(ttlDays);
+                const parsedMb = Number(maxMb);
+                const days = Number.isFinite(parsedDays) ? Math.max(1, Math.min(365, Math.round(parsedDays))) : 7;
+                const mb = Number.isFinite(parsedMb) ? Math.max(128, Math.min(102_400, Math.round(parsedMb))) : 2048;
+                setTtlDays(String(days));
+                setMaxMb(String(mb));
+                void run(
+                  () => api.setRetentionPolicy(days, mb),
+                  "Storage settings saved",
+                );
+              }}>
+                <label>
+                  Keep media for (days)
+                  <input type="number" min={1} max={365} value={ttlDays} onChange={e => setTtlDays(e.target.value)} />
+                </label>
+                <label>
+                  Storage limit (MB)
+                  <input type="number" min={128} max={102400} value={maxMb} onChange={e => setMaxMb(e.target.value)} />
+                </label>
+                <button className="button secondary" type="submit">Save</button>
+              </form>
+              <div className="setting-row">
+                <span>Clipboard history</span>
+                <button type="button" className="button ghost danger-text" onClick={removeUnpinned}>
+                  <Trash2 size={15} />Clear unpinned…
+                </button>
+              </div>
+            </div>
           </Section>
         </div>
 
         <div className="ws-settings-col">
-          <Section id="settings-privacy" title="Privacy & ignored apps">
+          <Section id="settings-privacy" title="Privacy">
             <label className="setting-row">
-              <span>Automatic clipboard capture</span>
-              <input
-                className="switch"
-                type="checkbox"
-                role="switch"
-                checked={status.capture_enabled}
-                onChange={event => void run(() => api.setCaptureEnabled(event.target.checked))}
-              />
-            </label>
-            <label className="setting-row">
-              <span>Show remote arrival toasts</span>
+              <span>Notify when clips arrive</span>
               <input
                 className="switch"
                 type="checkbox"
@@ -2590,14 +2583,43 @@ export function Settings({
                 onChange={event => void run(() => api.setRemoteArrivals(event.target.checked))}
               />
             </label>
+            <label className="setting-row">
+              <span>
+                Show link titles
+                <small style={{ display: "block" }}>Fetches page titles for copied links.</small>
+              </span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.url_previews_enabled}
+                onChange={event => void run(() => api.setUrlPreviewsEnabled(event.target.checked))}
+              />
+            </label>
+            <label className="setting-row">
+              <span>
+                Keep removals on this device
+                <small style={{ display: "block" }}>Removing a clip here won’t remove it from paired devices.</small>
+              </span>
+              <input
+                className="switch"
+                type="checkbox"
+                role="switch"
+                checked={status.local_only_delete}
+                onChange={event => void run(() => api.setLocalOnlyDelete(event.target.checked))}
+              />
+            </label>
             <div className="setting-row">
-              <span>Sensitive clipboard entries</span>
-              <span className="pill"><Lock size={12} />Skipped</span>
+              <span>
+                Sensitive clipboard entries
+                <small style={{ display: "block" }}>Passwords and items marked sensitive are always skipped.</small>
+              </span>
+              <span className="pill"><Lock size={12} />Protected</span>
             </div>
-            <div className="stack">
+            <div className="stack ws-settings-divider">
               <strong>Ignored apps</strong>
               {status.wayland_exclusion_limited && (
-                <small>On Wayland, source-app identification is restricted by the compositor, so per-app exclusions may not match every window.</small>
+                <small>On Wayland, the compositor restricts source-app identification, so per-app exclusions may not match every window.</small>
               )}
               <div className="pills wrap-row">
                 {status.excluded_apps.map(app => (
@@ -2643,73 +2665,58 @@ export function Settings({
 
           <Section
             id="settings-updates"
-            title="Software Updates (Sparkle)"
+            title="Software Updates"
             icon={<Sparkles size={17} />}
             headerRight={<span className="pill accent-pill">v{status.app_version}</span>}
           >
-            <div className="setting-row">
-              <div><strong>Installed version</strong><small style={{ display: "block" }}>{status.sparkle_backend}</small></div>
-            </div>
             <label className="setting-row">
-              <span>Automatically check for updates</span>
+              <span>
+                Automatically check for updates
+                <small style={{ display: "block" }}>Checks in the background and notifies you when a new version is ready.</small>
+              </span>
               <input
                 className="switch"
                 type="checkbox"
                 role="switch"
                 checked={status.auto_check_updates}
                 onChange={e =>
-                  void run(() => api.setUpdatePrefs(e.target.checked, feedUrl.trim() || status.sparkle_feed_url))
+                  void run(() => api.setUpdatePrefs(e.target.checked, ""))
                 }
               />
             </label>
-            <form className="stack" onSubmit={e => {
-              e.preventDefault();
-              const cleanFeed = feedUrl.trim();
-              if (!/^https?:\/\//i.test(cleanFeed)) {
-                notify("Enter a valid HTTPS or HTTP Appcast feed URL");
-                return;
-              }
-              void run(() => api.setUpdatePrefs(status.auto_check_updates, cleanFeed), "Update feed saved");
-            }}>
-              <label>
-                Sparkle Appcast feed URL
-                <input value={feedUrl} onChange={e => setFeedUrl(e.target.value)} placeholder="https://github.com/.../appcast.xml" />
-              </label>
-              <div className="row wrap-row">
-                <button
-                  type="button"
-                  className="button primary"
-                  disabled={checkingUpdate || installingUpdate}
-                  onClick={() => void onCheckUpdates(feedUrl.trim() || undefined, true)}
-                >
-                  <RefreshCw size={15} className={checkingUpdate ? "ws-spin" : undefined} />
-                  {checkingUpdate ? "Checking…" : "Check for Updates"}
-                </button>
-                <button type="submit" className="button secondary">Save Feed URL</button>
-              </div>
-            </form>
+            <div className="row wrap-row">
+              <button
+                type="button"
+                className="button primary"
+                disabled={checkingUpdate || installingUpdate}
+                onClick={() => void onCheckUpdates(true)}
+              >
+                <RefreshCw size={15} className={checkingUpdate ? "ws-spin" : undefined} />
+                {checkingUpdate ? "Checking…" : "Check for Updates"}
+              </button>
+            </div>
             {updateInfo && (
               <div className="trust-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                 <div className="setting-row">
                   <strong>
                     {updateInfo.update_available
-                      ? "Update available: v" + updateInfo.latest_version
+                      ? "Version " + updateInfo.latest_version + " is available"
                       : "You’re up to date (v" + updateInfo.current_version + ")"}
                   </strong>
-                  <span className="pill">
-                    {updateInfo.signature_verification_ready ? "Ed25519 Verified" : "Dev Keyless"}
-                  </span>
+                  {!updateInfo.update_available && <span className="pill cached">Up to date</span>}
                 </div>
-                {updateInfo.release_notes && <small>{updateInfo.release_notes}</small>}
+                {updateInfo.release_notes && (
+                  <small className="ws-release-notes">{updateInfo.release_notes}</small>
+                )}
                 {updateInfo.update_available && (
                   <button
                     type="button"
                     className="button primary"
                     disabled={installingUpdate}
-                    onClick={() => void onInstallUpdate(feedUrl.trim() || undefined)}
+                    onClick={() => void onInstallUpdate()}
                   >
                     <Download size={15} />
-                    {installingUpdate ? "Downloading & verifying…" : "Download & Install v" + updateInfo.latest_version}
+                    {installingUpdate ? "Downloading & verifying…" : "Update to v" + updateInfo.latest_version}
                   </button>
                 )}
               </div>
@@ -2723,213 +2730,237 @@ export function Settings({
                 </small>
               </div>
             )}
-          </Section>
-
-          <Section id="settings-shortcuts" title="Keyboard shortcuts">
-            <form className="row" onSubmit={e => {
-              e.preventDefault();
-              if (hotkeyVal.trim()) void run(() => api.setHotkey(hotkeyVal.trim()), "Global hotkey updated");
-            }}>
-              <input value={hotkeyVal} onChange={e => setHotkeyVal(e.target.value)} aria-label="Global toggle shortcut" />
-              <button className="button secondary" type="submit">Apply</button>
-            </form>
-            {status.hotkey_registered === false && (
-              <small className="danger-text" role="alert">
-                This global shortcut couldn’t be registered (another app may already use it). Try a different combination.
-              </small>
-            )}
-            <details>
-              <summary>All shortcuts</summary>
-              <dl className="shortcuts">
-                {shortcuts.map(([key, label]) => (
-                  <div className="setting-row" key={key}>
-                    <dt>{label}</dt>
-                    <dd><kbd>{key}</kbd></dd>
-                  </div>
-                ))}
-              </dl>
-            </details>
-          </Section>
-
-          <Section id="settings-plugins" title="AI / MCP Server & Plugins" icon={<Cpu size={17} />}>
-            <label className="setting-row">
-              <span>Authenticated Local MCP Server (127.0.0.1)</span>
-              <input
-                className="switch"
-                type="checkbox"
-                role="switch"
-                checked={status.mcp_running}
-                onChange={e =>
-                  void run(
-                    () => api.setMcpEnabled(e.target.checked),
-                    e.target.checked ? "MCP server started" : "MCP server stopped",
-                  )
-                }
-              />
-            </label>
-            {status.mcp_running && status.mcp_addr && (
-              <div className="stack">
-                <div className="setting-row">
-                  <small className="mono">{status.mcp_addr}</small>
-                  <button
-                    type="button"
-                    className="button ghost"
-                    onClick={() => copyValue(status.mcp_addr!, notify, "MCP endpoint copied")}
-                  >
-                    <Copy size={14} />Copy URL
-                  </button>
-                </div>
-                {status.mcp_token && (
-                  <div className="setting-row">
-                    <small className="mono">Bearer {status.mcp_token.slice(0, 12)}…</small>
-                    <button
-                      type="button"
-                      className="button ghost"
-                      onClick={() => copyValue(status.mcp_token!, notify, "MCP token copied")}
-                    >
-                      <Copy size={14} />Copy Token
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-            <div className="stack">
-              <div className="setting-row">
-                <div className="row"><Puzzle size={14} aria-hidden="true" /><strong>External Script Plugins ({plugins.length})</strong></div>
-                <button type="button" className="button ghost" disabled={refreshingPlugins} onClick={() => void reloadPlugins()}>
-                  <RefreshCw size={13} className={refreshingPlugins ? "ws-spin" : undefined} aria-hidden="true" />
-                  {refreshingPlugins ? "Refreshing…" : "Refresh"}
-                </button>
-              </div>
-              {plugins.length === 0 ? (
-                <small>Drop plugin manifests into your UniSync plugins folder, then click Refresh to approve and run them from the clip inspector.</small>
-              ) : (
-                plugins.map(p => (
-                  <div className="setting-row" key={p.id}>
-                    <div><strong>{p.name}</strong> <small>v{p.version} · {p.description}</small></div>
-                    {p.approved && !p.needs_reapproval ? (
-                      <button
-                        type="button"
-                        className="button ghost danger-text"
-                        onClick={() =>
-                          void run(() => api.revokePlugin(p.id).then(() => reloadPlugins()))
-                        }
-                      >
-                        Revoke
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="button secondary"
-                        onClick={() =>
-                          void run(() =>
-                            api.approvePlugin(p.id, p.version).then(() => reloadPlugins()),
-                          )
-                        }
-                      >
-                        Approve
-                      </button>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-          </Section>
-
-          <Section id="settings-data" title="Data, retention & backup">
-            <label className="setting-row">
-              <span>Launch at login</span>
-              <input
-                className="switch"
-                type="checkbox"
-                role="switch"
-                checked={status.autostart}
-                onChange={event => void run(() => api.setAutostart(event.target.checked))}
-              />
-            </label>
-            <form className="ws-retention-form" onSubmit={e => {
-              e.preventDefault();
-              const parsedDays = Number(ttlDays);
-              const parsedMb = Number(maxMb);
-              const days = Number.isFinite(parsedDays) ? Math.max(1, Math.min(365, Math.round(parsedDays))) : 7;
-              const mb = Number.isFinite(parsedMb) ? Math.max(128, Math.min(102_400, Math.round(parsedMb))) : 2048;
-              setTtlDays(String(days));
-              setMaxMb(String(mb));
-              void run(
-                () => api.setRetentionPolicy(days, mb),
-                "Retention policy saved",
-              );
-            }}>
-              <label>
-                Media TTL (days)
-                <input type="number" min={1} max={365} value={ttlDays} onChange={e => setTtlDays(e.target.value)} />
-              </label>
-              <label>
-                Max cache (MB)
-                <input type="number" min={128} max={102400} value={maxMb} onChange={e => setMaxMb(e.target.value)} />
-              </label>
-              <button className="button secondary" type="submit">Save retention</button>
-            </form>
-            <div className="setting-row">
-              <span>Clipboard history</span>
-              <button type="button" className="button ghost danger-text" onClick={removeUnpinned}>
-                <Trash2 size={15} />Clear unpinned…
-              </button>
-            </div>
-            <div className="stack ws-settings-divider">
-              <label>
-                Encrypted backup passphrase
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder="Enter a passphrase to encrypt or decrypt backups"
-                  value={passphrase}
-                  onChange={event => setPassphrase(event.target.value)}
-                />
-              </label>
-              {strength && (
-                <div className={"ws-passphrase-meter is-" + strength.level} role="status">
-                  <span className="ws-passphrase-bar" aria-hidden="true"><i /></span>
-                  <small>{strength.label}</small>
-                </div>
-              )}
-              <div className="row wrap-row">
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy || !passphrase.trim()}
-                  onClick={() => void backup(false)}
-                >
-                  <Download size={15} />Export backup
-                </button>
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy || !passphrase.trim()}
-                  onClick={() => void backup(true)}
-                >
-                  <Upload size={15} />Import backup
-                </button>
-              </div>
-            </div>
             <div className="setting-row ws-settings-divider">
               <div className="row"><Brand size={20} /><strong>UniSync v{status.app_version}</strong></div>
-              <span className="pill">100% free · GPL-3.0</span>
+              <span className="pill">Open Source · GPL-3.0</span>
             </div>
+          </Section>
+
+          <Section id="settings-advanced" title="Advanced">
+            <details
+              className="ws-advanced-details"
+              open={advancedOpen}
+              onToggle={event => setAdvancedOpen(event.currentTarget.open)}
+            >
+              <summary>Backups, custom relay, developer tools &amp; diagnostics</summary>
+              <div className="stack ws-advanced-body">
+                <div className="stack">
+                  <strong>Encrypted backup</strong>
+                  <small>Export or restore your clipboard history as a passphrase-encrypted archive.</small>
+                  <div className="row wrap-row">
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy}
+                      onClick={() => setBackupModal("export")}
+                    >
+                      <Download size={15} />Export backup…
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy}
+                      onClick={() => setBackupModal("import")}
+                    >
+                      <Upload size={15} />Import backup…
+                    </button>
+                  </div>
+                </div>
+
+                <div className="stack ws-settings-divider">
+                  <strong>Custom relay server</strong>
+                  <form className="stack" onSubmit={event => {
+                    event.preventDefault();
+                    const cleanUrl = relay.trim();
+                    if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
+                      notify("Enter an HTTP or HTTPS relay address");
+                      return;
+                    }
+                    const nextToken = token.trim();
+                    void run(
+                      () => api.configureRelay(cleanUrl || null, nextToken || null, false),
+                      cleanUrl ? "Relay settings saved" : "Relay cleared",
+                    ).then(ok => { if (ok) setToken(""); });
+                  }}>
+                    <div className="ws-field-grid">
+                      <label>
+                        Relay URL
+                        <input value={relay} onChange={event => setRelay(event.target.value)} placeholder="https://relay.example.com" />
+                      </label>
+                      <label>
+                        <span>
+                          Access token {status.relay_token_configured ? <span className="pill cached" style={{ marginInlineStart: 6 }}>Saved</span> : null}
+                        </span>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={token}
+                          placeholder={status.relay_token_configured ? "Leave blank to keep saved token" : "Optional access token"}
+                          onChange={event => setToken(event.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="setting-row wrap-row">
+                      <small>Your relay only sees encrypted data. Leaving the token blank keeps your saved token.</small>
+                      <div className="row">
+                        {status.relay_token_configured && (
+                          <button
+                            type="button"
+                            className="button ghost danger-text"
+                            onClick={() =>
+                              void run(
+                                () => api.configureRelay(status.relay_url, null, true),
+                                "Saved relay token cleared",
+                              )
+                            }
+                          >
+                            Clear token
+                          </button>
+                        )}
+                        <button className="button secondary" type="submit">Save relay</button>
+                      </div>
+                    </div>
+                  </form>
+                </div>
+
+                <div className="stack ws-settings-divider">
+                  <div className="row"><Cpu size={15} aria-hidden="true" /><strong>Developer &amp; integrations</strong></div>
+                  <label className="setting-row">
+                    <span>Local MCP server (127.0.0.1)</span>
+                    <input
+                      className="switch"
+                      type="checkbox"
+                      role="switch"
+                      checked={status.mcp_running}
+                      onChange={e =>
+                        void run(
+                          () => api.setMcpEnabled(e.target.checked),
+                          e.target.checked ? "MCP server started" : "MCP server stopped",
+                        )
+                      }
+                    />
+                  </label>
+                  {status.mcp_running && status.mcp_addr && (
+                    <div className="stack">
+                      <div className="setting-row">
+                        <small className="mono">{status.mcp_addr}</small>
+                        <button
+                          type="button"
+                          className="button ghost"
+                          onClick={() => copyValue(status.mcp_addr!, notify, "MCP endpoint copied")}
+                        >
+                          <Copy size={14} />Copy URL
+                        </button>
+                      </div>
+                      {status.mcp_token && (
+                        <div className="setting-row">
+                          <small className="mono">Token {status.mcp_token.slice(0, 12)}…</small>
+                          <button
+                            type="button"
+                            className="button ghost"
+                            onClick={() => copyValue(status.mcp_token!, notify, "MCP token copied")}
+                          >
+                            <Copy size={14} />Copy Token
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div className="stack">
+                    <div className="setting-row">
+                      <div className="row"><Puzzle size={14} aria-hidden="true" /><strong>Script plugins ({plugins.length})</strong></div>
+                      <button type="button" className="button ghost" disabled={refreshingPlugins} onClick={() => void reloadPlugins()}>
+                        <RefreshCw size={13} className={refreshingPlugins ? "ws-spin" : undefined} aria-hidden="true" />
+                        {refreshingPlugins ? "Refreshing…" : "Refresh"}
+                      </button>
+                    </div>
+                    {plugins.length === 0 ? (
+                      <small>Place plugin manifests in your UniSync plugins folder, then click Refresh to approve and run them from Clip Details.</small>
+                    ) : (
+                      plugins.map(p => (
+                        <div className="setting-row" key={p.id}>
+                          <div><strong>{p.name}</strong> <small>v{p.version} · {p.description}</small></div>
+                          {p.approved && !p.needs_reapproval ? (
+                            <button
+                              type="button"
+                              className="button ghost danger-text"
+                              onClick={() =>
+                                void run(() => api.revokePlugin(p.id).then(() => reloadPlugins()))
+                              }
+                            >
+                              Revoke
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="button secondary"
+                              onClick={() =>
+                                void run(() =>
+                                  api.approvePlugin(p.id, p.version).then(() => reloadPlugins()),
+                                )
+                              }
+                            >
+                              Approve
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div className="stack ws-settings-divider">
+                  <strong>Connection diagnostics</strong>
+                  <small className="mono break-word">
+                    Listen: {status.quic_addr} · Circle: {status.circle_id.slice(0, 12) || "—"} (epoch {status.circle_epoch})
+                  </small>
+                  {status.iroh_node_id && (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => copyValue(status.iroh_node_id!, notify, "Device ID copied")}
+                    >
+                      <Copy size={14} />Copy remote device ID
+                    </button>
+                  )}
+                  <div className="stack">
+                    {status.peers.filter(peer => !peer.is_self).map(peer => (
+                      <div className="setting-row" key={peer.device_id}>
+                        <span>
+                          {peer.device_name}
+                          <small style={{ display: "block" }}>{presenceDetail(peer)}</small>
+                        </span>
+                        <Transport peer={peer} showTier />
+                      </div>
+                    ))}
+                    {status.peers.filter(peer => !peer.is_self).length === 0 && (
+                      <small>No paired devices yet.</small>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </details>
           </Section>
         </div>
       </div>
 
-      {importPath && <Modal title="Import encrypted backup?" description="UniSync will add the clips from this backup to your history."
-        action="Import backup" cancel={() => setImportPath("")}
+      {backupModal && (
+        <BackupPassphraseModal
+          mode={backupModal}
+          busy={busy}
+          onCancel={() => setBackupModal(null)}
+          onSubmit={secret => void handleBackupSubmit(backupModal, secret)}
+        />
+      )}
+
+      {importRequest && <Modal title="Import encrypted backup?" description="UniSync will add the clips from this backup to your history."
+        action="Import backup" cancel={() => setImportRequest(null)}
         confirm={() => {
-          const path = importPath;
-          const secret = passphrase;
-          setImportPath("");
+          const req = importRequest;
+          setImportRequest(null);
           void run(async () => {
-            const added = await api.importBackup(path, secret);
+            const added = await api.importBackup(req.path, req.passphrase);
             notify("Backup imported", added + " clips added");
-            setPassphrase("");
           });
         }} />}
     </div>

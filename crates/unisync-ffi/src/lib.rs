@@ -1536,7 +1536,7 @@ pub mod core_bridge {
     ) -> String {
         let Some(pub_key) = pinned_sparkle_public_key() else {
             return err_str(
-                "This dev build has no pinned Sparkle Ed25519 key (SUPublicEDKey); download from GitHub Releases",
+                "Automatic updates are unavailable in this build. Download the latest release from GitHub.",
             );
         };
         let url = feed_url

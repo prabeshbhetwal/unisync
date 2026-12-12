@@ -267,12 +267,12 @@ describe("workspace pure helpers", () => {
     ]);
 
     const lan = peerPresenceSummary(sorted[1]);
-    expect(lan.statusLabel).toBe("LAN");
-    expect(lan.detail).toContain("Online on LAN");
+    expect(lan.statusLabel).toBe("Online");
+    expect(lan.detail).toBe("Windows · Online");
 
     const seen = peerPresenceSummary(sorted[2]);
-    expect(seen.statusLabel).toBe("Seen on LAN");
-    expect(seen.detail).not.toContain("Online");
+    expect(seen.statusLabel).toBe("Nearby");
+    expect(seen.detail).toBe("Android · Nearby on this network");
 
     const offline = peerPresenceSummary(sorted[3], Date.now());
     expect(offline.statusLabel).toBe("Offline");
@@ -386,12 +386,12 @@ describe("workspace pure helpers", () => {
     expect(defaultLimitMibForPlatform("Android")).toBe(10);
     expect(defaultLimitMibForPlatform("iOS")).toBe(5);
 
-    expect(formatPolicyLimit(100 * MIB_BYTES)).toBe("100 MiB");
-    expect(formatPolicyLimit(1024 * MIB_BYTES)).toBe("1 GiB");
+    expect(formatPolicyLimit(100 * MIB_BYTES)).toBe("100 MB");
+    expect(formatPolicyLimit(1024 * MIB_BYTES)).toBe("1 GB");
     expect(describeClipboardPolicy({ mode: "off", limit_bytes: 0 })).toBe("Off (history only)");
     expect(describeClipboardPolicy({ mode: "text_only", limit_bytes: 0 })).toBe("Text and links only");
     expect(describeClipboardPolicy({ mode: "size_limit", limit_bytes: 25 * MIB_BYTES })).toBe(
-      "Text + attachments up to 25 MiB",
+      "Text + attachments up to 25 MB",
     );
 
     expect(limitBytesToMibInput(50 * MIB_BYTES, "Windows")).toBe("50");
@@ -572,12 +572,16 @@ describe("workspace SSR regressions", () => {
 
     expect(html).toContain("Alpha Pad");
     expect(html).toContain("654 321");
-    expect(html).toContain("Connection address");
+    expect(html).toContain("Pair manually with device address");
     expect(html).toContain("192.168.10.20:51820");
     expect(html).toContain("Copy address");
     expect(html).toContain("Copy ID");
-    expect(html).toContain(">Windows · Online on LAN<");
-    expect(html).toContain(">Android · Seen on LAN<");
+    expect(html).toContain(">Windows · Online<");
+    expect(html).toContain(">Android · Nearby on this network<");
+    expect(html).not.toContain("Signed epoch");
+    expect(html).not.toContain("Copy iroh Node ID");
+    expect(html).not.toContain("Address or iroh Node ID");
+    expect(html).not.toContain("Circle circle-synth");
     expect(html).not.toMatch(/<small[^>]*>[^<]*Direct lookup ready/);
   });
 
@@ -606,7 +610,7 @@ describe("workspace SSR regressions", () => {
     expect(activeHtml).toContain("PP");
     expect(activeHtml).toContain("A0");
     expect(activeHtml).toContain("Lab Workstation");
-    expect(activeHtml).toContain("Seen on LAN");
+    expect(activeHtml).toContain("Nearby");
     expect(activeHtml).toContain("Offline");
 
     const idleHtml = renderToStaticMarkup(
@@ -647,13 +651,27 @@ describe("workspace SSR regressions", () => {
     expect(traySource).not.toContain("Send Files");
   });
 
-  test("Settings renders responsive multi-column layout and preserves all sections", () => {
+  test("Settings renders streamlined 5-section layout without Sparkle/Appcast clutter", () => {
     const html = renderToStaticMarkup(
       React.createElement(Settings, {
         status: makeStatus(),
         appearance: defaultAppearance,
         changeAppearance: () => {},
-        updateInfo: null,
+        updateInfo: {
+          current_version: "0.5.1",
+          latest_version: "0.5.1",
+          update_available: false,
+          feed_url: "https://example.invalid/appcast.xml",
+          backend: "Automatic updates (macOS)",
+          native_sparkle_active: true,
+          signature_verification_ready: true,
+          release_notes: null,
+          pub_date: null,
+          download_url: null,
+          download_size_bytes: null,
+          ed_signature: null,
+          sha256: null,
+        },
         updateProgress: null,
         checkingUpdate: false,
         installingUpdate: false,
@@ -666,21 +684,30 @@ describe("workspace SSR regressions", () => {
     );
     expect(html).toContain("ws-settings-page");
     expect(html).toContain("ws-settings-columns");
+    expect(html).toContain("General");
     expect(html).toContain("Appearance");
     expect(html).toContain('<span data-text="Dark">Dark</span>');
+    expect(html).toContain("Sync &amp; Clipboard");
+    expect(html).toContain("Save clipboard history");
+    expect(html).toContain("Sync clipboard with paired devices");
+    expect(html).toContain('aria-label="Automatic clipboard sync" checked=""');
     expect(html).toContain("Automatic paste &amp; downloads");
-    expect(html).toContain("Use on this device");
     expect(html).toContain("Apply to all paired devices");
     expect(html).toContain("Off (history only)");
     expect(html).toContain("Text and links only");
     expect(html).toContain("Text + attachments up to limit");
-    expect(html).toContain("Device &amp; Sync");
-    expect(html).toContain('aria-label="Automatic clipboard sync" checked=""');
-    expect(html).toContain("Privacy &amp; ignored apps");
-    expect(html).toContain("Software Updates (Sparkle)");
-    expect(html).toContain("Keyboard shortcuts");
-    expect(html).toContain("AI / MCP Server &amp; Plugins");
-    expect(html).toContain("Data, retention &amp; backup");
+    expect(html).toContain("Privacy");
+    expect(html).toContain("Software Updates");
+    expect(html).toContain("Advanced");
+    expect(html).toContain("ws-advanced-details");
+    // Removed internal/developer clutter from primary consumer Settings
+    expect(html).not.toContain("Software Updates (Sparkle)");
+    expect(html).not.toContain("Sparkle Appcast feed URL");
+    expect(html).not.toContain("Save Feed URL");
+    expect(html).not.toContain("Ed25519 Verified");
+    expect(html).not.toContain("Dev Keyless");
+    expect(html).not.toContain("Media TTL (days)");
+    expect(html).not.toContain("Use on this device");
   });
 
   test("Settings shows shared rule badge vs local override of shared rule clearly", () => {
@@ -739,7 +766,7 @@ describe("workspace SSR regressions", () => {
     expect(overriddenHtml).toContain("This device");
     expect(overriddenHtml).toContain("overriding the shared Circle rule");
     expect(overriddenHtml).toContain("Off (history only)");
-    expect(overriddenHtml).toContain("Text + attachments up to 25 MiB");
+    expect(overriddenHtml).toContain("Text + attachments up to 25 MB");
   });
 
   test("ClipCard and Inspector show on-demand, offline, and Keep offline states for files and images", () => {
@@ -1052,14 +1079,12 @@ describe("workspace SSR regressions", () => {
     const copyMatches = html.match(/class="ws-policy-option-copy"/g) ?? [];
     expect(copyMatches.length).toBe(3);
 
-    // Data, retention & backup markup & passphrase placeholder
+    // Storage & retention markup and modal-driven backup buttons under Advanced
     expect(html).toContain('class="ws-retention-form"');
-    expect(html).toContain("Media TTL (days)");
-    expect(html).toContain("Max cache (MB)");
-    expect(html).toContain("Save retention");
-    expect(html).toContain('placeholder="Enter a passphrase to encrypt or decrypt backups"');
-    expect(html).toContain("Export backup");
-    expect(html).toContain("Import backup");
+    expect(html).toContain("Keep media for (days)");
+    expect(html).toContain("Storage limit (MB)");
+    expect(html).toContain("Export backup…");
+    expect(html).toContain("Import backup…");
 
     // styles.css excludes radio inputs from text-input/full-width label rules & scopes form button alignment to form.stack
     const stylesCss = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");

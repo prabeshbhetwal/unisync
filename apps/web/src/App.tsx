@@ -514,7 +514,7 @@ export default function App() {
     try {
       if (item) {
         await send(session, item);
-        notify("Sent · E2EE");
+        notify("Sent · Encrypted");
       } else {
         const { clips, skipped, nextSeq } = await receive(session);
         if (session !== sessionRef.current) return;
@@ -711,9 +711,9 @@ export default function App() {
         ? "Pinned"
         : labels[filter];
   const status = syncing
-    ? "E2EE · syncing"
+    ? "Encrypted · syncing"
     : session
-      ? "E2EE · via relay"
+      ? "Encrypted · via relay"
       : "Local only";
   const statusDetail = session
     ? `End-to-end encrypted via ${session.base}. Keys stay in this browser tab.`
@@ -1134,8 +1134,8 @@ export default function App() {
                     Browser workspace
                   </h2>
                   <p>
-                    {active.length} clips stored in encrypted IndexedDB on this
-                    device.
+                    {active.length} clips stored locally in encrypted browser
+                    storage.
                   </p>
                   <button type="button" onClick={() => setWelcome(true)}>
                     About local storage
@@ -1147,7 +1147,7 @@ export default function App() {
         )}
       </div>
       <footer>
-        <LockKeyhole aria-hidden="true" /> Zero-knowledge: your relay sees encrypted blobs only. Keys never leave this browser. <span>UniSync Web</span>
+        <LockKeyhole aria-hidden="true" /> End-to-end encrypted: your relay only sees encrypted data. Keys never leave this browser. <span>UniSync Web</span>
       </footer>
       <nav className="bottom-nav" aria-label="Mobile tabs">
         <button

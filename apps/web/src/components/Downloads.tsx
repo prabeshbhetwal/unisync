@@ -41,14 +41,14 @@ const platforms = [
   },
   {
     name: "iOS",
-    format: "XCFramework & SwiftUI app",
+    format: "iOS app",
     ext: /ios.*\.(zip|ipa)$/i,
     folder: "ios",
     Icon: Monitor,
   },
   {
     name: "Browser extension",
-    format: "Chrome · Edge · Firefox (MV3 zip)",
+    format: "Chrome · Edge · Firefox",
     ext: /extension.*\.zip$/i,
     folder: "extension",
     Icon: Globe,
@@ -93,20 +93,12 @@ export function Downloads() {
       </div>
       <h1>Apps &amp; Downloads</h1>
       <p>
-        UniSync on every screen. 100% free and open source under
-        GPL-3.0-or-later. $0 forever.
+        UniSync on every screen. Free and open source (GPL-3.0).
       </p>
       <div className="actions">
         <button onClick={find}>Find published installers</button>
         <a href={repo + "/releases"} target="_blank" rel="noreferrer">
           GitHub Releases <ArrowUpRight />
-        </a>
-        <a
-          href={repo + "/releases/latest/download/appcast.xml"}
-          target="_blank"
-          rel="noreferrer"
-        >
-          Sparkle Appcast <ArrowUpRight />
         </a>
       </div>
       <p role="status">{status}</p>

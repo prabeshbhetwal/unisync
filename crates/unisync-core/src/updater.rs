@@ -92,6 +92,8 @@ impl UpdateTarget {
             } else {
                 "aarch64"
             }
+        } else if cfg!(target_arch = "arm") && os == "android" {
+            "armeabi-v7a"
         } else if cfg!(target_arch = "x86_64") {
             "x86_64"
         } else {
@@ -532,6 +534,7 @@ fn normalize_arch(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "arm64" | "aarch64" => "aarch64".to_string(),
         "arm64-v8a" => "arm64-v8a".to_string(),
+        "arm" | "armv7" | "armeabi-v7a" => "armeabi-v7a".to_string(),
         "x64" | "amd64" | "x86_64" => "x86_64".to_string(),
         "universal" | "all" | "any" => "universal".to_string(),
         other => other.to_string(),
@@ -662,15 +665,23 @@ pub async fn check_sparkle_appcast(
         .map(|k| !k.trim().is_empty())
         .unwrap_or(false);
 
-    let backend = if target.os == "macos" {
-        "Sparkle Appcast 2.0 (Ed25519)".to_string()
-    } else {
-        format!("Sparkle Appcast 2.0 (Ed25519 · {})", target.os)
+    let backend = match target.os.as_str() {
+        "macos" => "Automatic updates (macOS)".to_string(),
+        "windows" => "Automatic updates (Windows)".to_string(),
+        "linux" => "Automatic updates (Linux)".to_string(),
+        "android" => "Automatic updates (Android)".to_string(),
+        "ios" => "Automatic updates (iOS)".to_string(),
+        other => format!("Automatic updates ({other})"),
     };
 
     match best {
         Some(item) => {
             let update_available = is_newer_version(&item.short_version, current_version);
+            let plain_notes = item
+                .release_notes
+                .as_deref()
+                .map(release_notes_to_plain_text)
+                .filter(|s| !s.is_empty());
             Ok(UpdateCheckResult {
                 current_version: current_version.to_string(),
                 latest_version: item.short_version.clone(),
@@ -678,7 +689,7 @@ pub async fn check_sparkle_appcast(
                 feed_url: feed_url.to_string(),
                 backend,
                 signature_verification_ready: key_ready,
-                release_notes: item.release_notes.clone(),
+                release_notes: plain_notes,
                 pub_date: item.pub_date.clone(),
                 download_url: Some(item.enclosure.url.clone()),
                 download_size_bytes: Some(item.enclosure.length),
@@ -967,6 +978,305 @@ pub fn apply_verified_update(downloaded: &UpdateDownloadResult) -> Result<String
             path.display()
         ))
     }
+}
+
+// -----------------------------------------------------------------------------
+// Changelog Extraction & Sparkle 2 HTML Release Notes Rendering
+// -----------------------------------------------------------------------------
+
+/// Formats a UNIX timestamp (seconds since 1970-01-01T00:00:00Z) as an RFC 2822 UTC date
+/// string suitable for RSS `<pubDate>` in Sparkle 2 `appcast.xml`.
+pub fn format_rfc2822_utc(unix_secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days_since_epoch = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let dow = DAYS[(days_since_epoch.rem_euclid(7)) as usize];
+
+    // Howard Hinnant civil-from-days algorithm (UTC).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!(
+        "{dow}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} +0000",
+        MONTHS[(month - 1) as usize]
+    )
+}
+
+/// Formats the current UTC wall-clock time as an RFC 2822 `<pubDate>` string.
+pub fn format_rfc2822_utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_rfc2822_utc(secs)
+}
+
+/// Extracts the Markdown body for a specific release version from a Keep-a-Changelog
+/// `CHANGELOG.md` document (matching headings like `## [0.5.1] - 2026-12-11`, `## [v0.5.1]`,
+/// or `## 0.5.1`). Returns `None` if the version heading is missing or its body has no content.
+pub fn extract_changelog_section(changelog_md: &str, version: &str) -> Option<String> {
+    let target = version.trim().trim_start_matches(['v', 'V']);
+    if target.is_empty() {
+        return None;
+    }
+
+    let mut capturing = false;
+    let mut lines = Vec::new();
+    for raw_line in changelog_md.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            if capturing {
+                break;
+            }
+            let token = heading
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim_start_matches(['v', 'V']);
+            if token.eq_ignore_ascii_case(target) {
+                capturing = true;
+            }
+            continue;
+        }
+        if capturing {
+            lines.push(raw_line);
+        }
+    }
+
+    if !capturing {
+        return None;
+    }
+
+    let body = lines.join("\n").trim().to_string();
+    let has_meaningful_line = body.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    if body.is_empty() || !has_meaningful_line {
+        return None;
+    }
+    Some(body)
+}
+
+fn format_inline_markdown_html(input: &str) -> String {
+    let escaped = xml_escape(input);
+    let mut out = String::with_capacity(escaped.len() + 16);
+    let chars: Vec<char> = escaped.chars().collect();
+    let mut i = 0;
+    let mut in_code = false;
+    let mut in_bold = false;
+
+    while i < chars.len() {
+        if chars[i] == '`' {
+            if in_code {
+                out.push_str("</code>");
+            } else {
+                out.push_str("<code>");
+            }
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            if in_bold {
+                out.push_str("</strong>");
+            } else {
+                out.push_str("<strong>");
+            }
+            in_bold = !in_bold;
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if in_code {
+        out.push_str("</code>");
+    }
+    if in_bold {
+        out.push_str("</strong>");
+    }
+    out
+}
+
+/// Renders Markdown release notes into self-contained, Light/Dark-aware HTML suitable for
+/// Sparkle 2's native macOS release notes WebView inside `<description><![CDATA[...]]></description>`.
+pub fn render_sparkle_release_notes_html(version: &str, markdown_notes: &str) -> String {
+    let clean_ver = version.trim().trim_start_matches(['v', 'V']);
+    let mut body = String::new();
+    let mut in_list = false;
+
+    for raw_line in markdown_notes.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            continue;
+        }
+
+        if let Some(h3) = line.strip_prefix("### ") {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            body.push_str(&format!("<h3>{}</h3>\n", format_inline_markdown_html(h3.trim())));
+        } else if let Some(h2) = line.strip_prefix("## ") {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            body.push_str(&format!("<h2>{}</h2>\n", format_inline_markdown_html(h2.trim())));
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            if !in_list {
+                body.push_str("<ul>\n");
+                in_list = true;
+            }
+            body.push_str(&format!(
+                "  <li>{}</li>\n",
+                format_inline_markdown_html(item.trim())
+            ));
+        } else {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            body.push_str(&format!("<p>{}</p>\n", format_inline_markdown_html(line)));
+        }
+    }
+    if in_list {
+        body.push_str("</ul>\n");
+    }
+
+    format!(
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<style>\n\
+:root {{ color-scheme: light dark; }}\n\
+body {{ font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; font-size: 13px; line-height: 1.5; margin: 0; padding: 14px 16px; color: #1c1e24; }}\n\
+h1 {{ font-size: 16px; font-weight: 600; margin: 0 0 10px; }}\n\
+h2, h3 {{ font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #4f46e5; margin: 14px 0 6px; }}\n\
+ul {{ margin: 0 0 8px; padding-left: 18px; }}\n\
+li {{ margin: 4px 0; }}\n\
+p {{ margin: 6px 0; }}\n\
+code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 1px 4px; border-radius: 4px; background: rgba(127,127,127,0.14); }}\n\
+@media (prefers-color-scheme: dark) {{ body {{ color: #eceef2; }} h2, h3 {{ color: #818cf8; }} }}\n\
+</style>\n</head>\n<body>\n<h1>What&apos;s New in UniSync {ver}</h1>\n{body}</body>\n</html>",
+        ver = xml_escape(clean_ver),
+    )
+}
+
+/// Converts HTML Sparkle release notes into clean, readable plain text for non-WebView
+/// update UIs (Windows, Linux, Android, iOS, CLI), while leaving plain-text notes intact.
+pub fn release_notes_to_plain_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains('<') {
+        return trimmed.to_string();
+    }
+
+    // Drop <head>...</head> and <style>...</style> blocks completely.
+    let mut cleaned = strip_html_block(trimmed, "style");
+    cleaned = strip_html_block(&cleaned, "head");
+    cleaned = strip_html_block(&cleaned, "script");
+
+    // Convert structural HTML tags into line breaks and bullet markers before stripping tags.
+    for (needle, repl) in [
+        ("</h1>", "\n\n"),
+        ("</h2>", "\n"),
+        ("</h3>", "\n"),
+        ("</p>", "\n"),
+        ("<br>", "\n"),
+        ("<br/>", "\n"),
+        ("<br />", "\n"),
+        ("<li>", "• "),
+        ("</li>", "\n"),
+        ("</ul>", "\n"),
+        ("</ol>", "\n"),
+    ] {
+        cleaned = replace_ascii_case_insensitive(&cleaned, needle, repl);
+    }
+
+    let mut stripped = String::with_capacity(cleaned.len());
+    let mut in_tag = false;
+    for ch in cleaned.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => stripped.push(ch),
+            _ => {}
+        }
+    }
+
+    let unescaped = xml_unescape(&stripped).replace("&nbsp;", " ");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    for line in unescaped.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !prev_blank {
+                out_lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            out_lines.push(t.to_string());
+            prev_blank = false;
+        }
+    }
+    while out_lines.last().is_some_and(|l| l.is_empty()) {
+        out_lines.pop();
+    }
+    out_lines.join("\n")
+}
+
+fn strip_html_block(input: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut rest = input;
+    let mut out = String::with_capacity(input.len());
+    while let Some(start) = find_ascii_case_insensitive(rest, &open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        if let Some(end) = find_ascii_case_insensitive(after, &close) {
+            rest = &after[end + close.len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.to_ascii_lowercase();
+    let n = needle.to_ascii_lowercase();
+    h.find(&n)
+}
+
+fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, needle) {
+        out.push_str(&rest[..pos]);
+        out.push_str(replacement);
+        rest = &rest[pos + needle.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 // -----------------------------------------------------------------------------
@@ -1283,6 +1593,105 @@ mod tests {
         );
         assert!(
             validate_update_redirect(std::slice::from_ref(&http_loopback), &http_loopback).is_ok()
+        );
+    }
+
+    #[test]
+    fn changelog_extraction_and_sparkle_html_roundtrip() {
+        let md = r#"# Changelog
+
+## [Unreleased]
+
+### Added
+- Future item
+
+## [0.5.1] - 2026-12-11
+
+### Added
+- Re-copied clips jump back to **top** of history.
+- Live device renames across `Circle` <devices>.
+
+### Fixed
+- Alignment polish.
+
+## [0.5.0] - 2026-12-10
+
+### Added
+- Initial hardening.
+"#;
+
+        let section = extract_changelog_section(md, "v0.5.1").expect("should extract 0.5.1");
+        assert!(section.contains("### Added"));
+        assert!(section.contains("Re-copied clips"));
+        assert!(!section.contains("Future item"));
+        assert!(!section.contains("Initial hardening"));
+
+        assert!(extract_changelog_section(md, "9.9.9").is_none());
+        assert!(extract_changelog_section("## [1.0.0]\n\n### Added\n", "1.0.0").is_none());
+
+        let html = render_sparkle_release_notes_html("0.5.1", &section);
+        assert!(html.contains("<h1>What&apos;s New in UniSync 0.5.1</h1>"));
+        assert!(html.contains("<h3>Added</h3>"));
+        assert!(html.contains("<strong>top</strong>"));
+        assert!(html.contains("<code>Circle</code> &lt;devices&gt;."));
+        assert!(html.contains("prefers-color-scheme: dark"));
+
+        let plain = release_notes_to_plain_text(&html);
+        assert!(!plain.contains("<style"));
+        assert!(!plain.contains("color-scheme"));
+        assert!(plain.contains("What's New in UniSync 0.5.1"));
+        assert!(plain.contains("Added"));
+        assert!(plain.contains("• Re-copied clips jump back to top of history."));
+        assert!(plain.contains("• Live device renames across Circle <devices>."));
+        assert!(plain.contains("Fixed"));
+        assert!(plain.contains("• Alignment polish."));
+
+        // Plain-text notes pass through unchanged.
+        assert_eq!(release_notes_to_plain_text("Bug fixes"), "Bug fixes");
+        assert_eq!(format_rfc2822_utc(0), "Thu, 01 Jan 1970 00:00:00 +0000");
+        assert_eq!(
+            format_rfc2822_utc(1_796_644_800),
+            "Mon, 07 Dec 2026 12:00:00 +0000"
+        );
+    }
+
+    #[test]
+    fn android_universal_apk_matches_all_abis_and_download_serializes_saved_path() {
+        let item = SparkleItem {
+            title: "UniSync 0.5.2 (android universal)".into(),
+            version: "0.5.2".into(),
+            short_version: "0.5.2".into(),
+            channel: None,
+            minimum_system_version: None,
+            pub_date: None,
+            release_notes: None,
+            enclosure: SparkleEnclosure {
+                url: "https://github.com/prabeshbhetwal/unisync/releases/download/v0.5.2/UniSync-0.5.2-android.apk".into(),
+                length: 1234,
+                mime_type: "application/vnd.android.package-archive".into(),
+                os: Some("android".into()),
+                arch: Some("universal".into()),
+                ed_signature: Some("sig".into()),
+                sha256: Some("abc".into()),
+            },
+        };
+        for arch in ["arm64-v8a", "armeabi-v7a", "arm", "x86_64"] {
+            let target = UpdateTarget::for_platform("android", arch);
+            let picked = select_best_update(std::slice::from_ref(&item), &target, false);
+            assert!(picked.is_some(), "universal APK must match android/{arch}");
+        }
+
+        let dl = UpdateDownloadResult {
+            version: "0.5.2".into(),
+            saved_path: PathBuf::from("/cache/updates/UniSync-0.5.2-android.apk"),
+            size_bytes: 1234,
+            verified_ed25519: true,
+            sha256_hex: "abc".into(),
+        };
+        let json = serde_json::to_value(&dl).unwrap();
+        assert_eq!(
+            json.get("saved_path").and_then(|v| v.as_str()),
+            Some("/cache/updates/UniSync-0.5.2-android.apk")
         );
     }
 }

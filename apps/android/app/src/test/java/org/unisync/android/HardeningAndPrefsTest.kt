@@ -487,6 +487,31 @@ class HardeningAndPrefsTest {
         assertEquals(UniSyncIcons.TransfersOutlined, AppTab.SEND.unselectedIcon)
     }
 
+    @Test
+    fun parseVerifiedUpdatePathReadsSavedPathFromNativeBridgeResponse() {
+        val okSavedPath = JSONObject(
+            """{
+                "ok": true,
+                "data": {
+                    "version": "0.5.2",
+                    "saved_path": "/data/user/0/org.unisync.android/cache/updates/UniSync-0.5.2-android.apk",
+                    "size_bytes": 72447260,
+                    "verified_ed25519": true,
+                    "sha256_hex": "deadbeef"
+                }
+            }"""
+        )
+        assertEquals(
+            "/data/user/0/org.unisync.android/cache/updates/UniSync-0.5.2-android.apk",
+            UniSyncBridge.parseVerifiedUpdatePath(okSavedPath)
+        )
+
+        val failed = JSONObject("""{"ok": false, "error": "signature mismatch"}""")
+        assertNull(UniSyncBridge.parseVerifiedUpdatePath(failed))
+        assertNull(UniSyncBridge.parseVerifiedUpdatePath(JSONObject("""{"ok": true, "data": {}}""")))
+        assertNull(UniSyncBridge.parseVerifiedUpdatePath(null))
+    }
+
     private fun setClipTimestamp(ts: Long) {
         ReflectionHelpers.callInstanceMethod<Void>(
             clipboard.primaryClipDescription,

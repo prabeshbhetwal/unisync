@@ -262,15 +262,26 @@ fn native_sparkle_active() -> bool {
 }
 
 fn sparkle_backend_label() -> String {
-    if native_sparkle_active() {
-        "Sparkle 2 Native (macOS)".to_string()
-    } else if cfg!(target_os = "macos") {
-        "Sparkle Appcast 2.0 (Ed25519 · macOS)".to_string()
+    if cfg!(target_os = "macos") {
+        "Automatic updates (macOS)".to_string()
     } else if cfg!(windows) {
-        "Sparkle Appcast 2.0 (Ed25519 · Windows)".to_string()
+        "Automatic updates (Windows)".to_string()
     } else {
-        "Sparkle Appcast 2.0 (Ed25519 · Linux)".to_string()
+        "Automatic updates (Linux)".to_string()
     }
+}
+
+fn effective_update_feed_url(override_url: Option<String>) -> String {
+    if let Ok(env_url) = std::env::var("UNISYNC_UPDATE_FEED_URL") {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    override_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_feed_url)
 }
 
 // -----------------------------------------------------------------------------
@@ -2529,13 +2540,11 @@ async fn open_path(state: State<'_, Arc<AppState>>, path: String) -> Result<(), 
 
 #[tauri::command]
 async fn check_for_updates(
-    state: State<'_, Arc<AppState>>,
+    _state: State<'_, Arc<AppState>>,
     feed_url_override: Option<String>,
     interactive_native: bool,
 ) -> Result<UpdateCheckDto, String> {
-    let feed_url = feed_url_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| read_unpoisoned(&state.prefs).sparkle_feed_url.clone());
+    let feed_url = effective_update_feed_url(feed_url_override);
 
     let current = env!("CARGO_PKG_VERSION");
 
@@ -2589,15 +2598,13 @@ async fn download_and_install_update(
 ) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     if is_native_sparkle_available() && check_native_sparkle_updates() {
-        return Ok("Opened native macOS Sparkle 2 updater".into());
+        return Ok("Opened Software Update".into());
     }
 
-    let feed_url = feed_url_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| read_unpoisoned(&state.prefs).sparkle_feed_url.clone());
+    let feed_url = effective_update_feed_url(feed_url_override);
 
     let pub_key = pinned_sparkle_public_key().ok_or_else(|| {
-        "This local dev build does not have a pinned Sparkle Ed25519 key (SUPublicEDKey). Install an official signed CI release from GitHub Releases.".to_string()
+        "Automatic updates require an official release build. Download the latest release from GitHub.".to_string()
     })?;
 
     let current = env!("CARGO_PKG_VERSION");
@@ -3860,7 +3867,7 @@ pub fn run() {
                 tray.icon(app.default_window_icon().cloned().expect("default icon"))
             };
             let _tray = tray
-                .tooltip("UniSync — Universal E2EE Clipboard & File Sharing")
+                .tooltip("UniSync — Encrypted Clipboard & File Sharing")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_standard_window(app, false, None),

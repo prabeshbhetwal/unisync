@@ -188,6 +188,15 @@ enum UpdateCmd {
         #[arg(long)]
         private_key: Option<String>,
     },
+    /// Extract a version's release notes from CHANGELOG.md (fails if missing or empty)
+    ExtractChangelog {
+        #[arg(long, default_value = "CHANGELOG.md")]
+        changelog: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Scan a release directory, sign every platform artifact with Sparkle Ed25519, and generate `appcast.xml`
     GenerateAppcast {
         #[arg(long)]
@@ -204,6 +213,10 @@ enum UpdateCmd {
         private_key: Option<String>,
         #[arg(long)]
         notes: Option<String>,
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
+        #[arg(long)]
+        changelog: Option<PathBuf>,
     },
 }
 
@@ -656,6 +669,35 @@ async fn run_update_command(
             let (sig, len, sha) = sign_update_file(&priv_b64, &file)?;
             println!("sparkle:edSignature=\"{sig}\" length=\"{len}\" unisync:sha256=\"{sha}\"");
         }
+        UpdateCmd::ExtractChangelog {
+            changelog,
+            version,
+            out,
+        } => {
+            let content = std::fs::read_to_string(&changelog)?;
+            let section = unisync_core::extract_changelog_section(&content, &version)
+                .ok_or_else(|| {
+                    format!(
+                        "CHANGELOG entry for version {version} is missing or empty in {}",
+                        changelog.display()
+                    )
+                })?;
+            if let Some(path) = out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&path, format!("{section}\n"))?;
+                println!(
+                    "Extracted changelog for v{} to {}",
+                    version.trim_start_matches(['v', 'V']),
+                    path.display()
+                );
+            } else {
+                println!("{section}");
+            }
+        }
         UpdateCmd::GenerateAppcast {
             version,
             build,
@@ -664,7 +706,39 @@ async fn run_update_command(
             out,
             private_key,
             notes,
+            notes_file,
+            changelog,
         } => {
+            let resolved_notes: Option<String> = if let Some(changelog_path) = changelog {
+                let raw = std::fs::read_to_string(&changelog_path)?;
+                let section = unisync_core::extract_changelog_section(&raw, &version)
+                    .ok_or_else(|| {
+                        format!(
+                            "CHANGELOG entry for version {version} is missing or empty in {}",
+                            changelog_path.display()
+                        )
+                    })?;
+                Some(unisync_core::render_sparkle_release_notes_html(
+                    &version, &section,
+                ))
+            } else if let Some(file_path) = notes_file {
+                let raw = std::fs::read_to_string(&file_path)?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("release notes file {} is empty", file_path.display()).into());
+                }
+                if trimmed.starts_with('<') {
+                    Some(trimmed.to_string())
+                } else {
+                    Some(unisync_core::render_sparkle_release_notes_html(
+                        &version, trimmed,
+                    ))
+                }
+            } else {
+                notes
+            };
+            let pub_date = unisync_core::format_rfc2822_utc_now();
+
             let priv_b64 = private_key
                 .or_else(|| std::env::var("SPARKLE_ED_PRIVATE_KEY").ok())
                 .filter(|s| !s.trim().is_empty());
@@ -715,8 +789,8 @@ async fn run_update_command(
                     short_version: version.clone(),
                     channel: None,
                     minimum_system_version: min_sys.map(String::from),
-                    pub_date: None,
-                    release_notes: notes.clone(),
+                    pub_date: Some(pub_date.clone()),
+                    release_notes: resolved_notes.clone(),
                     enclosure: SparkleEnclosure {
                         url: format!("{clean_base}/{file_name}"),
                         length,
@@ -824,9 +898,18 @@ fn classify_release_asset(
         return Some(("linux", arch, "application/octet-stream", None, priority));
     }
     if lower.ends_with(".apk") {
+        let arch = if lower.contains("arm64") || lower.contains("aarch64") {
+            "arm64-v8a"
+        } else if lower.contains("armeabi") || lower.contains("armv7") {
+            "armeabi-v7a"
+        } else if lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64") {
+            "x86_64"
+        } else {
+            "universal"
+        };
         return Some((
             "android",
-            "arm64-v8a",
+            arch,
             "application/vnd.android.package-archive",
             None,
             20,

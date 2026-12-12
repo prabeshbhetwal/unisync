@@ -587,6 +587,15 @@ object UniSyncBridge {
         }
     }
 
+    /** Extracts the verified local package path from a [downloadVerifiedUpdate] JSON response. */
+    fun parseVerifiedUpdatePath(response: JSONObject?): String? {
+        if (response?.optBoolean("ok", false) != true) return null
+        val data = response.optJSONObject("data") ?: return null
+        return data.optString("saved_path")
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?: data.optString("path").takeIf { it.isNotBlank() && it != "null" }
+    }
+
     fun startPairing(qrMode: Boolean): JSONObject {
         ensureLoaded()
         return JSONObject(nativeStartPairing(qrMode))

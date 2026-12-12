@@ -1230,6 +1230,34 @@
   align-items: center;
 }
 
+.ws-manual-pair,
+.ws-advanced-details {
+  border-radius: var(--us-radius-md);
+}
+
+.ws-manual-pair > summary,
+.ws-advanced-details > summary {
+  color: var(--us-text-secondary);
+  font-weight: 500;
+  font-size: var(--us-type-caption-size);
+  line-height: var(--us-type-caption-line);
+  padding: var(--us-space-1) 0;
+}
+
+.ws-manual-pair[open] > summary {
+  margin-bottom: var(--us-space-2);
+}
+
+.ws-advanced-body {
+  margin-top: var(--us-space-3);
+  gap: var(--us-space-3);
+}
+
+.ws-release-notes {
+  white-space: pre-line;
+  line-height: 1.5;
+}
+
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
   .ws-spin,

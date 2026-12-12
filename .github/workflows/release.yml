@@ -33,6 +33,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+      - name: Verify CHANGELOG.md entry exists for tagged release
+        if: runner.os == 'Linux' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cargo run --locked -p unisync-cli -- update extract-changelog \
+            --changelog CHANGELOG.md \
+            --version "$VERSION"
       - name: Run Clippy lints across workspace crates
         run: cargo clippy --workspace --exclude unisync-desktop --all-targets -- -D warnings
       - name: Run workspace unit & E2E tests
@@ -465,19 +472,28 @@ jobs:
           TAG_NAME="${GITHUB_REF_NAME}"
           VERSION="${TAG_NAME#v}"
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}"
+          cargo run --release -p unisync-cli -- update extract-changelog \
+            --changelog CHANGELOG.md \
+            --version "$VERSION" \
+            --out publish-notes.md
           cargo run --release -p unisync-cli -- update generate-appcast \
             --version "$VERSION" \
             --build "$VERSION" \
             --base-url "$BASE_URL" \
             --dist-dir publish-files \
             --out publish-files/appcast.xml \
-            --notes "UniSync ${TAG_NAME} — Signed Sparkle 2.0 multi-platform update"
+            --changelog CHANGELOG.md
           if ! grep -q 'sparkle:edSignature=' publish-files/appcast.xml; then
             echo "Generated appcast.xml is missing Ed25519 signatures" >&2
+            exit 1
+          fi
+          if ! grep -q '<description>' publish-files/appcast.xml; then
+            echo "Generated appcast.xml is missing release notes <description>" >&2
             exit 1
           fi
       - name: Create $0 GitHub Release with Sparkle Appcast
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: publish-notes.md
+          generate_release_notes: false
           files: publish-files/*

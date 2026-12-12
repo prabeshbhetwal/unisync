@@ -64,12 +64,10 @@ final class ClipboardAndCircleTests: XCTestCase {
         for _ in 0..<3 where !clipboardSync.firstMatch.exists { app.swipeUp() }
         XCTAssertTrue(clipboardSync.firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["settings.policy.effectiveSummary"].waitForExistence(timeout: 5))
-        let useLocal = app.buttons["settings.policy.useLocal"].firstMatch
-        for _ in 0..<3 where !useLocal.isHittable { app.swipeUp() }
-        XCTAssertTrue(useLocal.exists)
         let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
+        for _ in 0..<3 where !applyCircle.isHittable { app.swipeUp() }
         XCTAssertTrue(applyCircle.exists)
-        useLocal.tap()
+        applyCircle.tap()
     }
 
     @MainActor
@@ -90,7 +88,7 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         // Press Home and settle briefly so cfprefsd flushes UserDefaults and SQLite WAL checkpoints cleanly.
         XCUIDevice.shared.press(.home)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
 
         app.terminate()
         app.launch()
@@ -211,9 +209,15 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(pin.waitForExistence(timeout: 10))
         pin.tap()
         pin.typeText(code)
-        let addressField = app.descendants(matching: .any)["Host:port or device ID"].firstMatch
-        addressField.tap()
-        addressField.typeText(address)
+        let addressField = app.descendants(matching: .any)["circle.joinAddress"].firstMatch
+        if addressField.waitForExistence(timeout: 5) {
+            addressField.tap()
+            addressField.typeText(address)
+        } else {
+            let fallbackField = app.descendants(matching: .any)["Device address"].firstMatch
+            fallbackField.tap()
+            fallbackField.typeText(address)
+        }
         let submit = app.buttons["Join with PIN"].firstMatch
         for _ in 0..<2 where !submit.isHittable { app.swipeUp() }
         XCTAssertTrue(submit.isEnabled)
@@ -264,32 +268,56 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
-    private func scrollToHittable(_ element: XCUIElement, in app: XCUIApplication, maxSwipes: Int = 5) {
+    private func scrollToHittable(
+        _ element: XCUIElement,
+        in app: XCUIApplication,
+        maxSwipes: Int = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
         if !element.exists {
             _ = element.waitForExistence(timeout: 5)
         }
         for _ in 0..<maxSwipes where !element.isHittable {
             app.swipeUp()
         }
-        XCTAssertTrue(element.waitForExistence(timeout: 5))
-        XCTAssertTrue(element.isHittable)
+        XCTAssertTrue(element.waitForExistence(timeout: 5), file: file, line: line)
+        XCTAssertTrue(element.isHittable, file: file, line: line)
     }
 
     @MainActor
     private func tapSwitchControl(_ setting: XCUIElement) {
+        let initial = setting.value as? String
         let innerSwitch = setting.switches.firstMatch
         if innerSwitch.exists && innerSwitch.isHittable {
             innerSwitch.tap()
         } else {
             setting.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
         }
+        if initial != nil, (setting.value as? String) == initial {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+            if (setting.value as? String) == initial {
+                setting.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+            }
+        }
     }
 
     @MainActor
-    private func waitForSwitchValue(_ element: XCUIElement, expected: String, timeout: TimeInterval) {
-        let predicate = NSPredicate(format: "value == %@", expected)
-        expectation(for: predicate, evaluatedWith: element)
-        waitForExpectations(timeout: timeout)
+    private func waitForSwitchValue(
+        _ element: XCUIElement,
+        expected: String,
+        timeout: TimeInterval,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if (element.value as? String) == expected {
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        }
+        XCTAssertEqual(element.value as? String, expected, file: file, line: line)
     }
 
     @MainActor

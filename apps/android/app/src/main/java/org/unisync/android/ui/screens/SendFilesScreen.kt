@@ -183,7 +183,7 @@ fun SendFilesScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "Send and receive files of any size directly with connected Circle devices using streaming BLAKE3 verification.",
+                        "Send and receive files of any size directly with your paired devices — encrypted end to end.",
                         style = MaterialTheme.typography.bodySmall,
                         color = c.text.secondary
                     )
@@ -198,8 +198,8 @@ fun SendFilesScreen(
                         recipients.forEach { peer ->
                             val selected = peer.deviceId == selectedPeerId
                             val state = when {
-                                peer.connected -> peer.transportTier ?: "Direct"
-                                peer.seenOnLan -> "Seen on LAN"
+                                peer.connected -> "Online"
+                                peer.seenOnLan -> "Nearby"
                                 else -> "Offline"
                             }
                             OutlinedButton(
@@ -226,7 +226,7 @@ fun SendFilesScreen(
                         }
                         if (recipients.any { !it.connected }) {
                             Text(
-                                "Sending to an offline device reconnects over LAN and iroh first.",
+                                "Sending to an offline device reconnects automatically when it’s reachable.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = c.text.tertiary
                             )

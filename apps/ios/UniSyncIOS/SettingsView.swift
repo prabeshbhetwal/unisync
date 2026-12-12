@@ -9,7 +9,6 @@ struct SettingsView: View {
     @State private var draftLimitMiB: Int = 5
     @State private var exactNonWholeLimitBytes: UInt64?
     @State private var initializedDraft = false
-    @State private var hasUnsavedPolicyEdits = false
     @State private var deviceNameDraft = ""
     @State private var relayURLDraft = ""
     @State private var relayTokenDraft = ""
@@ -52,68 +51,7 @@ struct SettingsView: View {
                 clipboardAndSyncSection
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                Section("Share Extension & Storage") {
-                    if store.profileResolution.isSharedAppGroup {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Share to UniSync Ready")
-                                    .font(.subheadline.weight(.medium))
-                                Text("Shared App Group (\(UniSyncSharedContainer.appGroupIdentifier)) is active. Share text, links, photos, videos, or files from other apps even when UniSync is closed.")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } icon: {
-                            Image(systemName: "square.and.arrow.up.circle.fill")
-                                .foregroundStyle(.tint)
-                                .accessibilityHidden(true)
-                        }
-                    } else {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Shared App Group Unavailable")
-                                    .font(.subheadline.weight(.medium))
-                                Text(store.profileResolution.diagnosticMessage ?? "Using this app's local storage. Enable App Group \(UniSyncSharedContainer.appGroupIdentifier) in Xcode signing & capabilities to share from other apps.")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    Label {
-                        Text("Use Paste in Clipboard to capture text, links, images or files, or Import Files to pick documents directly.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } icon: {
-                        Image(systemName: "doc.on.clipboard")
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-
-                Section("Privacy & Security") {
-                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
-                    Label {
-                        Text("Device keys are protected in the Apple Keychain (ThisDeviceOnly), and clipboard storage is excluded from iCloud backups.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } icon: {
-                        Image(systemName: "lock.shield")
-                            .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
-                            .accessibilityHidden(true)
-                    }
-                    if !store.nativeMode {
-                        Text("Local preview mode keeps clipboard items in memory for this session.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-
-                Section("Device & Offline Relay") {
+                Section("Device") {
                     HStack(spacing: 12) {
                         TextField("Device name", text: $deviceNameDraft)
                             .textInputAutocapitalization(.words)
@@ -130,30 +68,52 @@ struct SettingsView: View {
                                 || deviceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines) == store.deviceName
                         )
                     }
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                    TextField("Offline relay URL (optional)", text: $relayURLDraft)
-                        .keyboardType(.URL)
+                Section("Privacy & Security") {
+                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
+                    Label {
+                        Text("Device keys stay encrypted on this device and are excluded from iCloud backups.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } icon: {
+                        Image(systemName: "lock.shield")
+                            .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
+                Section("Advanced") {
+                    DisclosureGroup("Custom Relay Server") {
+                        Text("Connect a self-hosted relay for offline syncing. The relay only sees encrypted data.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        TextField("Relay URL (optional)", text: $relayURLDraft)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField(
+                            store.hasRelayToken ? "Access token saved" : "Access token (optional)",
+                            text: $relayTokenDraft
+                        )
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField(
-                        store.hasRelayToken ? "Access token saved in Keychain" : "Relay access token (optional)",
-                        text: $relayTokenDraft
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    HStack(spacing: 12) {
-                        Button("Save Relay") {
-                            store.configureRelay(url: relayURLDraft, token: relayTokenDraft)
-                            relayTokenDraft = ""
-                        }
-                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
-                        if !store.relayURL.isEmpty || store.hasRelayToken {
-                            Button("Clear", role: .destructive) {
-                                relayURLDraft = ""
+                        HStack(spacing: 12) {
+                            Button("Save Relay") {
+                                store.configureRelay(url: relayURLDraft, token: relayTokenDraft)
                                 relayTokenDraft = ""
-                                store.configureRelay(url: "", token: nil)
                             }
-                            .frame(minHeight: 44)
+                            .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+                            if !store.relayURL.isEmpty || store.hasRelayToken {
+                                Button("Clear", role: .destructive) {
+                                    relayURLDraft = ""
+                                    relayTokenDraft = ""
+                                    store.configureRelay(url: "", token: nil)
+                                }
+                                .frame(minHeight: 44)
+                            }
                         }
                     }
                 }
@@ -174,8 +134,13 @@ struct SettingsView: View {
                         Text(info.update_available ? "Version \(info.latest_version) is available" : "Up to date · v\(info.current_version)")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                        if let notes = info.release_notes, !notes.isEmpty {
+                            Text(notes)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                         if info.update_available, let url = info.download_url {
-                            Button("Open Verified Release") { store.openUpdateRelease(url) }
+                            Button("Download Update") { store.openUpdateRelease(url) }
                         }
                     }
                 }
@@ -183,9 +148,8 @@ struct SettingsView: View {
                 #endif
 
                 Section("About UniSync") {
-                    Text("Free and open source")
-                    LabeledContent("License", value: "GPL-3.0-or-later")
-                    LabeledContent("Privacy", value: "Zero telemetry · On-device E2EE")
+                    LabeledContent("License", value: "GPL-3.0")
+                    LabeledContent("Privacy", value: "Encrypted · No tracking")
                     if let supportURL = URL(string: "https://github.com/prabeshbhetwal/unisync") {
                         Link(destination: supportURL) {
                             Label("Source Code & Support", systemImage: "safari")
@@ -215,8 +179,7 @@ struct SettingsView: View {
                 relayURLDraft = newURL
             }
             .onChange(of: store.clipboardPolicyState) { _, _ in
-                // Preserve any unsaved local edits if a remote refresh arrives while the user is adjusting rules.
-                syncDraftFromStore(force: !hasUnsavedPolicyEdits)
+                syncDraftFromStore(force: true)
             }
         }
     }
@@ -271,11 +234,11 @@ struct SettingsView: View {
             .id("policyPicker-\(appearance.accent.rawValue)-\(effectiveScheme)")
             .accessibilityIdentifier("settings.policy.modePicker")
             .onChange(of: draftMode) { _, newMode in
-                if initializedDraft {
-                    hasUnsavedPolicyEdits = (draftPolicy != store.clipboardPolicyState.effective)
-                }
                 if newMode == .sizeLimit && draftLimitMiB < 1 {
                     draftLimitMiB = 5
+                }
+                if initializedDraft && draftPolicy.normalized != store.clipboardPolicyState.effective.normalized {
+                    store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: false)
                 }
             }
 
@@ -296,12 +259,18 @@ struct SettingsView: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(ClipboardDownloadPolicy.presetMiBValues, id: \.self) { mib in
-                                let selected = exactNonWholeLimitBytes == nil && draftLimitMiB == mib
-                                Button("\(mib) MiB") {
+                            ForEach(ClipboardDownloadPolicy.presetMiBValues, id: \.self) { mb in
+                                let selected = exactNonWholeLimitBytes == nil && draftLimitMiB == mb
+                                Button("\(mb) MB") {
                                     exactNonWholeLimitBytes = nil
-                                    draftLimitMiB = mib
-                                    hasUnsavedPolicyEdits = true
+                                    draftLimitMiB = mb
+                                    store.updateClipboardDownloadPolicy(
+                                        ClipboardDownloadPolicy(
+                                            mode: .sizeLimit,
+                                            limitBytes: UInt64(max(1, mb)) * ClipboardDownloadPolicy.mib
+                                        ),
+                                        applyToCircle: false
+                                    )
                                 }
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .padding(.horizontal, 12)
@@ -328,13 +297,20 @@ struct SettingsView: View {
                             get: { draftLimitMiB },
                             set: { newValue in
                                 exactNonWholeLimitBytes = nil
-                                draftLimitMiB = max(1, min(1024, newValue))
-                                hasUnsavedPolicyEdits = true
+                                let clamped = max(1, min(1024, newValue))
+                                draftLimitMiB = clamped
+                                store.updateClipboardDownloadPolicy(
+                                    ClipboardDownloadPolicy(
+                                        mode: .sizeLimit,
+                                        limitBytes: UInt64(clamped) * ClipboardDownloadPolicy.mib
+                                    ),
+                                    applyToCircle: false
+                                )
                             }
                         ),
                         in: 1...1024
                     ) {
-                        Text("Custom limit: \(draftLimitMiB) MiB")
+                        Text("Custom limit: \(draftLimitMiB) MB")
                             .font(.footnote.monospacedDigit())
                     }
                     .frame(minHeight: 44)
@@ -343,17 +319,8 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        applyLocalButton
-                        applyCircleButton
-                    }
-                    VStack(spacing: 10) {
-                        applyLocalButton
-                        applyCircleButton
-                    }
-                }
-                .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
+                applyCircleButton
+                    .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
 
                 if store.savingPolicy {
                     ProgressView("Saving clipboard rule…")
@@ -374,40 +341,25 @@ struct SettingsView: View {
         } header: {
             Text("Clipboard & Sync")
         } footer: {
-            Text("Size limits are enforced on this receiving device per copied item's total attachment bytes. \"Apply to all paired devices\" propagates your choice across the Circle, including devices previously set locally; a later local change overrides until a newer shared rule is applied. Manual Download and Keep Offline always stay available.")
+            Text("Changes apply immediately on this device. Larger attachments stay available on demand.")
         }
-    }
-
-    private var applyLocalButton: some View {
-        Button {
-            hasUnsavedPolicyEdits = false
-            store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: false)
-        } label: {
-            Text("Use on this device")
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
-        .accessibilityIdentifier("settings.policy.useLocal")
     }
 
     private var applyCircleButton: some View {
         Button {
-            hasUnsavedPolicyEdits = false
             store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: true)
         } label: {
             Text("Apply to all paired devices")
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
         }
-        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
         .accessibilityIdentifier("settings.policy.applyCircle")
     }
 
     private func syncDraftFromStore(force: Bool) {
         guard force else { return }
         initializedDraft = true
-        hasUnsavedPolicyEdits = false
         let effective = store.clipboardPolicyState.effective
         draftMode = effective.mode
         if effective.mode == .sizeLimit && effective.limitBytes > 0 {

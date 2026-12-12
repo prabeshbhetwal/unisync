@@ -150,13 +150,13 @@ struct TransportTierBadge: View {
     var body: some View {
         HStack(spacing: 4) {
             Circle()
-                .fill(UniSyncTokens.color("transport.\(tier.colorToken)", effectiveScheme))
+                .fill(UniSyncTokens.color("transport.\(tier.statusColorToken)", effectiveScheme))
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
-            Text(tier.title)
+            Text(tier.statusTitle)
                 .font(.caption2.weight(.semibold))
         }
-        .foregroundStyle(UniSyncTokens.color("transport.\(tier.colorToken)", effectiveScheme))
+        .foregroundStyle(UniSyncTokens.color("transport.\(tier.statusColorToken)", effectiveScheme))
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: Capsule())

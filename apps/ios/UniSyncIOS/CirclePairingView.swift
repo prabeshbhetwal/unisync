@@ -71,7 +71,7 @@ struct CirclePairingView: View {
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(!store.nativeReady)
 
-                Section("Signed Device Circle") {
+                Section("Your Devices") {
                     E2EEStatusChip(status: store.circle, accessibilityID: nil)
                     if store.circle.peers.isEmpty {
                         Text("Your paired devices will appear here.")
@@ -80,9 +80,15 @@ struct CirclePairingView: View {
                     ForEach(store.circle.peers) { peer in
                         DisclosureGroup {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text(peer.diagnosticsLine)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
+                                Text(
+                                    peer.online
+                                        ? "Connected and syncing"
+                                        : peer.seenOnLan
+                                            ? "Nearby on this network"
+                                            : "Offline"
+                                )
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                                 Button(role: .destructive) {
                                     peerToRevoke = peer
                                 } label: {
@@ -111,10 +117,6 @@ struct CirclePairingView: View {
                                 .foregroundStyle(.secondary)
                             }
                         }
-                    }
-                    if let epoch = store.circle.epoch {
-                        LabeledContent("Circle epoch", value: "\(epoch)")
-                            .font(.footnote.monospacedDigit())
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -155,7 +157,7 @@ struct CirclePairingView: View {
                     peerToRevoke = nil
                 }
             } message: {
-                Text("This device will be removed from your Signed Device Circle and the Circle encryption epoch key will rotate immediately.")
+                Text("This device will lose access to future clipboard sync. You can pair it again later.")
             }
         }
     }
@@ -239,10 +241,11 @@ private struct JoinCircleView: View {
                         .onChange(of: pin) { _, value in
                             pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
                         }
-                    TextField("Host:port or device ID", text: $address, axis: .vertical)
+                    TextField("Device address", text: $address, axis: .vertical)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .focused($field, equals: .address)
+                        .accessibilityIdentifier("circle.joinAddress")
                     Button(store.joiningPairing ? "Joining…" : "Join with PIN") {
                         field = nil
                         store.joinPairing(pin: pin, address: trimmedAddress)

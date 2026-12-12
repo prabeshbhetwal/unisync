@@ -138,6 +138,19 @@ public enum TransportTier: String, Codable, Sendable {
         case .seenOnLan: "Seen on LAN"
         }
     }
+    public var statusTitle: String {
+        switch self {
+        case .lan, .meshVpn, .p2p, .relay: "Online"
+        case .seenOnLan: "Nearby"
+        case .offline: "Offline"
+        }
+    }
+    public var statusColorToken: String {
+        switch self {
+        case .lan, .meshVpn, .p2p, .relay, .seenOnLan: "lan"
+        case .offline: "offline"
+        }
+    }
     public var colorToken: String { self == .seenOnLan ? "lan" : rawValue }
 }
 
@@ -174,9 +187,9 @@ public struct CircleStatus: Sendable {
     public var onlineCount: Int { peers.filter(\.online).count }
     public var label: String {
         if peers.isEmpty { return "Local only" }
-        if syncing { return "E2EE · syncing" }
-        if onlineCount == 0 && viaRelay { return "E2EE · via relay" }
-        return "E2EE · \(onlineCount) online"
+        if syncing { return "Encrypted · syncing" }
+        if onlineCount == 0 && viaRelay { return "Encrypted · via relay" }
+        return "Encrypted · \(onlineCount) online"
     }
     public var style: String { syncing || (onlineCount == 0 && viaRelay) ? "syncing" : onlineCount > 0 ? "online" : "localOnly" }
     public var glyph: String {

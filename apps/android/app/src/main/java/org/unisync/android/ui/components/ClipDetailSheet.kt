@@ -280,13 +280,6 @@ private fun DetailBody(
             if (kind == ClipKind.TEXT || kind == ClipKind.RICH) {
                 Text(textStats(text), style = UniSyncCaption, color = c.text.tertiary)
             }
-            if (kind == ClipKind.URL) {
-                Text(
-                    "Link previews are off — UniSync never contacts sites unless you enable previews.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.text.secondary
-                )
-            }
         }
     }
 }

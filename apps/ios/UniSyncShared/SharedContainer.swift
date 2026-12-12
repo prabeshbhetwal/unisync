@@ -57,7 +57,7 @@ public enum UniSyncSharedContainer {
     }
 
     public static func sharedDefaults() -> UserDefaults {
-        if let suite = UserDefaults(suiteName: appGroupIdentifier) {
+        if isAvailable, let suite = UserDefaults(suiteName: appGroupIdentifier) {
             return suite
         }
         return .standard

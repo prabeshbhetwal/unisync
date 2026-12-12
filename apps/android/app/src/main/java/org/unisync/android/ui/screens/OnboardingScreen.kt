@@ -116,14 +116,13 @@ private fun CircleOverview() {
             GlyphCircle(UniSyncIcons.Computer, tint = c.text.primary, size = 48.dp)
         }
         Text(
-            text = "Your Signed Device Circle",
+            text = "Your Device Circle",
             style = MaterialTheme.typography.titleSmall,
             color = c.text.primary,
             modifier = Modifier.padding(top = 12.dp)
         )
         Text(
-            text = "This phone and your Mac, Windows or Linux devices share one end-to-end key. " +
-                "Revoke a device and the key rotates.",
+            text = "Your paired devices sync with end-to-end encryption. Removing a device immediately revokes its access.",
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary
         )
@@ -404,7 +403,7 @@ private fun WelcomeStep(onOpenMigration: (() -> Unit)?) {
             TrustRow(
                 UniSyncIcons.LocalOnly,
                 "Unpaired devices can’t connect",
-                "Every device is signed into your Circle. Strangers get nothing."
+                "Only devices you pair can join your Circle. Strangers get nothing."
             )
         }
 
@@ -417,7 +416,7 @@ private fun WelcomeStep(onOpenMigration: (() -> Unit)?) {
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Text(
-                        "Restoring from v0.2.0 backup?",
+                        "Restore from a backup?",
                         style = MaterialTheme.typography.labelLarge,
                         color = c.accent.fg
                     )
@@ -563,7 +562,7 @@ private fun ConnectAndNotifyStep(
                 TrustRow(
                     UniSyncIcons.QrScanner,
                     "Scan QR or enter a 6-digit PIN",
-                    "Pairing uses SPAKE2 end-to-end authentication — no accounts or cloud sign-in."
+                    "End-to-end encrypted pairing — no accounts or cloud sign-in."
                 )
                 TrustRow(
                     UniSyncIcons.LocalOnly,

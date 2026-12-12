@@ -46,8 +46,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,8 +63,6 @@ import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.state.ClipActions
-import org.unisync.android.ui.state.copyPlainText
-import org.unisync.android.ui.state.lookupLine
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.state.tier
 import org.unisync.android.ui.theme.UniSyncCaption
@@ -191,7 +187,7 @@ fun CircleScreen(
                 OutgoingNearbyPairingCard(prompt = prompt, actions = actions)
             }
         }
-        item { CircleHeaderCard(status, actions) }
+        item { CircleHeaderCard() }
         item { DevicesSection(status, actions) }
         item(key = "add-device") { AddDeviceCard(status, actions, active = active) }
         item { JoinCircleCard(actions = actions, onOpenScanner = { showScanner = true }) }
@@ -271,9 +267,8 @@ private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: Clip
 }
 
 @Composable
-private fun CircleHeaderCard(status: EngineStatus?, actions: ClipActions) {
+private fun CircleHeaderCard() {
     val c = UniSyncTheme.colors
-    val context = LocalContext.current
     UniSyncCard(
         containerColor = c.accent.subtleOnCanvas,
         borderColor = c.accent.border,
@@ -282,49 +277,18 @@ private fun CircleHeaderCard(status: EngineStatus?, actions: ClipActions) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(UniSyncIcons.E2eeOnline, null, tint = c.accent.fg, modifier = Modifier.size(20.dp))
             Text(
-                "Signed Device Circle",
+                "Device Circle",
                 style = MaterialTheme.typography.titleSmall,
                 color = c.text.primary,
                 modifier = Modifier.weight(1f)
             )
-            UniSyncPill("Epoch ${status?.circleEpoch ?: 0}", style = PillStyle.ACCENT)
         }
         Text(
-            text = "Every device in your Circle holds the same end-to-end key. Nobody else can read your clips.",
+            text = "Only devices paired in your Circle can decrypt and sync your clipboard.",
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary,
             modifier = Modifier.padding(top = 8.dp)
         )
-        val circleId = status?.circleId.orEmpty()
-        if (circleId.isNotEmpty()) {
-            // Use text.secondary (never text.tertiary) on accent.subtleOnCanvas per DESIGN.md §14.1 WCAG AA.
-            Text(
-                text = "Circle ${circleId.take(12)}",
-                style = UniSyncCaption,
-                fontFamily = FontFamily.Monospace,
-                color = c.text.secondary,
-                modifier = Modifier.padding(top = 8.dp)
-            )
-        }
-        val addr = status?.quicAddr.orEmpty()
-        if (addr.isNotEmpty()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "QUIC $addr",
-                    style = UniSyncCaption,
-                    fontFamily = FontFamily.Monospace,
-                    color = c.text.secondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                UniSyncIconButton(UniSyncIcons.Copy, "Copy listen address", onClick = {
-                    copyPlainText(context, "UniSync address", addr)
-                    actions.confirmFeedback()
-                    actions.message("Address copied")
-                })
-            }
-        }
     }
 }
 
@@ -405,20 +369,12 @@ private fun DeviceRow(peer: PeerInfo, actions: ClipActions) {
                 text = platformLabel(peer.platform) + when {
                     peer.isSelf -> " · this phone"
                     peer.connected -> " · connected"
-                    peer.seenOnLan -> " · seen on LAN"
-                    else -> " · not connected"
+                    peer.seenOnLan -> " · nearby"
+                    else -> " · offline"
                 },
                 style = UniSyncCaption,
                 color = c.text.tertiary
             )
-            if (!peer.isSelf) {
-                Text(
-                    text = peer.lookupLine(),
-                    style = UniSyncCaption,
-                    color = c.text.tertiary,
-                    maxLines = 3
-                )
-            }
         }
         if (!peer.isSelf) {
             TransportBadge(peer.tier())
@@ -449,7 +405,7 @@ private fun DeviceRow(peer: PeerInfo, actions: ClipActions) {
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Revoke $name?") },
-            text = { Text("$name will be removed and the circle key rotated. It can no longer read new items.") },
+            text = { Text("$name will lose access to future clipboard sync. You can pair it again later.") },
             confirmButton = {
                 Button(
                     onClick = {

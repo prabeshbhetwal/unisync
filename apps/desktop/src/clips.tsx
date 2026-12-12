@@ -289,14 +289,30 @@ export function presenceDetail(peer: PeerDto) {
   return direct + " · " + iroh + retry;
 }
 
-export function Transport({ peer }: { peer?: PeerDto }) {
+export function Transport({ peer, showTier = false }: { peer?: PeerDto; showTier?: boolean }) {
   if (peer && !peer.is_self && !peer.connected && peer.seen_on_lan) {
-    return <span className="pill tier tier-lan" title={presenceDetail(peer)}><span className="status-dot" aria-hidden="true" />Seen on LAN</span>;
+    return (
+      <span className="pill tier tier-lan" title="Nearby on this network">
+        <span className="status-dot" aria-hidden="true" />
+        {showTier ? "Seen on LAN" : "Nearby"}
+      </span>
+    );
   }
   const tier = peer?.transport_tier;
-  const label = tier === "Lan" ? "LAN" : tier === "MeshVpn" ? "Tailscale" :
-    tier === "P2pIroh" ? "P2P" : tier === "OfflineRelay" ? "Relay" : "Offline";
-  return <span className={"pill tier tier-" + label.toLowerCase()} title={peer && !peer.is_self ? presenceDetail(peer) : undefined}><span className="status-dot" aria-hidden="true" />{label}</span>;
+  if (showTier) {
+    const label = tier === "Lan" ? "LAN" : tier === "MeshVpn" ? "Tailscale" :
+      tier === "P2pIroh" ? "P2P" : tier === "OfflineRelay" ? "Relay" : "Offline";
+    return <span className={"pill tier tier-" + label.toLowerCase()}><span className="status-dot" aria-hidden="true" />{label}</span>;
+  }
+  const online = Boolean(peer?.connected);
+  const routeHint = tier === "Lan" ? "Connected on local network" : tier === "MeshVpn" ? "Connected over VPN" :
+    tier === "P2pIroh" ? "Connected directly" : tier === "OfflineRelay" ? "Connected via relay" : "Offline";
+  return (
+    <span className={"pill tier " + (online ? "tier-lan" : "tier-offline")} title={peer && !peer.is_self ? routeHint : undefined}>
+      <span className="status-dot" aria-hidden="true" />
+      {online ? "Online" : "Offline"}
+    </span>
+  );
 }
 
 type Notify = (title: string, body?: string) => void;
@@ -431,7 +447,6 @@ export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence,
         {kind === "Image" && <AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="Image" />}
         {kind === "File" && <><AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="File" />
           {fileName(item).includes(".") && <span className="pill">{fileName(item).split(".").at(-1)?.slice(0, 8)}</span>}</>}
-        {kind === "Color" && <span className="pill">HEX / RGB / HSL / OKLCH</span>}
         {item.tags.slice(0, 3).map(tag => <span className="pill tag" key={tag}>{tag}</span>)}
       </div>
       <div className="quick-actions" onClick={event => event.stopPropagation()}>

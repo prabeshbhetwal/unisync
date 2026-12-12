@@ -137,8 +137,7 @@ final class ShareExtensionModel: ObservableObject {
     func load(extensionItems: [NSExtensionItem]) async {
         guard UniSyncSharedContainer.isAvailable else {
             phase = .failed(
-                SharedContainerError.appGroupUnavailable.localizedDescription
-                    + " Enable App Group \(UniSyncSharedContainer.appGroupIdentifier) for both UniSync and UniSyncShareExtension in signing & capabilities."
+                "Sharing from other apps is unavailable right now. Open UniSync directly to share or paste."
             )
             return
         }
@@ -210,7 +209,7 @@ final class ShareExtensionModel: ObservableObject {
             status: .queued
         )
 
-        phase = .sending("Saving to shared queue…")
+        phase = .sending("Saving to UniSync…")
         activeDeliveryTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -252,15 +251,15 @@ final class ShareExtensionModel: ObservableObject {
     ) async -> ShareOutcomeKind {
         guard UniSyncIOSBridge.shared.available else {
             return .queued(
-                title: "Queued for UniSync",
-                detail: "Saved to the shared queue. Native peer transport is unavailable in this build; open UniSync to sync."
+                title: "Saved for UniSync",
+                detail: "Open UniSync to finish syncing with your devices."
             )
         }
 
         guard let profileDir = UniSyncSharedContainer.extensionProfileDirectoryIfInitialized() else {
             return .queued(
-                title: "Queued for UniSync",
-                detail: "Saved to the shared queue. Open UniSync once to finish App Group profile setup and sync with your Circle."
+                title: "Saved for UniSync",
+                detail: "Open UniSync once to finish setup and sync with your devices."
             )
         }
 
@@ -269,29 +268,25 @@ final class ShareExtensionModel: ObservableObject {
         return await Task.detached(priority: .userInitiated) {
             // Retry briefly in case the host app was just minimized and is finishing releasing ownership.
             var acquiredLock: DataDirOwnerLock?
-            var busyDetail: String?
             for attempt in 0..<6 {
                 if Task.isCancelled { break }
                 do {
                     acquiredLock = try DataDirOwnerLock.tryAcquire(in: profileDir, role: "ios-share-extension")
                     break
-                } catch SharedContainerError.lockBusy(let role, let pid) {
-                    busyDetail = pid.map { "\(role) (pid \($0))" } ?? role
+                } catch SharedContainerError.lockBusy {
                     if attempt < 5 {
                         try? await Task.sleep(for: .milliseconds(250))
                     }
                 } catch {
-                    busyDetail = error.localizedDescription
                     break
                 }
             }
 
             guard let ownerLock = acquiredLock else {
                 UniSyncSharedContainer.postQueueChangedNotification()
-                let reason = busyDetail.map { "UniSync is currently active in \($0)." } ?? "UniSync is active in another process."
                 return ShareOutcomeKind.queued(
-                    title: "Queued for UniSync",
-                    detail: "\(reason) Your shared content is saved in the durable queue for handoff."
+                    title: "Sent to UniSync",
+                    detail: "UniSync is already open. Your shared item has been handed off to sync."
                 )
             }
 
@@ -326,8 +321,8 @@ final class ShareExtensionModel: ObservableObject {
             } catch {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return .queued(
-                    title: "Queued for UniSync",
-                    detail: "Saved to the durable queue. Could not start peer delivery in the Share Sheet: \(error.localizedDescription)"
+                    title: "Saved for UniSync",
+                    detail: "Saved safely. Open UniSync to finish syncing."
                 )
             }
 
@@ -364,8 +359,8 @@ final class ShareExtensionModel: ObservableObject {
         } catch {
             SharedImportQueue.requeueInterrupted(id: claimed.id)
             return .queued(
-                title: "Queued for UniSync",
-                detail: "Saved to the durable queue. Open UniSync to retry import (\(error.localizedDescription))."
+                title: "Saved for UniSync",
+                detail: "Saved safely. Open UniSync to retry."
             )
         }
 
@@ -463,8 +458,8 @@ final class ShareExtensionModel: ObservableObject {
         guard let peerID = claimed.targetPeerId, !peerID.isEmpty else {
             SharedImportQueue.requeueInterrupted(id: claimed.id)
             return .queued(
-                title: "Queued for UniSync",
-                detail: "Saved in the durable queue. Open UniSync to pick a recipient."
+                title: "Saved for UniSync",
+                detail: "Open UniSync to choose a recipient device."
             )
         }
 
@@ -808,13 +803,13 @@ private struct ShareExtensionRootView: View {
 
     private var deliveryNotice: String {
         if !model.hasSharedProfile {
-            return "UniSync has not initialized the shared App Group profile yet. Sharing will save to the durable queue until you open UniSync."
+            return "Open UniSync once to finish setup. Shared items will wait safely until you do."
         }
         if model.destination == .directTransfer, let peer = model.selectedPeer {
-            return "Attempts direct encrypted delivery to \(peer.name) now. If \(peer.name) is unreachable or the file needs more time, it stays queued for UniSync."
+            return "Sends directly to \(peer.name) now. If \(peer.name) is offline, it waits safely for UniSync."
         }
         if model.snapshot?.hasCircle == true {
-            return "Attempts peer sync right away while UniSync is closed. If no paired device connects or UniSync is already active, it stays queued safely."
+            return "Syncs right away while UniSync is closed, or waits safely until a paired device is online."
         }
         return "Saves directly to UniSync Clipboard history. Pair a device in UniSync to sync across your Circle."
     }
