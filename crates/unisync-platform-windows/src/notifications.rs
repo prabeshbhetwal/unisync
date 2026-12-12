@@ -7,10 +7,14 @@
 //!   and denied notification permissions without ever panicking or crashing the host app.
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
 use tracing::{debug, info, warn};
 use unisync_core::OtpCaptureInput;
 use unisync_protocol::OtpChannel;
@@ -32,7 +36,9 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTIT
 /// Unix epoch (1970-01-01T00:00:00Z) in Windows FILETIME 100-nanosecond ticks since 1601-01-01.
 const WINDOWS_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
 const TICKS_PER_MS: i64 = 10_000;
+#[cfg(any(windows, test))]
 const MAX_SEEN_NOTIFICATION_IDS: usize = 512;
+#[cfg(windows)]
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Access state of Windows `UserNotificationListener`.
@@ -172,12 +178,14 @@ pub fn map_notification_to_otp_input(notif: &RawWindowsNotification) -> Option<O
 }
 
 /// Bounded FIFO deduplication ring for WinRT notification IDs.
+#[cfg(any(windows, test))]
 #[derive(Debug, Default)]
 struct SeenNotificationIds {
     set: HashSet<u32>,
     order: VecDeque<u32>,
 }
 
+#[cfg(any(windows, test))]
 impl SeenNotificationIds {
     fn insert(&mut self, id: u32) -> bool {
         if !self.set.insert(id) {
@@ -389,6 +397,7 @@ pub struct WindowsNotificationWatcher {
 
 #[derive(Debug, Clone, Copy)]
 enum WatcherSignal {
+    #[cfg(windows)]
     NotificationAdded(u32),
     Stop,
 }

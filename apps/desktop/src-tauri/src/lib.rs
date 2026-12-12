@@ -1223,15 +1223,20 @@ fn sync_windows_notification_watcher(state: &Arc<AppState>) {
                 });
             }) {
                 Ok(watcher) => {
-                    let mut slot = lock_unpoisoned(&st.mac_messages_watcher);
-                    if st.shutting_down.load(Ordering::Relaxed)
-                        || !st.engine.otp_config().enabled
-                        || slot.is_some()
-                    {
-                        drop(slot);
+                    let obsolete = {
+                        let mut slot = lock_unpoisoned(&st.mac_messages_watcher);
+                        if st.shutting_down.load(Ordering::Relaxed)
+                            || !st.engine.otp_config().enabled
+                            || slot.is_some()
+                        {
+                            Some(watcher)
+                        } else {
+                            *slot = Some(watcher);
+                            None
+                        }
+                    };
+                    if let Some(watcher) = obsolete {
                         watcher.stop().await;
-                    } else {
-                        *slot = Some(watcher);
                     }
                 }
                 Err(err) => {
