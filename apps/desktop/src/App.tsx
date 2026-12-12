@@ -8,18 +8,18 @@ import {
 import { api } from "./api";
 import { defaults, useAppearance } from "./appearance";
 import { Brand } from "./brand";
-import { ClipCard, formatSize, Inspector, kinds } from "./clips";
+import { ClipCard, formatSize, Inspector } from "./clips";
 import { historySectionFor, useHistory, type PendingRemoval } from "./history";
+import { DEFAULT_OTP_CONFIG, SMART_VIEWS, SMART_VIEW_MAP } from "./smart";
 import { CircleHub, Modal, PairingRequest, SendFilesPage, Settings, Setup } from "./workspace";
 import type {
-  Appearance, Arrival, ClipKind, DiscoveredPeerDto, FileTransferDto,
-  PluginDto, StatusDto, UpdateCheckDto, UpdateProgressDto,
+  Appearance, Arrival, DiscoveredPeerDto, FileTransferDto,
+  OtpConfigDto, PluginDto, StatusDto, UpdateCheckDto, UpdateProgressDto,
 } from "./types";
 
 type View = "history" | "send" | "circle" | "settings";
 type Toast = { id: number; title: string; detail?: string; arrival?: Arrival };
 type Confirmation = Omit<React.ComponentProps<typeof Modal>, "cancel">;
-const categories = Object.entries(kinds) as [ClipKind, typeof kinds[ClipKind]][];
 const isMac = /Mac/i.test(navigator.platform);
 const hotkey = isMac ? "⌘K" : "Ctrl+K";
 const settingsHotkey = isMac ? "⌘," : "Ctrl+,";
@@ -171,6 +171,7 @@ export default function App() {
   const [nearby, setNearby] = useState<DiscoveredPeerDto[]>([]);
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
+  const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [droppedPaths, setDroppedPaths] = useState<string[]>([]);
   const [nativeDragActive, setNativeDragActive] = useState(false);
   const [historyDragActive, setHistoryDragActive] = useState(false);
@@ -305,6 +306,7 @@ export default function App() {
   useEffect(() => {
     if (!status?.setup_completed) return;
     void refreshPlugins();
+    void api.getOtpConfig().then(setOtpConfig, () => {});
   }, [status?.setup_completed, status?.device_id, refreshPlugins]);
 
   useEffect(() => {
@@ -411,6 +413,15 @@ export default function App() {
       api.onShowUpdateTab(() => {
         showView("settings", { anchor: "settings-updates" });
         void checkUpdates(true);
+      }),
+      api.onOtpArrival(() => {
+        refresh();
+      }),
+      api.onOtpExpired(() => {
+        refresh();
+      }),
+      api.onOtpConfigChanged(nextCfg => {
+        setOtpConfig(nextCfg);
       }),
     ];
     for (const listener of stop) void listener.catch(() => {});
@@ -677,13 +688,14 @@ export default function App() {
   const onlinePeers = status.peers.filter(peer => !peer.is_self && peer.connected).length;
   const peerCount = status.peers.filter(peer => !peer.is_self).length;
   const capturePaused = !status.capture_enabled || !status.automatic_clipboard_sync;
-  const historyTitle = history.pinned ? "Pinned" : history.kind ? kinds[history.kind].name : "Clipboard history";
-  const hasHistoryFilter = Boolean(history.query || history.tag || history.kind || history.pinned);
+  const activeSmartView = history.smartLens ? SMART_VIEW_MAP[history.smartLens] : null;
+  const historyTitle = history.pinned ? "Pinned" : activeSmartView ? activeSmartView.name : "Clipboard history";
+  const hasHistoryFilter = Boolean(history.query || history.tag || history.smartLens || history.pinned);
   const clipCount = history.items.length + (history.hasMore ? "+" : "") +
     (history.items.length === 1 && !history.hasMore ? " clip" : " clips");
   const nav = [
-    { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.kind, click: () => { showView("history"); history.filters({ pinned: false, kind: null, tag: "", query: "" }); } },
-    { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, tag: "", query: "" }); } },
+    { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.smartLens, click: () => { showView("history"); history.filters({ pinned: false, kind: null, smartLens: null, tag: "", query: "" }); } },
+    { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, smartLens: null, tag: "", query: "" }); } },
     { label: "Transfers", Icon: ArrowLeftRight, count: activeTransfers > 0 ? activeTransfers : undefined, active: view === "send", click: () => showView("send") },
     { label: "Circle", Icon: UsersRound, count: peerCount, active: view === "circle", click: () => showView("circle") },
   ];
@@ -700,8 +712,8 @@ export default function App() {
       </button>
       {view === "history" && <div className="search">
         <Search size={16} aria-hidden="true" /><input ref={search} value={history.query}
-          placeholder={history.pinned ? "Search pinned clips…" : history.kind ? "Search " + historyTitle.toLowerCase() + "…" : "Search clipboard…"}
-          aria-label={"Search " + (history.pinned ? "pinned clips" : history.kind ? historyTitle.toLowerCase() : "clipboard")}
+          placeholder={history.pinned ? "Search pinned clips…" : activeSmartView ? "Search " + activeSmartView.name.toLowerCase() + "…" : "Search clipboard…"}
+          aria-label={"Search " + (history.pinned ? "pinned clips" : activeSmartView ? activeSmartView.name.toLowerCase() : "clipboard")}
           onChange={event => history.filters({ query: event.target.value })} />
         {history.query ? <button type="button" className="icon-button" title="Clear search (Esc)" aria-label="Clear search" onClick={() => { history.filters({ query: "" }); search.current?.focus(); }}><X size={14} /></button> : <kbd>{hotkey}</kbd>}
       </div>}
@@ -752,12 +764,15 @@ export default function App() {
             <button type="button" className="nav-item" key={label} title={label} aria-current={active ? "page" : undefined} onClick={click}>
               <Icon size={17} aria-hidden="true" /><span>{label}</span>{count !== undefined && <small>{count}</small>}
             </button>)}</div>
-          <div className="rail-heading"><span>Content types</span></div>
-          <div className="nav-group">{categories.map(([key, { name, Icon, tint }]) =>
-            <button type="button" className="nav-item" key={key} title={name} aria-current={view === "history" && !history.pinned && key === history.kind ? "page" : undefined} onClick={() => {
+          <div className="rail-heading"><span>Smart Views</span></div>
+          <div className="nav-group">{SMART_VIEWS.map(({ id, name, Icon, tint }) => {
+            const count = history.summary?.smart_lens_counts?.[id] ?? 0;
+            const isLiveOtp = id === "codes" && count > 0;
+            return <button type="button" className="nav-item" key={id} title={name} aria-current={view === "history" && !history.pinned && id === history.smartLens ? "page" : undefined} onClick={() => {
               showView("history");
-              history.filters({ kind: key, pinned: false, tag: "", query: "" });
-            }}><Icon size={16} className={"type-" + tint} aria-hidden="true" /><span>{name}</span><small>{history.summary?.counts[key] ?? 0}</small></button>)}</div>
+              history.filters({ smartLens: id, kind: null, pinned: false, tag: "", query: "" });
+            }}><Icon size={16} className={"type-" + tint} aria-hidden="true" /><span>{name}</span><small className={isLiveOtp ? "otp-live-badge" : undefined}>{count}</small></button>;
+          })}</div>
           {!!history.summary?.tags.length && <div className="rail-tags">
             <div className="rail-heading"><span>Quick tags</span></div>
             <div className="nav-group">{history.summary.tags.slice(0, 6).map(([tag, count]) =>
@@ -803,12 +818,12 @@ export default function App() {
                   ? "No clips match the current search or tag. Clear your filters to view full history."
                   : history.pinned
                     ? "Pin important text, links, or images so they stay at the top of your feed."
-                    : history.kind
-                      ? `Clips of type ${historyTitle.toLowerCase()} will appear here as soon as you copy one.`
+                    : activeSmartView
+                      ? activeSmartView.emptyHint
                       : "Copied text, links, code, colors, images, and files appear here, encrypted on this device."}
               </p>}
               {!history.loading && (hasHistoryFilter ? (
-                <button type="button" className="button secondary" onClick={() => history.filters({ query: "", tag: "", kind: null, pinned: false })}>
+                <button type="button" className="button secondary" onClick={() => history.filters({ query: "", tag: "", kind: null, smartLens: null, pinned: false })}>
                   Show all history
                 </button>
               ) : status.capture_now_available ? (
@@ -827,6 +842,7 @@ export default function App() {
                   sequence={history.multi.indexOf(item.id) + 1} fresh={Boolean(syncUntil && history.now - item.updated_ms < 2000)}
                   dragItems={history.multi.includes(item.id) ? history.multi.map(id => history.items.find(clip => clip.id === id)!).filter(Boolean) : []}
                   actions={history.actions} onToggle={() => history.toggle(item.id)}
+                  maskByDefault={otpConfig.mask_by_default} nativeClipboard={status.native_clipboard}
                   onOcr={() => { history.setActive(item.id); showDetails("ocr", item.id); }}
                   onSelect={event => {
                     history.select(item.id, event.shiftKey ? "range" : event.ctrlKey || event.metaKey ? "toggle" : undefined);
@@ -853,7 +869,8 @@ export default function App() {
           onClose={() => { setInspector(false); setStartAction(null); }}
           startAction={startAction?.itemId === activeItem.id ? { seq: startAction.seq, action: startAction.action } : null}
           onStartActionHandled={() => setStartAction(null)}
-          actions={history.actions} nativeClipboard={status.native_clipboard} plugins={plugins} />}
+          actions={history.actions} nativeClipboard={status.native_clipboard} plugins={plugins}
+          maskByDefault={otpConfig.mask_by_default} />}
       </main>}
       {view === "send" && <SendFilesPage status={status} transfers={transfers} droppedPaths={droppedPaths}
         nativeDragActive={nativeDragActive}

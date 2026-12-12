@@ -97,6 +97,7 @@ struct RegisteredFormats {
     exclude_monitor: u32,
     viewer_ignore: u32,
     can_include_history: u32,
+    can_upload_cloud: u32,
 }
 
 static FORMATS: OnceLock<RegisteredFormats> = OnceLock::new();
@@ -115,7 +116,102 @@ fn formats() -> &'static RegisteredFormats {
         exclude_monitor: register_format("ExcludeClipboardContentFromMonitorProcessing"),
         viewer_ignore: register_format("Clipboard Viewer Ignore"),
         can_include_history: register_format("CanIncludeInClipboardHistory"),
+        can_upload_cloud: register_format("CanUploadToCloudClipboard"),
     })
+}
+
+/// Format names applied to ephemeral OTP clipboard writes to prevent leakage into
+/// Windows `Win+V` Clipboard History, Windows Cloud Clipboard, clipboard monitors, and echo loops.
+pub const EPHEMERAL_OTP_PRIVACY_FORMATS: [&str; 4] = [
+    ORIGIN_MARKER_WINDOWS,
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+    "ExcludeClipboardContentFromMonitorProcessing",
+];
+
+fn encode_utf16_nul(text: &str) -> Vec<u8> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    wide.iter().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+/// Pure helper checking whether the current clipboard plain-text content matches `expected_code`
+/// (ignoring surrounding whitespace, and never matching an empty expected code).
+pub fn clipboard_text_matches_otp(current: Option<&str>, expected_code: &str) -> bool {
+    let expected = expected_code.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    current.is_some_and(|text| text.trim() == expected)
+}
+
+fn write_ephemeral_otp_markers(fmts: &RegisteredFormats) -> Result<(), PlatformError> {
+    let zero_dword = 0u32.to_le_bytes();
+    if fmts.can_include_history != 0 {
+        set_global_bytes(fmts.can_include_history, &zero_dword)?;
+    }
+    if fmts.can_upload_cloud != 0 {
+        set_global_bytes(fmts.can_upload_cloud, &zero_dword)?;
+    }
+    if fmts.exclude_monitor != 0 {
+        set_global_bytes(fmts.exclude_monitor, &zero_dword)?;
+    }
+    Ok(())
+}
+
+/// Writes an ephemeral OTP code to the Windows clipboard as plain text (`CF_UNICODETEXT`) while
+/// setting `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`,
+/// `ExcludeClipboardContentFromMonitorProcessing`, and `UniSyncOrigin` so `Ctrl+V` works
+/// immediately without leaking the verification code into Windows `Win+V` history or causing
+/// clipboard recapture echo loops.
+pub fn write_otp_to_clipboard(code: &str) -> Result<(), String> {
+    let clean = code.trim();
+    if clean.is_empty() {
+        return Err("OTP code must not be empty".into());
+    }
+    open_clipboard_with_retry(ptr::null_mut()).map_err(|e| e.to_string())?;
+    let _guard = ClipboardCloseGuard;
+
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(PlatformError::Win32 {
+            api: "EmptyClipboard",
+            code: unsafe { GetLastError() },
+        }
+        .to_string());
+    }
+
+    let fmts = formats();
+    set_global_bytes(fmts.origin, b"unisync").map_err(|e| e.to_string())?;
+    write_ephemeral_otp_markers(fmts).map_err(|e| e.to_string())?;
+    let bytes = encode_utf16_nul(clean);
+    set_global_bytes(CF_UNICODETEXT as u32, &bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Checks whether the current Windows clipboard plain text still equals `code` (trimmed) and,
+/// if so, clears the clipboard cleanly so expired or burned 2FA codes never linger.
+/// Returns `Ok(true)` if cleared, `Ok(false)` if the user copied something else in the meantime.
+pub fn clear_clipboard_if_matches(code: &str) -> Result<bool, String> {
+    if code.trim().is_empty() {
+        return Ok(false);
+    }
+    open_clipboard_with_retry(ptr::null_mut()).map_err(|e| e.to_string())?;
+    let _guard = ClipboardCloseGuard;
+
+    let current = match read_raw_format_outcome(CF_UNICODETEXT as u32) {
+        RawReadOutcome::Bytes(raw) => decode_unicode_text_bytes(&raw),
+        _ => None,
+    };
+    if !clipboard_text_matches_otp(current.as_deref(), code) {
+        return Ok(false);
+    }
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(PlatformError::Win32 {
+            api: "EmptyClipboard",
+            code: unsafe { GetLastError() },
+        }
+        .to_string());
+    }
+    Ok(true)
 }
 
 fn register_format(name: &str) -> u32 {
@@ -376,6 +472,18 @@ impl WindowsClipboardService {
                     EngineEvent::RemotePasteReceived(record) => {
                         if !session.is_active() {
                             continue;
+                        }
+                        // Ephemeral OTP auto-copy is governed by `OtpConfig` (and handled with
+                        // non-history Windows clipboard markers). Respect `enabled`/`auto_copy_incoming`.
+                        if record.otp_info.is_some() {
+                            let otp_cfg = sub_shared.engine.otp_config();
+                            if !otp_cfg.enabled || !otp_cfg.auto_copy_incoming {
+                                debug!(
+                                    item_id = %record.id,
+                                    "kept remote OTP in history only under current OTP auto-copy setting"
+                                );
+                                continue;
+                            }
                         }
                         // 1. Local sequence/revision check FIRST (before any size-gate text
                         //    collection, image blob pull, or delayed file preparation).
@@ -1870,6 +1978,10 @@ fn write_to_open_clipboard(
     let fmts = formats();
     // Always tag UniSync's write with `UniSyncOrigin` so WM_CLIPBOARDUPDATE ignores our own write!
     set_global_bytes(fmts.origin, b"unisync")?;
+    // For ephemeral OTP records, always add Windows non-history / non-cloud / exclude-monitor markers.
+    if record.otp_info.is_some() {
+        write_ephemeral_otp_markers(fmts)?;
+    }
 
     match prepared {
         PreparedClipboardWrite::DelayedFile(offer) => {
@@ -2251,6 +2363,60 @@ mod tests {
         assert_ne!(f.image_tiff, 0);
         assert_ne!(f.exclude_monitor, 0);
         assert_ne!(f.can_include_history, 0);
+        assert_ne!(f.can_upload_cloud, 0);
+        assert_eq!(EPHEMERAL_OTP_PRIVACY_FORMATS.len(), 4);
+    }
+
+    #[test]
+    fn ephemeral_otp_utf16_encoding_and_match_helper_behave_safely() {
+        let encoded = encode_utf16_nul("482910");
+        assert_eq!(decode_unicode_text_bytes(&encoded).as_deref(), Some("482910"));
+
+        assert!(clipboard_text_matches_otp(Some("482910"), "482910"));
+        assert!(clipboard_text_matches_otp(Some("  482910\r\n"), " 482910 "));
+        assert!(!clipboard_text_matches_otp(Some("999999"), "482910"));
+        assert!(!clipboard_text_matches_otp(Some("482910 extra"), "482910"));
+        assert!(!clipboard_text_matches_otp(None, "482910"));
+        assert!(!clipboard_text_matches_otp(Some(""), ""));
+        assert!(!clipboard_text_matches_otp(Some("   "), "   "));
+    }
+
+    #[tokio::test]
+    async fn write_otp_to_clipboard_sets_privacy_markers_and_verified_clear_respects_user_copies() {
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            return;
+        };
+
+        assert!(write_otp_to_clipboard("   ").is_err());
+
+        write_otp_to_clipboard("482910").expect("write ephemeral OTP to clipboard");
+        {
+            open_clipboard_with_retry(ptr::null_mut()).expect("open clipboard");
+            let _guard = ClipboardCloseGuard;
+            let fmts = formats();
+            assert_eq!(read_unicode_text().as_deref(), Some("482910"));
+            assert_ne!(unsafe { IsClipboardFormatAvailable(fmts.origin) }, 0);
+            assert_ne!(unsafe { IsClipboardFormatAvailable(fmts.exclude_monitor) }, 0);
+            assert_eq!(read_dword_format(fmts.can_include_history), Some(0));
+            assert_eq!(read_dword_format(fmts.can_upload_cloud), Some(0));
+        }
+
+        // Clearing with a non-matching code MUST NOT clear the clipboard.
+        assert!(!clear_clipboard_if_matches("999999").expect("non-matching clear"));
+        assert_eq!(read_plain_text_now().unwrap().as_deref(), Some("482910"));
+
+        // Clearing with the matching code (trimmed) empties the clipboard cleanly.
+        assert!(clear_clipboard_if_matches(" 482910 ").expect("matching clear"));
+        assert_eq!(read_plain_text_now().unwrap(), None);
+
+        // If the user later copies something else, clearing the old OTP MUST NOT clobber it.
+        write_plain_text_without_origin("Quarterly revenue report").expect("write user text");
+        assert!(!clear_clipboard_if_matches("482910").expect("must not clobber user copy"));
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some("Quarterly revenue report")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

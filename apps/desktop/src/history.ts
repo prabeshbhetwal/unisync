@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import type { ClipActions } from "./clips";
-import type { ClipKind, HistorySummary, PasteItemDto } from "./types";
+import type { ClipKind, HistorySummary, PasteItemDto, SmartLens } from "./types";
 
 const pageSize = 60;
 const maxBackendLimit = 500;
@@ -106,6 +106,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
 }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<ClipKind | null>(null);
+  const [smartLens, setSmartLens] = useState<SmartLens | null>(null);
   const [tag, setTag] = useState("");
   const [pinned, setPinned] = useState(false);
   const [limit, setLimit] = useState(pageSize);
@@ -126,7 +127,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   const anchor = useRef<string | null>(null);
   const rangeBase = useRef<string[]>([]);
   const announcementSeq = useRef(0);
-  const scope = JSON.stringify([query, kind, tag, pinned]);
+  const scope = JSON.stringify([query, kind, smartLens, tag, pinned]);
 
   const announce = useCallback((text: string) => {
     setAnnouncement({ seq: ++announcementSeq.current, text });
@@ -141,7 +142,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
       setLoading(true);
       setListError(null);
       try {
-        const params = { query, kind, tag, pinnedOnly: pinned };
+        const params = { query, kind, smartLens, tag, pinnedOnly: pinned };
         const needed = limit + 1;
         const batch: PasteItemDto[] = [];
         for (let offset = 0; offset < needed; offset += maxBackendLimit) {
@@ -164,7 +165,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [enabled, version, query, kind, tag, pinned, limit, scope]);
+  }, [enabled, version, query, kind, smartLens, tag, pinned, limit, scope]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -300,9 +301,16 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     );
   }, []);
 
-  const filters = useCallback((next: { query?: string; kind?: ClipKind | null; tag?: string; pinned?: boolean }) => {
+  const filters = useCallback((next: {
+    query?: string;
+    kind?: ClipKind | null;
+    smartLens?: SmartLens | null;
+    tag?: string;
+    pinned?: boolean;
+  }) => {
     if (next.query !== undefined) setQuery(next.query);
     if (next.kind !== undefined) setKind(next.kind);
+    if (next.smartLens !== undefined) setSmartLens(next.smartLens);
     if (next.tag !== undefined) setTag(next.tag);
     if (next.pinned !== undefined) setPinned(next.pinned);
     setLimit(pageSize);
@@ -504,6 +512,51 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     );
   }, [notify, refresh]);
 
+  const pasteOtp = useCallback((item: PasteItemDto) => {
+    void api.pasteOtpItem(item.id).then(
+      () => {
+        refresh();
+      },
+      error => notify("Couldn’t paste verification code", String(error)),
+    );
+  }, [notify, refresh]);
+
+  const copyOtp = useCallback((item: PasteItemDto) => {
+    void api.copyOtpItem(item.id).then(
+      () => {
+        notify("Verification code copied", "Excluded from clipboard history");
+        refresh();
+      },
+      error => notify("Couldn’t copy verification code", String(error)),
+    );
+  }, [notify, refresh]);
+
+  const burnOtp = useCallback((item: PasteItemDto) => {
+    void api.consumeOtp(item.id, true).then(
+      () => {
+        notify("Verification code burned across Circle");
+        refresh();
+      },
+      error => notify("Couldn’t burn verification code", String(error)),
+    );
+  }, [notify, refresh]);
+
+  const dismissOtp = useCallback((item: PasteItemDto, suppressSender = false) => {
+    void api.dismissOtp(item.id, suppressSender).then(
+      () => {
+        notify(
+          suppressSender ? "Dismissed & sender suppressed" : "Marked as not an OTP",
+        );
+        refresh();
+      },
+      error => notify("Couldn’t dismiss verification code", String(error)),
+    );
+  }, [notify, refresh]);
+
+  const openActionUrl = useCallback((url: string) => {
+    void api.openActionUrl(url).catch(error => notify("Couldn’t open action", String(error)));
+  }, [notify]);
+
   const actions = useMemo<ClipActions>(() => ({
     copy,
     pin,
@@ -512,7 +565,12 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     refresh,
     patchItem,
     promoteItem,
-  }), [copy, pin, queueRemove, notify, refresh, patchItem, promoteItem]);
+    pasteOtp,
+    copyOtp,
+    burnOtp,
+    dismissOtp,
+    openActionUrl,
+  }), [copy, pin, queueRemove, notify, refresh, patchItem, promoteItem, pasteOtp, copyOtp, burnOtp, dismissOtp, openActionUrl]);
 
   const clearSelection = useCallback(() => {
     setSelectedIds([]);
@@ -526,6 +584,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   return {
     query,
     kind,
+    smartLens,
     tag,
     pinned,
     filters,

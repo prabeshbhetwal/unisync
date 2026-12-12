@@ -1,20 +1,33 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import {
-  ArrowDownToLine, Check, ClipboardCopy, CloudDownload, Code2, Copy, ExternalLink,
-  File, FolderOpen, Globe, HardDrive, Image, Palette, Pencil, Pin, Plus, Puzzle, ScanText, Sparkles, Tag,
-  Trash2, Type, X, ZoomIn, ZoomOut,
+  ArrowDownToLine, Braces, Check, ClipboardCopy, ClipboardPaste, CloudDownload, Code2, Copy,
+  ExternalLink, Eye, EyeOff, File, Flame, FolderOpen, Globe, HardDrive, Hash, Image, KeyRound,
+  Mail, Package, Palette, Pencil, Phone, Pin, Plus, Puzzle, ScanText, ShieldCheck, ShieldOff,
+  Sparkles, Tag, Trash2, Type, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { api } from "./api";
-import type { ClipKind, ColorInfoDto, PasteItemDto, PeerDto, PluginDto } from "./types";
+import {
+  computeOtpCountdown,
+  contextualActionsFor,
+  formatOtpDisplay,
+  hasRichFormatting,
+  inspectJsonText,
+  otpChannelLabel,
+  parseJwtEntity,
+  smartLensOf,
+  SMART_VIEW_MAP,
+  type ContextualActionChip,
+} from "./smart";
+import type { ClipKind, ColorInfoDto, DetectedEntityDto, PasteItemDto, PeerDto, PluginDto } from "./types";
 
 export const kinds = {
-  Text: { name: "Text", Icon: Type, tint: "text" },
+  Text: { name: "Notes", Icon: Type, tint: "text" },
   Url: { name: "Links", Icon: Globe, tint: "url" },
   Code: { name: "Code", Icon: Code2, tint: "code" },
-  Image: { name: "Images", Icon: Image, tint: "image" },
+  Image: { name: "Media", Icon: Image, tint: "image" },
   File: { name: "Files", Icon: File, tint: "file" },
   Color: { name: "Colors", Icon: Palette, tint: "color" },
-  Rich: { name: "Rich Text / HTML", Icon: Sparkles, tint: "html" },
+  Rich: { name: "Formatted", Icon: Sparkles, tint: "html" },
 } satisfies Record<ClipKind, { name: string; Icon: typeof Type; tint: string }>;
 const hasThoroughOcr = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform ?? "");
 
@@ -325,6 +338,132 @@ export interface ClipActions {
   refresh: () => void;
   patchItem?: (item: PasteItemDto) => void;
   promoteItem?: (item: PasteItemDto) => void;
+  pasteOtp?: (item: PasteItemDto) => void;
+  copyOtp?: (item: PasteItemDto) => void;
+  burnOtp?: (item: PasteItemDto) => void;
+  dismissOtp?: (item: PasteItemDto, suppressSender?: boolean) => void;
+  openActionUrl?: (url: string) => void;
+}
+
+/** Isolated 1-second countdown leaf for OTP cards so ticks never re-render the clip list. */
+export function OtpCountdownBadge({
+  expiresAtMs,
+  createdAtMs,
+  initialNow,
+}: {
+  expiresAtMs: number | null | undefined;
+  createdAtMs?: number | null;
+  initialNow?: number;
+}) {
+  const [tickNow, setTickNow] = useState(() => initialNow ?? Date.now());
+  useEffect(() => {
+    if (!expiresAtMs) return;
+    const timer = window.setInterval(() => setTickNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [expiresAtMs]);
+  const state = computeOtpCountdown(expiresAtMs, tickNow, createdAtMs);
+  return (
+    <span
+      className={
+        "pill otp-countdown-pill" +
+        (state.expired ? " danger-pill" : state.urgent ? " is-urgent" : " accent-pill")
+      }
+      aria-label={state.label}
+    >
+      {state.label}
+    </span>
+  );
+}
+
+function ActionChipIcon({ kind }: { kind: ContextualActionChip["kind"] }) {
+  switch (kind) {
+    case "email":
+      return <Mail size={12} aria-hidden="true" />;
+    case "phone":
+      return <Phone size={12} aria-hidden="true" />;
+    case "tracking_number":
+      return <Package size={12} aria-hidden="true" />;
+    default:
+      return <ExternalLink size={12} aria-hidden="true" />;
+  }
+}
+
+function triggerActionUrl(url: string, actions: ClipActions) {
+  if (actions.openActionUrl) {
+    actions.openActionUrl(url);
+  } else {
+    void api.openActionUrl(url).catch(err => actions.notify("Couldn’t open action", String(err)));
+  }
+}
+
+function EntityActionChips({
+  chips,
+  actions,
+}: {
+  chips: readonly ContextualActionChip[];
+  actions: ClipActions;
+}) {
+  if (!chips.length) return null;
+  return (
+    <div className="entity-chips" onClick={event => event.stopPropagation()}>
+      {chips.map(chip => (
+        <button
+          key={chip.key}
+          type="button"
+          className="entity-chip"
+          title={`${chip.verb}: ${chip.detail}`}
+          onClick={() => triggerActionUrl(chip.actionUrl, actions)}
+        >
+          <ActionChipIcon kind={chip.kind} />
+          <span>{chip.verb}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function DevEntityBadges({
+  entities,
+  now,
+}: {
+  entities: readonly DetectedEntityDto[];
+  now: number;
+}) {
+  const jwt = entities.find(e => e.kind === "jwt");
+  const json = entities.find(e => e.kind === "json");
+  const uuid = entities.find(e => e.kind === "uuid");
+  const decodedJwt = jwt ? parseJwtEntity(jwt, now) : null;
+  if (!decodedJwt && !json && !uuid) return null;
+  return (
+    <>
+      {decodedJwt && (
+        <span
+          className={"pill " + (decodedJwt.expired ? "danger-pill" : "cached")}
+          title={
+            decodedJwt.exp
+              ? `JWT (${decodedJwt.alg || "alg?"}) ${decodedJwt.expired ? "expired" : "valid"} · exp ${new Date(decodedJwt.exp * 1000).toLocaleString()}`
+              : `JWT (${decodedJwt.alg || "decoded"})`
+          }
+        >
+          <ShieldCheck size={11} aria-hidden="true" />
+          JWT{decodedJwt.alg ? ` · ${decodedJwt.alg}` : ""}
+          {decodedJwt.exp ? (decodedJwt.expired ? " · Expired" : " · Active") : ""}
+        </span>
+      )}
+      {json && (
+        <span className="pill accent-pill" title={json.label}>
+          <Braces size={11} aria-hidden="true" />
+          {json.label}
+        </span>
+      )}
+      {uuid && (
+        <span className="pill" title={uuid.value}>
+          <Hash size={11} aria-hidden="true" />
+          UUID
+        </span>
+      )}
+    </>
+  );
 }
 
 export function copyValue(
@@ -347,26 +486,39 @@ function linkOpen(item: PasteItemDto, notify: Notify) {
   void api.openLink(item.id).catch(error => notify("Couldn’t open link", String(error)));
 }
 
-export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence, fresh, now, onSelect, onToggle, actions, onOcr, dragItems }: {
+export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence, fresh, now, onSelect, onToggle, actions, onOcr, dragItems, maskByDefault = false, nativeClipboard = true }: {
   item: PasteItemDto; selfId: string; active: boolean; sequence: number; fresh: boolean; now: number;
   onSelect: (event: MouseEvent<HTMLElement>) => void; onToggle: () => void;
   actions: ClipActions; onOcr: () => void; dragItems: PasteItemDto[];
+  maskByDefault?: boolean; nativeClipboard?: boolean;
 }) {
   const kind = kindOf(item);
-  const { Icon, tint } = kinds[kind];
+  const lens = smartLensOf(item);
+  const { Icon, tint } = item.otp_info ? SMART_VIEW_MAP.codes : kinds[kind];
   const remote = item.origin_device_id !== selfId;
   const source = item.source_app_name || "Clipboard";
   const relative = timeAgo(item.updated_ms, now);
   const color = useMemo(() => (item.color_info ? colorValues(item.color_info) : null), [item.color_info]);
   const domain = kind === "Url" ? linkDetails(item.preview_text)?.hostname : null;
-  const canDrag = kind !== "File" && kind !== "Image";
+  const isRichNote = !item.otp_info && hasRichFormatting(item);
+  const canDrag = kind !== "File" && kind !== "Image" && !item.otp_info;
   const [copied, setCopied] = useState(false);
+  const [richMode, setRichMode] = useState<"formatted" | "plain">("formatted");
+  const [otpMaskOverride, setOtpMaskOverride] = useState<boolean | null>(null);
   const copyTimer = useRef(0);
+  const otpMasked = otpMaskOverride ?? maskByDefault;
+
+  const actionChips = useMemo(() => contextualActionsFor(item), [item]);
+  const entities = item.detected_entities ?? [];
 
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   function triggerCopy(plain = false) {
-    actions.copy(item, plain);
+    if (item.otp_info && actions.copyOtp) {
+      actions.copyOtp(item);
+    } else {
+      actions.copy(item, plain || (isRichNote && richMode === "plain"));
+    }
     setCopied(true);
     window.clearTimeout(copyTimer.current);
     copyTimer.current = window.setTimeout(() => setCopied(false), 1400);
@@ -381,8 +533,121 @@ export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence,
     event.dataTransfer.effectAllowed = "copy";
     event.dataTransfer.setData("text/plain", clips.map(clip =>
       clip.primary_type === "File" ? fileName(clip) : clip.preview_text).join("\n"));
-    if (clips.length === 1 && item.html_content) event.dataTransfer.setData("text/html", item.html_content);
+    if (clips.length === 1 && item.html_content && richMode === "formatted") {
+      event.dataTransfer.setData("text/html", item.html_content);
+    }
     if (clips.length === 1 && domain) event.dataTransfer.setData("text/uri-list", item.preview_text.trim());
+  }
+
+  // Dedicated Smart OTP Card
+  if (item.otp_info) {
+    const otp = item.otp_info;
+    const service = otp.service_name || otp.domain_hint || "Verification Code";
+    const channelLabel = otpChannelLabel(otp.channel);
+    const displayCode = formatOtpDisplay(otp.code, otpMasked);
+    const otpLabel = `Verification code for ${service} via ${channelLabel} from ${item.origin_device_name}.`;
+
+    return (
+      <article
+        id={"clip-" + item.id}
+        className={["clip-card", "otp-card", active && "active", fresh && "fresh"].filter(Boolean).join(" ")}
+        data-kind="Otp"
+        data-smart-lens="codes"
+        draggable={false}
+      >
+        <button
+          type="button"
+          className="clip-card-hit"
+          tabIndex={active ? 0 : -1}
+          aria-label={otpLabel}
+          aria-pressed={active}
+          onClick={onSelect}
+          onDoubleClick={() => (nativeClipboard && actions.pasteOtp ? actions.pasteOtp(item) : triggerCopy())}
+        />
+        <div className="clip-meta otp-card-meta">
+          <span className="otp-card-icon" aria-hidden="true">
+            <KeyRound size={14} />
+          </span>
+          <strong className="otp-service-name single-line" title={service}>
+            {service}
+          </strong>
+          {otp.domain_hint && otp.domain_hint !== service && (
+            <span className="pill otp-domain-pill">{otp.domain_hint}</span>
+          )}
+          <span className="pill otp-channel-pill">{channelLabel}</span>
+          <span className="source-pill" title={item.origin_device_name}>
+            {remote && <ArrowDownToLine size={12} aria-hidden="true" />}
+            <span>{item.origin_device_name}</span>
+          </span>
+          <div className="otp-card-countdown">
+            {otp.consumed_at_ms && <span className="pill">Used</span>}
+            <OtpCountdownBadge expiresAtMs={item.expires_at_ms} createdAtMs={item.created_ms} initialNow={now} />
+          </div>
+        </div>
+
+        <div className="otp-card-code-row">
+          <div
+            className={"otp-code-display mono" + (otpMasked ? " is-masked" : "")}
+            aria-label={otpMasked ? "Verification code masked" : `Verification code ${otp.code}`}
+            dir="ltr"
+          >
+            {displayCode}
+          </div>
+          <button
+            type="button"
+            className="icon-button otp-mask-toggle"
+            aria-label={otpMasked ? "Reveal verification code" : "Mask verification code"}
+            aria-pressed={!otpMasked}
+            title={otpMasked ? "Reveal code" : "Mask code"}
+            onClick={event => {
+              event.stopPropagation();
+              setOtpMaskOverride(!otpMasked);
+            }}
+          >
+            {otpMasked ? <Eye size={15} /> : <EyeOff size={15} />}
+          </button>
+        </div>
+
+        <div className="otp-card-actions" onClick={event => event.stopPropagation()}>
+          {nativeClipboard && (
+            <button
+              type="button"
+              className="button primary otp-action-btn"
+              onClick={() => (actions.pasteOtp ? actions.pasteOtp(item) : actions.copy(item, true, true))}
+            >
+              <ClipboardPaste size={14} aria-hidden="true" />
+              <span>Auto-Paste</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="button secondary otp-action-btn"
+            onClick={() => triggerCopy(true)}
+          >
+            <CopyIconMorph copied={copied} size={14} />
+            <span>{copied ? "Copied" : "Copy"}</span>
+          </button>
+          <button
+            type="button"
+            className="button ghost danger-text otp-action-btn"
+            title="Burn code across your Device Circle and clear clipboard"
+            onClick={() => (actions.burnOtp ? actions.burnOtp(item) : actions.remove([item]))}
+          >
+            <Flame size={14} aria-hidden="true" />
+            <span>Burn</span>
+          </button>
+          <button
+            type="button"
+            className="button ghost otp-action-btn otp-not-otp-btn"
+            title="Dismiss as false positive"
+            onClick={() => actions.dismissOtp?.(item, false)}
+          >
+            <ShieldOff size={14} aria-hidden="true" />
+            <span>Not an OTP</span>
+          </button>
+        </div>
+      </article>
+    );
   }
 
   const summary = kind === "File"
@@ -394,6 +659,7 @@ export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence,
 
   return <article id={"clip-" + item.id} className={["clip-card", active && "active", sequence > 0 && "checked", fresh && "fresh"].filter(Boolean).join(" ")}
     data-kind={kind}
+    data-smart-lens={lens}
     draggable={canDrag} onDragStart={startDrag}>
     <button
       type="button"
@@ -412,18 +678,49 @@ export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence,
       <span className="source-pill" title={source + " · " + item.origin_device_name}>
         {remote && <ArrowDownToLine size={12} aria-hidden="true" />}<span>{source}{remote && " · " + item.origin_device_name}</span>
       </span>
+      {isRichNote && (
+        <div
+          className="notes-format-switch"
+          role="group"
+          aria-label="Note display format"
+          onClick={event => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            aria-pressed={richMode === "formatted"}
+            onClick={() => setRichMode("formatted")}
+          >
+            Formatted
+          </button>
+          <button
+            type="button"
+            aria-pressed={richMode === "plain"}
+            onClick={() => setRichMode("plain")}
+          >
+            Plain
+          </button>
+        </div>
+      )}
       <time dateTime={new Date(item.updated_ms).toISOString()}>{relative}</time>
       {item.is_pinned && <Pin className="pinned-icon" size={13} aria-label="Pinned" />}
     </div>
     <div className="clip-body">
-      {kind === "Text" && <div className="clamp preview-text">{item.preview_text}</div>}
+      {kind === "Text" && (
+        isRichNote && richMode === "formatted"
+          ? <div className="clamp rich"><RichPreview htmlContent={item.html_content} previewText={item.preview_text} /></div>
+          : <div className="clamp preview-text">{item.preview_text}</div>
+      )}
       {kind === "Code" && <CodePreview item={item} />}
       {kind === "Url" && <div className="clip-link">
         <div className="row"><span className="domain"><Globe size={14} className="type-url" aria-hidden="true" />{domain || "Link"}</span></div>
         <div className="muted single-line" title={item.preview_text}>{trimMiddle(item.preview_text, 67)}</div>
         {item.url_title && <div className="single-line url-title">{item.url_title}</div>}
       </div>}
-      {kind === "Rich" && <div className="clamp rich"><RichPreview htmlContent={item.html_content} previewText={item.preview_text} /></div>}
+      {kind === "Rich" && (
+        richMode === "plain"
+          ? <div className="clamp preview-text">{item.preview_text}</div>
+          : <div className="clamp rich"><RichPreview htmlContent={item.html_content} previewText={item.preview_text} /></div>
+      )}
       {kind === "Image" && <div className="media-preview">
         <ImageThumbnail item={item} />
         <div><strong>Image</strong><div className="muted">{imageDetails(item)}</div>
@@ -439,20 +736,22 @@ export const ClipCard = memo(function ClipCard({ item, selfId, active, sequence,
         <div><strong className="mono">{color.HEX}</strong><div className="muted mono">{color.RGB}</div></div>
       </div>}
       {kind === "Color" && !color && <div className="clamp mono">{item.preview_text}</div>}
+      {actionChips.length > 0 && <EntityActionChips chips={actionChips} actions={actions} />}
     </div>
     <div className="clip-footer">
       <div className="pills">
-        {kind === "Text" && <span className="caption muted">{textStats(item.preview_text)}</span>}
-        {kind === "Rich" && <><span className="pill accent-pill">Rich</span><span className="pill">{item.primary_type.toUpperCase()}</span></>}
+        {kind === "Text" && !isRichNote && <span className="caption muted">{textStats(item.preview_text)}</span>}
+        {isRichNote && <span className="pill">{richMode === "formatted" ? item.primary_type.toUpperCase() : "PLAIN"}</span>}
         {kind === "Image" && <AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="Image" />}
         {kind === "File" && <><AvailabilityBadge cached={item.blob_cached_locally} keptOffline={item.kept_offline} kind="File" />
           {fileName(item).includes(".") && <span className="pill">{fileName(item).split(".").at(-1)?.slice(0, 8)}</span>}</>}
+        <DevEntityBadges entities={entities} now={now} />
         {item.tags.slice(0, 3).map(tag => <span className="pill tag" key={tag}>{tag}</span>)}
       </div>
       <div className="quick-actions" onClick={event => event.stopPropagation()}>
         {kind === "Url" && domain && <button type="button" className="icon-button" title="Open link in browser" aria-label="Open link" onClick={() => linkOpen(item, actions.notify)}><ExternalLink size={15} /></button>}
         {kind === "Image" && <button type="button" className="icon-button" title="Extract text (OCR)" aria-label="Extract text" onClick={onOcr}><ScanText size={16} /></button>}
-        {kind === "Rich" && <button type="button" className="icon-button" title="Copy plain text (Shift+Enter)" aria-label="Copy plain text" onClick={() => triggerCopy(true)}><ClipboardCopy size={15} /></button>}
+        {isRichNote && <button type="button" className="icon-button" title="Copy plain text (Shift+Enter)" aria-label="Copy plain text" onClick={() => triggerCopy(true)}><ClipboardCopy size={15} /></button>}
         <button type="button" className="icon-button" title={copied ? "Copied" : "Copy (Enter)"} aria-label="Copy" onClick={() => triggerCopy()}><CopyIconMorph copied={copied} size={15} /></button>
         <button type="button" className="icon-button" title={item.is_pinned ? "Unpin (P)" : "Pin (P)"} aria-label={item.is_pinned ? "Unpin" : "Pin"} onClick={() => actions.pin(item)}><Pin size={15} /></button>
       </div>
@@ -466,14 +765,16 @@ export type InspectorStartAction =
   | "ocr"
   | null;
 
-export function Inspector({ item, actions, origin, onClose, startAction, onStartActionHandled, nativeClipboard, plugins = [] }: {
+export function Inspector({ item, actions, origin, onClose, startAction, onStartActionHandled, nativeClipboard, plugins = [], maskByDefault = false }: {
   item: PasteItemDto; actions: ClipActions; origin?: PeerDto; onClose: () => void;
   startAction: InspectorStartAction; onStartActionHandled?: () => void;
-  nativeClipboard: boolean; plugins?: PluginDto[];
+  nativeClipboard: boolean; plugins?: PluginDto[]; maskByDefault?: boolean;
 }) {
   const kind = kindOf(item);
-  const { Icon, tint } = kinds[kind];
+  const { Icon, tint } = item.otp_info ? SMART_VIEW_MAP.codes : kinds[kind];
   const [mode, setMode] = useState("Rendered");
+  const [jsonPretty, setJsonPretty] = useState(true);
+  const [otpMaskOverride, setOtpMaskOverride] = useState<boolean | null>(null);
   const [draft, setDraft] = useState<{ text: string; html: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [tag, setTag] = useState("");
@@ -502,12 +803,22 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
   const starter = useRef<string | number | null>(null);
   const copyTimer = useRef(0);
   const formatTimer = useRef(0);
-  const editable = kind === "Text" || kind === "Code" || kind === "Rich" || kind === "Url";
+  const editable = !item.otp_info && (kind === "Text" || kind === "Code" || kind === "Rich" || kind === "Url");
   const values = useMemo(() => (item.color_info ? colorValues(item.color_info) : null), [item.color_info]);
   const contrast = useMemo(() => (item.color_info ? colorContrast(item.color_info) : null), [item.color_info]);
   const lookup = linkDetails(item.preview_text);
   const isKeptOffline = item.kept_offline || keptOfflineLocal;
   const isCached = item.blob_cached_locally || keptOfflineLocal;
+  const otpMasked = otpMaskOverride ?? maskByDefault;
+  const entities = item.detected_entities ?? [];
+  const actionChips = useMemo(() => contextualActionsFor(item), [item]);
+  const jwtEntity = useMemo(() => entities.find(e => e.kind === "jwt") ?? null, [entities]);
+  const decodedJwt = useMemo(() => (jwtEntity ? parseJwtEntity(jwtEntity) : null), [jwtEntity]);
+  const uuidEntities = useMemo(() => entities.filter(e => e.kind === "uuid"), [entities]);
+  const jsonInfo = useMemo(
+    () => (item.otp_info ? null : inspectJsonText(item.preview_text)),
+    [item.otp_info, item.preview_text],
+  );
 
   const matchingPlugins = useMemo(
     () =>
@@ -673,7 +984,11 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
   }
 
   function handleCopyMain() {
-    actions.copy(item);
+    if (item.otp_info && actions.copyOtp) {
+      actions.copyOtp(item);
+    } else {
+      actions.copy(item);
+    }
     setCopiedMain(true);
     window.clearTimeout(copyTimer.current);
     copyTimer.current = window.setTimeout(() => setCopiedMain(false), 1400);
@@ -685,10 +1000,103 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
       <button type="button" className="icon-button" onClick={onClose} aria-label="Close details" title="Close details (Esc)"><X size={17} /></button>
     </header>
     <div className="inspector-scroll">
-      <div className="detail-heading"><h3>{kind === "File" ? fileName(item) : kind === "Rich" ? "Rich text" : kind === "Url" ? "Link" : kind}</h3>
+      <div className="detail-heading">
+        <h3>
+          {item.otp_info
+            ? item.otp_info.service_name || item.otp_info.domain_hint || "Verification Code"
+            : kind === "File"
+              ? fileName(item)
+              : kind === "Rich"
+                ? "Formatted note"
+                : kind === "Url"
+                  ? "Link"
+                  : kind}
+        </h3>
         {editable && !draft && <button type="button" className="button ghost" title="Edit clip (Ctrl+E)" onClick={() => setDraft({ text: item.preview_text, html: item.html_content ?? "" })}><Pencil size={14} aria-hidden="true" />Edit</button>}
       </div>
-      {draft ? <form className="stack" onSubmit={event => { event.preventDefault(); void saveEdit(); }}
+      {item.otp_info ? (
+        <div className="stack otp-inspector">
+          <div className="row wrap-row">
+            <span className="pill otp-channel-pill">{otpChannelLabel(item.otp_info.channel)}</span>
+            {item.otp_info.domain_hint && (
+              <span className="pill">{item.otp_info.domain_hint}</span>
+            )}
+            <OtpCountdownBadge expiresAtMs={item.expires_at_ms} createdAtMs={item.created_ms} />
+          </div>
+          <div className="otp-inspector-code-box">
+            <span
+              className={"otp-code-display mono" + (otpMasked ? " is-masked" : "")}
+              dir="ltr"
+            >
+              {formatOtpDisplay(item.otp_info.code, otpMasked)}
+            </span>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={otpMasked ? "Reveal code" : "Mask code"}
+              onClick={() => setOtpMaskOverride(!otpMasked)}
+            >
+              {otpMasked ? <Eye size={16} /> : <EyeOff size={16} />}
+            </button>
+          </div>
+          <small>
+            Synced ephemerally across your Device Circle. Only the verification code is stored — never full SMS or email bodies.
+          </small>
+          <div className="row wrap-row">
+            {nativeClipboard && (
+              <button
+                type="button"
+                className="button primary"
+                onClick={() => (actions.pasteOtp ? actions.pasteOtp(item) : actions.copy(item, true, true))}
+              >
+                <ClipboardPaste size={15} aria-hidden="true" />
+                Auto-Paste
+              </button>
+            )}
+            <button type="button" className="button secondary" onClick={handleCopyMain}>
+              <CopyIconMorph copied={copiedMain} size={15} />
+              {copiedMain ? "Copied" : "Copy code"}
+            </button>
+            <button
+              type="button"
+              className="button ghost danger-text"
+              onClick={() => (actions.burnOtp ? actions.burnOtp(item) : actions.remove([item]))}
+            >
+              <Flame size={15} aria-hidden="true" />
+              Burn across Circle
+            </button>
+          </div>
+          <div className="row wrap-row">
+            <button
+              type="button"
+              className="button ghost"
+              onClick={() => actions.dismissOtp?.(item, false)}
+            >
+              <ShieldOff size={14} aria-hidden="true" />
+              Not an OTP
+            </button>
+            {(item.otp_info.sender_label || item.otp_info.service_name || item.source_app_id) && (
+              <button
+                type="button"
+                className="button ghost"
+                onClick={() => actions.dismissOtp?.(item, true)}
+              >
+                Suppress sender
+              </button>
+            )}
+            {item.otp_info.domain_hint && (
+              <button
+                type="button"
+                className="button ghost"
+                onClick={() => triggerActionUrl(`https://${item.otp_info!.domain_hint}`, actions)}
+              >
+                <ExternalLink size={14} aria-hidden="true" />
+                Open {item.otp_info.domain_hint}
+              </button>
+            )}
+          </div>
+        </div>
+      ) : draft ? <form className="stack" onSubmit={event => { event.preventDefault(); void saveEdit(); }}
         onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setDraft(null); } }}>
         <label>Plain text<textarea autoFocus className={kind === "Code" ? "mono" : undefined} value={draft.text}
           onChange={event => setDraft({ ...draft, text: event.target.value })} rows={7} /></label>
@@ -812,6 +1220,121 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
               <span>{entry.relative_path}</span><small>{entry.is_dir ? "Folder" : formatSize(entry.size_bytes)}</small>
             </li>)}</ul></details>}
         </div>}
+
+        {/* Smart Data Detectors: Contextual Web/Contact Actions, JWT Decoder, JSON Formatter & UUID */}
+        {actionChips.length > 0 && (
+          <div className="stack smart-inspector-block">
+            <div className="row">
+              <Sparkles size={14} aria-hidden="true" />
+              <strong>Quick actions</strong>
+            </div>
+            <EntityActionChips chips={actionChips} actions={actions} />
+          </div>
+        )}
+
+        {decodedJwt && (
+          <div className="stack smart-inspector-block jwt-panel" aria-label="Decoded JWT">
+            <div className="setting-row">
+              <div className="row">
+                <ShieldCheck size={14} aria-hidden="true" />
+                <strong>Decoded JWT</strong>
+              </div>
+              <span className={"pill " + (decodedJwt.expired ? "danger-pill" : "cached")}>
+                {decodedJwt.alg || "JWT"}
+                {decodedJwt.exp ? (decodedJwt.expired ? " · Expired" : " · Active") : ""}
+              </span>
+            </div>
+            {decodedJwt.header && (
+              <div>
+                <small className="caption muted">Header</small>
+                <pre className="detail-text mono jwt-pre">
+                  {JSON.stringify(decodedJwt.header, null, 2)}
+                </pre>
+              </div>
+            )}
+            {decodedJwt.claims && (
+              <div>
+                <small className="caption muted">Claims</small>
+                <pre className="detail-text mono jwt-pre">
+                  {JSON.stringify(decodedJwt.claims, null, 2)}
+                </pre>
+              </div>
+            )}
+            {decodedJwt.exp && (
+              <small>
+                Expires {new Date(decodedJwt.exp * 1000).toLocaleString()} (decoded locally; signature not verified)
+              </small>
+            )}
+          </div>
+        )}
+
+        {jsonInfo && (
+          <div className="stack smart-inspector-block" aria-label="JSON inspector">
+            <div className="setting-row">
+              <div className="row">
+                <Braces size={14} aria-hidden="true" />
+                <strong>{jsonInfo.summary}</strong>
+              </div>
+              <div className="segments" role="group" aria-label="JSON view">
+                <button
+                  type="button"
+                  aria-pressed={jsonPretty}
+                  onClick={() => setJsonPretty(true)}
+                >
+                  <span data-text="Formatted">Formatted</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!jsonPretty}
+                  onClick={() => setJsonPretty(false)}
+                >
+                  <span data-text="Minified">Minified</span>
+                </button>
+              </div>
+            </div>
+            <pre className="detail-text mono jwt-pre">
+              {jsonPretty ? jsonInfo.formatted : jsonInfo.minified}
+            </pre>
+            <div className="row">
+              <button
+                type="button"
+                className="button ghost"
+                onClick={() =>
+                  copyValue(
+                    jsonPretty ? jsonInfo.formatted : jsonInfo.minified,
+                    actions.notify,
+                    jsonPretty ? "Formatted JSON copied" : "Minified JSON copied",
+                  )
+                }
+              >
+                <Copy size={14} aria-hidden="true" />
+                {jsonPretty ? "Copy formatted JSON" : "Copy minified JSON"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {uuidEntities.length > 0 && (
+          <div className="stack smart-inspector-block">
+            <div className="row">
+              <Hash size={14} aria-hidden="true" />
+              <strong>Detected UUID{uuidEntities.length > 1 ? "s" : ""}</strong>
+            </div>
+            <div className="row wrap-row">
+              {uuidEntities.slice(0, 4).map(ent => (
+                <button
+                  key={ent.value}
+                  type="button"
+                  className="entity-chip mono"
+                  onClick={() => copyValue(ent.value, actions.notify, "UUID copied")}
+                >
+                  <Copy size={12} aria-hidden="true" />
+                  <span>{ent.value}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </>}
       <dl className="metadata">
         <div><dt>Source app</dt><dd>{item.source_app_name || "Clipboard"}</dd></div>

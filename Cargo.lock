@@ -6636,6 +6636,7 @@ dependencies = [
  "unisync-protocol",
  "uuid",
  "windows",
+ "zeroize",
 ]
 
 [[package]]
@@ -6736,6 +6737,7 @@ version = "0.5.2"
 dependencies = [
  "hex",
  "image",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6744,6 +6746,7 @@ dependencies = [
  "unisync-desktop-clipboard",
  "unisync-protocol",
  "uuid",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

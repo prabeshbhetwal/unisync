@@ -13,16 +13,18 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, Theme as WindowTheme,
-    WindowEvent,
+    WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{info, warn};
 use unisync_core::{
-    apply_verified_update, check_sparkle_appcast, download_and_verify_update,
-    pinned_sparkle_public_key, BlobStore, ClipboardDownloadPolicy, ClipboardDownloadPolicyState,
-    ClipboardProbe, DiscoveredPeer, EngineConfig, EngineEvent, PrivacyPolicyConfig, SearchFilter,
-    TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget,
-    DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
+    apply_verified_update, check_sparkle_appcast, classify_smart_lens, detect_entities,
+    download_and_verify_update, pinned_sparkle_public_key, test_imap_connection, BlobStore,
+    ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe, DiscoveredPeer,
+    EngineConfig, EngineEvent, ImapTestResult, OtpCaptureInput, OtpConfig, PrivacyPolicyConfig,
+    SearchFilter, TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine,
+    UpdateTarget, DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS,
+    DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_mcp::{load_or_create_mcp_token, spawn_http_mcp_server, McpHandler, RunningMcpHttp};
 use unisync_plugins::{PluginAction, PluginError, PluginHost, PluginInput};
@@ -30,16 +32,21 @@ use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView, PeerPresence,
 };
 use unisync_protocol::{
-    ColorInfo, DeviceId, DeviceProfile, HlcTimestamp, PairingMode, PasteRecord,
-    PasteRepresentation, PasteType, PlatformKind,
+    ColorInfo, DetectedEntity, DeviceId, DeviceProfile, HlcTimestamp, OtpInfo, PairingMode,
+    PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind, SmartLens,
 };
 use uuid::Uuid;
 
 mod file_actions;
 mod manual_capture;
 mod native_security;
+mod otp_bridge;
 
 const TRAY_ID: &str = "unisync-tray";
+const OTP_PILL_LABEL: &str = "otp-pill";
+const OTP_PILL_LOGICAL_WIDTH: f64 = 388.0;
+const OTP_PILL_LOGICAL_HEIGHT: f64 = 132.0;
+const OTP_PILL_MARGIN_PX: i32 = 18;
 const STAGING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STAGING_GC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const CHANGED_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -59,17 +66,20 @@ fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    get_foreground_hwnd, recognize_text_from_image_bytes, restore_foreground_hwnd,
-    set_autostart as platform_set_autostart, simulate_paste_ctrl_v, WindowsClipboardService,
+    clear_clipboard_if_matches, get_foreground_hwnd, make_hwnd_non_activating,
+    notification_access_status, recognize_text_from_image_bytes,
+    request_notification_access as win_request_notification_access, restore_foreground_hwnd,
+    set_autostart as platform_set_autostart, simulate_paste_ctrl_v, write_otp_to_clipboard,
+    NotificationStatusReport, WindowsClipboardService, WindowsNotificationWatcher,
 };
 
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
     check_native_sparkle_updates, deactivate_and_restore_previous_app, is_accessibility_trusted,
-    is_native_sparkle_available, recognize_text_from_image_bytes as mac_vision_ocr,
-    recognize_text_thoroughly, remember_frontmost_app, set_autostart as mac_set_autostart,
-    simulate_paste_cmd_v, start_native_sparkle,
-    write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
+    is_native_sparkle_available, make_window_non_activating,
+    recognize_text_from_image_bytes as mac_vision_ocr, recognize_text_thoroughly,
+    remember_frontmost_app, set_autostart as mac_set_autostart, simulate_paste_cmd_v,
+    start_native_sparkle, write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
     write_record_to_pasteboard_with_staging as mac_write_record_with_staging,
     MacosClipboardService,
 };
@@ -178,6 +188,8 @@ struct DesktopPrefs {
     appearance: Appearance,
     #[serde(default = "default_true")]
     remote_arrivals: bool,
+    #[serde(default)]
+    native_host_extension_ids: Vec<String>,
 }
 
 impl Default for DesktopPrefs {
@@ -208,6 +220,7 @@ impl Default for DesktopPrefs {
             mcp_enabled: false,
             appearance: Appearance::default(),
             remote_arrivals: true,
+            native_host_extension_ids: Vec::new(),
         }
     }
 }
@@ -324,6 +337,39 @@ struct PasteItemDto {
     mime_type: Option<String>,
     blob_cached_locally: bool,
     kept_offline: bool,
+    otp_info: Option<OtpInfo>,
+    expires_at_ms: Option<u64>,
+    smart_lens: String,
+    detected_entities: Vec<DetectedEntity>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OtpArrivalEventDto {
+    item: PasteItemDto,
+    origin_device_name: String,
+    auto_copied: bool,
+    mask_by_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OtpExpiredEventDto {
+    item_id: String,
+    is_otp: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OtpCaptureStatusDto {
+    platform: String,
+    notification_access: String,
+    notification_watcher_running: bool,
+    notification_detail: String,
+    imap_running: bool,
+    imap_summary: otp_bridge::ImapOtpSummaryDto,
+    owner_ipc_running: bool,
+    native_host_registered: bool,
+    native_host_browsers: Vec<String>,
+    native_host_binary: Option<String>,
+    native_host_extension_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -551,8 +597,15 @@ struct AppState {
     pending_ui_refresh: AtomicBool,
     #[allow(dead_code)]
     last_external_hwnd: AtomicIsize,
+    tracked_clipboard_otps: Mutex<otp_bridge::TrackedClipboardOtps>,
+    imap_running: AtomicBool,
+    imap_last_error: Mutex<Option<String>>,
     #[cfg(windows)]
     clipboard: Mutex<Option<WindowsClipboardService>>,
+    #[cfg(windows)]
+    notification_watcher: Mutex<Option<WindowsNotificationWatcher>>,
+    #[cfg(windows)]
+    notification_status: Mutex<NotificationStatusReport>,
     #[cfg(target_os = "macos")]
     mac_clipboard: Mutex<Option<Arc<MacosClipboardService>>>,
     #[cfg(target_os = "linux")]
@@ -822,6 +875,10 @@ impl AppState {
                 .map(|r| r.mime_type.clone()),
             blob_cached_locally,
             kept_offline: self.engine.clipboard_item_kept_offline(rec.id),
+            otp_info: rec.otp_info.clone(),
+            expires_at_ms: rec.expires_at_ms,
+            smart_lens: classify_smart_lens(rec).as_str().to_string(),
+            detected_entities: detect_entities(rec),
         }
     }
 
@@ -875,14 +932,33 @@ impl AppState {
     }
 }
 
+fn apply_theme_to_window(window: &tauri::WebviewWindow, theme: Theme) {
+    let _ = window.set_theme(match theme {
+        Theme::System => None,
+        Theme::Dark => Some(WindowTheme::Dark),
+        Theme::Light => Some(WindowTheme::Light),
+    });
+}
+
 fn apply_theme(app: &AppHandle, theme: Theme) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_theme(match theme {
-            Theme::System => None,
-            Theme::Dark => Some(WindowTheme::Dark),
-            Theme::Light => Some(WindowTheme::Light),
-        });
+        apply_theme_to_window(&window, theme);
     }
+    if let Some(pill) = app.get_webview_window(OTP_PILL_LABEL) {
+        apply_theme_to_window(&pill, theme);
+    }
+}
+
+#[cfg(windows)]
+fn is_own_window_hwnd(app: &AppHandle, hwnd: isize) -> bool {
+    for label in ["main", OTP_PILL_LABEL] {
+        if let Some(w) = app.get_webview_window(label) {
+            if w.hwnd().ok().map(|h| h.0 as isize) == Some(hwnd) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -894,8 +970,284 @@ fn remember_external_foreground_window(app: &AppHandle, win: &tauri::WebviewWind
         return;
     };
     let own = win.hwnd().ok().map(|h| h.0 as isize).unwrap_or(0);
-    if fg != 0 && fg != own {
+    if fg != 0 && fg != own && !is_own_window_hwnd(app, fg) {
         state.last_external_hwnd.store(fg, Ordering::Relaxed);
+    }
+}
+
+fn position_otp_pill(win: &tauri::WebviewWindow) {
+    let monitor = win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.current_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let work = monitor.work_area();
+    let size = win.outer_size().unwrap_or_else(|_| {
+        tauri::PhysicalSize::new(
+            (OTP_PILL_LOGICAL_WIDTH * scale).round() as u32,
+            (OTP_PILL_LOGICAL_HEIGHT * scale).round() as u32,
+        )
+    });
+    let margin = (OTP_PILL_MARGIN_PX as f64 * scale).round() as i32;
+    let (x, y) = otp_bridge::compute_otp_pill_position(
+        (work.position.x, work.position.y),
+        (work.size.width, work.size.height),
+        (size.width, size.height),
+        margin,
+    );
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+}
+
+fn show_otp_pill_window(app: &AppHandle, state: &Arc<AppState>, payload: &OtpArrivalEventDto) {
+    let theme = read_unpoisoned(&state.prefs).appearance.theme;
+    let pill = match app.get_webview_window(OTP_PILL_LABEL) {
+        Some(existing) => Some(existing),
+        None => match WebviewWindowBuilder::new(
+            app,
+            OTP_PILL_LABEL,
+            WebviewUrl::App("index.html?window=otp-pill".into()),
+        )
+        .title("UniSync Verification Code")
+        .inner_size(OTP_PILL_LOGICAL_WIDTH, OTP_PILL_LOGICAL_HEIGHT)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(false)
+        .visible(false)
+        .build()
+        {
+            Ok(created) => {
+                #[cfg(windows)]
+                if let Ok(hwnd) = created.hwnd() {
+                    let _ = make_hwnd_non_activating(hwnd.0 as isize);
+                }
+                #[cfg(target_os = "macos")]
+                if let Ok(ns_win) = created.ns_window() {
+                    let _ = unsafe { make_window_non_activating(ns_win) };
+                }
+                Some(created)
+            }
+            Err(err) => {
+                warn!("failed creating floating OTP pill window: {err}");
+                None
+            }
+        },
+    };
+
+    if let Some(win) = pill {
+        apply_theme_to_window(&win, theme);
+        position_otp_pill(&win);
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = make_hwnd_non_activating(hwnd.0 as isize);
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(ns_win) = win.ns_window() {
+            let _ = unsafe { make_window_non_activating(ns_win) };
+        }
+        let _ = win.show();
+    }
+
+    let _ = app.emit("otp-arrival", payload);
+}
+
+fn hide_otp_pill_window(app: &AppHandle) {
+    if let Some(pill) = app.get_webview_window(OTP_PILL_LABEL) {
+        let _ = pill.hide();
+    }
+}
+
+fn sync_otp_pill_visibility(app: &AppHandle, state: &Arc<AppState>) {
+    let has_active = state
+        .engine
+        .list_active_otps()
+        .map(|items| !items.is_empty())
+        .unwrap_or(false);
+    if !has_active {
+        hide_otp_pill_window(app);
+    }
+}
+
+async fn write_ephemeral_otp_clipboard(
+    state: &Arc<AppState>,
+    record: &PasteRecord,
+) -> Result<String, String> {
+    let (display_code, paste_code) = if let Some(ref otp) = record.otp_info {
+        let norm = otp.normalized_code.trim();
+        let paste = if !norm.is_empty() {
+            norm.to_string()
+        } else {
+            otp.code.trim().to_string()
+        };
+        (otp.code.trim().to_string(), paste)
+    } else {
+        let text = record
+            .plain_text_preview()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        (text.clone(), text)
+    };
+    if paste_code.is_empty() {
+        return Err("Verification code is empty".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let code_for_win = paste_code.clone();
+        tokio::task::spawn_blocking(move || write_otp_to_clipboard(&code_for_win))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    #[cfg(not(windows))]
+    {
+        state.write_to_os_clipboard(record.clone(), true).await?;
+    }
+
+    lock_unpoisoned(&state.tracked_clipboard_otps).track(record.id, &display_code, &paste_code);
+    Ok(paste_code)
+}
+
+async fn clear_tracked_otp_clipboard(
+    state: &Arc<AppState>,
+    item_id: Uuid,
+    fallback_codes: Vec<String>,
+) {
+    let mut codes = lock_unpoisoned(&state.tracked_clipboard_otps).take(item_id);
+    for code in fallback_codes {
+        let trimmed = code.trim();
+        if !trimmed.is_empty() && !codes.iter().any(|existing| existing == trimmed) {
+            codes.push(trimmed.to_string());
+        }
+    }
+    if codes.is_empty() || !state.engine.otp_config().auto_clear_clipboard_on_expiry {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            for code in codes {
+                if clear_clipboard_if_matches(&code).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = codes;
+    }
+}
+
+fn sync_windows_notification_watcher(state: &Arc<AppState>) {
+    #[cfg(windows)]
+    {
+        let enabled = state.engine.otp_config().enabled;
+        if !enabled {
+            let _ = lock_unpoisoned(&state.notification_watcher).take();
+            *lock_unpoisoned(&state.notification_status) = notification_access_status();
+            return;
+        }
+        if lock_unpoisoned(&state.notification_watcher).is_some() {
+            return;
+        }
+        let eng = state.engine.clone();
+        let (watcher, report) = WindowsNotificationWatcher::try_start(move |input| {
+            let eng = eng.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = eng.capture_otp(input).await {
+                    warn!("failed capturing Windows notification OTP: {err}");
+                }
+            });
+        });
+        *lock_unpoisoned(&state.notification_status) = report;
+        *lock_unpoisoned(&state.notification_watcher) = watcher;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+    }
+}
+
+fn build_otp_capture_status(state: &Arc<AppState>) -> OtpCaptureStatusDto {
+    let platform = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+    .to_string();
+
+    #[cfg(windows)]
+    let (notification_access, notification_watcher_running, notification_detail) = {
+        let running = lock_unpoisoned(&state.notification_watcher).is_some();
+        let report = if running {
+            lock_unpoisoned(&state.notification_status).clone()
+        } else {
+            let fresh = notification_access_status();
+            *lock_unpoisoned(&state.notification_status) = fresh.clone();
+            fresh
+        };
+        (report.access.as_str().to_string(), running, report.detail)
+    };
+
+    #[cfg(target_os = "macos")]
+    let (notification_access, notification_watcher_running, notification_detail) = (
+        "unavailable".to_string(),
+        false,
+        "macOS Messages/Mail OTP watcher will be enabled in Stage 3; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
+    );
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (notification_access, notification_watcher_running, notification_detail) = (
+        "unavailable".to_string(),
+        false,
+        "Desktop notification OTP capture is available on Windows; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
+    );
+
+    let imap_running = state.imap_running.load(Ordering::Relaxed);
+    let imap_last_error = lock_unpoisoned(&state.imap_last_error).clone();
+    let imap_summary = match otp_bridge::load_sealed_imap_config(&state.data_dir) {
+        Ok(Some(cfg)) => {
+            otp_bridge::ImapOtpSummaryDto::from_config(&cfg, imap_running, imap_last_error)
+        }
+        Ok(None) => otp_bridge::ImapOtpSummaryDto {
+            running: imap_running,
+            last_error: imap_last_error,
+            ..Default::default()
+        },
+        Err(err) => otp_bridge::ImapOtpSummaryDto {
+            running: imap_running,
+            last_error: Some(err),
+            ..Default::default()
+        },
+    };
+
+    let saved_ext_ids = read_unpoisoned(&state.prefs)
+        .native_host_extension_ids
+        .clone();
+    let (native_host_registered, native_host_browsers, native_host_binary) =
+        otp_bridge::inspect_native_host_status(&state.data_dir, &saved_ext_ids);
+
+    OtpCaptureStatusDto {
+        platform,
+        notification_access,
+        notification_watcher_running,
+        notification_detail,
+        imap_running,
+        imap_summary,
+        owner_ipc_running: lock_unpoisoned(&state.owner_ipc).is_some(),
+        native_host_registered,
+        native_host_browsers,
+        native_host_binary,
+        native_host_extension_ids: saved_ext_ids,
     }
 }
 
@@ -1439,14 +1791,14 @@ async fn capture_now(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
     capture_clipboard(&state).await
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-async fn search_items(
-    state: State<'_, Arc<AppState>>,
+async fn run_search_items(
+    state: Arc<AppState>,
     query: Option<String>,
     tag: Option<String>,
     paste_type: Option<String>,
     kind: Option<String>,
+    smart_lens: Option<String>,
     pinned_only: bool,
     limit: u32,
     offset: u32,
@@ -1461,25 +1813,29 @@ async fn search_items(
         "Color" => Some(PasteType::Color),
         _ => None,
     });
+    let parsed_lens = smart_lens
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(SmartLens::from_str_loose);
     let mut filter = SearchFilter {
         query,
         tag,
         paste_type: pt,
-        smart_lens: None,
+        smart_lens: parsed_lens,
         active_otp_only: false,
         pinned_only,
         limit,
         offset,
     };
-    let state = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let Some(kind) = kind else {
+        if parsed_lens.is_some() || kind.is_none() {
             let records = state.engine.search(&filter).map_err(|e| e.to_string())?;
             return Ok(records
                 .iter()
                 .map(|record| state.record_to_dto(record))
                 .collect());
-        };
+        }
+        let kind = kind.expect("checked is_some above");
         filter.paste_type = match kind.as_str() {
             "Text" | "Code" => Some(PasteType::Text),
             "Url" => Some(PasteType::Url),
@@ -1523,6 +1879,60 @@ async fn search_items(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn search_items(
+    state: State<'_, Arc<AppState>>,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: bool,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<PasteItemDto>, String> {
+    run_search_items(
+        state.inner().clone(),
+        query,
+        tag,
+        paste_type,
+        kind,
+        smart_lens,
+        pinned_only,
+        limit,
+        offset,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn list_items(
+    state: State<'_, Arc<AppState>>,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: Option<bool>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<Vec<PasteItemDto>, String> {
+    run_search_items(
+        state.inner().clone(),
+        query,
+        tag,
+        paste_type,
+        kind,
+        smart_lens,
+        pinned_only.unwrap_or(false),
+        limit.unwrap_or(80),
+        offset.unwrap_or(0),
+    )
+    .await
+}
+
 fn clip_kind(record: &PasteRecord) -> &'static str {
     match record.primary_type {
         PasteType::Text if record.is_code_snippet => "Code",
@@ -1538,6 +1948,8 @@ fn clip_kind(record: &PasteRecord) -> &'static str {
 #[derive(Serialize)]
 struct HistorySummary {
     counts: BTreeMap<&'static str, usize>,
+    smart_lens_counts: BTreeMap<String, usize>,
+    active_otps: usize,
     tags: Vec<(String, usize)>,
     pinned: usize,
 }
@@ -1546,8 +1958,22 @@ struct HistorySummary {
 async fn history_summary(state: State<'_, Arc<AppState>>) -> Result<HistorySummary, String> {
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || {
+        let mut smart_lens_counts = BTreeMap::new();
+        for lens in SmartLens::ALL {
+            smart_lens_counts.insert(lens.as_str().to_string(), 0);
+        }
+        if let Ok(lens_map) = engine.smart_lens_counts() {
+            for (lens, count) in lens_map {
+                smart_lens_counts.insert(lens.as_str().to_string(), count);
+            }
+        }
+        let active_otps = *smart_lens_counts
+            .get(SmartLens::Codes.as_str())
+            .unwrap_or(&0);
         let mut summary = HistorySummary {
             counts: BTreeMap::new(),
+            smart_lens_counts,
+            active_otps,
             tags: Vec::new(),
             pinned: 0,
         };
@@ -1737,6 +2163,376 @@ async fn open_link(state: State<'_, Arc<AppState>>, item_id: String) -> Result<(
     tokio::task::spawn_blocking(move || open_url_in_os(&url))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_action_url(url: String) -> Result<(), String> {
+    let validated = otp_bridge::validate_entity_action_url(&url)?;
+    tokio::task::spawn_blocking(move || open_url_in_os(&validated))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// -----------------------------------------------------------------------------
+// Tauri Commands — Ephemeral OTP Bridge, Floating Pill & IMAP Watcher
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+async fn list_active_otps(state: State<'_, Arc<AppState>>) -> Result<Vec<PasteItemDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let records = st.engine.list_active_otps().map_err(|e| e.to_string())?;
+        Ok(records.iter().map(|r| st.record_to_dto(r)).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn capture_otp(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: OtpCaptureInput,
+) -> Result<Option<PasteItemDto>, String> {
+    let captured = state
+        .engine
+        .capture_otp(input)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dto = captured.as_ref().map(|r| state.record_to_dto(r));
+    if dto.is_some() {
+        let _ = app.emit("unisync://changed", ());
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn copy_otp_item(
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+) -> Result<String, String> {
+    let _paste = state.paste_lock.lock().await;
+    let rec = state.record(&item_id)?;
+    write_ephemeral_otp_clipboard(state.inner(), &rec).await
+}
+
+#[tauri::command]
+async fn consume_otp(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    burn: Option<bool>,
+) -> Result<bool, String> {
+    let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
+    let burn_flag = burn.unwrap_or(false);
+    let will_burn = burn_flag || state.engine.otp_config().burn_after_paste;
+    let fallback_codes = state
+        .engine
+        .storage()
+        .get_item(id)
+        .ok()
+        .flatten()
+        .and_then(|r| r.otp_info)
+        .map(|o| vec![o.code, o.normalized_code])
+        .unwrap_or_default();
+
+    let changed = state
+        .engine
+        .consume_otp(id, burn_flag)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if will_burn {
+        clear_tracked_otp_clipboard(state.inner(), id, fallback_codes).await;
+        let _ = app.emit(
+            "otp-expired",
+            OtpExpiredEventDto {
+                item_id: id.to_string(),
+                is_otp: true,
+            },
+        );
+        sync_otp_pill_visibility(&app, state.inner());
+    }
+    let _ = app.emit("unisync://changed", ());
+    Ok(changed)
+}
+
+#[tauri::command]
+async fn dismiss_otp(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    suppress_sender: Option<bool>,
+) -> Result<bool, String> {
+    let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
+    let fallback_codes = state
+        .engine
+        .storage()
+        .get_item(id)
+        .ok()
+        .flatten()
+        .and_then(|r| r.otp_info)
+        .map(|o| vec![o.code, o.normalized_code])
+        .unwrap_or_default();
+
+    let changed = state
+        .engine
+        .dismiss_otp(id, suppress_sender.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    clear_tracked_otp_clipboard(state.inner(), id, fallback_codes).await;
+    let _ = app.emit(
+        "otp-expired",
+        OtpExpiredEventDto {
+            item_id: id.to_string(),
+            is_otp: true,
+        },
+    );
+    sync_otp_pill_visibility(&app, state.inner());
+    let _ = app.emit("unisync://changed", ());
+    Ok(changed)
+}
+
+#[tauri::command]
+async fn paste_otp_item(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+) -> Result<(), String> {
+    let _paste = state.paste_lock.lock().await;
+    let rec = state.record(&item_id)?;
+    let rec_id = rec.id;
+    let fallback_codes = rec
+        .otp_info
+        .as_ref()
+        .map(|o| vec![o.code.clone(), o.normalized_code.clone()])
+        .unwrap_or_default();
+
+    let _written = write_ephemeral_otp_clipboard(state.inner(), &rec).await?;
+
+    // Determine target foreground window:
+    // - If triggered from the non-activating floating OTP pill, the live foreground HWND is
+    //   usually ALREADY the user's browser/app; prefer it over cached `last_external_hwnd`.
+    // - If triggered from the main window, hide main first and restore `last_external_hwnd`.
+    #[cfg(windows)]
+    let target_hwnd = {
+        let live_fg = get_foreground_hwnd().unwrap_or(0);
+        if live_fg != 0 && !is_own_window_hwnd(&app, live_fg) {
+            live_fg
+        } else {
+            state.last_external_hwnd.load(Ordering::Relaxed)
+        }
+    };
+    #[cfg(not(windows))]
+    let target_hwnd = state.last_external_hwnd.load(Ordering::Relaxed);
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        if main_win.is_focused().unwrap_or(false) {
+            let _ = main_win.hide();
+        }
+    }
+
+    send_paste_keystroke(target_hwnd).await?;
+
+    let otp_cfg = state.engine.otp_config();
+    let _ = state.engine.consume_otp(rec_id, false).await;
+
+    if otp_cfg.burn_after_paste {
+        let st_clear = state.inner().clone();
+        let app_clear = app.clone();
+        // Give the target app a brief window to finish reading CF_UNICODETEXT after Ctrl+V/Cmd+V
+        // before wiping the ephemeral clipboard value.
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            clear_tracked_otp_clipboard(&st_clear, rec_id, fallback_codes).await;
+            let _ = app_clear.emit(
+                "otp-expired",
+                OtpExpiredEventDto {
+                    item_id: rec_id.to_string(),
+                    is_otp: true,
+                },
+            );
+            sync_otp_pill_visibility(&app_clear, &st_clear);
+        });
+    }
+
+    hide_otp_pill_window(&app);
+    let _ = app.emit("unisync://changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn get_otp_config(state: State<'_, Arc<AppState>>) -> OtpConfig {
+    state.engine.otp_config()
+}
+
+#[tauri::command]
+async fn set_otp_config(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    config: OtpConfig,
+) -> Result<OtpConfig, String> {
+    let updated = state
+        .engine
+        .set_otp_config(config)
+        .map_err(|e| e.to_string())?;
+    sync_windows_notification_watcher(state.inner());
+    if !updated.enabled {
+        state.engine.stop_imap_watcher();
+        state.imap_running.store(false, Ordering::Relaxed);
+        hide_otp_pill_window(&app);
+    } else if let Ok(Some(saved_imap)) = otp_bridge::load_sealed_imap_config(&state.data_dir) {
+        if saved_imap.enabled && !state.imap_running.load(Ordering::Relaxed) {
+            match state.engine.start_imap_watcher(saved_imap) {
+                Ok(()) => {
+                    state.imap_running.store(true, Ordering::Relaxed);
+                    *lock_unpoisoned(&state.imap_last_error) = None;
+                }
+                Err(err) => {
+                    state.imap_running.store(false, Ordering::Relaxed);
+                    *lock_unpoisoned(&state.imap_last_error) = Some(err.to_string());
+                }
+            }
+        }
+    }
+    let _ = app.emit("otp-config-changed", &updated);
+    let _ = app.emit("unisync://changed", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn test_imap_otp(
+    state: State<'_, Arc<AppState>>,
+    config: otp_bridge::ImapOtpConfigInput,
+) -> Result<ImapTestResult, String> {
+    let existing = otp_bridge::load_sealed_imap_config(&state.data_dir).ok().flatten();
+    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    test_imap_connection(&merged)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn configure_imap_otp(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    config: otp_bridge::ImapOtpConfigInput,
+) -> Result<otp_bridge::ImapOtpSummaryDto, String> {
+    let existing = otp_bridge::load_sealed_imap_config(&state.data_dir).ok().flatten();
+    let clear_password = config.clear_password;
+    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+
+    if merged.enabled {
+        merged.validate().map_err(|e| e.to_string())?;
+        let data_dir = state.data_dir.clone();
+        let cfg_save = merged.clone();
+        tokio::task::spawn_blocking(move || otp_bridge::save_sealed_imap_config(&data_dir, &cfg_save))
+            .await
+            .map_err(|e| e.to_string())??;
+        if state.engine.otp_config().enabled {
+            state
+                .engine
+                .start_imap_watcher(merged.clone())
+                .map_err(|e| e.to_string())?;
+            state.imap_running.store(true, Ordering::Relaxed);
+            *lock_unpoisoned(&state.imap_last_error) = None;
+        } else {
+            state.engine.stop_imap_watcher();
+            state.imap_running.store(false, Ordering::Relaxed);
+            *lock_unpoisoned(&state.imap_last_error) =
+                Some("Enable smart OTP sync above to start the IMAP watcher.".into());
+        }
+    } else {
+        state.engine.stop_imap_watcher();
+        state.imap_running.store(false, Ordering::Relaxed);
+        *lock_unpoisoned(&state.imap_last_error) = None;
+        let data_dir = state.data_dir.clone();
+        let cfg_save = merged.clone();
+        tokio::task::spawn_blocking(move || {
+            if clear_password && cfg_save.host.is_empty() && cfg_save.username.is_empty() {
+                otp_bridge::delete_sealed_imap_config(&data_dir)
+            } else {
+                otp_bridge::save_sealed_imap_config(&data_dir, &cfg_save)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    let summary = otp_bridge::ImapOtpSummaryDto::from_config(
+        &merged,
+        state.imap_running.load(Ordering::Relaxed),
+        lock_unpoisoned(&state.imap_last_error).clone(),
+    );
+    let _ = app.emit("unisync://changed", ());
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn get_otp_capture_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<OtpCaptureStatusDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || build_otp_capture_status(&st))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn request_notification_access(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<OtpCaptureStatusDto, String> {
+    let st = state.inner().clone();
+    let status = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let report = win_request_notification_access();
+            *lock_unpoisoned(&st.notification_status) = report;
+            sync_windows_notification_watcher(&st);
+        }
+        build_otp_capture_status(&st)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = app.emit("unisync://changed", ());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn register_browser_native_host(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    chrome_extension_ids: Option<Vec<String>>,
+) -> Result<otp_bridge::NativeHostRegistrationDto, String> {
+    let ids = match chrome_extension_ids {
+        Some(provided) => otp_bridge::normalize_chrome_extension_ids(&provided)?,
+        None => read_unpoisoned(&state.prefs)
+            .native_host_extension_ids
+            .clone(),
+    };
+    let data_dir = state.data_dir.clone();
+    let ids_clone = ids.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        otp_bridge::register_browser_native_host(&data_dir, &ids_clone)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let snapshot = {
+        let mut prefs = write_unpoisoned(&state.prefs);
+        prefs.native_host_extension_ids = result.chrome_extension_ids.clone();
+        prefs.clone()
+    };
+    persist_prefs_async(state.inner(), snapshot).await?;
+    let _ = app.emit("unisync://changed", ());
+    Ok(result)
+}
+
+#[tauri::command]
+fn hide_otp_pill(app: AppHandle) {
+    hide_otp_pill_window(&app);
 }
 
 async fn send_paste_keystroke(target_hwnd: isize) -> Result<(), String> {
@@ -3192,8 +3988,11 @@ fn shutdown_app_services(app: &AppHandle) {
         srv.shutdown();
     }
     #[cfg(windows)]
-    if let Some(svc) = lock_unpoisoned(&st.clipboard).take() {
-        svc.stop();
+    {
+        let _ = lock_unpoisoned(&st.notification_watcher).take();
+        if let Some(svc) = lock_unpoisoned(&st.clipboard).take() {
+            svc.stop();
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -3520,13 +4319,47 @@ pub fn run() {
                 hotkey_registered: AtomicBool::new(false),
                 pending_ui_refresh: AtomicBool::new(false),
                 last_external_hwnd: AtomicIsize::new(0),
+                tracked_clipboard_otps: Mutex::new(otp_bridge::TrackedClipboardOtps::default()),
+                imap_running: AtomicBool::new(false),
+                imap_last_error: Mutex::new(None),
                 #[cfg(windows)]
                 clipboard: Mutex::new(clipboard_service),
+                #[cfg(windows)]
+                notification_watcher: Mutex::new(None),
+                #[cfg(windows)]
+                notification_status: Mutex::new(notification_access_status()),
                 #[cfg(target_os = "macos")]
                 mac_clipboard: Mutex::new(mac_clipboard_service),
                 #[cfg(target_os = "linux")]
                 linux_clipboard: Mutex::new(linux_clipboard_service),
             });
+
+            // Start Windows WinRT UserNotificationListener watcher & saved opt-in IMAP watcher
+            // when smart OTP sync is enabled.
+            sync_windows_notification_watcher(&app_state);
+            if app_state.engine.otp_config().enabled {
+                match otp_bridge::load_sealed_imap_config(&data_dir) {
+                    Ok(Some(saved_imap)) if saved_imap.enabled => {
+                        match app_state.engine.start_imap_watcher(saved_imap) {
+                            Ok(()) => {
+                                app_state.imap_running.store(true, Ordering::Relaxed);
+                                *lock_unpoisoned(&app_state.imap_last_error) = None;
+                            }
+                            Err(err) => {
+                                warn!("failed starting saved IMAP OTP watcher: {err}");
+                                app_state.imap_running.store(false, Ordering::Relaxed);
+                                *lock_unpoisoned(&app_state.imap_last_error) =
+                                    Some(err.to_string());
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!("failed reading sealed IMAP OTP vault: {err}");
+                        *lock_unpoisoned(&app_state.imap_last_error) = Some(err);
+                    }
+                }
+            }
 
             // Periodic TTL garbage collector for `<data_dir>/staging/` materialized file bundles.
             {
@@ -3612,8 +4445,95 @@ pub fn run() {
 
                         let mut mark_changed = false;
                         match res {
+                            Ok(EngineEvent::OtpReceived {
+                                record,
+                                origin_device_name,
+                            }) => {
+                                let otp_cfg = st.engine.otp_config();
+                                if otp_cfg.enabled {
+                                    let auto_copied = if otp_cfg.auto_copy_incoming {
+                                        match write_ephemeral_otp_clipboard(&st, &record).await {
+                                            Ok(_) => true,
+                                            Err(err) => {
+                                                warn!(
+                                                    item_id = %record.id,
+                                                    "failed auto-copying incoming OTP ephemerally: {err}"
+                                                );
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    let dto = st.record_to_dto(&record);
+                                    let payload = OtpArrivalEventDto {
+                                        item: dto,
+                                        origin_device_name,
+                                        auto_copied,
+                                        mask_by_default: otp_cfg.mask_by_default,
+                                    };
+                                    let pill_handle = ev_handle.clone();
+                                    let pill_state = st.clone();
+                                    let pill_payload = payload.clone();
+                                    if ev_handle
+                                        .run_on_main_thread(move || {
+                                            show_otp_pill_window(
+                                                &pill_handle,
+                                                &pill_state,
+                                                &pill_payload,
+                                            );
+                                        })
+                                        .is_err()
+                                    {
+                                        show_otp_pill_window(&ev_handle, &st, &payload);
+                                    }
+                                }
+                                mark_changed = true;
+                            }
+                            Ok(EngineEvent::ItemExpired { item_id, is_otp }) => {
+                                if is_otp {
+                                    clear_tracked_otp_clipboard(&st, item_id, Vec::new()).await;
+                                    let _ = ev_handle.emit(
+                                        "otp-expired",
+                                        OtpExpiredEventDto {
+                                            item_id: item_id.to_string(),
+                                            is_otp,
+                                        },
+                                    );
+                                    sync_otp_pill_visibility(&ev_handle, &st);
+                                }
+                                mark_changed = true;
+                            }
+                            Ok(EngineEvent::ItemMutated(ref mutation)) => {
+                                if matches!(
+                                    mutation,
+                                    PasteMutation::ConsumeOtp { .. }
+                                        | PasteMutation::DismissOtp { .. }
+                                        | PasteMutation::Delete { .. }
+                                ) {
+                                    let mutated_id = mutation.item_id();
+                                    if matches!(
+                                        mutation,
+                                        PasteMutation::DismissOtp { .. }
+                                            | PasteMutation::Delete { .. }
+                                    ) {
+                                        clear_tracked_otp_clipboard(&st, mutated_id, Vec::new())
+                                            .await;
+                                        let _ = ev_handle.emit(
+                                            "otp-expired",
+                                            OtpExpiredEventDto {
+                                                item_id: mutated_id.to_string(),
+                                                is_otp: true,
+                                            },
+                                        );
+                                    }
+                                    sync_otp_pill_visibility(&ev_handle, &st);
+                                }
+                                mark_changed = true;
+                            }
                             Ok(EngineEvent::RemotePasteReceived(record)) => {
                                 let name = st.peer_name_for(record.updated_hlc.node_id);
+                                let is_otp = record.otp_info.is_some();
                                 let preview = match record.primary_type {
                                     PasteType::Image => "Image".into(),
                                     PasteType::File => {
@@ -3634,12 +4554,14 @@ pub fn run() {
                                     primary_type: format!("{:?}", record.primary_type),
                                     preview: short.clone(),
                                 };
-                                let _ = ev_handle.emit("unisync://item-arrived", arrival);
-                                if read_unpoisoned(&st.prefs).incoming_sync_toasts {
-                                    let _ = ev_handle.emit(
-                                        "unisync://remote-toast",
-                                        format!("Synced from {name}: {short}"),
-                                    );
+                                if !is_otp {
+                                    let _ = ev_handle.emit("unisync://item-arrived", arrival);
+                                    if read_unpoisoned(&st.prefs).incoming_sync_toasts {
+                                        let _ = ev_handle.emit(
+                                            "unisync://remote-toast",
+                                            format!("Synced from {name}: {short}"),
+                                        );
+                                    }
                                 }
                                 mark_changed = true;
                             }
@@ -4003,10 +4925,26 @@ pub fn run() {
             capture_now,
             history_summary,
             search_items,
+            list_items,
             get_item,
             get_image,
             file_item_action,
             open_link,
+            open_action_url,
+            list_active_otps,
+            capture_otp,
+            copy_otp_item,
+            consume_otp,
+            dismiss_otp,
+            paste_otp_item,
+            get_otp_config,
+            set_otp_config,
+            test_imap_otp,
+            configure_imap_otp,
+            get_otp_capture_status,
+            request_notification_access,
+            register_browser_native_host,
+            hide_otp_pill,
             paste_item,
             copy_value,
             paste_sequential,
@@ -4325,6 +5263,61 @@ mod tests {
             .await
             .expect("keep offline");
         assert!(engine.clipboard_item_kept_offline(captured.id));
+
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn smart_lenses_otp_capture_and_entities_work_through_desktop_engine() {
+        let (_dir, engine) = test_engine("Desktop-OTP-QA", PlatformKind::Windows).await;
+
+        let otp_rec = engine
+            .capture_otp(OtpCaptureInput {
+                raw_text: "Your GitHub verification code is 482910. Valid for 5 minutes.".into(),
+                title: Some("GitHub".into()),
+                sender: Some("GitHub".into()),
+                app_id: Some("com.apple.MobileSMS".into()),
+                app_name: Some("Messages".into()),
+                channel: unisync_protocol::OtpChannel::Sms,
+                received_at_ms: 0,
+            })
+            .await
+            .expect("capture otp")
+            .expect("otp saved");
+        assert_eq!(classify_smart_lens(&otp_rec), SmartLens::Codes);
+        assert!(otp_rec.otp_info.is_some());
+        assert!(otp_rec.expires_at_ms.is_some());
+        let otp_entities = detect_entities(&otp_rec);
+        assert!(otp_entities
+            .iter()
+            .any(|e| e.kind == unisync_protocol::DetectedEntityKind::Otp));
+
+        let contact_rec = engine
+            .capture_local_text(
+                "Contact support@unisync.org or call +1 (415) 555-0199".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .expect("capture contact")
+            .expect("contact saved");
+        assert_eq!(classify_smart_lens(&contact_rec), SmartLens::WebContacts);
+        let contact_entities = detect_entities(&contact_rec);
+        assert!(contact_entities
+            .iter()
+            .any(|e| e.kind == unisync_protocol::DetectedEntityKind::Email));
+
+        let counts = engine.smart_lens_counts().expect("smart lens counts");
+        assert_eq!(counts.get(&SmartLens::Codes).copied(), Some(1));
+        assert_eq!(counts.get(&SmartLens::WebContacts).copied(), Some(1));
+
+        let active = engine.list_active_otps().expect("active otps");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, otp_rec.id);
+
+        assert!(engine.consume_otp(otp_rec.id, true).await.expect("burn otp"));
+        assert!(engine.list_active_otps().expect("after burn").is_empty());
 
         engine.shutdown();
     }

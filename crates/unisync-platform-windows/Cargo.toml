@@ -10,6 +10,7 @@ unisync-core = { path = "../unisync-core" }
 unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 unisync-protocol = { path = "../unisync-protocol" }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "tiff"] }
+serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1.43", features = ["full"] }
 thiserror = "2.0"
 tracing = "0.1"
@@ -17,6 +18,15 @@ uuid = { version = "1.11", features = ["v7"] }
 hex = "0.4"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "ApplicationModel",
+    "Foundation",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

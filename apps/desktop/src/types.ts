@@ -31,8 +31,146 @@ export type Accent = "indigo" | "teal" | "sky" | "violet" | "emerald" | "amber";
 export type Density = "comfortable" | "compact";
 export interface Appearance { theme: Theme; accent: Accent; density: Density }
 export type ClipKind = "Text" | "Code" | "Url" | "Image" | "File" | "Color" | "Rich";
+export type SmartLens = "codes" | "notes" | "web_contacts" | "dev_design" | "media" | "files";
+export type OtpChannel = "sms" | "email" | "notification" | "clipboard" | "imap" | "shortcut";
+export type DetectedEntityKind =
+  | "otp"
+  | "email"
+  | "phone"
+  | "tracking_number"
+  | "jwt"
+  | "uuid"
+  | "json"
+  | "color"
+  | "url";
+
+export interface OtpInfoDto {
+  code: string;
+  normalized_code: string;
+  service_name?: string | null;
+  domain_hint?: string | null;
+  channel: OtpChannel;
+  sender_label?: string | null;
+  confidence: number;
+  consumed_at_ms?: number | null;
+}
+
+export interface DetectedEntityDto {
+  kind: DetectedEntityKind;
+  value: string;
+  label: string;
+  action_url?: string | null;
+  metadata?: string | null;
+}
+
+export interface CustomOtpRuleDto {
+  id: string;
+  name: string;
+  pattern: string;
+  service_hint?: string | null;
+  enabled: boolean;
+}
+
+export interface OtpConfigDto {
+  enabled: boolean;
+  auto_copy_incoming: boolean;
+  auto_clear_clipboard_on_expiry: boolean;
+  burn_after_paste: boolean;
+  mask_by_default: boolean;
+  default_ttl_secs: number;
+  dedup_window_secs: number;
+  suppressed_senders: string[];
+  suppressed_apps: string[];
+  allowlist_senders: string[];
+  custom_rules: CustomOtpRuleDto[];
+}
+
+export interface OtpCaptureInputDto {
+  raw_text: string;
+  title?: string | null;
+  sender?: string | null;
+  app_id?: string | null;
+  app_name?: string | null;
+  channel?: OtpChannel;
+  received_at_ms?: number;
+}
+
+export interface ImapOtpConfigInputDto {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  password?: string | null;
+  clear_password?: boolean;
+  mailbox: string;
+  poll_interval_secs: number;
+  use_idle: boolean;
+  use_tls: boolean;
+}
+
+export interface ImapOtpSummaryDto {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  has_password: boolean;
+  mailbox: string;
+  poll_interval_secs: number;
+  use_idle: boolean;
+  use_tls: boolean;
+  running: boolean;
+  last_error: string | null;
+}
+
+export interface ImapTestResultDto {
+  ok: boolean;
+  mailbox: string;
+  unseen_count: number;
+  supports_idle: boolean;
+  server_greeting: string;
+}
+
+export interface OtpCaptureStatusDto {
+  platform: string;
+  notification_access: "allowed" | "denied" | "unspecified" | "unavailable";
+  notification_watcher_running: boolean;
+  notification_detail: string;
+  imap_running: boolean;
+  imap_summary: ImapOtpSummaryDto;
+  owner_ipc_running: boolean;
+  native_host_registered: boolean;
+  native_host_browsers: string[];
+  native_host_binary: string | null;
+  native_host_extension_ids: string[];
+}
+
+export interface NativeHostRegistrationDto {
+  host_name: string;
+  registered: boolean;
+  launcher_path: string;
+  unisync_binary: string | null;
+  registered_browsers: string[];
+  manifest_paths: string[];
+  chrome_extension_ids: string[];
+  warning: string | null;
+}
+
+export interface OtpArrivalEventDto {
+  item: PasteItemDto;
+  origin_device_name: string;
+  auto_copied: boolean;
+  mask_by_default: boolean;
+}
+
+export interface OtpExpiredEventDto {
+  item_id: string;
+  is_otp: boolean;
+}
+
 export interface HistorySummary {
   counts: Record<ClipKind, number>;
+  smart_lens_counts?: Record<SmartLens, number>;
+  active_otps?: number;
   tags: [string, number][];
   pinned: number;
 }
@@ -85,6 +223,10 @@ export interface PasteItemDto {
   mime_type: string | null;
   blob_cached_locally: boolean;
   kept_offline: boolean;
+  otp_info?: OtpInfoDto | null;
+  expires_at_ms?: number | null;
+  smart_lens?: SmartLens;
+  detected_entities?: DetectedEntityDto[];
 }
 
 export interface PeerDto {

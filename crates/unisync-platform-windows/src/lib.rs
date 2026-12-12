@@ -10,6 +10,7 @@
 
 pub mod cf_html;
 pub mod media;
+pub mod notifications;
 pub mod remote_policy;
 pub mod retry;
 #[cfg(windows)]
@@ -19,6 +20,11 @@ pub mod input;
 #[cfg(windows)]
 pub mod system;
 
+pub use notifications::{
+    filetime_100ns_to_unix_ms, is_self_notification_app, map_notification_to_otp_input,
+    notification_access_status, request_notification_access, NotificationAccessStatus,
+    NotificationStatusReport, RawWindowsNotification, WindowsNotificationWatcher,
+};
 pub use remote_policy::{
     evaluate_engine_remote_clipboard_policy, evaluate_remote_clipboard_policy,
     is_attachment_record, record_attachment_bytes, ClipboardDownloadMode, ClipboardDownloadPolicy,
@@ -44,7 +50,11 @@ pub enum PlatformError {
 }
 
 #[cfg(windows)]
-pub use clipboard::{normalize_hdrop_paths, ClipboardWriteRequest, WindowsClipboardService};
+pub use clipboard::{
+    clear_clipboard_if_matches, clipboard_text_matches_otp, normalize_hdrop_paths,
+    write_otp_to_clipboard, ClipboardWriteRequest, WindowsClipboardService,
+    EPHEMERAL_OTP_PRIVACY_FORMATS,
+};
 #[cfg(windows)]
 pub use input::{
     get_cursor_screen_pos, get_foreground_hwnd, is_foreground_window_elevated,
