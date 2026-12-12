@@ -496,6 +496,7 @@ impl McpHandler {
             total_size_bytes: size,
             expires_at_ms: None,
             relay_seen: vec![device_id],
+            otp_info: None,
         };
 
         let scope = if sync_to_circle {

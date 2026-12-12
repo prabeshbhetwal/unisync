@@ -3,7 +3,7 @@
 > **Status:** v1.0 · source of truth for every UniSync surface
 > **Machine-readable tokens:** [`design/tokens.json`](design/tokens.json) (every color, size, radius, type style and duration below is defined there; **never hard-code a value that has a token**)
 > **Brand mark:** [`assets/icon.svg`](assets/icon.svg) (full color) · [`assets/icon-tray.svg`](assets/icon-tray.svg) (monochrome tray / menu-bar template)
-> **License:** GPL-3.0-or-later. All visuals are 100 % clean-room originals; competitor products are referenced only for *ergonomic patterns* documented in [`research/`](research/FEATURE-COMPARISON-AND-VERDICT.md).
+> **License:** GPL-3.0-or-later. All visuals, layouts, interactions, and tokens are 100 % original to UniSync.
 
 | Team | Owns | Implements sections |
 |---|---|---|
@@ -29,24 +29,24 @@ UniSync should feel like a precision instrument that happens to be invisible mos
 6. **Every action is reversible or confirmed.** Deletes/cuts have a 60 s undo; revocation and backup import ask once, clearly.
 7. **Keyboard first, pointer friendly, touch native.** Every desktop/extension/web flow is fully keyboard-operable; every mobile target is ≥ 44 pt (iOS) / 48 dp (Android).
 
-### 1.3 Best-in-class ergonomics we adopt (patterns only — visuals are our own)
+### 1.3 Core UniSync Ergonomic Pillars
 
-| Ergonomic pattern | Inspired by (research) | UniSync treatment |
-|---|---|---|
-| 7-type multi-representation fidelity | CrossPaste | 7 bespoke card designs (§7) — each shows its *real* content and paste fidelity (`Rich`, `Plain` fallback). |
-| Multi-select **sequential paste** | CrossPaste | Numbered order badges, `Enter` pastes in order at 1 s intervals (§8.3). |
-| **Cut / delete with 60 s undo** | CrossPaste | Instant removal, undo toast + "Recently removed" countdown chip (§8.4). |
-| **Drag-out** into other apps | CrossPaste | Drag any card (or a multi-selection) straight into Finder/Explorer/editors (§8.5). |
-| **Source-app attribution** | CrossPaste | App icon + name on every card meta row, per-app exclusion from the card menu. |
-| **Lazy file badges** | CrossPaste | `Cached` vs `Lazy` pill; lazy files stream only when pasted/opened (§7.7). |
-| **Non-activating quick strip** | CrossPaste | Optional full-width Bottom Strip mode (§9.5) alongside the default compact popover. |
-| **Accent color personalization** | Syncra | 6 curated, contrast-verified accents × Light/Dark (§3.6). |
-| **Light / Dark / System themes** | Syncra | `system` default; instant switch, no reload. |
-| **Remote sync toasts** | Syncra | "From PraBookPro · Image" arrival toast with one-tap Paste (§8.6). Free, never gated. |
-| **Lightning Paste** quick capture | Syncra | `Capture now` ⚡ action on every platform (§8.7). |
-| **Zero-install Web companion** | Syncra | `apps/web` over the user's own zero-knowledge Tier 4 relay (§12.2). |
+| Pillar | UniSync design & treatment |
+|---|---|
+| **Intent-Driven Smart Views (Smart Lenses)** | Organize history by user intent — `Live Stream`, `Codes (OTP)`, `Notes & Docs`, `Web & Contacts`, `Dev & Design`, `Media`, and `Files` — while keeping 100 % lossless multi-representation clipboard fidelity (`Text`, `Url`, `Html`, `Rtf`, `Image`, `File`, `Color`) intact under the hood. |
+| **Actionable Smart Cards (Data Detectors)** | Local, zero-network detectors surface immediate actions on cards: one-tap OTP copy/consume, `mailto:` emails, `tel:` phones, parcel tracking links, local JWT payload/expiry inspection, UUID & JSON summaries, and HEX/OKLCH/WCAG color swatches (§7). |
+| **Ephemeral Cross-Device OTP Sync** | Dedicated countdown-ring OTP cards for verification codes from SMS, notifications, shortcuts, clipboard, or opt-in local IMAP (`BODY.PEEK`). Never stores or transmits message bodies; deduplicates across sources, auto-expires on TTL, and supports optional burn-after-paste & cross-device consume/dismiss. |
+| **Multi-select sequential paste** | Numbered order badges, `Enter` pastes in order at 1 s intervals (§8.3). |
+| **Cut / remove with 60 s undo** | Instant removal, undo toast + "Recently removed" countdown chip (§8.4). |
+| **Drag-out into other apps** | Drag any card (or multi-selection) straight into Finder/Explorer/editors (§8.5). |
+| **Source-app attribution** | App icon + name on every card meta row, per-app exclusion from the card menu. |
+| **Lazy file badges** | `Cached` vs `Lazy` pill; lazy files stream on demand only when pasted/opened (§7.7). |
+| **Flexible quick picker** | Default non-activating compact popover plus optional full-width Bottom Strip mode (§9.5). |
+| **Personalization & themes** | `System / Light / Dark` themes + 6 curated, contrast-verified accents switching live with zero reload (§3.6). |
+| **Remote arrival toasts & Capture now** | Instant "From PraBookPro · Image" arrival toast with one-tap Paste (§8.6) and `Capture now` ⚡ on every platform (§8.7). |
+| **Zero-install Web companion** | `apps/web` syncing encrypted envelopes over the user's own zero-knowledge Tier 4 relay (§12.2). |
 
-**Clean-room rule:** do not copy competitor layouts pixel-for-pixel, icons, illustrations, copy strings or color values. Build from this document and the tokens only.
+Build exclusively from this specification and [`design/tokens.json`](design/tokens.json).
 
 ---
 
@@ -242,7 +242,7 @@ Exact CSS shadow strings are in tokens. Compose: tonal elevation 0/1/3/6/8 dp. i
 | **Pill** | Height 18–20, radius full, padding 0 6, `micro`; variants: neutral (`overlay` / `text.secondary`), accent (`accent.subtle` / `accent.fg`), status (`e2ee.*` style triplets). Kinds: `Cached`, `Lazy`, `Rich`, `HTML`, `RTF`, `PNG`, language name, tag names. |
 | **Buttons** | Heights 28 / 32 / 40 (desktop) · 48 (mobile); radius md (mobile: full for primary FAB-like actions on Android per M3, md elsewhere). **Primary** `accent.solid`/`onSolid`; **Secondary** `surface.overlay` + `border.default` / `text.primary`; **Ghost** transparent → `overlay` on hover; **Danger** `status.danger.solid` / `onSolid` (only inside confirm dialogs; elsewhere danger is ghost with `danger.fg`). Max one primary per view. |
 | **Search field** | Height 32 (desktop) / 48 (mobile), `surface.sunken`, `border.default` → `accent.border` on focus, leading `search` 16 px, trailing kbd hint `⌘F` / `Ctrl F` or `/`. Placeholder: "Search clipboard…". Debounce 120 ms, FTS backed. |
-| **Filter chips** | Single-select segmented row: `All · Text · Code · Links · Images · Files · Colors · Rich` + independent `Pinned` toggle chip. Active chip `accent.subtle` / `accent.fg` / `accent.border`. Horizontal scroll on narrow widths. |
+| **Smart Lens filter chips** | Single-select intent row: `Live Stream · Codes (OTP) · Notes & Docs · Web & Contacts · Dev & Design · Media · Files` + independent `Pinned` toggle chip (keeping underlying 7-type lossless representations intact). Active chip `accent.subtle` / `accent.fg` / `accent.border`. Horizontal scroll on narrow widths. |
 | **Toggle** | Desktop 32×18, mobile native (`Switch` M3 / SwiftUI `Toggle`). On = `accent.solid`. |
 | **Kbd hint** | `micro` in `surface.overlay`, radius xs, 1 px `border.default`, min-width 18. Shown on hover/selection only (zero clutter). |
 | **Toast** | Floating e3, radius lg, max-width 420, padding 10 12, leading glyph, title `label`, optional body `footnote`, trailing action button (ghost, accent fg) + close. Stack ≤ 3, newest bottom. Desktop: bottom-center of feed; mobile: above bottom nav (Android Snackbar), iOS custom top-banner capsule. |
@@ -324,9 +324,13 @@ Exact CSS shadow strings are in tokens. Compose: tonal elevation 0/1/3/6/8 dp. i
 - Metered networks: lazy items above the threshold show `Lazy · metered` and require an explicit tap.
 
 ### 7.8 `Color`
-- Body: **live swatch** 28 px radius md with 1 px `border.default` ring and checkerboard under alpha < 1 · HEX in mono `label` (`#4F46E5`) · secondary `rgb(79 70 229)` `caption`.
-- Inspector: 96 px swatch, rows `HEX`, `RGB`, `HSL`, `Alpha` — each row has a copy chip; contrast readout vs white/black (`AA ✓`).
-- Actions: Paste (original format), Copy as HEX / RGB / HSL.
+- Body: **live swatch** 28 px radius md with 1 px `border.default` ring and checkerboard under alpha < 1 · HEX in mono `label` (`#4F46E5`) · secondary `oklch(...)` / `rgb(79 70 229)` `caption`.
+- Inspector: 96 px swatch, rows `HEX`, `RGB`, `OKLCH`, `HSL`, `Alpha` — each row has a copy chip; WCAG contrast readout vs white/black (`AA ✓` / `AAA ✓`).
+- Actions: Paste (original format), Copy as HEX / RGB / OKLCH / HSL.
+
+### 7.9 Actionable Smart Cards & Ephemeral `Codes (OTP)`
+- **`Codes (OTP)` card:** Large monospaced tabular verification code (`pin` / `titleLarge` mono, optionally masked when `mask_by_default` is enabled with click-to-reveal), service & domain badge (`GitHub · github.com`), source channel pill (`SMS`, `Email`, `Notification`, `IMAP`, `Shortcut`, `Clipboard`), live expiry countdown ring (`expires_at_ms`), and one-tap **Copy & Consume** / **Dismiss** actions. Consumed codes show a muted `Used` pill; burn-after-paste deletes across the Circle immediately after paste.
+- **Data Detector action chips:** Inline subtle action pills rendered from `detected_entities` on any matching card (`mailto:` for emails, `tel:` for phone numbers, carrier lookup for UPS/FedEx/USPS/DHL tracking numbers, local JWT payload/expiry inspector badge, JSON key/item count pill, and UUID copy pill).
 
 ---
 

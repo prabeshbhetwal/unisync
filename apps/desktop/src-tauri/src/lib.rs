@@ -1465,6 +1465,8 @@ async fn search_items(
         query,
         tag,
         paste_type: pt,
+        smart_lens: None,
+        active_otp_only: false,
         pinned_only,
         limit,
         offset,
@@ -1863,6 +1865,7 @@ async fn copy_value(
         total_size_bytes: size,
         expires_at_ms: None,
         relay_seen: Vec::new(),
+        otp_info: None,
     };
     state.write_to_os_clipboard(record, true).await?;
     if let Some(item_id) = promote_item_id {

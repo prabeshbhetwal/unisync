@@ -27,10 +27,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tokio::runtime::{Builder, Runtime};
 use unisync_core::engine::{DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS};
 use unisync_core::{
-    check_sparkle_appcast, download_and_verify_update, pinned_sparkle_public_key,
-    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, CryptoError, EngineConfig,
-    EngineEvent, PlatformSecretVault, SearchFilter, SecretVault, StoredSecrets, TransferSnapshot,
-    UniSyncEngine, UpdateTarget, DEFAULT_SPARKLE_FEED_URL,
+    check_sparkle_appcast, classify_smart_lens, detect_entities, download_and_verify_update,
+    pinned_sparkle_public_key, ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe,
+    CryptoError, EngineConfig, EngineEvent, OtpCaptureInput, OtpConfig, PlatformSecretVault,
+    SearchFilter, SecretVault, StoredSecrets, TransferSnapshot, UniSyncEngine, UpdateTarget,
+    DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_presence::{
@@ -407,6 +408,10 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "image_height": blob_ref.and_then(|b| b.image_height),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
         "blob_cached": blob_ref.map(|b| engine.bundle_available(b)).unwrap_or(true),
+        "expires_at_ms": rec.expires_at_ms,
+        "otp_info": rec.otp_info,
+        "smart_lens": classify_smart_lens(rec),
+        "detected_entities": detect_entities(rec),
     });
     let platform = engine.local_profile().platform;
     if matches!(platform, PlatformKind::Android | PlatformKind::Ios) {
@@ -1840,6 +1845,99 @@ pub mod core_bridge {
         })
         .unwrap_or(false)
     }
+
+    // -------------------------------------------------------------------------
+    // Ephemeral Cross-Device OTP Bridge & Smart Views
+    // -------------------------------------------------------------------------
+
+    pub fn capture_otp(input_json: String) -> String {
+        let input: OtpCaptureInput = match serde_json::from_str(&input_json) {
+            Ok(v) => v,
+            Err(e) => return err_str(format!("invalid otp capture input json: {e}")),
+        };
+        match on_runtime(move |engine| async move {
+            match engine.capture_otp(input).await {
+                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(None) => ok_str(serde_json::Value::Null),
+                Err(e) => err_str(e.to_string()),
+            }
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn consume_otp(item_id: String, burn: bool) -> String {
+        let Ok(id) = Uuid::parse_str(item_id.trim()) else {
+            return err_str("invalid item_id");
+        };
+        match on_runtime(move |engine| async move { engine.consume_otp(id, burn).await }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({ "consumed": changed, "burned": burn })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn dismiss_otp(item_id: String, suppress_sender: bool) -> String {
+        let Ok(id) = Uuid::parse_str(item_id.trim()) else {
+            return err_str("invalid item_id");
+        };
+        match on_runtime(move |engine| async move {
+            engine.dismiss_otp(id, suppress_sender).await
+        }) {
+            Ok(Ok(changed)) => ok_str(serde_json::json!({
+                "dismissed": changed,
+                "suppressed": suppress_sender
+            })),
+            Ok(Err(e)) => err_str(e.to_string()),
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn list_active_otps() -> String {
+        match with_engine(|engine| match engine.list_active_otps() {
+            Ok(items) => {
+                let list: Vec<serde_json::Value> =
+                    items.iter().map(|r| record_to_json(engine, r)).collect();
+                ok_str(list)
+            }
+            Err(e) => err_str(e.to_string()),
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn get_otp_config() -> String {
+        match with_engine(|engine| ok_str(engine.otp_config())) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn set_otp_config(config_json: String) -> String {
+        let cfg: OtpConfig = match serde_json::from_str(&config_json) {
+            Ok(v) => v,
+            Err(e) => return err_str(format!("invalid otp config json: {e}")),
+        };
+        match with_engine(|engine| match engine.set_otp_config(cfg) {
+            Ok(saved) => ok_str(saved),
+            Err(e) => err_str(e.to_string()),
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
+    }
+
+    pub fn smart_lens_counts() -> String {
+        match with_engine(|engine| match engine.smart_lens_counts() {
+            Ok(counts) => ok_str(counts),
+            Err(e) => err_str(e.to_string()),
+        }) {
+            Ok(resp) => resp,
+            Err(e) => err_str(e),
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2683,6 +2781,67 @@ pub unsafe extern "C" fn unisync_ffi_check_for_updates(feed_url: *const c_char) 
         Ok(url) => core_bridge::check_for_updates_current(url),
         Err(e) => err_str(e),
     }))
+}
+
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 JSON string matching `OtpCaptureInput`.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_capture_otp(input_json: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(input_json, "input_json") {
+        Ok(v) => core_bridge::capture_otp(v),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_consume_otp(
+    item_id: *const c_char,
+    burn: bool,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(v) => core_bridge::consume_otp(v, burn),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// # Safety
+/// `item_id` must be a valid NUL-terminated UTF-8 UUID string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_dismiss_otp(
+    item_id: *const c_char,
+    suppress_sender: bool,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(item_id, "item_id") {
+        Ok(v) => core_bridge::dismiss_otp(v, suppress_sender),
+        Err(e) => err_str(e),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn unisync_ffi_list_active_otps() -> *mut c_char {
+    into_c_string(ffi_guard(core_bridge::list_active_otps))
+}
+
+#[no_mangle]
+pub extern "C" fn unisync_ffi_get_otp_config() -> *mut c_char {
+    into_c_string(ffi_guard(core_bridge::get_otp_config))
+}
+
+/// # Safety
+/// `config_json` must be a valid NUL-terminated UTF-8 JSON string matching `OtpConfig`.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_set_otp_config(config_json: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(config_json, "config_json") {
+        Ok(v) => core_bridge::set_otp_config(v),
+        Err(e) => err_str(e),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn unisync_ffi_smart_lens_counts() -> *mut c_char {
+    into_c_string(ffi_guard(core_bridge::smart_lens_counts))
 }
 
 // -----------------------------------------------------------------------------
@@ -3532,6 +3691,87 @@ mod android_jni {
             let t = get_opt_str(&mut env, token);
             core_bridge::configure_relay(u, t)
         });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCaptureOtp(
+        mut env: JNIEnv,
+        _class: JClass,
+        input_json: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let json = get_str(&mut env, input_json);
+            core_bridge::capture_otp(json)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeConsumeOtp(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+        burn: jboolean,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::consume_otp(id, burn != 0)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeDismissOtp(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+        suppress_sender: jboolean,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let id = get_str(&mut env, item_id);
+            core_bridge::dismiss_otp(id, suppress_sender != 0)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeListActiveOtps(
+        mut env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let resp = ffi_guard(core_bridge::list_active_otps);
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeGetOtpConfig(
+        mut env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let resp = ffi_guard(core_bridge::get_otp_config);
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSetOtpConfig(
+        mut env: JNIEnv,
+        _class: JClass,
+        config_json: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let json = get_str(&mut env, config_json);
+            core_bridge::set_otp_config(json)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeSmartLensCounts(
+        mut env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let resp = ffi_guard(core_bridge::smart_lens_counts);
         ret_str(&mut env, resp)
     }
 }
@@ -4425,5 +4665,140 @@ mod clipboard_tests {
         );
         assert!(!mdns_off.enable_mdns);
         assert!(mdns_off.enable_iroh);
+    }
+
+    #[test]
+    fn ffi_otp_bridge_and_smart_lens_json_shapes() {
+        let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _stop = StopEngine;
+        let dir = tempfile::tempdir().unwrap();
+        let started: serde_json::Value = serde_json::from_str(&core_bridge::start_engine(
+            dir.path().to_string_lossy().into_owned(),
+            "Mobile OTP Test".into(),
+            PlatformKind::Ios,
+            0,
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(started["ok"], true);
+
+        // 1. Capture non-OTP returns ok=true, data=null
+        let non_otp_input = serde_json::json!({
+            "raw_text": "Your order #123456 shipped for $49.99",
+            "channel": "sms"
+        })
+        .to_string();
+        let non_otp_resp: serde_json::Value =
+            serde_json::from_str(&core_bridge::capture_otp(non_otp_input)).unwrap();
+        assert_eq!(non_otp_resp["ok"], true);
+        assert!(non_otp_resp["data"].is_null());
+
+        // 2. Capture WebOTP via C-ABI and verify JSON fields (otp_info, expires_at_ms, smart_lens, detected_entities)
+        let otp_input = CString::new(
+            serde_json::json!({
+                "raw_text": "Your GitHub verification code is 482910. Valid for 10 minutes.\n@github.com #482910",
+                "sender": "GitHub",
+                "channel": "sms"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let raw_ptr = unsafe { unisync_ffi_capture_otp(otp_input.as_ptr()) };
+        assert!(!raw_ptr.is_null());
+        let captured_str = unsafe { CStr::from_ptr(raw_ptr).to_string_lossy().into_owned() };
+        unsafe { unisync_ffi_free_string(raw_ptr) };
+
+        let captured: serde_json::Value = serde_json::from_str(&captured_str).unwrap();
+        assert_eq!(captured["ok"], true);
+        let item = &captured["data"];
+        let item_id = item["id"].as_str().expect("item id").to_string();
+        assert_eq!(item["preview_text"], "482910");
+        assert_eq!(item["smart_lens"], "codes");
+        assert_eq!(item["otp_info"]["normalized_code"], "482910");
+        assert_eq!(item["otp_info"]["service_name"], "GitHub");
+        assert_eq!(item["otp_info"]["domain_hint"], "github.com");
+        assert_eq!(item["otp_info"]["channel"], "sms");
+        assert!(item["expires_at_ms"].as_u64().is_some());
+        assert!(item["detected_entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "otp" && e["value"] == "482910"));
+
+        // 3. list_active_otps via C-ABI returns the captured code
+        let list_ptr = unisync_ffi_list_active_otps();
+        let list_str = unsafe { CStr::from_ptr(list_ptr).to_string_lossy().into_owned() };
+        unsafe { unisync_ffi_free_string(list_ptr) };
+        let list_val: serde_json::Value = serde_json::from_str(&list_str).unwrap();
+        assert_eq!(list_val["ok"], true);
+        assert_eq!(list_val["data"].as_array().unwrap().len(), 1);
+
+        // 4. consume_otp marks consumed_at_ms without deleting when burn=false
+        let id_cstr = CString::new(item_id.clone()).unwrap();
+        let consume_ptr = unsafe { unisync_ffi_consume_otp(id_cstr.as_ptr(), false) };
+        let consume_str = unsafe { CStr::from_ptr(consume_ptr).to_string_lossy().into_owned() };
+        unsafe { unisync_ffi_free_string(consume_ptr) };
+        let consume_val: serde_json::Value = serde_json::from_str(&consume_str).unwrap();
+        assert_eq!(consume_val["ok"], true);
+        assert_eq!(consume_val["data"]["consumed"], true);
+
+        let after_consume: serde_json::Value =
+            serde_json::from_str(&core_bridge::list_active_otps()).unwrap();
+        assert!(after_consume["data"][0]["otp_info"]["consumed_at_ms"]
+            .as_u64()
+            .is_some());
+
+        // 5. dismiss_otp clears otp_info and suppresses sender when suppress_sender=true
+        let dismiss_ptr = unsafe { unisync_ffi_dismiss_otp(id_cstr.as_ptr(), true) };
+        let dismiss_str = unsafe { CStr::from_ptr(dismiss_ptr).to_string_lossy().into_owned() };
+        unsafe { unisync_ffi_free_string(dismiss_ptr) };
+        let dismiss_val: serde_json::Value = serde_json::from_str(&dismiss_str).unwrap();
+        assert_eq!(dismiss_val["ok"], true);
+        assert_eq!(dismiss_val["data"]["dismissed"], true);
+
+        let after_dismiss: serde_json::Value =
+            serde_json::from_str(&core_bridge::list_active_otps()).unwrap();
+        assert!(after_dismiss["data"].as_array().unwrap().is_empty());
+
+        // 6. get_otp_config & set_otp_config round-trip
+        let cfg_ptr = unisync_ffi_get_otp_config();
+        let cfg_str = unsafe { CStr::from_ptr(cfg_ptr).to_string_lossy().into_owned() };
+        unsafe { unisync_ffi_free_string(cfg_ptr) };
+        let cfg_val: serde_json::Value = serde_json::from_str(&cfg_str).unwrap();
+        assert_eq!(cfg_val["ok"], true);
+        assert!(cfg_val["data"]["suppressed_senders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "GitHub"));
+
+        let mut new_cfg = cfg_val["data"].clone();
+        new_cfg["burn_after_paste"] = serde_json::json!(true);
+        new_cfg["default_ttl_secs"] = serde_json::json!(180);
+        let new_cfg_cstr = CString::new(new_cfg.to_string()).unwrap();
+        let set_ptr = unsafe { unisync_ffi_set_otp_config(new_cfg_cstr.as_ptr()) };
+        let set_str = unsafe { CStr::from_ptr(set_ptr).to_string_lossy().into_owned() };
+        unsafe { unisync_ffi_free_string(set_ptr) };
+        let set_val: serde_json::Value = serde_json::from_str(&set_str).unwrap();
+        assert_eq!(set_val["ok"], true);
+        assert_eq!(set_val["data"]["burn_after_paste"], true);
+        assert_eq!(set_val["data"]["default_ttl_secs"], 180);
+
+        // 7. Capture email/URL text and verify smart_lens + detected_entities in search_items
+        let email_resp: serde_json::Value = serde_json::from_str(&core_bridge::capture_text(
+            "Reach alice@unisync.org".into(),
+            None,
+            Some("Mail".into()),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(email_resp["ok"], true);
+        assert_eq!(email_resp["data"]["smart_lens"], "web_contacts");
+        assert!(email_resp["data"]["detected_entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "email" && e["action_url"] == "mailto:alice@unisync.org"));
     }
 }

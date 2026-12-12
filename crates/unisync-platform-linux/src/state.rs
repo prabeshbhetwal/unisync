@@ -964,6 +964,7 @@ mod tests {
             total_size_bytes: bytes,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
 
         let text = make_rec(2000, PasteType::Text, 11);
@@ -1129,6 +1130,7 @@ mod tests {
             total_size_bytes: 96 * 1024,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
 
         assert!(!is_attachment_record(&spilled_text));

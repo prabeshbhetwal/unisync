@@ -4,13 +4,13 @@ pub(crate) mod transfers;
 use crate::clock::now_unix_ms;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 use unisync_protocol::{
     CircleSnapshot, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteType, ReplicaState,
-    SharingScope,
+    SharingScope, SmartLens,
 };
 use uuid::Uuid;
 
@@ -51,9 +51,21 @@ pub struct SearchFilter {
     pub query: Option<String>,
     pub tag: Option<String>,
     pub paste_type: Option<PasteType>,
+    pub smart_lens: Option<SmartLens>,
+    pub active_otp_only: bool,
     pub pinned_only: bool,
     pub limit: u32,
     pub offset: u32,
+}
+
+/// Summary counts of active (non-deleted, non-expired) clipboard history.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageCountSummary {
+    pub total: usize,
+    pub pinned: usize,
+    pub active_otps: usize,
+    pub by_type: HashMap<PasteType, usize>,
+    pub by_smart_lens: HashMap<SmartLens, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +176,8 @@ impl Storage {
                 deleted_at_ms INTEGER,
                 total_size_bytes INTEGER NOT NULL DEFAULT 0,
                 expires_at_ms INTEGER,
+                is_otp INTEGER NOT NULL DEFAULT 0,
+                otp_normalized_code TEXT,
                 record_cbor BLOB NOT NULL
             );
 
@@ -175,6 +189,9 @@ impl Storage {
 
             CREATE INDEX IF NOT EXISTS idx_paste_origin_hlc
                 ON paste_items (origin_device_id, updated_phys_ms, updated_logical);
+
+            CREATE INDEX IF NOT EXISTS idx_paste_expires
+                ON paste_items (expires_at_ms) WHERE expires_at_ms IS NOT NULL;
 
             CREATE TABLE IF NOT EXISTS paste_representations (
                 item_id TEXT NOT NULL REFERENCES paste_items(id) ON DELETE CASCADE,
@@ -335,6 +352,7 @@ impl Storage {
             conn: Mutex::new(conn),
         };
         storage.migrate_deleted_at_ms()?;
+        storage.migrate_otp_columns()?;
         storage.migrate_component_sources()?;
         storage.migrate_legacy_blob_access()?;
         storage.reconcile_tasks_on_startup()?;
@@ -364,6 +382,40 @@ impl Storage {
         tx.execute(
             "UPDATE paste_items SET deleted_at_ms = updated_phys_ms
              WHERE (is_deleted = 1 OR local_only_deleted = 1) AND deleted_at_ms IS NULL",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn migrate_otp_columns(&self) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let names: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(paste_items)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols
+        };
+        let has_is_otp = names.iter().any(|n| n == "is_otp");
+        let has_otp_code = names.iter().any(|n| n == "otp_normalized_code");
+        let tx = conn.transaction()?;
+        if !has_is_otp {
+            tx.execute(
+                "ALTER TABLE paste_items ADD COLUMN is_otp INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_otp_code {
+            tx.execute(
+                "ALTER TABLE paste_items ADD COLUMN otp_normalized_code TEXT",
+                [],
+            )?;
+        }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_paste_otp
+                ON paste_items (is_otp, otp_normalized_code, updated_phys_ms DESC)
+                WHERE is_otp = 1",
             [],
         )?;
         tx.commit()?;
@@ -582,6 +634,30 @@ impl Storage {
         live_peers: &[DeviceId],
         browser_relay_key: Option<&str>,
     ) -> Result<InsertOutcome, StorageError> {
+        self.insert_paste_with_offers_and_otp_window(
+            record,
+            local_ref_paths,
+            extra,
+            is_local_capture,
+            scope,
+            live_peers,
+            browser_relay_key,
+            crate::otp::DEFAULT_OTP_DEDUP_WINDOW_SECS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_paste_with_offers_and_otp_window(
+        &self,
+        record: &PasteRecord,
+        local_ref_paths: &[(usize, PathBuf)],
+        extra: &PasteSideIndex<'_>,
+        is_local_capture: bool,
+        scope: SharingScope,
+        live_peers: &[DeviceId],
+        browser_relay_key: Option<&str>,
+        otp_dedup_window_secs: u64,
+    ) -> Result<InsertOutcome, StorageError> {
         record
             .validate_file_paths()
             .map_err(StorageError::UnsafePath)?;
@@ -610,6 +686,108 @@ impl Storage {
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
             tx.commit()?;
             return Ok(InsertOutcome::PromotedExisting(record.clone()));
+        }
+
+        // 1b. Cross-source OTP deduplication: if an active, unexpired, non-deleted OTP with the
+        //     same `normalized_code` exists within `otp_dedup_window_secs`, enrich that existing
+        //     record's metadata (`service_name`, `domain_hint`, `sender_label`, `confidence`,
+        //     `expires_at_ms`) instead of creating a duplicate!
+        if !record.is_deleted && otp_dedup_window_secs > 0 {
+            if let Some(ref incoming_otp) = record.otp_info {
+                let ref_now_ms = record.updated_hlc.physical_ms;
+                let window_ms = otp_dedup_window_secs.saturating_mul(1_000);
+                let cutoff_ms = ref_now_ms.saturating_sub(window_ms) as i64;
+                let existing_otp_raw: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT record_cbor FROM paste_items
+                         WHERE is_otp = 1 AND otp_normalized_code = ?1
+                           AND is_deleted = 0 AND local_only_deleted = 0
+                           AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                           AND updated_phys_ms >= ?3
+                         ORDER BY updated_phys_ms DESC, updated_logical DESC
+                         LIMIT 1",
+                        params![
+                            &incoming_otp.normalized_code,
+                            ref_now_ms as i64,
+                            cutoff_ms
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(raw) = existing_otp_raw {
+                    let mut existing: PasteRecord = ciborium::from_reader(raw.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    let next_hlc = if record.updated_hlc > existing.updated_hlc {
+                        record.updated_hlc
+                    } else if let Some(next_log) = existing.updated_hlc.logical.checked_add(1) {
+                        HlcTimestamp::new(
+                            existing.updated_hlc.physical_ms,
+                            next_log,
+                            record.updated_hlc.node_id,
+                        )
+                    } else {
+                        HlcTimestamp::new(
+                            existing.updated_hlc.physical_ms.saturating_add(1),
+                            0,
+                            record.updated_hlc.node_id,
+                        )
+                    };
+                    if let Some(ref mut cur_otp) = existing.otp_info {
+                        let prefer_incoming = incoming_otp.confidence > cur_otp.confidence;
+                        if (cur_otp.service_name.is_none() || prefer_incoming)
+                            && incoming_otp.service_name.is_some()
+                        {
+                            cur_otp.service_name = incoming_otp.service_name.clone();
+                        }
+                        if (cur_otp.domain_hint.is_none() || prefer_incoming)
+                            && incoming_otp.domain_hint.is_some()
+                        {
+                            cur_otp.domain_hint = incoming_otp.domain_hint.clone();
+                        }
+                        if (cur_otp.sender_label.is_none() || prefer_incoming)
+                            && incoming_otp.sender_label.is_some()
+                        {
+                            cur_otp.sender_label = incoming_otp.sender_label.clone();
+                        }
+                        if prefer_incoming {
+                            cur_otp.confidence = incoming_otp.confidence;
+                            cur_otp.code = incoming_otp.code.clone();
+                        }
+                    }
+                    existing.expires_at_ms = match (existing.expires_at_ms, record.expires_at_ms) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if existing.source_app_name.is_none() && record.source_app_name.is_some() {
+                        existing.source_app_name = record.source_app_name.clone();
+                    }
+                    existing.updated_hlc = next_hlc;
+
+                    if let Some(mut state) = replica_state(&tx, existing.id)? {
+                        state.base.otp_info = existing.otp_info.clone();
+                        state.base.expires_at_ms = existing.expires_at_ms;
+                        state.base.source_app_name = existing.source_app_name.clone();
+                        state.base.updated_hlc = existing.updated_hlc;
+                        replication::save_state(&tx, &state)?;
+                        if is_local_capture && scope != SharingScope::Local {
+                            replication::replace_live_offers(
+                                &tx,
+                                existing.id,
+                                record.id,
+                                live_peers,
+                                browser_relay_key,
+                            )?;
+                        }
+                    }
+                    write_paste_row(&tx, &existing, &[])?;
+                    update_cursor(&tx, existing.origin_device_id, existing.updated_hlc)?;
+                    if existing.updated_hlc.node_id != existing.origin_device_id {
+                        update_cursor(&tx, existing.updated_hlc.node_id, existing.updated_hlc)?;
+                    }
+                    tx.commit()?;
+                    return Ok(InsertOutcome::PromotedExisting(existing));
+                }
+            }
         }
 
         // 2. Local capture dedup rules (only on fresh local captures, preserving remote IDs verbatim)
@@ -1075,11 +1253,13 @@ impl Storage {
         Ok(false)
     }
 
-    /// Queries visible (non-deleted) clipboard history with FTS5 prefix search, tag, type, and pin filters.
+    /// Queries visible (non-deleted, non-expired) clipboard history with FTS5 prefix search,
+    /// tag, type, Smart Lens, active OTP, and pin filters.
     pub fn search_items(&self, filter: &SearchFilter) -> Result<Vec<PasteRecord>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
-        let limit = if filter.limit == 0 { 50 } else { filter.limit.min(500) } as i64;
-        let offset = filter.offset as i64;
+        let limit = if filter.limit == 0 { 50 } else { filter.limit.min(500) } as usize;
+        let offset = filter.offset as usize;
+        let now = now_unix_ms() as i64;
 
         let fts_query = filter
             .query
@@ -1087,12 +1267,11 @@ impl Storage {
             .map(build_fts_prefix_query)
             .filter(|q| !q.is_empty());
 
-        let mut sql = String::from(
-            "SELECT p.record_cbor FROM paste_items p ",
-        );
+        let mut sql = String::from("SELECT p.record_cbor FROM paste_items p ");
         let mut conditions = vec![
             "p.is_deleted = 0".to_string(),
             "p.local_only_deleted = 0".to_string(),
+            "(p.expires_at_ms IS NULL OR p.expires_at_ms > :now_ms)".to_string(),
         ];
 
         if fts_query.is_some() {
@@ -1109,16 +1288,41 @@ impl Storage {
         if filter.pinned_only {
             conditions.push("p.is_pinned = 1".to_string());
         }
+        if filter.active_otp_only || filter.smart_lens == Some(SmartLens::Codes) {
+            conditions.push("p.is_otp = 1".to_string());
+        }
+
+        let post_filter_lens = match filter.smart_lens {
+            Some(SmartLens::Codes) | None => None,
+            Some(SmartLens::Media) => {
+                conditions.push("p.is_otp = 0".to_string());
+                conditions.push("p.primary_type = 4".to_string());
+                None
+            }
+            Some(SmartLens::Files) => {
+                conditions.push("p.is_otp = 0".to_string());
+                conditions.push("p.primary_type = 3".to_string());
+                None
+            }
+            Some(lens @ (SmartLens::Notes | SmartLens::WebContacts | SmartLens::DevDesign)) => {
+                conditions.push("p.is_otp = 0".to_string());
+                conditions.push("p.primary_type NOT IN (3, 4)".to_string());
+                Some(lens)
+            }
+        };
 
         sql.push_str("WHERE ");
         sql.push_str(&conditions.join(" AND "));
-        sql.push_str(" ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC LIMIT :limit OFFSET :offset");
+        sql.push_str(
+            " ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC",
+        );
 
-        let mut stmt = conn.prepare(&sql)?;
-        let mut bindings: Vec<(&str, rusqlite::types::Value)> = vec![
-            (":limit", limit.into()),
-            (":offset", offset.into()),
-        ];
+        let mut bindings: Vec<(&str, rusqlite::types::Value)> = vec![(":now_ms", now.into())];
+        if post_filter_lens.is_none() {
+            sql.push_str(" LIMIT :limit OFFSET :offset");
+            bindings.push((":limit", (limit as i64).into()));
+            bindings.push((":offset", (offset as i64).into()));
+        }
         if let Some(q) = fts_query {
             bindings.push((":fts", q.into()));
         }
@@ -1129,6 +1333,7 @@ impl Storage {
             bindings.push((":ptype", (pt.as_u8() as i64).into()));
         }
 
+        let mut stmt = conn.prepare(&sql)?;
         let refs: Vec<(&str, &dyn rusqlite::ToSql)> = bindings
             .iter()
             .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
@@ -1136,13 +1341,125 @@ impl Storage {
 
         let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
+        let mut skipped = 0usize;
         for row in rows {
             let bytes = row?;
             let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
                 .map_err(|e| StorageError::Cbor(e.to_string()))?;
-            out.push(rec);
+            if let Some(target_lens) = post_filter_lens {
+                if crate::smart::classify_smart_lens(&rec) != target_lens {
+                    continue;
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(rec);
+                if out.len() >= limit {
+                    break;
+                }
+            } else {
+                out.push(rec);
+            }
         }
         Ok(out)
+    }
+
+    /// Returns the most recent visible (non-deleted, non-expired) clipboard items.
+    pub fn list_recent(&self, limit: u32) -> Result<Vec<PasteRecord>, StorageError> {
+        self.search_items(&SearchFilter {
+            limit,
+            ..Default::default()
+        })
+    }
+
+    /// Returns all currently active (non-deleted, non-expired) OTP items ordered by recency.
+    pub fn list_active_otps(&self) -> Result<Vec<PasteRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let now = now_unix_ms() as i64;
+        let mut stmt = conn.prepare(
+            "SELECT record_cbor FROM paste_items
+             WHERE is_deleted = 0 AND local_only_deleted = 0
+               AND is_otp = 1
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+             ORDER BY updated_phys_ms DESC, updated_logical DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map(params![now], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            if rec.otp_info.is_some() {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Computes active (non-deleted, non-expired) item counts by `PasteType` and `SmartLens`.
+    pub fn count_summary(&self) -> Result<StorageCountSummary, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let now = now_unix_ms() as i64;
+        let mut stmt = conn.prepare(
+            "SELECT record_cbor FROM paste_items
+             WHERE is_deleted = 0 AND local_only_deleted = 0
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)",
+        )?;
+        let rows = stmt.query_map(params![now], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut summary = StorageCountSummary::default();
+        for lens in SmartLens::ALL {
+            summary.by_smart_lens.insert(lens, 0);
+        }
+        for row in rows {
+            let bytes = row?;
+            let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            summary.total += 1;
+            if rec.is_pinned {
+                summary.pinned += 1;
+            }
+            if rec.otp_info.is_some() {
+                summary.active_otps += 1;
+            }
+            *summary.by_type.entry(rec.primary_type).or_insert(0) += 1;
+            let lens = crate::smart::classify_smart_lens(&rec);
+            *summary.by_smart_lens.entry(lens).or_insert(0) += 1;
+        }
+        Ok(summary)
+    }
+
+    /// Purges all items whose `expires_at_ms <= now_ms` (including ephemeral OTPs) from SQLite,
+    /// FTS5, and replication state, returning `(item_id, is_otp)` for each purged item.
+    pub fn purge_expired_items(&self, now_ms: u64) -> Result<Vec<(Uuid, bool)>, StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let expired_rows: Vec<(String, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, is_otp != 0 FROM paste_items
+                 WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            )?;
+            let rows = stmt.query_map(params![now_ms as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if expired_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut purged = Vec::with_capacity(expired_rows.len());
+        for (id_str, is_otp) in expired_rows {
+            tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![&id_str])?;
+            tx.execute("DELETE FROM paste_items WHERE id = ?1", params![&id_str])?;
+            if let Ok(uuid) = Uuid::parse_str(&id_str) {
+                purged.push((uuid, is_otp));
+            }
+        }
+        replication::prune_evicted_replicas(&tx)?;
+        tx.commit()?;
+        Ok(purged)
     }
 
     /// Returns per-origin highest observed HLC cursors for causal reconnect catch-up (`SyncSummary`).
@@ -1295,8 +1612,13 @@ impl Storage {
 
     pub(crate) fn is_clipboard_item_visible(&self, item: Uuid) -> Result<bool, StorageError> {
         Ok(self.conn.lock().expect("db lock").query_row(
-            "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1 AND is_deleted = 0 AND local_only_deleted = 0)",
-            [item.to_string()], |row| row.get(0),
+            "SELECT EXISTS(
+                SELECT 1 FROM paste_items
+                WHERE id = ?1 AND is_deleted = 0 AND local_only_deleted = 0
+                  AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+            )",
+            params![item.to_string(), now_unix_ms() as i64],
+            |row| row.get(0),
         )?)
     }
 
@@ -1457,7 +1779,7 @@ impl Storage {
                            AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                            AND (
                                (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
-                               OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms < ?2)
+                               OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
                            )
                        )
                    )",
@@ -1544,7 +1866,7 @@ impl Storage {
                   AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                   AND (
                       (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
-                      OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms < ?2)
+                      OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
                   )
             )",
             params![media_cutoff, now_ms as i64],
@@ -1558,7 +1880,7 @@ impl Storage {
                AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                AND (
                    (primary_type IN (3, 4) AND updated_phys_ms < ?1)
-                   OR (expires_at_ms IS NOT NULL AND expires_at_ms < ?2)
+                   OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?2)
                )",
             params![media_cutoff, now_ms as i64],
         )?;
@@ -1646,16 +1968,18 @@ impl Storage {
         })
     }
 
-    /// Returns ALL visible (non-deleted) clipboard items without the 500-item UI page cap
+    /// Returns ALL visible (non-deleted, non-expired) clipboard items without the 500-item UI page cap
     /// (used by full encrypted backup export).
     pub fn export_all_visible_items(&self) -> Result<Vec<PasteRecord>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
+        let now = now_unix_ms() as i64;
         let mut stmt = conn.prepare(
             "SELECT record_cbor FROM paste_items
              WHERE is_deleted = 0 AND local_only_deleted = 0
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
              ORDER BY is_pinned DESC, updated_phys_ms DESC, updated_logical DESC",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let rows = stmt.query_map(params![now], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
         for row in rows {
             let bytes = row?;
@@ -1666,16 +1990,18 @@ impl Storage {
         Ok(out)
     }
 
-    /// Returns all distinct tags currently assigned to visible clipboard items (alphabetically sorted).
+    /// Returns all distinct tags currently assigned to visible (non-expired) clipboard items (alphabetically sorted).
     pub fn list_all_tags(&self) -> Result<Vec<String>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
+        let now = now_unix_ms() as i64;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT t.tag FROM item_tags t
              JOIN paste_items p ON p.id = t.item_id
              WHERE p.is_deleted = 0 AND p.local_only_deleted = 0
+               AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?1)
              ORDER BY t.tag ASC",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![now], |r| r.get::<_, String>(0))?;
         let mut tags = Vec::new();
         for row in rows {
             tags.push(row?);
@@ -1817,6 +2143,11 @@ fn write_paste_row(
     let id_str = rec.id.to_string();
 
     let deleted_at_ms: Option<i64> = rec.is_deleted.then(|| now_unix_ms() as i64);
+    let is_otp: i64 = rec.otp_info.is_some() as i64;
+    let otp_normalized_code: Option<&str> = rec
+        .otp_info
+        .as_ref()
+        .map(|o| o.normalized_code.as_str());
 
     tx.execute(
         "INSERT INTO paste_items (
@@ -1825,8 +2156,8 @@ fn write_paste_row(
             updated_phys_ms, updated_logical, updated_node_id,
             primary_type, content_hash, source_app_id, source_app_name,
             is_code_snippet, is_pinned, is_deleted, local_only_deleted,
-            deleted_at_ms, total_size_bytes, expires_at_ms, record_cbor
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19)
+            deleted_at_ms, total_size_bytes, expires_at_ms, is_otp, otp_normalized_code, record_cbor
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21)
         ON CONFLICT(id) DO UPDATE SET
             origin_device_id = excluded.origin_device_id,
             created_phys_ms = excluded.created_phys_ms,
@@ -1849,6 +2180,8 @@ fn write_paste_row(
             END,
             total_size_bytes = excluded.total_size_bytes,
             expires_at_ms = excluded.expires_at_ms,
+            is_otp = excluded.is_otp,
+            otp_normalized_code = excluded.otp_normalized_code,
             record_cbor = excluded.record_cbor",
         params![
             id_str,
@@ -1869,6 +2202,8 @@ fn write_paste_row(
             deleted_at_ms,
             rec.total_size_bytes as i64,
             rec.expires_at_ms.map(|v| v as i64),
+            is_otp,
+            otp_normalized_code,
             cbor,
         ],
     )?;
@@ -1973,6 +2308,18 @@ fn write_paste_row(
         }
         if let Some(title) = &rec.url_title {
             search_parts.push(title.clone());
+        }
+        if let Some(otp) = &rec.otp_info {
+            search_parts.push(otp.normalized_code.clone());
+            if let Some(svc) = &otp.service_name {
+                search_parts.push(svc.clone());
+            }
+            if let Some(dom) = &otp.domain_hint {
+                search_parts.push(dom.clone());
+            }
+            if let Some(sender) = &otp.sender_label {
+                search_parts.push(sender.clone());
+            }
         }
         let tokenized = tokenize_for_fts(&search_parts.join(" "));
         let tags_text = tokenize_for_fts(&rec.tags.join(" "));
@@ -2104,6 +2451,7 @@ mod tests {
             total_size_bytes: bytes.len() as u64,
             expires_at_ms: None,
             relay_seen: vec![dev],
+            otp_info: None,
         }
     }
 
@@ -2769,6 +3117,7 @@ mod tests {
             total_size_bytes: size,
             expires_at_ms: None,
             relay_seen: vec![dev],
+            otp_info: None,
         }
     }
 
@@ -3093,6 +3442,7 @@ mod tests {
             total_size_bytes: 4096,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
         storage
             .insert_scoped_paste(&img, &[], true, SharingScope::Circle)
