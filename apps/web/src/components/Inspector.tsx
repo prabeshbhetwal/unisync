@@ -1,22 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Ban,
   Check,
   Copy,
   Download,
+  ExternalLink,
+  Flame,
   Pencil,
   Pin,
   Plus,
+  ScanText,
   Send,
   Trash2,
   X,
-  ScanText,
 } from "lucide-react";
 import {
   bytes,
+  classifySmartLens,
   colorContrast,
+  detectEntities,
   download,
+  formatOtpCountdown,
   formats,
   plain,
+  smartLensLabels,
   type Clip,
 } from "../clips";
 import { ClipView } from "./ClipView";
@@ -27,6 +34,8 @@ interface Props {
   copy: (item: Clip, plain?: boolean) => void;
   promote?: (item: Clip) => void;
   remove: (item: Clip) => void;
+  burnOtp?: (item: Clip) => void;
+  dismissOtp?: (item: Clip) => void;
   close: () => void;
   send?: (item: Clip) => void;
   syncing?: boolean;
@@ -38,6 +47,8 @@ export function Inspector({
   copy,
   promote,
   remove,
+  burnOtp,
+  dismissOtp,
   close,
   send,
   syncing = false,
@@ -57,11 +68,24 @@ export function Inspector({
     () => (item?.kind === "color" ? colorContrast(item.text) : null),
     [item?.kind, item?.text],
   );
+  const entities = useMemo(() => (item ? detectEntities(item) : []), [item]);
+  const isOtp = Boolean(item?.otpInfo && !item?.otpDismissed);
 
   function flashCopied(key: string) {
     setCopiedKey(key);
     window.clearTimeout(copyTimer.current);
     copyTimer.current = window.setTimeout(() => setCopiedKey(null), 1400);
+  }
+
+  function copyRawValue(value: string, label: string, key: string) {
+    navigator.clipboard.writeText(value).then(
+      () => {
+        flashCopied(key);
+        if (item) promote?.(item);
+        notify(label + " copied");
+      },
+      () => notify("Clipboard permission required"),
+    );
   }
 
   return (
@@ -135,7 +159,17 @@ export function Inspector({
               ) : item.kind === "html" && mode !== "Rendered" ? (
                 <pre>{mode === "Plain" ? plain(item) : item.text}</pre>
               ) : (
-                <ClipView item={item} detail />
+                <ClipView
+                  item={item}
+                  detail
+                  onCopyOtp={(clipItem) => {
+                    copy(clipItem);
+                    flashCopied("main");
+                  }}
+                  onBurnOtp={burnOtp}
+                  onDismissOtp={dismissOtp}
+                  onCopyValue={(val, label) => copyRawValue(val, label, "ent-" + val)}
+                />
               )}
             </div>
             {item.lazy && (
@@ -165,16 +199,7 @@ export function Inspector({
                     type="button"
                     className="format"
                     key={name}
-                    onClick={() =>
-                      navigator.clipboard.writeText(value).then(
-                        () => {
-                          flashCopied("fmt-" + name);
-                          promote?.(item);
-                          notify(name + " copied");
-                        },
-                        () => notify("Clipboard permission required"),
-                      )
-                    }
+                    onClick={() => copyRawValue(value, name, "fmt-" + name)}
                   >
                     <b>{name}</b>
                     {value}
@@ -205,6 +230,51 @@ export function Inspector({
                 )}
               </>
             )}
+            {!isOtp && entities.filter((e) => e.kind !== "color").length > 0 && (
+              <div style={{ marginBottom: 14 }}>
+                <div className="section-label" style={{ marginBottom: 8 }}>
+                  Detected entities
+                </div>
+                <div className="entity-inspector-list">
+                  {entities
+                    .filter((e) => e.kind !== "color")
+                    .map((ent) => {
+                      const key = `ins-${ent.kind}-${ent.value}`;
+                      return (
+                        <div key={key} className="entity-inspector-row">
+                          <span className="entity-inspector-label">{ent.label}</span>
+                          <div className="actions">
+                            {ent.actionUrl && (
+                              <a
+                                className="pill"
+                                href={ent.actionUrl}
+                                target={
+                                  ent.actionUrl.startsWith("http") ? "_blank" : undefined
+                                }
+                                rel={
+                                  ent.actionUrl.startsWith("http")
+                                    ? "noreferrer"
+                                    : undefined
+                                }
+                              >
+                                Open
+                                <ExternalLink aria-hidden="true" />
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              className="pill"
+                              onClick={() => copyRawValue(ent.value, ent.label, key)}
+                            >
+                              {copiedKey === key ? "Copied" : "Copy"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
             <div className="actions">
               <button
                 type="button"
@@ -226,12 +296,30 @@ export function Inspector({
                     <Copy aria-hidden="true" />
                   )}
                 </span>
-                {copiedKey === "main" ? "Copied" : "Copy"}
+                {copiedKey === "main" ? "Copied" : isOtp ? "Copy code" : "Copy"}
               </button>
-              <button type="button" onClick={() => copy(item, true)}>
-                Copy plain
-              </button>
-              {["html", "text", "code"].includes(item.kind) && (
+              {!isOtp && (
+                <button type="button" onClick={() => copy(item, true)}>
+                  Copy plain
+                </button>
+              )}
+              {isOtp && burnOtp && (
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() => burnOtp(item)}
+                >
+                  <Flame aria-hidden="true" />
+                  Burn
+                </button>
+              )}
+              {isOtp && dismissOtp && (
+                <button type="button" onClick={() => dismissOtp(item)}>
+                  <Ban aria-hidden="true" />
+                  Not an OTP
+                </button>
+              )}
+              {!isOtp && ["html", "text", "code"].includes(item.kind) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -247,8 +335,34 @@ export function Inspector({
             <hr />
             <div className="section-label">Details</div>
             <dl>
+              <dt>Smart View</dt>
+              <dd>{smartLensLabels[classifySmartLens(item)]}</dd>
               <dt>Source</dt>
               <dd>{item.source}</dd>
+              {isOtp && item.otpInfo && (
+                <>
+                  <dt>Channel</dt>
+                  <dd>{item.otpInfo.channel.toUpperCase()}</dd>
+                  {item.otpInfo.serviceName && (
+                    <>
+                      <dt>Service</dt>
+                      <dd>{item.otpInfo.serviceName}</dd>
+                    </>
+                  )}
+                  {item.otpInfo.domainHint && (
+                    <>
+                      <dt>Domain</dt>
+                      <dd>{item.otpInfo.domainHint}</dd>
+                    </>
+                  )}
+                  {item.expiresAtMs && (
+                    <>
+                      <dt>Expires in</dt>
+                      <dd>{formatOtpCountdown(item.expiresAtMs)}</dd>
+                    </>
+                  )}
+                </>
+              )}
               <dt>Captured</dt>
               <dd>{new Date(item.created).toLocaleString()}</dd>
               {(item.updated ?? item.created) > item.created + 1000 && (
@@ -325,7 +439,7 @@ export function Inspector({
             {tagHint && <small role="status">{tagHint}</small>}
             <hr />
             <div className="actions">
-              {(!item.lazy || item.blob) && (
+              {(!item.lazy || item.blob) && !isOtp && (
                 <button type="button" onClick={() => download(item)}>
                   <Download aria-hidden="true" />
                   Download

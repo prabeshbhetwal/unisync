@@ -19,27 +19,29 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  classifySmartLens,
   clipTimestamp,
   copyClip,
-  kinds,
-  labels,
+  fileClip,
+  isOtpExpired,
   promoteClipInList,
   readClipboard,
+  smartLenses,
+  smartLensLabels,
   transferred,
-  fileClip,
   type Clip,
-  type Kind,
+  type SmartLens,
 } from "./clips";
 import { loadClips, purge, resetVault, saveClips } from "./vault";
 import { receive, send, type Session } from "./relay";
 import { useAppearance } from "./tokens";
 import { Appearance } from "./components/Appearance";
-import { ClipView, glyphs } from "./components/ClipView";
+import { ClipView, smartLensGlyphs } from "./components/ClipView";
 import { Inspector } from "./components/Inspector";
 import { RelayPanel } from "./components/RelayPanel";
 import { Downloads } from "./components/Downloads";
 
-type Filter = Kind | "all" | "pinned";
+type Filter = SmartLens | "all" | "pinned";
 type Page = "history" | "relay" | "downloads" | "settings";
 const destinations = [
   { id: "relay", name: "Relay & Circle", Icon: CircleDot },
@@ -164,30 +166,29 @@ export default function App() {
   const active = useMemo(
     () =>
       items
-        .filter((i) => !i.removedUntil)
+        .filter((i) => !i.removedUntil && !isOtpExpired(i, clockNow))
         .sort(
           (a, b) =>
             Number(b.pinned) - Number(a.pinned) ||
             clipTimestamp(b) - clipTimestamp(a),
         ),
-    [items],
+    [items, clockNow],
   );
 
   const filterCounts = useMemo(() => {
     const counts: Record<Filter, number> = {
       all: active.length,
       pinned: 0,
-      text: 0,
-      url: 0,
-      code: 0,
-      color: 0,
-      image: 0,
-      file: 0,
-      html: 0,
+      codes: 0,
+      notes: 0,
+      web_contacts: 0,
+      dev_design: 0,
+      media: 0,
+      files: 0,
     };
     for (const item of active) {
       if (item.pinned) counts.pinned += 1;
-      counts[item.kind] += 1;
+      counts[classifySmartLens(item)] += 1;
     }
     return counts;
   }, [active]);
@@ -197,9 +198,23 @@ export default function App() {
     return active.filter(
       (i) =>
         (filter === "all" ||
-          (filter === "pinned" ? i.pinned : i.kind === filter)) &&
+          (filter === "pinned"
+            ? i.pinned
+            : classifySmartLens(i) === filter)) &&
         (!q ||
-          [i.text, i.source, ...i.tags].join(" ").toLowerCase().includes(q)),
+          [
+            i.text,
+            i.source,
+            ...i.tags,
+            i.otpInfo?.serviceName,
+            i.otpInfo?.domainHint,
+            i.otpInfo?.code,
+            i.otpInfo?.channel,
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase()
+            .includes(q)),
     );
   }, [active, filter, query]);
 
@@ -303,6 +318,40 @@ export default function App() {
     const earliest = Math.min(...pending.map((i) => i.removedUntil!));
     const delay = Math.max(0, earliest - nowMs) + 30;
     const timer = window.setTimeout(runPurge, delay);
+    return () => window.clearTimeout(timer);
+  }, [items, transaction]);
+
+  // Schedule a single precise timer to auto-hide & purge expired OTP items.
+  useEffect(() => {
+    const expiring = items.filter(
+      (i) =>
+        !i.removedUntil &&
+        Boolean(i.otpInfo && !i.otpDismissed) &&
+        typeof i.expiresAtMs === "number" &&
+        i.expiresAtMs > 0,
+    );
+    if (!expiring.length) return;
+    const nowMs = Date.now();
+    const runExpire = () => {
+      const cutoff = Date.now();
+      setClockNow(cutoff);
+      void transaction(async (latest) => {
+        const dueIds = latest
+          .filter((i) => i.otpInfo && !i.otpDismissed && isOtpExpired(i, cutoff))
+          .map((i) => i.id);
+        if (!dueIds.length) return latest;
+        await purge(dueIds);
+        const dueSet = new Set(dueIds);
+        return latest.filter((i) => !dueSet.has(i.id));
+      }).catch(() => {});
+    };
+    if (expiring.some((i) => i.expiresAtMs! <= nowMs)) {
+      runExpire();
+      return;
+    }
+    const earliest = Math.min(...expiring.map((i) => i.expiresAtMs!));
+    const delay = Math.max(0, earliest - nowMs) + 50;
+    const timer = window.setTimeout(runExpire, delay);
     return () => window.clearTimeout(timer);
   }, [items, transaction]);
 
@@ -424,6 +473,30 @@ export default function App() {
     }
     commitRemove(item);
   }
+  function burnOtp(item: Clip) {
+    void transaction(async (latest) => {
+      await purge([item.id]);
+      return latest.filter((i) => i.id !== item.id);
+    }).catch(() => {});
+    detail(false);
+    setSrAnnouncement("Verification code burned.");
+    notify("Verification code burned");
+  }
+  function dismissOtp(item: Clip) {
+    update(item, {
+      otpInfo: undefined,
+      expiresAtMs: undefined,
+      otpDismissed: true,
+    });
+    setSrAnnouncement("Marked as not an OTP.");
+    notify("Marked as not an OTP");
+  }
+  function copyValue(value: string, label: string) {
+    navigator.clipboard.writeText(value).then(
+      () => notify(`${label} copied`),
+      () => notify("Clipboard permission required"),
+    );
+  }
   async function add(incoming: Clip[]) {
     if (!incoming.length) {
       notify("Clipboard is empty. Paste text or drop a file here.");
@@ -490,9 +563,16 @@ export default function App() {
           throw err;
         }
         await promote(list[index]);
+        if (list[index].otpInfo && !list[index].otpDismissed) {
+          update(list[index], {
+            otpInfo: { ...list[index].otpInfo!, consumedAtMs: Date.now() },
+          });
+        }
         notify(
           list.length === 1
-            ? "Copied to clipboard"
+            ? list[index].otpInfo && !list[index].otpDismissed
+              ? "Verification code copied"
+              : "Copied to clipboard"
             : "Copied " + (index + 1) + " of " + list.length,
         );
       }
@@ -535,6 +615,8 @@ export default function App() {
                 updated: clipTimestamp(incoming),
                 pinned: incoming.pinned,
                 tags: incoming.tags,
+                ...(incoming.otpInfo ? { otpInfo: incoming.otpInfo } : {}),
+                ...(incoming.expiresAtMs ? { expiresAtMs: incoming.expiresAtMs } : {}),
               };
               byId.set(incoming.id, merged);
               toSave.push(merged);
@@ -709,7 +791,7 @@ export default function App() {
       ? "All history"
       : filter === "pinned"
         ? "Pinned"
-        : labels[filter];
+        : smartLensLabels[filter];
   const status = syncing
     ? "Encrypted · syncing"
     : session
@@ -718,9 +800,9 @@ export default function App() {
   const statusDetail = session
     ? `End-to-end encrypted via ${session.base}. Keys stay in this browser tab.`
     : "End-to-end encrypted locally in this browser. Connect a relay to sync with your Circle.";
-  const filters: Filter[] = ["all", "pinned", ...kinds];
+  const filters: Filter[] = ["all", "pinned", ...smartLenses];
   function filterButton(f: Filter) {
-    const Icon = f === "all" ? History : f === "pinned" ? Pin : glyphs[f];
+    const Icon = f === "all" ? History : f === "pinned" ? Pin : smartLensGlyphs[f];
     return (
       <button
         type="button"
@@ -730,7 +812,7 @@ export default function App() {
         className={page === "history" && filter === f ? "active" : ""}
       >
         <Icon aria-hidden="true" />
-        {f === "all" ? "All history" : f === "pinned" ? "Pinned" : labels[f]}
+        {f === "all" ? "All history" : f === "pinned" ? "Pinned" : smartLensLabels[f]}
         <small>{filterCounts[f]}</small>
       </button>
     );
@@ -831,7 +913,7 @@ export default function App() {
         <nav className={nav ? "rail open" : "rail"} aria-label="Workspace">
           <div className="section-label">Workspace</div>
           {filters.slice(0, 2).map(filterButton)}
-          <div className="section-label">Content types</div>
+          <div className="section-label">Smart Views</div>
           {filters.slice(2).map(filterButton)}
           <div className="rail-end">
             <hr />
@@ -957,30 +1039,35 @@ export default function App() {
                   </div>
                 )}
                 {visible.map((item) => {
-                  const Icon = glyphs[item.kind],
+                  const lens = classifySmartLens(item);
+                  const isOtp = Boolean(item.otpInfo && !item.otpDismissed);
+                  const Icon = smartLensGlyphs[lens],
                     order = multi.findIndex((i) => i.id === item.id);
+                  const iconColor = isOtp
+                    ? "var(--accent-fg)"
+                    : "var(--contentType-" + item.kind + ")";
                   return (
                     <article
                       key={item.id}
                       id={"clip-" + item.id}
                       onFocusCapture={() => select(item.id)}
                       className={
-                        "card " + (current?.id === item.id ? "selected" : "")
+                        "card" +
+                        (current?.id === item.id ? " selected" : "") +
+                        (isOtp ? " otp-card" : "")
                       }
                     >
                       <div className="card-meta">
                         <Icon
                           aria-hidden="true"
-                          style={{
-                            color: "var(--contentType-" + item.kind + ")",
-                          }}
+                          style={{ color: iconColor }}
                         />
                         <b>
-                          {item.kind === "html"
-                            ? "Rich HTML"
-                            : item.kind === "url"
-                              ? "Link"
-                              : item.kind}
+                          {isOtp
+                            ? "OTP Code"
+                            : item.kind === "html"
+                              ? "Rich Note"
+                              : smartLensLabels[lens]}
                         </b>
                         <time dateTime={new Date(clipTimestamp(item)).toISOString()}>
                           {age(clipTimestamp(item), clockNow)}
@@ -1005,7 +1092,7 @@ export default function App() {
                         type="button"
                         className="card-hit"
                         aria-label={
-                          "Inspect " + item.kind + " from " + item.source
+                          "Inspect " + smartLensLabels[lens] + " from " + item.source
                         }
                         onClick={(e) => {
                           select(item.id);
@@ -1033,8 +1120,14 @@ export default function App() {
                           }
                         }}
                       />
-                      <div className="card-body">
-                        <ClipView item={item} />
+                      <div className={"card-body" + (isOtp ? " otp-body" : "")}>
+                        <ClipView
+                          item={item}
+                          onCopyOtp={(clipItem) => void copy([clipItem])}
+                          onBurnOtp={burnOtp}
+                          onDismissOtp={dismissOtp}
+                          onCopyValue={copyValue}
+                        />
                       </div>
                       <div className="card-foot">
                         <span>
@@ -1103,6 +1196,8 @@ export default function App() {
               copy={(i, p) => void copy([i], p)}
               promote={(i) => void promote(i)}
               remove={remove}
+              burnOtp={burnOtp}
+              dismissOtp={dismissOtp}
               send={session ? (i) => void transfer(i) : undefined}
               syncing={syncing}
               notify={notify}
