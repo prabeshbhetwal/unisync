@@ -75,13 +75,16 @@ use unisync_platform_windows::{
 
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
-    check_native_sparkle_updates, deactivate_and_restore_previous_app, is_accessibility_trusted,
-    is_native_sparkle_available, make_window_non_activating,
+    check_messages_access, check_native_sparkle_updates,
+    clear_pasteboard_if_matches as mac_clear_pasteboard_if_matches,
+    configure_non_activating_floating_panel, deactivate_and_restore_previous_app,
+    is_accessibility_trusted, is_native_sparkle_available,
     recognize_text_from_image_bytes as mac_vision_ocr, recognize_text_thoroughly,
     remember_frontmost_app, set_autostart as mac_set_autostart, simulate_paste_cmd_v,
-    start_native_sparkle, write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
+    start_native_sparkle, write_otp_to_pasteboard as mac_write_otp_to_pasteboard,
+    write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
     write_record_to_pasteboard_with_staging as mac_write_record_with_staging,
-    MacosClipboardService,
+    MacosClipboardService, MessagesAccessStatus, MessagesOtpWatcher,
 };
 
 #[cfg(target_os = "linux")]
@@ -608,6 +611,8 @@ struct AppState {
     notification_status: Mutex<NotificationStatusReport>,
     #[cfg(target_os = "macos")]
     mac_clipboard: Mutex<Option<Arc<MacosClipboardService>>>,
+    #[cfg(target_os = "macos")]
+    mac_messages_watcher: Mutex<Option<MessagesOtpWatcher>>,
     #[cfg(target_os = "linux")]
     linux_clipboard: Mutex<Option<Arc<LinuxClipboardService>>>,
 }
@@ -1028,7 +1033,7 @@ fn show_otp_pill_window(app: &AppHandle, state: &Arc<AppState>, payload: &OtpArr
                 }
                 #[cfg(target_os = "macos")]
                 if let Ok(ns_win) = created.ns_window() {
-                    let _ = unsafe { make_window_non_activating(ns_win) };
+                    let _ = unsafe { configure_non_activating_floating_panel(ns_win) };
                 }
                 Some(created)
             }
@@ -1048,7 +1053,7 @@ fn show_otp_pill_window(app: &AppHandle, state: &Arc<AppState>, payload: &OtpArr
         }
         #[cfg(target_os = "macos")]
         if let Ok(ns_win) = win.ns_window() {
-            let _ = unsafe { make_window_non_activating(ns_win) };
+            let _ = unsafe { configure_non_activating_floating_panel(ns_win) };
         }
         let _ = win.show();
     }
@@ -1104,7 +1109,14 @@ async fn write_ephemeral_otp_clipboard(
             .await
             .map_err(|e| e.to_string())??;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let code_for_mac = paste_code.clone();
+        tokio::task::spawn_blocking(move || mac_write_otp_to_pasteboard(&code_for_mac))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         state.write_to_os_clipboard(record.clone(), true).await?;
     }
@@ -1139,7 +1151,18 @@ async fn clear_tracked_otp_clipboard(
         })
         .await;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            for code in codes {
+                if mac_clear_pasteboard_if_matches(&code).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = codes;
     }
@@ -1169,7 +1192,55 @@ fn sync_windows_notification_watcher(state: &Arc<AppState>) {
         *lock_unpoisoned(&state.notification_status) = report;
         *lock_unpoisoned(&state.notification_watcher) = watcher;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let enabled = state.engine.otp_config().enabled;
+        if !enabled {
+            let _ = lock_unpoisoned(&state.mac_messages_watcher).take();
+            return;
+        }
+        if lock_unpoisoned(&state.mac_messages_watcher).is_some() {
+            return;
+        }
+        if check_messages_access() != MessagesAccessStatus::Granted {
+            return;
+        }
+        let st = state.clone();
+        tauri::async_runtime::spawn(async move {
+            if st.shutting_down.load(Ordering::Relaxed) || !st.engine.otp_config().enabled {
+                return;
+            }
+            if lock_unpoisoned(&st.mac_messages_watcher).is_some() {
+                return;
+            }
+            let eng = st.engine.clone();
+            match MessagesOtpWatcher::start_default(move |input| {
+                let eng = eng.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = eng.capture_otp(input).await {
+                        warn!("failed capturing macOS Messages OTP: {err}");
+                    }
+                });
+            }) {
+                Ok(watcher) => {
+                    let mut slot = lock_unpoisoned(&st.mac_messages_watcher);
+                    if st.shutting_down.load(Ordering::Relaxed)
+                        || !st.engine.otp_config().enabled
+                        || slot.is_some()
+                    {
+                        drop(slot);
+                        watcher.stop().await;
+                    } else {
+                        *slot = Some(watcher);
+                    }
+                }
+                Err(err) => {
+                    warn!("failed starting macOS Messages OTP watcher: {err}");
+                }
+            }
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = state;
     }
@@ -1199,11 +1270,30 @@ fn build_otp_capture_status(state: &Arc<AppState>) -> OtpCaptureStatusDto {
     };
 
     #[cfg(target_os = "macos")]
-    let (notification_access, notification_watcher_running, notification_detail) = (
-        "unavailable".to_string(),
-        false,
-        "macOS Messages/Mail OTP watcher will be enabled in Stage 3; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
-    );
+    let (notification_access, notification_watcher_running, notification_detail) = {
+        let running = lock_unpoisoned(&state.mac_messages_watcher).is_some();
+        match check_messages_access() {
+            MessagesAccessStatus::Granted => (
+                "allowed".to_string(),
+                running,
+                if running {
+                    "macOS Messages (chat.db) read-only SMS OTP capture is active; transient NSPasteboard, Browser Extension, and IMAP Email bridge are active.".to_string()
+                } else {
+                    "Full Disk Access granted for macOS Messages (chat.db); enable smart OTP sync to start automatic SMS OTP capture.".to_string()
+                },
+            ),
+            MessagesAccessStatus::NeedsFullDiskAccess => (
+                "denied".to_string(),
+                false,
+                "Grant Full Disk Access in System Settings → Privacy & Security → Full Disk Access to enable automatic macOS Messages SMS OTP capture. Clipboard, Browser Extension, and IMAP Email bridge are active.".to_string(),
+            ),
+            MessagesAccessStatus::DatabaseNotFound => (
+                "unavailable".to_string(),
+                false,
+                "macOS Messages database (~/Library/Messages/chat.db) was not found; Clipboard, Browser Extension, and IMAP Email bridge are active.".to_string(),
+            ),
+        }
+    };
 
     #[cfg(not(any(windows, target_os = "macos")))]
     let (notification_access, notification_watcher_running, notification_detail) = (
@@ -2490,6 +2580,15 @@ async fn request_notification_access(
         {
             let report = win_request_notification_access();
             *lock_unpoisoned(&st.notification_status) = report;
+            sync_windows_notification_watcher(&st);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if check_messages_access() == MessagesAccessStatus::NeedsFullDiskAccess {
+                let _ = std::process::Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                    .spawn();
+            }
             sync_windows_notification_watcher(&st);
         }
         build_otp_capture_status(&st)
@@ -3996,6 +4095,7 @@ fn shutdown_app_services(app: &AppHandle) {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = lock_unpoisoned(&st.mac_messages_watcher).take();
         let _ = lock_unpoisoned(&st.mac_clipboard).take();
     }
     #[cfg(target_os = "linux")]
@@ -4330,6 +4430,8 @@ pub fn run() {
                 notification_status: Mutex::new(notification_access_status()),
                 #[cfg(target_os = "macos")]
                 mac_clipboard: Mutex::new(mac_clipboard_service),
+                #[cfg(target_os = "macos")]
+                mac_messages_watcher: Mutex::new(None),
                 #[cfg(target_os = "linux")]
                 linux_clipboard: Mutex::new(linux_clipboard_service),
             });

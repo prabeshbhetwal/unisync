@@ -213,10 +213,15 @@ export function OtpSettingsSection({
     try {
       const updated = await api.requestNotificationAccess();
       syncFromStatus(updated);
+      const isMac = updated.platform === "macos";
       notify(
         updated.notification_access === "allowed"
-          ? "Windows notification access enabled"
-          : "Notification access status updated",
+          ? isMac
+            ? "macOS Messages OTP access enabled"
+            : "Windows notification access enabled"
+          : isMac
+            ? "Opened Full Disk Access settings"
+            : "Notification access status updated",
         updated.notification_detail,
       );
     } catch (error) {
@@ -468,20 +473,28 @@ export function OtpSettingsSection({
           </div>
         </div>
 
-        {/* Windows Notification Listener & Browser Extension Native Messaging */}
+        {/* OS Notification / Messages OTP Bridge & Browser Extension Native Messaging */}
         <div className="stack ws-settings-divider">
           <div className="setting-row">
             <div className="row">
               <Bell size={15} aria-hidden="true" />
-              <strong>Windows Notification OTP Bridge</strong>
+              <strong>
+                {captureStatus?.platform === "macos"
+                  ? "macOS Messages OTP Bridge"
+                  : captureStatus?.platform === "linux"
+                    ? "Desktop OTP Capture Bridge"
+                    : "Windows Notification OTP Bridge"}
+              </strong>
             </div>
             <span className={"pill " + notifPillClass}>{notifLabel}</span>
           </div>
           <small>
             {captureStatus?.notification_detail ||
-              "Watches Windows toast notifications locally (Phone Link, Outlook, browsers) without storing notification bodies."}
+              "Watches incoming SMS and email OTP alerts locally without storing raw message bodies."}
           </small>
-          {(captureStatus?.platform === "windows" || !captureStatus) &&
+          {(captureStatus?.platform === "windows" ||
+            captureStatus?.platform === "macos" ||
+            !captureStatus) &&
             notifStatus !== "allowed" && (
               <div className="row wrap-row">
                 <button
@@ -491,7 +504,11 @@ export function OtpSettingsSection({
                   onClick={() => void handleRequestNotificationAccess()}
                 >
                   <Bell size={14} aria-hidden="true" />
-                  {requestingNotif ? "Checking access…" : "Request Notification Access"}
+                  {requestingNotif
+                    ? "Checking access…"
+                    : captureStatus?.platform === "macos"
+                      ? "Open Full Disk Access Settings"
+                      : "Request Notification Access"}
                 </button>
               </div>
             )}
