@@ -20,6 +20,13 @@ struct PasteDetailSheet: View {
     @State private var recognition: String?
     @State private var attachments: [URL] = []
     @State private var previewURL: URL?
+    @State private var richFormatMode: RichDisplayMode = .formatted
+
+    private enum RichDisplayMode: String, CaseIterable, Identifiable {
+        case formatted = "Formatted"
+        case plain = "Plain"
+        var id: String { rawValue }
+    }
 
     init(item: PasteItem) { _item = State(initialValue: item) }
 
@@ -41,34 +48,40 @@ struct PasteDetailSheet: View {
             Form {
                 Section {
                     HStack {
-                        ContentTypeBadge(type: item.type)
+                        SmartLensBadge(lens: item.resolvedSmartLens)
                         Spacer()
-                        if let lang = item.codeLanguage, !lang.isEmpty {
+                        if let otp = item.otpInfo {
+                            UniSyncPill(text: otp.channel.title, symbol: otp.channel.symbol, variant: .accent)
+                        } else if let lang = item.codeLanguage, !lang.isEmpty {
                             UniSyncPill(text: lang.lowercased(), variant: .neutral)
                         } else if item.type == .richHtml {
                             UniSyncPill(text: "Rich", variant: .accent)
                         }
                     }
-                    switch item.type {
-                    case .file:
-                        Label(item.fileName ?? item.text, systemImage: "doc")
-                            .font(.headline)
-                            .textSelection(.enabled)
-                    case .image:
-                        if let image = original ?? item.data.flatMap({ UIImage(data: $0) }) {
-                            Button { operation = .viewImage } label: {
-                                Image(uiImage: image)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(maxWidth: .infinity, maxHeight: 240)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    if let otp = item.otpInfo {
+                        otpDetailContent(otp)
+                    } else {
+                        switch item.type {
+                        case .file:
+                            Label(item.fileName ?? item.text, systemImage: "doc")
+                                .font(.headline)
+                                .textSelection(.enabled)
+                        case .image:
+                            if let image = original ?? item.data.flatMap({ UIImage(data: $0) }) {
+                                Button { operation = .viewImage } label: {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(maxWidth: .infinity, maxHeight: 240)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .accessibilityLabel("View image at actual size")
+                            } else {
+                                Label("Image", systemImage: "photo")
                             }
-                            .accessibilityLabel("View image at actual size")
-                        } else {
-                            Label("Image", systemImage: "photo")
+                        default:
+                            textContent
                         }
-                    default:
-                        textContent
                     }
                     if attachment {
                         Label(
@@ -154,33 +167,86 @@ struct PasteDetailSheet: View {
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
+                if !item.resolvedDetectedEntities.isEmpty && !item.isOtp {
+                    Section("Detected Entities") {
+                        DetectedEntityActionsBar(
+                            entities: item.resolvedDetectedEntities,
+                            onCopy: { value, toast in
+                                store.writeLocalText(value, toastMessage: toast, promoteItemID: item.id)
+                            }
+                        )
+                        ForEach(item.resolvedDetectedEntities) { entity in
+                            if entity.kind == .jwt, let meta = entity.metadata {
+                                LabeledContent("JWT Claims", value: meta)
+                                    .font(.footnote)
+                            }
+                        }
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
                 tagsSection
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
                 Section {
-                    Button {
-                        store.copy(editing ? item : liveItem)
-                    } label: {
-                        Label("Copy \(item.type.title)", systemImage: "doc.on.doc")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-
-                    if !attachment {
-                        if editing {
-                            ShareLink(item: item.text)
-                        } else if let fullText {
-                            ShareLink(item: fullText)
+                    if item.isOtp {
+                        Button {
+                            store.copyOtp(liveItem)
+                            if store.otpConfig.burnAfterPaste { dismiss() }
+                        } label: {
+                            Label("Copy Code", systemImage: "doc.on.doc.fill")
+                                .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+
+                        Button("Burn Code Now", systemImage: "flame.fill", role: .destructive) {
+                            store.burnOtp(liveItem)
+                            dismiss()
+                        }
+                        Button("Not an OTP (Suppress Sender)", systemImage: "hand.raised.slash") {
+                            store.dismissOtp(liveItem, suppressSender: true)
+                            dismiss()
+                        }
+                    } else {
+                        Button {
+                            if item.type == .richHtml && richFormatMode == .plain {
+                                store.copyPlainText(editing ? item : liveItem)
+                            } else {
+                                store.copy(editing ? item : liveItem)
+                            }
+                        } label: {
+                            Label(
+                                item.type == .richHtml
+                                    ? (richFormatMode == .plain ? "Copy Plain Text" : "Copy Formatted")
+                                    : "Copy \(item.type.title)",
+                                systemImage: "doc.on.doc"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+
+                        if item.type == .richHtml {
+                            Button("Copy Plain Text", systemImage: "text.alignleft") {
+                                store.copyPlainText(editing ? item : liveItem)
+                            }
+                        }
+
+                        if !attachment {
+                            if editing {
+                                ShareLink(item: item.text)
+                            } else if let fullText {
+                                ShareLink(item: fullText)
+                            }
+                        }
+                        Button((store.nativeMode ? liveItem.pinned : item.pinned) ? "Unpin" : "Pin", systemImage: "pin") {
+                            if store.nativeMode { store.togglePin(liveItem) } else { item.pinned.toggle() }
+                        }
+                        Button("Remove", systemImage: "trash", role: .destructive) {
+                            store.delete(liveItem)
+                            dismiss()
+                        }
+                        .disabled(store.nativeMode && !store.nativeReady)
                     }
-                    Button((store.nativeMode ? liveItem.pinned : item.pinned) ? "Unpin" : "Pin", systemImage: "pin") {
-                        if store.nativeMode { store.togglePin(liveItem) } else { item.pinned.toggle() }
-                    }
-                    Button("Remove", systemImage: "trash", role: .destructive) {
-                        store.delete(liveItem)
-                        dismiss()
-                    }
-                    .disabled(store.nativeMode && !store.nativeReady)
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
@@ -280,10 +346,24 @@ struct PasteDetailSheet: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            ForEach([color.hex, color.rgb, color.hsl], id: \.self) { value in
+            ForEach([color.hex, color.oklch, color.rgb, color.hsl], id: \.self) { value in
                 Button(value) { copyText(value, promoteItemID: item.id) }
                     .font(.system(.body, design: .monospaced))
                     .frame(minHeight: 44)
+            }
+        }
+        if item.type == .richHtml {
+            Picker("Format", selection: $richFormatMode) {
+                ForEach(RichDisplayMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("detail.richFormatPicker")
+            if richFormatMode == .formatted {
+                Text("Rich HTML / RTF formatting is preserved when copying to compatible apps.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         if editing {
@@ -299,6 +379,46 @@ struct PasteDetailSheet: View {
                 Button("Load Full Text") { operation = .readText }
                     .frame(minHeight: 44)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func otpDetailContent(_ otp: OtpInfo) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let masked = store.isOtpMasked(liveItem)
+            let countdown = liveItem.formattedOtpCountdown(at: context.date) ?? "5:00"
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(otp.displayServiceName)
+                        .font(.headline)
+                    Spacer()
+                    Label(countdown, systemImage: "timer")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(UniSyncTokens.color("status.info.fg", effectiveScheme))
+                }
+                HStack {
+                    Text(masked ? otp.maskedDisplayCode : otp.formattedDisplayCode)
+                        .font(.system(.largeTitle, design: .monospaced).weight(.bold))
+                        .tracking(2)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        store.toggleRevealOtp(liveItem)
+                    } label: {
+                        Image(systemName: masked ? "eye" : "eye.slash")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(masked ? "Reveal code" : "Mask code")
+                }
+                if let sender = otp.senderLabel, !sender.isEmpty {
+                    LabeledContent("Sender", value: sender)
+                }
+                if let domain = otp.domainHint, !domain.isEmpty {
+                    LabeledContent("Domain", value: domain)
+                }
+            }
+            .padding(.vertical, 4)
         }
     }
 

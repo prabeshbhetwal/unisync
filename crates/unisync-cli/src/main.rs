@@ -6,14 +6,17 @@ use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use tracing::info;
-use unisync_cli::{load_owner_endpoint, serve_owner_ipc, transact, IpcRequest};
-use unisync_core::{
-    apply_verified_update, check_sparkle_appcast, derive_sparkle_public_key,
-    download_and_verify_update, generate_sparkle_appcast_xml, generate_sparkle_keypair,
-    pinned_sparkle_public_key, sign_update_file, EngineConfig, EngineEvent, SparkleEnclosure,
-    SparkleItem, UniSyncEngine, UpdateTarget, DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
+use unisync_cli::{
+    load_owner_endpoint, run_native_host_stdio, serve_owner_ipc, transact, IpcRequest,
 };
-use unisync_protocol::PlatformKind;
+use unisync_core::{
+    apply_verified_update, check_sparkle_appcast, classify_smart_lens, derive_sparkle_public_key,
+    detect_entities, download_and_verify_update, generate_sparkle_appcast_xml,
+    generate_sparkle_keypair, pinned_sparkle_public_key, sign_update_file, EngineConfig,
+    EngineEvent, OtpCaptureInput, SparkleEnclosure, SparkleItem, UniSyncEngine, UpdateTarget,
+    DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
+};
+use unisync_protocol::{OtpChannel, PlatformKind};
 
 #[derive(Parser)]
 #[command(
@@ -61,6 +64,9 @@ enum Commands {
         limit: u32,
         #[arg(long)]
         pinned: bool,
+        /// Optional Smart Lens filter (codes, notes, web_contacts, dev_design, media, files)
+        #[arg(long)]
+        lens: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -134,10 +140,52 @@ enum Commands {
         #[command(subcommand)]
         action: UpdateCmd,
     },
+    /// Manage ephemeral cross-device one-time verification codes (OTP)
+    Otp {
+        #[command(subcommand)]
+        action: OtpCmd,
+    },
+    /// Run the Chrome/Firefox WebExtensions Native Messaging stdio host bridged to local IPC
+    NativeHost,
     /// Export or verify a v0.2.0 Android migration archive.
     AndroidMigration {
         #[command(subcommand)]
         action: android_migration::MigrationCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum OtpCmd {
+    /// List active (unexpired) verification codes
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract and sync an OTP locally from text or stdin (privacy-preserving: code only)
+    Capture {
+        /// Raw message text containing a verification code (omit to read UTF-8 from stdin)
+        text: Option<String>,
+        /// Source channel: sms, email, notification, clipboard, imap, shortcut
+        #[arg(long, default_value = "clipboard")]
+        channel: String,
+        #[arg(long)]
+        sender: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        app_name: Option<String>,
+    },
+    /// Mark an OTP as consumed across the Circle (optionally burning/deleting immediately)
+    Consume {
+        item_id: String,
+        #[arg(long)]
+        burn: bool,
+    },
+    /// Dismiss an OTP classification across the Circle (optionally suppressing its sender)
+    Dismiss {
+        item_id: String,
+        #[arg(long)]
+        suppress_sender: bool,
     },
 }
 
@@ -305,6 +353,17 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::Otp { action } => {
+            if let Err(code) = run_otp_command(&data_dir, action).await {
+                std::process::exit(code);
+            }
+        }
+        Commands::NativeHost => {
+            if let Err(err) = run_native_host_stdio(&data_dir).await {
+                eprintln!("native-host error: {err}");
+                std::process::exit(1);
+            }
+        }
         other => {
             if let Err(code) = run_client(&data_dir, other).await {
                 std::process::exit(code);
@@ -457,17 +516,20 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         Commands::History {
             limit,
             pinned,
+            lens,
             json,
         } => {
             format_history_text = !json;
             IpcRequest::History {
                 query: None,
+                smart_lens: lens,
                 pinned_only: pinned,
                 limit,
             }
         }
         Commands::Search { query, limit } => IpcRequest::History {
             query: Some(query),
+            smart_lens: None,
             pinned_only: false,
             limit,
         },
@@ -554,7 +616,11 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
                 reason,
             },
         },
-        Commands::Daemon { .. } | Commands::Update { .. } | Commands::AndroidMigration { .. } => {
+        Commands::Daemon { .. }
+        | Commands::Update { .. }
+        | Commands::AndroidMigration { .. }
+        | Commands::Otp { .. }
+        | Commands::NativeHost => {
             unreachable!()
         }
     };
@@ -605,6 +671,220 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         serde_json::to_string_pretty(&resp.data).unwrap_or_default()
     );
     Ok(())
+}
+
+async fn run_otp_command(data_dir: &Path, action: OtpCmd) -> Result<(), i32> {
+    let mut format_list_text = false;
+    let req = match action {
+        OtpCmd::List { json } => {
+            format_list_text = !json;
+            IpcRequest::ActiveOtps
+        }
+        OtpCmd::Capture {
+            text,
+            channel,
+            sender,
+            title,
+            app_name,
+        } => {
+            let raw_text = match text {
+                Some(t) => t,
+                None => {
+                    let mut buf = String::new();
+                    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                        eprintln!("Failed reading UTF-8 from stdin: {err}");
+                        return Err(1);
+                    }
+                    buf
+                }
+            };
+            let parsed_channel = OtpChannel::from_str_loose(&channel).ok_or_else(|| {
+                eprintln!(
+                    "Invalid channel '{channel}' (expected sms, email, notification, clipboard, imap, or shortcut)"
+                );
+                1
+            })?;
+            IpcRequest::CaptureOtp {
+                input: OtpCaptureInput {
+                    raw_text,
+                    title,
+                    sender,
+                    app_id: None,
+                    app_name,
+                    channel: parsed_channel,
+                    received_at_ms: 0,
+                },
+            }
+        }
+        OtpCmd::Consume { item_id, burn } => IpcRequest::ConsumeOtp { item_id, burn },
+        OtpCmd::Dismiss {
+            item_id,
+            suppress_sender,
+        } => IpcRequest::DismissOtp {
+            item_id,
+            suppress_sender,
+        },
+    };
+
+    // Prefer live IPC when UniSync Desktop or daemon owns `data_dir`; fall back to a
+    // short-lived local offline engine when no owner process is running.
+    let data = if load_owner_endpoint(data_dir).is_ok() {
+        match transact(data_dir, req).await {
+            Ok(resp) if resp.ok => resp.data,
+            Ok(resp) => {
+                eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
+                return Err(1);
+            }
+            Err(code) => return Err(code),
+        }
+    } else {
+        run_otp_offline(data_dir, req).await?
+    };
+
+    if format_list_text {
+        if let Some(items) = data.as_array() {
+            if items.is_empty() {
+                println!("No active verification codes.");
+                return Ok(());
+            }
+            for item in items {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                let otp = &item["otp_info"];
+                let code = otp
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| item.get("preview").and_then(|v| v.as_str()).unwrap_or(""));
+                let svc = otp
+                    .get("service_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown");
+                let chan = otp.get("channel").and_then(|v| v.as_str()).unwrap_or("?");
+                let status = if otp.get("consumed_at_ms").and_then(|v| v.as_u64()).is_some() {
+                    "used"
+                } else {
+                    "active"
+                };
+                println!("{id}  {code:<10}  {svc:<16}  [{chan}]  ({status})");
+            }
+            return Ok(());
+        }
+    }
+
+    println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+    Ok(())
+}
+
+async fn run_otp_offline(data_dir: &Path, req: IpcRequest) -> Result<serde_json::Value, i32> {
+    if let Err(err) = std::fs::create_dir_all(data_dir) {
+        eprintln!("Failed creating data directory: {err}");
+        return Err(1);
+    }
+    let _owner = match unisync_presence::try_acquire_data_dir(data_dir, "cli-offline") {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("UniSync data directory is locked by another process: {err}");
+            return Err(1);
+        }
+    };
+    let platform = if cfg!(target_os = "macos") {
+        PlatformKind::MacOs
+    } else if cfg!(windows) {
+        PlatformKind::Windows
+    } else {
+        PlatformKind::Linux
+    };
+    let mut cfg = EngineConfig::default_for(
+        data_dir.to_path_buf(),
+        "UniSync CLI".to_string(),
+        platform,
+    );
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.enable_mdns = false;
+    cfg.enable_iroh = false;
+
+    let engine = match UniSyncEngine::start(cfg).await {
+        Ok(eng) => eng,
+        Err(err) => {
+            eprintln!("Failed starting offline UniSync engine: {err}");
+            return Err(1);
+        }
+    };
+
+    let result: Result<serde_json::Value, String> = match req {
+        IpcRequest::ActiveOtps => engine
+            .list_active_otps()
+            .map(|items| {
+                serde_json::Value::Array(
+                    items
+                        .iter()
+                        .map(|r| {
+                            serde_json::json!({
+                                "id": r.id.to_string(),
+                                "type": format!("{:?}", r.primary_type),
+                                "preview": r.plain_text_preview().unwrap_or_default(),
+                                "pinned": r.is_pinned,
+                                "tags": r.tags,
+                                "size_bytes": r.total_size_bytes,
+                                "origin_device_id": r.origin_device_id.to_hex(),
+                                "updated_ms": r.updated_hlc.physical_ms,
+                                "expires_at_ms": r.expires_at_ms,
+                                "otp_info": r.otp_info,
+                                "smart_lens": classify_smart_lens(r),
+                                "detected_entities": detect_entities(r),
+                            })
+                        })
+                        .collect(),
+                )
+            })
+            .map_err(|e| e.to_string()),
+        IpcRequest::CaptureOtp { input } => match engine.capture_otp(input).await {
+            Ok(Some(r)) => Ok(serde_json::json!({
+                "id": r.id.to_string(),
+                "type": format!("{:?}", r.primary_type),
+                "preview": r.plain_text_preview().unwrap_or_default(),
+                "expires_at_ms": r.expires_at_ms,
+                "otp_info": r.otp_info,
+                "smart_lens": classify_smart_lens(&r),
+                "detected_entities": detect_entities(&r),
+            })),
+            Ok(None) => Ok(serde_json::Value::Null),
+            Err(e) => Err(e.to_string()),
+        },
+        IpcRequest::ConsumeOtp { item_id, burn } => match uuid::Uuid::parse_str(item_id.trim()) {
+            Ok(id) => engine
+                .consume_otp(id, burn)
+                .await
+                .map(|changed| serde_json::json!({ "consumed": changed, "burned": burn }))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        },
+        IpcRequest::DismissOtp {
+            item_id,
+            suppress_sender,
+        } => match uuid::Uuid::parse_str(item_id.trim()) {
+            Ok(id) => engine
+                .dismiss_otp(id, suppress_sender)
+                .await
+                .map(|changed| {
+                    serde_json::json!({
+                        "dismissed": changed,
+                        "suppressed": suppress_sender
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        },
+        _ => Err("unsupported offline OTP request".into()),
+    };
+
+    engine.shutdown();
+    match result {
+        Ok(val) => Ok(val),
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            Err(1)
+        }
+    }
 }
 
 async fn run_update_command(

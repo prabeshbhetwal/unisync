@@ -15,6 +15,8 @@ use crate::network::{
     enumerate_ranked_endpoints, read_wire_message, write_wire_message, DiscoveredPeer,
     MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT, UNISYNC_PAIR_ALPN,
 };
+use crate::otp::{extract_otp, is_clean_single_token_otp, OtpCaptureInput, OtpConfig};
+use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle};
 use crate::pairing::{
     generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
     PairingInitiatorSession,
@@ -44,9 +46,9 @@ use tokio::sync::{broadcast, oneshot, Notify, RwLock as AsyncRwLock};
 use tracing::{debug, info, warn};
 use unisync_protocol::{
     validate_device_name, validate_relative_path, BlobRef, CircleEpoch, CircleId, CircleKeyGrant,
-    DeviceId, DeviceProfile, EndpointAddr, FileEntry, PairingCancel, PairingMessage, PairingMode,
-    PairingOffer, PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind,
-    QrPairingPayload, SharingScope, TransportTier, WireMessage,
+    DeviceId, DeviceProfile, EndpointAddr, FileEntry, OtpChannel, PairingCancel, PairingMessage,
+    PairingMode, PairingOffer, PasteMutation, PasteRecord, PasteRepresentation, PasteType,
+    PlatformKind, QrPairingPayload, SharingScope, SmartLens, TransportTier, WireMessage,
     DEFAULT_LOCAL_REF_THRESHOLD_BYTES, DEFAULT_WAN_MAX_FILE_BYTES, FILE_CHUNK_SIZE,
     PROTOCOL_VERSION, UNISYNC_ALPN,
 };
@@ -77,6 +79,8 @@ pub enum EngineError {
     Protocol(#[from] unisync_protocol::ProtocolError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("IMAP error: {0}")]
+    Imap(#[from] ImapError),
     #[error("engine state error: {0}")]
     State(String),
 }
@@ -201,6 +205,14 @@ pub enum EngineEvent {
     ClipboardDownloadPolicyChanged,
     ClipboardDownloadAvailabilityChanged(Uuid),
     FileTransferUpdated(TransferSnapshot),
+    OtpReceived {
+        record: PasteRecord,
+        origin_device_name: String,
+    },
+    ItemExpired {
+        item_id: Uuid,
+        is_otp: bool,
+    },
 }
 
 /// Default rotating lifetime for an active 6-digit pairing PIN (seconds).
@@ -474,6 +486,8 @@ pub struct UniSyncEngine {
     clipboard_downloads: clipboard_download::ClipboardDownloads,
     transfers: Arc<FileTransferStore>,
     materialized_clipboard: Mutex<MaterializedClipboardGuard>,
+    otp_config: RwLock<OtpConfig>,
+    imap_watcher: Mutex<Option<ImapOtpWatcherHandle>>,
     events: broadcast::Sender<EngineEvent>,
     shutdown_tx: broadcast::Sender<()>,
 }
@@ -637,6 +651,7 @@ impl UniSyncEngine {
         let mut materialized_guard = MaterializedClipboardGuard::default();
         materialized_guard.register_staging_root(&config.data_dir.join("staging"));
         materialized_guard.register_staging_root(&config.data_dir.join("clipboard-downloads"));
+        let otp_config = load_otp_config_file(&config.data_dir);
 
         let engine = Arc::new(Self {
             boot_id: Uuid::new_v4(),
@@ -667,6 +682,8 @@ impl UniSyncEngine {
             clipboard_downloads: clipboard_download::ClipboardDownloads::default(),
             transfers,
             materialized_clipboard: Mutex::new(materialized_guard),
+            otp_config: RwLock::new(otp_config),
+            imap_watcher: Mutex::new(None),
             events,
             shutdown_tx,
         });
@@ -743,6 +760,25 @@ impl UniSyncEngine {
                         _ = stop.recv() => break,
                         _ = tick.tick() => eng.exchange_mailboxes().await,
                         _ = eng.mailbox_wake.notified() => eng.exchange_mailboxes().await,
+                    }
+                }
+            });
+        }
+
+        // Lightweight background ephemeral item & OTP expiry sweep (every 5 seconds)
+        {
+            let eng = engine.clone();
+            let mut stop = eng.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = stop.recv() => break,
+                        _ = tick.tick() => {
+                            let sweep_eng = eng.clone();
+                            let _ = tokio::task::spawn_blocking(move || sweep_eng.purge_expired_items()).await;
+                        }
                     }
                 }
             });
@@ -1098,6 +1134,7 @@ impl UniSyncEngine {
     }
 
     pub fn shutdown(&self) {
+        self.stop_imap_watcher();
         self.transfers.stop();
         self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
@@ -1578,6 +1615,40 @@ impl UniSyncEngine {
         }
 
         let (mut primary_type, is_code, code_lang, color_info) = classify_text(&plain_text);
+
+        // Automatic local OTP detection on plain-text clipboard captures
+        let (detected_otp_info, detected_expires_at_ms) = if html.is_none()
+            && rtf.is_none()
+            && primary_type == PasteType::Text
+            && !is_code
+        {
+            let otp_cfg = self.otp_config();
+            if otp_cfg.enabled {
+                let single_tok = is_clean_single_token_otp(&plain_text);
+                let probe_input = OtpCaptureInput {
+                    raw_text: plain_text.clone(),
+                    title: None,
+                    sender: None,
+                    app_id: probe.source_app_id.clone(),
+                    app_name: probe.source_app_name.clone(),
+                    channel: OtpChannel::Clipboard,
+                    received_at_ms: now_unix_ms(),
+                };
+                match extract_otp(&probe_input, &otp_cfg) {
+                    Some(extracted)
+                        if extracted.otp_info.confidence >= 80 || single_tok =>
+                    {
+                        (Some(extracted.otp_info), Some(extracted.expires_at_ms))
+                    }
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let text_bytes = plain_text.into_bytes();
         let html_bytes = html.map(String::into_bytes);
         let rtf_bytes = rtf;
@@ -1771,8 +1842,9 @@ impl UniSyncEngine {
             ocr_text: None,
             url_title: None,
             total_size_bytes: total_size,
-            expires_at_ms: None,
+            expires_at_ms: detected_expires_at_ms,
             relay_seen: vec![self.device_id()],
+            otp_info: detected_otp_info,
         };
 
         let saved_opt = self.commit_and_broadcast_local(rec, &[], decision).await?;
@@ -1921,6 +1993,7 @@ impl UniSyncEngine {
             total_size_bytes: size,
             expires_at_ms: None,
             relay_seen: vec![self.device_id()],
+            otp_info: None,
         };
 
         self.commit_and_broadcast_local(rec, &[], decision).await
@@ -2216,6 +2289,7 @@ impl UniSyncEngine {
             total_size_bytes: bundle.total_size,
             expires_at_ms: None,
             relay_seen: vec![self.device_id()],
+            otp_info: None,
         };
 
         unisync_protocol::encode_frame(&WireMessage::PushPaste(rec.clone()))
@@ -2275,7 +2349,8 @@ impl UniSyncEngine {
         };
         let peers = self.live_replica_recipients(scope).await;
         let browser_relay_key = self.browser_relay_key(scope, &rec);
-        let outcome = self.storage.insert_paste_with_offers_and_index(
+        let dedup_window_secs = self.otp_config().dedup_window_secs;
+        let outcome = self.storage.insert_paste_with_offers_and_otp_window(
             &rec,
             local_refs,
             extra,
@@ -2283,6 +2358,7 @@ impl UniSyncEngine {
             scope,
             &peers,
             browser_relay_key.as_deref(),
+            dedup_window_secs,
         )?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
@@ -2506,6 +2582,227 @@ impl UniSyncEngine {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    // -------------------------------------------------------------------------
+    // Ephemeral Cross-Device OTP Bridge, Smart Views & Local IMAP Watcher
+    // -------------------------------------------------------------------------
+
+    /// Returns the active OTP engine configuration (loaded from `<data_dir>/otp_config.json`).
+    pub fn otp_config(&self) -> OtpConfig {
+        self.otp_config.read().expect("otp cfg lock").clone()
+    }
+
+    /// Sanitizes and atomically persists the OTP engine configuration to `<data_dir>/otp_config.json`.
+    pub fn set_otp_config(&self, config: OtpConfig) -> Result<OtpConfig, EngineError> {
+        let sanitized = config.sanitized();
+        let data_dir = self.config.read().expect("cfg lock").data_dir.clone();
+        save_otp_config_file(&data_dir, &sanitized)?;
+        *self.otp_config.write().expect("otp cfg lock") = sanitized.clone();
+        Ok(sanitized)
+    }
+
+    /// Runs local context-aware OTP extraction, persists a minimal privacy-preserving `PasteRecord`
+    /// (Text representation contains ONLY the verification code — never the raw message body),
+    /// performs cross-source deduplication within `dedup_window_secs`, and broadcasts across the Circle.
+    pub async fn capture_otp(
+        self: &Arc<Self>,
+        input: OtpCaptureInput,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let cfg = self.otp_config();
+        let Some(extracted) = extract_otp(&input, &cfg) else {
+            return Ok(None);
+        };
+
+        let code_bytes = extracted.code.as_bytes().to_vec();
+        let size = code_bytes.len() as u64;
+        let content_hash = *blake3::hash(extracted.normalized_code.as_bytes()).as_bytes();
+        let hlc = self.clock.tick();
+        let source_app_name = input
+            .app_name
+            .clone()
+            .or_else(|| extracted.otp_info.service_name.clone());
+
+        let rec = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: self.device_id(),
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash,
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(code_bytes),
+                blob_ref: None,
+                size_bytes: size,
+            }],
+            source_app_id: input.app_id,
+            source_app_name,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: size,
+            expires_at_ms: Some(extracted.expires_at_ms),
+            relay_seen: vec![self.device_id()],
+            otp_info: Some(extracted.otp_info),
+        };
+
+        let scope = SharingScope::Circle;
+        let peers = self.live_replica_recipients(scope).await;
+        let browser_relay_key = self.browser_relay_key(scope, &rec);
+        let outcome = self.storage.insert_paste_with_offers_and_otp_window(
+            &rec,
+            &[],
+            &crate::storage::PasteSideIndex::default(),
+            true,
+            scope,
+            &peers,
+            browser_relay_key.as_deref(),
+            cfg.dedup_window_secs,
+        )?;
+        let saved = match outcome {
+            InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
+            _ => return Ok(None),
+        };
+
+        let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
+        self.publish_live_replica(saved.id, &peers).await;
+        Ok(Some(saved))
+    }
+
+    /// Marks an OTP item as consumed across the Circle via CRDT `ConsumeOtp`.
+    /// When `burn` or `otp_config.burn_after_paste` is enabled, also tombstones/deletes it across the Circle.
+    pub async fn consume_otp(
+        self: &Arc<Self>,
+        item_id: Uuid,
+        burn: bool,
+    ) -> Result<bool, EngineError> {
+        let mutation = PasteMutation::ConsumeOtp {
+            item_id,
+            consumed_at_ms: now_unix_ms(),
+            hlc: self.clock.tick(),
+        };
+        let mut changed = self.storage.apply_mutation(&mutation, false)?;
+        if changed {
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
+        }
+        if (burn || self.otp_config().burn_after_paste) && self.delete_item(item_id, false).await? {
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Dismisses a false-positive or unwanted OTP classification across the Circle via CRDT `DismissOtp`.
+    /// When `suppress_sender` is `true`, persists its sender/app into local `OtpConfig` suppressions.
+    pub async fn dismiss_otp(
+        self: &Arc<Self>,
+        item_id: Uuid,
+        suppress_sender: bool,
+    ) -> Result<bool, EngineError> {
+        if suppress_sender {
+            if let Some(existing) = self.storage.get_item(item_id)? {
+                let mut cfg = self.otp_config();
+                if let Some(ref otp) = existing.otp_info {
+                    if let Some(ref sender) = otp.sender_label {
+                        cfg.add_suppressed_sender(sender);
+                    } else if let Some(ref svc) = otp.service_name {
+                        cfg.add_suppressed_sender(svc);
+                    }
+                }
+                if let Some(ref app_id) = existing.source_app_id {
+                    cfg.add_suppressed_app(app_id);
+                }
+                let _ = self.set_otp_config(cfg);
+            }
+        }
+        let mutation = PasteMutation::DismissOtp {
+            item_id,
+            hlc: self.clock.tick(),
+        };
+        let changed = self.storage.apply_mutation(&mutation, false)?;
+        if changed {
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
+        }
+        Ok(changed)
+    }
+
+    /// Lists all active, non-deleted, unexpired OTP items ordered by recency.
+    pub fn list_active_otps(&self) -> Result<Vec<PasteRecord>, EngineError> {
+        Ok(self.storage.list_active_otps()?)
+    }
+
+    /// Computes active (non-deleted, non-expired) item counts per [`SmartLens`].
+    pub fn smart_lens_counts(&self) -> Result<HashMap<SmartLens, usize>, EngineError> {
+        Ok(self.storage.count_summary()?.by_smart_lens)
+    }
+
+    /// Purges all items whose `expires_at_ms <= now` and emits `EngineEvent::ItemExpired` for each.
+    pub fn purge_expired_items(&self) -> Result<Vec<(Uuid, bool)>, EngineError> {
+        let purged = self.storage.purge_expired_items(now_unix_ms())?;
+        for &(item_id, is_otp) in &purged {
+            let _ = self.events.send(EngineEvent::ItemExpired { item_id, is_otp });
+        }
+        Ok(purged)
+    }
+
+    /// Starts (or restarts) the opt-in local-only IMAP email OTP watcher.
+    pub fn start_imap_watcher(
+        self: &Arc<Self>,
+        config: ImapOtpConfig,
+    ) -> Result<(), EngineError> {
+        self.stop_imap_watcher();
+        let eng = Arc::clone(self);
+        let handle = spawn_imap_watcher(config, move |input| {
+            let eng = Arc::clone(&eng);
+            async move {
+                if let Err(err) = eng.capture_otp(input).await {
+                    warn!("failed capturing IMAP OTP: {err}");
+                }
+            }
+        })?;
+        *self.imap_watcher.lock().expect("imap watcher lock") = Some(handle);
+        Ok(())
+    }
+
+    /// Stops the local IMAP OTP watcher if running.
+    pub fn stop_imap_watcher(&self) {
+        if let Some(mut handle) = self.imap_watcher.lock().expect("imap watcher lock").take() {
+            handle.stop();
+        }
+    }
+
+    pub(super) fn resolve_origin_device_name(&self, origin: DeviceId) -> String {
+        self.active_members()
+            .into_iter()
+            .find(|m| m.device_id == origin)
+            .map(|m| m.device_name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| origin.to_hex().chars().take(8).collect())
+    }
+
+    pub(super) fn maybe_emit_remote_otp_event(&self, record: &PasteRecord) {
+        if record.otp_info.is_none() || record.is_deleted {
+            return;
+        }
+        if record
+            .expires_at_ms
+            .is_some_and(|exp| exp <= now_unix_ms())
+        {
+            return;
+        }
+        let origin_device_name = self.resolve_origin_device_name(record.origin_device_id);
+        let _ = self.events.send(EngineEvent::OtpReceived {
+            record: record.clone(),
+            origin_device_name,
+        });
     }
 
     /// Revokes a device from the Signed Device Circle, rotates the epoch secret key,
@@ -4321,6 +4618,7 @@ impl UniSyncEngine {
                                 warn!("could not queue clipboard download: {error}");
                             }
                         }
+                        self.maybe_emit_remote_otp_event(&saved);
                         let _ = self.events.send(EngineEvent::RemoteHistoryUpdated(saved));
                     }
                     Ok(_) => {}
@@ -5261,6 +5559,51 @@ async fn send_pairing_cancel(send: &mut PeerSendStream, session_id: [u8; 16], re
         })))
         .await;
     finish_and_drain(send, std::time::Duration::from_secs(2)).await;
+}
+
+const OTP_CONFIG_FILENAME: &str = "otp_config.json";
+
+fn load_otp_config_file(data_dir: &Path) -> OtpConfig {
+    let path = data_dir.join(OTP_CONFIG_FILENAME);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return OtpConfig::default();
+    };
+    serde_json::from_str::<OtpConfig>(&raw)
+        .map(OtpConfig::sanitized)
+        .unwrap_or_default()
+}
+
+fn save_otp_config_file(data_dir: &Path, cfg: &OtpConfig) -> Result<(), EngineError> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(OTP_CONFIG_FILENAME);
+    let json = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| EngineError::State(format!("failed serializing otp_config.json: {e}")))?;
+    let tmp = data_dir.join(format!(".{OTP_CONFIG_FILENAME}.{}.tmp", Uuid::new_v4()));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(&tmp, &path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(EngineError::Io(err));
+    }
+    Ok(())
 }
 
 fn build_local_profile(

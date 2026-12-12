@@ -77,6 +77,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var deviceName: String
     @Published private(set) var relayURL: String
     @Published private(set) var hasRelayToken: Bool
+    @Published var otpConfig: OtpConfig = .default
+    @Published private(set) var smartLensCounts: SmartLensCounts = .empty
+    @Published private(set) var activeOtps: [PasteItem] = []
+    @Published private(set) var revealedOtpIDs: Set<UUID> = []
+    @Published var otpStatusMessage: String?
 
     private nonisolated static let deviceNameKey = "unisync.deviceName"
     private nonisolated static let relayURLKey = "unisync.relayURL"
@@ -187,14 +192,53 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     var filtered: [PasteItem] {
-        items.filter {
-            filter.matches($0)
+        let now = Date()
+        return items.filter { item in
+            if item.isOtp && item.isOtpExpired(at: now) {
+                return false
+            }
+            return filter.matches(item)
                 && (query.isEmpty
-                    || $0.text.localizedCaseInsensitiveContains(query)
-                    || ($0.ocrText?.localizedCaseInsensitiveContains(query) ?? false)
-                    || ($0.codeLanguage?.localizedCaseInsensitiveContains(query) ?? false)
-                    || $0.tags.contains { $0.localizedCaseInsensitiveContains(query) })
+                    || item.text.localizedCaseInsensitiveContains(query)
+                    || (item.otpInfo?.displayServiceName.localizedCaseInsensitiveContains(query) ?? false)
+                    || (item.ocrText?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (item.codeLanguage?.localizedCaseInsensitiveContains(query) ?? false)
+                    || item.tags.contains { $0.localizedCaseInsensitiveContains(query) })
         }
+    }
+
+    func smartLensCount(for filter: FeedFilter) -> Int {
+        let now = Date()
+        switch filter {
+        case .all:
+            return items.filter { !($0.isOtp && $0.isOtpExpired(at: now)) }.count
+        case .pinned:
+            return items.filter { $0.pinned && !($0.isOtp && $0.isOtpExpired(at: now)) }.count
+        case .codes:
+            let localCount = items.filter { $0.resolvedSmartLens == .codes && !$0.isOtpExpired(at: now) }.count
+            return max(localCount, smartLensCounts.codes)
+        default:
+            if let lens = filter.smartLens {
+                let localCount = items.filter { $0.resolvedSmartLens == lens && !($0.isOtp && $0.isOtpExpired(at: now)) }.count
+                return max(localCount, smartLensCounts.count(for: lens))
+            }
+            return 0
+        }
+    }
+
+    func isOtpMasked(_ item: PasteItem) -> Bool {
+        guard item.isOtp else { return false }
+        if revealedOtpIDs.contains(item.id) { return false }
+        return otpConfig.maskByDefault
+    }
+
+    func toggleRevealOtp(_ item: PasteItem) {
+        if revealedOtpIDs.contains(item.id) {
+            revealedOtpIDs.remove(item.id)
+        } else {
+            revealedOtpIDs.insert(item.id)
+        }
+        hapticSelectionCount += 1
     }
 
     private nonisolated static func decode<T: Decodable & Sendable>(_ json: String) throws -> T {
@@ -636,7 +680,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         bridge.search(limit: 200),
                         bridge.status(),
                         bridge.listTransfers(),
-                        bridge.clipboardDownloadPolicy()
+                        bridge.clipboardDownloadPolicy(),
+                        bridge.listActiveOtps(),
+                        bridge.getOtpConfig(),
+                        bridge.smartLensCounts()
                     )
                 }.value
 
@@ -645,6 +692,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         self.clipboardPolicyState = policyState
                     }
                     self.policyLoaded = true
+                }
+
+                if let otps: [NativeRecord] = try? Self.decode(responses.4) {
+                    let mapped = otps.map(\.item)
+                    if mapped != self.activeOtps { self.activeOtps = mapped }
+                }
+
+                if let cfg: OtpConfig = try? Self.decode(responses.5), cfg != self.otpConfig {
+                    self.otpConfig = cfg
+                }
+
+                if let counts: SmartLensCounts = try? Self.decode(responses.6), counts != self.smartLensCounts {
+                    self.smartLensCounts = counts
                 }
 
                 if statusGen == self.statusGeneration, let status: NativeStatus = try? Self.decode(responses.1) {
@@ -989,6 +1049,18 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }.value
             self.sharedQueueEntries = initialEntries
 
+            let pendingOtpRequests = await Task.detached(priority: .userInitiated) {
+                SharedOtpQueue.drainAll()
+            }.value
+            if !pendingOtpRequests.isEmpty {
+                await Task.detached(priority: .userInitiated) {
+                    for req in pendingOtpRequests {
+                        _ = UniSyncIOSBridge.shared.captureOtp(req.input)
+                    }
+                }.value
+                self.refresh()
+            }
+
             while self.nativeReady && self.appActive && !Task.isCancelled {
                 let claimed = await Task.detached(priority: .userInitiated) {
                     SharedImportQueue.claimNextQueuedEntry()
@@ -1057,6 +1129,179 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }.value
             self?.refreshSharedQueueSnapshot()
         }
+    }
+
+    // MARK: - Ephemeral Cross-Device OTP Bridge & Smart Lenses
+
+    func refreshOtpConfig() {
+        guard nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached { UniSyncIOSBridge.shared.getOtpConfig() }.value
+            guard let self else { return }
+            if let cfg: OtpConfig = try? Self.decode(response) {
+                self.otpConfig = cfg
+            }
+        }
+    }
+
+    func updateOtpConfig(_ updated: OtpConfig) {
+        otpConfig = updated
+        guard nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached { UniSyncIOSBridge.shared.setOtpConfig(updated) }.value
+            guard let self else { return }
+            do {
+                let saved: OtpConfig = try Self.decode(response)
+                self.otpConfig = saved
+            } catch {
+                self.message = "Could not save OTP settings: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func captureOtp(
+        messageText: String,
+        sender: String? = nil,
+        channel: OtpChannel = .shortcut,
+        switchToCodes: Bool = false
+    ) {
+        let input = OtpCaptureInput(rawText: messageText, sender: sender, channel: channel)
+        guard nativeReady else {
+            if let info = OtpCapturePipeline.extractFallbackOtp(from: messageText, sender: sender, channel: channel) {
+                let expiresAtMs = UInt64((Date().timeIntervalSince1970 + Double(otpConfig.defaultTtlSecs)) * 1000.0)
+                let item = PasteItem(
+                    type: .plainText,
+                    text: info.code,
+                    sourceApp: channel.title,
+                    otpInfo: info,
+                    expiresAtMs: expiresAtMs,
+                    smartLens: .codes
+                )
+                items.insert(item, at: 0)
+                activeOtps.insert(item, at: 0)
+                if switchToCodes { filter = .codes }
+                hapticSuccessCount += 1
+                let msg = OtpCaptureOutcome.synced(item: item).dialogMessage
+                otpStatusMessage = msg
+                showToast(msg, symbol: "key.fill", kind: .success)
+            } else {
+                otpStatusMessage = "No verification code found"
+                showToast("No verification code found", symbol: "exclamationmark.circle", kind: .warning)
+            }
+            return
+        }
+
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.captureOtp(input)
+            }.value
+            guard let self else { return }
+            do {
+                let record: NativeRecord? = try Self.decodeOptional(response)
+                if let item = record?.item {
+                    self.items = PasteItem.promoteInList(self.items, promoted: item)
+                    if switchToCodes { self.filter = .codes }
+                    self.hapticSuccessCount += 1
+                    let msg = OtpCaptureOutcome.synced(item: item).dialogMessage
+                    self.otpStatusMessage = msg
+                    self.showToast(msg, symbol: "key.fill", kind: .success)
+                    self.refresh()
+                } else {
+                    self.otpStatusMessage = "No verification code found"
+                    self.showToast("No verification code found", symbol: "exclamationmark.circle", kind: .warning)
+                }
+            } catch {
+                self.message = "OTP capture failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func runTestOtpCapture() {
+        let code = String(format: "%06d", Int.random(in: 100_000...999_999))
+        captureOtp(
+            messageText: "Your GitHub verification code is \(code). It expires in 5 minutes.",
+            sender: "GitHub",
+            channel: .shortcut,
+            switchToCodes: true
+        )
+    }
+
+    func copyOtp(_ item: PasteItem) {
+        let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        #if canImport(UIKit)
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        if let exp = item.expiresAt, exp > Date() {
+            options[.expirationDate] = exp
+        }
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: code]], options: options)
+        ownPasteboardChange = UIPasteboard.general.changeCount
+        lastObservedPasteboardChangeCount = ownPasteboardChange
+        #endif
+        hapticSuccessCount += 1
+        let burn = otpConfig.burnAfterPaste
+        if burn {
+            items.removeAll { $0.id == item.id }
+            activeOtps.removeAll { $0.id == item.id }
+            showToast("Copied & burned code", symbol: "flame.fill", kind: .success)
+        } else {
+            showToast("Copied verification code", symbol: "key.fill", kind: .success)
+        }
+        guard nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
+            }.value
+            guard let self else { return }
+            _ = try? Self.decode(response) as NativeOtpConsumeResult
+            self.refresh()
+        }
+    }
+
+    func burnOtp(_ item: PasteItem) {
+        items.removeAll { $0.id == item.id }
+        activeOtps.removeAll { $0.id == item.id }
+        revealedOtpIDs.remove(item.id)
+        hapticWarningCount += 1
+        showToast("Verification code burned", symbol: "flame.fill", kind: .info)
+        guard nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true)
+            }.value
+            guard let self else { return }
+            _ = try? Self.decode(response) as NativeOtpConsumeResult
+            self.refresh()
+        }
+    }
+
+    func dismissOtp(_ item: PasteItem, suppressSender: Bool = true) {
+        items.removeAll { $0.id == item.id }
+        activeOtps.removeAll { $0.id == item.id }
+        revealedOtpIDs.remove(item.id)
+        hapticSelectionCount += 1
+        showToast(
+            suppressSender ? "Dismissed & suppressed sender" : "Marked as not an OTP",
+            symbol: "hand.raised.slash",
+            kind: .info
+        )
+        guard nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.dismissOtp(item.id, suppressSender: suppressSender)
+            }.value
+            guard let self else { return }
+            _ = try? Self.decode(response) as NativeOtpDismissResult
+            self.refresh()
+        }
+    }
+
+    private nonisolated static func decodeOptional<T: Decodable & Sendable>(_ json: String) throws -> T? {
+        let result = try JSONDecoder().decode(NativeResult<T?>.self, from: Data(json.utf8))
+        guard result.ok else {
+            throw NativeError(message: result.error ?? "Unexpected native response")
+        }
+        return result.data ?? nil
     }
 
     // MARK: - Pairing

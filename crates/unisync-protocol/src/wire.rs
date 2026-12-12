@@ -424,6 +424,7 @@ mod tests {
             total_size_bytes: 17,
             expires_at_ms: None,
             relay_seen: vec![dev],
+            otp_info: None,
         };
 
         let msg = WireMessage::PushPaste(rec.clone());

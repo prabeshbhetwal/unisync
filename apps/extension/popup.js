@@ -2,53 +2,82 @@ const extension = globalThis.browser ?? globalThis.chrome;
 import {
   bytes,
   classify,
+  classifySmartLens,
+  colorContrast,
   copyClip,
+  detectEntities,
+  detectLocalOtp,
   download,
   fileClip,
+  formatOtpCode,
+  formatOtpCountdown,
   formats,
   httpUrl,
+  isOtpExpired,
   language,
+  maskOtpCode,
   middleTruncate,
+  normalizeOtpInfo,
   plain,
   readClipboard,
   transferred,
 } from "./clipboard.js";
 
 import { initAppearance } from "./appearance.js";
+
 const $ = (id) => document.getElementById(id);
+
 const filters = {
   all: "All",
   pinned: "Pinned",
-  text: "Text",
-  url: "Links",
-  code: "Code",
-  color: "Colors",
-  image: "Images",
-  file: "Files",
-  html: "Rich",
+  codes: "Codes",
+  notes: "Notes",
+  web_contacts: "Web",
+  dev_design: "Dev",
+  media: "Media",
+  files: "Files",
 };
-const symbols = {
-  text: "T",
-  url: "↗",
-  code: "〈〉",
-  color: "◧",
-  image: "▧",
-  file: "▤",
-  html: "✧",
+
+const lensSymbols = {
+  codes: "◈",
+  notes: "T",
+  web_contacts: "↗",
+  dev_design: "〈〉",
+  media: "▧",
+  files: "▤",
+};
+
+const lensColors = {
+  codes: "var(--accent-fg)",
+  notes: "var(--contentType-text)",
+  web_contacts: "var(--contentType-url)",
+  dev_design: "var(--contentType-code)",
+  media: "var(--contentType-image)",
+  files: "var(--contentType-file)",
 };
 
 let filter = "all",
+  localItems = [],
+  desktopOtps = [],
   all = [],
   visible = [],
   cursor = "",
   linked = false,
-  hadActiveUndo = false;
+  hadActiveUndo = false,
+  otpSettings = {
+    enabled: true,
+    burnAfterPaste: false,
+    maskByDefault: false,
+    mutedDomains: [],
+  };
+
+const revealedOtpIds = new Set();
 let toastTimer, searchTimer;
 
 const el = (tag, css, text) => {
   const n = document.createElement(tag);
   if (css) n.className = css;
-  if (text) n.textContent = text;
+  if (text !== undefined && text !== null && text !== "") n.textContent = text;
   return n;
 };
 
@@ -105,6 +134,82 @@ function dataUrlToBlob(dataUrl) {
   return new Blob([decodeURIComponent(body)], { type: mime });
 }
 
+function enrichItem(raw, fromDesktop = false) {
+  const kind = raw.kind || classify(raw.text || raw.preview_text || "");
+  const existingOtp = normalizeOtpInfo(raw.otpInfo || raw.otp_info);
+  let otpInfo = existingOtp;
+  let expiresAtMs = raw.expiresAtMs ?? raw.expires_at_ms;
+  if (!otpInfo && !raw.otpDismissed && !fromDesktop && (kind === "text" || kind === "code")) {
+    const detected = detectLocalOtp(raw.text || "", {
+      channel: "clipboard",
+      now: raw.createdAt ?? raw.created ?? Date.now(),
+    });
+    if (detected) {
+      otpInfo = detected.otpInfo;
+      expiresAtMs = expiresAtMs || detected.expiresAtMs;
+    }
+  }
+  const normalized = {
+    ...raw,
+    kind: otpInfo ? "text" : kind,
+    text: raw.text ?? raw.preview_text ?? otpInfo?.code ?? "",
+    source: raw.source ?? raw.origin_device_name ?? (fromDesktop ? "UniSync Desktop" : "Browser"),
+    createdAt: raw.createdAt ?? raw.created ?? raw.created_ms ?? Date.now(),
+    updatedAt: raw.updatedAt ?? raw.updated ?? raw.updated_ms ?? raw.createdAt ?? Date.now(),
+    otpInfo: raw.otpDismissed ? undefined : otpInfo,
+    expiresAtMs: raw.otpDismissed ? undefined : expiresAtMs,
+    fromDesktop: Boolean(fromDesktop || raw.fromDesktop),
+  };
+  normalized.smartLens = classifySmartLens(normalized);
+  return normalized;
+}
+
+function rebuildAllItems() {
+  const now = Date.now();
+  const merged = [];
+  const seenIds = new Set();
+  const seenOtpCodes = new Set();
+
+  for (const desk of desktopOtps) {
+    const item = enrichItem(desk, true);
+    if (!item.otpInfo || isOtpExpired(item, now)) continue;
+    if (seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    if (item.otpInfo.normalizedCode) seenOtpCodes.add(item.otpInfo.normalizedCode);
+    merged.push(item);
+  }
+
+  for (const loc of localItems) {
+    const item = enrichItem(loc, false);
+    if (seenIds.has(item.id)) continue;
+    if (item.otpInfo) {
+      if (isOtpExpired(item, now)) continue;
+      if (item.otpInfo.normalizedCode && seenOtpCodes.has(item.otpInfo.normalizedCode)) continue;
+    }
+    seenIds.add(item.id);
+    merged.push(item);
+  }
+
+  merged.sort(
+    (a, b) =>
+      Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+      (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt),
+  );
+  all = merged;
+}
+
+async function refreshDesktopOtps(force = false) {
+  try {
+    const res = await sendRuntimeMessage({ type: "get_active_otps", force });
+    if (res?.settings) otpSettings = { ...otpSettings, ...res.settings };
+    desktopOtps = Array.isArray(res?.items) ? res.items.filter((i) => i.fromDesktop) : [];
+    rebuildAllItems();
+    render();
+  } catch {
+    /* keep existing local state */
+  }
+}
+
 async function message(type, extra = {}) {
   const r = await sendRuntimeMessage({ type, ...extra });
   if (r?.vaultCorrupted) {
@@ -116,7 +221,8 @@ async function message(type, extra = {}) {
   if (!r || r.error) throw Error(r?.error || "Browser storage unavailable.");
   $("vault-recovery").hidden = true;
   if (r.items) {
-    all = r.items.map((i) => ({ ...i, kind: i.kind || classify(i.text) }));
+    localItems = r.items;
+    rebuildAllItems();
     render();
   }
   return r;
@@ -152,8 +258,8 @@ function status() {
 window.addEventListener("offline", status);
 window.addEventListener("online", status);
 
-function action(label, fn) {
-  const b = el("button", "", label);
+function action(label, fn, extraClass = "") {
+  const b = el("button", extraClass, label);
   b.type = "button";
   b.onclick = (e) => {
     e.stopPropagation();
@@ -173,20 +279,78 @@ async function copy(item, plainOnly = false) {
     downloadItem(item);
     return;
   }
+  if (item.otpInfo && !item.otpDismissed) {
+    const code = item.otpInfo.normalizedCode || item.otpInfo.code;
+    await navigator.clipboard.writeText(code);
+    cursor = item.id;
+    try {
+      const res = await sendRuntimeMessage({
+        type: "consume_otp",
+        item_id: item.id,
+        burn: Boolean(otpSettings.burnAfterPaste),
+      });
+      if (res?.items) {
+        localItems = res.items;
+      }
+      if (otpSettings.burnAfterPaste) {
+        desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+      }
+      rebuildAllItems();
+      render();
+    } catch {
+      /* Clipboard write succeeded */
+    }
+    toast(otpSettings.burnAfterPaste ? "Code copied & burned" : "Verification code copied");
+    setTimeout(() => window.close(), 220);
+    return;
+  }
+
   const blob = dataUrlToBlob(item.data);
   await copyClip({ ...item, blob }, plainOnly);
   cursor = item.id;
-  try {
-    await message("PROMOTE_ITEM", { id: item.id });
-  } catch {
-    /* Clipboard write already succeeded. */
+  if (!item.fromDesktop) {
+    try {
+      await message("PROMOTE_ITEM", { id: item.id });
+    } catch {
+      /* Clipboard write already succeeded. */
+    }
   }
   toast(plainOnly ? "Copied plain text" : "Copied");
   setTimeout(() => window.close(), 180);
 }
 
+async function burnOtp(item) {
+  const res = await sendRuntimeMessage({
+    type: "consume_otp",
+    item_id: item.id,
+    burn: true,
+  });
+  if (res?.items) localItems = res.items;
+  desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+  revealedOtpIds.delete(item.id);
+  rebuildAllItems();
+  render();
+  announce("Verification code burned.");
+  toast("Code burned");
+}
+
+async function dismissOtp(item) {
+  const res = await sendRuntimeMessage({
+    type: "dismiss_otp",
+    item_id: item.id,
+    suppress_sender: false,
+  });
+  if (res?.items) localItems = res.items;
+  desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+  revealedOtpIds.delete(item.id);
+  rebuildAllItems();
+  render();
+  announce("Dismissed as not an OTP.");
+  toast("Marked as not an OTP");
+}
+
 function updateUndo() {
-  const item = all
+  const item = localItems
     .filter((i) => i.removedUntil > Date.now())
     .sort((a, b) => b.removedUntil - a.removedUntil)[0];
   $("undo-bar").hidden = !item;
@@ -209,6 +373,34 @@ function updateUndo() {
   }
 }
 
+function tickOtpCountdowns() {
+  const now = Date.now();
+  let expiredAny = false;
+  for (const item of all) {
+    if (item.otpInfo && isOtpExpired(item, now)) {
+      expiredAny = true;
+      break;
+    }
+  }
+  if (expiredAny) {
+    rebuildAllItems();
+    render();
+    return;
+  }
+  for (const badge of document.querySelectorAll("[data-otp-expires]")) {
+    const exp = Number(badge.dataset.otpExpires);
+    if (!exp) continue;
+    const remaining = exp - now;
+    if (remaining <= 0) {
+      rebuildAllItems();
+      render();
+      return;
+    }
+    badge.textContent = formatOtpCountdown(exp, now);
+    badge.classList.toggle("urgent", remaining < 60_000);
+  }
+}
+
 function updateSelectionInPlace(nextId) {
   cursor = nextId;
   const list = $("list");
@@ -223,21 +415,79 @@ function updateSelectionInPlace(nextId) {
   }
 }
 
+function isOtpMasked(itemId) {
+  const revealed = revealedOtpIds.has(itemId);
+  return otpSettings.maskByDefault ? !revealed : revealed;
+}
+
+function renderFilterCounts() {
+  const now = Date.now();
+  const activeItems = all.filter((i) => !i.removedUntil && !(i.otpInfo && isOtpExpired(i, now)));
+  const counts = {
+    all: activeItems.length,
+    pinned: 0,
+    codes: 0,
+    notes: 0,
+    web_contacts: 0,
+    dev_design: 0,
+    media: 0,
+    files: 0,
+  };
+  for (const item of activeItems) {
+    if (item.pinned) counts.pinned += 1;
+    const lens = item.smartLens || classifySmartLens(item);
+    if (lens in counts) counts[lens] += 1;
+  }
+  for (const btn of $("filters").children) {
+    const key = btn.dataset.filter;
+    btn.setAttribute("aria-pressed", String(key === filter));
+    const count = counts[key] || 0;
+    btn.textContent = "";
+    btn.append(filters[key]);
+    if (count > 0 && key !== "all") {
+      btn.append(el("span", "filter-count" + (key === "codes" ? " otp-dot" : ""), String(count)));
+    }
+  }
+}
+
 function render() {
+  const now = Date.now();
   const query = $("search").value.toLowerCase();
-  visible = all.filter(
-    (i) =>
-      !i.removedUntil &&
-      (filter === "all" ||
-        (filter === "pinned" ? i.pinned : i.kind === filter)) &&
-      (i.text + " " + (i.source || "Browser")).toLowerCase().includes(query),
-  );
+  visible = all.filter((i) => {
+    if (i.removedUntil) return false;
+    if (i.otpInfo && isOtpExpired(i, now)) return false;
+    const lens = i.smartLens || classifySmartLens(i);
+    const matchesFilter =
+      filter === "all" ||
+      (filter === "pinned" ? Boolean(i.pinned) : lens === filter);
+    if (!matchesFilter) return false;
+    if (!query) return true;
+    const searchable = [
+      i.text,
+      i.source || "Browser",
+      i.otpInfo?.serviceName,
+      i.otpInfo?.domainHint,
+      i.otpInfo?.code,
+      i.otpInfo?.channel,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return searchable.includes(query);
+  });
+
   if (!visible.some((i) => i.id === cursor)) cursor = visible[0]?.id || "";
   const fragment = document.createDocumentFragment();
+
   for (let index = 0; index < visible.length; index++) {
     const item = visible[index];
+    const lens = item.smartLens || classifySmartLens(item);
+    const isOtp = Boolean(item.otpInfo && !item.otpDismissed);
     const isSelected = item.id === cursor;
-    const li = el("li", "card" + (isSelected ? " selected" : ""));
+    const li = el(
+      "li",
+      "card" + (isSelected ? " selected" : "") + (isOtp ? " otp-card" : ""),
+    );
     li.dataset.id = item.id;
 
     // Dedicated overlay button prevents invalid nested <button> inside interactive <li>.
@@ -247,11 +497,9 @@ function render() {
     hit.setAttribute("aria-pressed", String(isSelected));
     hit.setAttribute(
       "aria-label",
-      item.kind +
-        " from " +
-        (item.source || "Browser") +
-        ". " +
-        item.text.slice(0, 80) +
+      (isOtp
+        ? "Verification code " + (item.otpInfo.serviceName || "")
+        : filters[lens] + " from " + (item.source || "Browser") + ". " + item.text.slice(0, 80)) +
         (item.pinned ? ". Pinned" : ""),
     );
     hit.onclick = guard(() => {
@@ -260,99 +508,193 @@ function render() {
     });
     li.append(hit);
 
-    const meta = el("div", "meta"),
-      icon = el("span", "", symbols[item.kind]);
-    icon.style.color = "var(--contentType-" + item.kind + ")";
+    const meta = el("div", "meta");
+    const icon = el("span", "", lensSymbols[lens] || "T");
+    icon.style.color = lensColors[lens] || "var(--text-secondary)";
     icon.setAttribute("aria-hidden", "true");
-    const title =
-      item.kind === "url"
-        ? "Link"
-        : item.kind === "html"
-          ? "Rich HTML"
-          : item.kind;
-    meta.append(
-      icon,
-      el("b", "", title),
-      el(
-        "time",
-        "",
-        new Date(item.updatedAt ?? item.createdAt).toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-      ),
-    );
-    if (item.pinned) meta.append(el("span", "", "Pinned"));
 
-    const body = el("div", "preview " + item.kind);
-    switch (item.kind) {
-      case "color": {
-        const c = formats(item.text);
-        const wrap = el("span", "swatch-wrap checker");
-        const swatch = el("i");
-        swatch.style.backgroundColor = c.RGB;
-        wrap.append(swatch);
-        body.append(wrap, c.HEX);
-        break;
-      }
-      case "url":
-        body.append(
-          el("span", "domain", httpUrl(item.text)?.hostname || "Link"),
-          el("div", "", middleTruncate(item.text, 54)),
+    if (isOtp) {
+      const svc = item.otpInfo.serviceName || "Verification code";
+      const ch = (item.otpInfo.channel || "clipboard").toUpperCase();
+      meta.append(
+        icon,
+        el("b", "", svc),
+        el("span", "pill otp-channel", ch),
+      );
+      if (item.expiresAtMs) {
+        const remaining = item.expiresAtMs - now;
+        const badge = el(
+          "span",
+          "pill otp-countdown" + (remaining < 60_000 ? " urgent" : ""),
+          formatOtpCountdown(item.expiresAtMs, now),
         );
-        break;
-      case "image": {
-        if (item.data) {
-          const img = el("img");
-          img.src = item.data;
-          img.alt = item.name || "Clipboard image";
-          body.append(img);
-        } else {
-          body.append(el("span", "img-fallback", "▧"));
-        }
-        body.append(middleTruncate(item.text, 34));
-        break;
+        badge.dataset.otpExpires = String(item.expiresAtMs);
+        meta.append(badge);
       }
-      case "file":
-        body.textContent =
-          middleTruncate(item.text, 34) + " · " + bytes(item.size || 0) + " · Cached";
-        break;
-      case "html":
-        body.textContent = plain(item);
-        break;
-      default:
-        body.textContent = item.text.slice(0, 1200);
+    } else {
+      const title =
+        item.kind === "html"
+          ? "Note"
+          : item.kind === "url"
+            ? "Web"
+            : item.kind === "color"
+              ? "Color"
+              : filters[lens];
+      meta.append(icon, el("b", "", title));
+      if (item.kind === "html") {
+        meta.append(el("span", "pill fidelity", "Rich + Plain"));
+      }
+      meta.append(
+        el(
+          "time",
+          "",
+          new Date(item.updatedAt ?? item.createdAt).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+        ),
+      );
+      if (item.pinned) meta.append(el("span", "pill", "Pinned"));
+    }
+
+    const body = el("div", "preview " + (isOtp ? "otp" : item.kind));
+    if (isOtp) {
+      const masked = isOtpMasked(item.id);
+      const rawCode = item.otpInfo.normalizedCode || item.otpInfo.code;
+      const codeEl = el(
+        "span",
+        "otp-code" + (masked ? " masked" : ""),
+        masked ? maskOtpCode(rawCode) : formatOtpCode(rawCode),
+      );
+      body.append(codeEl);
+      if (item.otpInfo.domainHint) {
+        body.append(el("span", "domain", item.otpInfo.domainHint));
+      }
+    } else {
+      const entities = detectEntities(item, now);
+      switch (item.kind) {
+        case "color": {
+          const c = formats(item.text);
+          const contrast = colorContrast(item.text);
+          const wrap = el("span", "swatch-wrap checker");
+          const swatch = el("i");
+          swatch.style.backgroundColor = c.RGB;
+          wrap.append(swatch);
+          const colorInfo = el("div", "color-meta");
+          colorInfo.append(
+            el("strong", "", c.HEX),
+            el("small", "", `${c.OKLCH} · ${contrast.vsWhite}:1`),
+          );
+          body.append(wrap, colorInfo);
+          break;
+        }
+        case "url":
+          body.append(
+            el("span", "domain", httpUrl(item.text)?.hostname || "Link"),
+            el("div", "", middleTruncate(item.text, 54)),
+          );
+          break;
+        case "image": {
+          if (item.data) {
+            const img = el("img");
+            img.src = item.data;
+            img.alt = item.name || "Clipboard image";
+            body.append(img);
+          } else {
+            body.append(el("span", "img-fallback", "▧"));
+          }
+          body.append(middleTruncate(item.text, 34));
+          break;
+        }
+        case "file":
+          body.textContent =
+            middleTruncate(item.text, 34) + " · " + bytes(item.size || 0) + " · Cached";
+          break;
+        case "html":
+          body.textContent = plain(item);
+          break;
+        default: {
+          body.textContent = item.text.slice(0, 1200);
+          const chipEntities = entities
+            .filter((e) =>
+              ["jwt", "json", "uuid", "email", "phone", "tracking_number"].includes(e.kind),
+            )
+            .slice(0, 2);
+          if (chipEntities.length) {
+            const chips = el("div", "entity-chips");
+            for (const ent of chipEntities) {
+              if (ent.actionUrl) {
+                const a = el("a", "entity-chip", ent.label);
+                a.href = ent.actionUrl;
+                a.target = "_blank";
+                a.rel = "noreferrer";
+                a.onclick = (e) => e.stopPropagation();
+                chips.append(a);
+              } else {
+                chips.append(el("span", "entity-chip", ent.label));
+              }
+            }
+            body.append(chips);
+          }
+        }
+      }
     }
 
     const foot = el("div", "card-foot"),
-      actions = el("div", "actions");
+      actions = el("div", "actions" + (isOtp ? " always-visible" : ""));
     foot.append(el("span", "source", item.source || "Browser"));
-    if (item.kind === "code") foot.append(language(item.text));
-    if (index < 9) {
-      const slot = el("kbd", "slot-hint", (navigator.platform.includes("Mac") ? "⌘" : "Ctrl+") + (index + 1));
+    if (!isOtp && item.kind === "code") foot.append(el("span", "pill", language(item.text)));
+    if (index < 9 && !isOtp) {
+      const slot = el(
+        "kbd",
+        "slot-hint",
+        (navigator.platform.includes("Mac") ? "⌘" : "Ctrl+") + (index + 1),
+      );
       foot.append(slot);
     }
-    if (item.kind === "file" || (item.kind === "image" && item.data)) {
-      actions.append(action("Download", () => downloadItem(item)));
-    }
-    if (item.kind !== "file") {
-      actions.append(action("Copy", () => copy(item)));
+
+    if (isOtp) {
+      const masked = isOtpMasked(item.id);
+      actions.append(
+        action("Copy", () => copy(item), "primary-chip"),
+        action(masked ? "Reveal" : "Mask", () => {
+          if (revealedOtpIds.has(item.id)) revealedOtpIds.delete(item.id);
+          else revealedOtpIds.add(item.id);
+          render();
+        }),
+        action("Burn", () => burnOtp(item)),
+        action("Not an OTP", () => dismissOtp(item)),
+      );
     } else {
-      actions.append(action("Copy name", () => copy(item, true)));
+      if (item.kind === "file" || (item.kind === "image" && item.data)) {
+        actions.append(action("Download", () => downloadItem(item)));
+      }
+      if (item.kind === "html") {
+        actions.append(action("Plain", () => copy(item, true)));
+      }
+      if (item.kind !== "file") {
+        actions.append(action("Copy", () => copy(item)));
+      } else {
+        actions.append(action("Copy name", () => copy(item, true)));
+      }
+      if (!item.fromDesktop) {
+        actions.append(
+          action(item.pinned ? "Unpin" : "Pin", () =>
+            message("TOGGLE_PIN", { id: item.id }),
+          ),
+          action("Remove", async () => {
+            await message("DELETE_ITEM", { id: item.id });
+            announce("Clip removed. Undo available for 60 seconds.");
+          }),
+        );
+      }
     }
-    actions.append(
-      action(item.pinned ? "Unpin" : "Pin", () =>
-        message("TOGGLE_PIN", { id: item.id }),
-      ),
-      action("Remove", async () => {
-        await message("DELETE_ITEM", { id: item.id });
-        announce("Clip removed. Undo available for 60 seconds.");
-      }),
-    );
+
     foot.append(actions);
     li.append(meta, body, foot);
     fragment.append(li);
   }
+
   if (!visible.length) {
     fragment.append(
       el(
@@ -362,13 +704,14 @@ function render() {
           ? "No matching clips."
           : filter === "all"
             ? "Capture your clipboard, paste here, or add a file."
-            : "No " + filters[filter].toLowerCase() + " clips.",
+            : filter === "codes"
+              ? "No active verification codes."
+              : "No " + filters[filter].toLowerCase() + " clips.",
       ),
     );
   }
   $("list").replaceChildren(fragment);
-  for (const btn of $("filters").children)
-    btn.setAttribute("aria-pressed", String(btn.dataset.filter === filter));
+  renderFilterCounts();
   updateUndo();
 }
 
@@ -410,6 +753,7 @@ $("capture").onclick = guard(async () => {
     linked = Boolean(r?.desktopActive);
     status();
     if (r?.handled) {
+      await refreshDesktopOtps(true);
       toast("Captured by desktop");
       return;
     }
@@ -513,15 +857,19 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (input || e.altKey || interactive) return;
-  if (e.key.toLowerCase() === "p") {
+  if (e.key.toLowerCase() === "p" && !item.fromDesktop) {
     e.preventDefault();
     void guard(message)("TOGGLE_PIN", { id: item.id });
   }
-  if (e.key === "Delete" || e.key === "Backspace") {
+  if ((e.key === "Delete" || e.key === "Backspace") && !item.fromDesktop) {
     e.preventDefault();
     void guard(async () => {
-      await message("DELETE_ITEM", { id: item.id });
-      announce("Clip removed. Undo available for 60 seconds.");
+      if (item.otpInfo && !item.otpDismissed) {
+        await burnOtp(item);
+      } else {
+        await message("DELETE_ITEM", { id: item.id });
+        announce("Clip removed. Undo available for 60 seconds.");
+      }
     })();
   }
 });
@@ -570,13 +918,20 @@ if ($("check-updates")) {
 }
 
 extension.storage?.onChanged?.addListener((changes, area) => {
-  if (area === "local" && changes.unisync_vault_updated_at) {
+  if (area !== "local") return;
+  if (changes.unisync_vault_updated_at) {
     void message("GET_STATE").catch(() => {});
+  }
+  if (changes.unisync_otp_settings?.newValue) {
+    otpSettings = { ...otpSettings, ...changes.unisync_otp_settings.newValue };
+    render();
   }
 });
 
 void guard(async () => {
   await initAppearance();
+  const settingsRes = await sendRuntimeMessage({ type: "get_otp_settings" }).catch(() => null);
+  if (settingsRes?.settings) otpSettings = { ...otpSettings, ...settingsRes.settings };
   const state = await message("GET_STATE");
   renderUpdateBanner(state?.lastUpdateCheck);
   linked = Boolean(state?.desktopActive);
@@ -584,5 +939,10 @@ void guard(async () => {
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
   status();
+  await refreshDesktopOtps(linked);
 })();
-setInterval(updateUndo, 1000);
+
+setInterval(() => {
+  updateUndo();
+  tickOtpCountdowns();
+}, 1000);

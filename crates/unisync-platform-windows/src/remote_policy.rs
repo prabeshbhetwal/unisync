@@ -300,6 +300,7 @@ mod tests {
             total_size_bytes: 11,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         }
     }
 
@@ -341,6 +342,7 @@ mod tests {
             total_size_bytes: size_bytes,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         }
     }
 
@@ -394,6 +396,7 @@ mod tests {
             total_size_bytes: total,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         }
     }
 

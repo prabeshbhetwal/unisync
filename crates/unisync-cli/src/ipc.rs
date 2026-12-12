@@ -21,11 +21,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::warn;
-use unisync_core::{ClipboardProbe, SearchFilter, UniSyncEngine};
+use unisync_core::{
+    classify_smart_lens, detect_entities, ClipboardProbe, OtpCaptureInput, OtpConfig, SearchFilter,
+    UniSyncEngine,
+};
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
-use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType};
+use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, SmartLens};
 use uuid::Uuid;
 
 /// Hard cap on a single incoming IPC request line (8 MiB).
@@ -56,6 +59,8 @@ pub enum IpcRequest {
     Status,
     History {
         query: Option<String>,
+        #[serde(default)]
+        smart_lens: Option<String>,
         pinned_only: bool,
         limit: u32,
     },
@@ -84,6 +89,9 @@ pub enum IpcRequest {
         item_id: String,
         local_only: bool,
     },
+    Restore {
+        item_id: String,
+    },
     Pin {
         item_id: String,
         pinned: bool,
@@ -92,6 +100,25 @@ pub enum IpcRequest {
         item_id: String,
         tags: Vec<String>,
     },
+    ActiveOtps,
+    CaptureOtp {
+        input: OtpCaptureInput,
+    },
+    ConsumeOtp {
+        item_id: String,
+        #[serde(default)]
+        burn: bool,
+    },
+    DismissOtp {
+        item_id: String,
+        #[serde(default)]
+        suppress_sender: bool,
+    },
+    GetOtpConfig,
+    SetOtpConfig {
+        config: OtpConfig,
+    },
+    SmartLensCounts,
     PairShowPin {
         ttl: u64,
     },
@@ -344,39 +371,53 @@ async fn status_payload(engine: &Arc<UniSyncEngine>) -> serde_json::Value {
     })
 }
 
+fn ipc_item_json(r: &PasteRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id.to_string(),
+        "type": format!("{:?}", r.primary_type),
+        "preview": r.plain_text_preview().unwrap_or_default(),
+        "pinned": r.is_pinned,
+        "tags": r.tags,
+        "size_bytes": r.total_size_bytes,
+        "origin_device_id": r.origin_device_id.to_hex(),
+        "updated_ms": r.updated_hlc.physical_ms,
+        "expires_at_ms": r.expires_at_ms,
+        "otp_info": r.otp_info,
+        "smart_lens": classify_smart_lens(r),
+        "detected_entities": detect_entities(r),
+    })
+}
+
 async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcResponse {
     match req {
         IpcRequest::Status => ok_json(status_payload(&engine).await),
         IpcRequest::History {
             query,
+            smart_lens,
             pinned_only,
             limit,
-        } => match engine.search(&SearchFilter {
-            query,
-            pinned_only,
-            limit,
-            ..Default::default()
-        }) {
-            Ok(items) => {
-                let list: Vec<serde_json::Value> = items
-                    .into_iter()
-                    .map(|r| {
-                        serde_json::json!({
-                            "id": r.id.to_string(),
-                            "type": format!("{:?}", r.primary_type),
-                            "preview": r.plain_text_preview().unwrap_or_default(),
-                            "pinned": r.is_pinned,
-                            "tags": r.tags,
-                            "size_bytes": r.total_size_bytes,
-                            "origin_device_id": r.origin_device_id.to_hex(),
-                            "updated_ms": r.updated_hlc.physical_ms,
-                        })
-                    })
-                    .collect();
-                ok_json(serde_json::Value::Array(list))
+        } => {
+            let parsed_lens = match smart_lens.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => match SmartLens::from_str_loose(raw) {
+                    Some(l) => Some(l),
+                    None => return err_resp(format!("unknown smart_lens: {raw}")),
+                },
+                None => None,
+            };
+            match engine.search(&SearchFilter {
+                query,
+                smart_lens: parsed_lens,
+                pinned_only,
+                limit,
+                ..Default::default()
+            }) {
+                Ok(items) => {
+                    let list: Vec<serde_json::Value> = items.iter().map(ipc_item_json).collect();
+                    ok_json(serde_json::Value::Array(list))
+                }
+                Err(e) => err_resp(e.to_string()),
             }
-            Err(e) => err_resp(e.to_string()),
-        },
+        }
         IpcRequest::CopyText { text } => {
             match engine
                 .capture_local_text(
@@ -470,6 +511,7 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                     total_size_bytes: size,
                     expires_at_ms: None,
                     relay_seen: vec![engine.device_id()],
+                    otp_info: None,
                 };
                 match engine.storage().insert_scoped_paste(
                     &rec,
@@ -626,6 +668,13 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
             },
             Err(e) => err_resp(e.to_string()),
         },
+        IpcRequest::Restore { item_id } => match Uuid::parse_str(&item_id) {
+            Ok(id) => match engine.restore_item(id).await {
+                Ok(restored) => ok_json(serde_json::json!({ "restored": restored })),
+                Err(e) => err_resp(e.to_string()),
+            },
+            Err(e) => err_resp(e.to_string()),
+        },
         IpcRequest::Pin { item_id, pinned } => match Uuid::parse_str(&item_id) {
             Ok(id) => match engine.set_pinned(id, pinned).await {
                 Ok(changed) => ok_json(serde_json::json!({ "pinned": pinned, "changed": changed })),
@@ -638,6 +687,47 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                 Ok(changed) => ok_json(serde_json::json!({ "tags": tags, "changed": changed })),
                 Err(e) => err_resp(e.to_string()),
             },
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::ActiveOtps => match engine.list_active_otps() {
+            Ok(items) => {
+                let list: Vec<serde_json::Value> = items.iter().map(ipc_item_json).collect();
+                ok_json(serde_json::Value::Array(list))
+            }
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::CaptureOtp { input } => match engine.capture_otp(input).await {
+            Ok(Some(rec)) => ok_json(ipc_item_json(&rec)),
+            Ok(None) => ok_json(serde_json::Value::Null),
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::ConsumeOtp { item_id, burn } => match Uuid::parse_str(item_id.trim()) {
+            Ok(id) => match engine.consume_otp(id, burn).await {
+                Ok(changed) => ok_json(serde_json::json!({ "consumed": changed, "burned": burn })),
+                Err(e) => err_resp(e.to_string()),
+            },
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::DismissOtp {
+            item_id,
+            suppress_sender,
+        } => match Uuid::parse_str(item_id.trim()) {
+            Ok(id) => match engine.dismiss_otp(id, suppress_sender).await {
+                Ok(changed) => ok_json(serde_json::json!({
+                    "dismissed": changed,
+                    "suppressed": suppress_sender
+                })),
+                Err(e) => err_resp(e.to_string()),
+            },
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::GetOtpConfig => ok_json(serde_json::to_value(engine.otp_config()).unwrap_or_default()),
+        IpcRequest::SetOtpConfig { config } => match engine.set_otp_config(config) {
+            Ok(saved) => ok_json(serde_json::to_value(saved).unwrap_or_default()),
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::SmartLensCounts => match engine.smart_lens_counts() {
+            Ok(counts) => ok_json(serde_json::to_value(counts).unwrap_or_default()),
             Err(e) => err_resp(e.to_string()),
         },
         IpcRequest::PairShowPin { ttl } => {

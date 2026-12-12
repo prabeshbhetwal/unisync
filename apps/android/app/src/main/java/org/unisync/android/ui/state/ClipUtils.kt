@@ -5,16 +5,24 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.nativebridge.DetectedEntity
+import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.SmartLens
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cbrt
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
-/** The 7 clip content types of DESIGN.md §7 (Html and Rtf share the Rich card). */
+/** Card presentation kind for UniSync clipboard items. */
 enum class ClipKind(val label: String) {
+    OTP("Code"),
     TEXT("Text"),
     CODE("Code"),
     URL("Link"),
@@ -24,29 +32,24 @@ enum class ClipKind(val label: String) {
     COLOR("Color")
 }
 
-/** Feed filter chips: `All · Pinned · Text · Links · Code · Images · Files · Colors`. */
-enum class ClipFilter(val label: String) {
+/**
+ * Intent-driven UniSync Smart Views replacing static format chips:
+ * `All · Pinned · Codes · Notes & Docs · Web & Contacts · Dev & Design · Media · Files`.
+ */
+enum class ClipFilter(val label: String, val smartLens: SmartLens? = null) {
     ALL("All"),
     PINNED("Pinned"),
-    TEXT("Text"),
-    LINKS("Links"),
-    CODE("Code"),
-    IMAGES("Images"),
-    FILES("Files"),
-    COLORS("Colors");
+    CODES("Codes", SmartLens.CODES),
+    NOTES("Notes & Docs", SmartLens.NOTES),
+    WEB_CONTACTS("Web & Contacts", SmartLens.WEB_CONTACTS),
+    DEV_DESIGN("Dev & Design", SmartLens.DEV_DESIGN),
+    MEDIA("Media", SmartLens.MEDIA),
+    FILES("Files", SmartLens.FILES);
 
-    fun matches(item: PasteItem): Boolean {
-        val kind = item.kind()
-        return when (this) {
-            ALL -> true
-            PINNED -> item.isPinned
-            TEXT -> kind == ClipKind.TEXT || kind == ClipKind.RICH
-            LINKS -> kind == ClipKind.URL
-            CODE -> kind == ClipKind.CODE
-            IMAGES -> kind == ClipKind.IMAGE
-            FILES -> kind == ClipKind.FILE
-            COLORS -> kind == ClipKind.COLOR
-        }
+    fun matches(item: PasteItem): Boolean = when (this) {
+        ALL -> true
+        PINNED -> item.isPinned
+        else -> item.effectiveSmartLens() == smartLens
     }
 }
 
@@ -57,14 +60,44 @@ private val RGB_COLOR_REGEX = Regex(
     RegexOption.IGNORE_CASE
 )
 
-/** A parsed CSS color clip: [color] to paint, plus [hex], [rgb], [hsl], and [alpha] readouts. */
+/** A parsed CSS color clip: [color] to paint, plus [hex], [rgb], [hsl], [oklch], and [alpha] readouts. */
 data class ParsedColor(
     val color: Color,
     val hex: String,
     val rgb: String,
     val hsl: String,
+    val oklch: String,
     val alpha: String
 )
+
+private fun srgbChannelToLinear(c: Int): Double {
+    val v = c.toDouble() / 255.0
+    return if (v <= 0.04045) v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)
+}
+
+private fun formatOklch(r: Int, g: Int, b: Int, a: Int): String {
+    val lr = srgbChannelToLinear(r)
+    val lg = srgbChannelToLinear(g)
+    val lb = srgbChannelToLinear(b)
+    val l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb
+    val m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb
+    val s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb
+    val lCbrt = cbrt(l)
+    val mCbrt = cbrt(m)
+    val sCbrt = cbrt(s)
+    val okL = (0.2104542553 * lCbrt + 0.7936177850 * mCbrt - 0.0040720468 * sCbrt).coerceIn(0.0, 1.0)
+    val okA = 1.9779984951 * lCbrt - 2.4285922050 * mCbrt + 0.4505937099 * sCbrt
+    val okB = 0.0259040371 * lCbrt + 0.7827717662 * mCbrt - 0.8086757660 * sCbrt
+    val chroma = sqrt(okA * okA + okB * okB)
+    var hue = Math.toDegrees(atan2(okB, okA))
+    if (hue < 0.0) hue += 360.0
+    if (chroma < 1e-4) hue = 0.0
+    return if (a >= 255) {
+        String.format(Locale.ROOT, "oklch(%.1f%% %.3f %.1f)", okL * 100.0, chroma, hue)
+    } else {
+        String.format(Locale.ROOT, "oklch(%.1f%% %.3f %.1f / %.0f%%)", okL * 100.0, chroma, hue, (a / 255.0) * 100.0)
+    }
+}
 
 private fun formatHsl(r: Int, g: Int, b: Int, a: Int): String {
     val rf = r / 255f
@@ -112,6 +145,7 @@ fun parseColorClip(raw: String): ParsedColor? {
             hex = "#" + h.uppercase(Locale.ROOT),
             rgb = if (a == 255) "rgb($r $g $b)" else "rgb($r $g $b / ${"%.2f".format(Locale.ROOT, a / 255f)})",
             hsl = formatHsl(r, g, b, a),
+            oklch = formatOklch(r, g, b, a),
             alpha = formatAlpha(a)
         )
     }
@@ -142,14 +176,16 @@ fun parseColorClip(raw: String): ParsedColor? {
             hex = hex,
             rgb = rgb,
             hsl = formatHsl(r, g, b, a),
+            oklch = formatOklch(r, g, b, a),
             alpha = formatAlpha(a)
         )
     }
     return null
 }
 
-/** Classifies a synced item into one of the 7 card types. */
+/** Classifies a synced item into its presentation card kind. */
 fun PasteItem.kind(): ClipKind {
+    if (otpInfo != null) return ClipKind.OTP
     val type = primaryType.lowercase(Locale.ROOT)
     return when {
         type.contains("image") -> ClipKind.IMAGE
@@ -162,6 +198,71 @@ fun PasteItem.kind(): ClipKind {
         parseColorClip(previewText) != null -> ClipKind.COLOR
         else -> ClipKind.TEXT
     }
+}
+
+/** Resolves the item's UniSync Smart Lens, preferring Rust's server/core classification with local fallback. */
+fun PasteItem.effectiveSmartLens(): SmartLens {
+    if (smartLens != null) return smartLens
+    if (otpInfo != null) return SmartLens.CODES
+    return when (kind()) {
+        ClipKind.OTP -> SmartLens.CODES
+        ClipKind.IMAGE -> SmartLens.MEDIA
+        ClipKind.FILE -> SmartLens.FILES
+        ClipKind.COLOR, ClipKind.CODE -> SmartLens.DEV_DESIGN
+        ClipKind.URL -> SmartLens.WEB_CONTACTS
+        ClipKind.TEXT, ClipKind.RICH -> when {
+            detectedEntities.any {
+                it.kind == DetectedEntityKind.JSON ||
+                    it.kind == DetectedEntityKind.JWT ||
+                    it.kind == DetectedEntityKind.UUID ||
+                    it.kind == DetectedEntityKind.COLOR
+            } -> SmartLens.DEV_DESIGN
+            detectedEntities.any {
+                it.kind == DetectedEntityKind.URL ||
+                    it.kind == DetectedEntityKind.EMAIL ||
+                    it.kind == DetectedEntityKind.PHONE ||
+                    it.kind == DetectedEntityKind.TRACKING_NUMBER
+            } -> SmartLens.WEB_CONTACTS
+            else -> SmartLens.NOTES
+        }
+    }
+}
+
+/** Formats an OTP code with visual grouping (`"482910"` -> `"482 910"`). */
+fun formatOtpCode(code: String): String {
+    val trimmed = code.trim()
+    return when {
+        trimmed.length == 6 && trimmed.all { it.isDigit() } ->
+            "${trimmed.substring(0, 3)} ${trimmed.substring(3)}"
+        trimmed.length == 8 && trimmed.all { it.isDigit() } ->
+            "${trimmed.substring(0, 4)} ${trimmed.substring(4)}"
+        else -> trimmed
+    }
+}
+
+/** Masks an OTP code while preserving visual group structure (`"482910"` -> `"••• •••"`). */
+fun maskOtpCode(code: String): String {
+    val formatted = formatOtpCode(code)
+    return buildString(formatted.length) {
+        for (ch in formatted) {
+            append(if (ch == ' ' || ch == '-') ch else '•')
+        }
+    }
+}
+
+/** Remaining whole seconds until [expiresAtMs], or `null` if no expiry is set. */
+fun otpRemainingSeconds(expiresAtMs: Long?, nowMs: Long = System.currentTimeMillis()): Long? {
+    val expiry = expiresAtMs ?: return null
+    return ((expiry - nowMs) / 1000L).coerceAtLeast(0L)
+}
+
+/** Formats remaining OTP lifetime as `m:ss`, or `"Expired"`. */
+fun formatOtpCountdown(expiresAtMs: Long?, nowMs: Long = System.currentTimeMillis()): String {
+    val secs = otpRemainingSeconds(expiresAtMs, nowMs) ?: return "Active"
+    if (secs <= 0L) return "Expired"
+    val mins = secs / 60L
+    val rem = secs % 60L
+    return "$mins:${rem.toString().padStart(2, '0')}"
 }
 
 /** What to show as the textual body of a card. */
@@ -258,4 +359,15 @@ fun openUrl(context: Context, url: String) {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     runCatching { context.startActivity(intent) }
+}
+
+fun openEntityAction(context: Context, entity: DetectedEntity): Boolean {
+    val actionUrl = entity.actionUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(actionUrl)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return runCatching {
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
 }

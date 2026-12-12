@@ -37,8 +37,43 @@ final class ClipboardAndCircleTests: XCTestCase {
         selectLibraryFilter("Pinned", in: app)
         XCTAssertFalse(clip.exists)
 
-        selectLibraryFilter("All History", in: app)
+        selectLibraryFilter("All", in: app)
         XCTAssertTrue(clip.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testSmartViewsAndOtpCaptureMaskAndBurnFlow() {
+        let app = launchApp()
+
+        // Navigate to Settings -> OTP & Shortcuts Automation -> Test OTP Capture.
+        let settingsTab = app.tabBars.buttons["Settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 10))
+        settingsTab.tap()
+
+        let testCapture = app.buttons["settings.otp.testCapture"].firstMatch
+        scrollToHittable(testCapture, in: app, maxSwipes: 8)
+        XCTAssertTrue(app.staticTexts["Apple Shortcuts Personal Automation"].exists)
+        testCapture.tap()
+
+        // Should return to Clipboard -> Codes Smart View with live OTP card.
+        XCTAssertTrue(app.navigationBars["Clipboard"].waitForExistence(timeout: 10))
+        let otpCode = app.staticTexts["otp.codeText"].firstMatch
+        XCTAssertTrue(otpCode.waitForExistence(timeout: 10))
+        let initialCodeText = otpCode.label
+
+        // Toggle mask/reveal button on the OTP Smart Card.
+        let toggleMask = app.buttons["otp.toggleMask"].firstMatch
+        XCTAssertTrue(toggleMask.waitForExistence(timeout: 5))
+        toggleMask.tap()
+
+        // Burn button removes the active OTP code cleanly.
+        let burnButton = app.buttons["otp.burn"].firstMatch
+        XCTAssertTrue(burnButton.waitForExistence(timeout: 5))
+        burnButton.tap()
+
+        let disappeared = NSPredicate(format: "exists == false")
+        expectation(for: disappeared, evaluatedWith: app.staticTexts[initialCodeText])
+        waitForExpectations(timeout: 10)
     }
 
     @MainActor
@@ -142,8 +177,8 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
         waitForEnabled(paste, timeout: 10)
         paste.tap()
-        selectLibraryFilter("Images", in: app)
-        let clip = app.staticTexts["Image"].firstMatch
+        selectLibraryFilter("Media", in: app)
+        let clip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Media,")).firstMatch
         XCTAssertTrue(clip.waitForExistence(timeout: 10))
         clip.tap()
 
@@ -253,18 +288,28 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     private func selectLibraryFilter(_ title: String, in app: XCUIApplication) {
-        let library = app.buttons["clipboard.libraryView"].firstMatch
-        XCTAssertTrue(library.waitForExistence(timeout: 10))
-        // Tap directly inside the Menu control bounds: on iOS 18, SwiftUI's List Section header
-        // accessibility node wraps the Menu button, causing XCUIElement.tap() to route around the
-        // child button and tap the outer edge margin instead of opening the menu.
-        library.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5)).tap()
-        let option = app.buttons[title].firstMatch
-        if !option.waitForExistence(timeout: 3) {
-            library.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let chip = app.buttons["smartView.\(title)"].firstMatch
+        XCTAssertTrue(chip.waitForExistence(timeout: 10))
+        let anchorChip = app.buttons["smartView.All"].firstMatch
+        let barY = (anchorChip.exists ? anchorChip.frame.midY : chip.frame.midY) / max(1, app.frame.height)
+        for _ in 0..<8 {
+            let frame = chip.frame
+            if frame.width > 0 && frame.minX >= 4 && frame.maxX <= app.frame.width - 4 && chip.isHittable {
+                break
+            }
+            if frame.minX < 4 {
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: barY))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: barY))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            } else {
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: barY))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: barY))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         }
-        XCTAssertTrue(option.waitForExistence(timeout: 5))
-        option.tap()
+        XCTAssertTrue(chip.isHittable)
+        chip.tap()
     }
 
     @MainActor

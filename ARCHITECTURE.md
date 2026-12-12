@@ -8,7 +8,7 @@
 
 ## 1. Design Goals & Engineering Principles
 
-UniSync is an open-source, end-to-end encrypted, universal clipboard and instant file-sync system designed to combine **native OS clipboard craft** (sub-30 ms automatic bidirectional sync, 7 multi-representation content types, lazy on-demand large-file transfer, fast global-hotkey desktop window with direct auto-paste) with **modern cryptography and cross-network reachability**:
+UniSync is an open-source, end-to-end encrypted, universal clipboard, ephemeral OTP bridge, and instant file-sync system designed to combine **native OS clipboard craft** (sub-30 ms automatic bidirectional sync, 100% lossless 7-representation content fidelity, lazy on-demand large-file transfer, fast global-hotkey desktop window with direct auto-paste) with **Intent-Driven Smart Views (Smart Lenses)**, **Actionable Smart Cards (Data Detectors)**, **Ephemeral Cross-Device OTP Sync**, and **modern cryptography and cross-network reachability**:
 
 1. **Mandatory, Always-On E2EE:** Zero cleartext transport mode. Every LAN, VPN, P2P, and relay frame is authenticated and encrypted end-to-end.
 2. **Encrypted Local Persistence:** Local clipboard history and peer metadata live in a **SQLCipher 4 encrypted SQLite** database (`crates/unisync-sqlcipher`) whose master key and device identity are persisted through the pluggable `SecretVault` trait (Win32 DPAPI on Windows, Apple Keychain on macOS, and atomic `0600` private vault files for headless/mobile shells until native Keystore/Keychain vault wrappers are registered).
@@ -18,7 +18,7 @@ UniSync is an open-source, end-to-end encrypted, universal clipboard and instant
    - **Tier 3 — Built-in $0 Internet P2P:** **`iroh 1.6` (QUIC hole-punching + free public relay fallback)** — zero accounts, zero servers to host, seamless cellular ↔ home/office sync whenever peers are online.
    - **Tier 4 — Optional User-Self-Hosted Zero-Knowledge Offline Relay:** Users who want async delivery while a device is asleep/closed (or via `apps/web`) can point UniSync at their own free Cloudflare Worker (SQLite-backed Durable Objects) or Docker/Rust relay (`crates/unisync-relay`). The relay sees only opaque XChaCha20-Poly1305 ciphertext envelopes with per-tag monotonic sequences and short TTLs.
 4. **Signed Device Circle (Pair Once, Sync With All):** Pairing a new device via **RFC 9382 SPAKE2** (6-digit PIN or QR code, with handshake-encrypted identity exchange) or **Nearby LAN approval** introduces it to the user's cryptographically signed **Device Circle** (with instant per-device revocation + epoch key rotation).
-5. **True Cross-Device State Convergence:** UniSync uses a **durable SQLite task queue** and **Hybrid Logical Clock (HLC) + CRDT tombstones** so deletes (with 60s undo), pins, tags, OCR text, and edits converge cleanly across every device (with a user toggle for local-only deletes).
+5. **True Cross-Device State Convergence:** UniSync uses a **durable SQLite task queue** and **Hybrid Logical Clock (HLC) + CRDT tombstones** so deletes (with 60s undo), pins, tags, OCR text, edits, and ephemeral OTP consume/dismiss states converge cleanly across every device (with a user toggle for local-only deletes).
 6. **Tiny Native Footprint:** One shared Rust core (`unisync-core`) compiled natively for every OS, paired with thin native OS clipboard hooks, Tauri 2 desktop UI, and a panic-safe hand-written `crates/unisync-ffi` JNI (Android) & C-ABI (iOS) bridge.
 
 ---
@@ -31,7 +31,6 @@ unisync/
 ├── LICENSE                            # GNU GPL v3.0 or later
 ├── ARCHITECTURE.md                    # This specification
 ├── DESIGN.md                          # Visual design system & design/tokens.json
-├── research/                          # Clean-room research dossier
 ├── plugins/                           # Bundled sample external plugins (e.g. json-pretty/)
 ├── crates/
 │   ├── unisync-sqlcipher/             # Self-contained pure-C SQLCipher 4 + libtomcrypt
@@ -109,6 +108,17 @@ A single clipboard capture produces one `PasteRecord` containing a **primary typ
 | `5` | `Rtf` | Inline/blob RTF bytes + companion plain-text representation |
 | `6` | `Color` | Normalized RGBA/HEX/HSL payload + visual swatch |
 
+### 4.1.1 Intent-Driven Smart Views (Smart Lenses) & Actionable Smart Cards
+While retaining 100% lossless multi-representation clipboard fidelity (`PasteType 0..=6`) under the hood, UniSync classifies every record into an intent-driven **Smart Lens** and runs local **Data Detectors** (`crates/unisync-core/src/smart.rs`):
+- **Smart Lenses:** `Live Stream` (all active items), `Codes (OTP)`, `Notes & Docs` (text/HTML/RTF), `Web & Contacts` (URLs, emails, phone numbers, parcel tracking), `Dev & Design` (colors, code snippets, JSON, JWTs, UUIDs), `Media` (images), and `Files` (files/folders).
+- **Actionable Smart Cards (Data Detectors):** Local, zero-network detection of OTPs, `mailto:` emails, `tel:` phones, carrier tracking numbers (UPS/FedEx/USPS/DHL), JWT headers/payloads/expiry (decoded locally without secret verification), UUIDs, JSON structure counts, colors (HEX + OKLCH + WCAG contrast), and URLs.
+
+### 4.1.2 Ephemeral Cross-Device OTP Sync
+- **Local Extraction (`crates/unisync-core/src/otp.rs`):** Extracts verification codes locally across `sms`, `email`, `notification`, `clipboard`, `imap`, and `shortcut` channels (WebOTP `@domain #code`, multi-language verification keywords, custom regex rules, sender/app allowlists & suppressions, and strong anti-false-positive guards for currencies, dates, phone numbers, order/invoice numbers, and hex colors).
+- **Privacy Invariant:** Full SMS or email message bodies are **never** persisted or transmitted. Synced `PasteRecord`s carry only the verification code, structured `OtpInfo` metadata (`code`, `normalized_code`, `service_name`, `domain_hint`, `channel`, `sender_label`, `confidence`, `consumed_at_ms`), and an explicit `expires_at_ms` TTL.
+- **Lifecycle & CRDT Convergence:** Cross-source deduplication merges duplicate captures (e.g. SMS + email with the same `normalized_code` within `dedup_window_secs`), background expiry sweeps purge expired items automatically, and `PasteMutation::ConsumeOtp` / `PasteMutation::DismissOtp` converge consumed/dismissed status across all Circle peers (with optional burn-after-paste).
+- **Opt-In Local IMAP Bridge (`crates/unisync-core/src/otp_imap.rs`):** Connects directly over TLS (`rustls`), inspects unseen messages via `BODY.PEEK` without altering `\Seen` flags, extracts codes strictly in memory, and never persists email content.
+
 ### 4.2 SQLCipher Schema & Durable Architecture
 - **PRAGMAs:** `PRAGMA key = ...`, `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 10000`, `temp_store = MEMORY`.
 - **Core Tables:** `paste_items`, `paste_representations`, `component_sources`, `paste_fts` (`FTS5`), `circle_state`, `peers`, `durable_tasks`, `replica_acks`, `replica_evictions`, `clipboard_download_policy`.
@@ -134,7 +144,7 @@ A single clipboard capture produces one `PasteRecord` containing a **primary typ
   - SwiftUI app + `UniSyncShareExtension` sharing App Group `group.org.unisync.shared` under an exclusive `DataDirOwnerLock`, linking `UniSyncFFI.xcframework` (`crates/unisync-ffi/include/unisync_ffi.h`) including low-memory extension runtime mode (`unisync_ffi_start_ios_with_options`).
 - **Native CLI & Headless Daemon (`crates/unisync-cli`):**
   - Single-owner `unisync daemon` publishes `<data_dir>/cli-endpoint.json` (`0600` on Unix, owner-restricted ACL on Windows) and serves authenticated loopback TCP IPC (`127.0.0.1:0`, hashed constant-time bearer auth, bounded line/timeout/concurrency caps).
-  - Subcommands: `daemon`, `status`, `history`, `search`, `copy`, `paste`, `pull`, `delete`, `pin`, `tag`, `pair` (`show-pin`, `show-qr`, `pin`, `qr`, `revoke`), `backup` (`export`, `import`), `send`, `transfers`, `transfer` (`accept`, `decline`, `cancel`), `update` (`check`, `install`, `keygen`, `pubkey`, `sign`, `generate-appcast`), `android-migration` (`export`, `verify`).
+  - Subcommands: `daemon`, `status`, `history`, `search`, `copy`, `paste`, `pull`, `delete`, `pin`, `tag`, `otp` (`list`, `capture`, `consume`, `dismiss`), `native-host` (Chrome/Firefox 4-byte LE stdio Native Messaging bridge), `pair` (`show-pin`, `show-qr`, `pin`, `qr`, `revoke`), `backup` (`export`, `import`), `send`, `transfers`, `transfer` (`accept`, `decline`, `cancel`), `update` (`check`, `install`, `keygen`, `pubkey`, `sign`, `generate-appcast`), `android-migration` (`export`, `verify`).
 - **Authenticated MCP Server (`crates/unisync-mcp`):**
   - Off by default; runs over bounded `--stdio` JSON-RPC 2.0 or loopback `--http 127.0.0.1:<port>` (`POST /mcp`) guarded by strict loopback `Host` & `Origin` checks (DNS-rebinding / CSRF protection) and an atomic `0600` 256-bit Bearer token (`<data_dir>/mcp-token`).
   - Exposes `search_clipboard`, `get_paste_item`, `list_tags`, `clipboard_stats`, and `add_to_clipboard` (`sync_to_circle` defaults to `false`; when `true`, broadcasts live via embedded `UniSyncEngine` or `OwnerIpc`).

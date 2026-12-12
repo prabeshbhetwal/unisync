@@ -87,6 +87,12 @@ object UniSyncPrefs {
     const val KEY_LAST_CAPTURED_HASH = "lastCapturedHash"
     const val KEY_LAST_OBSERVED_ZERO_TS_HASH = "lastObservedZeroTsHash"
     const val KEY_LAST_OBSERVED_ZERO_TS_MS = "lastObservedZeroTsMs"
+    const val KEY_OTP_SYNC_ENABLED = "otpSyncEnabled"
+    const val KEY_OTP_SMS_FALLBACK_ENABLED = "otpSmsFallbackEnabled"
+    const val KEY_OTP_REDACTION_DETECTED = "otpRedactionDetected"
+    const val KEY_OTP_MASK_BY_DEFAULT = "otpMaskByDefault"
+    const val KEY_OTP_BURN_AFTER_PASTE = "otpBurnAfterPaste"
+    const val KEY_OTP_AUTO_COPY_INCOMING = "otpAutoCopyIncoming"
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
@@ -208,6 +214,48 @@ object UniSyncPrefs {
             .apply()
     }
 
+    fun otpSyncEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_OTP_SYNC_ENABLED, true)
+
+    fun setOtpSyncEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_OTP_SYNC_ENABLED, enabled).apply()
+    }
+
+    fun otpSmsFallbackEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_OTP_SMS_FALLBACK_ENABLED, false)
+
+    fun setOtpSmsFallbackEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_OTP_SMS_FALLBACK_ENABLED, enabled).apply()
+    }
+
+    fun otpRedactionDetected(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_OTP_REDACTION_DETECTED, false)
+
+    fun setOtpRedactionDetected(context: Context, detected: Boolean) {
+        prefs(context).edit().putBoolean(KEY_OTP_REDACTION_DETECTED, detected).apply()
+    }
+
+    fun otpMaskByDefault(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_OTP_MASK_BY_DEFAULT, false)
+
+    fun setOtpMaskByDefault(context: Context, masked: Boolean) {
+        prefs(context).edit().putBoolean(KEY_OTP_MASK_BY_DEFAULT, masked).apply()
+    }
+
+    fun otpBurnAfterPaste(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_OTP_BURN_AFTER_PASTE, false)
+
+    fun setOtpBurnAfterPaste(context: Context, burn: Boolean) {
+        prefs(context).edit().putBoolean(KEY_OTP_BURN_AFTER_PASTE, burn).apply()
+    }
+
+    fun otpAutoCopyIncoming(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_OTP_AUTO_COPY_INCOMING, true)
+
+    fun setOtpAutoCopyIncoming(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_OTP_AUTO_COPY_INCOMING, enabled).apply()
+    }
+
     fun getBoolean(context: Context, key: String, default: Boolean): Boolean =
         prefs(context).getBoolean(key, default)
 
@@ -266,6 +314,8 @@ class UniSyncPrefsState(private val appContext: Context) {
     var tileRequested by mutableStateOf(
         UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_TILE_REQUESTED, false)
     )
+        private set
+    var otpSmsFallbackEnabled by mutableStateOf(UniSyncPrefs.otpSmsFallbackEnabled(appContext))
         private set
 
     fun updateThemeMode(mode: ThemeMode) {
@@ -329,6 +379,11 @@ class UniSyncPrefsState(private val appContext: Context) {
     fun updateTileRequested(value: Boolean) {
         tileRequested = value
         UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_TILE_REQUESTED, value)
+    }
+
+    fun updateOtpSmsFallbackEnabled(value: Boolean) {
+        otpSmsFallbackEnabled = value
+        UniSyncPrefs.setOtpSmsFallbackEnabled(appContext, value)
     }
 }
 

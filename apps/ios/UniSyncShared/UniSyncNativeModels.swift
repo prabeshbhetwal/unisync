@@ -30,6 +30,10 @@ struct NativeRecord: Decodable, Sendable {
     let ocr_text: String?
     let image_width: Int?
     let image_height: Int?
+    let expires_at_ms: UInt64?
+    let otp_info: OtpInfo?
+    let smart_lens: SmartLens?
+    let detected_entities: [DetectedEntity]?
 
     var item: PasteItem {
         let type: PasteContentType
@@ -65,7 +69,11 @@ struct NativeRecord: Decodable, Sendable {
             codeLanguage: code_language,
             ocrText: ocr_text,
             imageWidth: image_width,
-            imageHeight: image_height
+            imageHeight: image_height,
+            otpInfo: otp_info,
+            expiresAtMs: expires_at_ms,
+            smartLens: smart_lens,
+            detectedEntities: detected_entities ?? []
         )
     }
 }
@@ -273,4 +281,14 @@ struct NativeUpdateCheck: Decodable, Sendable {
     let signature_verification_ready: Bool
     let release_notes: String?
     let download_url: String?
+}
+
+struct NativeOtpConsumeResult: Decodable, Sendable {
+    let consumed: Bool
+    let burned: Bool
+}
+
+struct NativeOtpDismissResult: Decodable, Sendable {
+    let dismissed: Bool
+    let suppressed: Bool
 }

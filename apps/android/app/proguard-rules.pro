@@ -46,3 +46,6 @@
 -keep class org.unisync.android.service.UniSyncQuickTileService { *; }
 -keep class org.unisync.android.service.BootReceiver { *; }
 -keep class org.unisync.android.ime.UniSyncImeService { *; }
+-keep class org.unisync.android.otp.UniSyncNotificationListenerService { *; }
+-keep class org.unisync.android.otp.OtpSmsReceiver { *; }
+-keep class org.unisync.android.otp.OtpNotificationActionReceiver { *; }

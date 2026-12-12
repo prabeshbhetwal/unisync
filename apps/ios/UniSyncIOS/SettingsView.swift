@@ -51,6 +51,9 @@ struct SettingsView: View {
                 clipboardAndSyncSection
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
+                otpAndShortcutsSection
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
                 Section("Device") {
                     HStack(spacing: 12) {
                         TextField("Device name", text: $deviceNameDraft)
@@ -171,6 +174,7 @@ struct SettingsView: View {
                 if deviceNameDraft.isEmpty { deviceNameDraft = store.deviceName }
                 if relayURLDraft.isEmpty { relayURLDraft = store.relayURL }
                 store.refreshClipboardPolicy()
+                store.refreshOtpConfig()
             }
             .onChange(of: store.deviceName) { _, newName in
                 deviceNameDraft = newName
@@ -342,6 +346,141 @@ struct SettingsView: View {
             Text("Clipboard & Sync")
         } footer: {
             Text("Changes apply immediately on this device. Larger attachments stay available on demand.")
+        }
+    }
+
+    @ViewBuilder
+    private var otpAndShortcutsSection: some View {
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { store.otpConfig.enabled },
+                    set: { enabled in
+                        var next = store.otpConfig
+                        next.enabled = enabled
+                        store.updateOtpConfig(next)
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable OTP Sync")
+                    Text("Sync extracted verification codes ephemerally across your Circle.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(appearance.accent.solid(for: effectiveScheme))
+            .accessibilityIdentifier("settings.otp.enabled")
+
+            Toggle(
+                isOn: Binding(
+                    get: { store.otpConfig.burnAfterPaste },
+                    set: { burn in
+                        var next = store.otpConfig
+                        next.burnAfterPaste = burn
+                        store.updateOtpConfig(next)
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Burn after paste")
+                    Text("Immediately purge a code from your Circle after copying it.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(appearance.accent.solid(for: effectiveScheme))
+            .accessibilityIdentifier("settings.otp.burnAfterPaste")
+
+            Toggle(
+                isOn: Binding(
+                    get: { store.otpConfig.maskByDefault },
+                    set: { mask in
+                        var next = store.otpConfig
+                        next.maskByDefault = mask
+                        store.updateOtpConfig(next)
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mask codes by default")
+                    Text("Hide verification digits until you tap the eye icon (safe for screen sharing).")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(appearance.accent.solid(for: effectiveScheme))
+            .accessibilityIdentifier("settings.otp.maskByDefault")
+
+            Picker(
+                "Code expiration",
+                selection: Binding(
+                    get: { store.otpConfig.defaultTtlSecs },
+                    set: { ttl in
+                        var next = store.otpConfig
+                        next.defaultTtlSecs = ttl
+                        store.updateOtpConfig(next)
+                    }
+                )
+            ) {
+                ForEach(OtpConfig.ttlPresetSeconds, id: \.self) { seconds in
+                    Text("\(seconds / 60) min").tag(seconds)
+                }
+            }
+            .tint(appearance.accent.fg(for: effectiveScheme))
+            .accessibilityIdentifier("settings.otp.ttl")
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.horizontal.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Apple Shortcuts Personal Automation")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Forward SMS & Mail 2FA codes automatically with zero raw message storage.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("1. Open Shortcuts → Automation → + → Message or Email containing \"code\".", systemImage: "1.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                    Label("2. Choose \"Capture OTP in UniSync\" and set it to \"Run Immediately\".", systemImage: "2.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    UniSyncTokens.color("surface.overlay", effectiveScheme),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+
+                Button {
+                    store.runTestOtpCapture()
+                    store.requestedTab = 0
+                } label: {
+                    Label("Test OTP Capture", systemImage: "key.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+                .accessibilityIdentifier("settings.otp.testCapture")
+
+                if let status = store.otpStatusMessage {
+                    Label(status, systemImage: "checkmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
+                }
+            }
+            .padding(.vertical, 6)
+        } header: {
+            Text("OTP & Shortcuts Automation")
+        } footer: {
+            Text("Only the extracted verification code and short service label are synced. Full SMS and email bodies never leave this device.")
         }
     }
 

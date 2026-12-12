@@ -244,6 +244,159 @@ pub struct ColorInfo {
     pub hex: String,
 }
 
+/// Source channel from which an ephemeral one-time verification code was captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtpChannel {
+    Sms,
+    Email,
+    Notification,
+    Clipboard,
+    Imap,
+    Shortcut,
+}
+
+impl OtpChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sms => "sms",
+            Self::Email => "email",
+            Self::Notification => "notification",
+            Self::Clipboard => "clipboard",
+            Self::Imap => "imap",
+            Self::Shortcut => "shortcut",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sms" | "text" | "messages" => Some(Self::Sms),
+            "email" | "mail" => Some(Self::Email),
+            "notification" | "notif" => Some(Self::Notification),
+            "clipboard" | "clip" => Some(Self::Clipboard),
+            "imap" => Some(Self::Imap),
+            "shortcut" | "shortcuts" => Some(Self::Shortcut),
+            _ => None,
+        }
+    }
+}
+
+/// Structured ephemeral OTP metadata synced alongside a minimal code-only `PasteRecord`.
+///
+/// Privacy invariant: `OtpInfo` never stores or transmits full SMS/email message bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtpInfo {
+    /// Formatted code as captured or clean display form (e.g. `"482910"` or `"G-482910"`).
+    pub code: String,
+    /// Stripped of spaces/hyphens for cross-source deduplication & pasting (e.g. `"482910"`).
+    pub normalized_code: String,
+    /// Human-readable service name when inferred (e.g. `"GitHub"`, `"Chase"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+    /// Registrable domain hint when inferred (e.g. `"github.com"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_hint: Option<String>,
+    pub channel: OtpChannel,
+    /// Short safe sender label (e.g. `"GitHub"` or `"no-reply@github.com"`), never full body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
+    /// Extraction confidence score (`0..=100`).
+    pub confidence: u8,
+    /// Unix timestamp in milliseconds when the code was pasted/consumed on any Circle device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<u64>,
+}
+
+/// Intent-driven Smart View lens classification layered over UniSync's lossless 7-type model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartLens {
+    Codes,
+    Notes,
+    WebContacts,
+    DevDesign,
+    Media,
+    Files,
+}
+
+impl SmartLens {
+    pub const ALL: [SmartLens; 6] = [
+        Self::Codes,
+        Self::Notes,
+        Self::WebContacts,
+        Self::DevDesign,
+        Self::Media,
+        Self::Files,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Codes => "codes",
+            Self::Notes => "notes",
+            Self::WebContacts => "web_contacts",
+            Self::DevDesign => "dev_design",
+            Self::Media => "media",
+            Self::Files => "files",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Codes => "Codes (OTP)",
+            Self::Notes => "Notes & Docs",
+            Self::WebContacts => "Web & Contacts",
+            Self::DevDesign => "Dev & Design",
+            Self::Media => "Media",
+            Self::Files => "Files",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        let normalized: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "codes" | "code" | "otp" | "otps" | "codesotp" => Some(Self::Codes),
+            "notes" | "note" | "docs" | "notesdocs" | "text" => Some(Self::Notes),
+            "webcontacts" | "web" | "contacts" | "links" => Some(Self::WebContacts),
+            "devdesign" | "dev" | "design" | "developer" => Some(Self::DevDesign),
+            "media" | "images" | "image" => Some(Self::Media),
+            "files" | "file" => Some(Self::Files),
+            _ => None,
+        }
+    }
+}
+
+/// Kind of actionable entity detected locally in a clipboard record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectedEntityKind {
+    Otp,
+    Email,
+    Phone,
+    TrackingNumber,
+    Jwt,
+    Uuid,
+    Json,
+    Color,
+    Url,
+}
+
+/// Locally detected actionable entity for UniSync Smart Cards (zero network calls).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedEntity {
+    pub kind: DetectedEntityKind,
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
 /// Atomic multi-representation clipboard item synced across the Signed Device Circle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasteRecord {
@@ -269,6 +422,9 @@ pub struct PasteRecord {
     pub expires_at_ms: Option<u64>,
     /// Multi-hop cross-subnet relay loop guard.
     pub relay_seen: Vec<DeviceId>,
+    /// Optional structured metadata when this record represents an ephemeral verification code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_info: Option<OtpInfo>,
 }
 
 impl PasteRecord {
@@ -425,6 +581,7 @@ fn blob_file_name_rejects_unsafe_and_reserved_names() {
         total_size_bytes: 0,
         expires_at_ms: None,
         relay_seen: vec![],
+        otp_info: None,
     };
 
     assert!(make_record("report.pdf").validate_file_paths().is_ok());
@@ -480,6 +637,15 @@ pub enum PasteMutation {
         url_title: String,
         hlc: HlcTimestamp,
     },
+    ConsumeOtp {
+        item_id: Uuid,
+        consumed_at_ms: u64,
+        hlc: HlcTimestamp,
+    },
+    DismissOtp {
+        item_id: Uuid,
+        hlc: HlcTimestamp,
+    },
 }
 
 impl PasteMutation {
@@ -491,7 +657,9 @@ impl PasteMutation {
             | Self::SetTags { item_id, .. }
             | Self::EditText { item_id, .. }
             | Self::SetOcrText { item_id, .. }
-            | Self::SetUrlTitle { item_id, .. } => *item_id,
+            | Self::SetUrlTitle { item_id, .. }
+            | Self::ConsumeOtp { item_id, .. }
+            | Self::DismissOtp { item_id, .. } => *item_id,
         }
     }
 
@@ -503,7 +671,9 @@ impl PasteMutation {
             | Self::SetTags { hlc, .. }
             | Self::EditText { hlc, .. }
             | Self::SetOcrText { hlc, .. }
-            | Self::SetUrlTitle { hlc, .. } => *hlc,
+            | Self::SetUrlTitle { hlc, .. }
+            | Self::ConsumeOtp { hlc, .. }
+            | Self::DismissOtp { hlc, .. } => *hlc,
         }
     }
 }
@@ -525,4 +695,159 @@ pub struct TransferFileEntry {
 pub struct TransferResumeOffset {
     pub file_index: u32,
     pub byte_offset: u64,
+}
+
+#[cfg(test)]
+mod otp_protocol_tests {
+    use super::*;
+
+    /// Exact legacy `PasteRecord` shape (before `otp_info` existed) to verify
+    /// backwards-compatible CBOR deserialization against existing peers and SQLite rows.
+    #[derive(Serialize)]
+    struct LegacyPasteRecord {
+        id: Uuid,
+        origin_device_id: DeviceId,
+        created_hlc: HlcTimestamp,
+        updated_hlc: HlcTimestamp,
+        primary_type: PasteType,
+        content_hash: [u8; 32],
+        representations: Vec<PasteRepresentation>,
+        source_app_id: Option<String>,
+        source_app_name: Option<String>,
+        is_code_snippet: bool,
+        code_language: Option<String>,
+        color_info: Option<ColorInfo>,
+        is_pinned: bool,
+        is_deleted: bool,
+        tags: Vec<String>,
+        ocr_text: Option<String>,
+        url_title: Option<String>,
+        total_size_bytes: u64,
+        expires_at_ms: Option<u64>,
+        relay_seen: Vec<DeviceId>,
+    }
+
+    #[test]
+    fn legacy_cbor_paste_record_deserializes_with_none_otp_info() {
+        let dev = DeviceId([0xAB; 16]);
+        let hlc = HlcTimestamp::new(1_735_000_000_000, 1, dev);
+        let legacy = LegacyPasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: *blake3::hash(b"hello legacy").as_bytes(),
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain".into(),
+                inline_data: Some(b"hello legacy".to_vec()),
+                blob_ref: None,
+                size_bytes: 12,
+            }],
+            source_app_id: Some("com.example.Notes".into()),
+            source_app_name: Some("Notes".into()),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: true,
+            is_deleted: false,
+            tags: vec!["legacy".into()],
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 12,
+            expires_at_ms: None,
+            relay_seen: vec![dev],
+        };
+
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&legacy, &mut cbor).expect("encode legacy CBOR");
+        let decoded: PasteRecord =
+            ciborium::from_reader(cbor.as_slice()).expect("decode legacy CBOR");
+        assert_eq!(decoded.id, legacy.id);
+        assert_eq!(decoded.plain_text_preview().as_deref(), Some("hello legacy"));
+        assert!(decoded.otp_info.is_none());
+        assert!(decoded.is_pinned);
+    }
+
+    #[test]
+    fn paste_record_with_otp_info_and_mutations_round_trip() {
+        let dev = DeviceId([0x42; 16]);
+        let hlc = HlcTimestamp::new(1_735_000_000_000, 3, dev);
+        let id = Uuid::now_v7();
+        let rec = PasteRecord {
+            id,
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: *blake3::hash(b"482910").as_bytes(),
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(b"482910".to_vec()),
+                blob_ref: None,
+                size_bytes: 6,
+            }],
+            source_app_id: None,
+            source_app_name: Some("Messages".into()),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: vec![],
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 6,
+            expires_at_ms: Some(1_735_000_300_000),
+            relay_seen: vec![dev],
+            otp_info: Some(OtpInfo {
+                code: "G-482910".into(),
+                normalized_code: "482910".into(),
+                service_name: Some("Google".into()),
+                domain_hint: Some("google.com".into()),
+                channel: OtpChannel::Sms,
+                sender_label: Some("Google".into()),
+                confidence: 96,
+                consumed_at_ms: None,
+            }),
+        };
+
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&rec, &mut cbor).expect("encode CBOR");
+        let decoded: PasteRecord = ciborium::from_reader(cbor.as_slice()).expect("decode CBOR");
+        assert_eq!(decoded, rec);
+
+        // Verify serde rename_all = snake_case on OtpChannel, SmartLens, DetectedEntityKind
+        assert_eq!(serde_json::to_string(&OtpChannel::Imap).unwrap(), "\"imap\"");
+        assert_eq!(serde_json::to_string(&SmartLens::WebContacts).unwrap(), "\"web_contacts\"");
+        assert_eq!(
+            serde_json::to_string(&DetectedEntityKind::TrackingNumber).unwrap(),
+            "\"tracking_number\""
+        );
+
+        let consume = PasteMutation::ConsumeOtp {
+            item_id: id,
+            consumed_at_ms: 1_735_000_050_000,
+            hlc,
+        };
+        let dismiss = PasteMutation::DismissOtp { item_id: id, hlc };
+        assert_eq!(consume.item_id(), id);
+        assert_eq!(consume.hlc(), hlc);
+        assert_eq!(dismiss.item_id(), id);
+        assert_eq!(dismiss.hlc(), hlc);
+
+        let mut m_buf = Vec::new();
+        ciborium::into_writer(&consume, &mut m_buf).expect("encode consume");
+        let m_dec: PasteMutation = ciborium::from_reader(m_buf.as_slice()).expect("decode consume");
+        assert_eq!(m_dec, consume);
+
+        // Verify PasteType wire discriminants 0..=6 remain unchanged
+        for expected in 0u8..=6 {
+            let pt = PasteType::from_u8(expected).expect("valid PasteType");
+            assert_eq!(pt.as_u8(), expected);
+        }
+        assert!(PasteType::from_u8(7).is_none());
+    }
 }

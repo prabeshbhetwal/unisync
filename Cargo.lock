@@ -6581,9 +6581,11 @@ dependencies = [
  "quinn",
  "rand 0.8.8",
  "rcgen",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "rustls",
+ "rustls-pki-types",
  "rustls-webpki",
  "serde",
  "serde_json",
@@ -6595,11 +6597,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "unisync-protocol",
  "unisync-sqlcipher",
  "uuid",
+ "webpki-roots",
  "windows-sys 0.59.0",
  "x25519-dalek",
  "zeroize",
@@ -6633,6 +6637,7 @@ dependencies = [
  "unisync-protocol",
  "uuid",
  "windows",
+ "zeroize",
 ]
 
 [[package]]
@@ -6733,6 +6738,7 @@ version = "0.5.3"
 dependencies = [
  "hex",
  "image",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6741,6 +6747,7 @@ dependencies = [
  "unisync-desktop-clipboard",
  "unisync-protocol",
  "uuid",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

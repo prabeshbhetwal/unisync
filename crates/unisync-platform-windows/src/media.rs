@@ -975,6 +975,7 @@ mod tests {
             total_size_bytes: 128,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
 
         // Without OCR text, plain_text_only on an image must error rather than pasting "image-1000.png"

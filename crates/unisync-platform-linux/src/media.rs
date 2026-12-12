@@ -911,6 +911,7 @@ mod tests {
             total_size_bytes: 64,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
 
         assert!(prepare_linux_text_write(&mk(PasteType::Image, "image-1.png"), true).is_err());

@@ -7,24 +7,47 @@ import {
   type ReactNode,
 } from "react";
 import {
+  Ban,
+  Braces,
+  Clock,
   CloudDownload,
   Code2,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
   File,
+  FileText,
+  Flame,
   Globe,
+  HardDrive,
+  Hash,
   Image,
+  KeyRound,
+  Mail,
+  Package,
   Palette,
+  Phone,
+  ShieldCheck,
   Sparkles,
   Type,
-  ExternalLink,
-  HardDrive,
 } from "lucide-react";
 import {
   bytes,
+  colorContrast,
+  decodeJwtPreview,
+  detectEntities,
+  formatOtpCode,
+  formatOtpCountdown,
   formats,
   httpUrl,
   language,
+  maskOtpCode,
   middleTruncate,
+  plain,
   type Clip,
+  type DetectedEntity,
+  type SmartLens,
 } from "../clips";
 
 export const glyphs = {
@@ -35,6 +58,15 @@ export const glyphs = {
   image: Image,
   file: File,
   html: Sparkles,
+};
+
+export const smartLensGlyphs: Record<SmartLens, typeof KeyRound> = {
+  codes: KeyRound,
+  notes: FileText,
+  web_contacts: Globe,
+  dev_design: Code2,
+  media: Image,
+  files: File,
 };
 
 const Rich = memo(function Rich({ html }: { html: string }) {
@@ -168,14 +200,326 @@ const Picture = memo(function Picture({ item }: { item: Clip }) {
   );
 });
 
+/** Isolated 1s countdown badge so OTP ticking never re-renders the entire feed. */
+function OtpCountdown({ expiresAtMs }: { expiresAtMs?: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!expiresAtMs) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [expiresAtMs]);
+
+  if (!expiresAtMs) return null;
+  const remaining = expiresAtMs - now;
+  const urgent = remaining < 60_000;
+  return (
+    <span className={"pill otp-countdown" + (urgent ? " urgent" : "")}>
+      <Clock aria-hidden="true" />
+      {formatOtpCountdown(expiresAtMs, now)}
+    </span>
+  );
+}
+
+const OtpCardBody = memo(function OtpCardBody({
+  item,
+  detail,
+  onCopyOtp,
+  onBurnOtp,
+  onDismissOtp,
+}: {
+  item: Clip;
+  detail: boolean;
+  onCopyOtp?: (item: Clip) => void;
+  onBurnOtp?: (item: Clip) => void;
+  onDismissOtp?: (item: Clip) => void;
+}) {
+  const [masked, setMasked] = useState(false);
+  const otp = item.otpInfo!;
+  const rawCode = otp.normalizedCode || otp.code;
+  const displayCode = masked ? maskOtpCode(rawCode) : formatOtpCode(rawCode);
+  const channelLabel = otp.channel.toUpperCase();
+
+  return (
+    <div className="otp-smart-card">
+      <div className="otp-header">
+        <span className="pill otp-service">
+          <KeyRound aria-hidden="true" />
+          {otp.serviceName || "Verification code"} · {channelLabel}
+        </span>
+        {otp.domainHint && <span className="domain">{otp.domainHint}</span>}
+        <OtpCountdown expiresAtMs={item.expiresAtMs} />
+      </div>
+      <div className="otp-code-row">
+        <code className={"otp-code-value" + (masked ? " masked" : "")}>
+          {displayCode}
+        </code>
+        <div className="smart-inline-actions" onClick={(e) => e.stopPropagation()}>
+          {onCopyOtp && (
+            <button
+              type="button"
+              className="primary smart-btn"
+              onClick={() => onCopyOtp(item)}
+            >
+              <Copy aria-hidden="true" />
+              Copy
+            </button>
+          )}
+          <button
+            type="button"
+            className="smart-btn"
+            aria-label={masked ? "Reveal code" : "Mask code"}
+            onClick={() => setMasked((m) => !m)}
+          >
+            {masked ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
+            {masked ? "Reveal" : "Mask"}
+          </button>
+          {onBurnOtp && (
+            <button
+              type="button"
+              className="danger smart-btn"
+              onClick={() => onBurnOtp(item)}
+            >
+              <Flame aria-hidden="true" />
+              Burn
+            </button>
+          )}
+          {onDismissOtp && (
+            <button
+              type="button"
+              className="smart-btn"
+              onClick={() => onDismissOtp(item)}
+            >
+              <Ban aria-hidden="true" />
+              Not an OTP
+            </button>
+          )}
+        </div>
+      </div>
+      {detail && otp.senderLabel && (
+        <small className="muted">Sender: {otp.senderLabel}</small>
+      )}
+    </div>
+  );
+});
+
+const HtmlSmartBody = memo(function HtmlSmartBody({
+  item,
+  detail,
+}: {
+  item: Clip;
+  detail: boolean;
+}) {
+  const [showPlain, setShowPlain] = useState(false);
+  if (detail) {
+    return <Rich html={item.text} />;
+  }
+  return (
+    <div className="rich-smart">
+      <div className="rich-toggle-bar" onClick={(e) => e.stopPropagation()}>
+        <div className="mini-segment" role="group" aria-label="Note format preview">
+          <button
+            type="button"
+            aria-pressed={!showPlain}
+            onClick={() => setShowPlain(false)}
+          >
+            Formatted
+          </button>
+          <button
+            type="button"
+            aria-pressed={showPlain}
+            onClick={() => setShowPlain(true)}
+          >
+            Plain
+          </button>
+        </div>
+      </div>
+      {showPlain ? <div className="plain">{plain(item)}</div> : <Rich html={item.text} />}
+    </div>
+  );
+});
+
+function EntityActionPills({
+  entities,
+  onCopyValue,
+}: {
+  entities: DetectedEntity[];
+  onCopyValue?: (value: string, label: string) => void;
+}) {
+  const actionable = entities
+    .filter((e) => e.kind !== "otp" && e.kind !== "color")
+    .slice(0, 4);
+  if (!actionable.length) return null;
+
+  return (
+    <div className="entity-bar" onClick={(e) => e.stopPropagation()}>
+      {actionable.map((ent) => {
+        const key = `${ent.kind}:${ent.value}`;
+        if (ent.kind === "email" && ent.actionUrl) {
+          return (
+            <a key={key} className="entity-pill" href={ent.actionUrl}>
+              <Mail aria-hidden="true" />
+              {ent.value}
+            </a>
+          );
+        }
+        if (ent.kind === "phone" && ent.actionUrl) {
+          return (
+            <a key={key} className="entity-pill" href={ent.actionUrl}>
+              <Phone aria-hidden="true" />
+              {ent.value}
+            </a>
+          );
+        }
+        if (ent.kind === "tracking_number" && ent.actionUrl) {
+          return (
+            <a
+              key={key}
+              className="entity-pill"
+              href={ent.actionUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <Package aria-hidden="true" />
+              {ent.label}
+              <ExternalLink aria-hidden="true" />
+            </a>
+          );
+        }
+        if (ent.kind === "url" && ent.actionUrl) {
+          return (
+            <a
+              key={key}
+              className="entity-pill"
+              href={ent.actionUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <Globe aria-hidden="true" />
+              {ent.label}
+              <ExternalLink aria-hidden="true" />
+            </a>
+          );
+        }
+        if (ent.kind === "uuid") {
+          return (
+            <button
+              key={key}
+              type="button"
+              className="entity-pill"
+              onClick={() => onCopyValue?.(ent.value, ent.label)}
+            >
+              <Hash aria-hidden="true" />
+              {ent.label}
+            </button>
+          );
+        }
+        if (ent.kind === "json") {
+          return (
+            <span key={key} className="entity-pill static">
+              <Braces aria-hidden="true" />
+              {ent.label}
+            </span>
+          );
+        }
+        if (ent.kind === "jwt") {
+          return (
+            <span key={key} className="entity-pill static">
+              <ShieldCheck aria-hidden="true" />
+              {ent.label}
+            </span>
+          );
+        }
+        return null;
+      })}
+    </div>
+  );
+}
+
+const JwtPreviewCard = memo(function JwtPreviewCard({
+  token,
+  detail,
+}: {
+  token: string;
+  detail: boolean;
+}) {
+  const decoded = useMemo(() => decodeJwtPreview(token), [token]);
+  if (!decoded) return <div className="plain">{token}</div>;
+  const expText =
+    decoded.exp !== undefined ? new Date(decoded.exp * 1000).toLocaleString() : undefined;
+
+  return (
+    <div className="jwt-preview">
+      <div className="jwt-head">
+        <span className="pill">
+          <ShieldCheck aria-hidden="true" />
+          JWT · {decoded.alg}
+        </span>
+        {decoded.expired !== undefined && (
+          <span className={"pill " + (decoded.expired ? "jwt-expired" : "cached")}>
+            {decoded.expired ? "Expired" : "Active"}
+          </span>
+        )}
+        {decoded.sub && <small>sub: {decoded.sub}</small>}
+        {decoded.iss && <small>iss: {decoded.iss}</small>}
+      </div>
+      {expText && <small className="muted">Expires: {expText}</small>}
+      {detail ? (
+        <div className="jwt-json-grid">
+          <div className="codeblock">
+            <small>Header</small>
+            <pre>{JSON.stringify(decoded.header, null, 2)}</pre>
+          </div>
+          <div className="codeblock">
+            <small>Payload (decoded locally · unverified)</small>
+            <pre>{JSON.stringify(decoded.payload, null, 2)}</pre>
+          </div>
+        </div>
+      ) : (
+        <div className="jwt-claims">
+          Claims: {decoded.payloadKeys.slice(0, 6).join(", ") || "none"}
+        </div>
+      )}
+    </div>
+  );
+});
+
+export interface ClipViewProps {
+  item: Clip;
+  detail?: boolean;
+  onCopyOtp?: (item: Clip) => void;
+  onBurnOtp?: (item: Clip) => void;
+  onDismissOtp?: (item: Clip) => void;
+  onCopyValue?: (value: string, label: string) => void;
+}
+
 export const ClipView = memo(function ClipView({
   item,
   detail = false,
-}: {
-  item: Clip;
-  detail?: boolean;
-}) {
+  onCopyOtp,
+  onBurnOtp,
+  onDismissOtp,
+  onCopyValue,
+}: ClipViewProps) {
+  const entities = useMemo(() => detectEntities(item), [item]);
   const text = detail ? item.text : item.text.slice(0, 1600);
+
+  if (item.otpInfo && !item.otpDismissed) {
+    return (
+      <OtpCardBody
+        item={item}
+        detail={detail}
+        onCopyOtp={onCopyOtp}
+        onBurnOtp={onBurnOtp}
+        onDismissOtp={onDismissOtp}
+      />
+    );
+  }
+
+  const jwtEntity = entities.find((e) => e.kind === "jwt");
+  if (jwtEntity && (item.kind === "text" || item.kind === "code")) {
+    return <JwtPreviewCard token={jwtEntity.value} detail={detail} />;
+  }
+
   switch (item.kind) {
     case "image":
       return <Picture item={item} />;
@@ -202,14 +546,26 @@ export const ClipView = memo(function ClipView({
     }
     case "color": {
       const c = formats(item.text);
+      const contrast = colorContrast(item.text);
       return (
         <div className="color-preview">
           <span className="swatch-wrap checker">
             <i style={{ backgroundColor: c.RGB }} />
           </span>
-          <span>
+          <span className="color-details">
             <strong>{c.HEX}</strong>
             <small>{c.RGB}</small>
+            <small className="mono">{c.OKLCH}</small>
+            {!detail && (
+              <div className="color-wcag-inline">
+                <span className="pill">
+                  White {contrast.vsWhite}:1 ({contrast.whiteGrade})
+                </span>
+                <span className="pill">
+                  Dark {contrast.vsDark}:1 ({contrast.darkGrade})
+                </span>
+              </div>
+            )}
           </span>
         </div>
       );
@@ -226,25 +582,45 @@ export const ClipView = memo(function ClipView({
             {detail ? item.text : middleTruncate(item.text, 64)}
           </small>
           {url && (
-            <a
-              className="open-link"
-              aria-label={"Open " + url.hostname}
-              href={url.href}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Open link <ExternalLink aria-hidden="true" />
-            </a>
+            <div className="smart-inline-actions" onClick={(e) => e.stopPropagation()}>
+              <a
+                className="open-link"
+                aria-label={"Open " + url.hostname}
+                href={url.href}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open link <ExternalLink aria-hidden="true" />
+              </a>
+            </div>
           )}
         </div>
       );
     }
-    case "code":
-      return <Code text={text} />;
+    case "code": {
+      const jsonEntity = entities.find((e) => e.kind === "json");
+      return (
+        <>
+          {jsonEntity && (
+            <div className="entity-bar" style={{ marginBottom: 6 }}>
+              <span className="entity-pill static">
+                <Braces aria-hidden="true" />
+                {jsonEntity.label}
+              </span>
+            </div>
+          )}
+          <Code text={text} />
+        </>
+      );
+    }
     case "html":
-      // Parse full HTML so tags are never sliced mid-element; CSS line-clamp truncates cards visually.
-      return <Rich html={item.text} />;
+      return <HtmlSmartBody item={item} detail={detail} />;
     default:
-      return <div className="plain">{text}</div>;
+      return (
+        <>
+          <div className="plain">{text}</div>
+          {!detail && <EntityActionPills entities={entities} onCopyValue={onCopyValue} />}
+        </>
+      );
   }
 });

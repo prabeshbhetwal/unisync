@@ -6,9 +6,11 @@ import {
   clip,
   fileClip,
   language,
+  normalizeOtpInfo,
   plain,
   type Clip,
   type FileManifestEntry,
+  type OtpInfo,
 } from "./clips";
 
 const utf8 = new TextEncoder();
@@ -224,7 +226,20 @@ export async function sealClip(session: Session, item: Clip) {
       logical: 0,
       node_id: node,
     };
-  const record = {
+  const otpWire =
+    item.otpInfo && !item.otpDismissed
+      ? {
+          code: item.otpInfo.code,
+          normalized_code: item.otpInfo.normalizedCode,
+          ...(item.otpInfo.serviceName ? { service_name: item.otpInfo.serviceName } : {}),
+          ...(item.otpInfo.domainHint ? { domain_hint: item.otpInfo.domainHint } : {}),
+          channel: item.otpInfo.channel,
+          ...(item.otpInfo.senderLabel ? { sender_label: item.otpInfo.senderLabel } : {}),
+          confidence: item.otpInfo.confidence,
+          ...(item.otpInfo.consumedAtMs ? { consumed_at_ms: item.otpInfo.consumedAtMs } : {}),
+        }
+      : undefined;
+  const record: Record<string, unknown> = {
     id: unhex(item.id.replaceAll("-", ""), 16),
     origin_device_id: node,
     created_hlc: createdClock,
@@ -243,8 +258,9 @@ export async function sealClip(session: Session, item: Clip) {
     ocr_text: null,
     url_title: null,
     total_size_bytes: reps.reduce((sum, r) => sum + r.size_bytes, 0),
-    expires_at_ms: null,
+    expires_at_ms: item.expiresAtMs ?? null,
     relay_seen: [node],
+    ...(otpWire ? { otp_info: otpWire } : {}),
   };
   const id = crypto.randomUUID(),
     nonce = crypto.getRandomValues(new Uint8Array(24));
@@ -351,6 +367,13 @@ export async function openClip(
   const textRepBytes = toByteArray(textRep?.inline_data);
   const textFallback = textRepBytes ? new TextDecoder().decode(textRepBytes) : "";
   const source = "Circle · " + String(r.source_app_name || "Device");
+  const expiresAtMs =
+    typeof r.expires_at_ms === "number" &&
+    Number.isFinite(r.expires_at_ms) &&
+    r.expires_at_ms > 0
+      ? r.expires_at_ms
+      : undefined;
+  const otpInfo: OtpInfo | undefined = normalizeOtpInfo(r.otp_info);
   const common = {
     id: formatUuid(raw),
     created: captured,
@@ -360,6 +383,8 @@ export async function openClip(
     tags: Array.isArray(r.tags)
       ? r.tags.filter((t: unknown) => typeof t === "string")
       : [],
+    ...(expiresAtMs ? { expiresAtMs } : {}),
+    ...(otpInfo ? { otpInfo } : {}),
   };
 
   // Native Desktop/Mobile Image & File clips carry lazy blob_ref descriptors (inline_data is null).
@@ -418,26 +443,37 @@ export async function openClip(
   // RTF records from native devices: prefer the plain Text representation instead of raw RTF control words.
   if (r.primary_type === "Rtf" && textFallback) {
     return {
-      ...clip(textFallback, classify(textFallback), source),
+      ...clip(textFallback, classify(textFallback), source, false),
       ...common,
     };
   }
 
   const primaryBytes = toByteArray(rep?.inline_data) ?? textRepBytes;
-  if (!primaryBytes) return;
+  if (!primaryBytes) {
+    if (otpInfo) {
+      return {
+        ...clip(otpInfo.code, "text", source, false),
+        ...common,
+      };
+    }
+    return;
+  }
   const text = new TextDecoder().decode(primaryBytes);
   const item = clip(
     text,
-    r.primary_type === "Html"
-      ? "html"
-      : r.is_code_snippet
-        ? "code"
-        : r.primary_type === "Color"
-          ? "color"
-          : r.primary_type === "Url"
-            ? "url"
-            : classify(text),
+    otpInfo
+      ? "text"
+      : r.primary_type === "Html"
+        ? "html"
+        : r.is_code_snippet
+          ? "code"
+          : r.primary_type === "Color"
+            ? "color"
+            : r.primary_type === "Url"
+              ? "url"
+              : classify(text),
     source,
+    false,
   );
   return { ...item, ...common };
 }

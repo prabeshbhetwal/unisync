@@ -88,6 +88,16 @@ char *unisync_ffi_decline_transfer(const char *transfer_id, const char *reason);
 char *unisync_ffi_cancel_transfer(const char *transfer_id, const char *reason);
 char *unisync_ffi_configure_transfers(bool auto_accept, const char *download_dir);
 char *unisync_ffi_check_for_updates(const char *feed_url);
+
+// Ephemeral Cross-Device OTP Bridge & Smart Views
+char *unisync_ffi_capture_otp(const char *input_json);
+char *unisync_ffi_consume_otp(const char *item_id, bool burn);
+char *unisync_ffi_dismiss_otp(const char *item_id, bool suppress_sender);
+char *unisync_ffi_list_active_otps(void);
+char *unisync_ffi_get_otp_config(void);
+char *unisync_ffi_set_otp_config(const char *config_json);
+char *unisync_ffi_smart_lens_counts(void);
+
 void unisync_ffi_free_string(char *ptr);
 
 #ifdef __cplusplus

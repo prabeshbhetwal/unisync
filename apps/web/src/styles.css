@@ -524,7 +524,7 @@ header {
   color: var(--accent-onSolid);
 }
 .card-body {
-  max-height: 106px;
+  max-height: 156px;
   overflow: hidden;
   overflow-wrap: anywhere;
 }
@@ -1203,6 +1203,200 @@ dialog::backdrop {
   position: relative;
   z-index: 2;
   font-size: 11px;
+}
+.card.otp-card {
+  border-color: var(--accent-border);
+}
+.card-body.otp-body {
+  max-height: none;
+}
+.otp-smart-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.otp-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.otp-service {
+  color: var(--accent-fg);
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent-border);
+  font-weight: 550;
+}
+.otp-countdown {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-weight: 600;
+}
+.otp-countdown.urgent {
+  color: var(--status-danger-fg);
+  background: color-mix(in srgb, var(--status-danger-solid) 14%, transparent);
+}
+.otp-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.otp-code-value {
+  font-family: var(--mono);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--text-primary);
+  user-select: text;
+}
+.otp-code-value.masked {
+  color: var(--text-secondary);
+  letter-spacing: 0.14em;
+}
+.smart-inline-actions {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.smart-btn {
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 11px;
+  gap: 5px;
+}
+.smart-btn svg {
+  width: 12px;
+  height: 12px;
+}
+.rich-smart {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rich-toggle-bar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: flex-end;
+}
+.mini-segment {
+  display: inline-flex;
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  background: var(--surface-sunken);
+  padding: 1px;
+  gap: 2px;
+}
+.mini-segment button {
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.mini-segment button[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent-fg);
+}
+.entity-bar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.entity-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-base);
+  color: var(--accent-fg);
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.entity-pill svg {
+  width: 12px;
+  height: 12px;
+}
+.entity-pill.static {
+  color: var(--text-secondary);
+  cursor: default;
+}
+.entity-pill:not(.static):hover {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+}
+.color-details {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.color-wcag-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.jwt-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jwt-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.jwt-expired {
+  color: var(--status-danger-fg);
+  background: color-mix(in srgb, var(--status-danger-solid) 14%, transparent);
+}
+.jwt-claims {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.jwt-json-grid {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+}
+.entity-inspector-list {
+  display: grid;
+  gap: 6px;
+}
+.entity-inspector-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.entity-inspector-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
 }
 @media (min-width: 720px) and (max-width: 1023px) {
   .menu {

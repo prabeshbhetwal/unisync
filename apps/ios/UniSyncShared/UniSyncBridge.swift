@@ -117,6 +117,13 @@ private let c_set_clipboard_download_policy = unisync_ios_set_clipboard_download
 private let c_keep_clipboard_item_offline = unisync_ios_keep_clipboard_item_offline
 private let c_rebase_clipboard_paths = unisync_ios_rebase_clipboard_paths
 private let c_clipboard_delivery_status = unisync_ios_clipboard_delivery_status
+private let c_capture_otp = unisync_ffi_capture_otp
+private let c_consume_otp = unisync_ffi_consume_otp
+private let c_dismiss_otp = unisync_ffi_dismiss_otp
+private let c_list_active_otps = unisync_ffi_list_active_otps
+private let c_get_otp_config = unisync_ffi_get_otp_config
+private let c_set_otp_config = unisync_ffi_set_otp_config
+private let c_smart_lens_counts = unisync_ffi_smart_lens_counts
 private let c_free = unisync_ffi_free_string
 #elseif UNISYNC_FFI_LINKED
 @_silgen_name("unisync_ffi_register_keychain_vault") private func c_register_keychain_vault(_ loadCb: KeychainLoadCallback?, _ saveCb: KeychainSaveCallback?, _ freeCb: KeychainFreeCallback?) -> UnsafeMutablePointer<CChar>?
@@ -160,6 +167,13 @@ private let c_free = unisync_ffi_free_string
 @_silgen_name("unisync_ios_keep_clipboard_item_offline") private func c_keep_clipboard_item_offline(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ios_rebase_clipboard_paths") private func c_rebase_clipboard_paths(_ oldDir: UnsafePointer<CChar>, _ sharedDir: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ios_clipboard_delivery_status") private func c_clipboard_delivery_status(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_capture_otp") private func c_capture_otp(_ inputJson: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_consume_otp") private func c_consume_otp(_ itemId: UnsafePointer<CChar>, _ burn: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_dismiss_otp") private func c_dismiss_otp(_ itemId: UnsafePointer<CChar>, _ suppressSender: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_list_active_otps") private func c_list_active_otps() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_get_otp_config") private func c_get_otp_config() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_set_otp_config") private func c_set_otp_config(_ configJson: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_smart_lens_counts") private func c_smart_lens_counts() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_free_string") private func c_free(_ ptr: UnsafeMutablePointer<CChar>?)
 #endif
 
@@ -598,6 +612,64 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         case (nil, let t?): return t.withCString { call(nil, $0) }
         case (nil, nil): return call(nil, nil)
         }
+        #else
+        return unavailable
+        #endif
+    }
+
+    // MARK: - Ephemeral Cross-Device OTP Bridge & Smart Views
+
+    public func captureOtp(_ input: OtpCaptureInput) -> String {
+        #if UNISYNC_FFI_LINKED
+        return withJSON(input) { take(c_capture_otp($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func consumeOtp(_ id: UUID, burn: Bool) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_consume_otp($0, burn)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func dismissOtp(_ id: UUID, suppressSender: Bool) -> String {
+        #if UNISYNC_FFI_LINKED
+        return id.uuidString.withCString { take(c_dismiss_otp($0, suppressSender)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func listActiveOtps() -> String {
+        #if UNISYNC_FFI_LINKED
+        return take(c_list_active_otps())
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func getOtpConfig() -> String {
+        #if UNISYNC_FFI_LINKED
+        return take(c_get_otp_config())
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func setOtpConfig(_ config: OtpConfig) -> String {
+        #if UNISYNC_FFI_LINKED
+        return withJSON(config) { take(c_set_otp_config($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    public func smartLensCounts() -> String {
+        #if UNISYNC_FFI_LINKED
+        return take(c_smart_lens_counts())
         #else
         return unavailable
         #endif

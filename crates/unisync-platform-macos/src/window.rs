@@ -26,6 +26,31 @@ pub unsafe fn make_window_non_activating(ns_window_ptr: *mut c_void) -> Result<(
     }
 }
 
+/// Configures an `NSWindow` / `NSPanel` as a non-activating floating overlay panel
+/// (`NSFloatingWindowLevel` + `NSWindowCollectionBehaviorCanJoinAllSpaces | FullScreenAuxiliary`,
+/// plus `NSPanel.isFloatingPanel`, `becomesKeyOnlyIfNeeded`, and `worksWhenModal`) so floating
+/// OTP pills and overlays appear above full-screen and active apps without stealing focus.
+///
+/// # Safety
+/// `ns_window_ptr` must be a valid Objective-C `NSWindow*` (or `NSPanel*`) pointer.
+pub unsafe fn configure_non_activating_floating_panel(
+    ns_window_ptr: *mut c_void,
+) -> Result<(), PlatformError> {
+    if ns_window_ptr.is_null() {
+        return Err(PlatformError::InvalidArgument(
+            "ns_window_ptr must not be null".into(),
+        ));
+    }
+    let status = ffi::unisync_macos_configure_non_activating_floating_panel(ns_window_ptr);
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(PlatformError::Window(format!(
+            "failed to configure non-activating floating panel (status {status})"
+        )))
+    }
+}
+
 /// Returns the current global cursor position `(x, y)` in screen points (top-left display
 /// origin via CoreGraphics `CGEvent`, falling back to flipped `NSEvent.mouseLocation`).
 pub fn get_cursor_screen_pos() -> (f64, f64) {

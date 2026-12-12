@@ -1576,6 +1576,7 @@ mod tests {
             total_size_bytes: len,
             expires_at_ms: None,
             relay_seen: vec![DeviceId([0x11; 16])],
+            otp_info: None,
         }
     }
 

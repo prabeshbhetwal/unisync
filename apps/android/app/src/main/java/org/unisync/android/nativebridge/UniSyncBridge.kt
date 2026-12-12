@@ -40,9 +40,16 @@ data class PasteItem(
     val thumbnailB64: String? = null,
     val ocrText: String? = null,
     val urlTitle: String? = null,
-    val updatedDeviceId: String? = null
+    val updatedDeviceId: String? = null,
+    val expiresAtMs: Long? = null,
+    val otpInfo: OtpInfo? = null,
+    val smartLens: SmartLens? = null,
+    val detectedEntities: List<DetectedEntity> = emptyList()
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
+    val isOtp: Boolean get() = otpInfo != null
+    fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtMs != null && expiresAtMs <= nowMs
 }
 
 data class PeerInfo(
@@ -252,6 +259,13 @@ object UniSyncBridge {
     private external fun nativeSetPinned(itemId: String, pinned: Boolean): String
     private external fun nativeRevokeDevice(deviceId: String, reason: String): String
     private external fun nativeConfigureRelay(url: String, token: String): String
+    private external fun nativeCaptureOtp(inputJson: String): String
+    private external fun nativeConsumeOtp(itemId: String, burn: Boolean): String
+    private external fun nativeDismissOtp(itemId: String, suppressSender: Boolean): String
+    private external fun nativeListActiveOtps(): String
+    private external fun nativeGetOtpConfig(): String
+    private external fun nativeSetOtpConfig(configJson: String): String
+    private external fun nativeSmartLensCounts(): String
 
     fun registerKeystoreVault(dataDir: String): JSONObject {
         ensureLoaded()
@@ -719,6 +733,84 @@ object UniSyncBridge {
         return res
     }
 
+    fun captureOtp(request: OtpCaptureRequest): Result<PasteItem?> {
+        return try {
+            ensureLoaded()
+            val resp = JSONObject(nativeCaptureOtp(request.toJson().toString()))
+            if (!resp.optBoolean("ok", false)) {
+                return Result.failure(RuntimeException(resp.optString("error", "OTP capture failed")))
+            }
+            val data = resp.optJSONObject("data")
+            val item = data?.let { parsePasteItem(it) }
+            if (item != null) bumpStateVersion()
+            Result.success(item)
+        } catch (e: UnsatisfiedLinkError) {
+            Result.failure(RuntimeException("OTP bridge unavailable in this build", e))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun consumeOtp(itemId: String, burn: Boolean = false): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeConsumeOtp(itemId, burn))
+        if (res.optBoolean("ok", false)) bumpStateVersion()
+        return res
+    }
+
+    fun dismissOtp(itemId: String, suppressSender: Boolean = false): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeDismissOtp(itemId, suppressSender))
+        if (res.optBoolean("ok", false)) bumpStateVersion()
+        return res
+    }
+
+    fun listActiveOtps(): List<PasteItem> {
+        if (!libraryLoaded) return emptyList()
+        return runCatching {
+            val resp = JSONObject(nativeListActiveOtps())
+            if (!resp.optBoolean("ok", false)) return emptyList()
+            val arr = resp.optJSONArray("data") ?: return emptyList()
+            (0 until arr.length()).map { parsePasteItem(arr.getJSONObject(it)) }
+        }.getOrDefault(emptyList())
+    }
+
+    fun getOtpConfig(): OtpConfig? {
+        if (!libraryLoaded) return null
+        return runCatching {
+            val resp = JSONObject(nativeGetOtpConfig())
+            if (!resp.optBoolean("ok", false)) return null
+            val data = resp.optJSONObject("data") ?: return null
+            parseOtpConfig(data)
+        }.getOrNull()
+    }
+
+    fun setOtpConfig(config: OtpConfig): Result<OtpConfig> {
+        return try {
+            ensureLoaded()
+            val resp = JSONObject(nativeSetOtpConfig(config.toJson().toString()))
+            if (!resp.optBoolean("ok", false)) {
+                return Result.failure(RuntimeException(resp.optString("error", "Couldn't save OTP settings")))
+            }
+            val data = resp.optJSONObject("data")
+            bumpStateVersion()
+            Result.success(if (data != null) parseOtpConfig(data) else config)
+        } catch (e: UnsatisfiedLinkError) {
+            Result.failure(RuntimeException("OTP settings unavailable in this build", e))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun smartLensCounts(): Map<SmartLens, Int> {
+        if (!libraryLoaded) return emptyMap()
+        return runCatching {
+            val resp = JSONObject(nativeSmartLensCounts())
+            if (!resp.optBoolean("ok", false)) return emptyMap()
+            parseSmartLensCounts(resp.optJSONObject("data"))
+        }.getOrDefault(emptyMap())
+    }
+
     private fun JSONObject.takeLong(key: String): Long? =
         if (has(key) && !isNull(key)) optLong(key) else null
 
@@ -750,7 +842,11 @@ object UniSyncBridge {
             thumbnailB64 = o.optNonBlankString("thumbnail_b64"),
             ocrText = o.optNonBlankString("ocr_text"),
             urlTitle = o.optNonBlankString("url_title"),
-            updatedDeviceId = o.optNonBlankString("updated_device_id")
+            updatedDeviceId = o.optNonBlankString("updated_device_id"),
+            expiresAtMs = o.takeLong("expires_at_ms"),
+            otpInfo = parseOtpInfo(o.optJSONObject("otp_info")),
+            smartLens = SmartLens.fromWire(o.optNonBlankString("smart_lens")),
+            detectedEntities = parseDetectedEntities(o.optJSONArray("detected_entities"))
         )
     }
 }

@@ -322,6 +322,7 @@ impl UniSyncEngine {
             .accept_replica(&state, live.then_some(from_peer))?;
         if let Some((record, applied_live)) = changed {
             self.clock.observe(record.updated_hlc);
+            self.maybe_emit_remote_otp_event(&record);
             let event = if applied_live {
                 EngineEvent::RemotePasteReceived(record)
             } else {
@@ -887,6 +888,7 @@ mod tests {
             total_size_bytes: 0,
             expires_at_ms: None,
             relay_seen: Vec::new(),
+            otp_info: None,
         };
         assert!(engine.browser_relay_key(SharingScope::Circle, &sample).is_none());
 

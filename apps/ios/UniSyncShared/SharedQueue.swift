@@ -463,3 +463,363 @@ public enum SharedImportQueue {
         return try body()
     }
 }
+
+// MARK: - Ephemeral App Group OTP Queue (Shortcuts / AppIntent background handoff)
+
+public struct SharedOtpCaptureRequest: Codable, Identifiable, Equatable, Sendable {
+    public var id: UUID
+    public var input: OtpCaptureInput
+    public var createdAt: Date
+
+    public init(id: UUID = UUID(), input: OtpCaptureInput, createdAt: Date = Date()) {
+        self.id = id
+        self.input = input
+        self.createdAt = createdAt
+    }
+}
+
+/// Ephemeral, POSIX-locked App Group queue used by `CaptureOtpIntent` when the main UniSync app
+/// is suspended and cannot immediately run the Rust engine.
+///
+/// Privacy invariant:
+/// - Entries expire automatically after `maxLifetimeSeconds` (5 minutes) and are deleted on sight.
+/// - Every drained entry is deleted immediately from disk once fed to `UniSyncIOSBridge.captureOtp`.
+public enum SharedOtpQueue {
+    private static let directoryName = "otp-queue"
+    private static let lockFileName = "otp-queue.lock"
+    private static let maxLifetimeSeconds: TimeInterval = 300
+
+    private static var encoder: JSONEncoder {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        return enc
+    }
+
+    private static var decoder: JSONDecoder {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return dec
+    }
+
+    private static func queueDirectory(overrideRoot: URL? = nil) throws -> (dir: URL, lock: URL) {
+        let base: URL
+        if let overrideRoot {
+            base = overrideRoot
+        } else {
+            let paths = try UniSyncSharedContainer.ensureSharedPaths()
+            base = paths.root
+        }
+        let dir = base.appending(path: directoryName, directoryHint: .isDirectory)
+        let lock = base.appending(path: lockFileName)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var mutableDir = dir
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableDir.setResourceValues(values)
+        return (dir, lock)
+    }
+
+    @discardableResult
+    public static func enqueue(
+        _ input: OtpCaptureInput,
+        overrideRoot: URL? = nil,
+        now: Date = Date()
+    ) throws -> SharedOtpCaptureRequest {
+        let (dir, lock) = try queueDirectory(overrideRoot: overrideRoot)
+        let request = SharedOtpCaptureRequest(input: input, createdAt: now)
+        try withLock(lock) {
+            pruneExpiredUnlocked(in: dir, now: now)
+            let data = try encoder.encode(request)
+            let fileURL = dir.appending(path: "\(request.id.uuidString).json")
+            try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+        if overrideRoot == nil {
+            UniSyncSharedContainer.postQueueChangedNotification()
+        }
+        return request
+    }
+
+    /// Atomically drains and removes all non-expired pending OTP capture requests.
+    public static func drainAll(
+        overrideRoot: URL? = nil,
+        now: Date = Date()
+    ) -> [SharedOtpCaptureRequest] {
+        guard let (dir, lock) = try? queueDirectory(overrideRoot: overrideRoot) else { return [] }
+        return (try? withLock(lock) {
+            let manager = FileManager.default
+            guard let files = try? manager.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
+                return []
+            }
+            var requests: [SharedOtpCaptureRequest] = []
+            for file in files where file.pathExtension == "json" {
+                defer { try? manager.removeItem(at: file) }
+                guard let data = try? Data(contentsOf: file),
+                      let req = try? decoder.decode(SharedOtpCaptureRequest.self, from: data) else {
+                    continue
+                }
+                if now.timeIntervalSince(req.createdAt) <= maxLifetimeSeconds {
+                    requests.append(req)
+                }
+            }
+            return requests.sorted { $0.createdAt < $1.createdAt }
+        }) ?? []
+    }
+
+    public static func pendingCount(overrideRoot: URL? = nil, now: Date = Date()) -> Int {
+        guard let (dir, lock) = try? queueDirectory(overrideRoot: overrideRoot) else { return 0 }
+        return (try? withLock(lock) {
+            pruneExpiredUnlocked(in: dir, now: now)
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            return files.filter { $0.pathExtension == "json" }.count
+        }) ?? 0
+    }
+
+    private static func pruneExpiredUnlocked(in dir: URL, now: Date) {
+        let manager = FileManager.default
+        guard let files = try? manager.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for file in files where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  let req = try? decoder.decode(SharedOtpCaptureRequest.self, from: data) else {
+                try? manager.removeItem(at: file)
+                continue
+            }
+            if now.timeIntervalSince(req.createdAt) > maxLifetimeSeconds {
+                try? manager.removeItem(at: file)
+            }
+        }
+    }
+
+    private static func withLock<T>(_ lockURL: URL, _ body: () throws -> T) throws -> T {
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer {
+            _ = UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_UN)
+            close(fd)
+        }
+        if UniSyncSharedContainer.flockRetryingEINTR(fd, LOCK_EX) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return try body()
+    }
+}
+
+// MARK: - OTP Capture Pipeline (Shared by AppIntent, Shortcuts, and Tests)
+
+public enum OtpCaptureOutcome: Equatable, Sendable {
+    case synced(item: PasteItem)
+    case queuedForSync(serviceName: String?)
+    case noCodeFound
+    case failed(String)
+
+    public var dialogMessage: String {
+        switch self {
+        case .synced(let item):
+            if let service = item.otpInfo?.serviceName, !service.isEmpty {
+                return "Synced verification code for \(service) to your Circle"
+            }
+            return "Synced verification code to your Circle"
+        case .queuedForSync(let service):
+            if let service, !service.isEmpty {
+                return "Queued verification code for \(service) to sync with your Circle"
+            }
+            return "Queued verification code to sync with your Circle"
+        case .noCodeFound:
+            return "No verification code found"
+        case .failed(let message):
+            return message
+        }
+    }
+}
+
+public enum OtpCapturePipeline {
+    /// Captures an incoming SMS/Email/Notification message locally via `UniSyncIOSBridge.captureOtp`,
+    /// falling back safely to the App Group `SharedOtpQueue` if the main app engine is suspended.
+    public static func capture(
+        messageText: String,
+        sender: String? = nil,
+        channel: OtpChannel = .shortcut,
+        bridge: UniSyncIOSBridge = .shared,
+        overrideQueueRoot: URL? = nil
+    ) -> OtpCaptureOutcome {
+        let trimmedText = messageText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else {
+            return .noCodeFound
+        }
+        let cleanSender = sender?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = OtpCaptureInput(
+            rawText: trimmedText,
+            sender: (cleanSender?.isEmpty == false) ? cleanSender : nil,
+            channel: channel
+        )
+
+        if bridge.available {
+            let direct = decodeCaptureResponse(bridge.captureOtp(input))
+            switch direct {
+            case .synced(let item):
+                return .synced(item: item)
+            case .noCodeFound:
+                return .noCodeFound
+            case .engineUnavailable:
+                // Main app engine is suspended; try transient lock-owned engine or fall back to App Group queue.
+                if let transient = tryTransientEngineCapture(input: input, bridge: bridge) {
+                    return transient
+                }
+            case .failed(let err):
+                return .failed(err)
+            }
+        }
+
+        // Pre-filter before queuing so non-OTP messages never touch disk in the App Group queue.
+        guard let fallbackInfo = extractFallbackOtp(from: trimmedText, sender: input.sender, channel: channel) else {
+            return .noCodeFound
+        }
+
+        // Only persist the code-only minimal text if we must hand off to a suspended main app.
+        let sanitizedInput = OtpCaptureInput(
+            rawText: "Verification code: \(fallbackInfo.code)",
+            sender: fallbackInfo.serviceName ?? input.sender,
+            channel: channel,
+            receivedAtMs: input.receivedAtMs
+        )
+        do {
+            _ = try SharedOtpQueue.enqueue(sanitizedInput, overrideRoot: overrideQueueRoot)
+            return .queuedForSync(serviceName: fallbackInfo.serviceName)
+        } catch {
+            return .failed("Could not queue verification code: \(error.localizedDescription)")
+        }
+    }
+
+    private enum DirectDecodeResult {
+        case synced(PasteItem)
+        case noCodeFound
+        case engineUnavailable
+        case failed(String)
+    }
+
+    private static func decodeCaptureResponse(_ json: String) -> DirectDecodeResult {
+        guard let data = json.data(using: .utf8),
+              let result = try? JSONDecoder().decode(NativeResult<NativeRecord?>.self, from: data) else {
+            return .engineUnavailable
+        }
+        if result.ok {
+            if let record = result.data ?? nil {
+                return .synced(record.item)
+            }
+            return .noCodeFound
+        }
+        let err = result.error ?? "Engine unavailable"
+        let lower = err.lowercased()
+        if lower.contains("not running") || lower.contains("unavailable") || lower.contains("not started") {
+            return .engineUnavailable
+        }
+        return .failed(err)
+    }
+
+    private static func tryTransientEngineCapture(
+        input: OtpCaptureInput,
+        bridge: UniSyncIOSBridge
+    ) -> OtpCaptureOutcome? {
+        guard UniSyncSharedContainer.isAvailable else { return nil }
+        let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
+        guard let lock = try? DataDirOwnerLock.tryAcquire(in: resolution.directory, role: "ios-shortcut-intent") else {
+            return nil
+        }
+        defer {
+            _ = bridge.stop()
+            lock.release()
+        }
+        _ = bridge.registerSharedKeychainVault()
+        let startResp = bridge.start(dataDir: resolution.directory.path, deviceName: "iOS Shortcuts", lowMemory: true)
+        guard startResp.contains(#""ok":true"#) else {
+            return nil
+        }
+        let captureResp = bridge.captureOtp(input)
+        switch decodeCaptureResponse(captureResp) {
+        case .synced(let item):
+            // Give the engine a brief beat to flush encrypted sync frames if peers are online.
+            Thread.sleep(forTimeInterval: 0.35)
+            return .synced(item: item)
+        case .noCodeFound:
+            return .noCodeFound
+        case .engineUnavailable:
+            return nil
+        case .failed(let err):
+            return .failed(err)
+        }
+    }
+
+    /// Lightweight local Swift OTP extractor used ONLY when the Rust FFI engine is unlinked
+    /// (previews/unit tests) or suspended so non-OTP messages are never queued to disk.
+    public static func extractFallbackOtp(
+        from rawText: String,
+        sender: String? = nil,
+        channel: OtpChannel = .shortcut
+    ) -> OtpInfo? {
+        let lower = rawText.lowercased()
+        let otpKeywords = [
+            "verification code", "security code", "one-time", "one time",
+            "passcode", "otp", "2fa", "auth code", "login code", "sign-in code",
+            "sign in code", "confirm code", "code is", "code:", "pin is"
+        ]
+        guard otpKeywords.contains(where: { lower.contains($0) }) else {
+            return nil
+        }
+        guard let matchRange = rawText.range(
+            of: #"(?<![A-Za-z0-9])(?:[A-Z]-)?\d{4,8}(?![A-Za-z0-9])"#,
+            options: .regularExpression
+        ) else {
+            return nil
+        }
+        let code = String(rawText[matchRange])
+        let normalized = code.filter { $0.isLetter || $0.isNumber }
+        guard normalized.count >= 4 else { return nil }
+
+        let inferredService = inferServiceName(from: rawText, sender: sender)
+        return OtpInfo(
+            code: code,
+            normalizedCode: normalized,
+            serviceName: inferredService,
+            channel: channel,
+            senderLabel: sender,
+            confidence: 88
+        )
+    }
+
+    private static func inferServiceName(from rawText: String, sender: String?) -> String? {
+        if let sender {
+            let trimmed = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !trimmed.allSatisfy({ $0.isNumber || $0 == "+" || $0 == "-" || $0 == " " }) {
+                if let atIdx = trimmed.firstIndex(of: "@") {
+                    let domain = trimmed[trimmed.index(after: atIdx)...]
+                    if let firstLabel = domain.split(separator: ".").first, !firstLabel.isEmpty {
+                        return String(firstLabel).capitalized
+                    }
+                }
+                return trimmed
+            }
+        }
+        let knownServices = [
+            "GitHub", "Google", "Apple", "Microsoft", "Amazon", "Stripe",
+            "Chase", "PayPal", "Slack", "Discord", "Notion", "Cloudflare",
+            "OpenAI", "Linear", "Figma", "Vercel", "AWS", "Okta", "Duo"
+        ]
+        for service in knownServices where rawText.localizedCaseInsensitiveContains(service) {
+            return service
+        }
+        return nil
+    }
+}

@@ -47,6 +47,7 @@ import { api } from "./api";
 import { AppearanceControls } from "./appearance";
 import { Brand } from "./brand";
 import { copyValue, formatSize, presenceDetail, timeAgo, Transport } from "./clips";
+import { OtpSettingsSection } from "./OtpSettingsSection";
 import type {
   Appearance,
   ClipboardDownloadMode,
@@ -2152,6 +2153,7 @@ export function SendFilesPage({
 const settingsAnchors = [
   ["settings-general", "General"],
   ["settings-clipboard", "Sync & Clipboard"],
+  ["settings-otp", "OTP & Codes"],
   ["settings-privacy", "Privacy"],
   ["settings-updates", "Updates & About"],
   ["settings-advanced", "Advanced"],
@@ -2724,6 +2726,8 @@ export function Settings({
               </div>
             </div>
           </Section>
+
+          <OtpSettingsSection run={run} notify={notify} />
         </div>
 
         <div className="ws-settings-col">

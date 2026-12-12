@@ -5,6 +5,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,22 +17,28 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
@@ -39,6 +46,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.ParsedColor
@@ -58,6 +66,7 @@ import java.util.Locale
 
 @Composable
 fun kindIcon(kind: ClipKind): ImageVector = when (kind) {
+    ClipKind.OTP -> UniSyncIcons.OtpKey
     ClipKind.TEXT -> UniSyncIcons.TypeText
     ClipKind.CODE -> UniSyncIcons.TypeCode
     ClipKind.URL -> UniSyncIcons.TypeUrl
@@ -72,6 +81,7 @@ fun kindIcon(kind: ClipKind): ImageVector = when (kind) {
 fun kindTint(kind: ClipKind): Color {
     val t = UniSyncTheme.colors.contentType
     return when (kind) {
+        ClipKind.OTP -> UniSyncTheme.colors.accent.fg
         ClipKind.TEXT -> t.text
         ClipKind.CODE -> t.code
         ClipKind.URL -> t.url
@@ -288,22 +298,41 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String) 
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                ColorSwatch(parsed?.color ?: Color.Transparent, size = 28.dp)
-                Column {
-                    Text(
-                        text = parsed?.hex ?: text.trim(),
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = c.text.primary
-                    )
+                ColorSwatch(parsed?.color ?: Color.Transparent, size = 34.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = parsed?.hex ?: text.trim(),
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.text.primary
+                        )
+                        if (parsed != null) {
+                            val lum = parsed.color.luminance().toDouble()
+                            val vsWhite = (1.0 + 0.05) / (lum + 0.05)
+                            val vsBlack = (lum + 0.05) / 0.05
+                            val bestGrade = if (maxOf(vsWhite, vsBlack) >= 7.0) "AAA" else if (maxOf(vsWhite, vsBlack) >= 4.5) "AA" else "Low"
+                            UniSyncPill("WCAG $bestGrade", style = if (bestGrade == "Low") PillStyle.WARNING else PillStyle.SUCCESS, uppercase = false)
+                        }
+                    }
                     if (parsed != null) {
-                        Text(text = parsed.rgb, style = UniSyncCaption, color = c.text.tertiary)
+                        Text(
+                            text = parsed.oklch,
+                            fontFamily = FontFamily.Monospace,
+                            style = UniSyncCaption,
+                            color = c.text.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
         }
 
-        ClipKind.RICH, ClipKind.TEXT -> {
+        ClipKind.OTP, ClipKind.RICH, ClipKind.TEXT -> {
             Text(
                 text = text,
                 style = MaterialTheme.typography.bodyMedium,
@@ -369,8 +398,41 @@ private fun CardPills(item: PasteItem, kind: ClipKind) {
     }
 }
 
+@Composable
+private fun RichFormatToggle(
+    plainSelected: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    val c = UniSyncTheme.colors
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(c.surface.overlay)
+            .border(1.dp, c.border.subtle, CircleShape)
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        listOf(false to "Formatted", true to "Plain").forEach { (isPlain, label) ->
+            val selected = plainSelected == isPlain
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (selected) c.accent.subtle else Color.Transparent)
+                    .clickable(role = Role.Tab) { onToggle(isPlain) }
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = label,
+                    style = UniSyncCaption,
+                    color = if (selected) c.accent.fg else c.text.secondary
+                )
+            }
+        }
+    }
+}
+
 /**
- * List card for any of the 7 content types (DESIGN.md §7.1): meta row · body · pills · actions.
+ * List card for UniSync Smart Views: meta row · body · rich toggle / entity chips · pills · actions.
  * Tap = copy, long-press or `⋯` = detail sheet, with full TalkBack customActions.
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -384,11 +446,16 @@ fun ClipCard(
     onShare: () -> Unit,
     onDelete: () -> Unit,
     onOpenDetail: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCopyPlain: () -> Unit = onCopy,
+    onActivateEntity: (DetectedEntity) -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val kind = item.kind()
+    val hasRichFormat = kind == ClipKind.RICH || item.clipboardHtml != null
+    var plainMode by remember(item.id) { mutableStateOf(false) }
+    val activeCopy = if (hasRichFormat && plainMode) onCopyPlain else onCopy
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
     val time = relativeTime(item.updatedMs, nowMs)
     val summary = item.displayText().take(80)
@@ -400,7 +467,7 @@ fun ClipCard(
         if (item.isPinned) append(" Pinned.")
     }
     val accessibilityActions = buildList {
-        add(CustomAccessibilityAction("Copy") { onCopy(); true })
+        add(CustomAccessibilityAction("Copy") { activeCopy(); true })
         add(CustomAccessibilityAction("Details") { onOpenDetail(); true })
         add(CustomAccessibilityAction(if (item.isPinned) "Unpin" else "Pin") { onTogglePin(); true })
         add(CustomAccessibilityAction("Share") { onShare(); true })
@@ -415,7 +482,7 @@ fun ClipCard(
             .fillMaxWidth()
             .semantics { customActions = accessibilityActions },
         containerColor = c.surface.raised,
-        onClick = onCopy,
+        onClick = activeCopy,
         onLongClick = onOpenDetail
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -443,7 +510,14 @@ fun ClipCard(
                 }
                 Text(text = time, style = UniSyncCaption, color = c.text.tertiary)
             }
+            if (hasRichFormat) {
+                RichFormatToggle(plainSelected = plainMode, onToggle = { plainMode = it })
+            }
             CardBody(item, kind, descriptionLabel = label)
+            SmartEntityChipsRow(
+                entities = item.detectedEntities,
+                onActivate = onActivateEntity
+            )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { CardPills(item, kind) }
@@ -453,7 +527,7 @@ fun ClipCard(
                 onClick = onTogglePin,
                 tint = if (item.isPinned) c.accent.fg else c.text.secondary
             )
-            UniSyncIconButton(UniSyncIcons.Copy, "Copy", onCopy)
+            UniSyncIconButton(UniSyncIcons.Copy, if (hasRichFormat && plainMode) "Copy plain text" else "Copy", activeCopy)
             UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
             UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
             UniSyncIconButton(UniSyncIcons.Delete, "Remove", onDelete, tint = c.status.danger.fg)

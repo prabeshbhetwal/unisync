@@ -9,10 +9,20 @@ import type {
   DiscoveredPeerDto,
   FileTransferDto,
   HistorySummary,
+  ImapOtpConfigInputDto,
+  ImapOtpSummaryDto,
+  ImapTestResultDto,
+  NativeHostRegistrationDto,
+  OtpArrivalEventDto,
+  OtpCaptureInputDto,
+  OtpCaptureStatusDto,
+  OtpConfigDto,
+  OtpExpiredEventDto,
   PairingOfferDto,
   PasteItemDto,
   PasteType,
   PluginDto,
+  SmartLens,
   StatusDto,
   UpdateCheckDto,
   UpdateProgressDto,
@@ -20,12 +30,14 @@ import type {
 
 export const api = {
   getStatus: () => invoke<StatusDto>("get_status"),
+  getAppearance: () => invoke<Appearance>("get_appearance"),
 
   searchItems: (params: {
     query?: string;
     tag?: string | null;
     pasteType?: PasteType | null;
     kind?: ClipKind | null;
+    smartLens?: SmartLens | null;
     pinnedOnly?: boolean;
     limit?: number;
     offset?: number;
@@ -35,6 +47,27 @@ export const api = {
       tag: params.tag || null,
       pasteType: params.pasteType || null,
       kind: params.kind || null,
+      smartLens: params.smartLens || null,
+      pinnedOnly: params.pinnedOnly ?? false,
+      limit: params.limit ?? 80,
+      offset: params.offset ?? 0,
+    }),
+  listItems: (params: {
+    query?: string;
+    tag?: string | null;
+    pasteType?: PasteType | null;
+    kind?: ClipKind | null;
+    smartLens?: SmartLens | null;
+    pinnedOnly?: boolean;
+    limit?: number;
+    offset?: number;
+  }) =>
+    invoke<PasteItemDto[]>("list_items", {
+      query: params.query || null,
+      tag: params.tag || null,
+      pasteType: params.pasteType || null,
+      kind: params.kind || null,
+      smartLens: params.smartLens || null,
       pinnedOnly: params.pinnedOnly ?? false,
       limit: params.limit ?? 80,
       offset: params.offset ?? 0,
@@ -57,6 +90,30 @@ export const api = {
   fileItemAction: (itemId: string, action: "open" | "download") =>
     invoke<string | null>("file_item_action", { itemId, action }),
   openLink: (itemId: string) => invoke<void>("open_link", { itemId }),
+  openActionUrl: (url: string) => invoke<void>("open_action_url", { url }),
+
+  // Ephemeral OTP Bridge & Floating Pill
+  listActiveOtps: () => invoke<PasteItemDto[]>("list_active_otps"),
+  captureOtp: (input: OtpCaptureInputDto) => invoke<PasteItemDto | null>("capture_otp", { input }),
+  copyOtpItem: (itemId: string) => invoke<string>("copy_otp_item", { itemId }),
+  consumeOtp: (itemId: string, burn = false) =>
+    invoke<boolean>("consume_otp", { itemId, burn }),
+  dismissOtp: (itemId: string, suppressSender = false) =>
+    invoke<boolean>("dismiss_otp", { itemId, suppressSender }),
+  pasteOtpItem: (itemId: string) => invoke<void>("paste_otp_item", { itemId }),
+  getOtpConfig: () => invoke<OtpConfigDto>("get_otp_config"),
+  setOtpConfig: (config: OtpConfigDto) => invoke<OtpConfigDto>("set_otp_config", { config }),
+  testImapOtp: (config: ImapOtpConfigInputDto) =>
+    invoke<ImapTestResultDto>("test_imap_otp", { config }),
+  configureImapOtp: (config: ImapOtpConfigInputDto) =>
+    invoke<ImapOtpSummaryDto>("configure_imap_otp", { config }),
+  getOtpCaptureStatus: () => invoke<OtpCaptureStatusDto>("get_otp_capture_status"),
+  requestNotificationAccess: () => invoke<OtpCaptureStatusDto>("request_notification_access"),
+  registerBrowserNativeHost: (chromeExtensionIds?: string[] | null) =>
+    invoke<NativeHostRegistrationDto>("register_browser_native_host", {
+      chromeExtensionIds: chromeExtensionIds ?? null,
+    }),
+  hideOtpPill: () => invoke<void>("hide_otp_pill"),
   copyValue: (value: string, promoteItemId?: string | null) =>
     invoke<PasteItemDto | null>("copy_value", {
       value,
@@ -257,4 +314,13 @@ export const api = {
 
   onShowUpdateTab: (handler: () => void): Promise<UnlistenFn> =>
     listen("unisync://open-updates", () => handler()),
+
+  onOtpArrival: (handler: (event: OtpArrivalEventDto) => void): Promise<UnlistenFn> =>
+    listen<OtpArrivalEventDto>("otp-arrival", ({ payload }) => handler(payload)),
+
+  onOtpExpired: (handler: (event: OtpExpiredEventDto) => void): Promise<UnlistenFn> =>
+    listen<OtpExpiredEventDto>("otp-expired", ({ payload }) => handler(payload)),
+
+  onOtpConfigChanged: (handler: (config: OtpConfigDto) => void): Promise<UnlistenFn> =>
+    listen<OtpConfigDto>("otp-config-changed", ({ payload }) => handler(payload)),
 };
