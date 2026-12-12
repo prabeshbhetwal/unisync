@@ -19,6 +19,7 @@ import org.unisync.android.clipboard.openAttachment
 import org.unisync.android.clipboard.receivedAttachment
 import org.unisync.android.clipboard.shareAttachments
 import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
@@ -115,6 +116,61 @@ class ClipActions internal constructor(
             hapticReject()
         }
         message(if (ok) "Copied" else "Couldn't copy this value")
+    }
+
+    fun copyOtp(item: PasteItem, burnAfterPaste: Boolean = false) {
+        val otp = item.otpInfo ?: return copy(item)
+        val ok = runCatching { context.writeTextClip("UniSync Code", otp.normalizedCode, sensitive = true) }.isSuccess
+        if (ok) {
+            hapticConfirm()
+            scope.launch(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn = burnAfterPaste) }
+            }
+            message(if (burnAfterPaste) "Code copied & burned" else "Verification code copied")
+        } else {
+            hapticReject()
+            message("Couldn't copy verification code")
+        }
+    }
+
+    fun burnOtp(item: PasteItem) {
+        hapticConfirm()
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn = true).optBoolean("ok", false) }
+                    .getOrDefault(false)
+            }
+            if (ok) {
+                message("Verification code burned")
+            } else {
+                hapticReject()
+                message("Couldn't burn verification code")
+            }
+        }
+    }
+
+    fun dismissOtp(item: PasteItem, suppressSender: Boolean = true) {
+        hapticConfirm()
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.dismissOtp(item.id, suppressSender = suppressSender).optBoolean("ok", false) }
+                    .getOrDefault(false)
+            }
+            if (ok) {
+                message(if (suppressSender) "Dismissed · sender muted for OTPs" else "Marked as not an OTP")
+            } else {
+                hapticReject()
+                message("Couldn't dismiss verification code")
+            }
+        }
+    }
+
+    fun activateEntity(entity: DetectedEntity, sourceItem: PasteItem? = null) {
+        if (!entity.actionUrl.isNullOrBlank() && openEntityAction(context, entity)) {
+            hapticConfirm()
+        } else {
+            copyValue(entity.value, sourceItem = sourceItem)
+        }
     }
 
     fun togglePin(item: PasteItem) {

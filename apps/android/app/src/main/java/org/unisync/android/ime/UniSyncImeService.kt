@@ -44,8 +44,11 @@ import org.unisync.android.ui.state.ImageThumbnailCache
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
+import org.unisync.android.ui.state.formatOtpCode
+import org.unisync.android.ui.state.formatOtpCountdown
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.relativeTime
@@ -66,6 +69,7 @@ class UniSyncImeService : InputMethodService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var colors: UniSyncExtendedColors? = null
+    private var otpBannerContainer: LinearLayout? = null
     private var listContainer: LinearLayout? = null
     private var chipRow: LinearLayout? = null
     private var e2eeLabel: TextView? = null
@@ -193,6 +197,16 @@ class UniSyncImeService : InputMethodService() {
             }
         )
         root.addView(header)
+
+        // Active OTP 1-tap insertion banner (shown whenever an unexpired OTP is available)
+        val otpBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            visibility = View.GONE
+        }
+        otpBannerContainer = otpBanner
+        root.addView(otpBanner)
 
         // Filter chips: Recent · Pinned (>= 48 dp touch height)
         val chips = LinearLayout(this).apply {
@@ -339,18 +353,80 @@ class UniSyncImeService : InputMethodService() {
         refreshJob?.cancel()
         refreshJob = scope.launch {
             if (!UniSyncForegroundService.awaitEngine()) return@launch
-            val (status, items) = withContext(Dispatchers.IO) {
+            val (status, items, activeOtps) = withContext(Dispatchers.IO) {
                 val s = UniSyncBridge.status.value ?: runCatching { UniSyncBridge.getStatus() }.getOrNull()
                 val list = runCatching { UniSyncBridge.searchItems("", showPinned, 30) }.getOrDefault(emptyList())
-                s to list
+                val otps = runCatching { UniSyncBridge.listActiveOtps() }.getOrDefault(emptyList())
+                Triple(s, list, otps)
             }
             val relayActive = UniSyncBridge.relayConfigured.value ||
                 status?.relayConfigured == true ||
                 UniSyncPrefs.relayActive(this@UniSyncImeService)
             val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
             e2eeLabel?.text = chip.label
+            renderActiveOtpBanner(c, activeOtps)
             renderItems(c, items)
         }
+    }
+
+    private fun renderActiveOtpBanner(c: UniSyncExtendedColors, activeOtps: List<PasteItem>) {
+        val banner = otpBannerContainer ?: return
+        banner.removeAllViews()
+        val now = System.currentTimeMillis()
+        val otpItem = activeOtps.firstOrNull { it.otpInfo != null && !it.isExpired(now) }
+        val otp = otpItem?.otpInfo
+        if (otpItem == null || otp == null) {
+            banner.visibility = View.GONE
+            return
+        }
+        banner.visibility = View.VISIBLE
+        val masked = UniSyncPrefs.otpMaskByDefault(this)
+        val displayCode = if (masked) maskOtpCode(otp.code) else formatOtpCode(otp.code)
+        val service = otp.serviceName?.takeIf { it.isNotBlank() } ?: "Verification code"
+        val countdown = formatOtpCountdown(otpItem.expiresAtMs, now)
+
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = rippleBg(c.accent.subtle.argb(), 12f, c.accent.border.argb(), c.accent.ring.argb())
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Insert $service code $displayCode, expires in $countdown"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener {
+                val inserted = currentInputConnection?.commitText(otp.normalizedCode, 1) == true
+                if (inserted) {
+                    val burn = UniSyncPrefs.otpBurnAfterPaste(this@UniSyncImeService)
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { UniSyncBridge.consumeOtp(otpItem.id, burn = burn) }
+                    }
+                    Toast.makeText(
+                        this@UniSyncImeService,
+                        if (burn) "Code inserted & burned" else "Code inserted",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshItems()
+                }
+            }
+        }
+        val leftCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        leftCol.addView(
+            imeLabel("$service · ${otp.channel.displayLabel} · $countdown", 11f, c.accent.fg.argb(), bold = true)
+        )
+        leftCol.addView(
+            imeLabel(displayCode, 16f, c.text.primary.argb(), bold = true, mono = true)
+        )
+        chip.addView(leftCol)
+        chip.addView(imeLabel("Insert", 12.5f, c.accent.fg.argb(), bold = true))
+        banner.addView(chip)
     }
 
     private fun renderItems(c: UniSyncExtendedColors, items: List<PasteItem>) {
@@ -387,6 +463,13 @@ class UniSyncImeService : InputMethodService() {
             setOnClickListener {
                 if (item.isAttachment) {
                     pasteAttachment(item)
+                } else if (item.otpInfo != null) {
+                    if (currentInputConnection?.commitText(item.otpInfo.normalizedCode, 1) == true) {
+                        val burn = UniSyncPrefs.otpBurnAfterPaste(this@UniSyncImeService)
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { UniSyncBridge.consumeOtp(item.id, burn = burn) }
+                        }
+                    }
                 } else if (currentInputConnection?.commitText(item.previewText, 1) == true) {
                     scope.launch(Dispatchers.IO) {
                         runCatching { UniSyncBridge.promoteItem(item.id) }
@@ -416,6 +499,7 @@ class UniSyncImeService : InputMethodService() {
             }
         }
         val tint = when (kind) {
+            ClipKind.OTP -> c.accent.fg
             ClipKind.TEXT -> c.contentType.text
             ClipKind.CODE -> c.contentType.code
             ClipKind.URL -> c.contentType.url
@@ -433,6 +517,23 @@ class UniSyncImeService : InputMethodService() {
         card.addView(imeLabel(meta, 10f, tint, bold = true))
 
         val body: View = when (kind) {
+            ClipKind.OTP -> {
+                val otp = item.otpInfo
+                val masked = UniSyncPrefs.otpMaskByDefault(this)
+                val codeText = otp?.let { if (masked) maskOtpCode(it.code) else formatOtpCode(it.code) } ?: text
+                val label = listOfNotNull(
+                    otp?.serviceName,
+                    otp?.channel?.displayLabel,
+                    formatOtpCountdown(item.expiresAtMs, now)
+                ).joinToString(" · ")
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(imeLabel(codeText, 16f, c.text.primary.argb(), bold = true, mono = true))
+                    if (label.isNotEmpty()) {
+                        addView(imeLabel(label, 11.5f, c.accent.fg.argb()))
+                    }
+                }
+            }
             ClipKind.CODE -> imeLabel(text.take(240), 12.5f, c.code.fg.argb(), mono = true).apply {
                 maxLines = 4
                 setPadding(dp(8), dp(6), dp(8), dp(6))

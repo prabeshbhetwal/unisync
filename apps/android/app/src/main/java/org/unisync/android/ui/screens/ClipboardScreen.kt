@@ -47,9 +47,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.ui.components.ClipCard
 import org.unisync.android.ui.components.ClipDetailSheet
+import org.unisync.android.ui.components.OtpClipCard
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.UniSyncFilterChips
 import org.unisync.android.ui.components.UniSyncIcons
@@ -93,6 +95,8 @@ fun ClipboardScreen(
     actions: ClipActions,
     onUndoRemovals: () -> Unit,
     modifier: Modifier = Modifier,
+    otpConfig: OtpConfig = OtpConfig(),
+    activeOtpCount: Int = 0,
     listState: LazyListState = rememberLazyListState()
 ) {
     val c = UniSyncTheme.colors
@@ -117,7 +121,13 @@ fun ClipboardScreen(
             UniSyncFilterChips(
                 options = ClipFilter.entries.toList(),
                 selected = filter,
-                label = { it.label },
+                label = { chipFilter ->
+                    if (chipFilter == ClipFilter.CODES && activeOtpCount > 0) {
+                        "${chipFilter.label} ($activeOtpCount)"
+                    } else {
+                        chipFilter.label
+                    }
+                },
                 onSelect = onFilterChange
             )
             if (pendingRemovalCount > 0) {
@@ -129,6 +139,7 @@ fun ClipboardScreen(
             if (sections.isEmpty()) {
                 EmptyFeed(
                     searching = query.isNotBlank() || filter != ClipFilter.ALL,
+                    filter = filter,
                     onCapture = actions::captureNow
                 )
             } else {
@@ -214,16 +225,31 @@ fun ClipboardScreen(
                                     }
                                 }
                             ) {
-                                ClipCard(
-                                    item = item,
-                                    thisDeviceId = thisDeviceId,
-                                    nowMs = nowMs,
-                                    onCopy = { actions.copy(item) },
-                                    onTogglePin = { actions.togglePin(item) },
-                                    onShare = { actions.share(item) },
-                                    onDelete = { requestDelete(item) },
-                                    onOpenDetail = { detailId = item.id }
-                                )
+                                if (item.isOtp) {
+                                    OtpClipCard(
+                                        item = item,
+                                        thisDeviceId = thisDeviceId,
+                                        nowMs = nowMs,
+                                        maskByDefault = otpConfig.maskByDefault,
+                                        onCopyOtp = { actions.copyOtp(item, burnAfterPaste = otpConfig.burnAfterPaste) },
+                                        onBurnOtp = { actions.burnOtp(item) },
+                                        onDismissOtp = { actions.dismissOtp(item, suppressSender = true) },
+                                        onOpenDetail = { detailId = item.id }
+                                    )
+                                } else {
+                                    ClipCard(
+                                        item = item,
+                                        thisDeviceId = thisDeviceId,
+                                        nowMs = nowMs,
+                                        onCopy = { actions.copy(item) },
+                                        onCopyPlain = { actions.copyAsPlainText(item) },
+                                        onTogglePin = { actions.togglePin(item) },
+                                        onShare = { actions.share(item) },
+                                        onDelete = { requestDelete(item) },
+                                        onOpenDetail = { detailId = item.id },
+                                        onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -252,7 +278,11 @@ fun ClipboardScreen(
             thisDeviceId = thisDeviceId,
             onDismiss = { detailId = null },
             onCopy = {
-                actions.copy(detailItem)
+                if (detailItem.isOtp) {
+                    actions.copyOtp(detailItem, burnAfterPaste = otpConfig.burnAfterPaste)
+                } else {
+                    actions.copy(detailItem)
+                }
                 detailId = null
             },
             onCopyPlain = {
@@ -275,7 +305,20 @@ fun ClipboardScreen(
                     value,
                     sourceItem = detailItem.takeIf { it.kind() == ClipKind.COLOR }
                 )
-            }
+            },
+            onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = detailItem) },
+            onBurnOtp = if (detailItem.isOtp) {
+                {
+                    detailId = null
+                    actions.burnOtp(detailItem)
+                }
+            } else null,
+            onDismissOtp = if (detailItem.isOtp) {
+                {
+                    detailId = null
+                    actions.dismissOtp(detailItem, suppressSender = true)
+                }
+            } else null
         )
     }
 
@@ -331,8 +374,9 @@ private fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit
 }
 
 @Composable
-private fun EmptyFeed(searching: Boolean, onCapture: () -> Unit) {
+private fun EmptyFeed(searching: Boolean, filter: ClipFilter, onCapture: () -> Unit) {
     val c = UniSyncTheme.colors
+    val isCodes = filter == ClipFilter.CODES
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -340,16 +384,29 @@ private fun EmptyFeed(searching: Boolean, onCapture: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(UniSyncIcons.Clipboard, null, tint = c.text.tertiary, modifier = Modifier.size(48.dp))
+        Icon(
+            imageVector = if (isCodes) UniSyncIcons.OtpKey else UniSyncIcons.Clipboard,
+            contentDescription = null,
+            tint = c.text.tertiary,
+            modifier = Modifier.size(48.dp)
+        )
         Spacer(Modifier.height(12.dp))
         Text(
-            text = if (searching) "No matching clips" else "Nothing here yet",
+            text = when {
+                isCodes -> "No active verification codes"
+                searching -> "No matching clips"
+                else -> "Nothing here yet"
+            },
             style = MaterialTheme.typography.titleSmall,
             color = c.text.primary
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = if (searching) "Try a different search or filter." else "Copy anything — it'll appear here, encrypted.",
+            text = when {
+                isCodes -> "SMS, email, and notification OTPs appear here automatically and expire after a few minutes."
+                searching -> "Try a different search or Smart View."
+                else -> "Copy anything — it'll appear here, encrypted."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary,
             textAlign = TextAlign.Center
