@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- **Cross-Device OTP Bridge**: Automatically detects one-time verification codes across Android notifications/SMS, iOS Shortcuts Personal Automations, Windows notifications, macOS Messages, clipboard copies, and optional local IMAP email, then syncs only the extracted code, service name, and expiry timer over end-to-end encryption — never raw message bodies.
+- **Floating OTP Pill & Auto-Clear on Desktop**: Incoming verification codes appear in an always-on-top, non-focus-stealing pill with a live countdown, mask/reveal toggle, 1-click Auto-Paste, Copy, Burn, and **Not an OTP** suppression. Codes auto-copy with OS ephemeral privacy markers and clear automatically on expiry or burn without overwriting newer copies.
+- **Smart Web OTP Auto-Fill (Browser Extension)**: Shows an inline autofill chip right above single-field and split 4/6/7/8-box verification code inputs, ranked by matching website domain and bridged locally through `unisync native-host`.
+- **Intent-Driven Smart Views (All Platforms)**: Replaced static content-type filters across Desktop, Web, Browser Extension, iOS, and Android with Smart Views — **Live Stream**, **Codes (OTP)**, **Notes & Docs**, **Web & Contacts**, **Dev & Design**, **Media**, and **Files** — while preserving lossless multi-format clipboard fidelity with an inline **Formatted / Plain** switch on rich notes.
+- **Actionable Smart Cards**: Zero-network local detectors for OTP countdown cards, Email (`mailto:`), Phone (`tel:`), parcel tracking links, client-side JWT header/claims/expiry decoding, JSON inspection, UUIDs, and OKLCH + WCAG color contrast.
+- **Mobile OTP Upgrades**: Added Android multi-layer notification/SMS capture with Android 15 redaction guidance, Samsung One UI battery health checks, 1-tap Active OTP chips in the UniSync Android & iOS keyboards, and iOS `CaptureOtpIntent` App Shortcuts.
+
+### Improved
+- Added cross-source OTP deduplication (merging duplicate SMS + email codes for the same login automatically) and instant cross-device CRDT burn/dismiss synchronization.
+- Added OTP Settings with customizable expiry presets, custom extraction rules, suppressed sender management, and optional local-only TLS IMAP email bridge (`BODY.PEEK`, never marks messages as read).
+
 ## [0.5.3] - 2026-12-12
 
 ### Improved
