@@ -438,6 +438,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var updatedAt = Date()
     public var cached = true
     public var keptOffline = false
+    public var ackedPeerIds: [String] = []
     public var byteSize: Int? = nil
     public var data: Data? = nil
     public var fileName: String? = nil
@@ -455,7 +456,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, type, text, pinned, tags, originDeviceId, updatedDeviceId
-        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline
+        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline, ackedPeerIds
         case byteSize, data, fileName, mimeType, codeLanguage, ocrText
         case imageWidth, imageHeight, clipboardHTML, clipboardRTF
         case otpInfo, expiresAtMs, smartLens, detectedEntities
@@ -475,6 +476,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         updatedAt: Date? = nil,
         cached: Bool = true,
         keptOffline: Bool = false,
+        ackedPeerIds: [String] = [],
         byteSize: Int? = nil,
         data: Data? = nil,
         fileName: String? = nil,
@@ -503,6 +505,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.updatedAt = updatedAt ?? createdAt
         self.cached = cached
         self.keptOffline = keptOffline
+        self.ackedPeerIds = ackedPeerIds
         self.byteSize = byteSize
         self.data = data
         self.fileName = fileName
@@ -535,6 +538,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? created
         self.cached = try c.decodeIfPresent(Bool.self, forKey: .cached) ?? true
         self.keptOffline = try c.decodeIfPresent(Bool.self, forKey: .keptOffline) ?? false
+        self.ackedPeerIds = try c.decodeIfPresent([String].self, forKey: .ackedPeerIds) ?? []
         self.byteSize = try c.decodeIfPresent(Int.self, forKey: .byteSize)
         self.data = try c.decodeIfPresent(Data.self, forKey: .data)
         self.fileName = try c.decodeIfPresent(String.self, forKey: .fileName)
@@ -615,6 +619,21 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         if jwtParts.count == 3 && trimmed.hasPrefix("eyJ") && !trimmed.contains(where: \.isWhitespace) {
             let summary = decodeJwtSummary(String(jwtParts[1]))
             entities.append(DetectedEntity(kind: .jwt, value: trimmed, label: "JWT", metadata: summary))
+        }
+
+        // JSON object/array detection
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+           let jsonData = trimmed.data(using: .utf8),
+           let parsedObj = try? JSONSerialization.jsonObject(with: jsonData) {
+            let summary: String
+            if let dict = parsedObj as? [String: Any] {
+                summary = "{ \(dict.count) \(dict.count == 1 ? "key" : "keys") }"
+            } else if let arr = parsedObj as? [Any] {
+                summary = "[ \(arr.count) \(arr.count == 1 ? "item" : "items") ]"
+            } else {
+                summary = "JSON"
+            }
+            entities.append(DetectedEntity(kind: .json, value: trimmed, label: "JSON", metadata: summary))
         }
 
         // Email detection
@@ -720,6 +739,477 @@ public struct CirclePeer: Identifiable, Codable, Sendable {
         let direct = "Direct " + (directLookupReady ? "ready" : "not ready") + (directCloseReason.map { " · \($0)" } ?? "")
         let iroh = "iroh " + (irohLookupReady ? "ready" : "not ready") + (irohCloseReason.map { " · \($0)" } ?? "")
         return direct + " · " + iroh
+    }
+
+    /// Platform-native SF Symbol used in Blip-style peer strips, receipt popovers, and transfer selectors.
+    public var platformSymbol: String {
+        let lower = platform.lowercased()
+        if lower.contains("mac") || lower.contains("darwin") { return "laptopcomputer" }
+        if lower.contains("ipad") { return "ipad" }
+        if lower.contains("ios") || lower.contains("iphone") { return "iphone" }
+        if lower.contains("android") { return "iphone.gen3" }
+        if lower.contains("win") { return "desktopcomputer" }
+        if lower.contains("linux") { return "display" }
+        return "laptopcomputer"
+    }
+}
+
+// MARK: - Delivery Receipt State & Per-Device Breakdown (v2.0)
+
+public enum DeliveryReceiptKind: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case local
+    case online
+    case limit
+    case all
+}
+
+public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
+    case local
+    case online(acked: Int, total: Int)
+    case sizeLimit
+    case allDevices(total: Int)
+
+    public var kind: DeliveryReceiptKind {
+        switch self {
+        case .local: .local
+        case .online: .online
+        case .sizeLimit: .limit
+        case .allDevices: .all
+        }
+    }
+
+    public var shortCountLabel: String {
+        switch self {
+        case .local:
+            return "Local"
+        case .online(let acked, let total):
+            return "\(acked)/\(total)"
+        case .sizeLimit:
+            return "Limit"
+        case .allDevices(let total):
+            return "\(total)/\(total)"
+        }
+    }
+
+    public var accessibilitySummary: String {
+        switch self {
+        case .local:
+            return "Saved locally on this device only"
+        case .online(let acked, let total):
+            return "Delivered to \(acked) of \(total) paired devices; remaining devices queued"
+        case .sizeLimit:
+            return "Metadata synced; held above auto-sync size limit"
+        case .allDevices(let total):
+            return "Delivered to all \(total) paired devices in your Circle"
+        }
+    }
+}
+
+public enum PeerReceiptStatus: Equatable, Hashable, Sendable {
+    case origin
+    case cached
+    case sleepingQueued
+    case onDemand
+
+    public var label: String {
+        switch self {
+        case .origin: "Origin"
+        case .cached: "Cached"
+        case .sleepingQueued: "Sleeping · Queued"
+        case .onDemand: "On demand"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .origin: "arrow.up.circle.fill"
+        case .cached: "checkmark.circle.fill"
+        case .sleepingQueued: "moon.zzz.fill"
+        case .onDemand: "icloud.and.arrow.down"
+        }
+    }
+}
+
+public struct PeerReceiptEntry: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let platform: String
+    public let platformSymbol: String
+    public let online: Bool
+    public let transportTitle: String
+    public let status: PeerReceiptStatus
+    public let isSelf: Bool
+
+    public init(
+        id: String,
+        name: String,
+        platform: String,
+        platformSymbol: String,
+        online: Bool,
+        transportTitle: String,
+        status: PeerReceiptStatus,
+        isSelf: Bool
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.platformSymbol = platformSymbol
+        self.online = online
+        self.transportTitle = transportTitle
+        self.status = status
+        self.isSelf = isSelf
+    }
+}
+
+public struct DecodedJWTInfo: Equatable, Sendable {
+    public let headerJSON: String?
+    public let payloadJSON: String
+    public let summary: String
+    public let isExpired: Bool?
+
+    public init(headerJSON: String?, payloadJSON: String, summary: String, isExpired: Bool?) {
+        self.headerJSON = headerJSON
+        self.payloadJSON = payloadJSON
+        self.summary = summary
+        self.isExpired = isExpired
+    }
+}
+
+/// Strips marketing/analytics tracking parameters (`?utm=`, `?utm_*=`, `fbclid`, `gclid`, etc.)
+/// while keeping functional query parameters and fragments intact.
+public enum UniSyncURLCleaner {
+    private static let exactTrackingKeys: Set<String> = [
+        "utm",
+        "fbclid",
+        "gclid",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "yclid",
+        "ref_src",
+        "ref_url",
+        "mkt_tok",
+        "_hsenc",
+        "_hsmi",
+        "s_cid",
+        "vero_id",
+        "oly_anon_id",
+        "oly_enc_id",
+        "si",
+    ]
+
+    public static func isTrackingParameter(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("utm_") || exactTrackingKeys.contains(lower)
+    }
+
+    public static func cleanURLString(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty else {
+            return nil
+        }
+
+        if let queryItems = components.queryItems {
+            let kept = queryItems.filter { !isTrackingParameter($0.name) }
+            components.queryItems = kept.isEmpty ? nil : kept
+        }
+        return components.string
+    }
+
+    public static func hasTrackingParameters(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty,
+              let queryItems = components.queryItems else {
+            return false
+        }
+        return queryItems.contains { isTrackingParameter($0.name) }
+    }
+
+    public static func displayDomain(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host = URLComponents(string: trimmed)?.host, !host.isEmpty else { return nil }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+}
+
+public extension PasteItem {
+    /// Whether this item is an uncached remote attachment held back by the receiving download policy / limit.
+    func isHeldAboveSizeLimit(
+        localDeviceId: String? = nil,
+        downloadPolicy: ClipboardDownloadPolicy? = nil
+    ) -> Bool {
+        guard (type == .file || type == .image), !cached, !keptOffline else { return false }
+        if let localDeviceId, let originDeviceId, originDeviceId == localDeviceId {
+            return false
+        }
+        if let downloadPolicy {
+            let size = byteSize.map { UInt64(max(0, $0)) }
+            return !downloadPolicy.allowsAutoDownload(totalAttachmentBytes: size)
+        }
+        return true
+    }
+
+    /// Computes the truthful v2.0 `12pt` circular delivery receipt state from real `ackedPeerIds`,
+    /// paired Circle `peers`, local cache state, and active `downloadPolicy`.
+    func deliveryReceiptState(
+        peers: [CirclePeer],
+        localDeviceId: String? = nil,
+        downloadPolicy: ClipboardDownloadPolicy? = nil
+    ) -> DeliveryReceiptState {
+        if isHeldAboveSizeLimit(localDeviceId: localDeviceId, downloadPolicy: downloadPolicy) {
+            return .sizeLimit
+        }
+
+        let remotePeers = peers.filter { peer in
+            guard let localDeviceId else { return true }
+            return peer.deviceId != localDeviceId
+        }
+        guard !remotePeers.isEmpty else {
+            return .local
+        }
+
+        let remoteIDs = Set(remotePeers.map(\.deviceId))
+        var confirmed = Set(ackedPeerIds).intersection(remoteIDs)
+        if let originDeviceId, remoteIDs.contains(originDeviceId) {
+            confirmed.insert(originDeviceId)
+        }
+
+        if confirmed.count >= remotePeers.count {
+            return .allDevices(total: remotePeers.count)
+        }
+        if !confirmed.isEmpty {
+            return .online(acked: confirmed.count, total: remotePeers.count)
+        }
+        return .local
+    }
+
+    /// Builds the per-device breakdown shown in the delivery receipt popover (`Origin`, `Cached`,
+    /// `Sleeping · Queued`, `On demand`).
+    func peerReceiptBreakdown(
+        peers: [CirclePeer],
+        localDeviceId: String? = nil,
+        localDeviceName: String = "This device",
+        downloadPolicy: ClipboardDownloadPolicy? = nil
+    ) -> [PeerReceiptEntry] {
+        var entries: [PeerReceiptEntry] = []
+
+        let selfIsOrigin: Bool = {
+            if let localDeviceId, let originDeviceId {
+                return originDeviceId == localDeviceId
+            }
+            return originDeviceId == nil || sourceDevice == "This device" || sourceDevice == localDeviceName
+        }()
+
+        let selfStatus: PeerReceiptStatus
+        if selfIsOrigin {
+            selfStatus = .origin
+        } else if (type == .file || type == .image) && !cached && !keptOffline {
+            selfStatus = .onDemand
+        } else {
+            selfStatus = .cached
+        }
+
+        entries.append(
+            PeerReceiptEntry(
+                id: localDeviceId ?? "local-self",
+                name: localDeviceName,
+                platform: "This device",
+                platformSymbol: "iphone",
+                online: true,
+                transportTitle: "Local",
+                status: selfStatus,
+                isSelf: true
+            )
+        )
+
+        let ackedSet = Set(ackedPeerIds)
+        let remotePeers = peers.filter { peer in
+            guard let localDeviceId else { return true }
+            return peer.deviceId != localDeviceId
+        }
+        let isAttachment = type == .file || type == .image
+        let overLimitForPeers = isAttachment
+            && (downloadPolicy.map { !$0.allowsAutoDownload(totalAttachmentBytes: byteSize.map { UInt64(max(0, $0)) }) } ?? false)
+
+        for peer in remotePeers {
+            let status: PeerReceiptStatus
+            if let originDeviceId, originDeviceId == peer.deviceId {
+                status = .origin
+            } else if ackedSet.contains(peer.deviceId) {
+                status = .cached
+            } else if !peer.online {
+                status = .sleepingQueued
+            } else if isAttachment && (overLimitForPeers || !cached) {
+                status = .onDemand
+            } else {
+                status = .sleepingQueued
+            }
+
+            entries.append(
+                PeerReceiptEntry(
+                    id: peer.deviceId,
+                    name: peer.name,
+                    platform: peer.platform,
+                    platformSymbol: peer.platformSymbol,
+                    online: peer.online,
+                    transportTitle: peer.badgeTier.title,
+                    status: status,
+                    isSelf: false
+                )
+            )
+        }
+
+        return entries
+    }
+
+    var cleanURLString: String? {
+        UniSyncURLCleaner.cleanURLString(from: text)
+    }
+
+    var hasCleanableTrackingURL: Bool {
+        UniSyncURLCleaner.hasTrackingParameters(text)
+    }
+
+    var markdownCodeFence: String {
+        let lang = (codeLanguage ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "```\(lang)\n\(text)\n```"
+    }
+
+    func prettyPrintedJSON() -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}"))
+            || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+            let rawData = trimmed.data(using: .utf8),
+            let obj = try? JSONSerialization.jsonObject(with: rawData),
+            let prettyData = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else {
+            return nil
+        }
+        return String(data: prettyData, encoding: .utf8)
+    }
+
+    func jsonStructureSummary() -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}"))
+            || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+            let rawData = trimmed.data(using: .utf8),
+            let obj = try? JSONSerialization.jsonObject(with: rawData) else {
+            return nil
+        }
+        if let dict = obj as? [String: Any] {
+            return "{ \(dict.count) \(dict.count == 1 ? "key" : "keys") }"
+        }
+        if let arr = obj as? [Any] {
+            return "[ \(arr.count) \(arr.count == 1 ? "item" : "items") ]"
+        }
+        return nil
+    }
+
+    func decodedJWT(now: Date = Date()) -> DecodedJWTInfo? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ".")
+        guard parts.count == 3, trimmed.hasPrefix("eyJ"), !trimmed.contains(where: \.isWhitespace) else {
+            return nil
+        }
+
+        func decodeSegment(_ segment: Substring) -> (raw: [String: Any], pretty: String)? {
+            var padded = String(segment)
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            let remainder = padded.count % 4
+            if remainder > 0 {
+                padded += String(repeating: "=", count: 4 - remainder)
+            }
+            guard let data = Data(base64Encoded: padded),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let prettyData = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]),
+                  let pretty = String(data: prettyData, encoding: .utf8) else {
+                return nil
+            }
+            return (dict, pretty)
+        }
+
+        guard let payload = decodeSegment(parts[1]) else { return nil }
+        let header = decodeSegment(parts[0])
+        var summaryParts: [String] = []
+        if let alg = header?.raw["alg"] as? String { summaryParts.append(alg) }
+        if let sub = payload.raw["sub"] as? String { summaryParts.append("sub: \(sub)") }
+        if let iss = payload.raw["iss"] as? String { summaryParts.append("iss: \(iss)") }
+        var isExpired: Bool? = nil
+        if let exp = payload.raw["exp"] as? Double {
+            let expired = Date(timeIntervalSince1970: exp) <= now
+            isExpired = expired
+            summaryParts.append(expired ? "expired" : "valid")
+        }
+        return DecodedJWTInfo(
+            headerJSON: header?.pretty,
+            payloadJSON: payload.pretty,
+            summary: summaryParts.isEmpty ? "JWT payload" : summaryParts.joined(separator: " · "),
+            isExpired: isExpired
+        )
+    }
+
+    /// Dynamic, content-aware primary verb displayed across Inline Stream, Masonry tiles, and Keyboard Extension.
+    func primarySmartActionTitle(
+        localDeviceId: String? = nil,
+        downloadPolicy: ClipboardDownloadPolicy? = nil
+    ) -> String {
+        if isOtp {
+            return "Auto-Fill & Burn"
+        }
+        switch type {
+        case .file:
+            if isHeldAboveSizeLimit(localDeviceId: localDeviceId, downloadPolicy: downloadPolicy) || !cached {
+                if let byteSize, byteSize > 0 {
+                    return "Download \(ByteCountFormatter.string(fromByteCount: Int64(byteSize), countStyle: .file))"
+                }
+                return "Download"
+            }
+            return keptOffline ? "Copy File" : "Keep Offline"
+        case .color:
+            return "Copy HEX"
+        case .image:
+            if let ocr = ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Copy OCR"
+            }
+            return "Extract Text"
+        case .url:
+            return hasCleanableTrackingURL ? "Copy Clean URL" : "Copy Link"
+        case .code:
+            if let lang = codeLanguage, !lang.isEmpty {
+                return "Copy \(lang.capitalized)"
+            }
+            return "Copy Code"
+        case .richHtml:
+            return "Copy Formatted"
+        case .plainText:
+            if decodedJWT() != nil { return "Decode JWT" }
+            if prettyPrintedJSON() != nil { return "Prettify JSON" }
+            return "Copy Text"
+        }
+    }
+
+    /// Next suggested auto-sync size preset (in bytes) above this attachment's byte size.
+    var nextSuggestedSizeLimitBytes: UInt64 {
+        let bytes = UInt64(max(0, byteSize ?? 0))
+        for mb in ClipboardDownloadPolicy.presetMiBValues {
+            let candidate = UInt64(mb) * ClipboardDownloadPolicy.mib
+            if candidate >= bytes {
+                return candidate
+            }
+        }
+        let mibCount = max(1, (bytes / ClipboardDownloadPolicy.mib) + 1)
+        return min(1024, mibCount) * ClipboardDownloadPolicy.mib
     }
 }
 

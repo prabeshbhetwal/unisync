@@ -2,27 +2,37 @@ import SwiftUI
 
 extension Color {
     init(hex: String) {
-        let value = UInt64(hex.dropFirst(), radix: 16) ?? 0
-        let hasAlpha = hex.count == 9
+        let trimmed = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+        let value = UInt64(trimmed, radix: 16) ?? 0
+        let hasAlpha = trimmed.count == 8
         let rgb = hasAlpha ? value >> 8 : value
-        self.init(.sRGB, red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255, opacity: hasAlpha ? Double(value & 255) / 255 : 1)
+        self.init(
+            .sRGB,
+            red: Double((rgb >> 16) & 255) / 255,
+            green: Double((rgb >> 8) & 255) / 255,
+            blue: Double(rgb & 255) / 255,
+            opacity: hasAlpha ? Double(value & 255) / 255 : 1
+        )
     }
 }
 
+/// UniSync Design System v2.0 ("Encrypted Precision") token registry synced 1:1 with `design/tokens.json`.
 enum UniSyncTokens {
+    /// Obsidian Monochrome dark palette (`color.dark`).
     static let dark: [String: String] = [
-        "surface.sunken": "#08090D",
+        "surface.sunken": "#090B0E",
         "surface.canvas": "#0B0D12",
-        "surface.base": "#10131A",
-        "surface.raised": "#161A23",
-        "surface.overlay": "#1D222D",
-        "surface.floating": "#252B38",
-        "border.subtle": "#1E232D",
-        "border.default": "#2A303D",
+        "surface.base": "#0F1115",
+        "surface.recess": "#13161D",
+        "surface.raised": "#151820",
+        "surface.overlay": "#1C2029",
+        "surface.floating": "#222733",
+        "border.subtle": "#1E222B",
+        "border.default": "#2A303C",
         "border.strong": "#3A4252",
-        "text.primary": "#ECEFF5",
-        "text.secondary": "#A8B0BF",
-        "text.tertiary": "#9099AA",
+        "text.primary": "#F4F6FA",
+        "text.secondary": "#A4ADBD",
+        "text.tertiary": "#959FB2",
         "text.disabled": "#4E5666",
         "text.inverse": "#0B0D12",
         "scrim": "#030508B8",
@@ -34,6 +44,7 @@ enum UniSyncTokens {
         "status.warning.fg": "#F7C25A",
         "status.warning.solid": "#E9A23B",
         "status.warning.onSolid": "#2B1A02",
+        "status.warning.bg": "#342D26",
         "status.danger.fg": "#FF8585",
         "status.danger.solid": "#CF3B41",
         "status.danger.onSolid": "#FFFFFF",
@@ -44,7 +55,7 @@ enum UniSyncTokens {
         "transport.meshVpn": "#6BC0FA",
         "transport.p2p": "#B49CFF",
         "transport.relay": "#F7C25A",
-        "transport.offline": "#9099AA",
+        "transport.offline": "#959FB2",
         "contentType.text": "#A8B0BF",
         "contentType.code": "#5CD3E8",
         "contentType.url": "#6BC0FA",
@@ -74,21 +85,37 @@ enum UniSyncTokens {
         "code.function": "#82D2FC",
         "code.punctuation": "#A8B0BF",
         "shadow.color": "#000000",
+        "receipt.local.bg": "#00000000",
+        "receipt.local.ring": "#9EA7B733",
+        "receipt.local.ink": "#9EA7B78F",
+        "receipt.online.bg": "#00000000",
+        "receipt.online.ring": "#9EA7B75C",
+        "receipt.online.ink": "#C4CCDAC7",
+        "receipt.limit.bg": "#E59A2414",
+        "receipt.limit.ring": "#E59A2466",
+        "receipt.limit.ink": "#F0B34CD6",
+        "receipt.all.bg": "#3B82F62E",
+        "receipt.all.bgHover": "#3B82F647",
+        "receipt.all.ring": "#60A5FA5C",
+        "receipt.all.ink": "#93C5FDF0",
     ]
+
+    /// Alabaster Paper light palette (`color.light`).
     static let light: [String: String] = [
-        "surface.sunken": "#EEEBE4",
-        "surface.canvas": "#F6F4EF",
-        "surface.base": "#FAF9F6",
+        "surface.sunken": "#ECEFF4",
+        "surface.canvas": "#F5F7FA",
+        "surface.base": "#FAFBFD",
+        "surface.recess": "#F3F5F9",
         "surface.raised": "#FFFFFF",
-        "surface.overlay": "#F2F0EA",
+        "surface.overlay": "#EEF1F6",
         "surface.floating": "#FFFFFF",
-        "border.subtle": "#ECE8E0",
-        "border.default": "#DEDAD0",
-        "border.strong": "#C8C2B6",
-        "text.primary": "#17191E",
-        "text.secondary": "#4B505B",
-        "text.tertiary": "#5D626E",
-        "text.disabled": "#A9ACB3",
+        "border.subtle": "#E6E9F0",
+        "border.default": "#D6DCE6",
+        "border.strong": "#BCC5D3",
+        "text.primary": "#11141A",
+        "text.secondary": "#525B6A",
+        "text.tertiary": "#576170",
+        "text.disabled": "#A5ADB9",
         "text.inverse": "#FFFFFF",
         "scrim": "#1A1C2166",
         "highlight": "#FFFFFFCC",
@@ -99,6 +126,7 @@ enum UniSyncTokens {
         "status.warning.fg": "#9A5300",
         "status.warning.solid": "#A65E00",
         "status.warning.onSolid": "#FFFFFF",
+        "status.warning.bg": "#F7F1E8",
         "status.danger.fg": "#C42B31",
         "status.danger.solid": "#D13A3F",
         "status.danger.onSolid": "#FFFFFF",
@@ -109,7 +137,7 @@ enum UniSyncTokens {
         "transport.meshVpn": "#0A66A8",
         "transport.p2p": "#6A3FD0",
         "transport.relay": "#9A5300",
-        "transport.offline": "#5D626E",
+        "transport.offline": "#576170",
         "contentType.text": "#4B505B",
         "contentType.code": "#0A6F80",
         "contentType.url": "#0A66A8",
@@ -139,34 +167,49 @@ enum UniSyncTokens {
         "code.function": "#0863A0",
         "code.punctuation": "#4B505B",
         "shadow.color": "#1A1408",
+        "receipt.local.bg": "#00000000",
+        "receipt.local.ring": "#0F172A26",
+        "receipt.local.ink": "#47556994",
+        "receipt.online.bg": "#00000000",
+        "receipt.online.ring": "#0F172A47",
+        "receipt.online.ink": "#334155C7",
+        "receipt.limit.bg": "#B453090F",
+        "receipt.limit.ring": "#B4530957",
+        "receipt.limit.ink": "#B45309CC",
+        "receipt.all.bg": "#2563EB1F",
+        "receipt.all.bgHover": "#2563EB33",
+        "receipt.all.ring": "#2563EB4D",
+        "receipt.all.ink": "#1D4ED8E0",
     ]
+
     static let accents: [String: [String: [String: String]]] = [
+        // Default v2.0 Cobalt palette on the preserved `indigo` storage key.
         "indigo": [
             "dark": [
-                "solid": "#5F63F2",
-                "solidHover": "#5458E8",
-                "solidPressed": "#4A4ED8",
+                "solid": "#245EE2",
+                "solidHover": "#1D4ED8",
+                "solidPressed": "#1E40AF",
                 "onSolid": "#FFFFFF",
-                "fg": "#A3A6FF",
-                "subtle": "#202440",
-                "subtleHover": "#25294C",
-                "subtleOnCanvas": "#171931",
-                "border": "#35397A",
-                "ring": "#5F63F28C",
-                "glow": "#5F63F238",
+                "fg": "#8BB8FF",
+                "subtle": "#172238",
+                "subtleHover": "#1C2A45",
+                "subtleOnCanvas": "#11192B",
+                "border": "#26467F",
+                "ring": "#3B82F68C",
+                "glow": "#3B82F630",
             ],
             "light": [
-                "solid": "#4B48E0",
-                "solidHover": "#3F3CCB",
-                "solidPressed": "#3633B5",
+                "solid": "#1B56D6",
+                "solidHover": "#1546B3",
+                "solidPressed": "#113A94",
                 "onSolid": "#FFFFFF",
-                "fg": "#4340D2",
-                "subtle": "#EFEFFC",
-                "subtleHover": "#E6E5FB",
-                "subtleOnCanvas": "#E7E5EE",
-                "border": "#BBB9F3",
-                "ring": "#4B48E073",
-                "glow": "#4B48E000",
+                "fg": "#1B56D6",
+                "subtle": "#EBF2FF",
+                "subtleHover": "#DFEAFF",
+                "subtleOnCanvas": "#E5EEFC",
+                "border": "#A8C5F8",
+                "ring": "#1B56D673",
+                "glow": "#1B56D600",
             ],
         ],
         "teal": [
@@ -310,8 +353,112 @@ enum UniSyncTokens {
             ],
         ],
     ]
+
+    static func hex(_ key: String, _ scheme: ColorScheme) -> String? {
+        (scheme == .dark ? dark : light)[key]
+    }
+
     static func color(_ key: String, _ scheme: ColorScheme) -> Color {
-        Color(hex: (scheme == .dark ? dark : light)[key] ?? "#FFFFFF")
+        Color(hex: hex(key, scheme) ?? "#FFFFFF")
+    }
+}
+
+/// Translucent whisper-glass visual tokens for a single `12×12pt` circular delivery receipt state.
+public struct USReceiptTokenSet: Equatable, Sendable {
+    public let bgHex: String
+    public let bgHoverHex: String?
+    public let ringHex: String
+    public let inkHex: String
+
+    public init(bgHex: String, bgHoverHex: String? = nil, ringHex: String, inkHex: String) {
+        self.bgHex = bgHex
+        self.bgHoverHex = bgHoverHex
+        self.ringHex = ringHex
+        self.inkHex = inkHex
+    }
+
+    public var bg: Color { Color(hex: bgHex) }
+    public var bgHover: Color { Color(hex: bgHoverHex ?? bgHex) }
+    public var ring: Color { Color(hex: ringHex) }
+    public var ink: Color { Color(hex: inkHex) }
+}
+
+/// Dedicated `USReceiptTokens` namespace exposing `local`, `online`, `limit`, and `all`
+/// translucent whisper-glass receipt tints, rings, and inks synced 1:1 with `design/tokens.json`.
+public enum USReceiptTokens {
+    public static let circleSize: CGFloat = 12
+    public static let hitTargetSize: CGFloat = 44
+
+    public static func local(for scheme: ColorScheme) -> USReceiptTokenSet {
+        USReceiptTokenSet(
+            bgHex: UniSyncTokens.hex("receipt.local.bg", scheme) ?? "#00000000",
+            ringHex: UniSyncTokens.hex("receipt.local.ring", scheme) ?? "#9EA7B733",
+            inkHex: UniSyncTokens.hex("receipt.local.ink", scheme) ?? "#9EA7B78F"
+        )
+    }
+
+    public static func online(for scheme: ColorScheme) -> USReceiptTokenSet {
+        USReceiptTokenSet(
+            bgHex: UniSyncTokens.hex("receipt.online.bg", scheme) ?? "#00000000",
+            ringHex: UniSyncTokens.hex("receipt.online.ring", scheme) ?? "#9EA7B75C",
+            inkHex: UniSyncTokens.hex("receipt.online.ink", scheme) ?? "#C4CCDAC7"
+        )
+    }
+
+    public static func limit(for scheme: ColorScheme) -> USReceiptTokenSet {
+        USReceiptTokenSet(
+            bgHex: UniSyncTokens.hex("receipt.limit.bg", scheme) ?? "#E59A2414",
+            ringHex: UniSyncTokens.hex("receipt.limit.ring", scheme) ?? "#E59A2466",
+            inkHex: UniSyncTokens.hex("receipt.limit.ink", scheme) ?? "#F0B34CD6"
+        )
+    }
+
+    public static func all(for scheme: ColorScheme) -> USReceiptTokenSet {
+        USReceiptTokenSet(
+            bgHex: UniSyncTokens.hex("receipt.all.bg", scheme) ?? "#3B82F62E",
+            bgHoverHex: UniSyncTokens.hex("receipt.all.bgHover", scheme) ?? "#3B82F647",
+            ringHex: UniSyncTokens.hex("receipt.all.ring", scheme) ?? "#60A5FA5C",
+            inkHex: UniSyncTokens.hex("receipt.all.ink", scheme) ?? "#93C5FDF0"
+        )
+    }
+
+    public static func tokens(for kind: DeliveryReceiptKind, scheme: ColorScheme) -> USReceiptTokenSet {
+        switch kind {
+        case .local: local(for: scheme)
+        case .online: online(for: scheme)
+        case .limit: limit(for: scheme)
+        case .all: all(for: scheme)
+        }
+    }
+
+    public static func tokens(for state: DeliveryReceiptState, scheme: ColorScheme) -> USReceiptTokenSet {
+        tokens(for: state.kind, scheme: scheme)
+    }
+}
+
+/// Canonical v2.0 motion tokens from `design/tokens.json` (`motion`) with Reduced Motion fallbacks.
+public enum USMotion {
+    public static let fastDuration: Double = 0.12
+    public static let normalDuration: Double = 0.18
+    public static let accordionDuration: Double = 0.22
+    public static let slowDuration: Double = 0.24
+    public static let receiptPopDuration: Double = 0.28
+
+    /// Apple HIG & `tokens.json` iOS spring (`response: 0.32, dampingFraction: 0.86`).
+    public static func spring(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? .easeOut(duration: fastDuration) : .spring(response: 0.32, dampingFraction: 0.86)
+    }
+
+    /// Zero-eye-travel inline accordion expand/collapse curve (`220ms cubic-bezier(0.22, 1, 0.36, 1)`).
+    public static func accordion(reduceMotion: Bool) -> Animation? {
+        reduceMotion
+            ? .easeOut(duration: fastDuration)
+            : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: accordionDuration)
+    }
+
+    /// Subtle promotion spring pop when a receipt upgrades to 100% Circle acked (`280ms`).
+    public static func receiptPop(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(response: receiptPopDuration, dampingFraction: 0.68)
     }
 }
 
@@ -323,9 +470,27 @@ enum ThemeMode: String, CaseIterable, Identifiable, Sendable {
 enum AccentPalette: String, CaseIterable, Identifiable, Sendable {
     case indigo, teal, sky, violet, emerald, amber
     var id: String { rawValue }
-    func color(_ key: String, for scheme: ColorScheme) -> Color {
-        Color(hex: UniSyncTokens.accents[rawValue]?[scheme == .dark ? "dark" : "light"]?[key] ?? "#FFFFFF")
+
+    /// Human-readable label synced with `design/tokens.json` (`accent.labels`: `"indigo": "Cobalt"`).
+    var displayName: String {
+        switch self {
+        case .indigo: "Cobalt"
+        case .teal: "Teal"
+        case .sky: "Sky"
+        case .violet: "Violet"
+        case .emerald: "Emerald"
+        case .amber: "Amber"
+        }
     }
+
+    func hex(_ key: String, for scheme: ColorScheme) -> String? {
+        UniSyncTokens.accents[rawValue]?[scheme == .dark ? "dark" : "light"]?[key]
+    }
+
+    func color(_ key: String, for scheme: ColorScheme) -> Color {
+        Color(hex: hex(key, for: scheme) ?? "#FFFFFF")
+    }
+
     func solid(for scheme: ColorScheme) -> Color { color("solid", for: scheme) }
     func onSolid(for scheme: ColorScheme) -> Color { color("onSolid", for: scheme) }
     func fg(for scheme: ColorScheme) -> Color { color("fg", for: scheme) }
@@ -380,7 +545,7 @@ struct UniSyncProminentButtonStyle: ButtonStyle {
             )
             .opacity(configuration.isPressed ? 0.94 : 1.0)
             .scaleEffect(!reduceMotion && configuration.isPressed ? 0.985 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: USMotion.fastDuration), value: configuration.isPressed)
     }
 }
 

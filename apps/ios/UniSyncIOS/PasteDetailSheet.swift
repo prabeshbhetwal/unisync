@@ -9,6 +9,7 @@ struct PasteDetailSheet: View {
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var item: PasteItem
     @State private var tag = ""
     @State private var operation: DetailAction?
@@ -57,6 +58,13 @@ struct PasteDetailSheet: View {
                         } else if item.type == .richHtml {
                             UniSyncPill(text: "Rich", variant: .accent)
                         }
+                        DeliveryReceiptBadge(
+                            state: store.deliveryReceiptState(for: liveItem),
+                            entries: store.peerReceiptBreakdown(for: liveItem),
+                            schemeOverride: effectiveScheme,
+                            compactLayout: true,
+                            onOpenPopover: { store.refreshDeliveryStatus(for: liveItem.id) }
+                        )
                     }
                     if let otp = item.otpInfo {
                         otpDetailContent(otp)
@@ -121,6 +129,12 @@ struct PasteDetailSheet: View {
                             Button("Keep Offline", systemImage: "arrow.down.to.line.circle") { operation = .keepOffline }
                                 .accessibilityIdentifier("detail.keepOffline")
                         }
+                        if liveItem.isHeldAboveSizeLimit(localDeviceId: store.currentLocalDeviceID, downloadPolicy: store.clipboardPolicyState.effective) {
+                            let suggested = ClipboardDownloadPolicy.formatLimit(liveItem.nextSuggestedSizeLimitBytes)
+                            Button("Raise Auto-Sync Limit to \(suggested)", systemImage: "arrow.up.circle") {
+                                store.raiseAutoSyncLimit(to: liveItem.nextSuggestedSizeLimitBytes)
+                            }
+                        }
                         if item.type == .file {
                             Button("Open", systemImage: "doc.text.magnifyingglass") { operation = .open }
                         } else {
@@ -175,11 +189,73 @@ struct PasteDetailSheet: View {
                                 store.writeLocalText(value, toastMessage: toast, promoteItemID: item.id)
                             }
                         )
-                        ForEach(item.resolvedDetectedEntities) { entity in
-                            if entity.kind == .jwt, let meta = entity.metadata {
-                                LabeledContent("JWT Claims", value: meta)
+                        if let jwt = item.decodedJWT() {
+                            VStack(alignment: .leading, spacing: 6) {
+                                LabeledContent("JWT Claims", value: jwt.summary)
                                     .font(.footnote)
+                                Text(jwt.payloadJSON)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(UniSyncTokens.color("code.fg", effectiveScheme))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                                    .background(
+                                        UniSyncTokens.color("code.bg", effectiveScheme),
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                                Button("Copy Decoded Payload", systemImage: "doc.on.doc") {
+                                    store.writeLocalText(jwt.payloadJSON, toastMessage: "Copied JWT Payload", promoteItemID: item.id)
+                                }
+                                .frame(minHeight: 44)
                             }
+                        } else if let prettyJSON = item.prettyPrintedJSON() {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if let summary = item.jsonStructureSummary() {
+                                    LabeledContent("JSON Structure", value: summary)
+                                        .font(.footnote)
+                                }
+                                Text(prettyJSON)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(UniSyncTokens.color("code.fg", effectiveScheme))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                                    .background(
+                                        UniSyncTokens.color("code.bg", effectiveScheme),
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                                Button("Copy Pretty JSON", systemImage: "curlybraces") {
+                                    store.writeLocalText(prettyJSON, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                        }
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
+                if item.type == .url {
+                    Section("Link Actions") {
+                        if item.hasCleanableTrackingURL, let clean = item.cleanURLString {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Tracking parameters detected")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
+                                Text(clean)
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Button("Copy Clean URL", systemImage: "sparkles") {
+                                store.writeLocalText(clean, toastMessage: "Copied Clean URL", promoteItemID: item.id)
+                            }
+                            .frame(minHeight: 44)
+                        }
+                        if let url = URL(string: item.cleanURLString ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                            Button("Open in Browser", systemImage: "safari") {
+                                openURL(url)
+                            }
+                            .frame(minHeight: 44)
                         }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -191,13 +267,19 @@ struct PasteDetailSheet: View {
                 Section {
                     if item.isOtp {
                         Button {
-                            store.copyOtp(liveItem)
-                            if store.otpConfig.burnAfterPaste { dismiss() }
+                            store.copyAndBurnOtp(liveItem)
+                            dismiss()
                         } label: {
-                            Label("Copy Code", systemImage: "doc.on.doc.fill")
+                            Label("Auto-Fill & Burn", systemImage: "bolt.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+
+                        Button("Copy Only", systemImage: "doc.on.doc") {
+                            store.copyOtp(liveItem)
+                            if store.otpConfig.burnAfterPaste { dismiss() }
+                        }
+                        .frame(minHeight: 44)
 
                         Button("Burn Code Now", systemImage: "flame.fill", role: .destructive) {
                             store.burnOtp(liveItem)
@@ -250,6 +332,36 @@ struct PasteDetailSheet: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
+                Section("Delivery Receipts") {
+                    let breakdown = store.peerReceiptBreakdown(for: liveItem)
+                    ForEach(breakdown) { entry in
+                        HStack(spacing: 10) {
+                            Image(systemName: entry.platformSymbol)
+                                .font(.subheadline)
+                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.name)
+                                    .font(.subheadline.weight(.medium))
+                                Text(entry.isSelf ? "This device" : "\(entry.platform) · \(entry.transportTitle)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            UniSyncPill(
+                                text: entry.status.label,
+                                symbol: entry.status.symbol,
+                                variant: entry.status == .origin ? .accent
+                                    : entry.status == .cached ? .status("online")
+                                    : entry.status == .onDemand ? .status("attention")
+                                    : .neutral
+                            )
+                        }
+                    }
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
                 Section("Source") {
                     LabeledContent("Device", value: item.sourceDevice)
                     if let app = item.sourceApp { LabeledContent("App", value: app) }
@@ -280,6 +392,7 @@ struct PasteDetailSheet: View {
                 }
             }
             .onAppear {
+                store.refreshDeliveryStatus(for: item.id)
                 if !attachment && store.nativeMode && fullText == nil { operation = .readText }
             }
             .task(id: operation) {
@@ -346,7 +459,7 @@ struct PasteDetailSheet: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            ForEach([color.hex, color.oklch, color.rgb, color.hsl], id: \.self) { value in
+            ForEach([color.hex, color.oklch, color.rgb, color.hsl, "--color-token: \(color.hex);"], id: \.self) { value in
                 Button(value) { copyText(value, promoteItemID: item.id) }
                     .font(.system(.body, design: .monospaced))
                     .frame(minHeight: 44)

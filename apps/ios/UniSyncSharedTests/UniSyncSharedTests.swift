@@ -622,6 +622,242 @@ final class UniSyncSharedTests: XCTestCase {
         )
         XCTAssertTrue(SharedOtpQueue.drainAll(overrideRoot: queueRoot, now: Date()).isEmpty)
     }
+
+    func testAckedPeerIDsDecodingPresentAndAbsentBackwardsCompatibility() throws {
+        let idWithAcks = UUID()
+        let jsonWithAcks = """
+        {
+          "id": "\(idWithAcks.uuidString)",
+          "origin_device_id": "ios-self",
+          "origin_device_name": "iPhone 16 Pro",
+          "created_ms": 1730000000000,
+          "primary_type": "Text",
+          "preview_text": "Synced with receipts",
+          "is_code_snippet": false,
+          "is_pinned": false,
+          "tags": [],
+          "total_size_bytes": 20,
+          "blob_cached": true,
+          "acked_peer_ids": ["mac-1", "pc-2"]
+        }
+        """
+        let decodedRecord = try JSONDecoder().decode(NativeRecord.self, from: Data(jsonWithAcks.utf8))
+        XCTAssertEqual(decodedRecord.acked_peer_ids, ["mac-1", "pc-2"])
+        XCTAssertEqual(decodedRecord.item.ackedPeerIds, ["mac-1", "pc-2"])
+
+        // Legacy native payload without `acked_peer_ids` must decode cleanly to `[]`.
+        let idLegacy = UUID()
+        let jsonLegacy = """
+        {
+          "id": "\(idLegacy.uuidString)",
+          "origin_device_name": "PraBookPro",
+          "created_ms": 1730000000000,
+          "primary_type": "Text",
+          "preview_text": "Legacy record",
+          "is_code_snippet": false,
+          "is_pinned": false,
+          "tags": [],
+          "total_size_bytes": 13,
+          "blob_cached": true
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(NativeRecord.self, from: Data(jsonLegacy.utf8))
+        XCTAssertNil(decodedLegacy.acked_peer_ids)
+        XCTAssertEqual(decodedLegacy.item.ackedPeerIds, [])
+
+        // Legacy PasteItem JSON without `ackedPeerIds` also defaults to `[]`.
+        let legacyItemJSON = """
+        {"id":"\(UUID().uuidString)","type":"plainText","text":"Older item","pinned":false,"tags":[],"sourceDevice":"Mac","createdAt":0,"updatedAt":0,"cached":true,"keptOffline":false}
+        """
+        let decodedPasteItem = try JSONDecoder().decode(PasteItem.self, from: Data(legacyItemJSON.utf8))
+        XCTAssertEqual(decodedPasteItem.ackedPeerIds, [])
+
+        // Bridge delivery status JSON parsing helper.
+        let bridgeAckJSON = #"{"ok":true,"data":{"acknowledged_device_ids":["mac-1","linux-3"]}}"#
+        XCTAssertEqual(UniSyncIOSBridge.parseDeliveryAckPeerIDs(from: bridgeAckJSON), ["mac-1", "linux-3"])
+        XCTAssertNil(UniSyncIOSBridge.parseDeliveryAckPeerIDs(from: #"{"ok":false,"error":"offline"}"#))
+    }
+
+    func testDeliveryReceiptStateTransitionsAndPerDeviceBreakdown() throws {
+        let mac = CirclePeer(deviceId: "mac-1", name: "PraBookPro", platform: "macOS", transportTier: .lan, online: true)
+        let pc = CirclePeer(deviceId: "pc-2", name: "PrabeshPC", platform: "Windows 11", transportTier: .lan, online: true)
+        let surface = CirclePeer(deviceId: "win-3", name: "Surface 7", platform: "Windows 11", transportTier: .offline, online: false)
+        let peers = [mac, pc, surface]
+        let policy = ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: 10 * ClipboardDownloadPolicy.mib)
+
+        // 1. `.local` when no remote peers have acknowledged (and when Circle is empty).
+        let localItem = PasteItem(
+            type: .plainText,
+            text: "Local draft",
+            originDeviceId: "ios-self",
+            sourceDevice: "iPhone",
+            ackedPeerIds: []
+        )
+        XCTAssertEqual(localItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy), .local)
+        XCTAssertEqual(localItem.deliveryReceiptState(peers: [], localDeviceId: "ios-self", downloadPolicy: policy), .local)
+
+        // 2. `.online(acked:total:)` when online peers acked while sleeping peer remains queued.
+        var onlineItem = localItem
+        onlineItem.ackedPeerIds = ["mac-1", "pc-2"]
+        XCTAssertEqual(
+            onlineItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
+            .online(acked: 2, total: 3)
+        )
+        let onlineBreakdown = onlineItem.peerReceiptBreakdown(
+            peers: peers,
+            localDeviceId: "ios-self",
+            localDeviceName: "iPhone 16 Pro",
+            downloadPolicy: policy
+        )
+        XCTAssertEqual(onlineBreakdown.first(where: { $0.isSelf })?.status, .origin)
+        XCTAssertEqual(onlineBreakdown.first(where: { $0.id == "mac-1" })?.status, .cached)
+        XCTAssertEqual(onlineBreakdown.first(where: { $0.id == "pc-2" })?.status, .cached)
+        XCTAssertEqual(onlineBreakdown.first(where: { $0.id == "win-3" })?.status, .sleepingQueued)
+
+        // 3. `.allDevices(total:)` when 100% of paired Circle devices acknowledge receipt.
+        var allAckedItem = localItem
+        allAckedItem.ackedPeerIds = ["mac-1", "pc-2", "win-3"]
+        XCTAssertEqual(
+            allAckedItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
+            .allDevices(total: 3)
+        )
+
+        // 4. `.sizeLimit` when remote file exceeds auto-sync limit and is not cached locally.
+        let largeFile = PasteItem(
+            type: .file,
+            text: "release-notes-v2.4.pdf",
+            originDeviceId: "pc-2",
+            sourceDevice: "PrabeshPC",
+            cached: false,
+            keptOffline: false,
+            ackedPeerIds: ["mac-1"],
+            byteSize: 15 * Int(ClipboardDownloadPolicy.mib),
+            fileName: "release-notes-v2.4.pdf"
+        )
+        XCTAssertEqual(
+            largeFile.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
+            .sizeLimit
+        )
+        let limitBreakdown = largeFile.peerReceiptBreakdown(
+            peers: peers,
+            localDeviceId: "ios-self",
+            localDeviceName: "iPhone 16 Pro",
+            downloadPolicy: policy
+        )
+        XCTAssertEqual(limitBreakdown.first(where: { $0.isSelf })?.status, .onDemand)
+        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "pc-2" })?.status, .origin)
+        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "mac-1" })?.status, .cached)
+        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "win-3" })?.status, .sleepingQueued)
+
+        // Once downloaded (`cached = true`), receipt transitions cleanly out of `.sizeLimit`.
+        var pulledFile = largeFile
+        pulledFile.cached = true
+        pulledFile.ackedPeerIds = ["mac-1", "win-3"]
+        XCTAssertEqual(
+            pulledFile.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
+            .allDevices(total: 3)
+        )
+    }
+
+    func testCleanURLStripsTrackingParametersAndPreservesFunctionalQueryAndFragment() throws {
+        let bareUtm = "https://linear.app/changelog?utm=x"
+        XCTAssertTrue(UniSyncURLCleaner.hasTrackingParameters(bareUtm))
+        XCTAssertEqual(UniSyncURLCleaner.cleanURLString(from: bareUtm), "https://linear.app/changelog")
+        XCTAssertEqual(UniSyncURLCleaner.displayDomain(from: bareUtm), "linear.app")
+
+        let mixedParams = "https://www.example.com/docs/v2?page=3&utm_source=twitter&utm_medium=social&fbclid=IwAR123&gclid=abc&q=unisync#receipts"
+        XCTAssertTrue(UniSyncURLCleaner.hasTrackingParameters(mixedParams))
+        XCTAssertEqual(
+            UniSyncURLCleaner.cleanURLString(from: mixedParams),
+            "https://www.example.com/docs/v2?page=3&q=unisync#receipts"
+        )
+        XCTAssertEqual(UniSyncURLCleaner.displayDomain(from: mixedParams), "example.com")
+
+        let cleanAlready = "https://github.com/prabeshbhetwal/unisync?tab=readme"
+        XCTAssertFalse(UniSyncURLCleaner.hasTrackingParameters(cleanAlready))
+        XCTAssertEqual(UniSyncURLCleaner.cleanURLString(from: cleanAlready), cleanAlready)
+
+        XCTAssertNil(UniSyncURLCleaner.cleanURLString(from: "not a url"))
+        XCTAssertNil(UniSyncURLCleaner.cleanURLString(from: "ftp://files.example.com/a?utm_source=x"))
+
+        let urlItem = PasteItem(type: .url, text: bareUtm)
+        XCTAssertEqual(urlItem.primarySmartActionTitle(), "Copy Clean URL")
+        XCTAssertEqual(urlItem.cleanURLString, "https://linear.app/changelog")
+
+        // Verify local JSON & JWT helpers.
+        let jsonItem = PasteItem(type: .plainText, text: #"{"b":2,"a":1}"#)
+        XCTAssertEqual(jsonItem.jsonStructureSummary(), "{ 2 keys }")
+        XCTAssertEqual(jsonItem.primarySmartActionTitle(), "Prettify JSON")
+        XCTAssertNotNil(jsonItem.prettyPrintedJSON())
+    }
+
+    func testV2ThemeTokensMatchDesignTokensJSONParity() throws {
+        // Obsidian Monochrome Dark surfaces + recess
+        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .dark), "#090B0E")
+        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .dark), "#0B0D12")
+        XCTAssertEqual(UniSyncTokens.hex("surface.base", .dark), "#0F1115")
+        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .dark), "#13161D")
+        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .dark), "#151820")
+        XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .dark), "#1C2029")
+        XCTAssertEqual(UniSyncTokens.hex("surface.floating", .dark), "#222733")
+        XCTAssertEqual(UniSyncTokens.hex("text.primary", .dark), "#F4F6FA")
+        XCTAssertEqual(UniSyncTokens.hex("text.secondary", .dark), "#A4ADBD")
+        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .dark), "#959FB2")
+
+        // Alabaster Paper Light surfaces + recess
+        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .light), "#ECEFF4")
+        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .light), "#F5F7FA")
+        XCTAssertEqual(UniSyncTokens.hex("surface.base", .light), "#FAFBFD")
+        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .light), "#F3F5F9")
+        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .light), "#FFFFFF")
+        XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .light), "#EEF1F6")
+        XCTAssertEqual(UniSyncTokens.hex("surface.floating", .light), "#FFFFFF")
+        XCTAssertEqual(UniSyncTokens.hex("text.primary", .light), "#11141A")
+        XCTAssertEqual(UniSyncTokens.hex("text.secondary", .light), "#525B6A")
+        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .light), "#576170")
+
+        // Cobalt default accent on preserved `indigo` key
+        XCTAssertEqual(AccentPalette.indigo.displayName, "Cobalt")
+        XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .dark), "#245EE2")
+        XCTAssertEqual(AccentPalette.indigo.hex("fg", for: .dark), "#8BB8FF")
+        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .dark), "#172238")
+        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .dark), "#26467F")
+        XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .light), "#1B56D6")
+        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .light), "#EBF2FF")
+        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .light), "#A8C5F8")
+
+        // Translucent Whisper-Glass Delivery Receipt tokens (`USReceiptTokens`)
+        let darkLocal = USReceiptTokens.local(for: .dark)
+        XCTAssertEqual(darkLocal.bgHex, "#00000000")
+        XCTAssertEqual(darkLocal.ringHex, "#9EA7B733")
+        XCTAssertEqual(darkLocal.inkHex, "#9EA7B78F")
+
+        let darkOnline = USReceiptTokens.online(for: .dark)
+        XCTAssertEqual(darkOnline.ringHex, "#9EA7B75C")
+        XCTAssertEqual(darkOnline.inkHex, "#C4CCDAC7")
+
+        let darkLimit = USReceiptTokens.limit(for: .dark)
+        XCTAssertEqual(darkLimit.bgHex, "#E59A2414")
+        XCTAssertEqual(darkLimit.ringHex, "#E59A2466")
+        XCTAssertEqual(darkLimit.inkHex, "#F0B34CD6")
+
+        let darkAll = USReceiptTokens.all(for: .dark)
+        XCTAssertEqual(darkAll.bgHex, "#3B82F62E")
+        XCTAssertEqual(darkAll.bgHoverHex, "#3B82F647")
+        XCTAssertEqual(darkAll.ringHex, "#60A5FA5C")
+        XCTAssertEqual(darkAll.inkHex, "#93C5FDF0")
+
+        let lightAll = USReceiptTokens.all(for: .light)
+        XCTAssertEqual(lightAll.bgHex, "#2563EB1F")
+        XCTAssertEqual(lightAll.bgHoverHex, "#2563EB33")
+        XCTAssertEqual(lightAll.ringHex, "#2563EB4D")
+        XCTAssertEqual(lightAll.inkHex, "#1D4ED8E0")
+
+        let lightLimit = USReceiptTokens.limit(for: .light)
+        XCTAssertEqual(lightLimit.bgHex, "#B453090F")
+        XCTAssertEqual(lightLimit.ringHex, "#B4530957")
+        XCTAssertEqual(lightLimit.inkHex, "#B45309CC")
+    }
 }
 
 private final class InMemoryKeychainBackend: KeychainStorageBackend, @unchecked Sendable {
