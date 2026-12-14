@@ -36,16 +36,21 @@ import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.canAutoCaptureFromDefaultIme
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.copyAttachments
+import org.unisync.android.nativebridge.DeliveryReceiptState
+import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.ImageThumbnailCache
 import org.unisync.android.ui.state.buildE2eeChip
+import org.unisync.android.ui.state.cleanTrackingUrl
+import org.unisync.android.ui.state.computeDeliveryReceiptState
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.formatOtpCode
 import org.unisync.android.ui.state.formatOtpCountdown
+import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.maskOtpCode
@@ -55,6 +60,7 @@ import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.urlDomain
 import org.unisync.android.ui.theme.UniSyncExtendedColors
 import org.unisync.android.ui.theme.UniSyncPrefs
+import java.util.Locale
 
 /**
  * Layer 2: Built-in UniSync Clipboard Switcher Keyboard (IME), restyled with the Encrypted Precision
@@ -69,6 +75,7 @@ class UniSyncImeService : InputMethodService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var colors: UniSyncExtendedColors? = null
+    private var clipStripRow: LinearLayout? = null
     private var otpBannerContainer: LinearLayout? = null
     private var listContainer: LinearLayout? = null
     private var chipRow: LinearLayout? = null
@@ -197,6 +204,31 @@ class UniSyncImeService : InputMethodService() {
             }
         )
         root.addView(header)
+
+        // 44 dp UniSync IME quick clip strip with circular receipt tint dots and dynamic smart chips
+        val stripRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(44)
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(44)
+            )
+        }
+        clipStripRow = stripRow
+        root.addView(hairline(c.border.subtle.argb()))
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = false
+            setBackgroundColor(c.surface.base.argb())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(44)
+            )
+            addView(stripRow)
+        })
+        root.addView(hairline(c.border.subtle.argb()))
 
         // Active OTP 1-tap insertion banner (shown whenever an unexpired OTP is available)
         val otpBanner = LinearLayout(this).apply {
@@ -364,8 +396,155 @@ class UniSyncImeService : InputMethodService() {
                 UniSyncPrefs.relayActive(this@UniSyncImeService)
             val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
             e2eeLabel?.text = chip.label
+            renderClipStrip(c, status, items, activeOtps)
             renderActiveOtpBanner(c, activeOtps)
-            renderItems(c, items)
+            renderItems(c, status, items)
+        }
+    }
+
+    private fun attachmentShortKind(item: PasteItem): String {
+        val ext = item.fileName?.substringAfterLast('.', "")
+            ?.takeIf { it.isNotBlank() && it.length <= 5 }
+            ?.uppercase(Locale.ROOT)
+        if (ext != null) return ext
+        return if (item.kind() == ClipKind.IMAGE) "IMG" else "File"
+    }
+
+    private fun renderClipStrip(
+        c: UniSyncExtendedColors,
+        status: EngineStatus?,
+        items: List<PasteItem>,
+        activeOtps: List<PasteItem>
+    ) {
+        val row = clipStripRow ?: return
+        row.removeAllViews()
+        val now = System.currentTimeMillis()
+        val peers = status?.peers.orEmpty()
+        val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
+        val maskedOtp = UniSyncPrefs.otpMaskByDefault(this)
+
+        val prioritized = buildList {
+            activeOtps.firstOrNull { it.otpInfo != null && !it.isExpired(now) }?.let { add(it) }
+            items.forEach { candidate ->
+                if (!candidate.isExpired(now) && none { it.id == candidate.id }) {
+                    add(candidate)
+                }
+            }
+        }.take(6)
+
+        if (prioritized.isEmpty()) {
+            row.addView(
+                imeLabel("Copy on any Circle device — clips appear here", 11.5f, c.text.tertiary.argb())
+            )
+            return
+        }
+
+        prioritized.forEach { item ->
+            val kind = item.kind()
+            val receiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
+            val text = item.displayText()
+            val chipView = when {
+                kind == ClipKind.OTP && item.otpInfo != null -> {
+                    val otp = item.otpInfo
+                    val shown = if (maskedOtp) maskOtpCode(otp.code) else formatOtpCode(otp.code)
+                    imeStripChip(
+                        colors = c,
+                        receiptState = receiptState,
+                        primaryText = shown,
+                        smartTag = "Burn",
+                        smartTagColor = c.status.success.fg.argb(),
+                        mono = true,
+                        accentFill = true,
+                        contentDescriptionText = "Insert and burn verification code $shown"
+                    ) {
+                        if (currentInputConnection?.commitText(otp.normalizedCode, 1) == true) {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }
+                            }
+                            Toast.makeText(this@UniSyncImeService, "Code inserted & burned", Toast.LENGTH_SHORT).show()
+                            refreshItems()
+                        }
+                    }
+                }
+
+                kind == ClipKind.COLOR -> {
+                    val parsed = parseColorClip(text)
+                    val hex = parsed?.hex ?: text.trim().take(12)
+                    imeStripChip(
+                        colors = c,
+                        receiptState = receiptState,
+                        primaryText = hex,
+                        swatchColor = parsed?.color?.argb(),
+                        mono = true,
+                        contentDescriptionText = "Insert color $hex"
+                    ) {
+                        if (currentInputConnection?.commitText(hex, 1) == true) {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.promoteItem(item.id) }
+                            }
+                        }
+                    }
+                }
+
+                item.isAttachment && !item.blobCached -> {
+                    val ext = attachmentShortKind(item)
+                    imeStripChip(
+                        colors = c,
+                        receiptState = DeliveryReceiptState.SizeLimit,
+                        primaryText = "Download $ext",
+                        contentDescriptionText = "Download ${item.fileName ?: ext}"
+                    ) {
+                        pasteAttachment(item)
+                    }
+                }
+
+                kind == ClipKind.URL && hasTrackingParams(text) -> {
+                    val cleaned = cleanTrackingUrl(text)
+                    imeStripChip(
+                        colors = c,
+                        receiptState = receiptState,
+                        primaryText = urlDomain(cleaned),
+                        smartTag = "Clean",
+                        smartTagColor = c.accent.fg.argb(),
+                        contentDescriptionText = "Insert clean URL for ${urlDomain(cleaned)}"
+                    ) {
+                        if (currentInputConnection?.commitText(cleaned, 1) == true) {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.promoteItem(item.id) }
+                            }
+                        }
+                    }
+                }
+
+                item.isAttachment -> {
+                    imeStripChip(
+                        colors = c,
+                        receiptState = receiptState,
+                        primaryText = middleTruncate(item.fileName ?: attachmentShortKind(item), 18),
+                        contentDescriptionText = "Insert ${item.fileName ?: kind.label}"
+                    ) {
+                        pasteAttachment(item)
+                    }
+                }
+
+                else -> {
+                    val preview = text.replace('\n', ' ').trim().take(20)
+                    imeStripChip(
+                        colors = c,
+                        receiptState = receiptState,
+                        primaryText = preview.ifEmpty { kind.label },
+                        mono = kind == ClipKind.CODE,
+                        contentDescriptionText = "Insert $preview"
+                    ) {
+                        if (currentInputConnection?.commitText(item.previewText, 1) == true) {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.promoteItem(item.id) }
+                            }
+                        }
+                    }
+                }
+            }
+            row.addView(chipView)
         }
     }
 
@@ -429,7 +608,7 @@ class UniSyncImeService : InputMethodService() {
         banner.addView(chip)
     }
 
-    private fun renderItems(c: UniSyncExtendedColors, items: List<PasteItem>) {
+    private fun renderItems(c: UniSyncExtendedColors, status: EngineStatus?, items: List<PasteItem>) {
         val container = listContainer ?: return
         container.removeAllViews()
         if (items.isEmpty()) {
@@ -442,10 +621,20 @@ class UniSyncImeService : InputMethodService() {
             return
         }
         val now = System.currentTimeMillis()
-        items.forEach { item -> container.addView(buildCard(c, item, now)) }
+        val peers = status?.peers.orEmpty()
+        val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
+        items.forEach { item ->
+            val receiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
+            container.addView(buildCard(c, item, now, receiptState))
+        }
     }
 
-    private fun buildCard(c: UniSyncExtendedColors, item: PasteItem, now: Long): View {
+    private fun buildCard(
+        c: UniSyncExtendedColors,
+        item: PasteItem,
+        now: Long,
+        receiptState: DeliveryReceiptState
+    ): View {
         val kind = item.kind()
         val text = item.displayText()
         val card = LinearLayout(this).apply {
@@ -514,7 +703,25 @@ class UniSyncImeService : InputMethodService() {
             append("  ·  ").append(relativeTime(item.updatedMs, now))
             if (item.isPinned) append("  ·  Pinned")
         }
-        card.addView(imeLabel(meta, 10f, tint, bold = true))
+        val metaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        metaRow.addView(
+            imeLabel(meta, 10f, tint, bold = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        metaRow.addView(
+            ReceiptDotView(this, receiptState, c.receipt).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).apply { leftMargin = dp(6) }
+            }
+        )
+        card.addView(metaRow)
 
         val body: View = when (kind) {
             ClipKind.OTP -> {

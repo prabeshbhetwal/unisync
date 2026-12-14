@@ -81,6 +81,39 @@ data class DetectedEntity(
     val metadata: String? = null
 )
 
+/** Translucent circular delivery receipt state backed by QUIC `replica_ack` (`acked_peer_ids`) and download policy. */
+sealed class DeliveryReceiptState {
+    /** Saved locally on this device only (no remote peer has acknowledged yet). */
+    data object Local : DeliveryReceiptState()
+
+    /** Delivered to online Circle peers while at least one paired peer is sleeping/queued. */
+    data class Online(val acked: Int, val total: Int) : DeliveryReceiptState()
+
+    /** Metadata synced, but attachment payload exceeds auto-sync limit and is held on demand. */
+    data object SizeLimit : DeliveryReceiptState()
+
+    /** 100 % of Circle devices have confirmed receipt. */
+    data class AllDevices(val total: Int) : DeliveryReceiptState()
+}
+
+/** Per-device delivery status displayed inside the Delivery Receipts modal bottom sheet. */
+enum class PeerDeliveryStatus(val label: String) {
+    ORIGIN("Origin"),
+    CACHED("Cached"),
+    SLEEPING_QUEUED("Sleeping · Queued"),
+    ON_DEMAND("On demand")
+}
+
+/** Per-peer breakdown row for the Delivery Receipts modal bottom sheet. */
+data class PeerDeliveryEntry(
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val isSelf: Boolean,
+    val connected: Boolean,
+    val status: PeerDeliveryStatus
+)
+
 data class CustomOtpRule(
     val id: String,
     val name: String,
@@ -154,12 +187,14 @@ private fun JSONObject.optCleanString(key: String): String? =
 private fun JSONObject.optNullableLong(key: String): Long? =
     if (has(key) && !isNull(key)) optLong(key) else null
 
-private fun JSONArray?.toStringList(): List<String> {
-    if (this == null) return emptyList()
-    return (0 until length()).mapNotNull { idx ->
-        optString(idx).takeIf { it.isNotBlank() && it != "null" }
+internal fun parseStringArray(arr: JSONArray?): List<String> {
+    if (arr == null) return emptyList()
+    return (0 until arr.length()).mapNotNull { idx ->
+        arr.optString(idx).trim().takeIf { it.isNotEmpty() && it != "null" }
     }
 }
+
+private fun JSONArray?.toStringList(): List<String> = parseStringArray(this)
 
 internal fun parseOtpInfo(obj: JSONObject?): OtpInfo? {
     if (obj == null) return null

@@ -1,5 +1,8 @@
 package org.unisync.android.ui.components
 
+import android.animation.ValueAnimator
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
+import org.unisync.android.nativebridge.DeliveryReceiptState
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.OtpChannel
@@ -79,7 +83,12 @@ fun OtpClipCard(
     onBurnOtp: () -> Unit,
     onDismissOtp: () -> Unit,
     onOpenDetail: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCopyAndBurnOtp: () -> Unit = onBurnOtp,
+    receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
+    onOpenReceipts: () -> Unit = {},
+    expanded: Boolean = false,
+    onToggleExpand: () -> Unit = onCopyOtp
 ) {
     val otp = item.otpInfo ?: return
     val c = UniSyncTheme.colors
@@ -103,58 +112,75 @@ fun OtpClipCard(
         append(", expires in ").append(countdownText)
     }
     val accessibilityActions = listOf(
+        CustomAccessibilityAction("Copy and burn") { onCopyAndBurnOtp(); true },
         CustomAccessibilityAction("Copy code") { onCopyOtp(); true },
         CustomAccessibilityAction(if (revealed) "Hide code" else "Reveal code") {
             revealed = !revealed
             true
         },
-        CustomAccessibilityAction("Burn code") { onBurnOtp(); true },
-        CustomAccessibilityAction("Not an OTP") { onDismissOtp(); true },
+        CustomAccessibilityAction("Delivery receipts") { onOpenReceipts(); true },
+        CustomAccessibilityAction("Dismiss") { onDismissOtp(); true },
         CustomAccessibilityAction("Details") { onOpenDetail(); true }
     )
+    val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
+    val motionModifier = if (animatorsEnabled) {
+        Modifier.animateContentSize(
+            animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f)
+        )
+    } else {
+        Modifier
+    }
 
     UniSyncCard(
         modifier = modifier
             .fillMaxWidth()
+            .then(motionModifier)
             .semantics { customActions = accessibilityActions },
         containerColor = c.surface.raised,
         borderColor = c.accent.border,
-        onClick = onCopyOtp,
+        onClick = onToggleExpand,
         onLongClick = onOpenDetail
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .semantics(mergeDescendants = true) { contentDescription = a11ySummary },
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = UniSyncIcons.OtpKey,
-                    contentDescription = null,
-                    tint = c.accent.fg,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = serviceTitle,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = c.text.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                UniSyncPill(
-                    text = otp.channel.displayLabel,
-                    style = PillStyle.NEUTRAL,
-                    icon = channelIcon(otp.channel),
-                    uppercase = false
-                )
-                UniSyncPill(
-                    text = countdownText,
-                    style = countdownStyle,
-                    uppercase = false
-                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics(mergeDescendants = true) { contentDescription = a11ySummary },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = UniSyncIcons.OtpKey,
+                        contentDescription = null,
+                        tint = c.accent.fg,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = serviceTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = c.text.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    UniSyncPill(
+                        text = otp.channel.displayLabel,
+                        style = PillStyle.NEUTRAL,
+                        icon = channelIcon(otp.channel),
+                        uppercase = false
+                    )
+                    UniSyncPill(
+                        text = countdownText,
+                        style = countdownStyle,
+                        uppercase = false
+                    )
+                }
+                DeliveryReceiptBadge(state = receiptState, onClick = onOpenReceipts)
             }
 
             Row(
@@ -209,43 +235,68 @@ fun OtpClipCard(
                 }
             }
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(c.surface.recess)
+                    .border(1.dp, c.border.subtle, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
-                    onClick = onCopyOtp,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = c.accent.solid,
-                        contentColor = c.accent.onSolid
-                    ),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(UniSyncIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.size(6.dp))
-                    Text("Copy", style = MaterialTheme.typography.labelLarge)
+                if (expanded) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Live countdown · expires in $countdownText",
+                            style = UniSyncCaption,
+                            color = c.text.secondary
+                        )
+                        Text(
+                            text = deliveryReceiptPillLabel(receiptState),
+                            style = UniSyncCaption,
+                            color = c.text.tertiary
+                        )
+                    }
                 }
-                OutlinedButton(
-                    onClick = onBurnOtp,
-                    shape = CircleShape,
-                    modifier = Modifier.heightIn(min = 48.dp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        UniSyncIcons.Burn,
-                        contentDescription = null,
-                        tint = c.status.danger.fg,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.size(6.dp))
-                    Text("Burn", color = c.status.danger.fg, style = MaterialTheme.typography.labelLarge)
-                }
-                TextButton(
-                    onClick = onDismissOtp,
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Text("Not an OTP", color = c.text.secondary, style = MaterialTheme.typography.labelLarge)
+                    Button(
+                        onClick = onCopyAndBurnOtp,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = c.accent.solid,
+                            contentColor = c.accent.onSolid
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Icon(UniSyncIcons.Burn, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("Copy & Burn", style = MaterialTheme.typography.labelLarge)
+                    }
+                    if (expanded) {
+                        OutlinedButton(
+                            onClick = onCopyOtp,
+                            shape = CircleShape,
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Icon(UniSyncIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Copy only", color = c.text.primary, style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                    TextButton(
+                        onClick = onDismissOtp,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("Dismiss", color = c.text.secondary, style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
         }

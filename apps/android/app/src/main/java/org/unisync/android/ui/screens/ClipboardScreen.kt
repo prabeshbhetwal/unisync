@@ -39,6 +39,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,14 +52,19 @@ import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.ui.components.ClipCard
 import org.unisync.android.ui.components.ClipDetailSheet
+import org.unisync.android.ui.components.DeliveryReceiptSheet
 import org.unisync.android.ui.components.OtpClipCard
+import org.unisync.android.ui.components.PeerFilterStrip
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.UniSyncFilterChips
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncSearchField
+import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.ClipFilter
 import org.unisync.android.ui.state.ClipKind
+import org.unisync.android.ui.state.buildPeerDeliveryBreakdown
+import org.unisync.android.ui.state.computeDeliveryReceiptState
 import org.unisync.android.ui.state.isToday
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.theme.UniSyncCaption
@@ -102,9 +108,17 @@ fun ClipboardScreen(
     val c = UniSyncTheme.colors
     val fabExpanded by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
     var detailId by remember { mutableStateOf<String?>(null) }
+    var receiptItemId by remember { mutableStateOf<String?>(null) }
+    var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmPinned by remember { mutableStateOf<PasteItem?>(null) }
     val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
-    val sections = remember(items, nowMs / 60_000L) { buildSections(items, nowMs) }
+    val peers = status?.peers.orEmpty()
+    val effectivePeerId = selectedPeerId?.takeIf { id -> peers.any { it.deviceId == id } }
+    val peerFilteredItems = remember(items, effectivePeerId) {
+        if (effectivePeerId == null) items else items.filter { it.originDeviceId == effectivePeerId }
+    }
+    val sections = remember(peerFilteredItems, nowMs / 60_000L) { buildSections(peerFilteredItems, nowMs) }
 
     fun requestDelete(item: PasteItem) {
         if (item.isPinned) confirmPinned = item else actions.delete(item)
@@ -117,7 +131,15 @@ fun ClipboardScreen(
                 onValueChange = onQueryChange,
                 modifier = Modifier.padding(horizontal = UniSyncSpacing.screen)
             )
-            Spacer(Modifier.height(8.dp))
+            if (peers.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                PeerFilterStrip(
+                    peers = peers,
+                    selectedPeerId = effectivePeerId,
+                    onSelectPeer = { selectedPeerId = it }
+                )
+            }
+            Spacer(Modifier.height(6.dp))
             UniSyncFilterChips(
                 options = ClipFilter.entries.toList(),
                 selected = filter,
@@ -138,7 +160,7 @@ fun ClipboardScreen(
             }
             if (sections.isEmpty()) {
                 EmptyFeed(
-                    searching = query.isNotBlank() || filter != ClipFilter.ALL,
+                    searching = query.isNotBlank() || filter != ClipFilter.ALL || effectivePeerId != null,
                     filter = filter,
                     onCapture = actions::captureNow
                 )
@@ -225,6 +247,8 @@ fun ClipboardScreen(
                                     }
                                 }
                             ) {
+                                val receiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
+                                val isExpanded = expandedId == item.id
                                 if (item.isOtp) {
                                     OtpClipCard(
                                         item = item,
@@ -232,9 +256,16 @@ fun ClipboardScreen(
                                         nowMs = nowMs,
                                         maskByDefault = otpConfig.maskByDefault,
                                         onCopyOtp = { actions.copyOtp(item, burnAfterPaste = otpConfig.burnAfterPaste) },
+                                        onCopyAndBurnOtp = { actions.copyOtp(item, burnAfterPaste = true) },
                                         onBurnOtp = { actions.burnOtp(item) },
                                         onDismissOtp = { actions.dismissOtp(item, suppressSender = true) },
-                                        onOpenDetail = { detailId = item.id }
+                                        onOpenDetail = { detailId = item.id },
+                                        receiptState = receiptState,
+                                        onOpenReceipts = { receiptItemId = item.id },
+                                        expanded = isExpanded,
+                                        onToggleExpand = {
+                                            expandedId = if (isExpanded) null else item.id
+                                        }
                                     )
                                 } else {
                                     ClipCard(
@@ -247,7 +278,24 @@ fun ClipboardScreen(
                                         onShare = { actions.share(item) },
                                         onDelete = { requestDelete(item) },
                                         onOpenDetail = { detailId = item.id },
-                                        onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) }
+                                        onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) },
+                                        receiptState = receiptState,
+                                        onOpenReceipts = { receiptItemId = item.id },
+                                        expanded = isExpanded,
+                                        onToggleExpand = {
+                                            expandedId = if (isExpanded) null else item.id
+                                        },
+                                        attachmentRequest = actions.attachmentRequest(item),
+                                        onRequestAttachment = { req -> actions.requestAttachment(item, req) },
+                                        onRaiseDownloadLimit = { actions.raiseDownloadLimitForItem(item) },
+                                        onCopyValue = { value ->
+                                            actions.copyValue(
+                                                value,
+                                                sourceItem = item.takeIf { it.kind() == ClipKind.COLOR }
+                                            )
+                                        },
+                                        onCopyCleanUrl = { actions.copyCleanUrl(item) },
+                                        onExtractOcr = { actions.extractImageOcr(item) }
                                     )
                                 }
                             }
@@ -273,6 +321,7 @@ fun ClipboardScreen(
 
     val detailItem = detailId?.let { id -> items.firstOrNull { it.id == id } }
     if (detailItem != null) {
+        val detailReceiptState = computeDeliveryReceiptState(detailItem, peers, thisDeviceId)
         ClipDetailSheet(
             item = detailItem,
             thisDeviceId = thisDeviceId,
@@ -318,6 +367,32 @@ fun ClipboardScreen(
                     detailId = null
                     actions.dismissOtp(detailItem, suppressSender = true)
                 }
+            } else null,
+            receiptState = detailReceiptState,
+            onOpenReceipts = {
+                detailId = null
+                receiptItemId = detailItem.id
+            },
+            onCopyCleanUrl = { actions.copyCleanUrl(detailItem) },
+            onRaiseDownloadLimit = { actions.raiseDownloadLimitForItem(detailItem) }
+        )
+    }
+
+    val receiptItem = receiptItemId?.let { id -> items.firstOrNull { it.id == id } }
+    if (receiptItem != null) {
+        val sheetReceiptState = computeDeliveryReceiptState(receiptItem, peers, thisDeviceId)
+        val breakdown = remember(receiptItem, peers, thisDeviceId) {
+            buildPeerDeliveryBreakdown(receiptItem, peers, thisDeviceId)
+        }
+        DeliveryReceiptSheet(
+            state = sheetReceiptState,
+            entries = breakdown,
+            onDismiss = { receiptItemId = null },
+            onDownload = if (receiptItem.isAttachment && !receiptItem.blobCached) {
+                { actions.requestAttachment(receiptItem, AttachmentRequest.DOWNLOAD) }
+            } else null,
+            onKeepOffline = if (receiptItem.isAttachment && !receiptItem.keptOffline) {
+                { actions.requestAttachment(receiptItem, AttachmentRequest.KEEP_OFFLINE) }
             } else null
         )
     }

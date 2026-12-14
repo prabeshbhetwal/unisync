@@ -1,5 +1,10 @@
 package org.unisync.android.ui.components
 
+import android.animation.ValueAnimator
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -15,10 +20,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -30,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -46,18 +54,27 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import org.unisync.android.nativebridge.DeliveryReceiptState
 import org.unisync.android.nativebridge.DetectedEntity
+import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.ParsedColor
+import org.unisync.android.ui.state.cleanTrackingUrl
+import org.unisync.android.ui.state.colorContrastSummary
+import org.unisync.android.ui.state.decodeJwtLocally
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
+import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.openUrl
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.rememberThumbnailBitmap
+import org.unisync.android.ui.state.summarizeJsonLocally
+import org.unisync.android.ui.state.textStats
 import org.unisync.android.ui.state.urlDomain
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncCode
@@ -431,9 +448,544 @@ private fun RichFormatToggle(
     }
 }
 
+private enum class InlineChipTone { PRIMARY, NEUTRAL, LIMIT, DANGER }
+
+@Composable
+private fun InlineActionChip(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    tone: InlineChipTone = InlineChipTone.NEUTRAL,
+    enabled: Boolean = true
+) {
+    val c = UniSyncTheme.colors
+    val bg = when (tone) {
+        InlineChipTone.PRIMARY -> c.accent.subtle
+        InlineChipTone.NEUTRAL -> c.surface.overlay
+        InlineChipTone.LIMIT -> c.receipt.limit.bg
+        InlineChipTone.DANGER -> c.surface.overlay
+    }
+    val border = when (tone) {
+        InlineChipTone.PRIMARY -> c.accent.border
+        InlineChipTone.NEUTRAL -> c.border.default
+        InlineChipTone.LIMIT -> c.receipt.limit.ring
+        InlineChipTone.DANGER -> c.status.danger.fg.copy(alpha = 0.4f)
+    }
+    val fg = when (tone) {
+        InlineChipTone.PRIMARY -> c.accent.fg
+        InlineChipTone.NEUTRAL -> c.text.primary
+        InlineChipTone.LIMIT -> c.receipt.limit.ink
+        InlineChipTone.DANGER -> c.status.danger.fg
+    }
+    val effectiveFg = if (enabled) fg else c.text.disabled
+    Row(
+        modifier = modifier
+            .heightIn(min = 40.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .border(1.dp, border, CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = effectiveFg, modifier = Modifier.size(15.dp))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = effectiveFg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InlineExpandedDrawer(
+    item: PasteItem,
+    kind: ClipKind,
+    hasRichFormat: Boolean,
+    nowMs: Long,
+    receiptState: DeliveryReceiptState,
+    attachmentRequest: AttachmentRequest?,
+    onCopy: () -> Unit,
+    onCopyPlain: () -> Unit,
+    onCopyValue: (String) -> Unit,
+    onCopyCleanUrl: () -> Unit,
+    onRequestAttachment: (AttachmentRequest) -> Unit,
+    onRaiseDownloadLimit: () -> Unit,
+    onExtractOcr: () -> Unit,
+    onTogglePin: () -> Unit,
+    onShare: () -> Unit,
+    onOpenDetail: () -> Unit,
+    onOpenReceipts: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val c = UniSyncTheme.colors
+    val context = LocalContext.current
+    val text = item.displayText()
+    val jwtEntity = remember(item.detectedEntities) {
+        item.detectedEntities.firstOrNull { it.kind == DetectedEntityKind.JWT }
+    }
+    val localJwt = remember(text, nowMs / 30_000L) {
+        if (kind == ClipKind.TEXT || kind == ClipKind.CODE) decodeJwtLocally(text, nowMs) else null
+    }
+    val jsonSummary = remember(text) {
+        if (kind == ClipKind.TEXT || kind == ClipKind.CODE) summarizeJsonLocally(text) else null
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(c.surface.recess)
+            .border(1.dp, c.border.subtle, RoundedCornerShape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        when {
+            item.isAttachment && !item.blobCached -> {
+                Text(
+                    text = if (attachmentRequest != null) {
+                        "Downloading from your Circle…"
+                    } else {
+                        "Metadata synced · Held above auto-sync limit (${formatBytes(item.totalSizeBytes)})"
+                    },
+                    style = UniSyncCaption,
+                    color = c.receipt.limit.ink
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = if (attachmentRequest == AttachmentRequest.DOWNLOAD) {
+                            "Downloading…"
+                        } else {
+                            "Download ${formatBytes(item.totalSizeBytes)}"
+                        },
+                        icon = UniSyncIcons.Lazy,
+                        tone = InlineChipTone.LIMIT,
+                        enabled = attachmentRequest == null,
+                        onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
+                    )
+                    if (!item.keptOffline) {
+                        InlineActionChip(
+                            label = "Keep Offline",
+                            icon = UniSyncIcons.Cached,
+                            enabled = attachmentRequest == null,
+                            onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) }
+                        )
+                    }
+                    InlineActionChip(
+                        label = "Raise Limit",
+                        icon = UniSyncIcons.Rules,
+                        enabled = attachmentRequest == null,
+                        onClick = onRaiseDownloadLimit
+                    )
+                }
+            }
+
+            kind == ClipKind.COLOR -> {
+                val parsed = remember(text) { parseColorClip(text) }
+                if (parsed != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ColorSwatch(parsed.color, size = 36.dp)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = parsed.hex,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.text.primary
+                            )
+                            Text(
+                                text = colorContrastSummary(parsed.color),
+                                style = UniSyncCaption,
+                                color = c.text.secondary
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        InlineActionChip(
+                            label = "HEX",
+                            icon = UniSyncIcons.Copy,
+                            tone = InlineChipTone.PRIMARY,
+                            onClick = { onCopyValue(parsed.hex) }
+                        )
+                        InlineActionChip(
+                            label = "OKLCH",
+                            icon = UniSyncIcons.Copy,
+                            onClick = { onCopyValue(parsed.oklch) }
+                        )
+                        InlineActionChip(
+                            label = "RGB",
+                            icon = UniSyncIcons.Copy,
+                            onClick = { onCopyValue(parsed.rgb) }
+                        )
+                    }
+                }
+            }
+
+            kind == ClipKind.IMAGE -> {
+                if (!item.ocrText.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(c.surface.sunken)
+                            .border(1.dp, c.border.subtle, RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = item.ocrText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.text.primary,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = if (item.ocrText.isNullOrBlank()) "Extract Text (OCR)" else "Copy OCR Text",
+                        icon = UniSyncIcons.Ocr,
+                        tone = InlineChipTone.PRIMARY,
+                        onClick = onExtractOcr
+                    )
+                    InlineActionChip(
+                        label = "Copy",
+                        icon = UniSyncIcons.Copy,
+                        onClick = onCopy
+                    )
+                    InlineActionChip(
+                        label = "Share",
+                        icon = UniSyncIcons.Share,
+                        onClick = onShare
+                    )
+                    if (!item.keptOffline) {
+                        InlineActionChip(
+                            label = "Keep Offline",
+                            icon = UniSyncIcons.Cached,
+                            enabled = attachmentRequest == null,
+                            onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) }
+                        )
+                    }
+                }
+            }
+
+            kind == ClipKind.URL -> {
+                val rawUrl = text.trim()
+                val cleaned = remember(rawUrl) { cleanTrackingUrl(rawUrl) }
+                val stripped = cleaned != rawUrl
+                if (stripped) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Clean URL · tracking parameters removed",
+                            style = UniSyncCaption,
+                            color = c.accent.fg
+                        )
+                        Text(
+                            text = middleTruncate(cleaned, 64),
+                            style = UniSyncCode,
+                            color = c.text.secondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = "Copy Clean URL",
+                        icon = UniSyncIcons.Copy,
+                        tone = InlineChipTone.PRIMARY,
+                        onClick = onCopyCleanUrl
+                    )
+                    InlineActionChip(
+                        label = "Open",
+                        icon = UniSyncIcons.Open,
+                        onClick = { openUrl(context, cleaned) }
+                    )
+                    InlineActionChip(
+                        label = "Share",
+                        icon = UniSyncIcons.Share,
+                        onClick = onShare
+                    )
+                }
+            }
+
+            kind == ClipKind.FILE -> {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = "Copy File",
+                        icon = UniSyncIcons.Copy,
+                        tone = InlineChipTone.PRIMARY,
+                        onClick = onCopy
+                    )
+                    InlineActionChip(
+                        label = "Share",
+                        icon = UniSyncIcons.Share,
+                        onClick = onShare
+                    )
+                    if (!item.keptOffline) {
+                        InlineActionChip(
+                            label = "Keep Offline",
+                            icon = UniSyncIcons.Cached,
+                            enabled = attachmentRequest == null,
+                            onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) }
+                        )
+                    }
+                }
+            }
+
+            jwtEntity != null || localJwt != null -> {
+                if (jwtEntity != null) {
+                    JwtDecodedClaimsCard(jwtEntity)
+                } else if (localJwt != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(c.surface.sunken)
+                            .border(1.dp, c.border.subtle, RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Decoded JWT", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
+                            localJwt.isExpired?.let { exp ->
+                                UniSyncPill(
+                                    text = if (exp) "Expired" else "Valid",
+                                    style = if (exp) PillStyle.DANGER else PillStyle.SUCCESS,
+                                    uppercase = false
+                                )
+                            }
+                        }
+                        localJwt.alg?.let { Text("alg: $it", style = UniSyncCode, color = c.text.secondary) }
+                        localJwt.iss?.let { Text("iss: $it", style = UniSyncCode, color = c.text.secondary) }
+                        localJwt.sub?.let { Text("sub: $it", style = UniSyncCode, color = c.text.secondary) }
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = "Copy Token",
+                        icon = UniSyncIcons.Copy,
+                        tone = InlineChipTone.PRIMARY,
+                        onClick = onCopy
+                    )
+                    if (localJwt != null) {
+                        InlineActionChip(
+                            label = "Copy Payload",
+                            icon = UniSyncIcons.TypeCode,
+                            onClick = { onCopyValue(localJwt.payloadPretty) }
+                        )
+                    }
+                    InlineActionChip(label = "Share", icon = UniSyncIcons.Share, onClick = onShare)
+                }
+            }
+
+            jsonSummary != null -> {
+                val highlightedJson = remember(jsonSummary.pretty, c.isDark) {
+                    highlightCode(jsonSummary.pretty.take(480), c.code)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    UniSyncPill(
+                        text = "${jsonSummary.kind} · ${jsonSummary.count}",
+                        style = PillStyle.ACCENT,
+                        uppercase = false
+                    )
+                    if (jsonSummary.previewKeys.isNotEmpty()) {
+                        Text(
+                            text = jsonSummary.previewKeys.joinToString(", "),
+                            style = UniSyncCaption,
+                            color = c.text.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(c.code.bg)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = highlightedJson,
+                        style = UniSyncCode,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = "Copy Pretty JSON",
+                        icon = UniSyncIcons.TypeCode,
+                        tone = InlineChipTone.PRIMARY,
+                        onClick = { onCopyValue(jsonSummary.pretty) }
+                    )
+                    InlineActionChip(label = "Copy Raw", icon = UniSyncIcons.Copy, onClick = onCopy)
+                    InlineActionChip(label = "Share", icon = UniSyncIcons.Share, onClick = onShare)
+                }
+            }
+
+            kind == ClipKind.CODE -> {
+                val expandedCode = remember(text, c.isDark) { highlightCode(text.take(900), c.code) }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(c.code.bg)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = expandedCode,
+                        style = UniSyncCode,
+                        maxLines = 10,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = "Copy Code",
+                        icon = UniSyncIcons.Copy,
+                        tone = InlineChipTone.PRIMARY,
+                        onClick = onCopy
+                    )
+                    InlineActionChip(
+                        label = "Plain Text",
+                        icon = UniSyncIcons.TypeText,
+                        onClick = onCopyPlain
+                    )
+                    InlineActionChip(
+                        label = "Markdown Fence",
+                        icon = UniSyncIcons.TypeCode,
+                        onClick = {
+                            val lang = item.codeLanguage.orEmpty()
+                            onCopyValue("```$lang\n$text\n```")
+                        }
+                    )
+                }
+            }
+
+            else -> {
+                Text(
+                    text = textStats(text),
+                    style = UniSyncCaption,
+                    color = c.text.tertiary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    InlineActionChip(
+                        label = "Copy",
+                        icon = UniSyncIcons.Copy,
+                        tone = InlineChipTone.PRIMARY,
+                        onClick = onCopy
+                    )
+                    if (hasRichFormat) {
+                        InlineActionChip(
+                            label = "Plain Text",
+                            icon = UniSyncIcons.TypeText,
+                            onClick = onCopyPlain
+                        )
+                    }
+                    InlineActionChip(label = "Share", icon = UniSyncIcons.Share, onClick = onShare)
+                }
+            }
+        }
+
+        HorizontalDivider(color = c.border.subtle)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onOpenReceipts)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DeliveryReceiptBadge(state = receiptState, onClick = null)
+                Text(
+                    text = deliveryReceiptSummary(receiptState),
+                    style = UniSyncCaption,
+                    color = c.text.secondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            UniSyncIconButton(
+                icon = UniSyncIcons.Pin,
+                contentDescription = if (item.isPinned) "Unpin" else "Pin",
+                onClick = onTogglePin,
+                tint = if (item.isPinned) c.accent.fg else c.text.secondary,
+                iconSize = 18.dp
+            )
+            UniSyncIconButton(
+                icon = UniSyncIcons.More,
+                contentDescription = "Details",
+                onClick = onOpenDetail,
+                iconSize = 18.dp
+            )
+            UniSyncIconButton(
+                icon = UniSyncIcons.Delete,
+                contentDescription = "Remove",
+                onClick = onDelete,
+                tint = c.status.danger.fg,
+                iconSize = 18.dp
+            )
+        }
+    }
+}
+
 /**
- * List card for UniSync Smart Views: meta row · body · rich toggle / entity chips · pills · actions.
- * Tap = copy, long-press or `⋯` = detail sheet, with full TalkBack customActions.
+ * Zero-Eye-Travel inline expandable list card for UniSync Smart Views:
+ * tap expands in-place (`surface.recess`) with dynamic content-aware actions,
+ * long-press or `⋯` opens the full detail sheet, and the 12 dp circular receipt badge
+ * opens the per-device breakdown bottom sheet.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -448,7 +1000,17 @@ fun ClipCard(
     onOpenDetail: () -> Unit,
     modifier: Modifier = Modifier,
     onCopyPlain: () -> Unit = onCopy,
-    onActivateEntity: (DetectedEntity) -> Unit = {}
+    onActivateEntity: (DetectedEntity) -> Unit = {},
+    receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
+    onOpenReceipts: () -> Unit = {},
+    expanded: Boolean = false,
+    onToggleExpand: () -> Unit = {},
+    attachmentRequest: AttachmentRequest? = null,
+    onRequestAttachment: (AttachmentRequest) -> Unit = {},
+    onRaiseDownloadLimit: () -> Unit = {},
+    onCopyValue: (String) -> Unit = {},
+    onCopyCleanUrl: () -> Unit = onCopy,
+    onExtractOcr: () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -459,6 +1021,12 @@ fun ClipCard(
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
     val time = relativeTime(item.updatedMs, nowMs)
     val summary = item.displayText().take(80)
+    val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = if (animatorsEnabled) tween(180) else tween(0),
+        label = "expand-chevron"
+    )
     val label = buildString {
         append(kind.label).append(" from ")
         append(item.sourceAppName ?: "an app")
@@ -467,22 +1035,35 @@ fun ClipCard(
         if (item.isPinned) append(" Pinned.")
     }
     val accessibilityActions = buildList {
+        add(CustomAccessibilityAction(if (expanded) "Collapse" else "Expand actions") { onToggleExpand(); true })
         add(CustomAccessibilityAction("Copy") { activeCopy(); true })
+        add(CustomAccessibilityAction("Delivery receipts") { onOpenReceipts(); true })
         add(CustomAccessibilityAction("Details") { onOpenDetail(); true })
         add(CustomAccessibilityAction(if (item.isPinned) "Unpin" else "Pin") { onTogglePin(); true })
         add(CustomAccessibilityAction("Share") { onShare(); true })
         if (kind == ClipKind.URL) {
-            add(CustomAccessibilityAction("Open link") { openUrl(context, item.displayText().trim()); true })
+            add(CustomAccessibilityAction("Copy clean URL") { onCopyCleanUrl(); true })
+            add(CustomAccessibilityAction("Open link") { openUrl(context, cleanTrackingUrl(item.displayText())); true })
         }
         add(CustomAccessibilityAction("Remove") { onDelete(); true })
+    }
+
+    val motionModifier = if (animatorsEnabled) {
+        Modifier.animateContentSize(
+            animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f)
+        )
+    } else {
+        Modifier
     }
 
     UniSyncCard(
         modifier = modifier
             .fillMaxWidth()
+            .then(motionModifier)
             .semantics { customActions = accessibilityActions },
         containerColor = c.surface.raised,
-        onClick = activeCopy,
+        borderColor = if (expanded) c.accent.border else c.border.subtle,
+        onClick = onToggleExpand,
         onLongClick = onOpenDetail
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -509,6 +1090,15 @@ fun ClipCard(
                     Icon(UniSyncIcons.Pin, contentDescription = "Pinned", tint = c.text.secondary, modifier = Modifier.size(14.dp))
                 }
                 Text(text = time, style = UniSyncCaption, color = c.text.tertiary)
+                DeliveryReceiptBadge(state = receiptState, onClick = onOpenReceipts)
+                Icon(
+                    imageVector = UniSyncIcons.Expand,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = c.text.tertiary,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .rotate(chevronRotation)
+                )
             }
             if (hasRichFormat) {
                 RichFormatToggle(plainSelected = plainMode, onToggle = { plainMode = it })
@@ -518,19 +1108,53 @@ fun ClipCard(
                 entities = item.detectedEntities,
                 onActivate = onActivateEntity
             )
+            if (expanded) {
+                InlineExpandedDrawer(
+                    item = item,
+                    kind = kind,
+                    hasRichFormat = hasRichFormat,
+                    nowMs = nowMs,
+                    receiptState = receiptState,
+                    attachmentRequest = attachmentRequest,
+                    onCopy = activeCopy,
+                    onCopyPlain = onCopyPlain,
+                    onCopyValue = onCopyValue,
+                    onCopyCleanUrl = onCopyCleanUrl,
+                    onRequestAttachment = onRequestAttachment,
+                    onRaiseDownloadLimit = onRaiseDownloadLimit,
+                    onExtractOcr = onExtractOcr,
+                    onTogglePin = onTogglePin,
+                    onShare = onShare,
+                    onOpenDetail = onOpenDetail,
+                    onOpenReceipts = onOpenReceipts,
+                    onDelete = onDelete
+                )
+            }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { CardPills(item, kind) }
-            UniSyncIconButton(
-                icon = UniSyncIcons.Pin,
-                contentDescription = if (item.isPinned) "Unpin" else "Pin",
-                onClick = onTogglePin,
-                tint = if (item.isPinned) c.accent.fg else c.text.secondary
-            )
-            UniSyncIconButton(UniSyncIcons.Copy, if (hasRichFormat && plainMode) "Copy plain text" else "Copy", activeCopy)
-            UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
-            UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
-            UniSyncIconButton(UniSyncIcons.Delete, "Remove", onDelete, tint = c.status.danger.fg)
+        if (!expanded) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 4.dp)
+            ) {
+                Box(Modifier.weight(1f)) { CardPills(item, kind) }
+                if (item.isAttachment && !item.blobCached) {
+                    InlineActionChip(
+                        label = if (attachmentRequest != null) "Fetching…" else "Download",
+                        icon = UniSyncIcons.Lazy,
+                        tone = InlineChipTone.LIMIT,
+                        enabled = attachmentRequest == null,
+                        onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
+                    )
+                } else {
+                    UniSyncIconButton(
+                        icon = UniSyncIcons.Copy,
+                        contentDescription = if (hasRichFormat && plainMode) "Copy plain text" else "Copy",
+                        onClick = activeCopy
+                    )
+                    UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
+                    UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
+                }
+            }
         }
     }
 }
