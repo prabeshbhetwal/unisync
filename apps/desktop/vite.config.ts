@@ -39,6 +39,10 @@ const palette = `:root {
   ${declarations(tokens.opacity, "--us-opacity")}
   ${declarations(px(tokens.size.control), "--us-control")}
   ${declarations(px(tokens.size.icon), "--us-icon")}
+  --us-size-receipt-circle: ${tokens.size.receiptCircle}px;
+  --us-size-receipt-hit-target: ${tokens.size.receiptHitTarget}px;
+  --us-size-peer-avatar-compact: ${tokens.size.peerAvatarCompact}px;
+  --us-size-peer-avatar-beam: ${tokens.size.peerAvatarBeam}px;
   ${declarations(Object.fromEntries(Object.entries(tokens.typography.scale).map(([name, style]) => [name, {
     size: `${style.size}px`, line: `${style.lineHeight}px`, weight: style.weight, tracking: `${style.tracking}em`,
   }])), "--us-type")}

@@ -18,7 +18,19 @@ import {
   SMART_VIEW_MAP,
   type ContextualActionChip,
 } from "./smart";
-import type { ClipKind, ColorInfoDto, DetectedEntityDto, PasteItemDto, PeerDto, PluginDto } from "./types";
+import {
+  computeDeliveryReceipt,
+  DeliveryReceiptBadge,
+} from "./receipts";
+import type {
+  ClipboardDownloadPolicyState,
+  ClipKind,
+  ColorInfoDto,
+  DetectedEntityDto,
+  PasteItemDto,
+  PeerDto,
+  PluginDto,
+} from "./types";
 
 export const kinds = {
   Text: { name: "Notes", Icon: Type, tint: "text" },
@@ -152,7 +164,7 @@ function highlight(line: string) {
   return tokens;
 }
 
-const CodePreview = memo(function CodePreview({ item, full, wrap }: { item: PasteItemDto; full?: boolean; wrap?: boolean }) {
+export const CodePreview = memo(function CodePreview({ item, full, wrap }: { item: PasteItemDto; full?: boolean; wrap?: boolean }) {
   const highlighted = useMemo(() => {
     const lines = item.preview_text.split("\n");
     return (full ? lines : lines.slice(0, 4)).map(line => highlight(line || " "));
@@ -167,7 +179,7 @@ const CodePreview = memo(function CodePreview({ item, full, wrap }: { item: Past
   </div>;
 });
 
-const RichPreview = memo(function RichPreview({ htmlContent, previewText }: { htmlContent: string | null; previewText: string }) {
+export const RichPreview = memo(function RichPreview({ htmlContent, previewText }: { htmlContent: string | null; previewText: string }) {
   const rendered = useMemo<ReactNode>(() => {
     if (!htmlContent || typeof document === "undefined") return previewText;
     const template = document.createElement("template");
@@ -765,10 +777,11 @@ export type InspectorStartAction =
   | "ocr"
   | null;
 
-export function Inspector({ item, actions, origin, onClose, startAction, onStartActionHandled, nativeClipboard, plugins = [], maskByDefault = false }: {
+export function Inspector({ item, actions, origin, onClose, startAction, onStartActionHandled, nativeClipboard, plugins = [], maskByDefault = false, peers, policy }: {
   item: PasteItemDto; actions: ClipActions; origin?: PeerDto; onClose: () => void;
   startAction: InspectorStartAction; onStartActionHandled?: () => void;
   nativeClipboard: boolean; plugins?: PluginDto[]; maskByDefault?: boolean;
+  peers?: readonly PeerDto[]; policy?: ClipboardDownloadPolicyState | null;
 }) {
   const kind = kindOf(item);
   const { Icon, tint } = item.otp_info ? SMART_VIEW_MAP.codes : kinds[kind];
@@ -818,6 +831,10 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
   const jsonInfo = useMemo(
     () => (item.otp_info ? null : inspectJsonText(item.preview_text)),
     [item.otp_info, item.preview_text],
+  );
+  const deliveryReceipt = useMemo(
+    () => (peers ? computeDeliveryReceipt(item, peers, policy) : null),
+    [item, peers, policy],
   );
 
   const matchingPlugins = useMemo(
@@ -1344,6 +1361,15 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
           <div><dt>Last copied</dt><dd>{new Date(item.updated_ms).toLocaleString()}</dd></div>
         )}
         <div><dt>Size</dt><dd>{formatSize(item.total_size_bytes)}</dd></div>
+        {deliveryReceipt && (
+          <div>
+            <dt>Delivery</dt>
+            <dd>
+              <DeliveryReceiptBadge receipt={deliveryReceipt} />
+              <span>{deliveryReceipt.summaryText}</span>
+            </dd>
+          </div>
+        )}
       </dl>
       {matchingPlugins.length > 0 && <div className="stack plugin-actions">
         <div className="row"><Puzzle size={14} aria-hidden="true" /><strong>Run plugin</strong></div>

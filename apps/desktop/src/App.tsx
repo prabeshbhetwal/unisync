@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AlertCircle, ArrowDownToLine, ArrowLeftRight, Check, ClipboardList, Clock3, Cloud, Download, Lock,
@@ -8,22 +8,72 @@ import {
 import { api } from "./api";
 import { defaults, useAppearance } from "./appearance";
 import { Brand } from "./brand";
-import { ClipCard, formatSize, Inspector } from "./clips";
+import { copyValue, formatSize, Inspector } from "./clips";
 import { historySectionFor, useHistory, type PendingRemoval } from "./history";
+import {
+  inlineRowTitle,
+  InlineStreamRow,
+  LensRibbon,
+  PeerFilterStrip,
+  type StreamLensTab,
+} from "./inline-stream";
+import { ReceiptPopover, type DeliveryReceiptSummary } from "./receipts";
+import { ShelfSurface } from "./shelf";
 import { DEFAULT_OTP_CONFIG, SMART_VIEWS, SMART_VIEW_MAP } from "./smart";
-import { CircleHub, Modal, PairingRequest, SendFilesPage, Settings, Setup } from "./workspace";
+import { getSmartActionSpec } from "./smart-actions";
+import { CircleHub, formatPolicyLimit, Modal, PairingRequest, SendFilesPage, Settings, Setup } from "./workspace";
 import type {
   Appearance, Arrival, DiscoveredPeerDto, FileTransferDto,
-  OtpConfigDto, PluginDto, StatusDto, UpdateCheckDto, UpdateProgressDto,
+  OtpConfigDto, PasteItemDto, PluginDto, StatusDto, UpdateCheckDto, UpdateProgressDto,
 } from "./types";
 
 type View = "history" | "send" | "circle" | "settings";
+export type DesktopSurface = "workspace" | "shelf" | "beam";
 type ToastTone = "info" | "error";
 type Toast = { id: number; title: string; detail?: string; arrival?: Arrival; tone?: ToastTone };
 type Confirmation = Omit<React.ComponentProps<typeof Modal>, "cancel">;
 const isMac = /Mac/i.test(navigator.platform);
 const hotkey = isMac ? "⌘K" : "Ctrl+K";
 const settingsHotkey = isMac ? "⌘," : "Ctrl+,";
+
+export function resolveDesktopSurface(
+  view: View,
+  historySurface: "workspace" | "shelf",
+): DesktopSurface {
+  if (view === "send") return "beam";
+  return historySurface;
+}
+
+export function SurfaceSwitcher({
+  active,
+  onSelect,
+}: {
+  active: DesktopSurface | null;
+  onSelect: (surface: DesktopSurface) => void;
+}) {
+  const surfaces: readonly { id: DesktopSurface; label: string }[] = [
+    { id: "workspace", label: "Workspace" },
+    { id: "shelf", label: "Shelf" },
+    { id: "beam", label: "Beam" },
+  ];
+  return (
+    <div className="mode-pills" role="tablist" aria-label="UniSync surface">
+      {surfaces.map(item => (
+        <button
+          key={item.id}
+          type="button"
+          role="tab"
+          className="mode-pill"
+          data-surface={item.id}
+          aria-selected={active === item.id}
+          onClick={() => onSelect(item.id)}
+        >
+          {item.label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export function shouldOpenSettingsShortcut(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "key" | "isComposing">,
@@ -184,9 +234,17 @@ export default function App() {
   const [version, setVersion] = useState(0);
   const [appearance, setAppearance] = useState<Appearance>(defaults);
   const [view, setView] = useState<View>("history");
+  const [historySurface, setHistorySurface] = useState<"workspace" | "shelf">("workspace");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [peerFilter, setPeerFilter] = useState<string | null>(null);
+  const [receiptPopover, setReceiptPopover] = useState<{
+    item: PasteItemDto;
+    receipt: DeliveryReceiptSummary;
+    rect: { top: number; bottom: number; left: number; right: number };
+  } | null>(null);
   const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
-  const [inspector, setInspector] = useState(() => window.innerWidth >= 860);
+  const [inspector, setInspector] = useState(false);
   const [startAction, setStartAction] = useState<{ seq: number; itemId: string; action: "edit" | "ocr" } | null>(null);
   const [pairOnOpen, setPairOnOpen] = useState(false);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
@@ -359,8 +417,35 @@ export default function App() {
   const showView = useCallback((next: View, options?: { pairing?: boolean; anchor?: string }) => {
     setPairOnOpen(Boolean(options?.pairing));
     setSettingsAnchor(next === "settings" ? (options?.anchor ?? null) : null);
+    setReceiptPopover(null);
     setView(next);
   }, []);
+
+  const selectSurface = useCallback((surface: DesktopSurface) => {
+    setReceiptPopover(null);
+    if (surface === "beam") {
+      showView("send");
+      return;
+    }
+    setHistorySurface(surface);
+    showView("history");
+  }, [showView]);
+
+  const openReceiptPopover = useCallback(
+    (item: PasteItemDto, receipt: DeliveryReceiptSummary, anchor: HTMLButtonElement) => {
+      const box = anchor.getBoundingClientRect();
+      setReceiptPopover(current =>
+        current && current.item.id === item.id
+          ? null
+          : {
+              item,
+              receipt,
+              rect: { top: box.top, bottom: box.bottom, left: box.left, right: box.right },
+            },
+      );
+    },
+    [],
+  );
 
   useEffect(() => {
     let refreshTimer = 0;
@@ -562,16 +647,19 @@ export default function App() {
     if (view !== "history") return;
     if (key === "escape" && (!input || searchInput)) {
       event.preventDefault();
-      if (history.query) history.filters({ query: "" });
+      if (receiptPopover) setReceiptPopover(null);
+      else if (history.query) history.filters({ query: "" });
       else if (history.multi.length) history.clearSelection();
-      else { setInspector(false); search.current?.blur(); }
+      else if (inspector) setInspector(false);
+      else if (expandedId) setExpandedId(null);
+      else search.current?.blur();
       return;
     }
     if ((!input || searchInput) && (key === "arrowup" || key === "arrowdown")) {
       event.preventDefault();
-      const index = history.items.findIndex(item => item.id === history.activeItem?.id);
+      const index = visibleHistoryItems.findIndex(item => item.id === activeVisibleItem?.id);
       const offset = key === "arrowup" ? -1 : 1;
-      const next = history.items[Math.min(Math.max(index + offset, 0), history.items.length - 1)];
+      const next = visibleHistoryItems[Math.min(Math.max(index + offset, 0), visibleHistoryItems.length - 1)];
       if (next) {
         history.select(next.id, event.shiftKey ? "range" : undefined);
         window.requestAnimationFrame(() => {
@@ -591,14 +679,14 @@ export default function App() {
       return;
     }
     if (mod && /^[1-9]$/.test(key)) {
-      const slot = history.items[Number(key) - 1];
+      const slot = visibleHistoryItems[Number(key) - 1];
       if (slot) {
         event.preventDefault();
         history.actions.copy(slot, event.shiftKey, true);
       }
       return;
     }
-    const clip = history.activeItem;
+    const clip = activeVisibleItem;
     if (!clip) return;
     if (key === "enter" && !interactive) {
       event.preventDefault();
@@ -606,7 +694,11 @@ export default function App() {
       else history.actions.copy(clip, event.shiftKey, false);
     } else if (key === " " && !interactive && !inInspectorScroll) {
       event.preventDefault();
-      setInspector(value => !value);
+      if (historySurface === "workspace") {
+        setExpandedId(current => (current === clip.id ? null : clip.id));
+      } else {
+        setInspector(value => !value);
+      }
     } else if (key === "p" && !interactive && !event.altKey) {
       event.preventDefault();
       history.actions.pin(clip);
@@ -617,7 +709,7 @@ export default function App() {
       event.preventDefault();
       const cut = mod && key === "x";
       const targets = history.multi.length
-        ? history.items.filter(item => history.multi.includes(item.id))
+        ? visibleHistoryItems.filter(item => history.multi.includes(item.id))
         : [clip];
       history.actions.remove(targets, cut);
     }
@@ -628,6 +720,20 @@ export default function App() {
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);
   }, []);
+
+  const visibleHistoryItems = useMemo(
+    () =>
+      peerFilter
+        ? history.items.filter(item => item.origin_device_id === peerFilter)
+        : history.items,
+    [history.items, peerFilter],
+  );
+  const activeVisibleItem = useMemo(
+    () =>
+      visibleHistoryItems.find(item => item.id === history.activeItem?.id) ??
+      visibleHistoryItems[0],
+    [visibleHistoryItems, history.activeItem?.id],
+  );
 
   const undo = history.recentRemoval;
   const pendingOffers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
@@ -701,16 +807,82 @@ export default function App() {
   const capturePaused = !status.capture_enabled || !status.automatic_clipboard_sync;
   const activeSmartView = history.smartLens ? SMART_VIEW_MAP[history.smartLens] : null;
   const historyTitle = history.pinned ? "Pinned" : activeSmartView ? activeSmartView.name : "Clipboard history";
-  const hasHistoryFilter = Boolean(history.query || history.tag || history.smartLens || history.pinned);
-  const clipCount = history.items.length + (history.hasMore ? "+" : "") +
-    (history.items.length === 1 && !history.hasMore ? " clip" : " clips");
+  const hasHistoryFilter = Boolean(history.query || history.tag || history.smartLens || history.pinned || peerFilter);
+  const clipCount = visibleHistoryItems.length + (history.hasMore && !peerFilter ? "+" : "") +
+    (visibleHistoryItems.length === 1 && !history.hasMore ? " clip" : " clips");
   const nav = [
-    { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.smartLens, click: () => { showView("history"); history.filters({ pinned: false, kind: null, smartLens: null, tag: "", query: "" }); } },
+    { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.smartLens, click: () => { setPeerFilter(null); showView("history"); history.filters({ pinned: false, kind: null, smartLens: null, tag: "", query: "" }); } },
     { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, smartLens: null, tag: "", query: "" }); } },
     { label: "Transfers", Icon: ArrowLeftRight, count: activeTransfers > 0 ? activeTransfers : undefined, active: view === "send", click: () => showView("send") },
     { label: "Circle", Icon: UsersRound, count: peerCount, active: view === "circle", click: () => showView("circle") },
   ];
-  const activeItem = history.activeItem;
+  const activeItem = activeVisibleItem;
+  const activeSurface: DesktopSurface | null =
+    view === "history" || view === "send"
+      ? resolveDesktopSurface(view, historySurface)
+      : null;
+  const activeLensTab: StreamLensTab = history.pinned
+    ? "pinned"
+    : history.smartLens === "dev_design"
+      ? "dev_design"
+      : history.smartLens === "media"
+        ? "media"
+        : history.smartLens === "codes"
+          ? "codes"
+          : history.smartLens === "files"
+            ? "files"
+            : "all";
+  const focusedSpec = activeItem
+    ? getSmartActionSpec(activeItem, {
+        policy: status.clipboard_download_policy,
+        nativeClipboard: status.native_clipboard,
+      })
+    : null;
+  const policyFooterSummary =
+    status.clipboard_download_policy.effective.mode === "size_limit"
+      ? `Auto-sync ≤ ${formatPolicyLimit(status.clipboard_download_policy.effective.limit_bytes)}`
+      : status.clipboard_download_policy.effective.mode === "text_only"
+        ? "Text & links only"
+        : "History only";
+  const filteredPeerName = peerFilter
+    ? status.peers.find(p => p.device_id === peerFilter)?.device_name
+    : null;
+
+  const runFooterPrimaryAction = useCallback(async () => {
+    if (!activeItem || !focusedSpec) return;
+    const act = focusedSpec.primaryAction;
+    if (act === "file-download" || act === "file-open") {
+      await run(
+        () => api.fileItemAction(activeItem.id, act === "file-open" ? "open" : "download"),
+        act === "file-open" ? "Opened file" : "Downloaded file",
+      );
+      return;
+    }
+    if (act === "otp-burn") {
+      if (status.native_clipboard) history.actions.pasteOtp?.(activeItem);
+      else history.actions.copyOtp?.(activeItem);
+      history.actions.burnOtp?.(activeItem);
+      return;
+    }
+    if (act === "url-clean" && focusedSpec.cleanUrl) {
+      copyValue(focusedSpec.cleanUrl.cleanUrl, notify, "Copied clean URL");
+      return;
+    }
+    if (act === "color-copy" && focusedSpec.colorFormats) {
+      copyValue(focusedSpec.colorFormats.hex, notify, `Copied ${focusedSpec.colorFormats.hex}`);
+      return;
+    }
+    if (act === "img-ocr") {
+      if (activeItem.ocr_text) {
+        copyValue(activeItem.ocr_text, notify, "Copied OCR text");
+      } else {
+        setExpandedId(activeItem.id);
+        await run(() => api.runOcr(activeItem.id, false), "Extracted text via native OCR");
+      }
+      return;
+    }
+    history.actions.copy(activeItem, false, false);
+  }, [activeItem, focusedSpec, history.actions, notify, run, status.native_clipboard]);
 
   return <div className={"app-shell surface-standard" + (collapsed ? " rail-collapsed" : "")}>
     <div className="sr-only" aria-live="polite" aria-atomic="true">
@@ -718,6 +890,7 @@ export default function App() {
     </div>
     <header className="app-header">
       <div className="brand-lockup"><Brand /><strong>UniSync</strong></div>
+      <SurfaceSwitcher active={activeSurface} onSelect={selectSurface} />
       <button type="button" className={"encryption-chip " + encrypted.style} title={encrypted.detail} onClick={() => setShowEncryption(true)} aria-haspopup="dialog">
         <encrypted.Icon size={14} aria-hidden="true" /><span>{encrypted.label}</span>
       </button>
@@ -801,87 +974,185 @@ export default function App() {
           onOpenSettings={() => showView("settings")}
         />
       </nav>
-      {view === "history" && <main className="history-workspace">
+      {view === "history" && historySurface === "shelf" && (
+        <ShelfSurface
+          items={visibleHistoryItems}
+          selfId={status.device_id}
+          peers={status.peers}
+          policy={status.clipboard_download_policy}
+          activeItemId={activeItem?.id ?? null}
+          now={history.now}
+          actions={history.actions}
+          maskByDefault={otpConfig.mask_by_default}
+          nativeClipboard={status.native_clipboard}
+          onSelectItem={id => history.select(id)}
+          onOpenReceipt={openReceiptPopover}
+          onSwitchMode={mode => selectSurface(mode)}
+        />
+      )}
+      {view === "history" && historySurface === "workspace" && <main className="history-workspace">
         <section className="history-feed" aria-label="Clipboard history">
           <div className="feed-heading">
             <div className="feed-title"><h1>{historyTitle}</h1>
-              <span className="caption muted">{history.searching && history.items.length > 0 ? "Updating…" : clipCount}</span></div>
+              <span className="caption muted">{history.searching && visibleHistoryItems.length > 0 ? "Updating…" : clipCount}</span></div>
             <div className="row">
+              <PeerFilterStrip
+                peers={status.peers}
+                selectedPeerId={peerFilter}
+                onSelectPeer={setPeerFilter}
+              />
               {undo && <RemovalChip key={undo.id} batch={undo} onUndo={history.undo} />}
-              {activeItem && <button type="button" className="icon-button" aria-label="Toggle clip details" title="Toggle clip details (Space)" aria-pressed={inspector}
+              {activeItem && <button type="button" className="icon-button" aria-label="Toggle clip details" title="Toggle deep inspector drawer" aria-pressed={inspector}
                 onClick={() => setInspector(value => !value)}><PanelRight size={17} /></button>}
             </div>
           </div>
-          {(history.tag || capturePaused) && <div className="feed-filters">
+          {status.nearby_pairing && (
+            <div className="sas-inline" role="status">
+              <div className="sas-txt">
+                <strong>
+                  {status.nearby_pairing.device_name} · SAS{" "}
+                  <span className="mono accent-text">
+                    {status.nearby_pairing.verification_code.slice(0, 3)}-
+                    {status.nearby_pairing.verification_code.slice(3)}
+                  </span>
+                </strong>
+                <span className="sas-sub">Verify to complete Circle sync</span>
+              </div>
+              <button type="button" className="chip-act primary" onClick={() => showView("circle")}>
+                Verify
+              </button>
+            </div>
+          )}
+          <LensRibbon
+            activeTab={activeLensTab}
+            onSelectTab={tab => {
+              if (tab === "all") {
+                history.filters({ pinned: false, smartLens: null, kind: null });
+              } else if (tab === "pinned") {
+                history.filters({ pinned: true, smartLens: null, kind: null });
+              } else {
+                history.filters({ pinned: false, smartLens: tab, kind: null });
+              }
+            }}
+          />
+          {(history.tag || filteredPeerName || capturePaused) && <div className="feed-filters">
             {history.tag && <button type="button" className="filter" aria-pressed="true" onClick={() => history.filters({ tag: "" })}>{history.tag}<X size={12} aria-hidden="true" /></button>}
+            {filteredPeerName && <button type="button" className="filter" aria-pressed="true" onClick={() => setPeerFilter(null)}>From {filteredPeerName}<X size={12} aria-hidden="true" /></button>}
             {!status.capture_enabled && <span className="pill paused"><Pause size={12} aria-hidden="true" />Capture paused</span>}
             {status.capture_enabled && !status.automatic_clipboard_sync && <button type="button" className="pill paused" title="Automatic clipboard sync is off. Click to open Sync & Clipboard settings." onClick={() => showView("settings", { anchor: "settings-clipboard" })}><Pause size={12} aria-hidden="true" />Manual sync only</button>}
           </div>}
           <div className="history-scroll" aria-busy={history.loading || history.searching}>
-            {history.listError && <div className={history.items.length ? "history-error" : "empty"} role="alert">
-              <p>Couldn’t refresh clips. Your saved history is intact.</p><small>{history.listError}</small><button type="button" className="button secondary" onClick={refresh}>Try again</button>
-            </div>}
-            {!history.items.length && !history.listError && <div className="empty">
-              <ClipboardList size={42} aria-hidden="true" />
-              <h2>{history.loading ? "Loading clips…" : hasHistoryFilter ? "No matching clips" : "Copy anything to start"}</h2>
-              {!history.loading && <p>
-                {history.query || history.tag
-                  ? "No clips match the current search or tag. Clear your filters to view full history."
-                  : history.pinned
-                    ? "Pin important text, links, or images so they stay at the top of your feed."
-                    : activeSmartView
-                      ? activeSmartView.emptyHint
-                      : "Copied text, links, code, colors, images, and files appear here, encrypted on this device."}
-              </p>}
-              {!history.loading && (hasHistoryFilter ? (
-                <button type="button" className="button secondary" onClick={() => history.filters({ query: "", tag: "", kind: null, smartLens: null, pinned: false })}>
-                  Show all history
-                </button>
-              ) : status.capture_now_available ? (
-                <button type="button" className="button primary" disabled={captureBusy} onClick={() => void capture()}>
-                  <Zap size={15} aria-hidden="true" />{captureBusy ? "Capturing…" : "Capture current clipboard"}
-                </button>
-              ) : null)}
-            </div>}
-            {history.items.map((item, index) => {
-              const section = historySectionFor(item, history.now);
-              const previous = history.items[index - 1];
-              return <div className="clip-row" key={item.id}>
-                {!history.pinned && (!previous || historySectionFor(previous, history.now) !== section) &&
-                  <h2 className="feed-section">{section}</h2>}
-                <ClipCard item={item} selfId={status.device_id} active={activeItem?.id === item.id} now={history.now}
-                  sequence={history.multi.indexOf(item.id) + 1} fresh={Boolean(syncUntil && history.now - item.updated_ms < 2000)}
-                  dragItems={history.multi.includes(item.id) ? history.multi.map(id => history.items.find(clip => clip.id === id)!).filter(Boolean) : []}
-                  actions={history.actions} onToggle={() => history.toggle(item.id)}
-                  maskByDefault={otpConfig.mask_by_default} nativeClipboard={status.native_clipboard}
-                  onOcr={() => { history.setActive(item.id); showDetails("ocr", item.id); }}
-                  onSelect={event => {
-                    history.select(item.id, event.shiftKey ? "range" : event.ctrlKey || event.metaKey ? "toggle" : undefined);
-                    if (!event.shiftKey && !event.ctrlKey && !event.metaKey) showDetails();
-                  }} />
-              </div>;
-            })}
-            {history.hasMore && <button type="button" className="button secondary load-more" disabled={history.searching} onClick={history.loadMore}>{history.searching ? "Loading…" : "Load more clips"}</button>}
+            <div className="inline-stream-container">
+              {history.listError && <div className={visibleHistoryItems.length ? "history-error" : "empty"} role="alert">
+                <p>Couldn’t refresh clips. Your saved history is intact.</p><small>{history.listError}</small><button type="button" className="button secondary" onClick={refresh}>Try again</button>
+              </div>}
+              {!visibleHistoryItems.length && !history.listError && <div className="empty">
+                <ClipboardList size={42} aria-hidden="true" />
+                <h2>{history.loading ? "Loading clips…" : hasHistoryFilter ? "No matching clips" : "Copy anything to start"}</h2>
+                {!history.loading && <p>
+                  {history.query || history.tag || filteredPeerName
+                    ? "No clips match the current filter. Clear your filters to view full history."
+                    : history.pinned
+                      ? "Pin important text, links, or images so they stay at the top of your feed."
+                      : activeSmartView
+                        ? activeSmartView.emptyHint
+                        : "Copied text, links, code, colors, images, and files appear here, encrypted on this device."}
+                </p>}
+                {!history.loading && (hasHistoryFilter ? (
+                  <button type="button" className="button secondary" onClick={() => { setPeerFilter(null); history.filters({ query: "", tag: "", kind: null, smartLens: null, pinned: false }); }}>
+                    Show all history
+                  </button>
+                ) : status.capture_now_available ? (
+                  <button type="button" className="button primary" disabled={captureBusy} onClick={() => void capture()}>
+                    <Zap size={15} aria-hidden="true" />{captureBusy ? "Capturing…" : "Capture current clipboard"}
+                  </button>
+                ) : null)}
+              </div>}
+              <div className="inline-stream-list" role="listbox" aria-label="Synced clipboard stream">
+                {visibleHistoryItems.map((item, index) => {
+                  const section = historySectionFor(item, history.now);
+                  const previous = visibleHistoryItems[index - 1];
+                  return <div className="inline-stream-group" key={item.id}>
+                    {!history.pinned && (!previous || historySectionFor(previous, history.now) !== section) &&
+                      <h2 className="feed-section">{section}</h2>}
+                    <InlineStreamRow
+                      item={item}
+                      selfId={status.device_id}
+                      peers={status.peers}
+                      policy={status.clipboard_download_policy}
+                      active={activeItem?.id === item.id}
+                      expanded={expandedId === item.id}
+                      sequence={history.multi.indexOf(item.id) + 1}
+                      fresh={Boolean(syncUntil && history.now - item.updated_ms < 2000)}
+                      now={history.now}
+                      dragItems={history.multi.includes(item.id) ? history.multi.map(id => visibleHistoryItems.find(clip => clip.id === id)!).filter(Boolean) : []}
+                      actions={history.actions}
+                      maskByDefault={otpConfig.mask_by_default}
+                      nativeClipboard={status.native_clipboard}
+                      onToggleSelect={() => history.toggle(item.id)}
+                      onToggleExpand={() => setExpandedId(current => (current === item.id ? null : item.id))}
+                      onOpenInspector={action => {
+                        history.setActive(item.id);
+                        showDetails(action, item.id);
+                      }}
+                      onOpenReceipt={openReceiptPopover}
+                      onSelect={event => {
+                        history.select(item.id, event.shiftKey ? "range" : event.ctrlKey || event.metaKey ? "toggle" : undefined);
+                      }}
+                    />
+                  </div>;
+                })}
+              </div>
+              {history.hasMore && <button type="button" className="button secondary load-more" disabled={history.searching} onClick={history.loadMore}>{history.searching ? "Loading…" : "Load more clips"}</button>}
+            </div>
           </div>
           {historyDragActive && <div className="history-drop-overlay" aria-hidden="true">
             <Upload size={28} />
             <strong>Drop files or folders to add to clipboard history</strong>
           </div>}
-          {history.multi.length > 0 && <div className="selection-bar">
+          {history.multi.length > 0 ? <div className="selection-bar">
             <strong>{history.multi.length} selected</strong>
             {status.native_clipboard && <><button type="button" className="button primary" disabled={history.pasting} onClick={() => void history.pasteOrder()}>
               {history.pasting ? "Pasting…" : "Paste in order"}</button>
               <button type="button" className="button ghost" disabled={history.pasting} onClick={() => void history.pasteOrder(true)}>Plain</button></>}
-            <button type="button" className="icon-button danger-text" aria-label="Remove selected clips" title="Remove selected clips (Del)" onClick={() => history.actions.remove(history.items.filter(item => history.multi.includes(item.id)))}><Trash2 size={16} /></button>
+            <button type="button" className="icon-button danger-text" aria-label="Remove selected clips" title="Remove selected clips (Del)" onClick={() => history.actions.remove(visibleHistoryItems.filter(item => history.multi.includes(item.id)))}><Trash2 size={16} /></button>
             <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)" onClick={history.clearSelection}><X size={16} /></button>
-          </div>}
+          </div> : (
+            <footer className="ws-stream-footer">
+              <div className="ws-foot-l">
+                <span className={"s-dot" + (onlinePeers > 0 ? "" : " off")} aria-hidden="true" />
+                <span className="single-line">
+                  {onlinePeers > 0 ? `${onlinePeers} online` : "Local only"} · {policyFooterSummary} · Click row or Space to expand
+                </span>
+              </div>
+              {activeItem && focusedSpec && (
+                <div className="ws-foot-r">
+                  <button
+                    type="button"
+                    className="ws-foot-btn"
+                    onClick={() => void runFooterPrimaryAction()}
+                  >
+                    <span>{focusedSpec.label}</span>
+                    <kbd>↵</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    className="ws-foot-btn muted"
+                    onClick={() => setInspector(value => !value)}
+                  >
+                    <span>Inspector</span>
+                  </button>
+                </div>
+              )}
+            </footer>
+          )}
         </section>
         {inspector && activeItem && <Inspector item={activeItem} key={activeItem.id} origin={status.peers.find(peer => peer.device_id === activeItem.origin_device_id)}
           onClose={() => { setInspector(false); setStartAction(null); }}
           startAction={startAction?.itemId === activeItem.id ? { seq: startAction.seq, action: startAction.action } : null}
           onStartActionHandled={() => setStartAction(null)}
           actions={history.actions} nativeClipboard={status.native_clipboard} plugins={plugins}
-          maskByDefault={otpConfig.mask_by_default} />}
+          maskByDefault={otpConfig.mask_by_default} peers={status.peers} policy={status.clipboard_download_policy} />}
       </main>}
       {view === "send" && <SendFilesPage status={status} transfers={transfers} droppedPaths={droppedPaths}
         nativeDragActive={nativeDragActive}
@@ -894,6 +1165,14 @@ export default function App() {
         plugins={plugins} onRefreshPlugins={refreshPlugins}
         run={run} notify={notify} removeUnpinned={history.clearUnpinned} />}
     </div>
+    {receiptPopover && (
+      <ReceiptPopover
+        title={inlineRowTitle(receiptPopover.item, otpConfig.mask_by_default)}
+        receipt={receiptPopover.receipt}
+        anchorRect={receiptPopover.rect}
+        onClose={() => setReceiptPopover(null)}
+      />
+    )}
     {toastStack}
     {pairingDialog}
     {showEncryption && <EncryptionDetails detail={encrypted.detail} onClose={() => setShowEncryption(false)} />}

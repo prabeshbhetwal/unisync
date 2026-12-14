@@ -1557,6 +1557,7 @@ export function SendFilesPage({
   const [busyTransfers, setBusyTransfers] = useState<Record<string, boolean>>({});
   const [localNativeDrag, setLocalNativeDrag] = useState(false);
   const [webDragActive, setWebDragActive] = useState(false);
+  const [stackFanned, setStackFanned] = useState(false);
   const webDragDepth = useRef(0);
 
   useEffect(() => {
@@ -1783,7 +1784,28 @@ export function SendFilesPage({
   const anyOfflineSelected = selectedPeers.some(id =>
     recipients.some(peer => peer.device_id === id && !peer.connected),
   );
+  const offlineSelectedPeers = recipients.filter(
+    peer => selectedPeers.includes(peer.device_id) && !peer.connected,
+  );
+  const activePeerObjects = recipients.filter(peer => selectedPeers.includes(peer.device_id));
+  const primaryBeamTarget = activePeerObjects[0] ?? recipients[0] ?? null;
+  const transferringPeerIds = useMemo(
+    () =>
+      new Set(
+        transfers
+          .filter(t => t.status === "transferring")
+          .map(t => t.peer_device_id),
+      ),
+    [transfers],
+  );
   const downloadSummary = middleTruncatePath(status.download_dir, 28);
+  const stagedExtensions = useMemo(() => {
+    return stagedPaths.slice(0, 2).map(path => {
+      const name = path.split(/[\\/]/).filter(Boolean).at(-1) || "FILE";
+      const dot = name.lastIndexOf(".");
+      return dot > 0 ? name.slice(dot + 1).toUpperCase().slice(0, 4) : "ITEM";
+    });
+  }, [stagedPaths]);
 
   return <main className="work-page ws-page ws-send-page">
     <div className="ws-shell">
@@ -1834,28 +1856,221 @@ export function SendFilesPage({
       </div>
 
       <section className="ws-send-stage" aria-label="Compose file transfer">
-        <div
-          className={"ws-dropzone" + (stagedPaths.length > 0 ? " has-items" : "")}
-          data-drag-active={dragActive ? "true" : "false"}
-          aria-label="Drop files or folders to queue for sending"
-          onDragEnter={handleWebDragEnter}
-          onDragOver={handleWebDragOver}
-          onDragLeave={handleWebDragLeave}
-          onDrop={handleWebDrop}
-        >
-          <div className="ws-dropzone-icon" aria-hidden="true">
-            <FileUp size={24} />
+        <div className="ws-recipients-block">
+          <div className="ws-recipients-head">
+            <h3><UsersRound size={15} />Recipients</h3>
+            {recipients.length > 1 && (
+              <button
+                type="button"
+                className="button ghost"
+                onClick={() =>
+                  setSelectedPeers(
+                    selectedPeers.length === recipients.length
+                      ? []
+                      : recipients.map(peer => peer.device_id),
+                  )
+                }
+              >
+                {selectedPeers.length === recipients.length ? "Clear all" : "Select all paired"}
+              </button>
+            )}
           </div>
-          <div className="ws-dropzone-copy">
-            <h2>{dragActive ? "Release to add to transfer queue" : "Drop files or folders here"}</h2>
+          {recipients.length === 0 ? (
+            <p className="muted">
+              No other devices are paired yet. Pair a device in Device Circle to send or receive files.
+            </p>
+          ) : (
+            <div className="ws-recipient-grid beam-peers-grid" role="group" aria-label="Select recipient devices">
+              {recipients.map(peer => {
+                const active = selectedPeers.includes(peer.device_id);
+                const summary = peerPresenceSummary(peer);
+                const initials = deviceInitials(peer.device_name);
+                const isTransferring =
+                  transferringPeerIds.has(peer.device_id) || (sending && active);
+                return <button
+                  type="button"
+                  key={peer.device_id}
+                  className={
+                    "ws-recipient-tile beam-avatar-tile" +
+                    (!peer.connected ? " is-offline" : "") +
+                    (isTransferring ? " is-transferring" : "")
+                  }
+                  aria-pressed={active}
+                  title={summary.detail}
+                  onClick={() =>
+                    setSelectedPeers(prev => {
+                      const selected = prev ?? [];
+                      return selected.includes(peer.device_id)
+                        ? selected.filter(id => id !== peer.device_id)
+                        : [...selected, peer.device_id];
+                    })
+                  }
+                >
+                  {active && (
+                    <span className="ws-recipient-check" aria-hidden="true">
+                      <Check size={11} />
+                    </span>
+                  )}
+                  <span className="beam-avatar-ring-box" aria-hidden="true">
+                    <svg className="beam-transfer-svg" viewBox="0 0 60 60">
+                      <circle
+                        className="beam-transfer-arc"
+                        cx="30"
+                        cy="30"
+                        r="27"
+                        transform="rotate(-90 30 30)"
+                      />
+                    </svg>
+                    <span className="ws-recipient-avatar">
+                      {initials}
+                      <span className={"ws-recipient-status-dot " + summary.dotClass} />
+                    </span>
+                  </span>
+                  <span className="ws-recipient-name">{peer.device_name}</span>
+                  <span className={"ws-recipient-state " + summary.stateClass}>
+                    {summary.statusLabel}
+                  </span>
+                </button>;
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="beam-compose-grid">
+          <div
+            className={
+              "ws-dropzone beam-dropover" +
+              (stagedPaths.length > 0 ? " has-items" : "") +
+              (stackFanned ? " is-fanned" : "")
+            }
+            data-drag-active={dragActive ? "true" : "false"}
+            aria-label="Drop files or folders to queue for sending"
+            onClick={event => {
+              if ((event.target as HTMLElement).closest("button")) return;
+              setStackFanned(v => !v);
+            }}
+            onDragEnter={handleWebDragEnter}
+            onDragOver={handleWebDragOver}
+            onDragLeave={handleWebDragLeave}
+            onDrop={handleWebDrop}
+          >
+            <div className="beam-stack-visual" aria-hidden="true">
+              <div className="beam-stack-card c1">
+                <span>{stagedExtensions[0] ?? "PDF"}</span>
+              </div>
+              <div className="beam-stack-card c2">
+                <span>{stagedExtensions[1] ?? "PNG"}</span>
+              </div>
+              <div className="beam-stack-card c3">
+                <FileUp size={16} />
+                <strong>
+                  {stagedPaths.length > 0
+                    ? `${stagedPaths.length} ${stagedPaths.length === 1 ? "item" : "items"}`
+                    : "Drop Stack"}
+                </strong>
+              </div>
+            </div>
+            <div className="ws-dropzone-copy">
+              <h2>{dragActive ? "Release to add to transfer queue" : "Drop files or folders here"}</h2>
+              <small>
+                {stagedPaths.length > 0
+                  ? "Hover or click the stack to fan · Direct E2EE transfer"
+                  : "Hover or drop onto the stack to stage files for instant beaming"}
+              </small>
+            </div>
+            <div className="ws-dropzone-actions">
+              <button type="button" className="button secondary" onClick={() => void pickFiles(false)}>
+                <FileUp size={15} />Add Files…
+              </button>
+              <button type="button" className="button secondary" onClick={() => void pickFiles(true)}>
+                <FolderOpen size={15} />Add Folders…
+              </button>
+            </div>
           </div>
-          <div className="ws-dropzone-actions">
-            <button type="button" className="button secondary" onClick={() => void pickFiles(false)}>
-              <FileUp size={15} />Add Files…
-            </button>
-            <button type="button" className="button secondary" onClick={() => void pickFiles(true)}>
-              <FolderOpen size={15} />Add Folders…
-            </button>
+
+          <div className="beam-action-sheet" aria-label="Beam quick actions">
+            <div className="beam-sheet-head">
+              <strong>
+                {primaryBeamTarget
+                  ? `${primaryBeamTarget.device_name} · ${primaryBeamTarget.platform}`
+                  : "Ambient Beam"}
+              </strong>
+              <span className={anyOfflineSelected || (primaryBeamTarget && !primaryBeamTarget.connected) ? "is-offline" : "is-online"}>
+                {!primaryBeamTarget
+                  ? "No peers paired"
+                  : activePeerObjects.length > 1
+                    ? `${activePeerObjects.length} targets selected`
+                    : primaryBeamTarget.connected
+                      ? "Online · Direct"
+                      : "Sleeping · Wake Queue"}
+              </span>
+            </div>
+            <div className="beam-sheet-actions">
+              <button
+                type="button"
+                className="beam-sheet-row"
+                onClick={() => void pickFiles(false)}
+              >
+                <span className="beam-sr-l">
+                  <FileUp size={14} aria-hidden="true" />
+                  <span>Choose files to beam</span>
+                </span>
+                <span className="beam-sr-r">Any size</span>
+              </button>
+              <button
+                type="button"
+                className="beam-sheet-row"
+                onClick={() => void pickFiles(true)}
+              >
+                <span className="beam-sr-l">
+                  <FolderOpen size={14} aria-hidden="true" />
+                  <span>Choose folder to beam</span>
+                </span>
+                <span className="beam-sr-r">Recursive</span>
+              </button>
+              {status.capture_now_available && (
+                <button
+                  type="button"
+                  className="beam-sheet-row"
+                  onClick={() =>
+                    void run(
+                      async () =>
+                        notify(
+                          (await api.captureNow())
+                            ? "Clipboard synced to Circle"
+                            : "No new clipboard item to capture",
+                        ),
+                    )
+                  }
+                >
+                  <span className="beam-sr-l">
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Capture &amp; beam clipboard</span>
+                  </span>
+                  <span className="beam-sr-r">E2EE</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="beam-sheet-row"
+                onClick={() => void run(() => api.openPath(status.download_dir))}
+              >
+                <span className="beam-sr-l">
+                  <Download size={14} aria-hidden="true" />
+                  <span>Open received folder</span>
+                </span>
+                <span className="beam-sr-r">{downloadSummary.displayName}</span>
+              </button>
+            </div>
+            {(anyOfflineSelected || recipients.some(peer => !peer.connected)) && (
+              <div className="beam-wake-queue">
+                <span>
+                  {offlineSelectedPeers.length > 0
+                    ? `Wake queue active · Reconnects automatically when ${offlineSelectedPeers[0].device_name}${offlineSelectedPeers.length > 1 ? ` +${offlineSelectedPeers.length - 1}` : ""} wakes.`
+                    : "Sending to an offline device reconnects automatically when it’s reachable."}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1891,72 +2106,6 @@ export function SendFilesPage({
             </ul>
           </div>
         )}
-
-        <div className="ws-recipients-block">
-          <div className="ws-recipients-head">
-            <h3><UsersRound size={15} />Recipients</h3>
-            {recipients.length > 1 && (
-              <button
-                type="button"
-                className="button ghost"
-                onClick={() =>
-                  setSelectedPeers(
-                    selectedPeers.length === recipients.length
-                      ? []
-                      : recipients.map(peer => peer.device_id),
-                  )
-                }
-              >
-                {selectedPeers.length === recipients.length ? "Clear all" : "Select all paired"}
-              </button>
-            )}
-          </div>
-          {recipients.length === 0 ? (
-            <p className="muted">
-              No other devices are paired yet. Pair a device in Device Circle to send or receive files.
-            </p>
-          ) : (
-            <div className="ws-recipient-grid" role="group" aria-label="Select recipient devices">
-              {recipients.map(peer => {
-                const active = selectedPeers.includes(peer.device_id);
-                const summary = peerPresenceSummary(peer);
-                const initials = deviceInitials(peer.device_name);
-                return <button
-                  type="button"
-                  key={peer.device_id}
-                  className="ws-recipient-tile"
-                  aria-pressed={active}
-                  title={summary.detail}
-                  onClick={() =>
-                    setSelectedPeers(prev => {
-                      const selected = prev ?? [];
-                      return selected.includes(peer.device_id)
-                        ? selected.filter(id => id !== peer.device_id)
-                        : [...selected, peer.device_id];
-                    })
-                  }
-                >
-                  {active && (
-                    <span className="ws-recipient-check" aria-hidden="true">
-                      <Check size={11} />
-                    </span>
-                  )}
-                  <span className="ws-recipient-avatar" aria-hidden="true">
-                    {initials}
-                    <span className={"ws-recipient-status-dot " + summary.dotClass} />
-                  </span>
-                  <span className="ws-recipient-name">{peer.device_name}</span>
-                  <span className={"ws-recipient-state " + summary.stateClass}>
-                    {summary.statusLabel}
-                  </span>
-                </button>;
-              })}
-            </div>
-          )}
-          {recipients.some(peer => !peer.connected) && (
-            <small>Sending to an offline device reconnects automatically when it’s reachable.</small>
-          )}
-        </div>
 
         <div className="ws-send-footer">
           <input
