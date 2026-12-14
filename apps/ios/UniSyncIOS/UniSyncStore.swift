@@ -39,7 +39,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
     @Published var query = ""
     @Published var filter: FeedFilter = .all
+    @Published var selectedPeerFilterID: String? = nil
     @Published var selected: [UUID] = []
+    @Published private(set) var downloadingItemIDs: Set<UUID> = []
+    @Published private(set) var extractingOcrIDs: Set<UUID> = []
     @Published var pendingDeletes: [PendingDeleteToast] = []
     @Published var visibleDeleteToast: PendingDeleteToast?
     @Published var arrival: ArrivalToast?
@@ -133,6 +136,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     var nativeMode: Bool { nativeState != .local }
     var nativeReady: Bool { nativeState == .ready }
+    var currentLocalDeviceID: String? { localDeviceID }
 
     var clipboardQueueEntries: [SharedQueueEntry] {
         sharedQueueEntries.filter { $0.destination == .clipboard }
@@ -193,18 +197,129 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     var filtered: [PasteItem] {
         let now = Date()
+        let activePeer = selectedPeerFilterID.flatMap { peerID in
+            circle.peers.first { $0.deviceId == peerID }
+        }
         return items.filter { item in
             if item.isOtp && item.isOtpExpired(at: now) {
                 return false
             }
+            if let peerID = selectedPeerFilterID {
+                if peerID == "local-self" {
+                    let isSelfOrigin = (localDeviceID != nil && item.originDeviceId == localDeviceID)
+                        || item.originDeviceId == nil
+                        || item.sourceDevice == "This device"
+                        || item.sourceDevice == deviceName
+                    if !isSelfOrigin { return false }
+                } else {
+                    let matchesID = item.originDeviceId == peerID
+                    let matchesName = activePeer.map { item.sourceDevice.localizedCaseInsensitiveCompare($0.name) == .orderedSame } ?? false
+                    if !matchesID && !matchesName { return false }
+                }
+            }
             return filter.matches(item)
                 && (query.isEmpty
                     || item.text.localizedCaseInsensitiveContains(query)
+                    || (item.fileName?.localizedCaseInsensitiveContains(query) ?? false)
                     || (item.otpInfo?.displayServiceName.localizedCaseInsensitiveContains(query) ?? false)
                     || (item.ocrText?.localizedCaseInsensitiveContains(query) ?? false)
                     || (item.codeLanguage?.localizedCaseInsensitiveContains(query) ?? false)
                     || item.tags.contains { $0.localizedCaseInsensitiveContains(query) })
         }
+    }
+
+    func deliveryReceiptState(for item: PasteItem) -> DeliveryReceiptState {
+        item.deliveryReceiptState(
+            peers: circle.peers,
+            localDeviceId: localDeviceID,
+            downloadPolicy: clipboardPolicyState.effective
+        )
+    }
+
+    func peerReceiptBreakdown(for item: PasteItem) -> [PeerReceiptEntry] {
+        item.peerReceiptBreakdown(
+            peers: circle.peers,
+            localDeviceId: localDeviceID,
+            localDeviceName: deviceName,
+            downloadPolicy: clipboardPolicyState.effective
+        )
+    }
+
+    func refreshDeliveryStatus(for itemID: UUID) {
+        guard nativeMode, nativeReady else { return }
+        Task { [weak self] in
+            let acked = await Task.detached(priority: .utility) {
+                UniSyncIOSBridge.shared.decodedDeliveryAckPeerIDs(for: itemID)
+            }.value
+            guard let self, let acked else { return }
+            if let index = self.items.firstIndex(where: { $0.id == itemID }),
+               self.items[index].ackedPeerIds != acked {
+                self.items[index].ackedPeerIds = acked
+            }
+        }
+    }
+
+    func downloadAttachmentInBackground(_ item: PasteItem) {
+        guard (item.type == .file || item.type == .image), !downloadingItemIDs.contains(item.id) else { return }
+        itemErrors[item.id] = nil
+        downloadingItemIDs.insert(item.id)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.downloadingItemIDs.remove(item.id) }
+            do {
+                _ = try await self.prepareAttachments(item)
+                self.hapticSuccessCount += 1
+                self.showToast(
+                    "Downloaded \(item.fileName ?? item.type.title)",
+                    symbol: "arrow.down.circle.fill",
+                    kind: .success
+                )
+            } catch {
+                self.itemErrors[item.id] = error.localizedDescription
+                self.hapticWarningCount += 1
+            }
+        }
+    }
+
+    func extractImageOcrInBackground(_ item: PasteItem) {
+        guard item.type == .image, !extractingOcrIDs.contains(item.id) else { return }
+        itemErrors[item.id] = nil
+        extractingOcrIDs.insert(item.id)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.extractingOcrIDs.remove(item.id) }
+            do {
+                let bytes = try await self.fullImageData(item)
+                let recognised = try await Task.detached(priority: .userInitiated) {
+                    try ClipboardImageOCR.recognise(bytes)
+                }.value
+                let trimmed = recognised.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    self.showToast("No text found in image", symbol: "text.viewfinder", kind: .info)
+                } else {
+                    self.saveOcrText(for: item.id, text: trimmed)
+                    self.hapticSuccessCount += 1
+                    self.showToast("Text extracted (OCR)", symbol: "text.viewfinder", kind: .success)
+                }
+            } catch {
+                self.itemErrors[item.id] = error.localizedDescription
+                self.hapticWarningCount += 1
+            }
+        }
+    }
+
+    func raiseAutoSyncLimit(to limitBytes: UInt64) {
+        let clamped = max(ClipboardDownloadPolicy.mib, limitBytes)
+        updateClipboardDownloadPolicy(
+            ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: clamped),
+            applyToCircle: false
+        )
+        hapticSuccessCount += 1
+        showToast(
+            "Auto-sync limit raised to \(ClipboardDownloadPolicy.formatLimit(clamped))",
+            symbol: "arrow.up.circle.fill",
+            kind: .success
+        )
     }
 
     func smartLensCount(for filter: FeedFilter) -> Int {
@@ -1251,6 +1366,34 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         Task { [weak self] in
             let response = await Task.detached(priority: .userInitiated) {
                 UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
+            }.value
+            guard let self else { return }
+            _ = try? Self.decode(response) as NativeOtpConsumeResult
+            self.refresh()
+        }
+    }
+
+    func copyAndBurnOtp(_ item: PasteItem) {
+        let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        #if canImport(UIKit)
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        if let exp = item.expiresAt, exp > Date() {
+            options[.expirationDate] = exp
+        }
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: code]], options: options)
+        ownPasteboardChange = UIPasteboard.general.changeCount
+        lastObservedPasteboardChangeCount = ownPasteboardChange
+        #endif
+        items.removeAll { $0.id == item.id }
+        activeOtps.removeAll { $0.id == item.id }
+        revealedOtpIDs.remove(item.id)
+        hapticSuccessCount += 1
+        showToast("Copied & burned code", symbol: "flame.fill", kind: .success)
+        guard nativeReady else { return }
+        Task { [weak self] in
+            let response = await Task.detached(priority: .userInitiated) {
+                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true)
             }.value
             guard let self else { return }
             _ = try? Self.decode(response) as NativeOtpConsumeResult

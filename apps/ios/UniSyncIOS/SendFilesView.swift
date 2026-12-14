@@ -12,6 +12,7 @@ struct SendFilesView: View {
     @State private var pickingFiles = false
     @State private var showingOptions = false
     @State private var dropTargeted = false
+    @State private var stackFanned = false
     @State private var sending = false
     @State private var errorMessage: String?
 
@@ -29,37 +30,94 @@ struct SendFilesView: View {
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
-                Section("Recipient") {
+
+                Section {
                     if store.circle.peers.isEmpty {
-                        Label("Pair a device in Circle to send or receive files.", systemImage: "laptopcomputer.and.iphone")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], alignment: .leading, spacing: 12) {
-                            ForEach(store.circle.peers) { peer in recipientButton(peer) }
+                        HStack(spacing: 12) {
+                            Image(systemName: "laptopcomputer.and.iphone")
+                                .font(.title3)
+                                .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
+                                .frame(width: 40, height: 40)
+                                .background(appearance.accent.color("subtle", for: effectiveScheme), in: Circle())
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("No paired devices yet")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Pair a device in Circle to beam files directly over encrypted LAN or P2P.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 4)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 14) {
+                                ForEach(store.circle.peers) { peer in
+                                    recipientAvatarButton(peer)
+                                }
+                            }
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 2)
+                        }
+
+                        if let recipient {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(
+                                        recipient.online
+                                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                                            : UniSyncTokens.color("status.warning.solid", effectiveScheme)
+                                    )
+                                    .frame(width: 6, height: 6)
+                                Text(
+                                    recipient.online
+                                        ? "Ready to beam to \(recipient.name) via \(recipient.badgeTier.title)"
+                                        : "\(recipient.name) is offline · UniSync will reconnect before sending"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                            }
+                        }
                     }
+                } header: {
+                    Text("Beam Target")
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(sending)
 
                 Section("Files") {
-                    Button { pickingFiles = true } label: {
-                        VStack(spacing: 8) {
-                            Image(systemName: dropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
-                                .font(.largeTitle)
-                                .accessibilityHidden(true)
-                            Text(dropTargeted ? "Drop to add files" : "Choose or drop files")
-                                .font(.headline)
+                    Button {
+                        if !files.isEmpty && !reduceMotion {
+                            withAnimation(USMotion.spring(reduceMotion: false)) {
+                                stackFanned.toggle()
+                            }
                         }
-                        .frame(maxWidth: .infinity, minHeight: 96)
-                        .padding(8)
+                        pickingFiles = true
+                    } label: {
+                        VStack(spacing: 10) {
+                            if files.isEmpty {
+                                Image(systemName: dropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
+                                    .font(.largeTitle)
+                                    .accessibilityHidden(true)
+                                Text(dropTargeted ? "Drop to add files" : "Choose or drop files")
+                                    .font(.headline)
+                                Text("Unlimited size · End-to-end encrypted")
+                                    .font(.caption)
+                                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                            } else {
+                                stagedFileStackVisual
+                                Text("Add more files")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 112)
+                        .padding(12)
                         .background(
                             appearance.accent.color(dropTargeted ? "subtleHover" : "subtle", for: effectiveScheme),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                         )
                         .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .strokeBorder(
                                     appearance.accent.color(dropTargeted ? "solid" : "border", for: effectiveScheme),
                                     style: StrokeStyle(lineWidth: 1.5, dash: [6, 5])
@@ -74,15 +132,27 @@ struct SendFilesView: View {
                         guard !sending, !dropped.isEmpty else { return false }
                         add(dropped)
                         return true
-                    } isTargeted: { dropTargeted = $0 }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: dropTargeted)
+                    } isTargeted: { targeted in
+                        withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
+                            dropTargeted = targeted
+                            stackFanned = targeted
+                        }
+                    }
 
                     ForEach(files) { file in
-                        HStack {
-                            Label(file.url.lastPathComponent, systemImage: "doc").lineLimit(2)
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(UniSyncTokens.color("contentType.file", effectiveScheme))
+                                .accessibilityHidden(true)
+                            Text(file.url.lastPathComponent)
+                                .font(.subheadline)
+                                .lineLimit(2)
                             Spacer()
                             Button("Remove \(file.url.lastPathComponent)", systemImage: "minus.circle") {
-                                files.removeAll { $0.id == file.id }
+                                withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
+                                    files.removeAll { $0.id == file.id }
+                                }
                             }
                             .labelStyle(.iconOnly)
                             .buttonStyle(.borderless)
@@ -215,63 +285,165 @@ struct SendFilesView: View {
 
     private var sendLabel: String {
         guard let recipient else { return "Choose a recipient" }
-        return recipient.online ? "Send to \(recipient.name)" : "Reconnect and send to \(recipient.name)"
+        return recipient.online ? "Beam to \(recipient.name)" : "Reconnect and send to \(recipient.name)"
     }
 
-    private func recipientButton(_ peer: CirclePeer) -> some View {
+    // MARK: - Blip-Style Circular Peer Target Selector
+
+    private func recipientAvatarButton(_ peer: CirclePeer) -> some View {
         let selected = peer.id == selectedPeerID
-        let initials = peer.name.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first).map(String.init).joined()
-        return Button { selectedPeerID = peer.id } label: {
-            VStack(spacing: 5) {
+        let spread: CGFloat = selected && !reduceMotion ? 1.04 : 1.0
+
+        return Button {
+            withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
+                selectedPeerID = peer.id
+            }
+        } label: {
+            VStack(spacing: 6) {
                 ZStack(alignment: .bottomTrailing) {
-                    Text(initials.isEmpty ? "?" : initials.uppercased())
-                        .font(.headline)
-                        .foregroundStyle(
-                            selected
-                                ? appearance.accent.color("fg", for: effectiveScheme)
-                                : UniSyncTokens.color("text.primary", effectiveScheme)
-                        )
-                        .frame(width: 50, height: 50)
-                        .background(
+                    Circle()
+                        .fill(
                             selected
                                 ? appearance.accent.color("subtle", for: effectiveScheme)
-                                : UniSyncTokens.color("surface.overlay", effectiveScheme),
-                            in: Circle()
+                                : UniSyncTokens.color("surface.overlay", effectiveScheme)
                         )
+                        .frame(width: 56, height: 56)
+                        .overlay {
+                            Image(systemName: peer.platformSymbol)
+                                .font(.title3.weight(.medium))
+                                .foregroundStyle(
+                                    selected
+                                        ? appearance.accent.fg(for: effectiveScheme)
+                                        : UniSyncTokens.color("text.primary", effectiveScheme)
+                                )
+                                .accessibilityHidden(true)
+                        }
+                        .overlay {
+                            Circle()
+                                .strokeBorder(
+                                    selected
+                                        ? appearance.accent.solid(for: effectiveScheme)
+                                        : UniSyncTokens.color("border.default", effectiveScheme),
+                                    lineWidth: selected ? 2.25 : 1
+                                )
+                        }
                         .overlay {
                             if selected {
-                                Circle().strokeBorder(appearance.accent.solid(for: effectiveScheme), lineWidth: 2)
+                                Circle()
+                                    .stroke(appearance.accent.color("ring", for: effectiveScheme), lineWidth: 2)
+                                    .padding(-4)
                             }
                         }
-                    if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(
-                                appearance.accent.onSolid(for: effectiveScheme),
-                                appearance.accent.solid(for: effectiveScheme)
-                            )
-                            .accessibilityHidden(true)
+
+                    // Live online indicator dot or checkmark badge
+                    ZStack {
+                        if selected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption.weight(.bold))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(
+                                    appearance.accent.onSolid(for: effectiveScheme),
+                                    appearance.accent.solid(for: effectiveScheme)
+                                )
+                                .background(UniSyncTokens.color("surface.raised", effectiveScheme), in: Circle())
+                                .accessibilityHidden(true)
+                        } else {
+                            Circle()
+                                .fill(
+                                    peer.online
+                                        ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                                        : UniSyncTokens.color("text.disabled", effectiveScheme)
+                                )
+                                .frame(width: 10, height: 10)
+                                .overlay(
+                                    Circle().stroke(UniSyncTokens.color("surface.raised", effectiveScheme), lineWidth: 2)
+                                )
+                        }
                     }
+                    .offset(x: 2, y: 2)
                 }
+                .scaleEffect(spread)
+
                 Text(peer.name)
-                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                    .font(.caption.weight(selected ? .semibold : .medium))
                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                    .multilineTextAlignment(.center)
-                Text(peer.badgeTier.title)
-                    .font(.caption)
-                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                    .lineLimit(1)
+                    .frame(maxWidth: 82)
+
+                Text(peer.online ? peer.badgeTier.title : "Sleep")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(
+                        peer.online
+                            ? UniSyncTokens.color("status.success.fg", effectiveScheme)
+                            : UniSyncTokens.color("text.tertiary", effectiveScheme)
+                    )
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(minWidth: 74, minHeight: 88)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: selectedPeerID)
         .accessibilityLabel("\(peer.name), \(peer.badgeTier.title)")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    // MARK: - Dropover-Inspired Fanned File Stack
+
+    private var stagedFileStackVisual: some View {
+        let fanned = stackFanned && !reduceMotion
+        return ZStack {
+            if files.count >= 2 {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(UniSyncTokens.color("surface.raised", effectiveScheme))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
+                    )
+                    .frame(width: 72, height: 48)
+                    .offset(x: fanned ? -26 : -10, y: fanned ? -3 : 3)
+                    .rotationEffect(.degrees(fanned ? -14 : -7))
+            }
+            if files.count >= 3 {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(UniSyncTokens.color("surface.raised", effectiveScheme))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
+                    )
+                    .frame(width: 72, height: 48)
+                    .offset(x: fanned ? 26 : 10, y: fanned ? -2 : 2)
+                    .rotationEffect(.degrees(fanned ? 14 : 7))
+            }
+            VStack(spacing: 2) {
+                Text("\(files.count) \(files.count == 1 ? "file" : "files")")
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .monospacedDigit()
+                Text("Staged")
+                    .font(.caption2)
+                    .opacity(0.85)
+            }
+            .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
+            .frame(width: 82, height: 50)
+            .background(
+                appearance.accent.solid(for: effectiveScheme),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .offset(y: fanned ? -5 : 0)
+            .scaleEffect(fanned ? 1.04 : 1.0)
+        }
+        .frame(height: 64)
+        .animation(USMotion.spring(reduceMotion: reduceMotion), value: fanned)
+        .accessibilityHidden(true)
+    }
+
     private func add(_ selection: [TransferDraftFile]) {
         errorMessage = nil
-        for file in selection where !files.contains(where: { $0.url == file.url }) { files.append(file) }
+        withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
+            for file in selection where !files.contains(where: { $0.url == file.url }) {
+                files.append(file)
+            }
+        }
     }
 
     @MainActor private func send(to peer: CirclePeer) async {

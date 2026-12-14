@@ -371,6 +371,22 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #endif
     }
 
+    /// Parses a `clipboardDeliveryStatus` JSON envelope into acknowledged peer device IDs.
+    public static func parseDeliveryAckPeerIDs(from json: String) -> [String]? {
+        guard let result = try? JSONDecoder().decode(
+            NativeResult<NativeClipboardDeliveryStatus>.self,
+            from: Data(json.utf8)
+        ), result.ok, let data = result.data else {
+            return nil
+        }
+        return data.acknowledged_device_ids
+    }
+
+    /// Fetches and decodes live delivery ack peer IDs for an item when the native engine is linked.
+    public func decodedDeliveryAckPeerIDs(for id: UUID) -> [String]? {
+        Self.parseDeliveryAckPeerIDs(from: clipboardDeliveryStatus(id))
+    }
+
     // MARK: - Pairing
 
     func offerPin() -> String {

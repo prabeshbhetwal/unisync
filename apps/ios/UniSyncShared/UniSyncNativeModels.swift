@@ -26,6 +26,7 @@ struct NativeRecord: Decodable, Sendable {
     let thumbnail_b64: String?
     let blob_cached: Bool
     let kept_offline: Bool?
+    let acked_peer_ids: [String]?
     let mime_type: String?
     let ocr_text: String?
     let image_width: Int?
@@ -62,6 +63,7 @@ struct NativeRecord: Decodable, Sendable {
             updatedAt: updatedDate,
             cached: blob_cached,
             keptOffline: kept_offline ?? false,
+            ackedPeerIds: acked_peer_ids ?? [],
             byteSize: total_size_bytes,
             data: thumbnail_b64.flatMap { Data(base64Encoded: $0) },
             fileName: file_name,
