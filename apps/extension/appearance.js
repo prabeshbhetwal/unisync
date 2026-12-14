@@ -1,6 +1,14 @@
 const extension = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
 const accents = ["indigo", "teal", "sky", "violet", "emerald", "amber"];
+const accentLabels = {
+  indigo: "Cobalt",
+  teal: "Teal",
+  sky: "Sky",
+  violet: "Violet",
+  emerald: "Emerald",
+  amber: "Amber",
+};
 const media = matchMedia("(prefers-color-scheme: dark)");
 let pref = { theme: "system", accent: "indigo" };
 let initialized = false;
@@ -55,7 +63,7 @@ if (accentsEl) {
     swatch.style.background = "var(--swatch-" + accent + ")";
     swatch.style.color = "var(--swatch-on-" + accent + ")";
     btn.dataset.accent = accent;
-    btn.append(swatch, accent);
+    btn.append(swatch, accentLabels[accent] || accent);
     btn.onclick = () => preference({ accent });
     accentsEl.append(btn);
   }

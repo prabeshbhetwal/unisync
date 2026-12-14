@@ -1,6 +1,15 @@
 import { Check, Monitor, Moon, Sun } from "lucide-react";
 import { accents, themes, type useAppearance } from "../tokens";
 
+const accentLabels: Record<(typeof accents)[number], string> = {
+  indigo: "Cobalt",
+  teal: "Teal",
+  sky: "Sky",
+  violet: "Violet",
+  emerald: "Emerald",
+  amber: "Amber",
+};
+
 export function Appearance({
   value,
 }: {
@@ -42,7 +51,7 @@ export function Appearance({
             >
               {value.accent === accent && <Check aria-hidden="true" />}
             </i>
-            {accent}
+            {accentLabels[accent]}
           </button>
         ))}
       </div>

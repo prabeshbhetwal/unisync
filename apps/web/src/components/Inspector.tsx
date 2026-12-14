@@ -18,18 +18,25 @@ import {
   bytes,
   classifySmartLens,
   colorContrast,
+  colorCssVar,
+  deriveReceiptState,
   detectEntities,
   download,
   formatOtpCountdown,
   formats,
   plain,
+  prettifyJson,
   smartLensLabels,
+  stripTrackingParams,
   type Clip,
 } from "../clips";
 import { ClipView } from "./ClipView";
+import { ReceiptGlyph } from "./ReceiptBadge";
 
 interface Props {
   item?: Clip;
+  open?: boolean;
+  relayConnected?: boolean;
   change: (item: Clip) => void;
   copy: (item: Clip, plain?: boolean) => void;
   promote?: (item: Clip) => void;
@@ -43,6 +50,8 @@ interface Props {
 }
 export function Inspector({
   item,
+  open = false,
+  relayConnected = false,
   change,
   copy,
   promote,
@@ -70,6 +79,27 @@ export function Inspector({
   );
   const entities = useMemo(() => (item ? detectEntities(item) : []), [item]);
   const isOtp = Boolean(item?.otpInfo && !item?.otpDismissed);
+  const cleanUrlInfo = useMemo(
+    () => (item?.kind === "url" ? stripTrackingParams(item.text) : null),
+    [item?.kind, item?.text],
+  );
+  const prettyJson = useMemo(
+    () =>
+      item && (item.kind === "code" || item.kind === "text")
+        ? prettifyJson(item.text)
+        : undefined,
+    [item],
+  );
+  const receipt = useMemo(
+    () =>
+      item
+        ? deriveReceiptState(item, {
+            relayConnected,
+            localDeviceName: "This browser",
+          })
+        : null,
+    [item, relayConnected],
+  );
 
   function flashCopied(key: string) {
     setCopiedKey(key);
@@ -88,8 +118,17 @@ export function Inspector({
     );
   }
 
+  if (!open) return null;
+
   return (
-    <aside className="inspector" aria-label="Clip inspector">
+    <>
+      <button
+        type="button"
+        className="inspector-scrim"
+        aria-label="Close inspector"
+        onClick={close}
+      />
+      <aside className="inspector inspector-sheet" aria-label="Clip inspector">
       <div className="pane-title">
         <ScanText aria-hidden="true" />
         <h2>Inspector</h2>
@@ -194,7 +233,10 @@ export function Inspector({
             )}
             {item.kind === "color" && (
               <>
-                {Object.entries(formats(item.text)).map(([name, value]) => (
+                {[
+                  ...Object.entries(formats(item.text)),
+                  ["CSS Var", colorCssVar(item.text)] as [string, string],
+                ].map(([name, value]) => (
                   <button
                     type="button"
                     className="format"
@@ -276,9 +318,33 @@ export function Inspector({
               </div>
             )}
             <div className="actions">
+              {cleanUrlInfo?.cleaned && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() =>
+                    copyRawValue(cleanUrlInfo.url, "Clean URL", "clean-url")
+                  }
+                >
+                  <span
+                    aria-hidden="true"
+                    className={
+                      "icon-morph" +
+                      (copiedKey === "clean-url" ? " is-copied" : "")
+                    }
+                  >
+                    {copiedKey === "clean-url" ? (
+                      <Check aria-hidden="true" />
+                    ) : (
+                      <Copy aria-hidden="true" />
+                    )}
+                  </span>
+                  {copiedKey === "clean-url" ? "Copied" : "Copy Clean URL"}
+                </button>
+              )}
               <button
                 type="button"
-                className="primary"
+                className={cleanUrlInfo?.cleaned ? undefined : "primary"}
                 onClick={() => {
                   copy(item);
                   flashCopied("main");
@@ -298,6 +364,16 @@ export function Inspector({
                 </span>
                 {copiedKey === "main" ? "Copied" : isOtp ? "Copy code" : "Copy"}
               </button>
+              {prettyJson && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    copyRawValue(prettyJson, "Prettified JSON", "pretty-json")
+                  }
+                >
+                  Prettify JSON
+                </button>
+              )}
               {!isOtp && (
                 <button type="button" onClick={() => copy(item, true)}>
                   Copy plain
@@ -381,6 +457,20 @@ export function Inspector({
               </dd>
               <dt>Storage</dt>
               <dd>Encrypted on device</dd>
+              {receipt && (
+                <>
+                  <dt>Receipt</dt>
+                  <dd className="inspector-receipt-dd">
+                    <span
+                      className={`tick-circle tick-static rc-${receipt.state}`}
+                      aria-hidden="true"
+                    >
+                      <ReceiptGlyph state={receipt.state} />
+                    </span>
+                    <span>{receipt.label}</span>
+                  </dd>
+                </>
+              )}
             </dl>
             <hr />
             <div className="section-label">Tags</div>
@@ -475,5 +565,6 @@ export function Inspector({
         </>
       )}
     </aside>
+    </>
   );
 }

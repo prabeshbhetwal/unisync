@@ -11,12 +11,24 @@
   <body>
     <div id="sr-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
     <header>
-      <img src="icons/icon.svg" alt="" /><strong>UniSync</strong
-      ><span id="status" class="status">Local only</span
-      ><div class="header-controls">
+      <img src="icons/icon.svg" alt="" />
+      <strong>UniSync</strong>
+      <span id="status" class="status">Local only</span>
+      <div class="header-controls">
+        <button
+          id="capture"
+          type="button"
+          class="capture-btn"
+          title="Capture clipboard"
+          aria-label="Capture clipboard"
+        >
+          <span aria-hidden="true">⚡</span>
+          <span>Capture</span>
+        </button>
         <button
           id="appearance"
           type="button"
+          class="icon-btn"
           title="Appearance"
           aria-label="Appearance"
           aria-expanded="false"
@@ -26,6 +38,7 @@
         <button
           id="open-options"
           type="button"
+          class="icon-btn"
           title="Extension settings"
           aria-label="Extension settings"
         >
@@ -44,37 +57,35 @@
     <section id="preferences" hidden role="dialog" aria-label="Appearance settings">
       <div class="section-head">
         <h2>Appearance</h2>
-        <button id="close-appearance" type="button" aria-label="Close appearance">×</button>
+        <button id="close-appearance" type="button" class="icon-btn" aria-label="Close appearance">×</button>
       </div>
-      <label
-        >Theme
+      <label>
+        Theme
         <select id="theme">
           <option value="system">System</option>
           <option value="dark">Dark</option>
           <option value="light">Light</option>
-        </select></label
-      >
+        </select>
+      </label>
       <h3>Accent color</h3>
       <div id="accents" role="group" aria-label="Accent color"></div>
     </section>
+    <div id="handoff" hidden class="handoff-banner" role="status">
+      <span class="handoff-dot" aria-hidden="true"></span>
+      <span>Desktop app is syncing — extension paused</span>
+    </div>
     <main>
-      <div class="heading">
-        <h1>Clipboard history</h1>
-        <button id="capture" type="button" class="primary">⚡ Capture</button>
-      </div>
-      <p id="handoff" hidden>
-        Desktop app is syncing — extension capture hands off to UniSync Desktop.
-      </p>
-      <label class="search"
-        ><span aria-hidden="true">⌕</span
-        ><input
+      <label class="search">
+        <span class="search-glyph" aria-hidden="true">⌕</span>
+        <input
           autofocus
           id="search"
           type="search"
-          placeholder="Search clipboard…"
+          placeholder="Filter clipboard, URLs, OTPs, colors…"
           aria-label="Search clipboard"
-        /><kbd>/</kbd></label
-      >
+        />
+        <kbd>/</kbd>
+      </label>
       <nav id="filters" aria-label="Smart views"></nav>
       <ul id="list" aria-label="Clipboard history"></ul>
     </main>
@@ -84,11 +95,12 @@
       <button id="undo" type="button">Undo</button>
     </div>
     <footer>
-      <span><kbd>↑</kbd><kbd>↓</kbd> Move</span
-      ><span><kbd>↵</kbd> Copy</span><span><kbd>P</kbd> Pin</span
-      ><button id="check-updates" type="button" title="Check for extension updates">Updates</button
-      ><button id="choose-file" type="button">Add file</button
-      ><input id="import-file" type="file" multiple hidden />
+      <span class="foot-hint"><kbd>Space</kbd> Expand</span>
+      <span class="foot-hint"><kbd>↵</kbd> Copy</span>
+      <span class="foot-hint"><kbd>P</kbd> Pin</span>
+      <button id="check-updates" type="button" title="Check for extension updates">Updates</button>
+      <button id="choose-file" type="button">+ File</button>
+      <input id="import-file" type="file" multiple hidden />
     </footer>
     <script type="module" src="popup.js"></script>
   </body>
