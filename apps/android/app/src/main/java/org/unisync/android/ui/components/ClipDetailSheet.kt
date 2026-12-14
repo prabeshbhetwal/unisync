@@ -55,6 +55,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.unisync.android.nativebridge.DeliveryReceiptState
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.PasteItem
@@ -62,14 +63,17 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.absoluteTime
+import org.unisync.android.ui.state.cleanTrackingUrl
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.formatOtpCode
 import org.unisync.android.ui.state.formatOtpCountdown
+import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.rememberFullImageBitmap
+import org.unisync.android.ui.state.summarizeJsonLocally
 import org.unisync.android.ui.state.textStats
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncCode
@@ -323,6 +327,21 @@ private fun DetailBody(
             SelectionContainer {
                 Text(text, style = MaterialTheme.typography.bodyLarge, color = c.text.primary)
             }
+            val jsonSummary = remember(text) {
+                if (kind == ClipKind.TEXT) summarizeJsonLocally(text) else null
+            }
+            if (jsonSummary != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    UniSyncPill("${jsonSummary.kind} · ${jsonSummary.count}", style = PillStyle.ACCENT, uppercase = false)
+                    TextButton(
+                        onClick = { onCopyValue(jsonSummary.pretty) },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Copy pretty JSON", color = c.accent.fg) }
+                }
+            }
             if (kind == ClipKind.TEXT || kind == ClipKind.RICH) {
                 Text(textStats(text), style = UniSyncCaption, color = c.text.tertiary)
             }
@@ -353,7 +372,11 @@ fun ClipDetailSheet(
     onCopyValue: (String) -> Unit,
     onActivateEntity: (DetectedEntity) -> Unit = {},
     onBurnOtp: (() -> Unit)? = null,
-    onDismissOtp: (() -> Unit)? = null
+    onDismissOtp: (() -> Unit)? = null,
+    receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
+    onOpenReceipts: (() -> Unit)? = null,
+    onCopyCleanUrl: (() -> Unit)? = null,
+    onRaiseDownloadLimit: (() -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     val kind = item.kind()
@@ -414,6 +437,7 @@ fun ClipDetailSheet(
                         color = c.text.tertiary
                     )
                 }
+                DeliveryReceiptBadge(state = receiptState, onClick = onOpenReceipts)
                 UniSyncIconButton(
                     icon = UniSyncIcons.Pin,
                     contentDescription = if (item.isPinned) "Unpin" else "Pin",
@@ -493,6 +517,22 @@ fun ClipDetailSheet(
                     Spacer(Modifier.size(8.dp))
                     Text(if (item.isAttachment) "Copy ${kind.label.lowercase()}" else "Copy")
                 }
+                if (kind == ClipKind.URL && hasTrackingParams(fullText)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (onCopyCleanUrl != null) onCopyCleanUrl()
+                            else onCopyValue(cleanTrackingUrl(fullText))
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        shape = CircleShape
+                    ) {
+                        Icon(UniSyncIcons.Copy, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(8.dp))
+                        Text("Copy clean URL", color = c.accent.fg)
+                    }
+                }
                 if (supportsPlainCopy) {
                     OutlinedButton(
                         onClick = onCopyPlain,
@@ -565,7 +605,7 @@ fun ClipDetailSheet(
                             color = c.text.secondary
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (!item.blobCached) {
                             TextButton(
                                 enabled = attachmentRequest == null,
@@ -579,6 +619,13 @@ fun ClipDetailSheet(
                                 onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Keep offline") }
+                        }
+                        if (!item.blobCached && onRaiseDownloadLimit != null) {
+                            TextButton(
+                                enabled = attachmentRequest == null,
+                                onClick = onRaiseDownloadLimit,
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Raise limit") }
                         }
                     }
                 }

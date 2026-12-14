@@ -19,6 +19,8 @@ import org.unisync.android.clipboard.openAttachment
 import org.unisync.android.clipboard.receivedAttachment
 import org.unisync.android.clipboard.shareAttachments
 import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.nativebridge.ClipboardDownloadMode
+import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -116,6 +118,67 @@ class ClipActions internal constructor(
             hapticReject()
         }
         message(if (ok) "Copied" else "Couldn't copy this value")
+    }
+
+    fun copyCleanUrl(item: PasteItem) {
+        val raw = item.displayText().trim()
+        val cleaned = cleanTrackingUrl(raw)
+        val ok = runCatching { context.writeTextClip("UniSync", cleaned) }.isSuccess
+        if (ok) {
+            hapticConfirm()
+            promoteInBackground(item)
+            message(if (cleaned != raw) "Clean URL copied" else "URL copied")
+        } else {
+            hapticReject()
+            message("Couldn't copy this URL")
+        }
+    }
+
+    fun raiseDownloadLimitForItem(item: PasteItem) {
+        val nextBytes = nextDownloadLimitBytes(item.totalSizeBytes)
+        val nextMiB = (nextBytes / 1_048_576L).coerceAtLeast(1L)
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    UniSyncBridge.setClipboardDownloadPolicy(
+                        ClipboardDownloadPolicy(ClipboardDownloadMode.SIZE_LIMIT, nextBytes),
+                        applyToCircle = false
+                    )
+                }
+            }
+            if (result.isSuccess) {
+                hapticConfirm()
+                message("Auto-sync limit raised to $nextMiB MB")
+                if (item.isAttachment && !item.blobCached) {
+                    requestAttachment(item, AttachmentRequest.DOWNLOAD)
+                }
+            } else {
+                hapticReject()
+                message("Couldn't update the auto-sync limit")
+            }
+        }
+    }
+
+    fun extractImageOcr(item: PasteItem) {
+        val existing = item.ocrText?.trim()
+        if (!existing.isNullOrEmpty()) {
+            val ok = runCatching { context.writeTextClip("UniSync OCR", existing) }.isSuccess
+            if (ok) {
+                hapticConfirm()
+                promoteInBackground(item)
+                message("Extracted text copied")
+            } else {
+                hapticReject()
+                message("Couldn't copy extracted text")
+            }
+            return
+        }
+        if (item.isAttachment && !item.blobCached) {
+            requestAttachment(item, AttachmentRequest.DOWNLOAD)
+            return
+        }
+        hapticConfirm()
+        message("OCR text syncs automatically when extracted on a paired desktop.")
     }
 
     fun copyOtp(item: PasteItem, burnAfterPaste: Boolean = false) {
