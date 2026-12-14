@@ -7,13 +7,19 @@ import { fileURLToPath } from "node:url";
 
 import {
   classifySmartLens,
+  cleanUrl,
   clip,
+  colorCssVar,
+  deriveReceiptState,
   detectEntities,
   detectLocalOtp,
   formatOtpCode,
+  getPrimaryQuickAction,
   isOtpExpired,
   maskOtpCode,
+  prettifyJson,
   smartLenses,
+  stripTrackingParams,
 } from "../clipboard.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -986,4 +992,90 @@ test("extension clipboard.js classifies all 6 Smart Views and local OTPs accurat
   // Reject hex colors and dollar amounts from OTP detector
   assert.equal(detectLocalOtp("#482910"), undefined);
   assert.equal(detectLocalOtp("$482910"), undefined);
+});
+
+test("clean URL strips ?utm_* and tracking params while preserving functional query params and hash", () => {
+  const dirty =
+    "https://linear.app/changelog?utm_source=newsletter&utm_medium=email&utm_campaign=v2&fbclid=abc123&page=2&sort=recent#release-notes";
+  const res = stripTrackingParams(dirty);
+  assert.equal(res.cleaned, true);
+  assert.equal(res.removedCount, 4);
+  assert.deepEqual(res.removedParams, ["utm_source", "utm_medium", "utm_campaign", "fbclid"]);
+  assert.equal(res.url, "https://linear.app/changelog?page=2&sort=recent#release-notes");
+  assert.equal(cleanUrl(dirty), "https://linear.app/changelog?page=2&sort=recent#release-notes");
+
+  // Clean URL with no tracking params stays untouched
+  const alreadyClean = "https://github.com/prabeshbhetwal/unisync?tab=readme#top";
+  const unchanged = stripTrackingParams(alreadyClean);
+  assert.equal(unchanged.cleaned, false);
+  assert.equal(unchanged.removedCount, 0);
+  assert.equal(unchanged.url, alreadyClean);
+
+  // URL with only tracking params removes '?' cleanly
+  const onlyTracking = "https://unisync.org/docs?utm_source=twitter&gclid=xyz999";
+  assert.equal(cleanUrl(onlyTracking), "https://unisync.org/docs");
+
+  // Non-HTTP input returns safely without throwing
+  const nonHttp = stripTrackingParams("not a url");
+  assert.equal(nonHttp.cleaned, false);
+  assert.equal(nonHttp.url, "not a url");
+
+  // Quick action switches dynamically for dirty vs clean URLs, colors, JSON, and OTPs
+  assert.equal(getPrimaryQuickAction(clip(dirty)).id, "copy-clean-url");
+  assert.equal(getPrimaryQuickAction(clip(alreadyClean)).id, "copy");
+  assert.equal(getPrimaryQuickAction(clip("#245EE2")).id, "copy-hex");
+  assert.equal(colorCssVar("#245EE2"), "--color-swatch: #245EE2;");
+  assert.equal(prettifyJson('{"a":1,"b":[2,3]}'), '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}');
+});
+
+test("receipt badge state derivation covers local, online, limit, and all Circle states", () => {
+  // 1. Local only
+  const localItem = clip("Local scratch note", "text", "Browser", false);
+  const localReceipt = deriveReceiptState(localItem, {
+    relayConnected: false,
+    desktopActive: false,
+  });
+  assert.equal(localReceipt.state, "local");
+  assert.equal(localReceipt.shortLabel, "Local only");
+  assert.equal(localReceipt.devices.length, 1);
+
+  // 2. Online peers acked, sleeping device queued
+  const partialAck = {
+    ...localItem,
+    ackedPeerIds: ["MacBook Pro", "Pixel 9"],
+    circlePeerCount: 4,
+  };
+  const onlineReceipt = deriveReceiptState(partialAck);
+  assert.equal(onlineReceipt.state, "online");
+  assert.equal(onlineReceipt.shortLabel, "2/4 online");
+  assert.ok(onlineReceipt.detail.includes("2 sleeping queued"));
+
+  // 3. Held above auto-sync limit (lazy metadata-only file)
+  const lazyFile = {
+    ...clip("release-notes-v2.4.pdf", "file", "Circle · PrabeshPC", false),
+    lazy: true,
+    sizeBytes: 14_200_000,
+  };
+  const limitReceipt = deriveReceiptState(lazyFile, { relayConnected: true });
+  assert.equal(limitReceipt.state, "limit");
+  assert.ok(limitReceipt.shortLabel.includes("Lazy"));
+  assert.ok(limitReceipt.devices.some((d) => d.state === "limit"));
+
+  // 4. 100% of Circle confirmed receipt
+  const fullAck = {
+    ...localItem,
+    ackedPeerIds: ["MacBook Pro", "PrabeshPC", "Pixel 9"],
+    circlePeerCount: 3,
+  };
+  const allReceipt = deriveReceiptState(fullAck);
+  assert.equal(allReceipt.state, "all");
+  assert.equal(allReceipt.shortLabel, "3/3 Circle");
+
+  // 5. Desktop/relay synced clip without explicit ack list promotes cleanly to 'all'
+  const desktopOtp = {
+    ...clip("Your GitHub verification code is 842910"),
+    fromDesktop: true,
+  };
+  const deskReceipt = deriveReceiptState(desktopOtp, { desktopActive: true });
+  assert.equal(deskReceipt.state, "all");
 });

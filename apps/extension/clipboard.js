@@ -1128,3 +1128,322 @@ export function download(item) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
+const TRACKING_QUERY_KEYS = new Set([
+    "fbclid",
+    "gclid",
+    "dclid",
+    "gbraid",
+    "wbraid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+    "si",
+    "ref",
+    "ref_src",
+    "ref_url",
+    "spm",
+    "yclid",
+    "_hsenc",
+    "_hsmi",
+    "mkt_tok",
+    "vero_id",
+    "oly_enc_id",
+    "oly_anon_id",
+    "s_cid",
+    "twclid",
+    "ttclid",
+]);
+function isTrackingQueryParam(key) {
+    const lower = key.toLowerCase();
+    return lower.startsWith("utm_") || TRACKING_QUERY_KEYS.has(lower);
+}
+/** Strips UTM and common analytics/tracking query parameters from an HTTP(S) URL. */
+export function stripTrackingParams(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    const parsed = httpUrl(trimmed);
+    if (!parsed) {
+        return { url: trimmed, cleaned: false, removedCount: 0, removedParams: [] };
+    }
+    const removedParams = [];
+    const kept = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+        if (isTrackingQueryParam(k)) {
+            removedParams.push(k);
+        }
+        else {
+            kept.push([k, v]);
+        }
+    }
+    if (!removedParams.length) {
+        return { url: parsed.href, cleaned: false, removedCount: 0, removedParams: [] };
+    }
+    const next = new URL(parsed.href);
+    next.search = "";
+    for (const [k, v] of kept) {
+        next.searchParams.append(k, v);
+    }
+    return {
+        url: next.href,
+        cleaned: true,
+        removedCount: removedParams.length,
+        removedParams,
+    };
+}
+export function cleanUrl(rawUrl) {
+    return stripTrackingParams(rawUrl).url;
+}
+/** Returns pretty-printed JSON (2-space indent) if the input is a valid JSON object or array. */
+export function prettifyJson(rawText) {
+    const trimmed = String(rawText || "").trim();
+    if (!((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]")))) {
+        return undefined;
+    }
+    try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed !== null && typeof parsed === "object") {
+            return JSON.stringify(parsed, null, 2);
+        }
+    }
+    catch {
+        /* Not valid JSON */
+    }
+    return undefined;
+}
+/** Formats a detected color into a clean CSS custom property declaration. */
+export function colorCssVar(text, tokenName = "color-swatch") {
+    const fmt = formats(text);
+    const slug = tokenName
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "color-swatch";
+    return `--${slug}: ${fmt.HEX};`;
+}
+export const DEFAULT_AUTO_SYNC_LIMIT_BYTES = 10 * 1024 * 1024;
+/**
+ * Derives the v2.0 12px Translucent Circular Delivery Receipt state (`local` | `online` | `limit` | `all`)
+ * plus progressive-disclosure breakdown metadata per DESIGN.md §3.2b.
+ */
+export function deriveReceiptState(item, context = {}) {
+    const localName = context.localDeviceName || "This browser";
+    const limitBytes = context.autoSyncLimitBytes ?? DEFAULT_AUTO_SYNC_LIMIT_BYTES;
+    const itemBytes = item.sizeBytes ?? item.size ?? item.blob?.size ?? 0;
+    const isOverLimit = Boolean(item.lazy) ||
+        ((item.kind === "file" || item.kind === "image") &&
+            limitBytes > 0 &&
+            itemBytes > limitBytes &&
+            !item.blob);
+    if (isOverLimit) {
+        const originName = item.source && !["Browser", "Sample"].includes(item.source)
+            ? item.source.replace(/^Circle · /, "")
+            : "Origin device";
+        return {
+            state: "limit",
+            label: "Held above auto-sync limit",
+            shortLabel: itemBytes > 0 ? `Lazy · ${bytes(itemBytes)}` : "Metadata only",
+            detail: itemBytes > 0
+                ? `Metadata synced · ${bytes(itemBytes)} exceeds auto-sync limit`
+                : "Metadata synced · Payload held on origin device until downloaded",
+            devices: [
+                { name: originName, status: "Origin · Cached", state: "all" },
+                { name: localName, status: "Lazy (> limit)", state: "limit" },
+            ],
+        };
+    }
+    const ackedIds = Array.isArray(item.ackedPeerIds) ? item.ackedPeerIds : [];
+    const circleSize = item.circlePeerCount ?? context.circleSize ?? 0;
+    if (ackedIds.length > 0) {
+        if (circleSize > 0 && ackedIds.length >= circleSize) {
+            return {
+                state: "all",
+                label: "Delivered to all Circle devices",
+                shortLabel: `${ackedIds.length}/${circleSize} Circle`,
+                detail: `100% of Circle confirmed receipt (${ackedIds.length}/${circleSize})`,
+                devices: [
+                    { name: localName, status: "Cached · local", state: "all" },
+                    ...ackedIds.map((peer) => ({
+                        name: peer,
+                        status: "Cached · acked",
+                        state: "all",
+                    })),
+                ],
+            };
+        }
+        const pendingCount = Math.max(0, circleSize - ackedIds.length);
+        return {
+            state: "online",
+            label: "Delivered to online peers",
+            shortLabel: circleSize > 0
+                ? `${ackedIds.length}/${circleSize} online`
+                : `${ackedIds.length} online`,
+            detail: pendingCount > 0
+                ? `Delivered to ${ackedIds.length} online ${ackedIds.length === 1 ? "peer" : "peers"} · ${pendingCount} sleeping queued`
+                : `Delivered to ${ackedIds.length} online ${ackedIds.length === 1 ? "peer" : "peers"}`,
+            devices: [
+                { name: localName, status: "Cached · local", state: "all" },
+                ...ackedIds.map((peer) => ({
+                    name: peer,
+                    status: "Cached · online",
+                    state: "online",
+                })),
+                ...(pendingCount > 0
+                    ? [
+                        {
+                            name: pendingCount === 1 ? "1 sleeping peer" : `${pendingCount} sleeping peers`,
+                            status: "Sleeping · Queued",
+                            state: "local",
+                        },
+                    ]
+                    : []),
+            ],
+        };
+    }
+    const fromCircle = Boolean(item.syncedViaRelay) ||
+        Boolean(item.fromDesktop) ||
+        Boolean(item.source && item.source.startsWith("Circle"));
+    if (fromCircle && (context.desktopActive || context.relayConnected || item.syncedViaRelay || item.fromDesktop)) {
+        const allOnline = context.circleSize && context.onlinePeers !== undefined
+            ? context.onlinePeers >= context.circleSize
+            : Boolean(item.syncedViaRelay || item.fromDesktop);
+        if (allOnline) {
+            const via = item.fromDesktop
+                ? "UniSync Desktop"
+                : context.relayConnected
+                    ? "Encrypted Relay"
+                    : "Circle";
+            return {
+                state: "all",
+                label: "Synced across Circle",
+                shortLabel: "Circle synced",
+                detail: `End-to-end encrypted · Confirmed via ${via}`,
+                devices: [
+                    { name: localName, status: "Cached · E2EE", state: "all" },
+                    { name: via, status: "Confirmed · acked", state: "all" },
+                ],
+            };
+        }
+        return {
+            state: "online",
+            label: "Synced with online peers",
+            shortLabel: "Online peers",
+            detail: "Delivered to online peers · Sleeping Circle devices queued",
+            devices: [
+                { name: localName, status: "Cached · E2EE", state: "all" },
+                { name: "Circle relay", status: "Encrypted · queued", state: "online" },
+            ],
+        };
+    }
+    if (context.relayConnected || context.desktopActive) {
+        const channel = context.desktopActive ? "UniSync Desktop" : "Relay mailbox";
+        return {
+            state: "online",
+            label: context.desktopActive ? "Desktop bridge active" : "Relay connected",
+            shortLabel: context.desktopActive ? "Desktop linked" : "Relay ready",
+            detail: context.desktopActive
+                ? "Local encrypted vault · Desktop host active for Circle sync"
+                : "Saved locally · Ready to send over encrypted relay",
+            devices: [
+                { name: localName, status: "Cached · E2EE", state: "all" },
+                { name: channel, status: "Connected · ready", state: "online" },
+            ],
+        };
+    }
+    return {
+        state: "local",
+        label: "Saved locally on this device",
+        shortLabel: "Local only",
+        detail: "Encrypted locally in this browser · Connect relay or desktop to sync",
+        devices: [{ name: localName, status: "Origin · Encrypted", state: "local" }],
+    };
+}
+/** Single-line scannable headline for collapsed Zero-Eye-Travel stream rows. */
+export function clipHeadline(item) {
+    if (item.otpInfo && !item.otpDismissed) {
+        const formatted = formatOtpCode(item.otpInfo.normalizedCode || item.otpInfo.code);
+        return item.otpInfo.serviceName
+            ? `${formatted} · ${item.otpInfo.serviceName}`
+            : `${formatted} · Verification code`;
+    }
+    if (item.kind === "color") {
+        const fmt = formats(item.text);
+        return `${fmt.HEX} · ${fmt.OKLCH}`;
+    }
+    if (item.kind === "url") {
+        const u = httpUrl(item.text);
+        if (u) {
+            const pathPart = u.pathname === "/" && !u.search ? "" : u.pathname + u.search;
+            return middleTruncate(u.hostname + pathPart, 62);
+        }
+        return middleTruncate(item.text.trim(), 62);
+    }
+    if (item.kind === "image") {
+        const name = middleTruncate(item.name || item.text || "Clipboard image", 42);
+        const dims = item.imageWidth && item.imageHeight
+            ? `${item.imageWidth}×${item.imageHeight}`
+            : "";
+        return dims ? `${name} · ${dims}` : name;
+    }
+    if (item.kind === "file") {
+        const name = middleTruncate(item.name || item.text || "Attachment", 44);
+        const sz = item.sizeBytes ?? item.blob?.size ?? 0;
+        return sz > 0 ? `${name} · ${bytes(sz)}` : name;
+    }
+    const jwt = decodeJwtPreview(item.text);
+    if (jwt) {
+        const expState = jwt.expired === true ? "Expired" : jwt.expired === false ? "Active" : "Token";
+        return `JWT (${jwt.alg}) · ${expState}${jwt.sub ? ` · ${jwt.sub}` : ""}`;
+    }
+    const sourceText = item.kind === "html" ? plain(item) : item.text;
+    const firstLine = sourceText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean) || sourceText.trim();
+    return middleTruncate(firstLine || "Empty clip", 72);
+}
+/** Dynamic per-type 1-click hover quick-action pill for collapsed stream rows. */
+export function getPrimaryQuickAction(item) {
+    if (item.otpInfo && !item.otpDismissed) {
+        return { id: "copy-burn-otp", label: "Copy & Burn" };
+    }
+    if (item.kind === "color") {
+        return { id: "copy-hex", label: "Copy HEX" };
+    }
+    if (item.kind === "url") {
+        if (stripTrackingParams(item.text).cleaned) {
+            return { id: "copy-clean-url", label: "Clean URL" };
+        }
+        return { id: "copy", label: "Copy URL" };
+    }
+    if (item.kind === "file") {
+        return item.lazy && !item.blob
+            ? { id: "copy-plain", label: "Copy name" }
+            : { id: "download", label: "Download" };
+    }
+    if (item.kind === "image") {
+        return { id: "copy", label: "Copy PNG" };
+    }
+    if (item.kind === "code") {
+        const lang = language(item.text);
+        if (lang === "json" && prettifyJson(item.text)) {
+            return { id: "copy-json-pretty", label: "Prettify JSON" };
+        }
+        const langLabels = {
+            javascript: "Copy JS",
+            rust: "Copy Rust",
+            python: "Copy Python",
+            sql: "Copy SQL",
+            shell: "Copy Shell",
+            json: "Copy JSON",
+            code: "Copy Code",
+        };
+        return { id: "copy", label: langLabels[lang] || "Copy Code" };
+    }
+    if (item.kind === "html") {
+        return { id: "copy", label: "Copy Rich" };
+    }
+    if (prettifyJson(item.text)) {
+        return { id: "copy-json-pretty", label: "Prettify JSON" };
+    }
+    return { id: "copy", label: "Copy" };
+}

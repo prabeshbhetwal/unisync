@@ -3,8 +3,12 @@ import {
   bytes,
   classify,
   classifySmartLens,
+  clipHeadline,
   colorContrast,
+  colorCssVar,
   copyClip,
+  decodeJwtPreview,
+  deriveReceiptState,
   detectEntities,
   detectLocalOtp,
   download,
@@ -12,6 +16,7 @@ import {
   formatOtpCode,
   formatOtpCountdown,
   formats,
+  getPrimaryQuickAction,
   httpUrl,
   isOtpExpired,
   language,
@@ -19,7 +24,9 @@ import {
   middleTruncate,
   normalizeOtpInfo,
   plain,
+  prettifyJson,
   readClipboard,
+  stripTrackingParams,
   transferred,
 } from "./clipboard.js";
 
@@ -40,7 +47,7 @@ const filters = {
 
 const lensSymbols = {
   codes: "◈",
-  notes: "T",
+  notes: "¶",
   web_contacts: "↗",
   dev_design: "〈〉",
   media: "▧",
@@ -62,6 +69,8 @@ let filter = "all",
   all = [],
   visible = [],
   cursor = "",
+  expandedId = "",
+  receiptOpenId = "",
   linked = false,
   hadActiveUndo = false,
   otpSettings = {
@@ -72,6 +81,7 @@ let filter = "all",
   };
 
 const revealedOtpIds = new Set();
+const activeColorFmtById = new Map();
 let toastTimer, searchTimer;
 
 const el = (tag, css, text) => {
@@ -80,6 +90,43 @@ const el = (tag, css, text) => {
   if (text !== undefined && text !== null && text !== "") n.textContent = text;
   return n;
 };
+
+function makeReceiptSvg(state) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "tc-svg");
+  svg.setAttribute("aria-hidden", "true");
+  if (state === "limit") {
+    svg.setAttribute("viewBox", "0 0 10 10");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", "M5 2v5.5M2.7 5.3 5 7.6 7.3 5.3");
+    svg.appendChild(p);
+  } else if (state === "local") {
+    svg.setAttribute("viewBox", "0 0 10 10");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", "M2.5 5.3 4.3 7.1 7.7 3.3");
+    svg.appendChild(p);
+  } else {
+    svg.setAttribute("viewBox", "0 0 12 10");
+    const p1 = document.createElementNS(ns, "path");
+    p1.setAttribute("d", "M1.3 5.3 3.1 7.1 6.3 3.3");
+    const p2 = document.createElementNS(ns, "path");
+    p2.setAttribute("d", "M4.6 5.3 6.4 7.1 10.2 3.1");
+    svg.append(p1, p2);
+  }
+  return svg;
+}
+
+function formatAge(timestamp, now) {
+  const mins = Math.max(0, Math.floor((now - timestamp) / 60000));
+  if (mins < 1) return "now";
+  if (mins < 60) return mins + "m";
+  if (mins < 1440) return Math.floor(mins / 60) + "h";
+  return new Date(timestamp).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+}
 
 function announce(text) {
   const live = $("sr-live");
@@ -258,8 +305,8 @@ function status() {
 window.addEventListener("offline", status);
 window.addEventListener("online", status);
 
-function action(label, fn, extraClass = "") {
-  const b = el("button", extraClass, label);
+function chipAction(label, fn, extraClass = "") {
+  const b = el("button", "chip-act" + (extraClass ? " " + extraClass : ""), label);
   b.type = "button";
   b.onclick = (e) => {
     e.stopPropagation();
@@ -274,33 +321,46 @@ function downloadItem(item) {
   toast("Download started");
 }
 
-async function copy(item, plainOnly = false) {
+async function copyRawValue(value, label, item, closeAfter = false) {
+  await navigator.clipboard.writeText(value);
+  if (item && !item.fromDesktop) {
+    try {
+      await message("PROMOTE_ITEM", { id: item.id });
+    } catch {
+      /* Clipboard write already succeeded. */
+    }
+  }
+  toast(`${label} copied`);
+  if (closeAfter) setTimeout(() => window.close(), 180);
+}
+
+async function copy(item, plainOnly = false, forceBurn = false) {
   if (!plainOnly && item.kind === "file") {
     downloadItem(item);
     return;
   }
   if (item.otpInfo && !item.otpDismissed) {
     const code = item.otpInfo.normalizedCode || item.otpInfo.code;
+    const shouldBurn = forceBurn || Boolean(otpSettings.burnAfterPaste);
     await navigator.clipboard.writeText(code);
     cursor = item.id;
     try {
       const res = await sendRuntimeMessage({
         type: "consume_otp",
         item_id: item.id,
-        burn: Boolean(otpSettings.burnAfterPaste),
+        burn: shouldBurn,
       });
-      if (res?.items) {
-        localItems = res.items;
-      }
-      if (otpSettings.burnAfterPaste) {
+      if (res?.items) localItems = res.items;
+      if (shouldBurn) {
         desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+        if (expandedId === item.id) expandedId = "";
       }
       rebuildAllItems();
       render();
     } catch {
       /* Clipboard write succeeded */
     }
-    toast(otpSettings.burnAfterPaste ? "Code copied & burned" : "Verification code copied");
+    toast(shouldBurn ? "Code copied & burned" : "Verification code copied");
     setTimeout(() => window.close(), 220);
     return;
   }
@@ -319,6 +379,35 @@ async function copy(item, plainOnly = false) {
   setTimeout(() => window.close(), 180);
 }
 
+async function runQuickAction(item) {
+  const qa = getPrimaryQuickAction(item);
+  switch (qa.id) {
+    case "copy-burn-otp":
+      return copy(item, false, true);
+    case "copy-clean-url": {
+      const clean = stripTrackingParams(item.text);
+      return copyRawValue(clean.url, "Clean URL", item, true);
+    }
+    case "copy-hex": {
+      const c = formats(item.text);
+      activeColorFmtById.set(item.id, "HEX");
+      return copyRawValue(c.HEX, "HEX", item, true);
+    }
+    case "download":
+      downloadItem(item);
+      return;
+    case "copy-json-pretty": {
+      const pretty = prettifyJson(item.text);
+      if (pretty) return copyRawValue(pretty, "Prettified JSON", item, true);
+      return copy(item);
+    }
+    case "copy-plain":
+      return copy(item, true);
+    default:
+      return copy(item);
+  }
+}
+
 async function burnOtp(item) {
   const res = await sendRuntimeMessage({
     type: "consume_otp",
@@ -328,6 +417,7 @@ async function burnOtp(item) {
   if (res?.items) localItems = res.items;
   desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
   revealedOtpIds.delete(item.id);
+  if (expandedId === item.id) expandedId = "";
   rebuildAllItems();
   render();
   announce("Verification code burned.");
@@ -408,11 +498,15 @@ function updateSelectionInPlace(nextId) {
     const isSel = li.dataset.id === cursor;
     li.classList.toggle("selected", isSel);
     const hit = li.querySelector(".card-hit");
-    if (hit) {
-      hit.tabIndex = isSel ? 0 : -1;
-      hit.setAttribute("aria-pressed", String(isSel));
-    }
+    if (hit) hit.tabIndex = isSel ? 0 : -1;
   }
+}
+
+function toggleExpanded(id) {
+  cursor = id;
+  receiptOpenId = "";
+  expandedId = expandedId === id ? "" : id;
+  render();
 }
 
 function isOtpMasked(itemId) {
@@ -450,6 +544,324 @@ function renderFilterCounts() {
   }
 }
 
+function buildReceiptWidget(item, receipt) {
+  const wrap = el("div", "receipt-wrap");
+  wrap.onclick = (e) => e.stopPropagation();
+
+  const btn = el("button", `tick-circle rc-${receipt.state}`);
+  btn.type = "button";
+  btn.title = `${receipt.label} — ${receipt.detail}`;
+  btn.setAttribute("aria-label", `Delivery receipt: ${receipt.label}. ${receipt.detail}`);
+  const isOpen = receiptOpenId === item.id;
+  btn.setAttribute("aria-expanded", String(isOpen));
+  btn.append(makeReceiptSvg(receipt.state));
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    receiptOpenId = receiptOpenId === item.id ? "" : item.id;
+    render();
+  };
+  wrap.append(btn);
+
+  if (isOpen) {
+    const fly = el("div", "receipt-flyout");
+    fly.setAttribute("role", "dialog");
+    fly.setAttribute("aria-label", "Delivery receipt breakdown");
+    const head = el("div", "rp-head");
+    head.append(el("strong", "", receipt.label), el("span", "", receipt.shortLabel));
+    const rows = el("div", "rp-rows");
+    for (const dev of receipt.devices) {
+      const row = el("div", "rp-row");
+      const left = el("span", "rp-l");
+      const badge = el("span", `tick-circle tick-static rc-${dev.state}`);
+      badge.setAttribute("aria-hidden", "true");
+      badge.append(makeReceiptSvg(dev.state));
+      left.append(badge, el("span", "", dev.name));
+      row.append(left, el("span", "rp-r", dev.status));
+      rows.append(row);
+    }
+    const foot = el("div", "rp-foot", receipt.detail);
+    fly.append(head, rows, foot);
+    wrap.append(fly);
+  }
+  return wrap;
+}
+
+function buildExpandedBody(item, receipt, now) {
+  const body = el("div", "acc-body");
+  const isOtp = Boolean(item.otpInfo && !item.otpDismissed);
+  const jwt = !isOtp && (item.kind === "text" || item.kind === "code")
+    ? decodeJwtPreview(item.text, now)
+    : undefined;
+  const prettyJson = !isOtp && !jwt && (item.kind === "code" || item.kind === "text")
+    ? prettifyJson(item.text)
+    : undefined;
+  const cleanUrlInfo = item.kind === "url" ? stripTrackingParams(item.text) : null;
+  const entities = isOtp ? [] : detectEntities(item, now);
+
+  // 1. Recessed Preview
+  const preview = el("div", "preview " + (isOtp ? "otp" : jwt || prettyJson ? "code" : item.kind));
+  if (isOtp) {
+    const masked = isOtpMasked(item.id);
+    const rawCode = item.otpInfo.normalizedCode || item.otpInfo.code;
+    preview.append(
+      el(
+        "span",
+        "otp-code" + (masked ? " masked" : ""),
+        masked ? maskOtpCode(rawCode) : formatOtpCode(rawCode),
+      ),
+    );
+    const pills = el("div", "inline-actions");
+    pills.append(el("span", "pill fidelity", (item.otpInfo.channel || "clipboard").toUpperCase()));
+    if (item.otpInfo.domainHint) pills.append(el("span", "domain", item.otpInfo.domainHint));
+    preview.append(pills);
+  } else if (jwt) {
+    const headRow = el("div", "inline-actions");
+    headRow.append(
+      el("span", "pill", `JWT · ${jwt.alg}`),
+      el(
+        "span",
+        "pill " + (jwt.expired ? "jwt-expired" : "fidelity"),
+        jwt.expired === true ? "Expired" : jwt.expired === false ? "Active" : "Decoded locally",
+      ),
+    );
+    body.append(headRow);
+    preview.textContent = JSON.stringify(jwt.payload, null, 2);
+  } else if (prettyJson) {
+    preview.textContent = prettyJson;
+  } else {
+    switch (item.kind) {
+      case "color": {
+        const c = formats(item.text);
+        const contrast = colorContrast(item.text);
+        const wrap = el("span", "swatch-wrap checker");
+        const swatch = el("i");
+        swatch.style.backgroundColor = c.RGB;
+        wrap.append(swatch);
+        const info = el("div", "color-meta");
+        info.append(
+          el("strong", "", c.HEX),
+          el("small", "", c.OKLCH),
+          el("small", "", `White ${contrast.vsWhite}:1 (${contrast.whiteGrade}) · Dark ${contrast.vsDark}:1 (${contrast.darkGrade})`),
+        );
+        preview.append(wrap, info);
+        break;
+      }
+      case "url": {
+        const parsed = httpUrl(item.text);
+        const headRow = el("div", "inline-actions");
+        headRow.append(el("span", "domain", parsed?.hostname || "Link"));
+        if (cleanUrlInfo?.cleaned) {
+          headRow.append(
+            el(
+              "span",
+              "pill clean-badge",
+              `Strips ${cleanUrlInfo.removedCount} tracking ${cleanUrlInfo.removedCount === 1 ? "param" : "params"}`,
+            ),
+          );
+        }
+        body.append(headRow);
+        preview.textContent = item.text;
+        if (cleanUrlInfo?.cleaned) {
+          preview.append(el("div", "url-clean-note", "Clean: " + middleTruncate(cleanUrlInfo.url, 56)));
+        }
+        break;
+      }
+      case "image": {
+        if (item.data) {
+          const img = el("img");
+          img.src = item.data;
+          img.alt = item.name || "Clipboard image";
+          preview.append(img);
+        } else {
+          preview.append(el("span", "img-fallback", "▧"));
+        }
+        preview.append(
+          el(
+            "div",
+            "color-meta",
+            middleTruncate(item.name || item.text || "Clipboard image", 34),
+          ),
+        );
+        break;
+      }
+      case "file":
+        preview.textContent =
+          middleTruncate(item.name || item.text, 44) +
+          " · " +
+          bytes(item.size || item.sizeBytes || 0) +
+          " · Cached";
+        break;
+      case "html":
+        preview.textContent = plain(item);
+        break;
+      default: {
+        preview.textContent = item.text.slice(0, 1400);
+        const chipEntities = entities
+          .filter((e) => ["uuid", "email", "phone", "tracking_number"].includes(e.kind))
+          .slice(0, 3);
+        if (chipEntities.length) {
+          const chips = el("div", "entity-chips");
+          for (const ent of chipEntities) {
+            if (ent.actionUrl) {
+              const a = el("a", "entity-chip", ent.label);
+              a.href = ent.actionUrl;
+              a.target = "_blank";
+              a.rel = "noreferrer";
+              a.onclick = (e) => e.stopPropagation();
+              chips.append(a);
+            } else {
+              chips.append(el("span", "entity-chip", ent.label));
+            }
+          }
+          preview.append(chips);
+        }
+      }
+    }
+  }
+  body.append(preview);
+
+  // 2. Dynamic Per-Type Smart Action Chips
+  const acts = el("div", "inline-actions");
+  if (isOtp) {
+    const masked = isOtpMasked(item.id);
+    acts.append(
+      chipAction("Copy & Burn", () => copy(item, false, true), "primary-chip"),
+      chipAction("Copy Only", () => copy(item, false, false)),
+      chipAction(masked ? "Reveal" : "Mask", () => {
+        if (revealedOtpIds.has(item.id)) revealedOtpIds.delete(item.id);
+        else revealedOtpIds.add(item.id);
+        render();
+      }),
+      chipAction("Not an OTP", () => dismissOtp(item)),
+    );
+  } else if (item.kind === "url") {
+    const parsed = httpUrl(item.text);
+    if (cleanUrlInfo?.cleaned) {
+      acts.append(
+        chipAction(
+          `Copy Clean URL (−${cleanUrlInfo.removedCount})`,
+          () => copyRawValue(cleanUrlInfo.url, "Clean URL", item, true),
+          "primary-chip",
+        ),
+        chipAction("Copy Original", () => copy(item)),
+      );
+    } else {
+      acts.append(chipAction("Copy URL", () => copy(item), "primary-chip"));
+    }
+    if (parsed) {
+      const openLink = el("a", "chip-act", "Open ↗");
+      openLink.href = cleanUrlInfo?.cleaned ? cleanUrlInfo.url : parsed.href;
+      openLink.target = "_blank";
+      openLink.rel = "noreferrer";
+      openLink.onclick = (e) => e.stopPropagation();
+      acts.append(openLink);
+    }
+  } else if (item.kind === "color") {
+    const c = formats(item.text);
+    const activeFmt = activeColorFmtById.get(item.id) || "HEX";
+    for (const [label, val] of [
+      ["HEX", c.HEX],
+      ["OKLCH", c.OKLCH],
+      ["RGB", c.RGB],
+      ["CSS Var", colorCssVar(item.text)],
+    ]) {
+      acts.append(
+        chipAction(
+          label,
+          () => {
+            activeColorFmtById.set(item.id, label);
+            render();
+            return copyRawValue(val, label, item, false);
+          },
+          activeFmt === label ? "active-fmt" : "",
+        ),
+      );
+    }
+  } else if (jwt) {
+    acts.append(
+      chipAction(
+        "Copy Payload",
+        () => copyRawValue(JSON.stringify(jwt.payload, null, 2), "JWT payload", item, true),
+        "primary-chip",
+      ),
+      chipAction("Copy Header", () =>
+        copyRawValue(JSON.stringify(jwt.header, null, 2), "JWT header", item, false),
+      ),
+      chipAction("Copy Token", () => copy(item)),
+    );
+  } else if (prettyJson) {
+    acts.append(
+      chipAction(
+        "Copy Prettified",
+        () => copyRawValue(prettyJson, "Prettified JSON", item, true),
+        "primary-chip",
+      ),
+      chipAction("Copy Raw", () => copy(item)),
+    );
+  } else if (item.kind === "code") {
+    const lang = language(item.text);
+    acts.append(
+      chipAction(`Copy ${lang}`, () => copy(item), "primary-chip"),
+      chipAction("Markdown Fence", () => {
+        const fence = "```" + (lang === "code" ? "" : lang) + "\n" + item.text + "\n```";
+        return copyRawValue(fence, "Markdown fence", item, true);
+      }),
+    );
+  } else if (item.kind === "file") {
+    acts.append(
+      chipAction("Download", () => downloadItem(item), "primary-chip"),
+      chipAction("Copy Name", () => copy(item, true)),
+    );
+  } else if (item.kind === "image") {
+    acts.append(chipAction("Copy PNG", () => copy(item), "primary-chip"));
+    if (item.data) acts.append(chipAction("Download", () => downloadItem(item)));
+  } else if (item.kind === "html") {
+    acts.append(
+      chipAction("Copy Rich", () => copy(item), "primary-chip"),
+      chipAction("Copy Plain", () => copy(item, true)),
+    );
+  } else {
+    acts.append(chipAction("Copy", () => copy(item), "primary-chip"));
+  }
+
+  if (!item.fromDesktop && !isOtp) {
+    acts.append(
+      chipAction(item.pinned ? "Unpin" : "Pin", () =>
+        message("TOGGLE_PIN", { id: item.id }),
+      ),
+      chipAction(
+        "Remove",
+        async () => {
+          if (expandedId === item.id) expandedId = "";
+          await message("DELETE_ITEM", { id: item.id });
+          announce("Clip removed. Undo available for 60 seconds.");
+        },
+        "danger-chip",
+      ),
+    );
+  }
+  body.append(acts);
+
+  // 3. Single-Line Metadata & Receipt Strip
+  const meta = el("div", "inline-meta");
+  const rcBtn = el("button", "meta-receipt-btn");
+  rcBtn.type = "button";
+  const rcDot = el("span", `tick-circle tick-static rc-${receipt.state}`);
+  rcDot.setAttribute("aria-hidden", "true");
+  rcDot.append(makeReceiptSvg(receipt.state));
+  rcBtn.append(rcDot, receipt.shortLabel);
+  rcBtn.onclick = (e) => {
+    e.stopPropagation();
+    receiptOpenId = receiptOpenId === item.id ? "" : item.id;
+    render();
+  };
+  const sz = bytes(item.size || item.sizeBytes || new Blob([item.text]).size);
+  meta.append(rcBtn, el("span", "", `${item.source || "Browser"} · ${sz}`));
+  body.append(meta);
+
+  return body;
+}
+
 function render() {
   const now = Date.now();
   const query = $("search").value.toLowerCase();
@@ -477,6 +889,9 @@ function render() {
   });
 
   if (!visible.some((i) => i.id === cursor)) cursor = visible[0]?.id || "";
+  if (expandedId && !visible.some((i) => i.id === expandedId)) expandedId = "";
+  if (receiptOpenId && !visible.some((i) => i.id === receiptOpenId)) receiptOpenId = "";
+
   const fragment = document.createDocumentFragment();
 
   for (let index = 0; index < visible.length; index++) {
@@ -484,214 +899,99 @@ function render() {
     const lens = item.smartLens || classifySmartLens(item);
     const isOtp = Boolean(item.otpInfo && !item.otpDismissed);
     const isSelected = item.id === cursor;
+    const isExpanded = item.id === expandedId;
+    const receipt = deriveReceiptState(item, {
+      desktopActive: linked,
+      localDeviceName: "This browser",
+    });
+
     const li = el(
       "li",
-      "card" + (isSelected ? " selected" : "") + (isOtp ? " otp-card" : ""),
+      "clip-item" + (isSelected ? " selected" : "") + (isOtp ? " otp-card" : ""),
     );
     li.dataset.id = item.id;
+    li.dataset.expanded = String(isExpanded);
 
-    // Dedicated overlay button prevents invalid nested <button> inside interactive <li>.
+    const head = el("div", "clip-head");
     const hit = el("button", "card-hit");
     hit.type = "button";
     hit.tabIndex = isSelected ? 0 : -1;
-    hit.setAttribute("aria-pressed", String(isSelected));
+    hit.setAttribute("aria-expanded", String(isExpanded));
     hit.setAttribute(
       "aria-label",
-      (isOtp
-        ? "Verification code " + (item.otpInfo.serviceName || "")
-        : filters[lens] + " from " + (item.source || "Browser") + ". " + item.text.slice(0, 80)) +
-        (item.pinned ? ". Pinned" : ""),
+      (isExpanded ? "Collapse " : "Expand ") +
+        (isOtp
+          ? "Verification code " + (item.otpInfo.serviceName || "")
+          : filters[lens] + " from " + (item.source || "Browser") + ": " + clipHeadline(item)),
     );
-    hit.onclick = guard(() => {
-      updateSelectionInPlace(item.id);
-      return copy(item);
-    });
-    li.append(hit);
+    hit.onclick = () => toggleExpanded(item.id);
+    head.append(hit);
 
-    const meta = el("div", "meta");
-    const icon = el("span", "", lensSymbols[lens] || "T");
-    icon.style.color = lensColors[lens] || "var(--text-secondary)";
-    icon.setAttribute("aria-hidden", "true");
-
-    if (isOtp) {
-      const svc = item.otpInfo.serviceName || "Verification code";
-      const ch = (item.otpInfo.channel || "clipboard").toUpperCase();
-      meta.append(
-        icon,
-        el("b", "", svc),
-        el("span", "pill otp-channel", ch),
-      );
-      if (item.expiresAtMs) {
-        const remaining = item.expiresAtMs - now;
-        const badge = el(
-          "span",
-          "pill otp-countdown" + (remaining < 60_000 ? " urgent" : ""),
-          formatOtpCountdown(item.expiresAtMs, now),
-        );
-        badge.dataset.otpExpires = String(item.expiresAtMs);
-        meta.append(badge);
-      }
+    const rowL = el("div", "row-l");
+    if (item.kind === "color") {
+      const dot = el("span", "color-dot");
+      dot.style.backgroundColor = formats(item.text).RGB;
+      dot.setAttribute("aria-hidden", "true");
+      rowL.append(dot);
     } else {
-      const title =
-        item.kind === "html"
-          ? "Note"
-          : item.kind === "url"
-            ? "Web"
-            : item.kind === "color"
-              ? "Color"
-              : filters[lens];
-      meta.append(icon, el("b", "", title));
-      if (item.kind === "html") {
-        meta.append(el("span", "pill fidelity", "Rich + Plain"));
-      }
-      meta.append(
-        el(
-          "time",
-          "",
-          new Date(item.updatedAt ?? item.createdAt).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-        ),
-      );
-      if (item.pinned) meta.append(el("span", "pill", "Pinned"));
+      const glyph = el("span", "row-glyph", lensSymbols[lens] || "¶");
+      glyph.style.color = lensColors[lens] || "var(--text-secondary)";
+      glyph.setAttribute("aria-hidden", "true");
+      rowL.append(glyph);
+    }
+    const headlineText =
+      isOtp && isOtpMasked(item.id)
+        ? `${maskOtpCode(item.otpInfo.normalizedCode || item.otpInfo.code)} · ${item.otpInfo.serviceName || "Verification code"}`
+        : clipHeadline(item);
+    rowL.append(el("span", "row-title", headlineText));
+    if (item.pinned) {
+      const pinMark = el("span", "row-pin", "★");
+      pinMark.title = "Pinned";
+      pinMark.setAttribute("aria-label", "Pinned");
+      rowL.append(pinMark);
     }
 
-    const body = el("div", "preview " + (isOtp ? "otp" : item.kind));
-    if (isOtp) {
-      const masked = isOtpMasked(item.id);
-      const rawCode = item.otpInfo.normalizedCode || item.otpInfo.code;
-      const codeEl = el(
+    const rowR = el("div", "row-r");
+    const qa = getPrimaryQuickAction(item);
+    const quickBtn = el("button", "row-quick-act", qa.label);
+    quickBtn.type = "button";
+    quickBtn.onclick = (e) => {
+      e.stopPropagation();
+      void guard(runQuickAction)(item);
+    };
+    rowR.append(quickBtn);
+
+    if (isOtp && item.expiresAtMs) {
+      const remaining = item.expiresAtMs - now;
+      const tBadge = el(
         "span",
-        "otp-code" + (masked ? " masked" : ""),
-        masked ? maskOtpCode(rawCode) : formatOtpCode(rawCode),
+        "row-t live-otp" + (remaining < 60_000 ? " urgent" : ""),
+        formatOtpCountdown(item.expiresAtMs, now),
       );
-      body.append(codeEl);
-      if (item.otpInfo.domainHint) {
-        body.append(el("span", "domain", item.otpInfo.domainHint));
-      }
+      tBadge.dataset.otpExpires = String(item.expiresAtMs);
+      rowR.append(tBadge);
     } else {
-      const entities = detectEntities(item, now);
-      switch (item.kind) {
-        case "color": {
-          const c = formats(item.text);
-          const contrast = colorContrast(item.text);
-          const wrap = el("span", "swatch-wrap checker");
-          const swatch = el("i");
-          swatch.style.backgroundColor = c.RGB;
-          wrap.append(swatch);
-          const colorInfo = el("div", "color-meta");
-          colorInfo.append(
-            el("strong", "", c.HEX),
-            el("small", "", `${c.OKLCH} · ${contrast.vsWhite}:1`),
-          );
-          body.append(wrap, colorInfo);
-          break;
-        }
-        case "url":
-          body.append(
-            el("span", "domain", httpUrl(item.text)?.hostname || "Link"),
-            el("div", "", middleTruncate(item.text, 54)),
-          );
-          break;
-        case "image": {
-          if (item.data) {
-            const img = el("img");
-            img.src = item.data;
-            img.alt = item.name || "Clipboard image";
-            body.append(img);
-          } else {
-            body.append(el("span", "img-fallback", "▧"));
-          }
-          body.append(middleTruncate(item.text, 34));
-          break;
-        }
-        case "file":
-          body.textContent =
-            middleTruncate(item.text, 34) + " · " + bytes(item.size || 0) + " · Cached";
-          break;
-        case "html":
-          body.textContent = plain(item);
-          break;
-        default: {
-          body.textContent = item.text.slice(0, 1200);
-          const chipEntities = entities
-            .filter((e) =>
-              ["jwt", "json", "uuid", "email", "phone", "tracking_number"].includes(e.kind),
-            )
-            .slice(0, 2);
-          if (chipEntities.length) {
-            const chips = el("div", "entity-chips");
-            for (const ent of chipEntities) {
-              if (ent.actionUrl) {
-                const a = el("a", "entity-chip", ent.label);
-                a.href = ent.actionUrl;
-                a.target = "_blank";
-                a.rel = "noreferrer";
-                a.onclick = (e) => e.stopPropagation();
-                chips.append(a);
-              } else {
-                chips.append(el("span", "entity-chip", ent.label));
-              }
-            }
-            body.append(chips);
-          }
-        }
-      }
+      rowR.append(el("time", "row-t", formatAge(item.updatedAt ?? item.createdAt, now)));
     }
 
-    const foot = el("div", "card-foot"),
-      actions = el("div", "actions" + (isOtp ? " always-visible" : ""));
-    foot.append(el("span", "source", item.source || "Browser"));
-    if (!isOtp && item.kind === "code") foot.append(el("span", "pill", language(item.text)));
-    if (index < 9 && !isOtp) {
-      const slot = el(
-        "kbd",
-        "slot-hint",
-        (navigator.platform.includes("Mac") ? "⌘" : "Ctrl+") + (index + 1),
-      );
-      foot.append(slot);
-    }
+    rowR.append(buildReceiptWidget(item, receipt));
 
-    if (isOtp) {
-      const masked = isOtpMasked(item.id);
-      actions.append(
-        action("Copy", () => copy(item), "primary-chip"),
-        action(masked ? "Reveal" : "Mask", () => {
-          if (revealedOtpIds.has(item.id)) revealedOtpIds.delete(item.id);
-          else revealedOtpIds.add(item.id);
-          render();
-        }),
-        action("Burn", () => burnOtp(item)),
-        action("Not an OTP", () => dismissOtp(item)),
-      );
-    } else {
-      if (item.kind === "file" || (item.kind === "image" && item.data)) {
-        actions.append(action("Download", () => downloadItem(item)));
-      }
-      if (item.kind === "html") {
-        actions.append(action("Plain", () => copy(item, true)));
-      }
-      if (item.kind !== "file") {
-        actions.append(action("Copy", () => copy(item)));
-      } else {
-        actions.append(action("Copy name", () => copy(item, true)));
-      }
-      if (!item.fromDesktop) {
-        actions.append(
-          action(item.pinned ? "Unpin" : "Pin", () =>
-            message("TOGGLE_PIN", { id: item.id }),
-          ),
-          action("Remove", async () => {
-            await message("DELETE_ITEM", { id: item.id });
-            announce("Clip removed. Undo available for 60 seconds.");
-          }),
-        );
-      }
-    }
+    const chev = el("span", "row-chev", "⌄");
+    chev.setAttribute("aria-hidden", "true");
+    rowR.append(chev);
 
-    foot.append(actions);
-    li.append(meta, body, foot);
+    head.append(rowL, rowR);
+    li.append(head);
+
+    const accWrap = el("div", "acc-wrap");
+    accWrap.setAttribute("aria-hidden", String(!isExpanded));
+    const accInner = el("div", "acc-inner");
+    if (isExpanded) {
+      accInner.append(buildExpandedBody(item, receipt, now));
+    }
+    accWrap.append(accInner);
+    li.append(accWrap);
+
     fragment.append(li);
   }
 
@@ -739,7 +1039,10 @@ async function saveMany(items) {
     const res = await save(item);
     if (res?.createdId) lastId = res.createdId;
   }
-  if (lastId) cursor = lastId;
+  if (lastId) {
+    cursor = lastId;
+    expandedId = lastId;
+  }
   render();
   toast("Captured in this browser");
 }
@@ -784,6 +1087,13 @@ window.addEventListener("paste", (e) => {
   }
 });
 
+document.addEventListener("pointerdown", (e) => {
+  if (receiptOpenId && !e.target.closest?.(".receipt-wrap")) {
+    receiptOpenId = "";
+    render();
+  }
+});
+
 $("search").oninput = () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(render, 120);
@@ -802,11 +1112,20 @@ for (const [key, label] of Object.entries(filters)) {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (!$("preferences").hidden) appearance(false);
-    else if ($("search").value) {
+    if (receiptOpenId) {
+      receiptOpenId = "";
+      render();
+    } else if (!$("preferences").hidden) {
+      appearance(false);
+    } else if ($("search").value) {
       $("search").value = "";
       render();
-    } else $("search").blur();
+    } else if (expandedId) {
+      expandedId = "";
+      render();
+    } else {
+      $("search").blur();
+    }
     return;
   }
   if (!$("preferences").hidden || e.target.matches("select")) return;
@@ -857,6 +1176,11 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (input || e.altKey || interactive) return;
+  if (e.key === " ") {
+    e.preventDefault();
+    toggleExpanded(item.id);
+    return;
+  }
   if (e.key.toLowerCase() === "p" && !item.fromDesktop) {
     e.preventDefault();
     void guard(message)("TOGGLE_PIN", { id: item.id });
@@ -867,6 +1191,7 @@ window.addEventListener("keydown", (e) => {
       if (item.otpInfo && !item.otpDismissed) {
         await burnOtp(item);
       } else {
+        if (expandedId === item.id) expandedId = "";
         await message("DELETE_ITEM", { id: item.id });
         announce("Clip removed. Undo available for 60 seconds.");
       }

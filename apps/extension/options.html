@@ -4,13 +4,23 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>UniSync settings</title>
+    <link rel="icon" href="icons/icon.svg" />
     <link rel="stylesheet" href="design.css" />
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body class="options">
-    <header><img alt="" src="icons/icon.svg" /><strong>UniSync</strong></header>
+    <header>
+      <img alt="" src="icons/icon.svg" />
+      <strong>UniSync</strong>
+      <span id="options-status" class="status">Local only</span>
+    </header>
     <main>
-      <h1>Extension settings</h1>
+      <div class="options-hero">
+        <h1>Extension settings</h1>
+        <p class="hint">
+          End-to-end encrypted clipboard companion · Zero-eye-travel inline stream
+        </p>
+      </div>
       <section>
         <h2>Smart Web OTP Auto-Fill</h2>
         <p>
@@ -40,40 +50,43 @@
             placeholder="example.com"
             aria-label="Domain to mute"
           />
-          <button id="mute-domain-add" type="submit">Mute site</button>
+          <button id="mute-domain-add" type="submit" class="primary">Mute site</button>
         </form>
         <ul id="muted-domains-list" class="muted-list" aria-label="Muted websites"></ul>
         <p id="otp-status" class="hint" role="status" aria-live="polite"></p>
       </section>
       <section>
         <h2>Appearance</h2>
-        <label
-          >Theme
+        <p class="hint">
+          Switch between Obsidian dark and Alabaster light with Cobalt or five other accents.
+        </p>
+        <label class="select-row">
+          <span>Theme</span>
           <select id="theme">
             <option value="system">System</option>
             <option value="dark">Dark</option>
             <option value="light">Light</option>
-          </select></label
-        >
+          </select>
+        </label>
         <h3>Accent color</h3>
-        <div id="accents"></div>
+        <div id="accents" role="group" aria-label="Accent color"></div>
       </section>
       <section>
-        <h2>Capture</h2>
+        <h2>Capture &amp; Desktop Bridge</h2>
         <p id="bridge" role="status">Checking UniSync Desktop…</p>
         <button id="test" type="button">Check again</button>
       </section>
       <section>
         <h2>Storage</h2>
         <p id="count"></p>
-        <p>
+        <p class="hint">
           History is encrypted in this browser profile. Pinned clips are kept
           alongside the 250 most recent captures.
         </p>
       </section>
       <section>
         <h2>About</h2>
-        <p>UniSync is free and open source (GPL-3.0).</p>
+        <p>UniSync is free and open source (GPL-3.0). End-to-end encrypted with keys only your devices hold.</p>
       </section>
     </main>
     <script src="options.js" type="module"></script>

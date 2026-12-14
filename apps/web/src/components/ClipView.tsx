@@ -45,6 +45,8 @@ import {
   maskOtpCode,
   middleTruncate,
   plain,
+  prettifyJson,
+  stripTrackingParams,
   type Clip,
   type DetectedEntity,
   type SmartLens,
@@ -115,17 +117,23 @@ const Rich = memo(function Rich({ html }: { html: string }) {
   return <div className="rich">{nodes}</div>;
 });
 
-const Code = memo(function Code({ text }: { text: string }) {
+const Code = memo(function Code({
+  text,
+  langOverride,
+}: {
+  text: string;
+  langOverride?: string;
+}) {
   const parts = useMemo(
     () =>
       text.split(
-        /(\/\/[^\n]*|"(?:[^"\\]|\\.)*"|'[^'\n]*'|\b(?:const|let|await|if|return|from|import|function|async|fn|def|pub|true|false|export)\b|\b\d+\b)/g,
+        /(\/\/[^\n]*|"(?:[^"\\]|\\.)*"|'[^'\n]*'|\b(?:const|let|await|if|return|from|import|function|async|fn|def|pub|true|false|export|null)\b|\b\d+\b)/g,
       ),
     [text],
   );
   return (
     <div className="codeblock">
-      <small>{language(text)}</small>
+      <small>{langOverride || language(text)}</small>
       <pre>
         {parts.map((s, i) => {
           const role = s.startsWith("//")
@@ -185,7 +193,7 @@ const Picture = memo(function Picture({ item }: { item: Clip }) {
         </div>
       )}
       <span>
-        {middleTruncate(item.name || "Image", 40)}
+        {middleTruncate(item.name || "Image", 44)}
         <small>
           {dims && dims + " · "}
           {totalBytes > 0 ? bytes(totalBytes) : ""}
@@ -201,7 +209,13 @@ const Picture = memo(function Picture({ item }: { item: Clip }) {
 });
 
 /** Isolated 1s countdown badge so OTP ticking never re-renders the entire feed. */
-function OtpCountdown({ expiresAtMs }: { expiresAtMs?: number }) {
+export function OtpCountdown({
+  expiresAtMs,
+  compact = false,
+}: {
+  expiresAtMs?: number;
+  compact?: boolean;
+}) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!expiresAtMs) return;
@@ -212,6 +226,16 @@ function OtpCountdown({ expiresAtMs }: { expiresAtMs?: number }) {
   if (!expiresAtMs) return null;
   const remaining = expiresAtMs - now;
   const urgent = remaining < 60_000;
+  if (compact) {
+    return (
+      <span
+        className={"row-t live-otp" + (urgent ? " urgent" : "")}
+        title={`Expires in ${formatOtpCountdown(expiresAtMs, now)}`}
+      >
+        {formatOtpCountdown(expiresAtMs, now)}
+      </span>
+    );
+  }
   return (
     <span className={"pill otp-countdown" + (urgent ? " urgent" : "")}>
       <Clock aria-hidden="true" />
@@ -223,12 +247,14 @@ function OtpCountdown({ expiresAtMs }: { expiresAtMs?: number }) {
 const OtpCardBody = memo(function OtpCardBody({
   item,
   detail,
+  inline,
   onCopyOtp,
   onBurnOtp,
   onDismissOtp,
 }: {
   item: Clip;
   detail: boolean;
+  inline: boolean;
   onCopyOtp?: (item: Clip) => void;
   onBurnOtp?: (item: Clip) => void;
   onDismissOtp?: (item: Clip) => void;
@@ -253,8 +279,11 @@ const OtpCardBody = memo(function OtpCardBody({
         <code className={"otp-code-value" + (masked ? " masked" : "")}>
           {displayCode}
         </code>
-        <div className="smart-inline-actions" onClick={(e) => e.stopPropagation()}>
-          {onCopyOtp && (
+        <div
+          className="smart-inline-actions"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {!inline && onCopyOtp && (
             <button
               type="button"
               className="primary smart-btn"
@@ -270,10 +299,14 @@ const OtpCardBody = memo(function OtpCardBody({
             aria-label={masked ? "Reveal code" : "Mask code"}
             onClick={() => setMasked((m) => !m)}
           >
-            {masked ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
+            {masked ? (
+              <Eye aria-hidden="true" />
+            ) : (
+              <EyeOff aria-hidden="true" />
+            )}
             {masked ? "Reveal" : "Mask"}
           </button>
-          {onBurnOtp && (
+          {!inline && onBurnOtp && (
             <button
               type="button"
               className="danger smart-btn"
@@ -283,7 +316,7 @@ const OtpCardBody = memo(function OtpCardBody({
               Burn
             </button>
           )}
-          {onDismissOtp && (
+          {!inline && onDismissOtp && (
             <button
               type="button"
               className="smart-btn"
@@ -295,7 +328,7 @@ const OtpCardBody = memo(function OtpCardBody({
           )}
         </div>
       </div>
-      {detail && otp.senderLabel && (
+      {(detail || inline) && otp.senderLabel && (
         <small className="muted">Sender: {otp.senderLabel}</small>
       )}
     </div>
@@ -316,7 +349,11 @@ const HtmlSmartBody = memo(function HtmlSmartBody({
   return (
     <div className="rich-smart">
       <div className="rich-toggle-bar" onClick={(e) => e.stopPropagation()}>
-        <div className="mini-segment" role="group" aria-label="Note format preview">
+        <div
+          className="mini-segment"
+          role="group"
+          aria-label="Note format preview"
+        >
           <button
             type="button"
             aria-pressed={!showPlain}
@@ -333,7 +370,11 @@ const HtmlSmartBody = memo(function HtmlSmartBody({
           </button>
         </div>
       </div>
-      {showPlain ? <div className="plain">{plain(item)}</div> : <Rich html={item.text} />}
+      {showPlain ? (
+        <div className="plain">{plain(item)}</div>
+      ) : (
+        <Rich html={item.text} />
+      )}
     </div>
   );
 });
@@ -438,14 +479,19 @@ function EntityActionPills({
 const JwtPreviewCard = memo(function JwtPreviewCard({
   token,
   detail,
+  inline,
 }: {
   token: string;
   detail: boolean;
+  inline: boolean;
 }) {
+  const [showHeader, setShowHeader] = useState(false);
   const decoded = useMemo(() => decodeJwtPreview(token), [token]);
   if (!decoded) return <div className="plain">{token}</div>;
   const expText =
-    decoded.exp !== undefined ? new Date(decoded.exp * 1000).toLocaleString() : undefined;
+    decoded.exp !== undefined
+      ? new Date(decoded.exp * 1000).toLocaleString()
+      : undefined;
 
   return (
     <div className="jwt-preview">
@@ -455,20 +501,36 @@ const JwtPreviewCard = memo(function JwtPreviewCard({
           JWT · {decoded.alg}
         </span>
         {decoded.expired !== undefined && (
-          <span className={"pill " + (decoded.expired ? "jwt-expired" : "cached")}>
+          <span
+            className={"pill " + (decoded.expired ? "jwt-expired" : "cached")}
+          >
             {decoded.expired ? "Expired" : "Active"}
           </span>
         )}
         {decoded.sub && <small>sub: {decoded.sub}</small>}
         {decoded.iss && <small>iss: {decoded.iss}</small>}
+        {inline && !detail && (
+          <button
+            type="button"
+            className="chip-act sm-toggle"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowHeader((v) => !v);
+            }}
+          >
+            {showHeader ? "Hide header" : "Show header"}
+          </button>
+        )}
       </div>
       {expText && <small className="muted">Expires: {expText}</small>}
-      {detail ? (
+      {detail || inline ? (
         <div className="jwt-json-grid">
-          <div className="codeblock">
-            <small>Header</small>
-            <pre>{JSON.stringify(decoded.header, null, 2)}</pre>
-          </div>
+          {(detail || showHeader) && (
+            <div className="codeblock">
+              <small>Header</small>
+              <pre>{JSON.stringify(decoded.header, null, 2)}</pre>
+            </div>
+          )}
           <div className="codeblock">
             <small>Payload (decoded locally · unverified)</small>
             <pre>{JSON.stringify(decoded.payload, null, 2)}</pre>
@@ -483,9 +545,55 @@ const JwtPreviewCard = memo(function JwtPreviewCard({
   );
 });
 
+const JsonSmartBody = memo(function JsonSmartBody({
+  text,
+  label,
+}: {
+  text: string;
+  label: string;
+}) {
+  const [pretty, setPretty] = useState(true);
+  const formatted = useMemo(() => prettifyJson(text), [text]);
+  return (
+    <div className="json-smart">
+      <div className="json-head">
+        <span className="entity-pill static">
+          <Braces aria-hidden="true" />
+          {label}
+        </span>
+        {formatted && (
+          <div
+            className="mini-segment"
+            role="group"
+            aria-label="JSON view"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              aria-pressed={pretty}
+              onClick={() => setPretty(true)}
+            >
+              Prettified
+            </button>
+            <button
+              type="button"
+              aria-pressed={!pretty}
+              onClick={() => setPretty(false)}
+            >
+              Raw
+            </button>
+          </div>
+        )}
+      </div>
+      <Code text={pretty && formatted ? formatted : text} langOverride="json" />
+    </div>
+  );
+});
+
 export interface ClipViewProps {
   item: Clip;
   detail?: boolean;
+  inline?: boolean;
   onCopyOtp?: (item: Clip) => void;
   onBurnOtp?: (item: Clip) => void;
   onDismissOtp?: (item: Clip) => void;
@@ -495,19 +603,21 @@ export interface ClipViewProps {
 export const ClipView = memo(function ClipView({
   item,
   detail = false,
+  inline = false,
   onCopyOtp,
   onBurnOtp,
   onDismissOtp,
   onCopyValue,
 }: ClipViewProps) {
   const entities = useMemo(() => detectEntities(item), [item]);
-  const text = detail ? item.text : item.text.slice(0, 1600);
+  const text = detail ? item.text : item.text.slice(0, 2400);
 
   if (item.otpInfo && !item.otpDismissed) {
     return (
       <OtpCardBody
         item={item}
         detail={detail}
+        inline={inline}
         onCopyOtp={onCopyOtp}
         onBurnOtp={onBurnOtp}
         onDismissOtp={onDismissOtp}
@@ -517,7 +627,18 @@ export const ClipView = memo(function ClipView({
 
   const jwtEntity = entities.find((e) => e.kind === "jwt");
   if (jwtEntity && (item.kind === "text" || item.kind === "code")) {
-    return <JwtPreviewCard token={jwtEntity.value} detail={detail} />;
+    return (
+      <JwtPreviewCard token={jwtEntity.value} detail={detail} inline={inline} />
+    );
+  }
+
+  const jsonEntity = entities.find((e) => e.kind === "json");
+  if (
+    jsonEntity &&
+    (inline || detail) &&
+    (item.kind === "code" || item.kind === "text")
+  ) {
+    return <JsonSmartBody text={text} label={jsonEntity.label} />;
   }
 
   switch (item.kind) {
@@ -530,7 +651,7 @@ export const ClipView = memo(function ClipView({
         <div className="file-preview">
           <File aria-hidden="true" />
           <span className="file-meta">
-            {middleTruncate(item.name || item.text, detail ? 64 : 38)}
+            {middleTruncate(item.name || item.text, detail ? 64 : 46)}
             <small>
               {bytes(totalBytes)}
               {entryCount > 1 ? ` · ${entryCount} entries` : ""}
@@ -572,17 +693,34 @@ export const ClipView = memo(function ClipView({
     }
     case "url": {
       const url = httpUrl(item.text);
+      const cleaned = stripTrackingParams(item.text);
       return (
         <div className="url-preview">
-          <span className="domain">
-            <Globe aria-hidden="true" />
-            {url?.hostname || "Link"}
-          </span>
+          <div className="url-head">
+            <span className="domain">
+              <Globe aria-hidden="true" />
+              {url?.hostname || "Link"}
+            </span>
+            {cleaned.cleaned && (
+              <span className="pill clean-badge">
+                Strips {cleaned.removedCount} tracking{" "}
+                {cleaned.removedCount === 1 ? "param" : "params"}
+              </span>
+            )}
+          </div>
           <small title={item.text}>
-            {detail ? item.text : middleTruncate(item.text, 64)}
+            {detail ? item.text : middleTruncate(item.text, 78)}
           </small>
-          {url && (
-            <div className="smart-inline-actions" onClick={(e) => e.stopPropagation()}>
+          {cleaned.cleaned && (
+            <small className="mono cleaned-url-preview" title={cleaned.url}>
+              Clean: {middleTruncate(cleaned.url, 72)}
+            </small>
+          )}
+          {!inline && url && (
+            <div
+              className="smart-inline-actions"
+              onClick={(e) => e.stopPropagation()}
+            >
               <a
                 className="open-link"
                 aria-label={"Open " + url.hostname}
@@ -597,29 +735,17 @@ export const ClipView = memo(function ClipView({
         </div>
       );
     }
-    case "code": {
-      const jsonEntity = entities.find((e) => e.kind === "json");
-      return (
-        <>
-          {jsonEntity && (
-            <div className="entity-bar" style={{ marginBottom: 6 }}>
-              <span className="entity-pill static">
-                <Braces aria-hidden="true" />
-                {jsonEntity.label}
-              </span>
-            </div>
-          )}
-          <Code text={text} />
-        </>
-      );
-    }
+    case "code":
+      return <Code text={text} />;
     case "html":
       return <HtmlSmartBody item={item} detail={detail} />;
     default:
       return (
         <>
           <div className="plain">{text}</div>
-          {!detail && <EntityActionPills entities={entities} onCopyValue={onCopyValue} />}
+          {!detail && (
+            <EntityActionPills entities={entities} onCopyValue={onCopyValue} />
+          )}
         </>
       );
   }

@@ -383,6 +383,7 @@ export async function openClip(
     tags: Array.isArray(r.tags)
       ? r.tags.filter((t: unknown) => typeof t === "string")
       : [],
+    syncedViaRelay: true,
     ...(expiresAtMs ? { expiresAtMs } : {}),
     ...(otpInfo ? { otpInfo } : {}),
   };
