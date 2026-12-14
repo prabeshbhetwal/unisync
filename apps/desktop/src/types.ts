@@ -223,6 +223,7 @@ export interface PasteItemDto {
   mime_type: string | null;
   blob_cached_locally: boolean;
   kept_offline: boolean;
+  acked_peer_ids?: string[];
   otp_info?: OtpInfoDto | null;
   expires_at_ms?: number | null;
   smart_lens?: SmartLens;

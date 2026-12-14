@@ -399,6 +399,10 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "code_language": rec.code_language,
         "is_pinned": rec.is_pinned,
         "kept_offline": engine.clipboard_item_kept_offline(rec.id),
+        "acked_peer_ids": engine
+            .clipboard_delivery_acks(rec.id)
+            .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>())
+            .unwrap_or_default(),
         "tags": rec.tags,
         "ocr_text": rec.ocr_text,
         "url_title": rec.url_title,

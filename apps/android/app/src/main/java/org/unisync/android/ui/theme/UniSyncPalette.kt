@@ -14,22 +14,23 @@ object UniSyncPalettes {
 
     private val darkMode = ModeTokens(
         surface = SurfaceTokens(
-            sunken = c(0x08090D),
+            sunken = c(0x090B0E),
             canvas = c(0x0B0D12),
-            base = c(0x10131A),
-            raised = c(0x161A23),
-            overlay = c(0x1D222D),
-            floating = c(0x252B38)
+            base = c(0x0F1115),
+            recess = c(0x13161D),
+            raised = c(0x151820),
+            overlay = c(0x1C2029),
+            floating = c(0x222733)
         ),
         border = BorderTokens(
-            subtle = c(0x1E232D),
-            default = c(0x2A303D),
+            subtle = c(0x1E222B),
+            default = c(0x2A303C),
             strong = c(0x3A4252)
         ),
         text = TextTokens(
-            primary = c(0xECEFF5),
-            secondary = c(0xA8B0BF),
-            tertiary = c(0x9099AA),
+            primary = c(0xF4F6FA),
+            secondary = c(0xA4ADBD),
+            tertiary = c(0x959FB2),
             disabled = c(0x4E5666),
             inverse = c(0x0B0D12)
         ),
@@ -47,7 +48,7 @@ object UniSyncPalettes {
             meshVpn = c(0x6BC0FA),
             p2p = c(0xB49CFF),
             relay = c(0xF7C25A),
-            offline = c(0x9099AA)
+            offline = c(0x959FB2)
         ),
         contentType = ContentTypeTokens(
             text = c(0xA8B0BF),
@@ -65,6 +66,12 @@ object UniSyncPalettes {
             syncing = ChipTone(fg = c(0x6BC0FA), bg = c(0x1A2C3F), border = c(0x204E72)),
             attention = ChipTone(fg = c(0xF7C25A), bg = c(0x342D26), border = c(0x6A502D))
         ),
+        receipt = ReceiptTokens(
+            local = ReceiptTone(bg = ca(0x000000, 0x00), ring = ca(0x9EA7B7, 0x33), ink = ca(0x9EA7B7, 0x8F)),
+            online = ReceiptTone(bg = ca(0x000000, 0x00), ring = ca(0x9EA7B7, 0x5C), ink = ca(0xC4CCDA, 0xC7)),
+            limit = ReceiptTone(bg = ca(0xE59A24, 0x14), ring = ca(0xE59A24, 0x66), ink = ca(0xF0B34C, 0xD6)),
+            all = ReceiptTone(bg = ca(0x3B82F6, 0x2E), ring = ca(0x60A5FA, 0x5C), ink = ca(0x93C5FD, 0xF0), bgHover = ca(0x3B82F6, 0x47))
+        ),
         code = CodeTokens(
             bg = c(0x0D1016),
             fg = c(0xD7DCE6),
@@ -79,23 +86,24 @@ object UniSyncPalettes {
 
     private val lightMode = ModeTokens(
         surface = SurfaceTokens(
-            sunken = c(0xEEEBE4),
-            canvas = c(0xF6F4EF),
-            base = c(0xFAF9F6),
+            sunken = c(0xECEFF4),
+            canvas = c(0xF5F7FA),
+            base = c(0xFAFBFD),
+            recess = c(0xF3F5F9),
             raised = c(0xFFFFFF),
-            overlay = c(0xF2F0EA),
+            overlay = c(0xEEF1F6),
             floating = c(0xFFFFFF)
         ),
         border = BorderTokens(
-            subtle = c(0xECE8E0),
-            default = c(0xDEDAD0),
-            strong = c(0xC8C2B6)
+            subtle = c(0xE6E9F0),
+            default = c(0xD6DCE6),
+            strong = c(0xBCC5D3)
         ),
         text = TextTokens(
-            primary = c(0x17191E),
-            secondary = c(0x4B505B),
-            tertiary = c(0x5D626E),
-            disabled = c(0xA9ACB3),
+            primary = c(0x11141A),
+            secondary = c(0x525B6A),
+            tertiary = c(0x576170),
+            disabled = c(0xA5ADB9),
             inverse = c(0xFFFFFF)
         ),
         scrim = ca(0x1A1C21, 0x66),
@@ -112,7 +120,7 @@ object UniSyncPalettes {
             meshVpn = c(0x0A66A8),
             p2p = c(0x6A3FD0),
             relay = c(0x9A5300),
-            offline = c(0x5D626E)
+            offline = c(0x576170)
         ),
         contentType = ContentTypeTokens(
             text = c(0x4B505B),
@@ -129,6 +137,12 @@ object UniSyncPalettes {
             localOnly = ChipTone(fg = c(0x4B505B), bg = c(0xF2F0EA), border = c(0xDEDAD0)),
             syncing = ChipTone(fg = c(0x0A66A8), bg = c(0xE9F2F9), border = c(0xAACEE8)),
             attention = ChipTone(fg = c(0x9A5300), bg = c(0xF7F1E8), border = c(0xE0C7A6))
+        ),
+        receipt = ReceiptTokens(
+            local = ReceiptTone(bg = ca(0x000000, 0x00), ring = ca(0x0F172A, 0x26), ink = ca(0x475569, 0x94)),
+            online = ReceiptTone(bg = ca(0x000000, 0x00), ring = ca(0x0F172A, 0x47), ink = ca(0x334155, 0xC7)),
+            limit = ReceiptTone(bg = ca(0xB45309, 0x0F), ring = ca(0xB45309, 0x57), ink = ca(0xB45309, 0xCC)),
+            all = ReceiptTone(bg = ca(0x2563EB, 0x1F), ring = ca(0x2563EB, 0x4D), ink = ca(0x1D4ED8, 0xE0), bgHover = ca(0x2563EB, 0x33))
         ),
         code = CodeTokens(
             bg = c(0xF7F6F2),
@@ -148,30 +162,30 @@ object UniSyncPalettes {
     private val accents: Map<AccentName, Pair<AccentTokens, AccentTokens>> = mapOf(
         AccentName.INDIGO to Pair(
             AccentTokens(
-                solid = c(0x5F63F2),
-                solidHover = c(0x5458E8),
-                solidPressed = c(0x4A4ED8),
+                solid = c(0x245EE2),
+                solidHover = c(0x1D4ED8),
+                solidPressed = c(0x1E40AF),
                 onSolid = c(0xFFFFFF),
-                fg = c(0xA3A6FF),
-                subtle = c(0x202440),
-                subtleHover = c(0x25294C),
-                subtleOnCanvas = c(0x171931),
-                border = c(0x35397A),
-                ring = ca(0x5F63F2, 0x8C),
-                glow = ca(0x5F63F2, 0x38)
+                fg = c(0x8BB8FF),
+                subtle = c(0x172238),
+                subtleHover = c(0x1C2A45),
+                subtleOnCanvas = c(0x11192B),
+                border = c(0x26467F),
+                ring = ca(0x3B82F6, 0x8C),
+                glow = ca(0x3B82F6, 0x30)
             ),
             AccentTokens(
-                solid = c(0x4B48E0),
-                solidHover = c(0x3F3CCB),
-                solidPressed = c(0x3633B5),
+                solid = c(0x1B56D6),
+                solidHover = c(0x1546B3),
+                solidPressed = c(0x113A94),
                 onSolid = c(0xFFFFFF),
-                fg = c(0x4340D2),
-                subtle = c(0xEFEFFC),
-                subtleHover = c(0xE6E5FB),
-                subtleOnCanvas = c(0xE7E5EE),
-                border = c(0xBBB9F3),
-                ring = ca(0x4B48E0, 0x73),
-                glow = ca(0x4B48E0, 0x00)
+                fg = c(0x1B56D6),
+                subtle = c(0xEBF2FF),
+                subtleHover = c(0xDFEAFF),
+                subtleOnCanvas = c(0xE5EEFC),
+                border = c(0xA8C5F8),
+                ring = ca(0x1B56D6, 0x73),
+                glow = ca(0x1B56D6, 0x00)
             )
         ),
         AccentName.TEAL to Pair(
@@ -338,6 +352,7 @@ object UniSyncPalettes {
             transport = m.transport,
             contentType = m.contentType,
             e2ee = m.e2ee,
+            receipt = m.receipt,
             code = m.code,
             accent = accent(accentName, dark),
             brand = brand
