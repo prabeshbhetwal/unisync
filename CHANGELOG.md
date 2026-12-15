@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-15
+
+### Fixed
+- **Desktop Launch Crash (React Error #310)**: Fixed a startup crash where the desktop UI paused to recover immediately after loading clipboard status on launch, caused by a React hook invoked after early startup return guards in `App.tsx`.
+- **Rules-of-Hooks Regression Guard**: Added an automated TypeScript AST test across all desktop source files so conditional or post-return hook calls fail CI before release.
+
 ## [0.7.0] - 2026-12-15
 
 ### Added
