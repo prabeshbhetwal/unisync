@@ -848,7 +848,7 @@ export default function App() {
     ? status.peers.find(p => p.device_id === peerFilter)?.device_name
     : null;
 
-  const runFooterPrimaryAction = useCallback(async () => {
+  const runFooterPrimaryAction = async () => {
     if (!activeItem || !focusedSpec) return;
     const act = focusedSpec.primaryAction;
     if (act === "file-download" || act === "file-open") {
@@ -882,7 +882,7 @@ export default function App() {
       return;
     }
     history.actions.copy(activeItem, false, false);
-  }, [activeItem, focusedSpec, history.actions, notify, run, status.native_clipboard]);
+  };
 
   return <div className={"app-shell surface-standard" + (collapsed ? " rail-collapsed" : "")}>
     <div className="sr-only" aria-live="polite" aria-atomic="true">
