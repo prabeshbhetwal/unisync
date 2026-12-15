@@ -28,10 +28,14 @@ function mode(m, name) {
     `StatusTone(fg = ${color(s.fg)}, solid = ${color(s.solid)}, onSolid = ${color(s.onSolid)})`;
   const chip = (s) =>
     `ChipTone(fg = ${color(s.fg)}, bg = ${color(s.bg)}, border = ${color(s.border)})`;
+  const receiptTone = (s) =>
+    s.bgHover
+      ? `ReceiptTone(bg = ${color(s.bg)}, ring = ${color(s.ring)}, ink = ${color(s.ink)}, bgHover = ${color(s.bgHover)})`
+      : `ReceiptTone(bg = ${color(s.bg)}, ring = ${color(s.ring)}, ink = ${color(s.ink)})`;
   const o = (k) => m[k];
   return `    private val ${name}Mode = ModeTokens(
         surface = SurfaceTokens(
-${args(12, tone(m.surface, ["sunken", "canvas", "base", "raised", "overlay", "floating"]))}
+${args(12, tone(m.surface, ["sunken", "canvas", "base", "recess", "raised", "overlay", "floating"]))}
         ),
         border = BorderTokens(
 ${args(12, tone(m.border, ["subtle", "default", "strong"]))}
@@ -59,6 +63,12 @@ ${args(12, tone(m.contentType, ["text", "code", "url", "html", "rtf", "image", "
             localOnly = ${chip(m.e2ee.localOnly)},
             syncing = ${chip(m.e2ee.syncing)},
             attention = ${chip(m.e2ee.attention)}
+        ),
+        receipt = ReceiptTokens(
+            local = ${receiptTone(m.receipt.local)},
+            online = ${receiptTone(m.receipt.online)},
+            limit = ${receiptTone(m.receipt.limit)},
+            all = ${receiptTone(m.receipt.all)}
         ),
         code = CodeTokens(
 ${args(12, tone(m.code, ["bg", "fg", "comment", "keyword", "string", "number", "function", "punctuation"]))}
@@ -128,6 +138,7 @@ ${accentEntries}
             transport = m.transport,
             contentType = m.contentType,
             e2ee = m.e2ee,
+            receipt = m.receipt,
             code = m.code,
             accent = accent(accentName, dark),
             brand = brand

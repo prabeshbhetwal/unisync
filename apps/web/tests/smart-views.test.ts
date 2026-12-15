@@ -3,20 +3,26 @@ import { xchacha20poly1305 } from "@noble/ciphers/chacha";
 import { encode } from "cborg";
 import {
   classifySmartLens,
+  cleanUrl,
   clip,
   colorContrast,
+  colorCssVar,
   decodeJwtPreview,
+  deriveReceiptState,
   detectEntities,
   detectLocalOtp,
   formatOtpCode,
   formatOtpCountdown,
   formats,
+  getPrimaryQuickAction,
   isOtpExpired,
   maskOtpCode,
   normalizeOtpCode,
+  prettifyJson,
   rankOtpsForHostname,
   smartLenses,
   srgbToOklch,
+  stripTrackingParams,
 } from "../src/clips";
 import { openClip, sealClip, type Session } from "../src/relay";
 
@@ -362,5 +368,44 @@ describe("Encrypted Circle CBOR relay otp_info & expires_at_ms decoding", () => 
     expect(opened?.otpInfo?.domainHint).toBe("github.com");
     expect(opened?.expiresAtMs).toBe(otpClip.expiresAtMs);
     expect(classifySmartLens(opened!)).toBe("codes");
+  });
+});
+
+describe("v2.0 Clean URL stripping & Translucent Circular Receipt derivation", () => {
+  test("strips ?utm_* and tracking query params while preserving meaningful params & hash", () => {
+    const dirty =
+      "https://unisync.org/releases?utm_source=hn&utm_medium=social&ref=frontpage&v=2.0#changelog";
+    const result = stripTrackingParams(dirty);
+    expect(result.cleaned).toBe(true);
+    expect(result.removedCount).toBe(3);
+    expect(result.removedParams).toEqual(["utm_source", "utm_medium", "ref"]);
+    expect(result.url).toBe("https://unisync.org/releases?v=2.0#changelog");
+    expect(cleanUrl(dirty)).toBe("https://unisync.org/releases?v=2.0#changelog");
+    expect(getPrimaryQuickAction(clip(dirty)).id).toBe("copy-clean-url");
+
+    const clean = "https://unisync.org/releases?v=2.0";
+    expect(stripTrackingParams(clean).cleaned).toBe(false);
+    expect(getPrimaryQuickAction(clip(clean)).id).toBe("copy");
+
+    expect(colorCssVar("#245EE2")).toBe("--color-swatch: #245EE2;");
+    expect(prettifyJson('{"ok":true}')).toBe('{\n  "ok": true\n}');
+  });
+
+  test("derives local, online, limit, and all receipt badge states accurately", () => {
+    const base = clip("Encrypted precision", "text", "Browser", false);
+    expect(deriveReceiptState(base).state).toBe("local");
+    expect(deriveReceiptState(base, { relayConnected: true }).state).toBe("online");
+    expect(
+      deriveReceiptState({ ...base, ackedPeerIds: ["Mac"], circlePeerCount: 3 }).state,
+    ).toBe("online");
+    expect(
+      deriveReceiptState({ ...base, ackedPeerIds: ["Mac", "PC"], circlePeerCount: 2 }).state,
+    ).toBe("all");
+    expect(
+      deriveReceiptState(
+        { ...clip("archive.zip", "file", "Circle · Mac", false), lazy: true, sizeBytes: 15_000_000 },
+        { relayConnected: true },
+      ).state,
+    ).toBe("limit");
   });
 });

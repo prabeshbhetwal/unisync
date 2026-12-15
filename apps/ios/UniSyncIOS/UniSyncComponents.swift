@@ -205,10 +205,14 @@ struct SmartLensBadge: View {
 struct OtpSmartCard: View {
     let item: PasteItem
     let masked: Bool
+    var receiptState: DeliveryReceiptState? = nil
+    var receiptEntries: [PeerReceiptEntry] = []
     let onToggleMask: () -> Void
     let onCopy: () -> Void
     let onBurn: () -> Void
+    var onAutoFillAndBurn: (() -> Void)? = nil
     let onDismissNotOtp: () -> Void
+    var onInspectReceipt: (() -> Void)? = nil
     var onOpenDetails: (() -> Void)? = nil
 
     @EnvironmentObject private var appearance: UniSyncAppearance
@@ -248,17 +252,27 @@ struct OtpSmartCard: View {
                         .foregroundStyle(
                             isExpiringSoon
                                 ? UniSyncTokens.color("status.warning.fg", effectiveScheme)
-                                : UniSyncTokens.color("status.info.fg", effectiveScheme)
+                                : UniSyncTokens.color("status.success.fg", effectiveScheme)
                         )
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(
                             isExpiringSoon
-                                ? UniSyncTokens.color("status.warning.bg", effectiveScheme)
-                                : UniSyncTokens.color("surface.overlay", effectiveScheme),
+                                ? UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)
+                                : UniSyncTokens.color("e2ee.online.bg", effectiveScheme),
                             in: Capsule()
                         )
                         .accessibilityIdentifier("otp.countdown")
+
+                        if let receiptState {
+                            DeliveryReceiptBadge(
+                                state: receiptState,
+                                entries: receiptEntries,
+                                schemeOverride: effectiveScheme,
+                                compactLayout: true,
+                                onOpenPopover: onInspectReceipt
+                            )
+                        }
                     }
 
                     HStack(alignment: .center, spacing: 10) {
@@ -275,6 +289,7 @@ struct OtpSmartCard: View {
                             Image(systemName: masked ? "eye" : "eye.slash")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                                .accessibilityHidden(true)
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
@@ -290,19 +305,42 @@ struct OtpSmartCard: View {
                     )
 
                     HStack(spacing: 8) {
-                        Button(action: onCopy) {
-                            Label("Copy", systemImage: "doc.on.doc.fill")
-                                .font(.footnote.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 38)
+                        Button(action: onAutoFillAndBurn ?? onCopy) {
+                            Label(
+                                onAutoFillAndBurn != nil ? "Auto-Fill & Burn" : "Copy",
+                                systemImage: onAutoFillAndBurn != nil ? "bolt.fill" : "doc.on.doc.fill"
+                            )
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 38)
                         }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
                         .accessibilityIdentifier("otp.copy")
 
+                        if onAutoFillAndBurn != nil {
+                            Button(action: onCopy) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.footnote.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                                    .background(
+                                        UniSyncTokens.color("surface.overlay", effectiveScheme),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Copy only")
+                        }
+
                         Button(action: onBurn) {
                             Label("Burn", systemImage: "flame.fill")
                                 .font(.footnote.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 38)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
                                 .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                                 .background(
                                     UniSyncTokens.color("surface.overlay", effectiveScheme),
@@ -317,10 +355,10 @@ struct OtpSmartCard: View {
                         .accessibilityIdentifier("otp.burn")
 
                         Button(action: onDismissNotOtp) {
-                            Text("Not an OTP")
+                            Image(systemName: "hand.raised.slash")
                                 .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 38)
+                                .accessibilityHidden(true)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                                 .background(
                                     UniSyncTokens.color("surface.overlay", effectiveScheme),
@@ -333,6 +371,7 @@ struct OtpSmartCard: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("otp.notAnOtp")
+                        .accessibilityLabel("Not an OTP")
                     }
 
                     HStack(spacing: 6) {
@@ -363,6 +402,348 @@ struct OtpSmartCard: View {
                         .stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1.5)
                 )
             }
+        }
+    }
+}
+
+// MARK: - 12pt Translucent Whisper-Glass Circular Delivery Receipt (DESIGN.md §3.2b)
+
+/// Pure `12×12pt` vector visual mark for a clipboard item's delivery receipt state:
+/// - `.local`: hollow whisper ring + single checkmark
+/// - `.online`: hairline neutral ring + double checkmark
+/// - `.sizeLimit`: translucent dashed amber ring + downward arrow
+/// - `.allDevices`: translucent tinted Cobalt glass (18% dark / 12% light) + subtle rim + double checkmark
+struct DeliveryReceiptMark: View {
+    let state: DeliveryReceiptState
+    let scheme: ColorScheme
+    var invertedOnVibrantFill: Bool = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var popScale: CGFloat = 1.0
+
+    private var tokenSet: USReceiptTokenSet {
+        USReceiptTokens.tokens(for: state, scheme: scheme)
+    }
+
+    private var fillColor: Color {
+        if invertedOnVibrantFill {
+            return state.kind == .all ? Color.white.opacity(0.24) : Color.white.opacity(0.10)
+        }
+        if reduceTransparency {
+            switch state.kind {
+            case .local, .online:
+                return UniSyncTokens.color("surface.raised", scheme)
+            case .limit:
+                return UniSyncTokens.color("e2ee.attention.bg", scheme)
+            case .all:
+                return AccentPalette.indigo.color("subtle", for: scheme)
+            }
+        }
+        return tokenSet.bg
+    }
+
+    private var ringColor: Color {
+        if invertedOnVibrantFill {
+            return Color.white.opacity(state.kind == .all ? 0.45 : 0.35)
+        }
+        if reduceTransparency {
+            switch state.kind {
+            case .local: return UniSyncTokens.color("border.default", scheme)
+            case .online: return UniSyncTokens.color("border.strong", scheme)
+            case .limit: return UniSyncTokens.color("status.warning.fg", scheme)
+            case .all: return AccentPalette.indigo.color("border", for: scheme)
+            }
+        }
+        return tokenSet.ring
+    }
+
+    private var inkColor: Color {
+        if invertedOnVibrantFill {
+            return Color.white.opacity(0.95)
+        }
+        if reduceTransparency {
+            switch state.kind {
+            case .local: return UniSyncTokens.color("text.tertiary", scheme)
+            case .online: return UniSyncTokens.color("text.secondary", scheme)
+            case .limit: return UniSyncTokens.color("status.warning.fg", scheme)
+            case .all: return AccentPalette.indigo.fg(for: scheme)
+            }
+        }
+        return tokenSet.ink
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(fillColor)
+
+            if state.kind == .limit {
+                Circle()
+                    .strokeBorder(
+                        ringColor,
+                        style: StrokeStyle(lineWidth: 1, dash: [2.2, 1.7])
+                    )
+            } else {
+                Circle()
+                    .strokeBorder(ringColor, lineWidth: 1)
+            }
+
+            receiptGlyph
+                .stroke(
+                    inkColor,
+                    style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
+                )
+                .frame(width: 7.5, height: 7.5)
+        }
+        .frame(width: USReceiptTokens.circleSize, height: USReceiptTokens.circleSize)
+        .scaleEffect(popScale)
+        .onChange(of: state.kind) { oldKind, newKind in
+            guard newKind == .all, oldKind != .all, !reduceMotion else { return }
+            popScale = 0.84
+            withAnimation(USMotion.receiptPop(reduceMotion: false)) {
+                popScale = 1.14
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(160))
+                withAnimation(USMotion.spring(reduceMotion: false)) {
+                    popScale = 1.0
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var receiptGlyph: Path {
+        Path { path in
+            switch state.kind {
+            case .local:
+                // Single crisp checkmark normalized to 7.5×7.5pt box
+                path.move(to: CGPoint(x: 1.3, y: 4.1))
+                path.addLine(to: CGPoint(x: 3.1, y: 5.9))
+                path.addLine(to: CGPoint(x: 6.3, y: 2.1))
+            case .online, .all:
+                // Double crisp checkmark normalized to 7.5×7.5pt box
+                path.move(to: CGPoint(x: 0.7, y: 4.1))
+                path.addLine(to: CGPoint(x: 2.1, y: 5.6))
+                path.addLine(to: CGPoint(x: 4.9, y: 2.0))
+                path.move(to: CGPoint(x: 2.8, y: 4.1))
+                path.addLine(to: CGPoint(x: 4.2, y: 5.6))
+                path.addLine(to: CGPoint(x: 7.0, y: 2.0))
+            case .limit:
+                // Downward arrow normalized to 7.5×7.5pt box
+                path.move(to: CGPoint(x: 3.75, y: 1.4))
+                path.addLine(to: CGPoint(x: 3.75, y: 5.8))
+                path.move(to: CGPoint(x: 2.0, y: 4.1))
+                path.addLine(to: CGPoint(x: 3.75, y: 5.9))
+                path.addLine(to: CGPoint(x: 5.5, y: 4.1))
+            }
+        }
+    }
+}
+
+/// Interactive `12×12pt` translucent circular delivery receipt badge with a guaranteed `44×44pt`
+/// Apple HIG accessible tap target that opens a crisp per-device receipt breakdown popover.
+struct DeliveryReceiptBadge: View {
+    let state: DeliveryReceiptState
+    var entries: [PeerReceiptEntry] = []
+    var schemeOverride: ColorScheme? = nil
+    var invertedOnVibrantFill: Bool = false
+    var interactive: Bool = true
+    /// Trims extra visual padding around the 44pt target when nested inside dense meta rows,
+    /// while preserving the full `44×44pt` tap target via `.contentShape(Rectangle())`.
+    var compactLayout: Bool = false
+    var onOpenPopover: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var systemScheme
+    @State private var showingPopover = false
+
+    private var effectiveScheme: ColorScheme { schemeOverride ?? systemScheme }
+
+    var body: some View {
+        if interactive {
+            Button {
+                onOpenPopover?()
+                showingPopover = true
+            } label: {
+                DeliveryReceiptMark(
+                    state: state,
+                    scheme: effectiveScheme,
+                    invertedOnVibrantFill: invertedOnVibrantFill
+                )
+                .frame(minWidth: USReceiptTokens.hitTargetSize, minHeight: USReceiptTokens.hitTargetSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(compactLayout ? -10 : 0)
+            .accessibilityIdentifier("receipt.badge.\(state.kind.rawValue)")
+            .accessibilityLabel(state.accessibilitySummary)
+            .accessibilityHint("Double-tap to view per-device delivery status.")
+            .popover(isPresented: $showingPopover) {
+                DeliveryReceiptPopoverView(
+                    state: state,
+                    entries: entries,
+                    schemeOverride: effectiveScheme,
+                    onDone: { showingPopover = false }
+                )
+                .presentationCompactAdaptation(.popover)
+            }
+        } else {
+            DeliveryReceiptMark(
+                state: state,
+                scheme: effectiveScheme,
+                invertedOnVibrantFill: invertedOnVibrantFill
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("receipt.badge.\(state.kind.rawValue)")
+            .accessibilityLabel(state.accessibilitySummary)
+        }
+    }
+}
+
+/// Crisp per-device delivery receipt breakdown popover listing every paired Circle peer
+/// (`Origin`, `Cached`, `Sleeping · Queued`, `On demand`).
+struct DeliveryReceiptPopoverView: View {
+    let state: DeliveryReceiptState
+    let entries: [PeerReceiptEntry]
+    var schemeOverride: ColorScheme? = nil
+    var onDone: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var effectiveScheme: ColorScheme { schemeOverride ?? systemScheme }
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }
+        }
+        .background(
+            reduceTransparency
+                ? AnyShapeStyle(UniSyncTokens.color("surface.floating", effectiveScheme))
+                : AnyShapeStyle(.regularMaterial)
+        )
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                DeliveryReceiptMark(state: state, scheme: effectiveScheme)
+                Text("Delivery Receipts")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                Spacer(minLength: 8)
+                Text(state.shortCountLabel)
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: Capsule())
+            }
+
+            Divider()
+                .overlay(UniSyncTokens.color("border.subtle", effectiveScheme))
+
+            if entries.isEmpty {
+                Text(state.accessibilitySummary)
+                    .font(.footnote)
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(entries) { entry in
+                        HStack(spacing: 8) {
+                            ZStack(alignment: .bottomTrailing) {
+                                Image(systemName: entry.platformSymbol)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                                    .frame(width: 24, height: 24)
+                                    .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: Circle())
+                                Circle()
+                                    .fill(
+                                        entry.online
+                                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                                            : UniSyncTokens.color("text.disabled", effectiveScheme)
+                                    )
+                                    .frame(width: 6, height: 6)
+                                    .overlay(
+                                        Circle().stroke(UniSyncTokens.color("surface.floating", effectiveScheme), lineWidth: 1)
+                                    )
+                            }
+                            .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(entry.name)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                                    .lineLimit(1)
+                                Text(entry.isSelf ? "This device" : "\(entry.platform) · \(entry.transportTitle)")
+                                    .font(.caption2)
+                                    .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            HStack(spacing: 4) {
+                                Image(systemName: entry.status.symbol)
+                                    .font(.caption2)
+                                    .accessibilityHidden(true)
+                                Text(entry.status.label)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(statusColor(for: entry.status))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(statusBackground(for: entry.status), in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            Divider()
+                .overlay(UniSyncTokens.color("border.subtle", effectiveScheme))
+
+            HStack {
+                Text(footerSummary)
+                    .font(.caption2)
+                    .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                Spacer(minLength: 6)
+                Text("E2EE")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+            }
+        }
+        .padding(14)
+        .frame(minWidth: 268, idealWidth: 296, maxWidth: 340, alignment: .leading)
+    }
+
+    private var footerSummary: String {
+        switch state.kind {
+        case .all: "Tinted circle = 100% Circle acked"
+        case .limit: "Tap Download or Keep Offline to pull"
+        case .online: "Sleeping devices sync automatically on wake"
+        case .local: "Saved locally · pair devices to sync"
+        }
+    }
+
+    private func statusColor(for status: PeerReceiptStatus) -> Color {
+        switch status {
+        case .origin: AccentPalette.indigo.fg(for: effectiveScheme)
+        case .cached: UniSyncTokens.color("status.success.fg", effectiveScheme)
+        case .sleepingQueued: UniSyncTokens.color("text.secondary", effectiveScheme)
+        case .onDemand: UniSyncTokens.color("status.warning.fg", effectiveScheme)
+        }
+    }
+
+    private func statusBackground(for status: PeerReceiptStatus) -> Color {
+        switch status {
+        case .origin: AccentPalette.indigo.color("subtle", for: effectiveScheme)
+        case .cached: UniSyncTokens.color("e2ee.online.bg", effectiveScheme)
+        case .sleepingQueued: UniSyncTokens.color("surface.overlay", effectiveScheme)
+        case .onDemand: UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)
         }
     }
 }
@@ -678,7 +1059,7 @@ struct AccentPicker: View {
                                         .padding(-3)
                                 }
                             }
-                        Text(accent.rawValue.capitalized)
+                        Text(accent.displayName)
                             .font(.caption2)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             .lineLimit(1)
@@ -687,7 +1068,7 @@ struct AccentPicker: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(accent.rawValue.capitalized)
+                .accessibilityLabel(accent.displayName)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }

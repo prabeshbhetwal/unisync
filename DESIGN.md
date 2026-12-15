@@ -1,7 +1,8 @@
-# UniSync Design System — "Encrypted Precision"
+# UniSync Design System — "Encrypted Precision" v2.0
 
-> **Status:** v1.0 · source of truth for every UniSync surface
-> **Machine-readable tokens:** [`design/tokens.json`](design/tokens.json) (every color, size, radius, type style and duration below is defined there; **never hard-code a value that has a token**)
+> **Status:** v2.0 · unified source of truth for every UniSync surface (Desktop · Android · iOS · Extension · Web)
+> **Interactive reference prototype:** [`design/concepts/fusion-1-2-5-7/visual-directions/07-unisync-inline-stream.html`](design/concepts/fusion-1-2-5-7/visual-directions/07-unisync-inline-stream.html)
+> **Machine-readable tokens:** [`design/tokens.json`](design/tokens.json) (every color, translucent receipt token, size, radius, type style and duration below is defined there; **never hard-code a value that has a token**)
 > **Brand mark:** [`assets/icon.svg`](assets/icon.svg) (full color) · [`assets/icon-tray.svg`](assets/icon-tray.svg) (monochrome tray / menu-bar template)
 > **License:** GPL-3.0-or-later. All visuals, layouts, interactions, and tokens are 100 % original to UniSync.
 
@@ -33,6 +34,10 @@ UniSync should feel like a precision instrument that happens to be invisible mos
 
 | Pillar | UniSync design & treatment |
 |---|---|
+| **Zero-Eye-Travel Inline Stream** | Default desktop & web workspace uses ONE serene focal column (plus optional collapsible Fleet Rail): hovering or focusing a row reveals its primary smart verb right at the cursor; clicking or pressing `Space` smoothly expands a recessed inline accordion dropdown (`grid-template-rows: 0fr → 1fr`, 220 ms `ease-out`) directly underneath that item — eliminating horizontal right-pane gaze fatigue. |
+| **3 Seamless Desktop Surfaces** | Single unified chrome switches smoothly across **Workspace** (Zero-Eye-Travel Inline Stream), **Shelf** (Paste-style translucent bottom Edge Shelf with tactile cards & pinboards), and **Beam** (Blip-style circular peer avatars + Dropover fanned file stack + automatic Offline Wake Queue). |
+| **12 px Translucent Circular Delivery Receipts** | Backed by real QUIC `replica_ack` (`acked_peer_ids`) and `clipboard_download_policy`: every item displays one quiet `12 × 12 px` circular badge (`24 px` invisible hit target) — hollow ring + `✓` (local only), hairline ring + `✓✓` (online peers acked, sleeping queued), dashed muted amber ring + `↓` (metadata synced, held above size limit), and **translucent tinted Cobalt glass (`18 %` dark / `12 %` light) + soft cobalt `✓✓`** (100 % of Circle acked). Clicking opens the per-device breakdown popover. |
+| **Dynamic Content-Aware Actions** | Primary verbs and inline action chips morph dynamically per detected type (never just generic Copy/Download): Files > limit (`Download 14.2 MB`, `Keep Offline`, `All Online`, `Raise Limit`), OTP (`Auto-Fill & Burn`, `Copy Only`, `Dismiss`), Color (`HEX`, `OKLCH`, `RGB`, `CSS Var` + WCAG contrast), Image (`Extract Text (OCR)`, `Paste PNG`, `Copy WebP`, `Beam`), Code (`Paste`, `Plain Text`, `Markdown Fence`, `Plugin`), URL (`Copy Clean URL (strip ?utm=)`, `Open`, `Handoff`), JWT/JSON/Email (`Decode Locally`, `Prettify`, `mailto:`). |
 | **Intent-Driven Smart Views (Smart Lenses)** | Organize history by user intent — `Live Stream`, `Codes (OTP)`, `Notes & Docs`, `Web & Contacts`, `Dev & Design`, `Media`, and `Files` — while keeping 100 % lossless multi-representation clipboard fidelity (`Text`, `Url`, `Html`, `Rtf`, `Image`, `File`, `Color`) intact under the hood. |
 | **Actionable Smart Cards (Data Detectors)** | Local, zero-network detectors surface immediate actions on cards: one-tap OTP copy/consume, `mailto:` emails, `tel:` phones, parcel tracking links, local JWT payload/expiry inspection, UUID & JSON summaries, and HEX/OKLCH/WCAG color swatches (§7). |
 | **Ephemeral Cross-Device OTP Sync** | Dedicated countdown-ring OTP cards for verification codes from SMS, notifications, shortcuts, clipboard, or opt-in local IMAP (`BODY.PEEK`). Never stores or transmits message bodies; deduplicates across sources, auto-expires on TTL, and supports optional burn-after-paste & cross-device consume/dismiss. |
@@ -76,31 +81,45 @@ All values: [`design/tokens.json`](design/tokens.json) → `color.dark`, `color.
 - Persisted per device (and synced as a preference later). Switching is instant and animated with a 180 ms cross-fade (respect reduced motion).
 - Android: **dynamic color (Material You) is off** — parity of accents across devices matters more. iOS: honor `colorScheme`; the accent drives `.tint`.
 
-### 3.2 Surfaces — layered, never muddy
+### 3.2 Surfaces — obsidian monochrome & alabaster paper
 
-| Token (`color.<mode>.surface.*`) | Dark — obsidian-slate | Light — warm porcelain | Used for |
+| Token (`color.<mode>.surface.*`) | Dark — obsidian monochrome | Light — alabaster paper | Used for |
 |---|---|---|---|
-| `sunken` | `#08090D` | `#EEEBE4` | Inset wells: search field, code blocks bg (dark uses `code.bg`), PIN boxes |
-| `canvas` | `#0B0D12` | `#F6F4EF` | Window / screen background, center feed background |
-| `base` | `#10131A` | `#FAF9F6` | Nav rail, inspector pane, top/bottom bars, sheets |
-| `raised` | `#161A23` | `#FFFFFF` | Cards, list rows, settings groups (**e1**) |
-| `overlay` | `#1D222D` | `#F2F0EA` | Hovered cards, segmented-control track, chips (**e2**) |
-| `floating` | `#252B38` | `#FFFFFF` | Popovers, menus, toasts, dialogs, quick strip (**e3/e4**) |
+| `sunken` | `#090B0E` | `#ECEFF4` | Inset wells: search field, code blocks bg, PIN boxes |
+| `canvas` | `#0B0D12` | `#F5F7FA` | Window / screen background, center stream background |
+| `base` | `#0F1115` | `#FAFBFD` | Fleet/nav rail, chrome bars, sheets |
+| `recess` | `#13161D` | `#F3F5F9` | Expanded inline accordion dropdown drawer inside focused row |
+| `raised` | `#151820` | `#FFFFFF` | Cards, shelf tiles, settings groups (**e1**) |
+| `overlay` | `#1C2029` | `#EEF1F6` | Hovered rows, segmented-control track, hairline glass buttons (**e2**) |
+| `floating` | `#222733` | `#FFFFFF` | Popovers, receipt breakdown, menus, toasts, dialogs, Edge Shelf (**e3/e4**) |
 
-Dark surfaces carry a faint cool-blue undertone (never neutral gray); light surfaces carry a warm paper undertone (never stark blue-white). `scrim`: dark `#030508B8`, light `#1A1C2166`. `highlight` (1 px inset top edge on elevated dark surfaces): `#FFFFFF0A`.
+Native OS material overlays adapt automatically: **Windows 11** uses translucent Mica Alt + `3 px` vertical Fluent selection indicator; **Linux** uses crisp flat Libadwaita matte with zero blur; **macOS 26 / iOS** uses translucent Liquid Glass materials (`blur(42px) saturate(185%)` / `.regularMaterial`) with `.continuous` radii.
+
+### 3.2b Translucent Circular Delivery Receipts (`color.<mode>.receipt.*`)
+
+Never use loud opaque neon dots or heavy drop shadows on list rows. Every clip row displays a single whisper-subtle **`12 × 12 px` circular receipt mark** (`24 × 24 px` invisible hit area) right beside its tabular timestamp:
+
+| State | Visual geometry | Dark (`bg` / `ring` / `ink`) | Light (`bg` / `ring` / `ink`) | Meaning (`replica_ack` + download policy) |
+|---|---|---|---|---|
+| `local` | Hollow circle + single `✓` | transparent / `#9EA7B733` / `#9EA7B78F` | transparent / `#0F172A26` / `#47556994` | Saved locally on this device only |
+| `online` | Hairline ring + double `✓✓` | transparent / `#9EA7B75C` / `#C4CCDAC7` | transparent / `#0F172A47` / `#334155C7` | Delivered to all online peers; sleeping devices queued |
+| `limit` | Dashed muted amber ring + `↓` | `#E59A2414` / `#E59A2466` / `#F0B34CD6` | `#B453090F` / `#B4530957` / `#B45309CC` | Metadata synced; payload exceeds auto-sync limit (inline Download / Keep Offline / Raise Limit) |
+| `all` | **Translucent tinted Cobalt glass + `✓✓`** | `#3B82F62E` / `#60A5FA5C` / `#93C5FDF0` | `#2563EB1F` / `#2563EB4D` / `#1D4ED8E0` | **100 % of Circle devices confirmed receipt** (`replica_ack` count = Circle size) |
+
+Clicking any circular receipt badge opens the progressive-disclosure per-device receipt popover listing every Circle peer's status (`Cached · 1.1 ms`, `Sleeping · Queued`, `Lazy (> limit)`, or `Origin`).
 
 ### 3.3 Text & borders
 
 | Token | Dark | Light | Rule |
 |---|---|---|---|
-| `text.primary` | `#ECEFF5` | `#17191E` | Content, titles |
-| `text.secondary` | `#A8B0BF` | `#4B505B` | Meta, descriptions, inactive nav |
-| `text.tertiary` | `#9099AA` | `#5D626E` | Timestamps, placeholders, captions (still ≥ 4.5 : 1) |
-| `text.disabled` | `#4E5666` | `#A9ACB3` | Disabled only (exempt from contrast) |
-| `text.inverse` | `#0B0D12` | `#FFFFFF` | Text on inverted chips (e.g. kbd on solid) |
-| `border.subtle` | `#1E232D` | `#ECE8E0` | Card hairlines, dividers |
-| `border.default` | `#2A303D` | `#DEDAD0` | Inputs, popovers, toggles off-track outline |
-| `border.strong` | `#3A4252` | `#C8C2B6` | Hover on inputs, dialogs, drag targets |
+| `text.primary` | `#F4F6FA` | `#11141A` | Content, titles |
+| `text.secondary` | `#A4ADBD` | `#525B6A` | Meta, descriptions, inactive nav |
+| `text.tertiary` | `#959FB2` | `#576170` | Timestamps, placeholders, captions (verified ≥ 4.96 : 1 AA) |
+| `text.disabled` | `#4E5666` | `#A5ADB9` | Disabled only (exempt from contrast) |
+| `text.inverse` | `#0B0D12` | `#FFFFFF` | Text on inverted chips |
+| `border.subtle` | `#1E222B` | `#E6E9F0` | Row/card hairlines, dividers |
+| `border.default` | `#2A303C` | `#D6DCE6` | Inputs, hairline glass controls, popovers |
+| `border.strong` | `#3A4252` | `#BCC5D3` | Hover on inputs, dialogs, drag targets |
 
 **Hairline rule:** borders are exactly 1 px (desktop/web: `1px`, Android: `1.dp`, iOS: `1 / displayScale` = 0.5 pt on Retina for separators, 1 pt for card strokes).
 
@@ -150,7 +169,7 @@ Each palette (`accent.palettes.<name>.<mode>`) provides: `solid`, `solidHover`, 
 
 | Accent | Dark `solid` · `onSolid` · `fg` · `subtle` · `border` | Light `solid` · `onSolid` · `fg` · `subtle` · `border` |
 |---|---|---|
-| **indigo** (default) | `#5F63F2` · `#FFFFFF` · `#A3A6FF` · `#202440` · `#35397A` | `#4B48E0` · `#FFFFFF` · `#4340D2` · `#EFEFFC` · `#BBB9F3` |
+| **Cobalt** (`indigo` key, default) | `#245EE2` · `#FFFFFF` · `#8BB8FF` · `#172238` · `#26467F` | `#1B56D6` · `#FFFFFF` · `#1B56D6` · `#EBF2FF` · `#A8C5F8` |
 | **teal** | `#2CC5B4` · `#04211D` · `#5EE3D2` · `#193237` · `#1F6260` | `#0E7C72` · `#FFFFFF` · `#0C7067` · `#E9F3F2` · `#A3CDC9` |
 | **sky** | `#3BB4F5` · `#03192A` · `#82D2FC` · `#1B3040` · `#265B7B` | `#0A6DAA` · `#FFFFFF` · `#0863A0` · `#E9F2F7` · `#A2C8DF` |
 | **violet** | `#7F55EE` · `#FFFFFF` · `#C2A8FF` · `#25223F` · `#423378` | `#7438E6` · `#FFFFFF` · `#6A2FD8` · `#F2EDFD` · `#CAB3F6` |
@@ -211,7 +230,7 @@ Rules: desktop base size is 13 px (native density), mobile base is the platform'
 
 Exact CSS shadow strings are in tokens. Compose: tonal elevation 0/1/3/6/8 dp. iOS: e3/e4 use `.regularMaterial` + 0.5 pt separator stroke; e1/e2 solid.
 
-**Motion** (`motion`): `fast 120 ms` (hover, press), `normal 180 ms` (selection, theme fade), `slow 240 ms` (panel/sheet), `deliberate 320 ms` (onboarding). Easing `standard cubic-bezier(0.2,0,0,1)`, enter `decelerate`, exit `accelerate`; iOS spring (0.32, 0.86), Android spring (0.85, 500). Toast lifetime 3.2 s; undo window 60 s; sequential paste interval 1 s. **Reduced motion:** opacity-only 120 ms fades; no rotating sync glyph.
+**Motion** (`motion` — 120 fps compositor-only: animate ONLY `transform`, `opacity`, `stroke-dashoffset`, and CSS Grid `grid-template-rows` for inline accordion): `fast 120 ms` (hover, press), `normal 180 ms` (selection glide, theme fade), `accordion 220 ms` (inline dropdown expand/collapse), `slow 240 ms` (drawer/shelf), `receiptPop 280 ms` (circular receipt promotion to 100 % Circle), `deliberate 320 ms` (onboarding). Easing: `out cubic-bezier(0.22, 1, 0.36, 1)`, `spring cubic-bezier(0.2, 0.9, 0.25, 1)`, `drawer cubic-bezier(0.32, 0.72, 0, 1)`, `standard cubic-bezier(0.2,0,0,1)`; iOS spring (0.32, 0.86), Android spring (0.85, 500). Zero `transition: all`; theme swaps wrap in a 2-RAF `.theme-switching` guard. Toast lifetime 3.2 s; undo window 60 s; sequential paste interval 1 s. **Reduced motion:** opacity-only 120 ms fades; no rotating sync glyph or spring bounce.
 
 **Icons:** Desktop/Extension/Web → `lucide-react` (1.75 px stroke at 16 px); Android → Material Symbols *Rounded* (weight 400, grade 0, optical size 24); iOS → SF Symbols (`.regular`, hierarchical rendering only for status). Canonical mapping:
 
@@ -385,40 +404,56 @@ One action that reads the current OS clipboard into history immediately (useful 
 
 ## 9. Desktop — macOS · Windows · Linux (`apps/desktop`)
 
-### 9.1 App window — 3 panes
+### 9.1 App window — Zero-Eye-Travel 2-Column Inline Stream + 3 Seamless Surfaces
+
+The v2.0 desktop window eliminates permanent right-sidebar gaze ping-pong by using **ONE calm focal stream** (plus a collapsible left Fleet/Navigation Rail) with three seamless top-chrome surfaces (`Workspace` · `Shelf` · `Beam`):
 
 ```
-┌──────┬──────────────────────────────────────┬───────────────────────────────┐
-│ ◆    │  🔍 Search clipboard…      ⌘F   ⚡   │  Image · PNG          ⤢   ✕   │
-│      │  All Text Code Links Images Files …  │ ┌───────────────────────────┐ │
-│ 📋   │ ─────────────────────────────────────│ │                           │ │
-│ ◎    │  ┌ Pinned ───────────────────────┐   │ │      (sharp preview)      │ │
-│      │  │ card                          │   │ │                           │ │
-│      │  └───────────────────────────────┘   │ └───────────────────────────┘ │
-│      │  ┌ Today ────────────────────────┐   │  2880 × 1800 · 1.2 MB         │
-│      │  │ card (selected ▌)             │   │  Safari · PraBookPro · LAN    │
-│      │  │ card                          │   │  [Extract text]               │
-│      │  │ card                          │   │                               │
-│ ⚙    │  └───────────────────────────────┘   │  [ Paste ↵ ] [Copy] [⋯]       │
-│ ▣E2EE│                                      │                               │
-└──────┴──────────────────────────────────────┴───────────────────────────────┘
- rail 64        feed (min 340, flex)                inspector 380 (min 300)
+┌──────────────┬───────────────────────────────────────────────────────────────┐
+│ ◫ ◎ UniSync  │           [ Workspace | Shelf | Beam ]               —  □  × │
+├──────────────┴───────────────────────────────────────────────────────────────┤
+│ 🔍 Filter clipboard, code, files…          ⚡ Capture  (◎)(💻)(🖥)(💻)(📱)   │
+├──────────────┬───────────────────────────────────────────────────────────────┤
+│ FLEET   4/5  │ [ Surface 7 · SAS 719-404 · Verify ]                          │
+│ ▌● All     5 │ All · ●Pinned · ●Code · ●Design · Smart Views                 │
+│  ● Mac 1.1ms │ ───────────────────────────────────────────────────────────── │
+│  ● PC  1.4ms │ Pinned                                                        │
+│  ● Lin 1.8ms │  ● #0F62FE · Primary Cobalt  Mac · Figma          now (✓✓) ⌄  │
+│  ● iOS 3.4ms │  ⚷ 842 910 · GitHub 2FA     iPhone · SMS          24s (✓✓) ⌄  │
+│  ○ S7  sleep │ Today                                                         │
+│              │  🖼 hero-dusk-grid.png       Mac · Preview         3m (✓✓) ⌄  │
+│              │  <> transport.rs             Linux · Zed           8m (✓✓) ⌄  │
+│              │ ▌📄 release-notes-v2.4.pdf   PC · Explorer        19m (↓)  ⌃  │
+│              │ │  Metadata synced · Held above 10 MB auto-sync limit         │
+│              │ │  [ Download 14.2 MB ] [ Keep Offline ] [ All Online ] [+25] │
+│ ┌──────────┐ │ │  4/5 meta · >10 MB                 Direct LAN · 2d94...b71a │
+│ │[3] Drop  │ │  🔗 linear.app/changelog    iPhone · Safari       42m (✓)  ⌄  │
+│ └──────────┘ │                                                               │
+├──────────────┴───────────────────────────────────────────────────────────────┤
+│ ● Direct LAN · Limit 10 MB · Click row to expand    Download 14.2 MB ↵  ⌘K   │
+└──────────────────────────────────────────────────────────────────────────────┘
+  rail 180 (collapsible)          single focal inline stream (full width)
 ```
 
-- **Title bar:** 40 px, unified with content (macOS: transparent titlebar + traffic lights inset; Windows: custom caption buttons aligned right, Mica/Acrylic backdrop on Win 11 when available with `canvas` fallback; Linux: client-side decorations matching `base`).
-- **Nav rail** (`base`, 64 px, right hairline): brand mark 24 px top; items `Clipboard`, `Circle`; spacer; `Settings`; footer: capture pause/resume toggle + E2EE chip (icon-only `shield-check` with count badge at rail width, full chip in tooltip). Active item: 3 px accent indicator bar left + `accent.fg` icon + `overlay` bg; labels appear in tooltips (or rail expands to 216 px with labels via `⌘\`).
-- **Center feed** (`canvas`): sticky header (search, ⚡ capture, filter chips, "Recently removed" chip, selection bar when multi-selecting), sectioned list (`Pinned`, `Today`, `Yesterday`, `Earlier` — `micro` section headers in `text.tertiary`), virtualized.
-- **Right inspector** (`base`, left hairline): type-specific detail (§7), metadata block (source app, origin device + transport badge, created time absolute, size, tags editor), action bar pinned to bottom (primary **Paste**).
+- **Zero-Eye-Travel Row Behavior:**
+  1. **Collapsed at rest:** Full unobstructed title + muted source (`Device · App`) + right-aligned tabular timestamp + **`12 px` translucent circular receipt mark** + quiet disclosure chevron (`⌄`).
+  2. **Hover or keyboard focus (`↑`/`↓`):** Surfaces a single hairline-glass quick-action pill right at the cursor (`Copy HEX`, `Fill & Burn`, `Extract OCR`, `Paste Rust`, `Download`, `Clean URL`) — completing 90 % of daily clipboard actions in 1 click or `Enter` with zero eye shift.
+  3. **Inline Accordion Dropdown (Click row or `Space`):** Smoothly expands (`grid-template-rows: 0fr → 1fr`, 220 ms) directly underneath that exact item (hiding the duplicate row quick-action pill while open) to show rich type-specific preview, contextual action chips, and single-line clickable `Metadata & Receipts`.
+- **Scalable Fleet Rail (4 → 32+ devices):** Shows live peers (`5 px` status dot + latency) + Drop Stage quick-launch card + `Device Circle` / `Settings` footer (`RailFooter`); auto-surfaces inline fleet search input and `+N` slide-over drawer when peer count > 5.
+- **3 Integrated Surfaces in Unified Chrome:**
+  - **`Workspace` (default):** Zero-Eye-Travel Inline Stream + Smart Views + inline `SAS` verification banners + multi-select sequential paste + 60 s undo.
+  - **`Shelf` (Edge Shelf / Bottom Strip):** Translucent bottom dock with horizontal visual artifact cards, pinboard tabs (`All · Pinned · Code · Design`), `12 px` circular receipt badges, and per-card dynamic split action pills.
+  - **`Beam` (Ambient Drop & File Transfers):** 5 tactile circular peer avatars with sweep transfer arcs, Dropover fanned multi-file drop stack, plain-English action sheet (`Send Clipboard`, `Send Files`, `Capture & Beam`, `Handoff Tab`), and automatic Offline Wake Queue for sleeping devices.
+- **Optional Deep Inspector / Quick Look:** Heavy workflows (full-screen image zoom, multi-file manifest tree, long-document text editing) still open cleanly in a modal or slide-over sheet (`Esc` to close) without burdening the default stream with a permanent right column.
 
 **Responsive behavior** (`layout.desktop.breakpoints`):
 
 | Width | Layout |
 |---|---|
-| ≥ 1040 (expanded) | Rail + feed + inspector side by side |
-| 720 – 1039 (medium) | Rail + feed; inspector opens as a right overlay panel (e3, 380 px, slide 240 ms) on `Space`/click, dismiss `Esc` |
-| < 720 (compact) | Rail collapses into a 40 px top segmented bar (`Clipboard · Circle · Settings` icons + E2EE chip); feed full-width; inspector pushes as full pane with back button |
+| ≥ 720 (standard/expanded) | Collapsible Fleet/Nav Rail (`180 px` or collapsed `56 px` via `⌘\`) + full-width Single-Stream Inline Accordion |
+| < 720 (compact) | Rail collapses into a compact top segmented switcher + full-width Inline Stream with single-column touch-friendly accordions |
 
-Window min 380 × 480, default 1120 × 720, centered on first launch; close → hide to tray (first time shows a one-time toast "UniSync keeps syncing from the menu bar/tray").
+Window min 380 × 480, default 1040 × 720, centered on first launch; close → hide to tray (first time shows a one-time toast "UniSync keeps syncing from the menu bar/tray").
 
 ### 9.2 Quick picker — compact popover (default)
 Non-activating panel (NSPanel `.nonactivatingPanel` / `WS_EX_NOACTIVATE`) 400 × ≤ 560, e4, radius lg (macOS: `.popover` material behind `floating` at 92 % opacity), anchored near the cursor (or tray). Contents: search (auto-focused), filter chips (scrollable), list of compact cards (single-line previews, 48–64 px tall, slot hints `⌘1…9`), footer hint bar `↵ Paste · ⇧↵ Plain · Space Preview · Esc Close` in `micro`. Inspector appears as a flyout to the side on `Space`.

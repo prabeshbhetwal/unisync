@@ -9,6 +9,14 @@ const themes: { value: Theme; name: string; Icon: typeof Sun }[] = [
   { value: "dark", name: "Dark", Icon: Moon },
 ];
 const accents: Accent[] = ["indigo", "teal", "sky", "violet", "emerald", "amber"];
+export const accentLabels: Record<Accent, string> = {
+  indigo: "Cobalt",
+  teal: "Teal",
+  sky: "Sky",
+  violet: "Violet",
+  emerald: "Emerald",
+  amber: "Amber",
+};
 export const capitalize = (value: string) => value[0]?.toUpperCase() + value.slice(1);
 
 export function useAppearance({ theme, accent, density }: Appearance) {
@@ -57,7 +65,7 @@ export function AppearanceControls({ value, change, compact }: {
         {accents.map(accent => <button key={accent} type="button" className="swatch-choice" aria-pressed={value.accent === accent}
           onClick={() => change({ ...value, accent })} data-swatch={accent}>
           <span className="accent-dot">{value.accent === accent && <Check size={14} aria-hidden="true" />}</span>
-          <span>{capitalize(accent)}</span>
+          <span>{accentLabels[accent]}</span>
         </button>)}
       </div>
     </div>

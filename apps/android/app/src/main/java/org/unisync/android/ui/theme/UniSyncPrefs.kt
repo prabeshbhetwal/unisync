@@ -27,7 +27,7 @@ enum class ThemeMode(val label: String) {
 
 /** `accent ∈ { indigo (default), teal, sky, violet, emerald, amber }` — DESIGN.md §3.6. */
 enum class AccentName(val label: String) {
-    INDIGO("Indigo"),
+    INDIGO("Cobalt"),
     TEAL("Teal"),
     SKY("Sky"),
     VIOLET("Violet"),

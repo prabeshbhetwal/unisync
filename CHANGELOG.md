@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Added
+- **Zero-Eye-Travel Inline Stream (Desktop, Web, Extension, Mobile)**: Replaced the always-open right inspector default with a single focal clipboard stream where hovering or arrow-selecting reveals an instant 1-click primary action right at the cursor, and clicking or pressing `Space` smoothly expands a recessed inline preview and action drawer directly beneath that item.
+- **12px Translucent Circular Delivery Receipts (All Platforms)**: Exposed live QUIC `replica_ack` delivery receipts (`acked_peer_ids`) across Tauri and mobile FFI, rendering whisper-subtle circular badges for local-only, online peers acked, attachments held above the auto-sync size limit, and 100% Circle delivery (translucent Cobalt glass fill) with a clickable per-device breakdown popover.
+- **Three Seamless Desktop Surfaces (`Workspace | Shelf | Beam`)**: Added a unified top switcher bridging the Inline Stream Workspace, a translucent Paste-style horizontal Edge Shelf with pinboard tabs and visual cards, and an Ambient Beam transfer experience with circular peer target avatars and a hover-fanned Dropover file stack.
+- **Dynamic Content-Aware Actions**: Tailored per-type inline controls across every platform — over-limit file decisions (`Download`, `Keep Offline`, `Raise Limit`), OTP `Auto-Fill & Burn`, Color `HEX / OKLCH / RGB / CSS Var` with WCAG contrast, local Image OCR extraction, URL tracking parameter stripping (`?utm_*`), syntax-colored Code formatting, and local JWT/JSON inspection.
+- **iOS & Android v2.0 Craft Upgrades**: Added an iOS `Stream | Masonry` floating Liquid Glass capsule, peer avatar filter strip, and upgraded 2-column Keyboard Extension; added Android inline expandable M3 cards, circular peer filter strip, and a 44dp UniSync IME clip bar with circular receipt dots and quick smart chips.
+
+### Improved
+- Updated the unified design system (`DESIGN.md` v2.0 and `design/tokens.json` v2.0) to Obsidian Monochrome (Dark) and Alabaster Paper (Light) with surgical Cobalt as the default accent, verified WCAG 2.2 AA contrast across all surface pairings, and 120fps compositor-only motion with full Reduced Motion support.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added

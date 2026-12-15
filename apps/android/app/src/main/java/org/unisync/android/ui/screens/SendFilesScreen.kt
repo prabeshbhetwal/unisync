@@ -2,6 +2,8 @@ package org.unisync.android.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -15,16 +17,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,7 +44,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -51,16 +61,22 @@ import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.PeerAvatarCircle
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
+import org.unisync.android.ui.components.TransportBadge
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
+import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.FileAction
 import org.unisync.android.ui.state.formatBytes
+import org.unisync.android.ui.state.platformLabel
+import org.unisync.android.ui.state.tier
+import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -194,34 +210,94 @@ fun SendFilesScreen(
                             color = c.text.tertiary
                         )
                     } else {
+                        val selectedPeer = recipients.firstOrNull { it.deviceId == selectedPeerId }
                         Text("Recipient", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
-                        recipients.forEach { peer ->
-                            val selected = peer.deviceId == selectedPeerId
-                            val state = when {
-                                peer.connected -> "Online"
-                                peer.seenOnLan -> "Nearby"
-                                else -> "Offline"
-                            }
-                            OutlinedButton(
-                                onClick = { chosenPeerId = peer.deviceId },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(recipients, key = { it.deviceId }) { peer ->
+                                val selected = peer.deviceId == selectedPeerId
+                                val state = when {
+                                    peer.connected -> "Online"
+                                    peer.seenOnLan -> "Nearby"
+                                    else -> "Offline"
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .widthIn(min = 68.dp, max = 88.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (selected) c.surface.recess else c.surface.raised)
+                                        .border(
+                                            1.dp,
+                                            if (selected) c.accent.border else c.border.subtle,
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .selectable(selected = selected, role = Role.RadioButton) {
+                                            chosenPeerId = peer.deviceId
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 10.dp)
+                                        .semantics {
+                                            contentDescription = "${peer.deviceName}, $state" + if (selected) ", selected" else ""
+                                        },
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    PeerAvatarCircle(
+                                        icon = peerPlatformIcon(peer.platform),
+                                        selected = selected,
+                                        online = peer.connected,
+                                        nearby = peer.seenOnLan,
+                                        showDot = true,
+                                        avatarSize = 48.dp,
+                                        dotSize = 7.dp,
+                                        cutoutColor = if (selected) c.surface.recess else c.surface.raised
+                                    )
                                     Text(
                                         text = peer.deviceName,
-                                        color = if (selected) c.accent.fg else c.text.primary
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) c.accent.fg else c.text.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
                                     )
-                                    UniSyncPill(
-                                        text = if (selected) "Selected · $state" else state,
-                                        uppercase = false
+                                    Text(
+                                        text = state,
+                                        style = UniSyncCaption,
+                                        color = if (peer.connected) c.status.success.fg else c.text.tertiary,
+                                        maxLines = 1
                                     )
                                 }
+                            }
+                        }
+                        selectedPeer?.let { peer ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.surface.recess)
+                                    .border(1.dp, c.border.subtle, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = peer.deviceName,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = c.text.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = platformLabel(peer.platform),
+                                        style = UniSyncCaption,
+                                        color = c.text.tertiary
+                                    )
+                                }
+                                TransportBadge(peer.tier())
                             }
                         }
                         if (recipients.any { !it.connected }) {

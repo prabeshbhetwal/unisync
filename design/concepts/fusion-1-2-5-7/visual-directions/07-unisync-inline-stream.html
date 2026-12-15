@@ -1,0 +1,2344 @@
+<!doctype html>
+<html lang="en" data-os="win11" data-theme="dark" data-mode="workspace" data-fleet="4" data-rail="open" data-dock="open">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>UniSync · Single-Stream Inline Accordion (Zero Eye-Travel)</title>
+<script>
+(function(){
+  try {
+    var isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+    document.documentElement.dataset.theme = isLight ? 'light' : 'dark';
+  } catch (e) {}
+})();
+</script>
+<style>
+:root {
+  --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Inter", system-ui, sans-serif);
+  --mono: var(--font-mono, ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", monospace);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --ctl-bg: var(--card, rgba(20, 22, 27, 0.92));
+  --ctl-bg-2: var(--secondary, rgba(255, 255, 255, 0.09));
+  --ctl-fg: var(--foreground, #f3f5f8);
+  --ctl-muted: var(--muted-foreground, #9aa3b2);
+  --ctl-line: var(--border, rgba(255, 255, 255, 0.11));
+
+  /* Unified Flagship x Codex Monochrome Obsidian Tokens */
+  --app-bg: rgba(15, 17, 21, 0.90);
+  --app-solid: #0f1115;
+  --app-rail: rgba(19, 21, 27, 0.78);
+  --app-recess: rgba(255, 255, 255, 0.028);
+  --app-panel: #171a21;
+  --app-elev: rgba(255, 255, 255, 0.072);
+  --app-hover: rgba(255, 255, 255, 0.042);
+  --app-ink: #f4f6fa;
+  --app-muted: #9ea7b7;
+  --app-faint: #848e9f;
+  --app-line: rgba(255, 255, 255, 0.088);
+  --app-rim: rgba(255, 255, 255, 0.145);
+  --app-shadow: 0 28px 68px rgba(0, 0, 0, 0.58), 0 2px 10px rgba(0, 0, 0, 0.36);
+
+  /* Translucent whisper-glass receipt tokens */
+  --accent: #245ee2;
+  --accent-bright: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-ink: #8bb8ff;
+  --receipt-local-ring: rgba(158, 167, 183, 0.20);
+  --receipt-local-ink: rgba(158, 167, 183, 0.56);
+  --receipt-online-ring: rgba(158, 167, 183, 0.36);
+  --receipt-online-ink: rgba(196, 204, 218, 0.78);
+  --receipt-limit-bg: rgba(229, 154, 36, 0.08);
+  --receipt-limit-ring: rgba(229, 154, 36, 0.40);
+  --receipt-limit-ink: rgba(240, 179, 76, 0.84);
+  --receipt-all-bg: rgba(59, 130, 246, 0.18);
+  --receipt-all-bg-hover: rgba(59, 130, 246, 0.28);
+  --receipt-all-ring: rgba(96, 165, 250, 0.36);
+  --receipt-all-ink: rgba(147, 197, 253, 0.94);
+
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.13);
+  --warn: #e59a24;
+  --warn-soft: rgba(229, 154, 36, 0.10);
+
+  --win-radius: 10px;
+  --dock-radius: 14px;
+  --blur: blur(30px) saturate(142%);
+  --os-bar-bg: rgba(9, 12, 18, 0.68);
+  --os-bar-ink: rgba(242, 245, 250, 0.90);
+}
+
+html[data-theme="light"] {
+  --ctl-bg: var(--card, rgba(255, 255, 255, 0.94));
+  --ctl-bg-2: var(--secondary, rgba(15, 23, 42, 0.075));
+  --ctl-fg: var(--foreground, #11141a);
+  --ctl-muted: var(--muted-foreground, #525b6a);
+  --ctl-line: var(--border, rgba(15, 23, 42, 0.11));
+
+  --app-bg: rgba(252, 253, 254, 0.92);
+  --app-solid: #ffffff;
+  --app-rail: rgba(246, 247, 250, 0.90);
+  --app-recess: rgba(15, 23, 42, 0.026);
+  --app-panel: #f4f5f8;
+  --app-elev: rgba(15, 23, 42, 0.064);
+  --app-hover: rgba(15, 23, 42, 0.036);
+  --app-ink: #11141a;
+  --app-muted: #525b6a;
+  --app-faint: #616b7b;
+  --app-line: rgba(15, 23, 42, 0.09);
+  --app-rim: rgba(15, 23, 42, 0.13);
+  --app-shadow: 0 24px 56px rgba(15, 23, 42, 0.16), 0 1px 4px rgba(15, 23, 42, 0.08);
+
+  --accent: #1b56d6;
+  --accent-bright: #1b56d6;
+  --accent-soft: rgba(27, 86, 214, 0.10);
+  --accent-ink: #1b56d6;
+  --receipt-local-ring: rgba(15, 23, 42, 0.15);
+  --receipt-local-ink: rgba(71, 85, 105, 0.58);
+  --receipt-online-ring: rgba(15, 23, 42, 0.28);
+  --receipt-online-ink: rgba(51, 65, 85, 0.78);
+  --receipt-limit-bg: rgba(180, 83, 9, 0.06);
+  --receipt-limit-ring: rgba(180, 83, 9, 0.34);
+  --receipt-limit-ink: rgba(180, 83, 9, 0.80);
+  --receipt-all-bg: rgba(37, 99, 235, 0.12);
+  --receipt-all-bg-hover: rgba(37, 99, 235, 0.20);
+  --receipt-all-ring: rgba(37, 99, 235, 0.30);
+  --receipt-all-ink: rgba(29, 78, 216, 0.88);
+
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.12);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.09);
+
+  --os-bar-bg: rgba(255, 255, 255, 0.72);
+  --os-bar-ink: rgba(17, 20, 26, 0.88);
+}
+
+/* Native OS Material Adaptation */
+html[data-os="linux"] { --win-radius: 12px; --dock-radius: 14px; --blur: none; --app-bg: var(--app-solid); }
+html[data-os="linux"][data-theme="dark"] { --app-bg: #1e1f24; --app-solid: #1e1f24; --app-rail: #191a1f; --app-panel: #262830; --app-rim: rgba(255, 255, 255, 0.10); }
+html[data-os="linux"][data-theme="light"] { --app-bg: #fafafa; --app-solid: #fafafa; --app-rail: #f2f2f4; --app-panel: #ececef; --app-rim: rgba(15, 23, 42, 0.10); }
+html[data-os="macos"] { --win-radius: 14px; --dock-radius: 20px; --blur: blur(42px) saturate(185%); }
+html[data-os="macos"][data-theme="dark"] { --app-bg: rgba(22, 24, 30, 0.72); --app-rail: rgba(18, 20, 26, 0.56); --app-rim: rgba(255, 255, 255, 0.22); }
+html[data-os="macos"][data-theme="light"] { --app-bg: rgba(255, 255, 255, 0.72); --app-rail: rgba(245, 247, 252, 0.56); --app-rim: rgba(255, 255, 255, 0.86); }
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; background: transparent;
+  color: var(--ctl-fg); font-family: var(--sans);
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+html.theme-switching *, html.theme-switching *::before, html.theme-switching *::after {
+  transition-duration: 0ms !important; animation-duration: 0ms !important;
+}
+.hidden { display: none !important; }
+.ico { width: 15px; height: 15px; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; fill: none; flex: none; }
+
+.studio { width: 100%; display: flex; flex-direction: column; gap: 10px; background: transparent; }
+
+/* Ultra-Quiet Single-Row Switcher */
+.ctl-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.ctl-l, .ctl-r { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ctl-title { font-size: 12.5px; font-weight: 600; letter-spacing: -0.015em; color: var(--ctl-fg); }
+
+.seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 9px; background: var(--ctl-bg); border: 1px solid var(--ctl-line); }
+.seg button {
+  appearance: none; border: 0; background: transparent; color: var(--ctl-muted);
+  font: 500 11px/1 var(--sans); padding: 5.5px 8.5px; border-radius: 6.5px;
+  cursor: pointer; white-space: nowrap;
+  transition: color 140ms ease, background 140ms ease, transform 120ms var(--ease-out);
+}
+.seg button:active { transform: scale(0.96); }
+.seg button[aria-selected="true"], .seg button[aria-pressed="true"] { background: var(--ctl-bg-2); color: var(--ctl-fg); }
+@media (hover: hover) and (pointer: fine) { .seg button:hover:not([aria-selected="true"]):not([aria-pressed="true"]) { color: var(--ctl-fg); } }
+
+.theme-btn {
+  appearance: none; border: 1px solid var(--ctl-line); background: var(--ctl-bg); color: var(--ctl-fg);
+  width: 28px; height: 26px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; transition: transform 130ms var(--ease-out);
+}
+.theme-btn:active { transform: scale(0.94); }
+
+/* Atmospheric OS Stage */
+.stage {
+  position: relative; width: 100%; border-radius: 16px; overflow: hidden;
+  border: 1px solid var(--ctl-line);
+  background:
+    radial-gradient(64% 58% at 18% 18%, rgba(28, 86, 178, 0.34), transparent 64%),
+    radial-gradient(54% 52% at 84% 84%, rgba(16, 118, 114, 0.22), transparent 64%),
+    linear-gradient(155deg, #0b111c 0%, #101828 52%, #0c121e 100%);
+  padding: 16px 16px 46px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  min-height: 580px;
+}
+html[data-theme="light"] .stage {
+  background:
+    radial-gradient(62% 58% at 18% 18%, rgba(37, 99, 235, 0.14), transparent 64%),
+    radial-gradient(54% 52% at 84% 84%, rgba(15, 118, 110, 0.11), transparent 64%),
+    linear-gradient(155deg, #e7edf6 0%, #f2f5fa 52%, #e4ebf4 100%);
+}
+html[data-os="macos"] .stage, html[data-os="linux"] .stage { padding: 38px 16px 18px; }
+html[data-os="mobile"] .stage { padding: 18px 12px; min-height: 556px; }
+
+.os-bar {
+  position: absolute; top: 0; left: 0; right: 0; height: 24px; padding: 0 12px;
+  background: var(--os-bar-bg); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  color: var(--os-bar-ink); font-size: 11px; font-weight: 500;
+  display: none; align-items: center; justify-content: space-between; z-index: 3;
+}
+.os-bar .bar-l, .os-bar .bar-r { display: inline-flex; align-items: center; gap: 10px; }
+.os-taskbar {
+  position: absolute; bottom: 0; left: 0; right: 0; height: 30px; padding: 0 12px;
+  background: var(--os-bar-bg); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  border-top: 1px solid rgba(255, 255, 255, 0.08); color: var(--os-bar-ink);
+  font-size: 11px; display: none; align-items: center; justify-content: space-between; z-index: 3;
+}
+.tb-icons { display: inline-flex; align-items: center; gap: 7px; }
+.tb-dot { width: 11px; height: 11px; border-radius: 3px; background: currentColor; opacity: 0.25; }
+.tb-dot.active { background: var(--accent-bright); opacity: 1; }
+html[data-os="win11"] .os-taskbar.win-only { display: flex; }
+html[data-os="macos"] .os-bar.mac-only { display: flex; }
+html[data-os="linux"] .os-bar.linux-only { display: flex; }
+
+/* ========================================================
+   12px TRANSLUCENT WHISPER-GLASS RECEIPT CIRCLES
+   ======================================================== */
+.tick-circle {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  position: relative;
+  transition: transform 170ms var(--ease-spring), background 180ms var(--ease-out), border-color 180ms var(--ease-out), color 180ms ease;
+}
+.tick-circle::after { content: ""; position: absolute; inset: -6px; border-radius: 50%; }
+.tick-circle:active { transform: scale(0.88); }
+@media (hover: hover) and (pointer: fine) {
+  .tick-circle:hover { transform: scale(1.16); }
+  .tick-circle.rc-all:hover { background: var(--receipt-all-bg-hover); }
+}
+.tick-circle.rc-local { background: transparent; border: 1px solid var(--receipt-local-ring); color: var(--receipt-local-ink); }
+.tick-circle.rc-online { background: transparent; border: 1px solid var(--receipt-online-ring); color: var(--receipt-online-ink); }
+.tick-circle.rc-limit { background: var(--receipt-limit-bg); border: 1px dashed var(--receipt-limit-ring); color: var(--receipt-limit-ink); }
+.tick-circle.rc-all { background: var(--receipt-all-bg); border: 1px solid var(--receipt-all-ring); color: var(--receipt-all-ink); }
+.tick-circle.rc-all.promoted { animation: circlePop 280ms var(--ease-spring) both; }
+@keyframes circlePop { 0% { transform: scale(0.84); } 65% { transform: scale(1.14); } 100% { transform: scale(1); } }
+
+.tc-svg { width: 7.5px; height: 7.5px; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+.tc-svg.fresh path { stroke-dasharray: 16; animation: tickDraw 240ms var(--ease-out) both; }
+@keyframes tickDraw { from { stroke-dashoffset: 16; opacity: 0.25; } to { stroke-dashoffset: 0; opacity: 1; } }
+
+/* Floating Per-Device Receipt Popover */
+.receipt-pop {
+  position: absolute; width: 252px; border-radius: 11px;
+  background: var(--app-solid); border: 1px solid var(--app-rim);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.50); padding: 10px 11px; z-index: 45;
+  display: flex; flex-direction: column; gap: 7px; color: var(--app-ink);
+  opacity: 0; transform: scale(0.95) translateY(4px); pointer-events: none; transform-origin: top right;
+  transition: opacity 150ms var(--ease-out), transform 180ms var(--ease-spring);
+}
+.receipt-pop.open { opacity: 1; transform: scale(1) translateY(0); pointer-events: auto; }
+.rp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--app-line); }
+.rp-head strong { font-size: 11.5px; font-weight: 600; }
+.rp-head span { font: 500 10px/1 var(--mono); color: var(--app-muted); font-variant-numeric: tabular-nums; }
+.rp-rows { display: flex; flex-direction: column; gap: 5px; }
+.rp-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
+.rp-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.rp-r { font-family: var(--mono); font-size: 10px; color: var(--app-faint); flex: none; font-variant-numeric: tabular-nums; }
+.rp-foot { border-top: 1px solid var(--app-line); padding-top: 6px; font-size: 10px; color: var(--app-muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+/* Hairline Glass Action Pills & Split Menu */
+.act-btn {
+  appearance: none; border: 1px solid var(--app-rim); background: var(--app-elev); color: var(--app-ink);
+  font: 500 10.5px/1 var(--sans); padding: 5.5px 9.5px; border-radius: 6.5px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap;
+  transition: background 130ms ease, border-color 130ms ease, color 130ms ease, transform 120ms var(--ease-out);
+}
+.act-btn:active { transform: scale(0.97); }
+.act-btn.sm { padding: 4.5px 8px; font-size: 10px; }
+.act-btn.ghost { background: transparent; color: var(--app-muted); border-color: var(--app-line); }
+.act-btn.accent-tint { background: var(--receipt-all-bg); border-color: var(--receipt-all-ring); color: var(--receipt-all-ink); }
+@media (hover: hover) and (pointer: fine) {
+  .act-btn:hover { background: var(--accent-soft); border-color: rgba(59, 130, 246, 0.34); color: var(--app-ink); }
+  .act-btn.ghost:hover { background: var(--app-elev); color: var(--app-ink); border-color: var(--app-rim); }
+}
+
+.split-cta-wrap { position: relative; display: inline-flex; align-items: stretch; border-radius: 6.5px; }
+.split-main {
+  appearance: none; border: 1px solid var(--app-rim); border-right: 0; background: var(--app-elev); color: var(--app-ink);
+  font: 500 10.5px/1 var(--sans); padding: 5.5px 9px; border-radius: 6.5px 0 0 6.5px; cursor: pointer;
+  white-space: nowrap; display: inline-flex; align-items: center; gap: 5px;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out);
+}
+.split-main:active { transform: scale(0.97); }
+.split-chev {
+  appearance: none; border: 1px solid var(--app-rim); border-left: 1px solid var(--app-line);
+  background: var(--app-elev); color: var(--app-muted); padding: 0 6px; border-radius: 0 6.5px 6.5px 0;
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out);
+}
+.split-chev:active { transform: scale(0.94); }
+@media (hover: hover) and (pointer: fine) {
+  .split-main:hover, .split-chev:hover { background: var(--accent-soft); border-color: rgba(59, 130, 246, 0.34); color: var(--app-ink); }
+}
+.split-cta-wrap.compact .split-main { padding: 4px 7.5px; font-size: 9.5px; border-radius: 6px 0 0 6px; }
+.split-cta-wrap.compact .split-chev { padding: 0 5px; border-radius: 0 6px 6px 0; }
+
+.smart-menu {
+  position: absolute; right: 0; bottom: calc(100% + 6px); width: 224px; border-radius: 10px;
+  background: var(--app-solid); border: 1px solid var(--app-rim);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.50); padding: 5px;
+  display: flex; flex-direction: column; gap: 2px; z-index: 46; transform-origin: bottom right;
+  opacity: 0; transform: scale(0.95) translateY(4px); pointer-events: none;
+  transition: opacity 150ms var(--ease-out), transform 180ms var(--ease-spring);
+}
+.smart-menu.open { opacity: 1; transform: scale(1) translateY(0); pointer-events: auto; }
+.sm-item {
+  appearance: none; border: 0; background: transparent; color: var(--app-ink);
+  font: 400 11px/1.2 var(--sans); padding: 7px 8px; border-radius: 6px;
+  display: flex; flex-direction: column; gap: 2px; text-align: left; cursor: pointer;
+}
+.sm-item small { font-size: 9.5px; color: var(--app-faint); font-family: var(--mono); }
+@media (hover: hover) and (pointer: fine) { .sm-item:hover { background: var(--app-elev); } }
+.sm-sep { height: 1px; background: var(--app-line); margin: 2px 4px; }
+
+/* ========================================================
+   UNIFIED SURFACE 1: ZERO-EYE-TRAVEL 2-COLUMN INLINE STREAM
+   ======================================================== */
+.app-win {
+  width: 100%; max-width: 694px; border-radius: var(--win-radius);
+  background: var(--app-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+  border: 1px solid var(--app-rim); box-shadow: var(--app-shadow); color: var(--app-ink);
+  overflow: hidden; display: flex; flex-direction: column; position: relative; z-index: 2;
+}
+.app-win.anim-in { animation: surfaceIn 200ms var(--ease-out) both; }
+@keyframes surfaceIn { from { opacity: 0; transform: translateY(5px) scale(0.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
+
+.win-chrome { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 12px; min-height: 36px; border-bottom: 1px solid var(--app-line); }
+.chrome-l { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.chrome-r { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.mac-dots { display: none; align-items: center; gap: 6px; }
+.mac-dots i { width: 9.5px; height: 9.5px; border-radius: 50%; display: block; }
+.mac-dots i:nth-child(1) { background: #ff5f57; }
+.mac-dots i:nth-child(2) { background: #febc2e; }
+.mac-dots i:nth-child(3) { background: #28c840; }
+.win-caps { display: none; align-items: center; gap: 11px; color: var(--app-muted); }
+.linux-close { display: none; width: 20px; height: 20px; border-radius: 50%; background: var(--app-elev); color: var(--app-muted); align-items: center; justify-content: center; }
+html[data-os="macos"] .mac-dots { display: inline-flex; }
+html[data-os="win11"] .win-caps { display: inline-flex; }
+html[data-os="linux"] .linux-close { display: inline-flex; }
+
+.rail-btn {
+  appearance: none; border: 1px solid var(--app-line); background: transparent; color: var(--app-muted);
+  width: 24px; height: 22px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; transition: background 120ms ease, color 120ms ease, transform 120ms var(--ease-out);
+}
+.rail-btn:active { transform: scale(0.94); }
+@media (hover: hover) and (pointer: fine) { .rail-btn:hover { background: var(--app-elev); color: var(--app-ink); } }
+
+.win-brand { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--app-ink); letter-spacing: -0.01em; }
+.mode-pills { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--app-hover); border: 1px solid var(--app-line); }
+.mode-pill {
+  appearance: none; border: 0; background: transparent; color: var(--app-muted); font: 500 11px/1 var(--sans);
+  padding: 5px 8.5px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+  transition: color 140ms ease, background 140ms ease, transform 120ms var(--ease-out);
+}
+.mode-pill:active { transform: scale(0.96); }
+.mode-pill[aria-selected="true"] { background: var(--app-elev); color: var(--app-ink); box-shadow: inset 0 0 0 1px var(--app-line); }
+@media (hover: hover) and (pointer: fine) { .mode-pill:hover:not([aria-selected="true"]) { color: var(--app-ink); } }
+
+/* Command Bar */
+.cmd-bar { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-bottom: 1px solid var(--app-line); position: relative; }
+.cmd-input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--app-ink); font: 400 13px/1.25 var(--sans); outline: none; }
+.cmd-input::placeholder { color: var(--app-faint); }
+
+.capture-btn {
+  appearance: none; border: 1px solid transparent; background: transparent; color: var(--app-muted);
+  font: 500 10.5px/1 var(--sans); padding: 5px 7px; border-radius: 6px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex: none;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms var(--ease-out);
+}
+.capture-btn:active { transform: scale(0.96); }
+@media (hover: hover) and (pointer: fine) { .capture-btn:hover { background: var(--app-elev); border-color: var(--app-line); color: var(--app-ink); } }
+@media (max-width: 440px) { .capture-btn span { display: none; } }
+
+.peer-strip { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.peer-dot-btn {
+  appearance: none; position: relative; border: 1px solid transparent; background: var(--app-elev); color: var(--app-muted);
+  width: 26px; height: 26px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; padding: 0; transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 150ms var(--ease-spring);
+}
+.peer-dot-btn:active { transform: scale(0.93); }
+.peer-dot-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); border-color: rgba(59, 130, 246, 0.36); }
+.peer-dot-btn .live { position: absolute; right: 0; bottom: 0; width: 5px; height: 5px; border-radius: 50%; background: var(--ok); opacity: 0.86; box-shadow: 0 0 0 1.5px var(--app-solid); }
+.peer-dot-btn .beam-ring { position: absolute; inset: -3px; border-radius: 50%; border: 1.5px solid var(--accent-bright); opacity: 0; transform: scale(0.84); pointer-events: none; }
+.peer-dot-btn.beaming .beam-ring { animation: peerRipple 540ms var(--ease-out) forwards; }
+@keyframes peerRipple { 0% { opacity: 0.95; transform: scale(0.88); } 100% { opacity: 0; transform: scale(1.78); } }
+
+.fleet-more-btn {
+  appearance: none; border: 1px solid var(--app-line); background: var(--app-elev); color: var(--app-ink);
+  font: 500 10.5px/1 var(--mono); font-variant-numeric: tabular-nums; height: 26px; padding: 0 8px;
+  border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+}
+
+/* 2-Column Body: Optional Fleet Rail + ONE Serene Single-Column Stream (Zero Right-Pane Eye-Travel!) */
+.ws-body {
+  display: grid;
+  grid-template-columns: 158px minmax(0, 1fr);
+  min-height: 416px;
+  position: relative;
+}
+html[data-rail="closed"] .ws-body { grid-template-columns: 0 minmax(0, 1fr); }
+@media (max-width: 600px) {
+  .ws-body { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  html[data-rail="closed"] .ws-rail { display: none; }
+}
+
+.ws-rail {
+  border-right: 1px solid var(--app-line); background: var(--app-rail); padding: 8px 7px;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 8px; min-width: 0; overflow: hidden;
+  transition: opacity 180ms var(--ease-out);
+}
+html[data-rail="closed"] .ws-rail { padding: 0; border-right: 0; opacity: 0; pointer-events: none; }
+@media (max-width: 600px) { .ws-rail { border-right: 0; border-bottom: 1px solid var(--app-line); } }
+
+.rail-top { display: flex; flex-direction: column; gap: 7px; min-height: 0; }
+.rail-search { width: 100%; border: 1px solid var(--app-line); background: var(--app-solid); color: var(--app-ink); border-radius: 6px; padding: 5px 7px; font: 400 11px/1.2 var(--sans); outline: none; }
+.rail-search::placeholder { color: var(--app-faint); }
+.rail-sec-t { font-size: 9.5px; font-weight: 600; letter-spacing: 0.055em; text-transform: uppercase; color: var(--app-faint); padding: 2px 7px 3px; display: flex; justify-content: space-between; }
+.rail-scroll { position: relative; display: flex; flex-direction: column; gap: 1px; max-height: 170px; overflow-y: auto; }
+.rail-glide { position: absolute; top: 0; left: 0; right: 0; height: 26px; border-radius: 6px; background: var(--app-elev); pointer-events: none; opacity: 0; transform: translate3d(0, 0, 0); transition: transform 180ms var(--ease-out), opacity 120ms ease; z-index: 0; }
+.rail-glide.visible { opacity: 1; }
+.rail-win-bar { position: absolute; top: 0; left: 2px; width: 3px; height: 14px; border-radius: 99px; background: var(--accent-bright); pointer-events: none; opacity: 0; transform: translate3d(0, 0, 0); transition: transform 195ms var(--ease-spring), opacity 120ms ease; z-index: 2; display: none; }
+html[data-os="win11"] .rail-win-bar { display: block; }
+html[data-os="win11"] .rail-win-bar.visible { opacity: 0.80; }
+
+.rail-item {
+  appearance: none; width: 100%; height: 26px; border: 0; background: transparent; color: var(--app-muted);
+  font: 400 11.5px/1.2 var(--sans); padding: 0 7px; border-radius: 6px; display: flex; align-items: center;
+  justify-content: space-between; gap: 5px; cursor: pointer; text-align: left; position: relative; z-index: 1;
+}
+.rail-item[aria-selected="true"] { color: var(--app-ink); font-weight: 500; }
+@media (hover: hover) and (pointer: fine) { .rail-item:hover:not([aria-selected="true"]) { background: var(--app-hover); color: var(--app-ink); } }
+.ri-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ri-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ri-ms { font-family: var(--mono); font-size: 9.5px; color: var(--app-faint); flex: none; font-variant-numeric: tabular-nums; }
+.s-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); opacity: 0.85; flex: none; }
+.s-dot.off { background: var(--app-faint); opacity: 0.55; }
+
+.mini-drop-card {
+  appearance: none; width: 100%; border: 1px dashed var(--app-line); background: var(--app-hover); color: var(--app-ink);
+  border-radius: 9px; padding: 8px; display: flex; align-items: center; gap: 8px; cursor: pointer; text-align: left;
+  transition: border-color 150ms ease, background 150ms ease, transform 140ms var(--ease-out);
+}
+.mini-drop-card:active { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) {
+  .mini-drop-card:hover { border-color: var(--accent-bright); background: var(--accent-soft); }
+  .mini-drop-card:hover .ms-l1 { transform: translate3d(-5px, -1px, 0) rotate(-12deg); }
+  .mini-drop-card:hover .ms-l2 { transform: translate3d(5px, -1px, 0) rotate(11deg); }
+}
+.mini-stack { position: relative; width: 24px; height: 24px; flex: none; }
+.mini-stack i { position: absolute; inset: 2px; border-radius: 4px; border: 1px solid var(--app-rim); background: var(--app-solid); transition: transform 240ms var(--ease-spring); }
+.mini-stack .ms-l1 { transform: rotate(-7deg) translate(-2px, 1px); opacity: 0.65; }
+.mini-stack .ms-l2 { transform: rotate(6deg) translate(2px, 1px); opacity: 0.85; }
+.mini-stack .ms-l3 { display: flex; align-items: center; justify-content: center; font: 600 8px/1 var(--mono); color: var(--app-ink); }
+
+/* SINGLE FOCAL STREAM (Zero Eye-Travel Accordion) */
+.stream-pane {
+  padding: 9px 11px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sas-inline {
+  border: 1px solid var(--app-line); background: var(--app-hover); border-radius: 7px; padding: 5.5px 9px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+}
+.sas-inline.dissolving { opacity: 0; transform: translateY(-4px) scale(0.97); }
+.sas-txt { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; font-size: 11px; }
+.sas-txt strong { font-weight: 500; color: var(--app-ink); }
+.sas-txt .sas-sub { font-size: 10.5px; color: var(--app-faint); }
+
+.lens-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  border-bottom: 1px solid var(--app-line); padding: 1px 4px 7px;
+}
+.lens-bar { position: relative; display: flex; align-items: center; gap: 13px; }
+.lens-link { appearance: none; border: 0; background: transparent; color: var(--app-faint); font: 500 11px/1 var(--sans); padding: 3px 0; cursor: pointer; display: inline-flex; align-items: center; gap: 4.5px; }
+.lens-link[aria-selected="true"] { color: var(--app-ink); }
+.pb-dot { width: 5px; height: 5px; border-radius: 50%; flex: none; }
+.lens-indicator { position: absolute; left: 0; bottom: -8px; height: 1.5px; width: 22px; background: var(--accent-bright); border-radius: 99px; transform-origin: left center; transition: transform 200ms var(--ease-out); pointer-events: none; }
+.stream-hint { font-size: 10px; color: var(--app-faint); font-family: var(--mono); white-space: nowrap; }
+@media (max-width: 480px) { .stream-hint { display: none; } }
+
+.stream-list { display: flex; flex-direction: column; gap: 2px; }
+.group-lbl { font-size: 10px; font-weight: 500; color: var(--app-faint); padding: 5px 8px 2px; }
+
+/* Inline Accordion Item (Row + Recessed Dropdown Directly Underneath!) */
+.clip-item {
+  border-radius: 9px;
+  border: 1px solid transparent;
+  transition: background 160ms var(--ease-out), border-color 160ms var(--ease-out), opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+  position: relative;
+}
+.clip-item.burning { opacity: 0; transform: translateX(-8px) scale(0.97); filter: blur(2px); }
+.clip-item[data-focused="true"] { background: var(--app-hover); }
+.clip-item[data-expanded="true"] {
+  background: var(--app-recess);
+  border-color: var(--app-line);
+}
+
+/* Windows 11 subtle Fluent left focus bar anchored right onto the focused/expanded row */
+.clip-item::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 9px;
+  width: 3px;
+  height: 16px;
+  border-radius: 99px;
+  background: var(--accent-bright);
+  opacity: 0;
+  transform: scaleY(0.5);
+  transition: opacity 150ms ease, transform 180ms var(--ease-spring);
+  pointer-events: none;
+  display: none;
+}
+html[data-os="win11"] .clip-item::before { display: block; }
+html[data-os="win11"] .clip-item[data-focused="true"]::before,
+html[data-os="win11"] .clip-item[data-expanded="true"]::before { opacity: 0.80; transform: scaleY(1); }
+
+.clip-head {
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 8px 5px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  border-radius: 8px;
+  transition: background 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .clip-item:not([data-expanded="true"]) .clip-head:hover { background: var(--app-hover); }
+}
+
+.row-l { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.row-title { font-size: 12px; font-weight: 450; color: var(--app-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-src { font-size: 10.5px; color: var(--app-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 440px) { .row-src { display: none; } }
+
+.row-r { display: inline-flex; align-items: center; gap: 7px; flex: none; }
+
+/* Zero-Travel Inline Quick Action right on the row (appears quietly on hover/focus/expand!) */
+.row-quick-act {
+  appearance: none;
+  border: 1px solid var(--app-line);
+  background: var(--app-elev);
+  color: var(--app-ink);
+  font: 500 10px/1 var(--sans);
+  padding: 4px 7.5px;
+  border-radius: 5.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateX(4px);
+  pointer-events: none;
+  transition: opacity 140ms var(--ease-out), transform 160ms var(--ease-out), background 120ms ease, border-color 120ms ease;
+}
+.row-quick-act:active { transform: scale(0.95); }
+.clip-item[data-focused="true"]:not([data-expanded="true"]) .row-quick-act,
+.clip-item[data-over="true"]:not([data-expanded="true"]) .row-quick-act {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+}
+@media (hover: hover) and (pointer: fine) {
+  .clip-item:not([data-expanded="true"]) .clip-head:hover .row-quick-act { opacity: 1; transform: translateX(0); pointer-events: auto; }
+  .row-quick-act:hover { background: var(--accent-soft); border-color: rgba(59, 130, 246, 0.34); }
+}
+.clip-item[data-over="true"] .row-quick-act {
+  border-color: var(--receipt-limit-ring);
+  background: var(--receipt-limit-bg);
+  color: var(--receipt-limit-ink);
+}
+
+.row-t { font-family: var(--mono); font-size: 10px; color: var(--app-faint); font-variant-numeric: tabular-nums; }
+.row-t.live-otp { color: var(--ok); }
+.color-dot { width: 10.5px; height: 10.5px; border-radius: 50%; flex: none; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28); }
+
+.row-chev {
+  width: 14px; height: 14px; color: var(--app-faint); display: inline-flex; align-items: center; justify-content: center;
+  transition: transform 200ms var(--ease-out), color 140ms ease; flex: none;
+}
+.clip-item[data-expanded="true"] .row-chev { transform: rotate(180deg); color: var(--app-ink); }
+
+/* Smooth GPU-Friendly Inline Dropdown Drawer (0fr -> 1fr) */
+.acc-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 220ms var(--ease-out);
+}
+.clip-item[data-expanded="true"] .acc-wrap {
+  grid-template-rows: 1fr;
+}
+.acc-inner {
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 170ms var(--ease-out), transform 210ms var(--ease-out);
+}
+.clip-item[data-expanded="true"] .acc-inner {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.acc-body {
+  padding: 6px 10px 9px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--app-line);
+}
+@media (max-width: 440px) { .acc-body { padding-left: 10px; } }
+
+/* Rich Compact Inline Previews Inside Dropdown */
+.inline-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.inline-swatch-box {
+  display: inline-flex; align-items: center; gap: 10px; min-width: 0;
+}
+.swatch-pill {
+  width: 34px; height: 34px; border-radius: 9px; flex: none;
+  background: radial-gradient(circle at 32% 28%, #4d8eff 0%, #0f62fe 60%, #0a42b3 100%);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.36);
+  cursor: pointer; transition: transform 160ms var(--ease-spring);
+}
+.swatch-pill:active { transform: scale(0.93); }
+.inline-title-mono { font: 600 12.5px/1.2 var(--mono); color: var(--app-ink); }
+.inline-sub { font: 400 10px/1.3 var(--mono); color: var(--app-faint); margin-top: 2px; }
+
+.inline-otp-box { display: inline-flex; align-items: center; gap: 10px; }
+.inline-otp-num { font: 600 22px/1 var(--mono); letter-spacing: 0.08em; font-variant-numeric: tabular-nums; }
+
+.inline-art-row { display: flex; align-items: center; gap: 11px; width: 100%; }
+.inline-art-thumb {
+  width: 112px; height: 62px; border-radius: 7px; overflow: hidden; border: 1px solid var(--app-line); flex: none;
+}
+.inline-art-thumb svg { width: 100%; height: 100%; display: block; }
+
+.inline-code {
+  width: 100%; font: 400 10.5px/1.5 var(--mono); color: var(--app-ink);
+  background: var(--app-solid); border: 1px solid var(--app-line); border-radius: 7px;
+  padding: 7px 9px; white-space: pre-wrap; word-break: break-word;
+}
+.tok-k { color: var(--accent-ink); }
+
+.inline-file-row { width: 100%; display: flex; flex-direction: column; gap: 6px; }
+.pull-track { width: 100%; height: 3px; border-radius: 99px; background: var(--app-elev); overflow: hidden; opacity: 0; transition: opacity 140ms ease; }
+.pull-track.active { opacity: 1; }
+.pull-fill { height: 100%; width: 100%; background: var(--accent-bright); transform-origin: left center; transform: scaleX(0); transition: transform 320ms var(--ease-out); }
+
+.inline-ocr-out {
+  width: 100%; border-radius: 6.5px; border: 1px solid var(--app-line); background: var(--app-solid);
+  padding: 5.5px 8px; font: 400 10px/1.35 var(--mono); color: var(--app-ink);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+
+/* Inline Action Chips Row (Zero mouse travel, directly under the item!) */
+.inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.chip-act {
+  appearance: none;
+  border: 1px solid var(--app-line);
+  background: transparent;
+  color: var(--app-muted);
+  font: 500 10px/1 var(--sans);
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms var(--ease-out);
+}
+.chip-act:active { transform: scale(0.96); }
+.chip-act.primary {
+  background: var(--app-elev);
+  border-color: var(--app-rim);
+  color: var(--app-ink);
+}
+.chip-act.active-fmt {
+  background: var(--receipt-all-bg);
+  border-color: var(--receipt-all-ring);
+  color: var(--receipt-all-ink);
+}
+@media (hover: hover) and (pointer: fine) {
+  .chip-act:hover { background: var(--app-elev); border-color: var(--app-rim); color: var(--app-ink); }
+  .chip-act.primary:hover { background: var(--accent-soft); border-color: rgba(59, 130, 246, 0.34); }
+}
+
+/* Quiet Single-Line Metadata Strip Inside Dropdown */
+.inline-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--app-line);
+  font: 400 10px/1.2 var(--mono);
+  color: var(--app-faint);
+  font-variant-numeric: tabular-nums;
+}
+.meta-receipt-btn {
+  appearance: none; border: 0; background: transparent; padding: 0;
+  color: var(--app-muted); font: 400 10px/1 var(--mono); cursor: pointer;
+  display: inline-flex; align-items: center; gap: 5px;
+  text-decoration: underline; text-decoration-color: var(--app-line); text-underline-offset: 3px;
+}
+.meta-receipt-btn:hover { color: var(--app-ink); text-decoration-color: var(--accent-bright); }
+
+/* Window Footer */
+.win-foot { border-top: 1px solid var(--app-line); padding: 7px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--app-muted); }
+@media (max-width: 520px) { .win-foot { flex-wrap: wrap; row-gap: 6px; padding: 8px 10px; } .foot-r { margin-left: auto; } }
+.foot-l, .foot-r { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.foot-txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kbd { font: 500 9.5px/1 var(--mono); padding: 2.5px 5px; border-radius: 4px; background: var(--app-elev); border: 1px solid var(--app-line); color: var(--app-ink); }
+.foot-btn { appearance: none; border: 0; background: transparent; color: var(--app-ink); font: 500 11px/1 var(--sans); display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.foot-btn:active { transform: scale(0.96); }
+.foot-btn.muted { color: var(--app-muted); font-weight: 400; }
+@media (hover: hover) and (pointer: fine) { .foot-btn:hover { background: var(--app-elev); } }
+
+/* ========================================================
+   SURFACE 2: SPATIAL EDGE SHELF (KEPT INTACT)
+   ======================================================== */
+.shelf-scene { width: 100%; max-width: 694px; display: flex; flex-direction: column; justify-content: space-between; gap: 14px; min-height: 506px; position: relative; z-index: 2; }
+.bg-doc-win { width: 92%; max-width: 536px; margin: 2px auto 0; border-radius: var(--win-radius); background: var(--app-solid); border: 1px solid var(--app-line); color: var(--app-ink); box-shadow: 0 18px 42px rgba(0, 0, 0, 0.28); overflow: hidden; transition: opacity 260ms var(--ease-out), transform 260ms var(--ease-out); }
+html[data-dock="open"] .bg-doc-win { opacity: 0.92; transform: scale(0.988); }
+html[data-dock="closed"] .bg-doc-win { opacity: 1; transform: scale(1); }
+.doc-chrome { padding: 7px 12px; border-bottom: 1px solid var(--app-line); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--app-muted); }
+.doc-body { padding: 13px 16px 15px; display: flex; flex-direction: column; gap: 7px; }
+.doc-h { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; }
+.doc-p { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--app-muted); }
+.doc-slot { border-radius: 8px; padding: 8px 11px; background: var(--app-hover); border: 1px dashed var(--app-line); font: 400 11px/1.35 var(--mono); color: var(--app-ink); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.doc-slot.pasted { border-style: solid; border-color: var(--accent-bright); background: var(--accent-soft); }
+.caret { display: inline-block; width: 1.5px; height: 12px; background: var(--accent-bright); vertical-align: -2px; margin-left: 2px; animation: blink 1.1s steps(1) infinite; }
+@keyframes blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0; } }
+
+.spatial-dock {
+  width: 100%; border-radius: var(--dock-radius); background: var(--app-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+  border: 1px solid var(--app-rim); box-shadow: var(--app-shadow); padding: 10px 12px 12px; color: var(--app-ink);
+  display: flex; flex-direction: column; gap: 10px; position: relative;
+  transform: translate3d(0, 0, 0); transition: transform 300ms var(--ease-drawer), opacity 220ms var(--ease-out);
+}
+html[data-dock="closed"] .spatial-dock { transform: translate3d(0, 80%, 0); opacity: 0.48; cursor: pointer; }
+.shelf-nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.pinboards { position: relative; display: inline-flex; align-items: center; gap: 12px; padding-bottom: 4px; }
+.pb-btn { appearance: none; border: 0; background: transparent; color: var(--app-muted); font: 500 11.5px/1 var(--sans); padding: 4px 2px; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.pb-btn[aria-selected="true"] { color: var(--app-ink); }
+.pb-underline { position: absolute; left: 0; bottom: 0; height: 2px; width: 24px; border-radius: 99px; background: var(--accent-bright); transform-origin: left center; transition: transform 210ms var(--ease-out); pointer-events: none; }
+
+.shelf-track { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(162px, 1fr); gap: 10px; overflow-x: auto; padding: 4px 2px; scroll-snap-type: x proximity; }
+.artifact-card {
+  position: relative; border: 1px solid var(--app-line); background: var(--app-solid); color: var(--app-ink);
+  border-radius: 12px; overflow: hidden; text-align: left; cursor: pointer;
+  display: flex; flex-direction: column; min-height: 190px; scroll-snap-align: start;
+  transition: transform 200ms var(--ease-spring), border-color 140ms ease, box-shadow 200ms var(--ease-out);
+}
+.artifact-card[aria-selected="true"] { border-color: var(--accent-bright); box-shadow: 0 0 0 2px var(--accent-soft); }
+@media (hover: hover) and (pointer: fine) { .artifact-card:hover { transform: translateY(-4px) scale(1.01); box-shadow: 0 14px 24px rgba(0, 0, 0, 0.28); } }
+.art-top { padding: 7.5px 10px; display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; font-weight: 600; border-bottom: 1px solid var(--app-line); }
+.art-top span:last-child { font-weight: 400; color: var(--app-muted); font-family: var(--mono); font-size: 10px; font-variant-numeric: tabular-nums; }
+.art-body { flex: 1; padding: 9px 10px; display: flex; flex-direction: column; justify-content: center; }
+.art-body.full { padding: 0; }
+.art-foot { padding: 5.5px 9px; font-size: 9.5px; color: var(--app-faint); border-top: 1px solid var(--app-line); display: flex; align-items: center; justify-content: space-between; gap: 6px; font-family: var(--mono); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.shelf-card-act { margin-top: 6px; display: inline-flex; align-items: center; }
+
+/* ========================================================
+   SURFACE 3: AMBIENT BEAM (KEPT INTACT)
+   ======================================================== */
+.beam-panel { width: 100%; max-width: 656px; border-radius: var(--win-radius); background: var(--app-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur); border: 1px solid var(--app-rim); box-shadow: var(--app-shadow); color: var(--app-ink); overflow: hidden; display: flex; flex-direction: column; position: relative; z-index: 2; }
+.beam-body { padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+.peers-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.peers-hdr span { font-size: 11px; font-weight: 500; color: var(--app-muted); }
+.blip-peers { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 480px) { .blip-peers { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+.blip-avatar-btn { appearance: none; border: 0; background: transparent; color: var(--app-ink); padding: 4px 2px; border-radius: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px; cursor: pointer; position: relative; }
+.blip-avatar-btn:active { transform: scale(0.95); }
+.avatar-ring-box { position: relative; width: 54px; height: 54px; display: flex; align-items: center; justify-content: center; }
+.avatar-circle { width: 46px; height: 46px; border-radius: 50%; background: var(--app-elev); border: 1px solid var(--app-line); display: flex; align-items: center; justify-content: center; color: var(--app-ink); position: relative; z-index: 2; transition: background 150ms ease, border-color 150ms ease, transform 200ms var(--ease-spring); }
+.blip-avatar-btn[aria-selected="true"] .avatar-circle { background: var(--accent-soft); border-color: var(--accent-bright); color: var(--accent-ink); }
+.blip-avatar-btn.offline .avatar-circle { opacity: 0.62; border-style: dashed; }
+.status-dot { position: absolute; right: 2px; bottom: 2px; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px var(--app-solid); }
+.blip-avatar-btn.offline .status-dot { background: var(--app-faint); }
+.transfer-svg { position: absolute; inset: 0; width: 54px; height: 54px; pointer-events: none; z-index: 3; }
+.transfer-arc { fill: none; stroke: var(--accent-bright); stroke-width: 2.2; stroke-linecap: round; stroke-dasharray: 176; stroke-dashoffset: 176; opacity: 0; }
+.blip-avatar-btn.transferring .transfer-arc { opacity: 1; animation: transferSweep 820ms var(--ease-out) forwards; }
+@keyframes transferSweep { 0% { stroke-dashoffset: 176; opacity: 1; } 78% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+.avatar-name { font-size: 11px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.avatar-sub { font-size: 9.5px; color: var(--app-faint); font-family: var(--mono); }
+
+.beam-grid { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr); gap: 12px; align-items: stretch; }
+@media (max-width: 560px) { .beam-grid { grid-template-columns: minmax(0, 1fr); } }
+.dropover-squircle { border-radius: 20px; background: var(--app-hover); border: 1px dashed var(--app-rim); padding: 14px; display: flex; flex-direction: column; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; text-align: center; transition: border-color 180ms ease, background 180ms ease; }
+.stack-visual { position: relative; width: 118px; height: 74px; margin-top: 2px; }
+.stack-card { position: absolute; left: 50%; top: 50%; width: 72px; height: 52px; margin: -26px 0 0 -36px; border-radius: 9px; border: 1px solid var(--app-rim); background: var(--app-solid); box-shadow: 0 8px 18px rgba(0, 0, 0, 0.28); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 9.5px; font-family: var(--mono); color: var(--app-muted); transition: transform 300ms var(--ease-spring); }
+.stack-card.c1 { transform: translate3d(-10px, 3px, 0) rotate(-9deg); z-index: 1; }
+.stack-card.c2 { transform: translate3d(10px, 2px, 0) rotate(8deg); z-index: 2; }
+.stack-card.c3 { transform: translate3d(0, 0, 0); z-index: 3; background: linear-gradient(155deg, #1b56d6, #0f62fe); color: #fff; border-color: rgba(255, 255, 255, 0.28); }
+.dropover-squircle.fanned .stack-card.c1 { transform: translate3d(-44px, -4px, 0) rotate(-17deg) scale(1.03); }
+.dropover-squircle.fanned .stack-card.c2 { transform: translate3d(44px, -3px, 0) rotate(16deg) scale(1.03); }
+.dropover-squircle.fanned .stack-card.c3 { transform: translate3d(0, -8px, 0) scale(1.06); }
+@media (hover: hover) and (pointer: fine) {
+  .dropover-squircle:hover .stack-card.c1 { transform: translate3d(-44px, -4px, 0) rotate(-17deg) scale(1.03); }
+  .dropover-squircle:hover .stack-card.c2 { transform: translate3d(44px, -3px, 0) rotate(16deg) scale(1.03); }
+  .dropover-squircle:hover .stack-card.c3 { transform: translate3d(0, -8px, 0) scale(1.06); }
+}
+.blip-sheet { border-radius: 16px; background: var(--app-hover); border: 1px solid var(--app-line); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 7px; border-bottom: 1px solid var(--app-line); }
+.sheet-head strong { font-size: 12px; font-weight: 600; }
+.sheet-head span { font-size: 10.5px; color: var(--ok); font-family: var(--mono); }
+.sheet-head span.off { color: var(--warn); }
+.sheet-actions { display: flex; flex-direction: column; gap: 4px; }
+.sheet-row { appearance: none; width: 100%; border: 1px solid transparent; background: transparent; color: var(--app-ink); padding: 7.5px 9px; border-radius: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; text-align: left; transition: background 120ms ease; }
+@media (hover: hover) and (pointer: fine) { .sheet-row:hover { background: var(--app-elev); border-color: var(--app-line); } }
+.sr-l { display: inline-flex; align-items: center; gap: 8px; font-size: 11.5px; font-weight: 500; }
+.sr-r { font-size: 10px; color: var(--app-faint); font-family: var(--mono); }
+.wake-queue { border-top: 1px solid var(--app-line); padding-top: 7px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--app-muted); }
+
+/* Shared Overlays */
+.cmdk-pop {
+  position: absolute; right: 12px; bottom: 42px; width: 226px; border-radius: 10px;
+  background: var(--app-solid); border: 1px solid var(--app-rim); box-shadow: 0 18px 44px rgba(0, 0, 0, 0.50);
+  padding: 5px; display: flex; flex-direction: column; gap: 2px; z-index: 25; transform-origin: bottom right;
+  opacity: 0; transform: scale(0.94) translateY(6px); pointer-events: none;
+  transition: opacity 150ms var(--ease-out), transform 190ms var(--ease-spring);
+}
+.cmdk-pop.open { opacity: 1; transform: scale(1) translateY(0); pointer-events: auto; }
+.cmdk-item { appearance: none; border: 0; background: transparent; color: var(--app-ink); font: 400 11.5px/1 var(--sans); padding: 7.5px 8px; border-radius: 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; text-align: left; }
+@media (hover: hover) and (pointer: fine) { .cmdk-item:hover { background: var(--app-elev); } }
+.cmdk-sep { height: 1px; background: var(--app-line); margin: 3px 4px; }
+
+.drawer-scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.34); opacity: 0; pointer-events: none; transition: opacity 200ms var(--ease-out); z-index: 28; }
+.drawer-scrim.open { opacity: 1; pointer-events: auto; }
+.fleet-drawer {
+  position: absolute; top: 0; right: 0; bottom: 0; width: min(296px, 88%);
+  background: var(--app-solid); border-left: 1px solid var(--app-rim); box-shadow: -18px 0 42px rgba(0, 0, 0, 0.42);
+  padding: 12px; display: flex; flex-direction: column; gap: 8px; z-index: 30;
+  transform: translate3d(100%, 0, 0); transition: transform 240ms var(--ease-drawer);
+}
+.fleet-drawer.open { transform: translate3d(0, 0, 0); }
+.drawer-hdr { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600; }
+.drawer-close { appearance: none; border: 1px solid var(--app-line); background: transparent; color: var(--app-muted); width: 24px; height: 24px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.drawer-search { width: 100%; border: 1px solid var(--app-line); background: var(--app-hover); color: var(--app-ink); border-radius: 7px; padding: 6.5px 9px; font: 400 11.5px/1.2 var(--sans); outline: none; }
+.drawer-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.drawer-row { appearance: none; border: 0; background: transparent; color: var(--app-ink); padding: 6.5px 8px; border-radius: 7px; display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; text-align: left; font-size: 11.5px; }
+.drawer-row[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-ink); }
+@media (hover: hover) and (pointer: fine) { .drawer-row:hover:not([aria-selected="true"]) { background: var(--app-hover); } }
+
+/* Mobile Surface (iOS + Android) */
+.mobile-pair { width: 100%; max-width: 654px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; position: relative; z-index: 2; }
+@media (max-width: 560px) { .mobile-pair { grid-template-columns: minmax(0, 1fr); max-width: 318px; } }
+.phone { border-radius: 30px; background: var(--app-solid); border: 1px solid var(--app-rim); box-shadow: var(--app-shadow); overflow: hidden; display: flex; flex-direction: column; color: var(--app-ink); min-height: 492px; }
+.phone-top { padding: 10px 15px 6px; display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.dyn-island { background: #050608; color: #f4f6fa; padding: 3.5px 10px; border-radius: 999px; font: 500 10px/1 var(--mono); display: inline-flex; align-items: center; gap: 6px; }
+.android-cam { width: 10px; height: 10px; border-radius: 50%; background: #050608; border: 1px solid var(--app-line); }
+.phone-hdr { padding: 4px 14px 8px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--app-line); }
+.phone-hdr strong { font-size: 14px; font-weight: 600; }
+.mini-pill { font: 500 10px/1 var(--mono); color: var(--app-muted); background: var(--app-elev); padding: 4px 7px; border-radius: 999px; }
+.ios-peers { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px 4px; gap: 6px; }
+.ios-peer-btn { appearance: none; border: 1px solid var(--app-line); background: var(--app-hover); color: var(--app-ink); width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.ios-peer-btn.active { border-color: var(--accent-bright); background: var(--accent-soft); color: var(--accent-ink); }
+.masonry { flex: 1; padding: 8px 12px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 74px; gap: 8px; }
+.m-tile { border-radius: 13px; border: 1px solid var(--app-line); background: var(--app-hover); padding: 9px; display: flex; flex-direction: column; justify-content: space-between; cursor: pointer; text-align: left; color: var(--app-ink); overflow: hidden; }
+.m-tile.tall { grid-row: span 2; padding: 0; }
+.m-tile.cobalt { background: linear-gradient(155deg, #1d70ff, #0f62fe); color: #fff; border-color: transparent; }
+.m-foot { display: flex; align-items: center; justify-content: space-between; font-size: 9px; font-family: var(--mono); width: 100%; }
+.ios-capsule { margin: 0 14px 12px; height: 34px; border-radius: 999px; background: var(--app-elev); border: 1px solid var(--app-rim); display: flex; align-items: center; justify-content: space-between; padding: 0 13px; font-size: 11px; color: var(--app-muted); }
+.m3-body { flex: 1; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.m3-card { border-radius: 13px; background: var(--app-hover); border: 1px solid var(--app-line); padding: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.m3-chat { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 7px; }
+.chat-bubble { align-self: flex-start; max-width: 84%; border-radius: 14px 14px 14px 4px; background: var(--app-elev); padding: 8px 10px; font-size: 11.5px; line-height: 1.38; }
+.chat-in { border-radius: 999px; border: 1px solid var(--app-line); padding: 8px 12px; font-size: 11px; color: var(--app-muted); }
+.chat-in.filled { color: var(--app-ink); border-color: var(--accent-bright); background: var(--accent-soft); }
+.ime-strip { height: 44px; border-top: 1px solid var(--app-line); background: var(--app-panel); padding: 0 8px; display: flex; align-items: center; gap: 6px; overflow-x: auto; }
+.ime-chip { appearance: none; border: 1px solid var(--app-line); background: var(--app-solid); color: var(--app-ink); height: 30px; padding: 0 10px; border-radius: 999px; font: 500 10.5px/1 var(--mono); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; }
+.gboard { padding: 7px 6px 10px; background: var(--app-solid); border-top: 1px solid var(--app-line); display: flex; flex-direction: column; gap: 4px; }
+.kb-row { display: flex; justify-content: center; gap: 3px; }
+.kb-key { flex: 1; max-width: 24px; height: 22px; border-radius: 4px; background: var(--app-elev); color: var(--app-muted); font-size: 9.5px; display: flex; align-items: center; justify-content: center; }
+
+.toast {
+  position: absolute; left: 50%; bottom: 42px; transform: translate3d(-50%, 10px, 0) scale(0.96);
+  background: var(--app-solid); color: var(--app-ink); border: 1px solid var(--app-rim);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.48); padding: 6.5px 11px; border-radius: 999px;
+  font-size: 11px; display: inline-flex; align-items: center; gap: 8px;
+  opacity: 0; pointer-events: none; z-index: 60; white-space: nowrap; max-width: calc(100% - 24px);
+  transition: opacity 160ms var(--ease-out), transform 200ms var(--ease-spring);
+}
+.toast.show { opacity: 1; pointer-events: auto; transform: translate3d(-50%, 0, 0) scale(1); }
+.toast button { appearance: none; border: 0; background: var(--accent-soft); color: var(--accent-ink); font: 600 10.5px/1 var(--sans); padding: 3.5px 7px; border-radius: 999px; cursor: pointer; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+</style>
+</head>
+<body>
+<div class="studio">
+  <div class="ctl-bar">
+    <div class="ctl-l">
+      <span class="ctl-title">UniSync Inline Stream</span>
+      <div class="seg" role="group" aria-label="Fleet scale">
+        <button class="fleet-btn" data-scale="4" aria-pressed="true">4 Devices</button>
+        <button class="fleet-btn" data-scale="32" aria-pressed="false">32 Fleet</button>
+      </div>
+    </div>
+    <div class="ctl-r">
+      <div class="seg" role="tablist" aria-label="Operating system">
+        <button class="os-btn" role="tab" data-os="win11" aria-selected="true">Win 11</button>
+        <button class="os-btn" role="tab" data-os="linux" aria-selected="false">Linux</button>
+        <button class="os-btn" role="tab" data-os="macos" aria-selected="false">macOS</button>
+        <button class="os-btn" role="tab" data-os="mobile" aria-selected="false">Mobile</button>
+      </div>
+      <button class="theme-btn" id="theme-toggle" title="Toggle Dark and Light" aria-label="Toggle Dark and Light">
+        <svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="stage" id="stage">
+    <div class="os-bar mac-only" aria-hidden="true">
+      <div class="bar-l"><strong>UniSync</strong><span>File</span><span>Edit</span><span>Peers</span></div>
+      <div class="bar-r"><span>LAN 1.1 ms</span><span>00:38</span></div>
+    </div>
+    <div class="os-bar linux-only" aria-hidden="true">
+      <div class="bar-l"><span>Activities</span></div>
+      <span>00:38</span>
+      <div class="bar-r"><span>Wayland</span><span>LAN</span></div>
+    </div>
+
+    <!-- SURFACE 1: ZERO-EYE-TRAVEL 2-COLUMN INLINE STREAM -->
+    <div class="app-win" id="surface-workspace">
+      <div class="win-chrome">
+        <div class="chrome-l">
+          <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <button class="rail-btn" id="rail-toggle-btn" title="Toggle Fleet Rail" aria-label="Toggle Fleet Rail">
+            <svg class="ico" style="width:12px;height:12px;" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M6 2.5v11"/></svg>
+          </button>
+          <span class="win-brand">
+            <svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" stroke-dasharray="14 5"/><circle cx="8" cy="8" r="2"/></svg>
+            UniSync
+          </span>
+        </div>
+
+        <div class="mode-pills" role="tablist" aria-label="UniSync surface">
+          <button class="mode-pill" role="tab" data-mode="workspace" aria-selected="true">Workspace</button>
+          <button class="mode-pill" role="tab" data-mode="shelf" aria-selected="false">Shelf</button>
+          <button class="mode-pill" role="tab" data-mode="beam" aria-selected="false">Beam</button>
+        </div>
+
+        <div class="chrome-r">
+          <span class="win-caps" aria-hidden="true">
+            <svg class="ico" style="width:10px;height:10px;" viewBox="0 0 12 12"><path d="M2 6h8"/></svg>
+            <svg class="ico" style="width:10px;height:10px;" viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1"/></svg>
+            <svg class="ico" style="width:10px;height:10px;" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3 3 9"/></svg>
+          </span>
+          <span class="linux-close" aria-hidden="true"><svg class="ico" style="width:9px;height:9px;" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3 3 9"/></svg></span>
+        </div>
+      </div>
+
+      <div class="cmd-bar">
+        <svg class="ico" style="color:var(--app-faint);width:14px;height:14px;" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8 14 14"/></svg>
+        <input class="cmd-input" id="search-input" type="text" placeholder="Filter clipboard, code, files..." aria-label="Search clipboard" />
+        <button class="capture-btn" id="sim-copy-btn" title="Simulate smart copy (JWT, JSON, Email)">
+          <svg class="ico" style="width:11px;height:11px;" viewBox="0 0 16 16"><path d="M9 2 4 9h4l-1 5 5-7H8Z"/></svg>
+          <span>Smart Copy</span>
+        </button>
+        <div class="peer-strip" id="peer-strip">
+          <button class="peer-dot-btn" data-peer="all" aria-pressed="true" title="All devices"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="1.5"/></svg><span class="beam-ring"></span></button>
+          <button class="peer-dot-btn" data-peer="PraBookPro" aria-pressed="false" title="PraBookPro · 1.1 ms"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="7.5" rx="1.4"/><path d="M1.5 12.5h13"/></svg><span class="live"></span><span class="beam-ring"></span></button>
+          <button class="peer-dot-btn" data-peer="PrabeshPC" aria-pressed="false" title="PrabeshPC · 1.4 ms"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="8.5" rx="1.3"/><path d="M6 13.5h4M8 11v2.5"/></svg><span class="live"></span><span class="beam-ring"></span></button>
+          <button class="peer-dot-btn peer-extra" data-peer="ThinkPad X1" aria-pressed="false" title="ThinkPad X1 · 1.8 ms"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="7.5" rx="1.2"/><path d="M5 12.5h6"/></svg><span class="live"></span><span class="beam-ring"></span></button>
+          <button class="peer-dot-btn peer-extra" data-peer="iPhone 16 Pro" aria-pressed="false" title="iPhone 16 Pro · 3.4 ms"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="4.6" y="1.8" width="6.8" height="12.4" rx="1.6"/><path d="M7.2 12h1.6"/></svg><span class="live"></span><span class="beam-ring"></span></button>
+          <button class="fleet-more-btn hidden" id="fleet-more-btn" title="Open 32-device fleet">+29</button>
+        </div>
+      </div>
+
+      <div class="ws-body">
+        <aside class="ws-rail" aria-label="Device fleet">
+          <div class="rail-top">
+            <input class="rail-search hidden" id="rail-search" type="text" placeholder="Filter 32 peers..." aria-label="Filter fleet peers" />
+            <div class="rail-sec-t"><span>Fleet</span><span id="rail-count" style="font-family:var(--mono);">4/5</span></div>
+            <div class="rail-scroll">
+              <div class="rail-glide" id="rail-glide" aria-hidden="true"></div>
+              <div class="rail-win-bar" id="rail-win-bar" aria-hidden="true"></div>
+              <div id="rail-list"></div>
+            </div>
+          </div>
+          <button class="mini-drop-card" id="mini-drop-card" title="Open Ambient Beam with staged files">
+            <span class="mini-stack" aria-hidden="true"><i class="ms-l1"></i><i class="ms-l2"></i><i class="ms-l3">3</i></span>
+            <span style="min-width:0;">
+              <strong style="display:block;font-size:11px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Drop Stage</strong>
+              <span style="display:block;font-size:10px;color:var(--app-faint);font-family:var(--mono);">16.8 MB · Beam</span>
+            </span>
+          </button>
+        </aside>
+
+        <!-- SINGLE CALM FOCAL STREAM WITH INLINE EXPANDABLE DROPDOWN -->
+        <div class="stream-pane">
+          <div class="sas-inline" id="sas-inline">
+            <div class="sas-txt">
+              <strong>Surface 7 · SAS <span style="font-family:var(--mono);color:var(--accent-ink);white-space:nowrap;">719-404</span></strong>
+              <span class="sas-sub">Verify to complete Circle sync</span>
+            </div>
+            <button class="act-btn sm" id="ws-sas-verify">Verify</button>
+          </div>
+
+          <div class="lens-row">
+            <div class="lens-bar" id="lens-bar">
+              <button class="lens-link" aria-selected="true" data-lens="all">All</button>
+              <button class="lens-link" aria-selected="false" data-lens="pinned"><span class="pb-dot" style="background:#ef4444;"></span>Pinned</button>
+              <button class="lens-link" aria-selected="false" data-lens="code"><span class="pb-dot" style="background:#3b82f6;"></span>Code</button>
+              <button class="lens-link" aria-selected="false" data-lens="media"><span class="pb-dot" style="background:#22c55e;"></span>Design</button>
+              <span class="lens-indicator" id="lens-indicator" aria-hidden="true"></span>
+            </div>
+          </div>
+
+          <div class="stream-list" id="clip-list" role="listbox" aria-label="Synced clipboard stream"></div>
+        </div>
+      </div>
+
+      <div class="win-foot">
+        <div class="foot-l">
+          <span class="s-dot"></span>
+          <span class="foot-txt" id="foot-status">Direct LAN · Limit 10 MB · Click row to expand inline</span>
+        </div>
+        <div class="foot-r">
+          <button class="foot-btn" id="btn-primary-dyn"><span id="foot-dyn-label">Copy #0F62FE</span> <span class="kbd">Enter</span></button>
+          <button class="foot-btn muted" id="btn-actions">Actions <span class="kbd">Cmd K</span></button>
+        </div>
+      </div>
+
+      <div class="cmdk-pop" id="cmdk-pop" role="menu">
+        <button class="cmdk-item" data-cmd="primary"><span id="cmdk-primary-lbl">Copy #0F62FE</span><span class="kbd">Enter</span></button>
+        <button class="cmdk-item" data-cmd="toggle-exp"><span>Expand / Collapse inline</span><span class="kbd">Space</span></button>
+        <button class="cmdk-item" data-cmd="sim-copy"><span>Simulate Smart Copy (JWT/JSON)</span><span class="kbd">C</span></button>
+        <div class="cmdk-sep"></div>
+        <button class="cmdk-item" data-cmd="mode-shelf"><span>Switch to Edge Shelf</span><span class="kbd">2</span></button>
+        <button class="cmdk-item" data-cmd="mode-beam"><span>Switch to Ambient Beam</span><span class="kbd">3</span></button>
+      </div>
+
+      <div class="drawer-scrim" id="ws-drawer-scrim"></div>
+      <aside class="fleet-drawer" id="ws-fleet-drawer" aria-label="Search 32 fleet devices">
+        <div class="drawer-hdr">
+          <span id="ws-drawer-title">Fleet (32 devices)</span>
+          <button class="drawer-close" id="ws-drawer-close" aria-label="Close"><svg class="ico" style="width:12px;height:12px;" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4 4 12"/></svg></button>
+        </div>
+        <input class="drawer-search" id="ws-drawer-search" type="text" placeholder="Search machines by name or OS..." />
+        <div class="drawer-list" id="ws-drawer-list"></div>
+      </aside>
+    </div>
+
+    <!-- SURFACE 2: SPATIAL EDGE SHELF -->
+    <div class="shelf-scene hidden" id="surface-shelf">
+      <article class="bg-doc-win">
+        <div class="doc-chrome">
+          <span>release-architecture.md</span>
+          <div style="display:inline-flex;align-items:center;gap:6px;">
+            <span style="font-family:var(--mono);font-size:10px;color:var(--app-faint);" id="shelf-limit-badge">Auto-sync ≤ 10 MB</span>
+            <button class="act-btn sm ghost" id="dock-peek-btn">Peek Dock</button>
+          </div>
+        </div>
+        <div class="doc-body">
+          <div class="doc-h">Zero-Eye-Travel Continuity &amp; Smart Actions</div>
+          <p class="doc-p">Click any translucent receipt circle for per-device acks, or use any card's smart action pill.</p>
+          <div class="doc-slot" id="doc-slot">
+            <span id="doc-slot-txt">Primary Cobalt #0F62FE<span class="caret"></span></span>
+            <span style="font-size:10px;color:var(--app-faint);" id="doc-slot-src">PraBookPro</span>
+          </div>
+        </div>
+      </article>
+
+      <section class="spatial-dock" id="spatial-dock" aria-label="UniSync Edge Shelf">
+        <div class="shelf-nav">
+          <div class="pinboards" id="pinboards" role="tablist">
+            <button class="pb-btn" role="tab" data-pb="all" aria-selected="true">Clipboard</button>
+            <button class="pb-btn" role="tab" data-pb="pinned" aria-selected="false"><span class="pb-dot" style="background:#ef4444;"></span>Pinned</button>
+            <button class="pb-btn" role="tab" data-pb="code" aria-selected="false"><span class="pb-dot" style="background:#3b82f6;"></span>Code</button>
+            <button class="pb-btn" role="tab" data-pb="media" aria-selected="false"><span class="pb-dot" style="background:#22c55e;"></span>Design</button>
+            <span class="pb-underline" id="pb-underline" aria-hidden="true"></span>
+          </div>
+          <div class="mode-pills" role="tablist" aria-label="Switch surface">
+            <button class="mode-pill" role="tab" data-mode="workspace" aria-selected="false">Workspace</button>
+            <button class="mode-pill" role="tab" data-mode="shelf" aria-selected="true">Shelf</button>
+            <button class="mode-pill" role="tab" data-mode="beam" aria-selected="false">Beam</button>
+          </div>
+        </div>
+        <div class="shelf-track" id="shelf-track"></div>
+      </section>
+    </div>
+
+    <!-- SURFACE 3: AMBIENT BEAM -->
+    <div class="beam-panel hidden" id="surface-beam">
+      <div class="win-chrome">
+        <div class="chrome-l">
+          <span class="mac-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="win-brand">
+            <svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" stroke-dasharray="14 5"/><circle cx="8" cy="8" r="2"/></svg>
+            UniSync · Ambient Beam
+          </span>
+        </div>
+        <div class="mode-pills" role="tablist" aria-label="Switch surface">
+          <button class="mode-pill" role="tab" data-mode="workspace" aria-selected="false">Workspace</button>
+          <button class="mode-pill" role="tab" data-mode="shelf" aria-selected="false">Shelf</button>
+          <button class="mode-pill" role="tab" data-mode="beam" aria-selected="true">Beam</button>
+        </div>
+        <div class="chrome-r">
+          <button class="act-btn sm ghost" id="beam-open-drawer">All Peers</button>
+        </div>
+      </div>
+
+      <div class="beam-body">
+        <div>
+          <div class="peers-hdr" style="margin-bottom:8px;">
+            <span id="beam-peers-title">Nearby &amp; linked peers · Direct LAN</span>
+            <span style="font-family:var(--mono);font-size:10.5px;color:var(--app-faint);">Tap target · Send instant</span>
+          </div>
+          <div class="blip-peers" id="blip-peers"></div>
+        </div>
+
+        <div class="beam-grid">
+          <div class="dropover-squircle" id="dropover-squircle" role="button" tabindex="0">
+            <div class="stack-visual" aria-hidden="true">
+              <div class="stack-card c1"><span>PDF</span><span>14.2M</span></div>
+              <div class="stack-card c2"><span>PNG</span><span>2.6M</span></div>
+              <div class="stack-card c3"><strong>3 items</strong><span>16.8 MB</span></div>
+            </div>
+            <div>
+              <div style="font-size:12px;font-weight:600;">Staged Drop Stack</div>
+              <div style="font-size:10.5px;color:var(--app-muted);margin-top:2px;" id="drop-sub">Hover or click stack to fan · LAN 1.4 ms</div>
+            </div>
+            <button class="act-btn" id="drop-send-btn">Beam Stack to PrabeshPC</button>
+          </div>
+
+          <div class="blip-sheet">
+            <div class="sheet-head">
+              <strong id="sheet-peer-name">PrabeshPC · Windows 11</strong>
+              <span id="sheet-peer-state">Online · 1.4 ms</span>
+            </div>
+            <div class="sheet-actions">
+              <button class="sheet-row" data-blip-act="Clipboard (#0F62FE)"><span class="sr-l">Send Clipboard</span><span class="sr-r">#0F62FE</span></button>
+              <button class="sheet-row" data-blip-act="release-notes-v2.4.pdf"><span class="sr-l">Send Files</span><span class="sr-r">14.2 MB</span></button>
+              <button class="sheet-row" data-blip-act="Screen Capture"><span class="sr-l">Capture &amp; Beam</span><span class="sr-r">PNG</span></button>
+              <button class="sheet-row" data-blip-act="Active Tab"><span class="sr-l">Handoff Tab</span><span class="sr-r">linear.app</span></button>
+            </div>
+            <div class="wake-queue hidden" id="wake-queue">
+              <span id="wake-count-txt">1 encrypted item waiting for Surface 7</span>
+              <button class="act-btn sm" id="wake-sim-btn">Wake</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="drawer-scrim" id="beam-drawer-scrim"></div>
+      <aside class="fleet-drawer" id="beam-fleet-drawer" aria-label="Search beam targets">
+        <div class="drawer-hdr">
+          <span id="beam-drawer-title">Fleet (32 devices)</span>
+          <button class="drawer-close" id="beam-drawer-close" aria-label="Close"><svg class="ico" style="width:12px;height:12px;" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4 4 12"/></svg></button>
+        </div>
+        <input class="drawer-search" id="beam-drawer-search" type="text" placeholder="Search 32 devices..." />
+        <div class="drawer-list" id="beam-drawer-list"></div>
+      </aside>
+    </div>
+
+    <!-- MOBILE VIEW (iOS 26 + Android M3) -->
+    <div class="mobile-pair hidden" id="surface-mobile">
+      <div class="phone">
+        <div class="phone-top">
+          <span>9:41</span>
+          <div class="dyn-island"><span class="s-dot"></span><span>842 910</span><span id="ios-sec" style="opacity:.72;">24s</span></div>
+          <span>5G</span>
+        </div>
+        <div class="phone-hdr">
+          <strong>UniSync</strong>
+          <span class="mini-pill" id="ios-fleet-pill">4 online</span>
+        </div>
+        <div class="ios-peers">
+          <button class="ios-peer-btn active" data-mob-peer="All" title="All"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="1.5"/></svg></button>
+          <button class="ios-peer-btn" data-mob-peer="PraBookPro" title="PraBookPro"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="7.5" rx="1.4"/><path d="M1.5 12.5h13"/></svg></button>
+          <button class="ios-peer-btn" data-mob-peer="PrabeshPC" title="PrabeshPC"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="8.5" rx="1.3"/><path d="M6 13.5h4M8 11v2.5"/></svg></button>
+          <button class="ios-peer-btn" data-mob-peer="ThinkPad X1" title="ThinkPad X1"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="7.5" rx="1.2"/><path d="M5 12.5h6"/></svg></button>
+          <button class="ios-peer-btn" data-mob-peer="Surface 7" title="Surface 7"><svg class="ico" style="width:13px;height:13px;" viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="9" rx="1.2"/></svg></button>
+        </div>
+        <div class="masonry">
+          <button class="m-tile cobalt" data-mob-copy="#0F62FE">
+            <span style="font-size:9.5px;opacity:.86;">Figma · 5.1:1 AA</span>
+            <strong style="font-family:var(--mono);font-size:14px;">#0F62FE</strong>
+            <span class="m-foot" style="color:#fff;"><span>Copy OKLCH</span><span style="width:12px;height:12px;border-radius:50%;background:rgba(255,255,255,0.22);display:inline-flex;align-items:center;justify-content:center;font-size:7px;">✓✓</span></span>
+          </button>
+          <button class="m-tile tall" data-mob-copy="OCR: UNISYNC v2.4" aria-label="Extract text from dusk image">
+            <svg viewBox="0 0 180 220" style="width:100%;height:100%;display:block;" preserveAspectRatio="xMidYMid slice">
+              <defs><linearGradient id="uMobSky7" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#163254"/><stop offset="60%" stop-color="#2b557a"/><stop offset="100%" stop-color="#d1845b"/></linearGradient></defs>
+              <rect width="180" height="220" fill="url(#uMobSky7)"/><circle cx="128" cy="112" r="24" fill="#f3c594" opacity="0.88"/>
+              <path d="M0 165 Q50 132 98 154 T180 146 L180 220 L0 220Z" fill="#0f1c2e"/><path d="M0 184 Q74 160 180 178 L180 220 L0 220Z" fill="#09101a"/>
+            </svg>
+          </button>
+          <button class="m-tile" data-mob-copy="842 910 (Auto-Filled & Burned)">
+            <span style="font-size:9.5px;color:var(--app-muted);">GitHub 2FA</span>
+            <strong style="font-family:var(--mono);font-size:15.5px;letter-spacing:.05em;">842 910</strong>
+            <span class="m-foot"><span style="color:var(--ok);">Fill &amp; Burn</span><span class="tick-circle rc-all"><svg class="tc-svg" viewBox="0 0 13 11"><path d="M1.2 6 3.5 8.4 8.2 2.8"/><path d="M4.8 6 7.1 8.4 11.8 2.8"/></svg></span></span>
+          </button>
+          <button class="m-tile" id="mob-pdf-tile">
+            <span style="font-size:9.5px;color:var(--app-muted);">release-notes.pdf</span>
+            <strong style="font-size:11px;font-family:var(--mono);" id="mob-pdf-lbl">14.2 MB · Limit</strong>
+            <span class="m-foot"><span style="color:var(--accent-ink);">Download</span><span class="tick-circle rc-limit"><svg class="tc-svg" viewBox="0 0 12 12"><path d="M6 2.5v6.5M3.3 6.5 6 9.2l2.7-2.7"/></svg></span></span>
+          </button>
+          <button class="m-tile" data-mob-copy="transport.rs">
+            <span style="font-size:9.5px;color:var(--app-muted);">Rust · Zed</span>
+            <code style="font-family:var(--mono);font-size:9.5px;line-height:1.4;">Lan(ms) =&gt;<br>DirectLan</code>
+            <span class="m-foot"><span style="color:var(--app-faint);">Paste code</span><span class="tick-circle rc-online"><svg class="tc-svg" viewBox="0 0 13 11"><path d="M1.2 6 3.5 8.4 8.2 2.8"/><path d="M4.8 6 7.1 8.4 11.8 2.8"/></svg></span></span>
+          </button>
+        </div>
+        <div class="ios-capsule">
+          <svg class="ico" style="width:14px;height:14px;" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+          <span>Shelf · Beam</span>
+          <svg class="ico" style="width:14px;height:14px;" viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg>
+        </div>
+      </div>
+
+      <div class="phone">
+        <div class="phone-top"><span>9:41</span><div class="android-cam"></div><span>Wi-Fi</span></div>
+        <div class="phone-hdr"><strong>Messages</strong><span class="mini-pill">UniSync IME</span></div>
+        <div class="m3-body">
+          <div class="m3-card">
+            <div><strong style="display:block;font-size:11.5px;">release-notes-v2.4.pdf</strong><span style="font-size:10px;color:var(--app-muted);">14.2 MB · Above 10 MB limit</span></div>
+            <button class="act-btn sm ghost" id="m3-pull-btn">Download</button>
+          </div>
+          <div class="m3-chat">
+            <div class="chat-bubble">Tap any 44dp IME clip below to insert directly.</div>
+            <div class="chat-in" id="ime-target">Tap any 44dp IME clip below...</div>
+          </div>
+        </div>
+        <div class="ime-strip">
+          <button class="ime-chip" data-ime="842 910"><span>842 910</span><span style="color:var(--ok);">Burn</span></button>
+          <button class="ime-chip" data-ime="#0F62FE"><span class="color-dot" style="background:#0f62fe;width:9px;height:9px;"></span><span>#0F62FE</span></button>
+          <button class="ime-chip" data-ime="release-notes-v2.4.pdf"><span>Download PDF</span></button>
+        </div>
+        <div class="gboard" aria-hidden="true">
+          <div class="kb-row"><span class="kb-key">q</span><span class="kb-key">w</span><span class="kb-key">e</span><span class="kb-key">r</span><span class="kb-key">t</span><span class="kb-key">y</span><span class="kb-key">u</span><span class="kb-key">i</span><span class="kb-key">o</span><span class="kb-key">p</span></div>
+          <div class="kb-row"><span class="kb-key">a</span><span class="kb-key">s</span><span class="kb-key">d</span><span class="kb-key">f</span><span class="kb-key">g</span><span class="kb-key">h</span><span class="kb-key">j</span><span class="kb-key">k</span><span class="kb-key">l</span><span class="kb-key">del</span></div>
+          <div class="kb-row"><span class="kb-key">up</span><span class="kb-key">z</span><span class="kb-key">x</span><span class="kb-key">c</span><span class="kb-key">v</span><span class="kb-key">b</span><span class="kb-key">n</span><span class="kb-key">m</span><span class="kb-key">.</span><span class="kb-key">go</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shared Floating Per-Device Delivery Receipt Popover -->
+    <div class="receipt-pop" id="receipt-pop" role="dialog" aria-label="Delivery receipt breakdown">
+      <div class="rp-head"><strong id="rp-title">Delivery Receipts</strong><span id="rp-count">4/5</span></div>
+      <div class="rp-rows" id="rp-rows"></div>
+      <div class="rp-foot"><span id="rp-foot-txt">Tinted circle = 100% Circle acked</span><span style="font-family:var(--mono);">E2EE</span></div>
+    </div>
+
+    <div class="os-taskbar win-only" aria-hidden="true">
+      <div class="bar-l"><span style="font-size:10.5px;opacity:.78;">Windows 11 · UniSync Inline Stream</span></div>
+      <div class="tb-icons"><span class="tb-dot"></span><span class="tb-dot"></span><span class="tb-dot active"></span><span class="tb-dot"></span></div>
+      <div class="bar-r">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.5" stroke-dasharray="14 5"/><circle cx="8" cy="8" r="2"/></svg>
+        <span>00:38</span>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite">
+      <span id="toast-msg">Copied</span>
+      <button id="toast-undo" class="hidden">Undo (60s)</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const ITEMS = [
+  { id: "color", kind: "color", group: "Pinned", pinned: true, pb: ["all", "pinned", "media"], type: "media", title: "#0F62FE · Primary Cobalt", time: "now", device: "PraBookPro", shortDev: "PraBookPro", size: "5.1:1 AA", sizeMb: 0.001, app: "Figma", route: "Direct LAN · 1.1 ms", sha: "9f3b...a10c", icon: "dot", color: "#0f62fe", receipt: "all", pasteVal: "#0F62FE /* Primary Cobalt */" },
+  { id: "otp", kind: "otp", group: "Pinned", pinned: true, pb: ["all", "pinned"], type: "all", title: "842 910 · GitHub 2FA", time: "24s", device: "iPhone 16 Pro", shortDev: "iPhone 16", size: "Burn", sizeMb: 0.001, app: "Messages", route: "Peer Mesh · 3.4 ms", sha: "ephemeral", icon: "key", receipt: "all", pasteVal: "842 910" },
+  { id: "art", kind: "image", group: "Today", pinned: false, pb: ["all", "media"], type: "media", title: "hero-dusk-grid.png", time: "3m", device: "PraBookPro", shortDev: "PraBookPro", size: "1440×900", sizeMb: 1.8, app: "Preview", route: "Direct LAN · 1.1 ms", sha: "4e81...c92d", icon: "img", receipt: "online", pasteVal: "![Dusk Grid](hero-dusk-grid.png)" },
+  { id: "code", kind: "code", group: "Today", pinned: false, pb: ["all", "code"], type: "code", title: "transport.rs · best_route()", time: "8m", device: "ThinkPad X1", shortDev: "ThinkPad", size: "Rust", sizeMb: 0.002, app: "Zed", route: "Direct LAN · 1.8 ms", sha: "7c20...e55b", icon: "code", receipt: "online", pasteVal: "Lan(ms) if ms < 8 => Route::DirectLan" },
+  { id: "pdf", kind: "file", group: "Today", pinned: false, pb: ["all", "pinned"], type: "all", title: "release-notes-v2.4.pdf", time: "19m", device: "PrabeshPC", shortDev: "PrabeshPC", size: "14.2 MB", sizeMb: 14.2, app: "Explorer", route: "Direct LAN · Lazy", sha: "2d94...b71a", icon: "file", receipt: "online", pasteVal: "[release-notes-v2.4.pdf · 14.2 MB]" },
+  { id: "link", kind: "url", group: "Today", pinned: false, pb: ["all"], type: "all", title: "linear.app/changelog?utm=x", time: "42m", device: "iPhone 16 Pro", shortDev: "iPhone 16", size: "HTTPS", sizeMb: 0.001, app: "Safari", route: "Peer Mesh · 4.1 ms", sha: "1a4d...f08e", icon: "link", receipt: "local", pasteVal: "https://linear.app/changelog" }
+];
+
+const CORE_PEERS = [
+  { id: "PraBookPro", os: "macOS", ms: "1.1 ms", online: true, glyph: "laptop" },
+  { id: "PrabeshPC", os: "Windows 11", ms: "1.4 ms", online: true, glyph: "desktop" },
+  { id: "ThinkPad X1", os: "Linux", ms: "1.8 ms", online: true, glyph: "laptop" },
+  { id: "iPhone 16 Pro", os: "iOS", ms: "3.4 ms", online: true, glyph: "phone" },
+  { id: "Surface 7", os: "Windows 11", ms: "sleep", online: false, glyph: "desktop" }
+];
+
+const EXTRA_27 = Array.from({ length: 27 }, (_, i) => {
+  const names = ["mac-studio", "ubuntu-build", "win-render", "fedora-dev", "arch-lab", "ipad-pro", "pixel-qa", "nix-runner", "debian-edge"];
+  const oses = ["macOS", "Linux", "Windows 11", "Linux", "Linux", "iPadOS", "Android", "Linux", "Linux"];
+  const glyphs = ["desktop", "desktop", "desktop", "laptop", "desktop", "phone", "phone", "desktop", "desktop"];
+  const idx = i % names.length;
+  const on = i < 22;
+  return { id: `${names[idx]}-${String(i + 6).padStart(2, "0")}`, os: oses[idx], ms: on ? `${(1.1 + (i % 6) * 0.4).toFixed(1)} ms` : "sleep", online: on, glyph: glyphs[idx] };
+});
+
+const COLOR_FMTS = ["#0F62FE", "oklch(0.55 0.24 262)", "rgb(15, 98, 254)", "--color-cobalt: #0F62FE;"];
+
+const state = {
+  os: "win11",
+  mode: "workspace",
+  fleet: 4,
+  railOpen: true,
+  dock: "open",
+  peer: "all",
+  beamPeer: "PrabeshPC",
+  lens: "all",
+  pb: "all",
+  query: "",
+  railQuery: "",
+  drawerQuery: "",
+  focusedId: "pdf",
+  expandedId: "pdf",
+  otpSec: 24,
+  otpBurned: false,
+  sizeLimitMb: 10,
+  pdfPulled: false,
+  pdfKeepOffline: false,
+  ocrExtracted: false,
+  jwtDecoded: false,
+  sasVerified: false,
+  surfaceAwake: false,
+  wakeQueue: 1,
+  colorFmt: 0,
+  simCounter: 0
+};
+
+let toastTimer = null;
+function showToast(msg, undoCb) {
+  const t = document.getElementById("toast");
+  const u = document.getElementById("toast-undo");
+  document.getElementById("toast-msg").textContent = msg;
+  if (undoCb) { u.classList.remove("hidden"); u.onclick = () => { undoCb(); t.classList.remove("show"); }; }
+  else u.classList.add("hidden");
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 3600);
+}
+
+function peerPool() {
+  const base = CORE_PEERS.map(p => (p.id === "Surface 7" && (state.surfaceAwake || state.sasVerified)) ? { ...p, online: true, ms: "2.3 ms" } : p);
+  return state.fleet === 32 ? base.concat(EXTRA_27) : base;
+}
+function isOverLimit(it) { return it.kind === "file" && it.sizeMb > state.sizeLimitMb && !state.pdfPulled; }
+function effectiveReceipt(it) {
+  if (it.receipt === "local") return "local";
+  if ((state.surfaceAwake || state.sasVerified) && state.fleet === 4 && !isOverLimit(it)) return "all";
+  return it.receipt;
+}
+
+function getSmartSpec(it) {
+  if (it.kind === "file") {
+    if (isOverLimit(it)) {
+      return {
+        label: `Download (${it.size})`,
+        shortLabel: "Download",
+        action: "file-download",
+        chips: [
+          { act: "file-download", txt: "Download 14.2 MB", primary: true },
+          { act: "file-keep", txt: "Keep Offline" },
+          { act: "file-push-all", txt: "All Online" },
+          { act: "file-raise-25", txt: "Raise Limit → 25 MB" }
+        ],
+        options: [
+          { act: "file-download", title: "Download to This Device", sub: "14.2 MB · Direct LAN (~0.5s)" },
+          { act: "file-keep", title: "Download & Keep Offline", sub: "Pinned in encrypted vault" },
+          { act: "file-push-all", title: "Download on All Online Devices", sub: "Circle override" },
+          { act: "file-raise-25", title: "Raise Auto-Sync Limit to 25 MB", sub: "Downloads automatically" }
+        ]
+      };
+    }
+    return {
+      label: "Open PDF",
+      shortLabel: "Open PDF",
+      action: "file-open",
+      chips: [
+        { act: "file-open", txt: "Open PDF", primary: true },
+        { act: "file-save-disk", txt: "Save to Downloads" },
+        { act: "file-push-all", txt: "Beam to Circle" }
+      ],
+      options: [
+        { act: "file-open", title: "Open release-notes-v2.4.pdf", sub: "Cached locally · BLAKE3 ok" },
+        { act: "file-save-disk", title: "Save Copy to Downloads", sub: "14.2 MB" }
+      ]
+    };
+  }
+  if (it.kind === "otp") {
+    return {
+      label: "Auto-Fill & Burn",
+      shortLabel: "Fill & Burn",
+      action: "otp-burn",
+      chips: [
+        { act: "otp-burn", txt: "Auto-Fill & Burn", primary: true },
+        { act: "otp-keep", txt: "Copy Only" },
+        { act: "otp-dismiss", txt: "Dismiss Everywhere" }
+      ],
+      options: [
+        { act: "otp-burn", title: "Auto-Fill & Burn Everywhere", sub: "Pastes & clears across Circle" },
+        { act: "otp-keep", title: "Copy Without Burning", sub: "Keeps live until expiry" }
+      ]
+    };
+  }
+  if (it.kind === "color") {
+    return {
+      label: `Copy ${COLOR_FMTS[state.colorFmt].split(":")[0]}`,
+      shortLabel: "Copy HEX",
+      action: "color-copy",
+      chips: [
+        { act: "color-hex", txt: "HEX", active: state.colorFmt === 0 },
+        { act: "color-oklch", txt: "OKLCH", active: state.colorFmt === 1 },
+        { act: "color-rgb", txt: "RGB", active: state.colorFmt === 2 },
+        { act: "color-css", txt: "CSS Var", active: state.colorFmt === 3 }
+      ],
+      options: [
+        { act: "color-hex", title: "Copy HEX", sub: "#0F62FE" },
+        { act: "color-oklch", title: "Copy OKLCH", sub: "oklch(0.55 0.24 262)" },
+        { act: "color-rgb", title: "Copy RGB", sub: "rgb(15, 98, 254)" },
+        { act: "color-css", title: "Copy CSS Variable", sub: "--color-cobalt: #0F62FE;" }
+      ]
+    };
+  }
+  if (it.kind === "image") {
+    return {
+      label: state.ocrExtracted ? "Copy OCR Text" : "Extract Text (OCR)",
+      shortLabel: state.ocrExtracted ? "Copy OCR" : "Extract OCR",
+      action: "img-ocr",
+      chips: [
+        { act: "img-ocr", txt: state.ocrExtracted ? "Copy OCR Text" : "Extract Text (OCR)", primary: true },
+        { act: "img-paste", txt: "Paste PNG" },
+        { act: "img-webp", txt: "Copy WebP (280 KB)" },
+        { act: "img-beam", txt: "Beam" }
+      ],
+      options: [
+        { act: "img-ocr", title: "Extract Text (Native Local OCR)", sub: "Apple Vision / WinRT" },
+        { act: "img-paste", title: "Paste Full-Res PNG", sub: "1440 × 900 · Lossless" },
+        { act: "img-webp", title: "Copy Compressed WebP", sub: "280 KB" }
+      ]
+    };
+  }
+  if (it.kind === "code") {
+    return {
+      label: "Paste Rust",
+      shortLabel: "Paste Rust",
+      action: "code-paste",
+      chips: [
+        { act: "code-paste", txt: "Paste Rust", primary: true },
+        { act: "code-plain", txt: "Plain Text" },
+        { act: "code-md", txt: "Markdown Fence" },
+        { act: "code-plugin", txt: "Format Plugin" }
+      ],
+      options: [
+        { act: "code-paste", title: "Paste Rust Snippet", sub: "Preserves indentation" },
+        { act: "code-plain", title: "Paste Plain Text", sub: "Strips formatting" },
+        { act: "code-md", title: "Copy Markdown Fence", sub: "```rust ... ```" }
+      ]
+    };
+  }
+  if (it.kind === "url") {
+    return {
+      label: "Copy Clean URL",
+      shortLabel: "Clean URL",
+      action: "url-clean",
+      chips: [
+        { act: "url-clean", txt: "Copy Clean URL (strip ?utm=)", primary: true },
+        { act: "url-open", txt: "Open" },
+        { act: "url-handoff", txt: "Handoff to PraBookPro" },
+        { act: "url-md", txt: "Markdown Link" }
+      ],
+      options: [
+        { act: "url-clean", title: "Copy Clean URL (strip ?utm=)", sub: "linear.app/changelog" },
+        { act: "url-open", title: "Open in Browser", sub: "Default browser" },
+        { act: "url-handoff", title: "Handoff Tab to PraBookPro", sub: "Opens directly on Mac" }
+      ]
+    };
+  }
+  if (it.kind === "jwt") {
+    return {
+      label: state.jwtDecoded ? "Copy Claims JSON" : "Decode JWT Locally",
+      shortLabel: "Decode JWT",
+      action: "jwt-decode",
+      chips: [
+        { act: "jwt-decode", txt: state.jwtDecoded ? "Copy Claims" : "Decode JWT Locally", primary: true },
+        { act: "jwt-copy", txt: "Copy Raw Token" }
+      ],
+      options: [{ act: "jwt-decode", title: "Decode JWT Locally", sub: "Zero network · Valid 58m" }]
+    };
+  }
+  if (it.kind === "json") {
+    return {
+      label: "Prettify JSON",
+      shortLabel: "Prettify",
+      action: "json-pretty",
+      chips: [
+        { act: "json-pretty", txt: "Prettify JSON", primary: true },
+        { act: "json-minify", txt: "Minify" }
+      ],
+      options: [{ act: "json-pretty", title: "Prettify JSON", sub: "2-space indent" }]
+    };
+  }
+  return {
+    label: "Compose Email",
+    shortLabel: "mailto:",
+    action: "email-compose",
+    chips: [
+      { act: "email-compose", txt: "Open mailto:", primary: true },
+      { act: "email-copy", txt: "Copy Address" }
+    ],
+    options: [{ act: "email-compose", title: "Open mailto:", sub: "ops@unisync.dev" }]
+  };
+}
+
+function executeSmartAction(act, itemId) {
+  closeAllMenus();
+  const it = ITEMS.find(x => x.id === (itemId || state.focusedId));
+  if (!it) return;
+
+  if (act === "file-download") return pullFile("Downloading 14.2 MB over LAN...");
+  if (act === "file-keep") { state.pdfKeepOffline = true; return pullFile("Downloading & pinning offline..."); }
+  if (act === "file-open") return showToast("Opened release-notes-v2.4.pdf");
+  if (act === "file-push-all") {
+    state.pdfPulled = true;
+    triggerPeerRipple("PraBookPro"); triggerPeerRipple("PrabeshPC"); triggerPeerRipple("ThinkPad X1");
+    syncPolicyLabels(); renderAll();
+    return showToast("Downloaded across all online devices");
+  }
+  if (act === "file-save-disk") { state.pdfPulled = true; syncPolicyLabels(); renderAll(); return showToast("Saved 14.2 MB to Downloads"); }
+  if (act === "file-raise-25") {
+    const prev = state.sizeLimitMb;
+    state.sizeLimitMb = 25; state.pdfPulled = true; syncPolicyLabels(); renderAll();
+    return showToast("Auto-sync limit raised to 25 MB · Downloaded", () => {
+      state.sizeLimitMb = prev; state.pdfPulled = false; syncPolicyLabels(); renderAll();
+    });
+  }
+
+  if (act === "otp-burn" || act === "otp-dismiss") return burnOtp();
+  if (act === "otp-keep") return showToast("Copied 842 910 (kept active)");
+  if (act === "color-copy") return showToast(`Copied ${COLOR_FMTS[state.colorFmt]}`);
+  if (act === "color-hex") { state.colorFmt = 0; renderList(); return showToast("Copied #0F62FE"); }
+  if (act === "color-oklch") { state.colorFmt = 1; renderList(); return showToast("Copied oklch(0.55 0.24 262)"); }
+  if (act === "color-rgb") { state.colorFmt = 2; renderList(); return showToast("Copied rgb(15, 98, 254)"); }
+  if (act === "color-css") { state.colorFmt = 3; renderList(); return showToast("Copied --color-cobalt: #0F62FE;"); }
+
+  if (act === "img-ocr") {
+    if (state.ocrExtracted) return showToast('Copied OCR: "UNISYNC v2.4 · ZERO-LATENCY MESH"');
+    state.ocrExtracted = true; renderAll();
+    return showToast("Extracted text locally via native OS OCR");
+  }
+  if (act === "img-paste") return showToast("Pasted lossless PNG (1440 × 900)");
+  if (act === "img-webp") return showToast("Copied WebP (280 KB)");
+  if (act === "img-beam") { triggerPeerRipple("PrabeshPC"); return showToast("Beamed image to PrabeshPC"); }
+
+  if (act === "code-paste") return showToast("Pasted Rust snippet");
+  if (act === "code-plain") return showToast("Pasted as plain text");
+  if (act === "code-md") return showToast("Copied ```rust markdown fence");
+  if (act === "code-plugin") return showToast("Formatted via unisync-plugins");
+
+  if (act === "url-open") return showToast("Opened linear.app/changelog");
+  if (act === "url-clean") return showToast("Copied clean URL (stripped ?utm=x)");
+  if (act === "url-handoff") { triggerPeerRipple("PraBookPro"); return showToast("Handed off tab to PraBookPro"); }
+  if (act === "url-md") return showToast("Copied [Linear Changelog](...)");
+
+  if (act === "jwt-decode") {
+    if (state.jwtDecoded) return showToast('Copied JWT claims: {"sub":"circle-01"}');
+    state.jwtDecoded = true; renderList(); return showToast("Decoded JWT locally (zero network)");
+  }
+  if (act === "jwt-copy") return showToast("Copied raw Bearer JWT");
+  if (act === "json-pretty") return showToast("Prettified JSON via plugin");
+  if (act === "json-minify") return showToast("Copied minified JSON");
+  if (act === "email-compose") return showToast("Opened mailto:ops@unisync.dev");
+  if (act === "email-copy") return showToast("Copied ops@unisync.dev");
+}
+
+function tickCircleHtml(it, fresh, promoted) {
+  const r = effectiveReceipt(it);
+  const over = isOverLimit(it);
+  let cls = "rc-local";
+  let title = "Saved locally (click for receipt)";
+  let inner = `<svg class="tc-svg ${fresh ? 'fresh' : ''}" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.3 5 8.7 9.6 3.5"/></svg>`;
+  if (over) {
+    cls = "rc-limit";
+    title = `Metadata synced · Above ${state.sizeLimitMb} MB limit`;
+    inner = `<svg class="tc-svg" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.3v6.8M3.3 6.6 6 9.3l2.7-2.7"/></svg>`;
+  } else if (r === "online") {
+    cls = "rc-online";
+    title = "Delivered to all online peers · Sleeping queued";
+    inner = `<svg class="tc-svg ${fresh ? 'fresh' : ''}" viewBox="0 0 13 11" aria-hidden="true"><path d="M1.1 6 3.4 8.4 8.0 2.7"/><path d="M4.8 6 7.1 8.4 11.7 2.7"/></svg>`;
+  } else if (r === "all") {
+    cls = `rc-all${promoted ? ' promoted' : ''}`;
+    title = "Delivered to every device in your Circle";
+    inner = `<svg class="tc-svg ${fresh ? 'fresh' : ''}" viewBox="0 0 13 11" aria-hidden="true"><path d="M1.1 6 3.4 8.4 8.0 2.7"/><path d="M4.8 6 7.1 8.4 11.7 2.7"/></svg>`;
+  }
+  return `<button type="button" class="tick-circle ${cls}" data-receipt-id="${it.id}" title="${title}" aria-label="${title}">${inner}</button>`;
+}
+
+function receiptSummaryText(it) {
+  const r = effectiveReceipt(it);
+  const pool = peerPool();
+  const onlineN = pool.filter(p => p.online).length;
+  if (isOverLimit(it)) return `${onlineN}/${pool.length} meta · >${state.sizeLimitMb} MB`;
+  if (r === "local") return `Local only (1/${pool.length})`;
+  if (r === "all") return `All ${pool.length} received`;
+  return `${onlineN}/${pool.length} online · ${pool.length - onlineN} queued`;
+}
+
+function openReceiptPopover(itemId, anchorEl) {
+  closeAllMenus();
+  const it = ITEMS.find(x => x.id === itemId);
+  if (!it) return;
+  const pop = document.getElementById("receipt-pop");
+  const stage = document.getElementById("stage");
+  const r = effectiveReceipt(it);
+  const pool = peerPool();
+  const over = isOverLimit(it);
+  const onlineN = pool.filter(p => p.online).length;
+
+  document.getElementById("rp-title").textContent = it.title.length > 22 ? it.title.slice(0, 22) + "..." : it.title;
+  document.getElementById("rp-count").textContent = r === "local" ? `1/${pool.length}` : r === "all" ? `${pool.length}/${pool.length}` : `${onlineN}/${pool.length}`;
+
+  let rowsHtml = pool.slice(0, 5).map((p, idx) => {
+    let statusTxt = p.ms, dotBg = "var(--receipt-all-bg)", dotTxt = "✓";
+    if (r === "local") { statusTxt = idx === 0 ? "Origin · Saved" : "Sending..."; dotBg = "transparent"; dotTxt = idx === 0 ? "✓" : "·"; }
+    else if (!p.online) { statusTxt = "Sleeping · Queued"; dotBg = "var(--receipt-limit-bg)"; dotTxt = "◷"; }
+    else if (over && p.id !== "PrabeshPC") { statusTxt = `Lazy (>${state.sizeLimitMb} MB)`; dotBg = "var(--receipt-limit-bg)"; dotTxt = "↓"; }
+    else { statusTxt = `${p.ms} · Cached`; dotBg = r === "all" ? "var(--receipt-all-bg)" : "var(--ok-soft)"; }
+    const fg = dotBg === "var(--receipt-all-bg)" ? "var(--receipt-all-ink)" : dotBg === "var(--ok-soft)" ? "var(--ok)" : dotBg === "var(--receipt-limit-bg)" ? "var(--receipt-limit-ink)" : "var(--app-muted)";
+    const bdr = dotBg === "var(--receipt-all-bg)" ? "var(--receipt-all-ring)" : dotBg === "var(--receipt-limit-bg)" ? "var(--receipt-limit-ring)" : "var(--app-line)";
+    return `<div class="rp-row"><span class="rp-l"><span style="width:14px;height:14px;border-radius:50%;background:${dotBg};border:1px solid ${bdr};color:${fg};display:inline-flex;align-items:center;justify-content:center;font-size:8px;flex:none;">${dotTxt}</span><span>${p.id}</span></span><span class="rp-r">${statusTxt}</span></div>`;
+  }).join("");
+
+  if (pool.length > 5) {
+    const extraOn = pool.slice(5).filter(p => p.online).length;
+    rowsHtml += `<div class="rp-row" style="border-top:1px solid var(--app-line);padding-top:4px;"><span class="rp-l" style="color:var(--app-muted);">+ ${pool.length - 5} fleet peers</span><span class="rp-r">${extraOn} ok · ${pool.length - 5 - extraOn} sleep</span></div>`;
+  }
+  document.getElementById("rp-rows").innerHTML = rowsHtml;
+  document.getElementById("rp-foot-txt").textContent = over ? "Metadata synced · Click Download" : r === "all" ? "Tinted circle = 100% Circle acked" : r === "local" ? "Hollow ring = local copy only" : "Outlined ring = online peers acked";
+
+  const sRect = stage.getBoundingClientRect();
+  const aRect = anchorEl.getBoundingClientRect();
+  pop.style.left = `${Math.min(Math.max(10, aRect.right - sRect.left - 252), sRect.width - 262)}px`;
+  pop.style.top = `${Math.min(Math.max(10, aRect.bottom - sRect.top + 6), sRect.height - 194)}px`;
+  pop.classList.add("open");
+}
+
+function closeAllMenus() {
+  document.querySelectorAll(".smart-menu.open").forEach(m => m.classList.remove("open"));
+  document.getElementById("cmdk-pop").classList.remove("open");
+  document.getElementById("receipt-pop").classList.remove("open");
+}
+
+function glyphSvg(type) {
+  if (type === "desktop") return '<rect x="2" y="2.5" width="12" height="8.5" rx="1.4"/><path d="M5.8 13.5h4.4M8 11v2.5"/>';
+  if (type === "phone") return '<rect x="4.5" y="1.8" width="7" height="12.4" rx="1.7"/><path d="M7.2 12h1.6"/>';
+  return '<rect x="2.5" y="3.5" width="11" height="7.5" rx="1.4"/><path d="M1.5 12.5h13"/>';
+}
+
+function itemGlyph(it) {
+  if (it.icon === "dot") return `<span class="color-dot" style="background:${it.color};"></span>`;
+  const paths = {
+    key: '<circle cx="5.5" cy="8" r="2.6"/><path d="M8.1 8H14M12 8v2.2"/>',
+    img: '<rect x="2.2" y="3" width="11.6" height="10" rx="1.6"/><circle cx="6" cy="6.4" r="1"/><path d="M2.5 11.4 6.2 8l2.8 2.6 2-1.8 2.6 2.6"/>',
+    code: '<path d="M5.5 5 2.5 8l3 3M10.5 5l3 3-3 3"/>',
+    file: '<path d="M4 2.2h5.2L12.5 5.5v8.3H4Z"/><path d="M9.2 2.2v3.3h3.3"/>',
+    link: '<path d="M6.8 9.2 9.2 6.8M5.2 11a2.4 2.4 0 0 1 0-3.4l1.2-1.2a2.4 2.4 0 0 1 3.4 0M10.8 5a2.4 2.4 0 0 1 0 3.4l-1.2 1.2a2.4 2.4 0 0 1-3.4 0"/>',
+    mail: '<rect x="2" y="3.5" width="12" height="9" rx="1.5"/><path d="M2.5 4.5 8 8.8l5.5-4.3"/>'
+  };
+  return `<svg class="ico" style="color:var(--app-muted);width:13.5px;height:13.5px;" viewBox="0 0 16 16">${paths[it.icon] || paths.code}</svg>`;
+}
+
+function triggerPeerRipple(peerId) {
+  const btn = document.querySelector(`.peer-dot-btn[data-peer="${peerId}"]`);
+  if (!btn) return;
+  btn.classList.remove("beaming");
+  void btn.offsetWidth;
+  btn.classList.add("beaming");
+  setTimeout(() => btn.classList.remove("beaming"), 560);
+}
+
+function simulateSmartCopy() {
+  state.simCounter += 1;
+  const id = `smart-${state.simCounter}`;
+  const samples = [
+    { kind: "jwt", icon: "key", title: "eyJhbGciOiJFZERTQSJ9...JWT", app: "Terminal", size: "JWT · 58m", pasteVal: "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJjaXJjbGUtMDEifQ" },
+    { kind: "json", icon: "code", title: "tokens.json · 14 keys", app: "Zed", size: "JSON", pasteVal: '{"accent":"#245EE2","radius":12,"receipt":"translucent"}' },
+    { kind: "email", icon: "mail", title: "ops@unisync.dev", app: "Mail", size: "Email", pasteVal: "ops@unisync.dev" }
+  ];
+  const pick = samples[(state.simCounter - 1) % samples.length];
+  const newItem = {
+    id, kind: pick.kind, group: "Pinned", pinned: true, pb: ["all", "pinned", "code"], type: "code",
+    title: pick.title, time: "now", device: "PraBookPro", shortDev: "PraBookPro",
+    size: pick.size, sizeMb: 0.001, app: pick.app, route: "Direct LAN · 1.1 ms",
+    sha: "c4a2...89e1", icon: pick.icon, receipt: "local", fresh: true, promoted: false, pasteVal: pick.pasteVal
+  };
+  state.jwtDecoded = false;
+  ITEMS.unshift(newItem);
+  if (ITEMS.length > 7) ITEMS.pop();
+  state.focusedId = id;
+  state.expandedId = id;
+  renderAll();
+  showToast(`Hollow ring: saved locally · Detected ${pick.kind.toUpperCase()}`);
+
+  setTimeout(() => {
+    newItem.receipt = "online"; newItem.fresh = true;
+    triggerPeerRipple("PrabeshPC"); triggerPeerRipple("ThinkPad X1");
+    renderAll();
+    if ((state.surfaceAwake || state.sasVerified) && state.fleet === 4) {
+      setTimeout(() => {
+        newItem.receipt = "all"; newItem.promoted = true; renderAll();
+        showToast("Tinted Cobalt circle: all 5 devices received");
+      }, 420);
+    } else {
+      showToast("Outlined double-tick: online devices received · Surface 7 queued");
+    }
+  }, 540);
+}
+
+function filteredItems() {
+  return ITEMS.filter(it => {
+    if (it.id === "otp" && state.otpBurned) return false;
+    if (state.peer !== "all" && it.device !== state.peer) return false;
+    if (state.lens === "pinned" && !it.pinned) return false;
+    if (state.lens === "code" && it.type !== "code") return false;
+    if (state.lens === "media" && it.type !== "media") return false;
+    if (state.query && !(it.title + " " + it.device + " " + it.app).toLowerCase().includes(state.query.toLowerCase())) return false;
+    return true;
+  });
+}
+
+function positionLensIndicator() {
+  const active = document.querySelector('#lens-bar .lens-link[aria-selected="true"]');
+  const ind = document.getElementById("lens-indicator");
+  if (!active || !ind) return;
+  ind.style.transform = `translate3d(${active.offsetLeft}px, 0, 0) scaleX(${active.offsetWidth / 22})`;
+}
+
+function positionRailGlide() {
+  const active = document.querySelector('#rail-list .rail-item[aria-selected="true"]');
+  const pill = document.getElementById("rail-glide");
+  const bar = document.getElementById("rail-win-bar");
+  if (!active) { pill.classList.remove("visible"); bar.classList.remove("visible"); return; }
+  pill.style.transform = `translate3d(0, ${active.offsetTop}px, 0)`;
+  bar.style.transform = `translate3d(0, ${active.offsetTop + 6}px, 0)`;
+  pill.classList.add("visible"); bar.classList.add("visible");
+}
+
+function renderRail() {
+  const pool = peerPool();
+  const is32 = state.fleet === 32;
+  document.getElementById("rail-search").classList.toggle("hidden", !is32);
+  const q = state.railQuery.trim().toLowerCase();
+  const matches = pool.filter(d => !q || (d.id + " " + d.os).toLowerCase().includes(q));
+  const onlineN = pool.filter(d => d.online).length;
+  document.getElementById("rail-count").textContent = `${onlineN}/${pool.length}`;
+  document.getElementById("ios-fleet-pill").textContent = is32 ? `${onlineN}/${pool.length} on` : `${onlineN} online`;
+
+  const el = document.getElementById("rail-list");
+  el.innerHTML = `<button class="rail-item" data-rp="all" aria-selected="${state.peer === 'all'}"><span class="ri-l"><span class="s-dot"></span><span class="ri-name">All Devices</span></span><span class="ri-ms">${pool.length}</span></button>` +
+    matches.map(d => `<button class="rail-item" data-rp="${d.id}" aria-selected="${state.peer === d.id}"><span class="ri-l"><span class="s-dot ${d.online ? '' : 'off'}"></span><span class="ri-name">${d.id}</span></span><span class="ri-ms">${d.ms}</span></button>`).join("");
+
+  el.querySelectorAll(".rail-item").forEach(btn => btn.addEventListener("click", () => {
+    state.peer = btn.dataset.rp;
+    syncPeerButtons(); renderRail(); renderList();
+  }));
+  requestAnimationFrame(positionRailGlide);
+}
+
+function syncPeerButtons() {
+  document.querySelectorAll("#peer-strip .peer-dot-btn").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.peer === state.peer)));
+}
+
+function otpDash(sec, r) { return 2 * Math.PI * r * (1 - sec / 30); }
+
+function inlinePreviewHtml(it) {
+  if (it.kind === "color") {
+    return `
+      <div class="inline-preview">
+        <div class="inline-swatch-box">
+          <div class="swatch-pill" data-swatch-cycle="${it.id}" title="Click to cycle format"></div>
+          <div>
+            <div class="inline-title-mono">${COLOR_FMTS[state.colorFmt]}</div>
+            <div class="inline-sub">Contrast 5.1:1 AA on white · 4.1:1 on obsidian</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (it.kind === "otp") {
+    const c = (2 * Math.PI * 10).toFixed(2);
+    return `
+      <div class="inline-preview">
+        <div class="inline-otp-box">
+          <svg width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="none" stroke="var(--app-line)" stroke-width="2"/><circle id="inline-otp-arc" cx="12" cy="12" r="10" fill="none" stroke="var(--ok)" stroke-width="2" stroke-dasharray="${c}" stroke-dashoffset="${otpDash(state.otpSec, 10).toFixed(2)}" stroke-linecap="round" transform="rotate(-90 12 12)" style="transition:stroke-dashoffset 400ms linear;"/></svg>
+          <div>
+            <div class="inline-otp-num">842 910</div>
+            <div class="inline-sub" id="inline-otp-sub">GitHub 2FA · Auto-expires in ${state.otpSec}s</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (it.kind === "image") {
+    return `
+      <div class="inline-art-row">
+        <div class="inline-art-thumb">
+          <svg viewBox="0 0 220 122" preserveAspectRatio="xMidYMid slice"><defs><linearGradient id="inDusk" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#102542"/><stop offset="56%" stop-color="#274c77"/><stop offset="100%" stop-color="#c97a54"/></linearGradient></defs><rect width="220" height="122" fill="url(#inDusk)"/><circle cx="164" cy="44" r="17" fill="#f5cca0" opacity=".9"/><path d="M0 88 Q62 64 128 80 T220 74 L220 122 L0 122Z" fill="#0e1b2d"/></svg>
+        </div>
+        <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;">
+          <div style="font-size:11.5px;font-weight:500;">hero-dusk-grid.png · 1440 × 900</div>
+          ${state.ocrExtracted ? `<div class="inline-ocr-out"><span>OCR: "UNISYNC v2.4 · ZERO-LATENCY MESH"</span><span style="color:var(--ok);">Ready</span></div>` : `<div class="inline-sub">Native OS OCR ready (Apple Vision / WinRT · Zero network)</div>`}
+        </div>
+      </div>
+    `;
+  }
+  if (it.kind === "code") {
+    return `<div class="inline-code"><span class="tok-k">pub fn</span> best_route(peer: &amp;Peer) -&gt; Route {\n  <span class="tok-k">match</span> peer.latency() { Lan(ms) <span class="tok-k">if</span> ms &lt; 8 =&gt; Route::DirectLan, _ =&gt; Route::PeerMesh }\n}</div>`;
+  }
+  if (it.kind === "file") {
+    return `
+      <div class="inline-file-row">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span style="font-size:11px;color:var(--app-muted);" id="pull-verb">${state.pdfPulled ? (state.pdfKeepOffline ? 'Cached & pinned offline · BLAKE3 verified' : 'Cached locally · BLAKE3 verified') : `Metadata synced across online peers · Held above ${state.sizeLimitMb} MB auto-sync limit`}</span>
+        </div>
+        <div class="pull-track ${state.pdfPulled ? 'active' : ''}" id="pull-track"><div class="pull-fill" id="pull-fill" style="transform:scaleX(${state.pdfPulled ? 1 : 0});"></div></div>
+      </div>
+    `;
+  }
+  if (it.kind === "url") {
+    return `<div class="inline-sub">Clean target: <strong style="color:var(--app-ink);">https://linear.app/changelog</strong> (strips <span style="color:var(--warn);">?utm=x</span>)</div>`;
+  }
+  if (it.kind === "jwt") {
+    return `<div class="inline-code">${state.jwtDecoded ? '{ "alg": "EdDSA", "sub": "circle-01", "exp": "valid (58m)" }' : it.pasteVal}</div>`;
+  }
+  return `<div class="inline-code">${it.pasteVal}</div>`;
+}
+
+function renderList() {
+  const listEl = document.getElementById("clip-list");
+  const list = filteredItems();
+  if (!list.find(x => x.id === state.focusedId) && list.length) state.focusedId = list[0].id;
+  const focusedItem = list.find(x => x.id === state.focusedId) || ITEMS[0];
+  if (focusedItem) {
+    const fSpec = getSmartSpec(focusedItem);
+    document.getElementById("foot-dyn-label").textContent = fSpec.label;
+    document.getElementById("cmdk-primary-lbl").textContent = fSpec.label;
+  }
+
+  let html = "";
+  let lastG = null;
+  list.forEach(it => {
+    if (it.group !== lastG) { html += `<div class="group-lbl">${it.group}</div>`; lastG = it.group; }
+    const spec = getSmartSpec(it);
+    const over = isOverLimit(it);
+    const exp = state.expandedId === it.id;
+    const foc = state.focusedId === it.id;
+    const timeTxt = it.id === "otp" ? `${state.otpSec}s` : it.time;
+
+    html += `
+      <div class="clip-item" data-id="${it.id}" data-focused="${foc}" data-expanded="${exp}" data-over="${over}">
+        <div class="clip-head" role="option" tabindex="0" aria-expanded="${exp}">
+          <span class="row-l">
+            ${itemGlyph(it)}
+            <span class="row-title">${it.title}</span>
+            <span class="row-src">${it.shortDev} · ${it.app}</span>
+          </span>
+          <span class="row-r">
+            <button type="button" class="row-quick-act" data-qact="${spec.action}" data-qid="${it.id}">${spec.shortLabel}</button>
+            <span class="row-t ${it.id === 'otp' ? 'live-otp' : ''}" ${it.id === 'otp' ? 'id="row-otp-sec"' : ''}>${timeTxt}</span>
+            ${tickCircleHtml(it, it.fresh, it.promoted)}
+            <span class="row-chev" aria-hidden="true"><svg class="ico" style="width:11px;height:11px;" viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></span>
+          </span>
+        </div>
+
+        <div class="acc-wrap">
+          <div class="acc-inner">
+            <div class="acc-body">
+              ${inlinePreviewHtml(it)}
+              <div class="inline-actions">
+                ${spec.chips.map(c => `<button type="button" class="chip-act ${c.primary ? 'primary' : ''} ${c.active ? 'active-fmt' : ''}" data-cact="${c.act}" data-cid="${it.id}">${c.txt}</button>`).join("")}
+              </div>
+              <div class="inline-meta">
+                <button type="button" class="meta-receipt-btn" data-meta-rc="${it.id}">${receiptSummaryText(it)}</button>
+                <span>${it.route} · ${it.sha}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    it.fresh = false;
+    it.promoted = false;
+  });
+
+  if (!list.length) html = `<div style="padding:26px 8px;text-align:center;color:var(--app-faint);font-size:11.5px;">No clips for ${state.peer === 'all' ? 'this filter' : state.peer}</div>`;
+  listEl.innerHTML = html;
+
+  listEl.querySelectorAll(".clip-head").forEach(head => {
+    head.addEventListener("click", e => {
+      if (e.target.closest(".tick-circle") || e.target.closest(".row-quick-act")) return;
+      const itemEl = head.closest(".clip-item");
+      const id = itemEl.dataset.id;
+      state.focusedId = id;
+      state.expandedId = (state.expandedId === id) ? null : id;
+      syncAccordionDom();
+    });
+  });
+
+  listEl.querySelectorAll(".row-quick-act").forEach(btn => {
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      state.focusedId = btn.dataset.qid;
+      executeSmartAction(btn.dataset.qact, btn.dataset.qid);
+    });
+  });
+
+  listEl.querySelectorAll(".chip-act").forEach(btn => {
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      executeSmartAction(btn.dataset.cact, btn.dataset.cid);
+    });
+  });
+
+  listEl.querySelectorAll("[data-swatch-cycle]").forEach(el => {
+    el.addEventListener("click", e => {
+      e.stopPropagation();
+      state.colorFmt = (state.colorFmt + 1) % COLOR_FMTS.length;
+      renderList();
+      showToast(`Copied ${COLOR_FMTS[state.colorFmt]}`);
+    });
+  });
+
+  listEl.querySelectorAll("[data-meta-rc]").forEach(btn => {
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      openReceiptPopover(btn.dataset.metaRc, btn);
+    });
+  });
+
+  bindTickButtons(listEl);
+}
+
+/* Smooth in-place DOM toggle so CSS 0fr -> 1fr accordion animates without destroying nodes! */
+function syncAccordionDom() {
+  document.querySelectorAll("#clip-list .clip-item").forEach(el => {
+    const id = el.dataset.id;
+    const isExp = state.expandedId === id;
+    el.dataset.focused = String(state.focusedId === id);
+    el.dataset.expanded = String(isExp);
+    const hd = el.querySelector(".clip-head");
+    if (hd) hd.setAttribute("aria-expanded", String(isExp));
+  });
+  const foc = ITEMS.find(x => x.id === state.focusedId);
+  if (foc) {
+    const spec = getSmartSpec(foc);
+    document.getElementById("foot-dyn-label").textContent = spec.label;
+    document.getElementById("cmdk-primary-lbl").textContent = spec.label;
+  }
+}
+
+function bindTickButtons(root) {
+  root.querySelectorAll(".tick-circle[data-receipt-id]").forEach(btn => {
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      openReceiptPopover(btn.dataset.receiptId, btn);
+    });
+  });
+}
+
+function burnOtp() {
+  const item = document.querySelector('.clip-item[data-id="otp"]');
+  if (item) item.classList.add("burning");
+  setTimeout(() => {
+    state.otpBurned = true;
+    if (state.focusedId === "otp") state.focusedId = "color";
+    if (state.expandedId === "otp") state.expandedId = null;
+    renderAll();
+    showToast("842 910 auto-filled and burned across Circle", () => {
+      state.otpBurned = false; state.otpSec = 24; state.focusedId = "otp"; state.expandedId = "otp"; renderAll();
+    });
+  }, 200);
+}
+
+function pullFile(startVerb) {
+  state.expandedId = "pdf";
+  state.focusedId = "pdf";
+  syncAccordionDom();
+  const track = document.getElementById("pull-track");
+  const fill = document.getElementById("pull-fill");
+  const verb = document.getElementById("pull-verb");
+  if (track) track.classList.add("active");
+  if (verb) verb.textContent = startVerb || "Connecting LAN (1.4 ms)...";
+  requestAnimationFrame(() => { if (fill) fill.style.transform = "scaleX(0.40)"; });
+  setTimeout(() => { if (verb) verb.textContent = "Streaming 14.2 MB at 380 MB/s..."; if (fill) fill.style.transform = "scaleX(0.86)"; }, 200);
+  setTimeout(() => {
+    if (fill) fill.style.transform = "scaleX(1)";
+    state.pdfPulled = true;
+    const pdfIt = ITEMS.find(x => x.id === "pdf");
+    if (pdfIt) { pdfIt.fresh = true; pdfIt.promoted = true; }
+    syncPolicyLabels(); renderAll();
+    showToast("Downloaded release-notes-v2.4.pdf (0.5s · BLAKE3 ok)");
+  }, 540);
+}
+
+function syncPolicyLabels() {
+  document.getElementById("shelf-limit-badge").textContent = `Auto-sync ≤ ${state.sizeLimitMb} MB`;
+  const is32 = state.fleet === 32;
+  document.getElementById("foot-status").textContent = is32
+    ? `Direct LAN · 26/32 online · Limit ${state.sizeLimitMb} MB`
+    : `Direct LAN · Limit ${state.sizeLimitMb} MB · Click row to expand inline`;
+  const mobLbl = document.getElementById("mob-pdf-lbl");
+  if (mobLbl) mobLbl.textContent = state.pdfPulled ? "14.2 MB · Cached" : `14.2 MB · >${state.sizeLimitMb} MB`;
+  const m3Btn = document.getElementById("m3-pull-btn");
+  if (m3Btn) m3Btn.textContent = state.pdfPulled ? "Cached" : "Download";
+  const mobTick = document.querySelector("#mob-pdf-tile .tick-circle");
+  if (mobTick) {
+    mobTick.classList.toggle("rc-limit", !state.pdfPulled);
+    mobTick.classList.toggle("rc-all", state.pdfPulled);
+    mobTick.innerHTML = state.pdfPulled
+      ? '<svg class="tc-svg" viewBox="0 0 13 11"><path d="M1.2 6 3.5 8.4 8.2 2.8"/><path d="M4.8 6 7.1 8.4 11.8 2.8"/></svg>'
+      : '<svg class="tc-svg" viewBox="0 0 12 12"><path d="M6 2.5v6.5M3.3 6.5 6 9.2l2.7-2.7"/></svg>';
+  }
+}
+
+/* SURFACE 2: SHELF */
+function positionPbUnderline() {
+  const active = document.querySelector('#pinboards .pb-btn[aria-selected="true"]');
+  const line = document.getElementById("pb-underline");
+  if (!active || !line) return;
+  line.style.transform = `translate3d(${active.offsetLeft}px, 0, 0) scaleX(${active.offsetWidth / 24})`;
+}
+
+function renderShelf() {
+  const track = document.getElementById("shelf-track");
+  const cards = ITEMS.filter(c => !(c.id === "otp" && state.otpBurned) && c.pb.includes(state.pb)).slice(0, 5);
+  track.innerHTML = cards.map(c => {
+    const spec = getSmartSpec(c);
+    const rightTxt = c.id === "otp" ? `${state.otpSec}s` : c.time;
+    const over = isOverLimit(c);
+    let body = "";
+    if (c.kind === "color") {
+      body = `<div class="art-body full" style="background:linear-gradient(155deg,#1d70ff,#0f62fe 65%,#0a49c4);color:#fff;align-items:center;justify-content:center;padding:10px;gap:6px;"><strong style="font-family:var(--mono);font-size:14px;">#0F62FE</strong><span style="font-size:9.5px;opacity:.88;">5.1:1 AA · OKLCH</span><div class="shelf-card-act"><div class="split-cta-wrap compact"><button type="button" class="split-main" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.28);color:#fff;" data-sh-main="${c.id}">Copy HEX</button><button type="button" class="split-chev" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.28);color:#fff;" data-sh-chev="${c.id}" aria-label="More color formats"><svg class="ico" style="width:9px;height:9px;" viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button></div></div></div>`;
+    } else if (c.kind === "otp") {
+      const circ = (2 * Math.PI * 10).toFixed(2);
+      body = `<div class="art-body" style="align-items:center;text-align:center;gap:5px;"><svg width="22" height="22" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="none" stroke="var(--app-line)" stroke-width="2"/><circle id="shelf-otp-arc" cx="12" cy="12" r="10" fill="none" stroke="var(--ok)" stroke-width="2" stroke-dasharray="${circ}" stroke-dashoffset="${otpDash(state.otpSec, 10).toFixed(2)}" stroke-linecap="round" transform="rotate(-90 12 12)"/></svg><strong style="font-family:var(--mono);font-size:17px;letter-spacing:.06em;">842 910</strong><div class="shelf-card-act"><div class="split-cta-wrap compact"><button type="button" class="split-main" data-sh-main="${c.id}">Fill &amp; Burn</button><button type="button" class="split-chev" data-sh-chev="${c.id}" aria-label="More OTP actions"><svg class="ico" style="width:9px;height:9px;" viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button></div></div></div>`;
+    } else if (c.kind === "image") {
+      body = `<div class="art-body full" style="position:relative;"><svg viewBox="0 0 220 132" style="width:100%;height:100%;display:block;" preserveAspectRatio="xMidYMid slice"><defs><linearGradient id="uShelf7" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#102542"/><stop offset="56%" stop-color="#274c77"/><stop offset="100%" stop-color="#c97a54"/></linearGradient></defs><rect width="220" height="132" fill="url(#uShelf7)"/><circle cx="164" cy="44" r="18" fill="#f5cca0" opacity=".9"/><path d="M0 92 Q60 66 126 84 T220 78 L220 132 L0 132Z" fill="#0e1b2d"/></svg><div style="position:absolute;left:8px;bottom:7px;"><div class="split-cta-wrap compact"><button type="button" class="split-main" data-sh-main="${c.id}">${spec.shortLabel}</button><button type="button" class="split-chev" data-sh-chev="${c.id}" aria-label="More image actions"><svg class="ico" style="width:9px;height:9px;" viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button></div></div></div>`;
+    } else if (c.kind === "file") {
+      body = `<div class="art-body" style="align-items:center;text-align:center;gap:5px;"><svg class="ico" style="width:18px;height:18px;color:var(--app-muted);" viewBox="0 0 16 16"><path d="M4 2h5.2L12.5 5.3V14H4Z"/><path d="M9.2 2v3.3h3.3"/></svg><strong style="font-size:10.5px;">release-notes.pdf</strong><span style="font-size:9.5px;color:${over ? 'var(--warn)' : 'var(--ok)'};font-family:var(--mono);">${over ? `14.2 MB · >${state.sizeLimitMb} MB` : 'Cached · Ready'}</span><div class="shelf-card-act"><div class="split-cta-wrap compact"><button type="button" class="split-main" data-sh-main="${c.id}">${spec.shortLabel}</button><button type="button" class="split-chev" data-sh-chev="${c.id}" aria-label="More file options"><svg class="ico" style="width:9px;height:9px;" viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button></div></div></div>`;
+    } else {
+      body = `<div class="art-body" style="justify-content:space-between;gap:6px;"><code style="font-family:var(--mono);font-size:9.5px;line-height:1.45;color:var(--app-ink);">${c.kind === 'code' ? '<span style="color:var(--accent-ink);">match</span> peer.latency() {<br>&nbsp;Lan(ms) =&gt; Direct<br>}' : c.title}</code><div class="shelf-card-act"><div class="split-cta-wrap compact"><button type="button" class="split-main" data-sh-main="${c.id}">${spec.shortLabel}</button><button type="button" class="split-chev" data-sh-chev="${c.id}" aria-label="More smart actions"><svg class="ico" style="width:9px;height:9px;" viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></button></div></div></div>`;
+    }
+    return `<div class="artifact-card" role="button" tabindex="0" data-sid="${c.id}" aria-selected="${c.id === state.focusedId}"><div class="art-top"><span>${c.app}</span><span ${c.id === 'otp' ? 'id="shelf-otp-sec" style="color:var(--ok);"' : ''}>${rightTxt}</span></div>${body}<div class="art-foot"><span>${c.shortDev} · ${c.size}</span>${tickCircleHtml(c, false, false)}</div></div>`;
+  }).join("");
+
+  let dockMenu = document.getElementById("shelf-smart-menu");
+  if (!dockMenu) {
+    document.getElementById("spatial-dock").insertAdjacentHTML("beforeend", `<div class="smart-menu" id="shelf-smart-menu" role="menu"></div>`);
+    dockMenu = document.getElementById("shelf-smart-menu");
+  }
+  track.querySelectorAll("[data-sh-main]").forEach(btn => btn.onclick = e => {
+    e.stopPropagation();
+    const it = ITEMS.find(x => x.id === btn.dataset.shMain);
+    const spec = getSmartSpec(it);
+    pasteToDoc(it.pasteVal, `${it.device} · ${spec.shortLabel}`);
+    executeSmartAction(spec.action, it.id);
+  });
+  track.querySelectorAll("[data-sh-chev]").forEach(btn => btn.onclick = e => {
+    e.stopPropagation();
+    const wasOpen = dockMenu.classList.contains("open") && dockMenu.dataset.forId === btn.dataset.shChev;
+    closeAllMenus();
+    if (wasOpen) return;
+    const it = ITEMS.find(x => x.id === btn.dataset.shChev);
+    const spec = getSmartSpec(it);
+    dockMenu.dataset.forId = it.id;
+    dockMenu.innerHTML = spec.options.map(o => `<button type="button" class="sm-item" data-sm-act="${o.act}"><span>${o.title}</span><small>${o.sub}</small></button>`).join("");
+    dockMenu.querySelectorAll("[data-sm-act]").forEach(item => item.onclick = ev => { ev.stopPropagation(); executeSmartAction(item.dataset.smAct, it.id); });
+    dockMenu.style.right = "14px"; dockMenu.style.bottom = "48px"; dockMenu.classList.add("open");
+  });
+  track.querySelectorAll(".artifact-card").forEach(cardEl => cardEl.addEventListener("click", e => {
+    if (e.target.closest(".tick-circle") || e.target.closest(".split-cta-wrap")) return;
+    const c = ITEMS.find(x => x.id === cardEl.dataset.sid);
+    pasteToDoc(c.pasteVal, c.device);
+    showToast(`Pasted ${c.title}`);
+  }));
+  bindTickButtons(track);
+}
+
+function pasteToDoc(txt, src) {
+  const slot = document.getElementById("doc-slot");
+  document.getElementById("doc-slot-txt").innerHTML = `${txt}<span class="caret"></span>`;
+  document.getElementById("doc-slot-src").textContent = src;
+  slot.classList.add("pasted");
+  setTimeout(() => slot.classList.remove("pasted"), 850);
+}
+function setDock(val) { state.dock = val; document.documentElement.dataset.dock = val; document.getElementById("dock-peek-btn").textContent = val === "open" ? "Peek Dock" : "Open Dock"; }
+
+/* SURFACE 3: BEAM */
+function renderBeam() {
+  const pool = peerPool();
+  let topFive = pool.slice(0, 5);
+  const active = pool.find(p => p.id === state.beamPeer) || topFive[1];
+  if (!topFive.find(p => p.id === active.id)) topFive = [topFive[0], active, topFive[2], topFive[3], topFive[4]];
+  document.getElementById("beam-peers-title").textContent = state.fleet === 32 ? `Pinned beam targets · ${pool.filter(p => p.online).length} of 32 online` : "Nearby & linked peers · Direct LAN";
+  const row = document.getElementById("blip-peers");
+  row.innerHTML = topFive.map(p => `<button class="blip-avatar-btn ${p.online ? '' : 'offline'}" data-bp="${p.id}" aria-selected="${p.id === active.id}"><span class="avatar-ring-box"><svg class="transfer-svg" viewBox="0 0 60 60" aria-hidden="true"><circle class="transfer-arc" cx="30" cy="30" r="28" transform="rotate(-90 30 30)"/></svg><span class="avatar-circle"><svg class="ico" style="width:20px;height:20px;" viewBox="0 0 16 16">${glyphSvg(p.glyph)}</svg><span class="status-dot"></span></span></span><span class="avatar-name">${p.id}</span><span class="avatar-sub">${p.online ? p.ms : 'Sleeping'}</span></button>`).join("");
+  row.querySelectorAll(".blip-avatar-btn").forEach(btn => btn.addEventListener("click", () => { state.beamPeer = btn.dataset.bp; renderBeam(); }));
+  document.getElementById("sheet-peer-name").textContent = `${active.id} · ${active.os}`;
+  const st = document.getElementById("sheet-peer-state");
+  st.textContent = active.online ? `Online · ${active.ms}` : "Sleeping · Wake Queue";
+  st.classList.toggle("off", !active.online);
+  document.getElementById("drop-sub").textContent = active.online ? `Hover or click stack to fan · LAN ${active.ms}` : "Sleeping · Encrypted auto-deliver queue";
+  document.getElementById("drop-send-btn").textContent = active.online ? `Beam Stack to ${active.id}` : `Queue Stack for ${active.id}`;
+  document.getElementById("wake-queue").classList.toggle("hidden", active.online);
+  document.getElementById("wake-count-txt").textContent = `${state.wakeQueue} encrypted ${state.wakeQueue === 1 ? 'item' : 'items'} waiting for ${active.id}`;
+}
+
+function fireBeam(label) {
+  const pool = peerPool();
+  const target = pool.find(p => p.id === state.beamPeer) || pool[1];
+  const btn = document.querySelector(`.blip-avatar-btn[data-bp="${target.id}"]`);
+  if (btn) { btn.classList.remove("transferring"); void btn.offsetWidth; btn.classList.add("transferring"); setTimeout(() => btn.classList.remove("transferring"), 860); }
+  if (!target.online) {
+    state.wakeQueue += 1; renderBeam();
+    showToast(`Queued ${label} for ${target.id} (auto-delivers on wake)`);
+  } else {
+    showToast(`Delivered ${label} to ${target.id} (${target.ms})`);
+  }
+}
+
+function renderDrawer(listId, titleId, mode) {
+  const pool = peerPool();
+  const q = state.drawerQuery.trim().toLowerCase();
+  const matches = pool.filter(p => !q || (p.id + " " + p.os).toLowerCase().includes(q));
+  document.getElementById(titleId).textContent = `Fleet (${pool.length} devices)`;
+  const el = document.getElementById(listId);
+  const current = mode === "beam" ? state.beamPeer : state.peer;
+  el.innerHTML = (mode === "ws" ? `<button class="drawer-row" data-dp="all" aria-selected="${current === 'all'}"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="s-dot"></span><span>All ${pool.length} Devices</span></span><span style="font-family:var(--mono);font-size:10px;color:var(--app-faint);">${pool.filter(x=>x.online).length} on</span></button>` : "") +
+    matches.map(p => `<button class="drawer-row" data-dp="${p.id}" aria-selected="${current === p.id}"><span style="display:inline-flex;align-items:center;gap:8px;min-width:0;"><span class="s-dot ${p.online ? '' : 'off'}"></span><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${p.id}</span></span><span style="font-family:var(--mono);font-size:10px;color:var(--app-faint);flex:none;">${p.ms}</span></button>`).join("");
+  el.querySelectorAll(".drawer-row").forEach(btn => btn.addEventListener("click", () => {
+    if (mode === "beam") { state.beamPeer = btn.dataset.dp; closeDrawers(); renderBeam(); showToast(`Beam target: ${state.beamPeer}`); }
+    else { state.peer = btn.dataset.dp; syncPeerButtons(); closeDrawers(); renderRail(); renderList(); showToast(state.peer === "all" ? "Showing all devices" : `Filtered to ${state.peer}`); }
+  }));
+}
+
+function openDrawer(which) {
+  state.drawerQuery = "";
+  const pre = which === "ws" ? "ws" : "beam";
+  document.getElementById(`${pre}-drawer-search`).value = "";
+  renderDrawer(`${pre}-drawer-list`, `${pre}-drawer-title`, which);
+  document.getElementById(`${pre}-drawer-scrim`).classList.add("open");
+  document.getElementById(`${pre}-fleet-drawer`).classList.add("open");
+  document.getElementById(`${pre}-drawer-search`).focus();
+}
+function closeDrawers() { ["ws-drawer-scrim", "ws-fleet-drawer", "beam-drawer-scrim", "beam-fleet-drawer"].forEach(id => document.getElementById(id).classList.remove("open")); }
+
+function setMode(nextMode) {
+  closeAllMenus();
+  state.mode = nextMode;
+  document.documentElement.dataset.mode = nextMode;
+  document.querySelectorAll(".mode-pill").forEach(b => b.setAttribute("aria-selected", String(b.dataset.mode === nextMode)));
+  syncVisibility();
+  const ws = document.getElementById("surface-workspace");
+  if (nextMode === "workspace" && ws) { ws.classList.remove("anim-in"); void ws.offsetWidth; ws.classList.add("anim-in"); }
+}
+
+function syncVisibility() {
+  const isMob = state.os === "mobile";
+  document.getElementById("surface-workspace").classList.toggle("hidden", isMob || state.mode !== "workspace");
+  document.getElementById("surface-shelf").classList.toggle("hidden", isMob || state.mode !== "shelf");
+  document.getElementById("surface-beam").classList.toggle("hidden", isMob || state.mode !== "beam");
+  document.getElementById("surface-mobile").classList.toggle("hidden", !isMob);
+  if (!isMob) requestAnimationFrame(() => { positionLensIndicator(); positionRailGlide(); positionPbUnderline(); });
+}
+
+function syncFleetUi() {
+  const is32 = state.fleet === 32;
+  document.querySelectorAll(".peer-extra").forEach(el => el.classList.toggle("hidden", is32));
+  document.getElementById("fleet-more-btn").classList.toggle("hidden", !is32);
+  syncPolicyLabels(); renderAll();
+}
+
+function renderAll() { syncVisibility(); renderRail(); renderList(); renderShelf(); renderBeam(); }
+
+/* WIRING */
+document.querySelectorAll("[data-mode]").forEach(btn => btn.addEventListener("click", () => {
+  if (state.os === "mobile") {
+    state.os = "win11"; document.documentElement.dataset.os = "win11";
+    document.querySelectorAll(".os-btn").forEach(b => b.setAttribute("aria-selected", String(b.dataset.os === "win11")));
+  }
+  setMode(btn.dataset.mode);
+}));
+document.querySelectorAll(".os-btn").forEach(btn => btn.addEventListener("click", () => {
+  closeAllMenus(); state.os = btn.dataset.os; document.documentElement.dataset.os = state.os;
+  document.querySelectorAll(".os-btn").forEach(b => b.setAttribute("aria-selected", String(b === btn)));
+  syncVisibility();
+}));
+document.querySelectorAll(".fleet-btn").forEach(btn => btn.addEventListener("click", () => {
+  state.fleet = Number(btn.dataset.scale);
+  document.querySelectorAll(".fleet-btn").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+  syncFleetUi();
+}));
+document.getElementById("theme-toggle").addEventListener("click", () => {
+  document.documentElement.classList.add("theme-switching");
+  document.documentElement.dataset.theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("theme-switching")));
+});
+document.getElementById("sim-copy-btn").addEventListener("click", simulateSmartCopy);
+document.getElementById("rail-toggle-btn").addEventListener("click", () => {
+  state.railOpen = !state.railOpen; document.documentElement.dataset.rail = state.railOpen ? "open" : "closed";
+  requestAnimationFrame(() => { positionLensIndicator(); positionRailGlide(); });
+});
+document.getElementById("mini-drop-card").addEventListener("click", () => setMode("beam"));
+document.getElementById("rail-search").addEventListener("input", e => { state.railQuery = e.target.value; renderRail(); });
+document.getElementById("search-input").addEventListener("input", e => { state.query = e.target.value; renderList(); });
+
+document.querySelectorAll("#peer-strip .peer-dot-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    state.peer = btn.dataset.peer; syncPeerButtons();
+    if (state.peer !== "all") triggerPeerRipple(state.peer);
+    renderRail(); renderList();
+  });
+});
+
+document.getElementById("fleet-more-btn").addEventListener("click", () => openDrawer("ws"));
+document.getElementById("beam-open-drawer").addEventListener("click", () => openDrawer("beam"));
+["ws-drawer-close", "ws-drawer-scrim", "beam-drawer-close", "beam-drawer-scrim"].forEach(id => document.getElementById(id).addEventListener("click", closeDrawers));
+document.getElementById("ws-drawer-search").addEventListener("input", e => { state.drawerQuery = e.target.value; renderDrawer("ws-drawer-list", "ws-drawer-title", "ws"); });
+document.getElementById("beam-drawer-search").addEventListener("input", e => { state.drawerQuery = e.target.value; renderDrawer("beam-drawer-list", "beam-drawer-title", "beam"); });
+
+document.querySelectorAll("#lens-bar .lens-link").forEach(btn => btn.addEventListener("click", () => {
+  state.lens = btn.dataset.lens;
+  document.querySelectorAll("#lens-bar .lens-link").forEach(b => b.setAttribute("aria-selected", String(b === btn)));
+  positionLensIndicator(); renderList();
+}));
+document.querySelectorAll("#pinboards .pb-btn").forEach(btn => btn.addEventListener("click", () => {
+  state.pb = btn.dataset.pb;
+  document.querySelectorAll("#pinboards .pb-btn").forEach(b => b.setAttribute("aria-selected", String(b === btn)));
+  positionPbUnderline(); renderShelf();
+}));
+document.getElementById("dock-peek-btn").addEventListener("click", () => setDock(state.dock === "open" ? "closed" : "open"));
+
+document.getElementById("ws-sas-verify").addEventListener("click", () => {
+  state.sasVerified = true;
+  ITEMS.forEach(i => { if (i.receipt === "online") i.promoted = true; });
+  const bar = document.getElementById("sas-inline");
+  bar.classList.add("dissolving");
+  setTimeout(() => { bar.classList.add("hidden"); bar.classList.remove("dissolving"); }, 200);
+  renderAll();
+  showToast("Surface 7 online · All Circle circles tinted", () => {
+    state.sasVerified = false; bar.classList.remove("hidden"); renderAll();
+  });
+});
+
+document.getElementById("btn-primary-dyn").addEventListener("click", () => {
+  const it = ITEMS.find(x => x.id === state.focusedId);
+  if (it) executeSmartAction(getSmartSpec(it).action, it.id);
+});
+const cmdk = document.getElementById("cmdk-pop");
+document.getElementById("btn-actions").addEventListener("click", e => { e.stopPropagation(); cmdk.classList.toggle("open"); });
+document.addEventListener("click", () => closeAllMenus());
+document.getElementById("receipt-pop").addEventListener("click", e => e.stopPropagation());
+cmdk.querySelectorAll(".cmdk-item").forEach(btn => btn.addEventListener("click", () => {
+  cmdk.classList.remove("open");
+  const c = btn.dataset.cmd;
+  if (c === "sim-copy") simulateSmartCopy();
+  else if (c === "toggle-exp") { state.expandedId = state.expandedId === state.focusedId ? null : state.focusedId; syncAccordionDom(); }
+  else if (c === "mode-shelf") setMode("shelf");
+  else if (c === "mode-beam") setMode("beam");
+  else document.getElementById("btn-primary-dyn").click();
+}));
+
+const squircle = document.getElementById("dropover-squircle");
+squircle.addEventListener("click", e => { if (e.target.id !== "drop-send-btn") squircle.classList.toggle("fanned"); });
+document.getElementById("drop-send-btn").addEventListener("click", e => { e.stopPropagation(); fireBeam("3 staged files (16.8 MB)"); });
+document.querySelectorAll("[data-blip-act]").forEach(btn => btn.addEventListener("click", () => fireBeam(btn.dataset.blipAct)));
+document.getElementById("wake-sim-btn").addEventListener("click", () => {
+  state.surfaceAwake = true; const n = state.wakeQueue; state.wakeQueue = 0;
+  ITEMS.forEach(i => { if (i.receipt === "online") i.promoted = true; });
+  renderAll(); fireBeam(`${n} queued item(s)`);
+});
+
+document.querySelectorAll("[data-mob-peer]").forEach(btn => btn.addEventListener("click", () => {
+  document.querySelectorAll("[data-mob-peer]").forEach(b => b.classList.toggle("active", b === btn));
+  showToast(`Target: ${btn.dataset.mobPeer}`);
+}));
+document.querySelectorAll("[data-mob-copy]").forEach(btn => btn.addEventListener("click", () => showToast(btn.dataset.mobCopy)));
+document.getElementById("mob-pdf-tile").addEventListener("click", () => executeSmartAction("file-download", "pdf"));
+document.getElementById("m3-pull-btn").addEventListener("click", () => executeSmartAction("file-download", "pdf"));
+document.querySelectorAll("[data-ime]").forEach(btn => btn.addEventListener("click", () => {
+  const t = document.getElementById("ime-target");
+  t.textContent = btn.dataset.ime; t.classList.add("filled");
+  showToast(`Inserted ${btn.dataset.ime} via UniSync IME`);
+}));
+
+document.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); cmdk.classList.toggle("open"); return; }
+  if (e.key === "Escape") { closeAllMenus(); closeDrawers(); return; }
+  if (state.os === "mobile" || state.mode !== "workspace") return;
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  if (e.key === "1") return setMode("workspace");
+  if (e.key === "2") return setMode("shelf");
+  if (e.key === "3") return setMode("beam");
+  if (e.key.toLowerCase() === "c") return simulateSmartCopy();
+  const list = filteredItems();
+  if (!list.length) return;
+  const idx = list.findIndex(x => x.id === state.focusedId);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const nextIdx = e.key === "ArrowDown" ? (idx + 1) % list.length : (idx - 1 + list.length) % list.length;
+    state.focusedId = list[nextIdx].id;
+    syncAccordionDom();
+  } else if (e.key === " ") {
+    e.preventDefault();
+    state.expandedId = (state.expandedId === state.focusedId) ? null : state.focusedId;
+    syncAccordionDom();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    document.getElementById("btn-primary-dyn").click();
+  }
+});
+
+setInterval(() => {
+  if (state.otpBurned) return;
+  state.otpSec = state.otpSec <= 1 ? 30 : state.otpSec - 1;
+  const rs = document.getElementById("row-otp-sec"); if (rs) rs.textContent = `${state.otpSec}s`;
+  const ss = document.getElementById("shelf-otp-sec"); if (ss) ss.textContent = `${state.otpSec}s`;
+  const is = document.getElementById("ios-sec"); if (is) is.textContent = `${state.otpSec}s`;
+  const ia = document.getElementById("inline-otp-arc"); if (ia) ia.setAttribute("stroke-dashoffset", otpDash(state.otpSec, 10).toFixed(2));
+  const sa = document.getElementById("shelf-otp-arc"); if (sa) sa.setAttribute("stroke-dashoffset", otpDash(state.otpSec, 10).toFixed(2));
+  const sub = document.getElementById("inline-otp-sub"); if (sub) sub.textContent = `GitHub 2FA · Auto-expires in ${state.otpSec}s`;
+}, 1000);
+
+window.addEventListener("resize", () => { positionLensIndicator(); positionRailGlide(); positionPbUnderline(); });
+syncFleetUi();
+</script>
+</body>
+</html>

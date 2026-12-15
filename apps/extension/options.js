@@ -81,14 +81,24 @@ async function saveOtpPatch(patch, confirmation) {
 
 async function check(force = false) {
   const result = document.getElementById("bridge");
+  const statusChip = document.getElementById("options-status");
   result.textContent = "Checking UniSync Desktop…";
   try {
     const reply = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force });
-    result.textContent = reply?.desktopActive
+    const active = Boolean(reply?.desktopActive);
+    result.textContent = active
       ? "Desktop active · Capture hands off to UniSync Desktop."
       : "Local only · Capture uses the browser clipboard.";
+    if (statusChip) {
+      statusChip.textContent = active ? "Desktop active" : "Local only";
+      statusChip.classList.toggle("linked", active);
+    }
   } catch {
     result.textContent = "UniSync Desktop not detected.";
+    if (statusChip) {
+      statusChip.textContent = "Local only";
+      statusChip.classList.remove("linked");
+    }
   }
 }
 

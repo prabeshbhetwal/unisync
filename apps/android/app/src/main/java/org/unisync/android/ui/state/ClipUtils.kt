@@ -4,12 +4,22 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.nativebridge.DeliveryReceiptState
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.PeerDeliveryEntry
+import org.unisync.android.nativebridge.PeerDeliveryStatus
+import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.SmartLens
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -370,4 +380,249 @@ fun openEntityAction(context: Context, entity: DetectedEntity): Boolean {
         context.startActivity(intent)
         true
     }.getOrDefault(false)
+}
+
+/**
+ * Computes the circular delivery receipt state from real QUIC `acked_peer_ids`, paired Circle
+ * peers, and whether the attachment payload is cached locally (`blobCachedLocally`).
+ */
+fun computeDeliveryReceiptState(
+    item: PasteItem,
+    peers: List<PeerInfo>,
+    thisDeviceId: String? = null,
+    blobCachedLocally: Boolean = item.blobCached
+): DeliveryReceiptState {
+    if (item.isAttachment && !blobCachedLocally) {
+        return DeliveryReceiptState.SizeLimit
+    }
+    val remotePeers = peers
+        .distinctBy { it.deviceId }
+        .filter { !it.isSelf && (thisDeviceId == null || it.deviceId != thisDeviceId) }
+    if (remotePeers.isEmpty()) {
+        return DeliveryReceiptState.Local
+    }
+    val ackSet = item.ackedPeerIds.toSet()
+    val confirmedRemote = remotePeers.count { peer ->
+        peer.deviceId == item.originDeviceId || peer.deviceId in ackSet
+    }
+    val totalCircle = remotePeers.size + 1
+    return when {
+        confirmedRemote == 0 -> DeliveryReceiptState.Local
+        confirmedRemote >= remotePeers.size -> DeliveryReceiptState.AllDevices(total = totalCircle)
+        else -> DeliveryReceiptState.Online(acked = confirmedRemote + 1, total = totalCircle)
+    }
+}
+
+/**
+ * Builds the per-device breakdown shown inside the Delivery Receipts `ModalBottomSheet`.
+ */
+fun buildPeerDeliveryBreakdown(
+    item: PasteItem,
+    peers: List<PeerInfo>,
+    thisDeviceId: String? = null,
+    blobCachedLocally: Boolean = item.blobCached
+): List<PeerDeliveryEntry> {
+    val ackSet = item.ackedPeerIds.toSet()
+    val uniquePeers = peers.distinctBy { it.deviceId }
+    val hasSelf = uniquePeers.any { it.isSelf || (thisDeviceId != null && it.deviceId == thisDeviceId) }
+    val allPeers = buildList {
+        if (!hasSelf) {
+            val localId = thisDeviceId ?: "local-self"
+            add(
+                PeerInfo(
+                    deviceId = localId,
+                    deviceName = if (item.originDeviceId == localId && item.originDeviceName.isNotBlank()) {
+                        item.originDeviceName
+                    } else {
+                        "This phone"
+                    },
+                    platform = "Android",
+                    isSelf = true,
+                    connected = true,
+                    transportTier = "Lan"
+                )
+            )
+        }
+        addAll(uniquePeers)
+    }
+    val ordered = allPeers.sortedWith(
+        compareByDescending<PeerInfo> { it.deviceId == item.originDeviceId }
+            .thenByDescending { it.isSelf || (thisDeviceId != null && it.deviceId == thisDeviceId) }
+            .thenByDescending { it.connected }
+            .thenBy { it.deviceName.lowercase(Locale.ROOT) }
+    )
+    return ordered.map { peer ->
+        val isSelfPeer = peer.isSelf || (thisDeviceId != null && peer.deviceId == thisDeviceId)
+        val status = when {
+            peer.deviceId == item.originDeviceId -> PeerDeliveryStatus.ORIGIN
+            isSelfPeer -> if (item.isAttachment && !blobCachedLocally) {
+                PeerDeliveryStatus.ON_DEMAND
+            } else {
+                PeerDeliveryStatus.CACHED
+            }
+            peer.deviceId in ackSet -> PeerDeliveryStatus.CACHED
+            !peer.connected -> PeerDeliveryStatus.SLEEPING_QUEUED
+            item.isAttachment -> PeerDeliveryStatus.ON_DEMAND
+            else -> PeerDeliveryStatus.SLEEPING_QUEUED
+        }
+        PeerDeliveryEntry(
+            deviceId = peer.deviceId,
+            deviceName = peer.deviceName.ifBlank { if (isSelfPeer) "This phone" else "Paired device" },
+            platform = peer.platform,
+            isSelf = isSelfPeer,
+            connected = peer.connected || isSelfPeer,
+            status = status
+        )
+    }
+}
+
+private val TRACKING_EXACT_PARAMS = setOf(
+    "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid",
+    "igshid", "si", "_hsenc", "_hsmi", "ref_src", "ref_url", "yclid", "wickedid"
+)
+
+private fun isTrackingParamName(rawKey: String): Boolean {
+    val key = rawKey.lowercase(Locale.ROOT)
+    return key.startsWith("utm_") || key in TRACKING_EXACT_PARAMS
+}
+
+/**
+ * Strips common tracking query parameters (`?utm_*`, `fbclid`, `gclid`, `msclkid`, etc.)
+ * while preserving meaningful parameters, path, and `#fragment`.
+ */
+fun cleanTrackingUrl(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    val queryIdx = trimmed.indexOf('?')
+    if (queryIdx < 0) return trimmed
+    val hashIdx = trimmed.indexOf('#', startIndex = queryIdx)
+    val base = trimmed.substring(0, queryIdx)
+    val query = if (hashIdx >= 0) trimmed.substring(queryIdx + 1, hashIdx) else trimmed.substring(queryIdx + 1)
+    val fragment = if (hashIdx >= 0) trimmed.substring(hashIdx) else ""
+    if (query.isEmpty()) return base + fragment
+    val kept = query.split('&').filter { pair ->
+        if (pair.isEmpty()) return@filter false
+        val eqIdx = pair.indexOf('=')
+        val key = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
+        !isTrackingParamName(key)
+    }
+    return if (kept.isEmpty()) base + fragment else "$base?${kept.joinToString("&")}$fragment"
+}
+
+fun hasTrackingParams(rawUrl: String): Boolean = cleanTrackingUrl(rawUrl) != rawUrl.trim()
+
+/** Computes WCAG contrast ratio of [a] against [b]. */
+fun wcagContrastRatio(a: Color, b: Color): Double {
+    val la = a.luminance().toDouble() + 0.05
+    val lb = b.luminance().toDouble() + 0.05
+    return if (la > lb) la / lb else lb / la
+}
+
+/** Compact WCAG AA/AAA readout for inline and detail color cards. */
+fun colorContrastSummary(color: Color): String {
+    val onWhite = wcagContrastRatio(color, Color.White)
+    val onBlack = wcagContrastRatio(color, Color.Black)
+    val wBadge = when {
+        onWhite >= 7.0 -> "AAA ✓"
+        onWhite >= 4.5 -> "AA ✓"
+        else -> "—"
+    }
+    val bBadge = when {
+        onBlack >= 7.0 -> "AAA ✓"
+        onBlack >= 4.5 -> "AA ✓"
+        else -> "—"
+    }
+    return "vs white ${String.format(Locale.ROOT, "%.1f", onWhite)}:1 $wBadge · vs black ${String.format(Locale.ROOT, "%.1f", onBlack)}:1 $bBadge"
+}
+
+/** Local zero-network JWT claims preview for inline card expansion. */
+data class LocalJwtSummary(
+    val alg: String?,
+    val iss: String?,
+    val sub: String?,
+    val expEpochSec: Long?,
+    val isExpired: Boolean?,
+    val payloadPretty: String
+)
+
+private val JWT_REGEX = Regex("^[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]*$")
+
+private fun decodeBase64UrlUtf8(segment: String): String? = runCatching {
+    val padded = when (segment.length % 4) {
+        2 -> "$segment=="
+        3 -> "$segment="
+        else -> segment
+    }
+    String(Base64.getUrlDecoder().decode(padded), StandardCharsets.UTF_8)
+}.getOrNull()
+
+fun decodeJwtLocally(raw: String, nowMs: Long = System.currentTimeMillis()): LocalJwtSummary? {
+    val token = raw.trim()
+    if (!JWT_REGEX.matches(token)) return null
+    val parts = token.split('.')
+    if (parts.size != 3) return null
+    val headerJson = decodeBase64UrlUtf8(parts[0])?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+    val payloadJson = decodeBase64UrlUtf8(parts[1])?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+    val expSec = if (payloadJson.has("exp") && !payloadJson.isNull("exp")) payloadJson.optLong("exp", -1L).takeIf { it > 0L } else null
+    val expired = expSec?.let { it * 1000L <= nowMs }
+    return LocalJwtSummary(
+        alg = headerJson.optString("alg").takeIf { it.isNotBlank() && it != "null" },
+        iss = payloadJson.optString("iss").takeIf { it.isNotBlank() && it != "null" },
+        sub = payloadJson.optString("sub").takeIf { it.isNotBlank() && it != "null" },
+        expEpochSec = expSec,
+        isExpired = expired,
+        payloadPretty = runCatching { payloadJson.toString(2) }.getOrElse { payloadJson.toString() }
+    )
+}
+
+/** Local JSON summary for inline Dev & Design inspection. */
+data class JsonSummary(
+    val kind: String,
+    val count: Int,
+    val previewKeys: List<String>,
+    val pretty: String
+)
+
+fun summarizeJsonLocally(raw: String): JsonSummary? {
+    val trimmed = raw.trim()
+    if (trimmed.length < 2) return null
+    if (!((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) {
+        return null
+    }
+    val parsed = runCatching { JSONTokener(trimmed).nextValue() }.getOrNull() ?: return null
+    return when (parsed) {
+        is JSONObject -> {
+            val keys = buildList {
+                val iter = parsed.keys()
+                while (iter.hasNext()) add(iter.next())
+            }
+            JsonSummary(
+                kind = "JSON Object",
+                count = keys.size,
+                previewKeys = keys.take(5),
+                pretty = runCatching { parsed.toString(2) }.getOrElse { trimmed }
+            )
+        }
+        is JSONArray -> JsonSummary(
+            kind = "JSON Array",
+            count = parsed.length(),
+            previewKeys = emptyList(),
+            pretty = runCatching { parsed.toString(2) }.getOrElse { trimmed }
+        )
+        else -> null
+    }
+}
+
+private const val BYTES_PER_MIB = 1_048_576L
+
+/** Picks the next clean auto-sync size limit tier (in bytes) above [itemSizeBytes]. */
+fun nextDownloadLimitBytes(itemSizeBytes: Long): Long {
+    val tiersMiB = longArrayOf(25L, 50L, 100L, 250L, 500L)
+    val needed = itemSizeBytes.coerceAtLeast(BYTES_PER_MIB)
+    for (tier in tiersMiB) {
+        val bytes = tier * BYTES_PER_MIB
+        if (bytes >= needed) return bytes
+    }
+    val mib = ((needed + BYTES_PER_MIB - 1) / BYTES_PER_MIB)
+    val rounded = ((mib + 49L) / 50L) * 50L
+    return rounded * BYTES_PER_MIB
 }

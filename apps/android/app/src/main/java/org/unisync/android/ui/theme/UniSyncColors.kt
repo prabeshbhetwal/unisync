@@ -15,6 +15,7 @@ class SurfaceTokens(
     val sunken: Color,
     val canvas: Color,
     val base: Color,
+    val recess: Color,
     val raised: Color,
     val overlay: Color,
     val floating: Color
@@ -102,6 +103,22 @@ class AccentTokens(
     val glow: Color
 )
 
+@Immutable
+class ReceiptTone(
+    val bg: Color,
+    val ring: Color,
+    val ink: Color,
+    val bgHover: Color = bg
+)
+
+@Immutable
+class ReceiptTokens(
+    val local: ReceiptTone,
+    val online: ReceiptTone,
+    val limit: ReceiptTone,
+    val all: ReceiptTone
+)
+
 /** Everything in one mode (dark or light) that does not depend on the accent. */
 @Immutable
 class ModeTokens(
@@ -115,6 +132,7 @@ class ModeTokens(
     val transport: TransportTokens,
     val contentType: ContentTypeTokens,
     val e2ee: E2eeTokens,
+    val receipt: ReceiptTokens,
     val code: CodeTokens
 )
 
@@ -140,6 +158,7 @@ class UniSyncExtendedColors(
     val transport: TransportTokens,
     val contentType: ContentTypeTokens,
     val e2ee: E2eeTokens,
+    val receipt: ReceiptTokens,
     val code: CodeTokens,
     val accent: AccentTokens,
     val brand: BrandTokens
