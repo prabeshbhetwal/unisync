@@ -1066,29 +1066,775 @@ private struct SendableWindowPointer: @unchecked Sendable {
     let raw: UnsafeMutableRawPointer
 }
 
+// MARK: - Objective-C Runtime Safety & Non-Activating NSPanel Subclasses (Aether v5.1)
+//
+// ObjC Runtime / Memory-Layout Proof for upgrading Tauri 2's `TaoWindow` (`NSWindow` subclass)
+// into a true `NSPanel` subclass at runtime:
+//
+// 1. Why upgrading to `NSPanel` is mandatory on macOS:
+//    - Tauri 2 (`tao 0.38`) defines `TaoWindow` as a direct `NSWindow` subclass (`#[unsafe(super(NSWindow))]`)
+//      with one Rust-managed ivar (`WindowState { focusable: Cell<bool>, maximizable: Cell<bool> }`)
+//      and four overridden methods (`setStyleMask:`, `canBecomeMainWindow`, `canBecomeKeyWindow`, `sendEvent:`).
+//    - AppKit's `-[NSWindow setStyleMask:]` explicitly checks `isKindOfClass:[NSPanel class]` and
+//      SILENTLY STRIPS `.nonactivatingPanel` (bit 7 = 0x80) from any plain `NSWindow` / `TaoWindow`!
+//    - Likewise, `window as? NSPanel` silently fails on `TaoWindow`, skipping `isFloatingPanel`,
+//      `becomesKeyOnlyIfNeeded`, and `worksWhenModal`.
+//
+// 2. Why `NSPanel` layout is 100% binary-compatible with `NSWindow` and `TaoWindow`:
+//    - Empirically verified at compile & runtime on macOS 64-bit:
+//        `class_getInstanceSize(NSWindow.self) == class_getInstanceSize(NSPanel.self)` (528 == 528 bytes)
+//        `directIvarCount(NSPanel.self) == 0`
+//    - All `NSPanel`-specific flags (`floatingPanel`, `limitedBecomeKey` / `becomesKeyOnlyIfNeeded`,
+//      `worksWhenModal`, `avoidsActivation`, `hidesOnDeactivate`) already reside inside `NSWindow`'s
+//      existing `_wFlags` bitfield; `NSPanel` adds only methods (21 direct methods, 0 ivars).
+//    - Both `UniSyncKeyOnlyPanel` and `UniSyncPassiveHudPanel` declare ZERO stored properties, so
+//      `class_getInstanceSize(UniSyncKeyOnlyPanel.self) == class_getInstanceSize(UniSyncPassiveHudPanel.self)
+//       == class_getInstanceSize(NSWindow.self)` and `directIvarCount == 0`.
+//    - Therefore any `NSWindow` subclass (such as `TaoWindow` at 536 B, or a Swift subclass with
+//      custom stored properties) places all of its subclass ivars strictly at byte offsets
+//      `>= class_getInstanceSize(NSWindow.self)`, completely untouched by `NSPanel` / `UniSync*Panel`.
+//    - `verifyPanelUpgradeMemorySafety(origClass:targetBase:)` enforces all four invariants dynamically
+//      at runtime before any `object_setClass` occurs — refusing to mutate the ISA if a future macOS
+//      SDK ever alters `NSPanel` instance size or ivars.
+//
+// 3. Dynamic Runtime Bridge (preserving subclass selectors, ivars, `dealloc`, and KVO):
+//    - Modern macOS `NSWindow.init` registers an internal `_KVOForwarder` observer on
+//      `_windowLayerContext` keyed against the window's initial class, and Tauri attaches `WKWebView`
+//      (which registers `WKWindowVisibilityObserver` KVO observers and swizzles ISA to
+//      `NSKVONotifying_TaoWindow`) BEFORE Rust receives the `WebviewWindow`.
+//    - A naive `object_setClass(win, UniSyncKeyOnlyPanel.self)` would:
+//      (a) lose `TaoWindow.sendEvent:` (breaking `movable_by_window_background` dragging) and
+//          `TaoWindow.setStyleMask:`,
+//      (b) skip custom subclass `dealloc` / `.cxx_destruct` (leaking ARC ivars on Swift/ObjC subclasses), and
+//      (c) crash with `NSRangeException` on `WKWebView` detach or `-[NSWindow dealloc]` because
+//          Foundation KVO checks `[self class]` against the class active at `addObserver:` time!
+//    - Instead, `PanelBridgeRegistry` dynamically creates a per-`(mode, origLogicalClass)` runtime
+//      subclass `UniSync<Mode>Bridge_<OrigLogicalClass>` whose superclass is `UniSyncKeyOnlyPanel`
+//      or `UniSyncPassiveHudPanel` (`-> NSPanel -> NSWindow`), copying all non-panel methods from
+//      `origLogicalClass` (excluding KVO synthetic `NSKVONotifying_*` setters and panel-owned
+//      selectors such as `canBecomeKeyWindow` / `canBecomeMainWindow`), while hooking
+//      `addObserver:forKeyPath:options:context:`, `removeObserver:forKeyPath:context:`,
+//      `removeObserver:forKeyPath:`, and a zero-retain `@convention(c)` `dealloc` that dispatches
+//      `origLogicalClass`'s `dealloc` while routing every pre-upgrade and post-upgrade KVO removal
+//      to its exact registration ISA.
+
+@_silgen_name("object_setClass")
+private func unisync_raw_object_setClass(
+    _ obj: UnsafeMutableRawPointer,
+    _ cls: AnyClass
+) -> AnyClass?
+
+@_silgen_name("object_getClass")
+private func unisync_raw_object_getClass(_ obj: UnsafeMutableRawPointer) -> AnyClass?
+
+/// Canonical window level for Aether v5.1 floating overlays.
+/// Empirically verified on macOS: `NSWindow.Level.popUpMenu.rawValue == 101 == Int(CGWindowLevelForKey(.popUpMenuWindow))`.
+private let uniSyncOverlayPanelLevel: NSWindow.Level = .popUpMenu
+
+/// Canonical cross-Space, fullscreen-safe, non-cycling collection behavior for Aether v5.1 overlays.
+private let uniSyncOverlayCollectionBehavior: NSWindow.CollectionBehavior = [
+    .canJoinAllSpaces,
+    .fullScreenAuxiliary,
+    .transient,
+    .ignoresCycle,
+    .stationary,
+]
+
+@MainActor
+private func applyBorderlessNonActivatingStyleMask(_ window: NSWindow) {
+    // Note: `NSWindow.StyleMask.borderless` has rawValue 0, so inserting `.borderless` alone does
+    // not clear `.titled`. Explicitly remove chrome flags before inserting `.nonactivatingPanel`.
+    var mask = window.styleMask
+    mask.remove([.titled, .closable, .miniaturizable])
+    mask.insert([.borderless, .nonactivatingPanel])
+    window.styleMask = mask
+}
+
+@MainActor
+private func applyKeyOnlyPanelProperties(_ panel: NSPanel) {
+    applyBorderlessNonActivatingStyleMask(panel)
+    panel.isFloatingPanel = true
+    panel.becomesKeyOnlyIfNeeded = false
+    panel.worksWhenModal = false
+    panel.level = uniSyncOverlayPanelLevel
+    panel.collectionBehavior = uniSyncOverlayCollectionBehavior
+    panel.hidesOnDeactivate = false
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+}
+
+@MainActor
+private func applyPassiveHudPanelProperties(_ panel: NSPanel) {
+    applyBorderlessNonActivatingStyleMask(panel)
+    panel.isFloatingPanel = true
+    panel.becomesKeyOnlyIfNeeded = true
+    panel.worksWhenModal = true
+    panel.level = uniSyncOverlayPanelLevel
+    panel.collectionBehavior = uniSyncOverlayCollectionBehavior
+    panel.hidesOnDeactivate = false
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+}
+
+/// Non-activating key-capable `NSPanel` for the unified pre-warmed `"quick-overlay"` hosting
+/// Quick Copied Stack & Quick Shelf. Accepts keyboard input (`1-9`, arrows, `Tab`, `Space`, `Esc`,
+/// and IME search-as-you-type) while NEVER activating the owning app or switching Spaces.
+///
+/// Declares ZERO stored properties so `class_getInstanceSize == class_getInstanceSize(NSWindow.self)`.
+@objc(UniSyncKeyOnlyPanel)
+public final class UniSyncKeyOnlyPanel: NSPanel {
+    public override var canBecomeKey: Bool { true }
+    public override var canBecomeMain: Bool { false }
+
+    public override init(
+        contentRect: NSRect,
+        styleMask style: NSWindow.StyleMask,
+        backing backingStoreType: NSWindow.BackingStoreType,
+        defer flag: Bool
+    ) {
+        var panelStyle = style
+        panelStyle.remove([.titled, .closable, .miniaturizable])
+        panelStyle.insert([.borderless, .nonactivatingPanel])
+        super.init(
+            contentRect: contentRect,
+            styleMask: panelStyle,
+            backing: backingStoreType,
+            defer: flag
+        )
+        applyKeyOnlyPanelProperties(self)
+    }
+
+    /// Brings the key-only panel to the front and makes it key for keyboard navigation/IME
+    /// WITHOUT EVER calling `NSApp.activate(ignoringOtherApps:)` (prevents full-screen Space
+    /// swipes and preserves the user's active editor menu bar).
+    @objc public func summonKeyOnly() {
+        self.orderFrontRegardless()
+        self.makeKey()
+    }
+
+    /// Orders the panel out so key focus immediately returns to the underlying editor before
+    /// `simulate_paste_cmd_v()`.
+    @objc public func dismissPanel() {
+        self.orderOut(nil)
+    }
+}
+
+/// Strictly passive non-activating `NSPanel` for the lazy `"ambient-hud"` hosting the OTP Pill,
+/// FIFO Queue Pill, and Team Arrival Blade. Never steals key or main window status even when clicked.
+///
+/// Declares ZERO stored properties so `class_getInstanceSize == class_getInstanceSize(NSWindow.self)`.
+@objc(UniSyncPassiveHudPanel)
+public final class UniSyncPassiveHudPanel: NSPanel {
+    public override var canBecomeKey: Bool { false }
+    public override var canBecomeMain: Bool { false }
+
+    public override init(
+        contentRect: NSRect,
+        styleMask style: NSWindow.StyleMask,
+        backing backingStoreType: NSWindow.BackingStoreType,
+        defer flag: Bool
+    ) {
+        var panelStyle = style
+        panelStyle.remove([.titled, .closable, .miniaturizable])
+        panelStyle.insert([.borderless, .nonactivatingPanel])
+        super.init(
+            contentRect: contentRect,
+            styleMask: panelStyle,
+            backing: backingStoreType,
+            defer: flag
+        )
+        applyPassiveHudPanelProperties(self)
+    }
+
+    /// Shows the passive HUD above active and full-screen windows WITHOUT `makeKey()` and
+    /// WITHOUT `NSApp.activate(ignoringOtherApps:)`.
+    @objc public func summonPassiveHud() {
+        self.orderFrontRegardless()
+    }
+
+    /// Orders the passive HUD out cleanly.
+    @objc public func dismissPanel() {
+        self.orderOut(nil)
+    }
+}
+
+private func directIvarCount(_ cls: AnyClass) -> UInt32 {
+    var count: UInt32 = 0
+    if let list = class_copyIvarList(cls, &count) {
+        Darwin.free(list)
+    }
+    return count
+}
+
+private func isClassSubclass(_ candidate: AnyClass, of ancestor: AnyClass) -> Bool {
+    var cursor: AnyClass? = candidate
+    while let cur: AnyClass = cursor {
+        if cur == ancestor {
+            return true
+        }
+        cursor = class_getSuperclass(cur)
+    }
+    return false
+}
+
+private func isKVOSyntheticClass(_ cls: AnyClass) -> Bool {
+    String(cString: class_getName(cls)).hasPrefix("NSKVONotifying_")
+}
+
+/// Runtime ABI safety gate that verifies `origClass` can be bridged to `targetBase` (`NSPanel`
+/// subclass) with zero risk of heap overrun or ivar corruption.
+private func verifyPanelUpgradeMemorySafety(
+    origClass: AnyClass,
+    targetBase: AnyClass
+) -> Bool {
+    guard isClassSubclass(origClass, of: NSWindow.self) else { return false }
+    guard isClassSubclass(targetBase, of: NSPanel.self) else { return false }
+
+    let nsWindowSize = class_getInstanceSize(NSWindow.self)
+    let nsPanelSize = class_getInstanceSize(NSPanel.self)
+    let targetSize = class_getInstanceSize(targetBase)
+    let origSize = class_getInstanceSize(origClass)
+
+    guard nsWindowSize > 0 else { return false }
+    guard nsWindowSize == nsPanelSize else { return false }
+    guard directIvarCount(NSPanel.self) == 0 else { return false }
+    guard targetSize == nsWindowSize else { return false }
+    guard directIvarCount(targetBase) == 0 else { return false }
+    guard origSize >= targetSize else { return false }
+    return true
+}
+
+private struct PostUpgradeKVOEntry {
+    let observerBits: UInt
+    let keyPath: String
+    let contextBits: UInt?
+    let registeredIsa: AnyClass
+}
+
+private struct BridgedWindowRecord {
+    let origIsa: AnyClass
+    let origLogicalClass: AnyClass
+    var postUpgradeKVO: [PostUpgradeKVOEntry] = []
+    var removeDepth: Int = 0
+    var isDeallocating: Bool = false
+}
+
+private final class PanelBridgeRegistry: @unchecked Sendable {
+    static let shared = PanelBridgeRegistry()
+    private let lock = NSLock()
+    private var recordsByWindow: [UInt: BridgedWindowRecord] = [:]
+    private var origLogicalByBridge: [ObjectIdentifier: AnyClass] = [:]
+
+    func existingOrigLogical(rawPtr: UnsafeMutableRawPointer) -> AnyClass? {
+        let key = UInt(bitPattern: rawPtr)
+        lock.lock()
+        defer { lock.unlock() }
+        return recordsByWindow[key]?.origLogicalClass
+    }
+
+    func ensureRecord(
+        rawPtr: UnsafeMutableRawPointer,
+        origIsa: AnyClass,
+        origLogicalClass: AnyClass
+    ) {
+        let key = UInt(bitPattern: rawPtr)
+        lock.lock()
+        if recordsByWindow[key] == nil {
+            recordsByWindow[key] = BridgedWindowRecord(
+                origIsa: origIsa,
+                origLogicalClass: origLogicalClass
+            )
+        }
+        lock.unlock()
+    }
+
+    func recordPostUpgradeKVO(
+        rawPtr: UnsafeMutableRawPointer,
+        observerBits: UInt,
+        keyPath: String,
+        contextBits: UInt?,
+        registeredIsa: AnyClass
+    ) {
+        let key = UInt(bitPattern: rawPtr)
+        lock.lock()
+        if var rec = recordsByWindow[key] {
+            rec.postUpgradeKVO.append(
+                PostUpgradeKVOEntry(
+                    observerBits: observerBits,
+                    keyPath: keyPath,
+                    contextBits: contextBits,
+                    registeredIsa: registeredIsa
+                )
+            )
+            recordsByWindow[key] = rec
+        }
+        lock.unlock()
+    }
+
+    func beginRemoveObserver(
+        rawPtr: UnsafeMutableRawPointer,
+        observerBits: UInt,
+        keyPath: String,
+        contextBits: UInt?,
+        matchContext: Bool
+    ) -> (isOuter: Bool, targetIsa: AnyClass?, hasRemainingPostUpgradeKVO: Bool) {
+        let key = UInt(bitPattern: rawPtr)
+        lock.lock()
+        defer { lock.unlock() }
+        guard var rec = recordsByWindow[key] else {
+            return (false, nil, false)
+        }
+        rec.removeDepth += 1
+        if rec.removeDepth > 1 {
+            recordsByWindow[key] = rec
+            return (false, nil, !rec.postUpgradeKVO.isEmpty)
+        }
+        let targetIsa: AnyClass
+        if let idx = rec.postUpgradeKVO.lastIndex(where: { entry in
+            entry.observerBits == observerBits &&
+            entry.keyPath == keyPath &&
+            (!matchContext || entry.contextBits == contextBits)
+        }) {
+            targetIsa = rec.postUpgradeKVO.remove(at: idx).registeredIsa
+        } else {
+            targetIsa = rec.origIsa
+        }
+        let hasRemaining = !rec.postUpgradeKVO.isEmpty
+        recordsByWindow[key] = rec
+        return (true, targetIsa, hasRemaining)
+    }
+
+    func endRemoveObserver(rawPtr: UnsafeMutableRawPointer) {
+        let key = UInt(bitPattern: rawPtr)
+        lock.lock()
+        if var rec = recordsByWindow[key], rec.removeDepth > 0 {
+            rec.removeDepth -= 1
+            recordsByWindow[key] = rec
+        }
+        lock.unlock()
+    }
+
+    func beginDealloc(rawPtr: UnsafeMutableRawPointer) -> (origIsa: AnyClass, origLogical: AnyClass)? {
+        let key = UInt(bitPattern: rawPtr)
+        lock.lock()
+        defer { lock.unlock() }
+        guard var rec = recordsByWindow[key], !rec.isDeallocating else {
+            return nil
+        }
+        rec.isDeallocating = true
+        recordsByWindow[key] = rec
+        return (rec.origIsa, rec.origLogicalClass)
+    }
+
+    func finishDealloc(rawPtr: UnsafeMutableRawPointer) {
+        let key = UInt(bitPattern: rawPtr)
+        lock.lock()
+        recordsByWindow.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    func activeRecordCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordsByWindow.count
+    }
+
+    func origLogical(for bridgeClass: AnyClass) -> AnyClass? {
+        lock.lock()
+        defer { lock.unlock() }
+        return origLogicalByBridge[ObjectIdentifier(bridgeClass)]
+    }
+
+    /// Thread-safely returns or allocates the dynamic bridge class `UniSync<modeTag>Bridge_<origName>`
+    /// whose superclass is `targetBase` (`UniSyncKeyOnlyPanel` or `UniSyncPassiveHudPanel`).
+    func getOrCreateBridgeClass(
+        origLogical: AnyClass,
+        targetBase: AnyClass,
+        modeTag: String
+    ) -> AnyClass? {
+        let origName = String(cString: class_getName(origLogical))
+        let bridgeName = "UniSync\(modeTag)Bridge_\(origName)"
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let existing: AnyClass = NSClassFromString(bridgeName) {
+            if origLogicalByBridge[ObjectIdentifier(existing)] == nil {
+                origLogicalByBridge[ObjectIdentifier(existing)] = origLogical
+            }
+            return existing
+        }
+
+        guard let cls: AnyClass = objc_allocateClassPair(targetBase, bridgeName, 0) else {
+            return nil
+        }
+
+        let blockedSelectors: Set<Selector> = [
+            NSSelectorFromString("canBecomeKeyWindow"),
+            NSSelectorFromString("canBecomeMainWindow"),
+            NSSelectorFromString("isFloatingPanel"),
+            NSSelectorFromString("setFloatingPanel:"),
+            NSSelectorFromString("becomesKeyOnlyIfNeeded"),
+            NSSelectorFromString("setBecomesKeyOnlyIfNeeded:"),
+            NSSelectorFromString("worksWhenModal"),
+            NSSelectorFromString("setWorksWhenModal:"),
+            NSSelectorFromString("dealloc"),
+            NSSelectorFromString("class"),
+            NSSelectorFromString("_isKVOA"),
+            NSSelectorFromString("addObserver:forKeyPath:options:context:"),
+            NSSelectorFromString("removeObserver:forKeyPath:context:"),
+            NSSelectorFromString("removeObserver:forKeyPath:"),
+        ]
+
+        // Collect custom subclass ancestors from `origLogical` up to (excluding) `NSWindow` / `NSPanel`.
+        var chain: [AnyClass] = []
+        var cursor: AnyClass? = origLogical
+        while let cur: AnyClass = cursor {
+            if cur == NSWindow.self
+                || cur == NSPanel.self
+                || cur == UniSyncKeyOnlyPanel.self
+                || cur == UniSyncPassiveHudPanel.self {
+                break
+            }
+            if !isKVOSyntheticClass(cur) {
+                chain.append(cur)
+            }
+            cursor = class_getSuperclass(cur)
+        }
+
+        // Preserve custom subclass selectors (e.g. `TaoWindow.sendEvent:`, `TaoWindow.setStyleMask:`,
+        // custom ObjC methods, `.cxx_destruct`). `class_addMethod` keeps the most-derived override.
+        for ancestor: AnyClass in chain {
+            var count: UInt32 = 0
+            if let methods = class_copyMethodList(ancestor, &count) {
+                for idx in 0..<Int(count) {
+                    let method = methods[idx]
+                    let sel = method_getName(method)
+                    if blockedSelectors.contains(sel) { continue }
+                    _ = class_addMethod(
+                        cls,
+                        sel,
+                        method_getImplementation(method),
+                        method_getTypeEncoding(method)
+                    )
+                }
+                Darwin.free(methods)
+            }
+        }
+
+        _ = class_addMethod(
+            cls,
+            NSSelectorFromString("addObserver:forKeyPath:options:context:"),
+            makePanelBridgeAddObserverIMP(),
+            "v48@0:8@16@24Q32^v40"
+        )
+        _ = class_addMethod(
+            cls,
+            NSSelectorFromString("removeObserver:forKeyPath:context:"),
+            makePanelBridgeRemoveObserverWithContextIMP(),
+            "v40@0:8@16@24^v32"
+        )
+        _ = class_addMethod(
+            cls,
+            NSSelectorFromString("removeObserver:forKeyPath:"),
+            makePanelBridgeRemoveObserverIMP(),
+            "v32@0:8@16@24"
+        )
+        _ = class_addMethod(
+            cls,
+            NSSelectorFromString("dealloc"),
+            makePanelBridgeDeallocIMP(),
+            "v16@0:8"
+        )
+
+        objc_registerClassPair(cls)
+        origLogicalByBridge[ObjectIdentifier(cls)] = origLogical
+        return cls
+    }
+}
+
+private func makePanelBridgeAddObserverIMP() -> IMP {
+    let fn: @convention(c) (
+        UnsafeMutableRawPointer,
+        Selector,
+        UnsafeMutableRawPointer,
+        UnsafeMutableRawPointer,
+        UInt,
+        UnsafeMutableRawPointer?
+    ) -> Void = { rawSelf, sel, rawObserver, rawKeyPath, options, context in
+        if let superImp = class_getMethodImplementation(NSWindow.self, sel) {
+            typealias AddObsFn = @convention(c) (
+                UnsafeMutableRawPointer,
+                Selector,
+                UnsafeMutableRawPointer,
+                UnsafeMutableRawPointer,
+                UInt,
+                UnsafeMutableRawPointer?
+            ) -> Void
+            unsafeBitCast(superImp, to: AddObsFn.self)(
+                rawSelf,
+                sel,
+                rawObserver,
+                rawKeyPath,
+                options,
+                context
+            )
+        }
+        if let postIsa: AnyClass = unisync_raw_object_getClass(rawSelf) {
+            let keyPath = Unmanaged<NSString>.fromOpaque(rawKeyPath).takeUnretainedValue() as String
+            PanelBridgeRegistry.shared.recordPostUpgradeKVO(
+                rawPtr: rawSelf,
+                observerBits: UInt(bitPattern: rawObserver),
+                keyPath: keyPath,
+                contextBits: context.map { UInt(bitPattern: $0) },
+                registeredIsa: postIsa
+            )
+        }
+    }
+    return unsafeBitCast(fn, to: IMP.self)
+}
+
+/// Resolves the ISA to restore after a `removeObserver` call completes.
+/// Unwraps a `NSKVONotifying_<Bridge>` ISA back to `<Bridge>` whenever either:
+/// 1. Foundation uninstalled KVO during `callImp` (`targetIsa` was `NSKVONotifying_*` and
+///    `postCallIsa` is no longer `NSKVONotifying_*`), OR
+/// 2. No post-upgrade KVO observers remain registered on this bridged window
+///    (`!hasRemainingPostUpgradeKVO`).
+/// This guarantees we never leave a stale `NSKVONotifying_*` ISA with 0 post-upgrade observers,
+/// while keeping KVO active whenever any post-upgrade observer is still attached.
+private func resolvePostRemoveRestoreIsa(
+    currentIsa: AnyClass,
+    targetIsa: AnyClass?,
+    postCallIsa: AnyClass?,
+    hasRemainingPostUpgradeKVO: Bool
+) -> AnyClass {
+    let targetWasKVO = targetIsa.map(isKVOSyntheticClass) ?? false
+    let postCallIsKVO = postCallIsa.map(isKVOSyntheticClass) ?? false
+    let kvoUninstalled = targetWasKVO && !postCallIsKVO
+    if isKVOSyntheticClass(currentIsa) && (kvoUninstalled || !hasRemainingPostUpgradeKVO) {
+        if let superCls: AnyClass = class_getSuperclass(currentIsa),
+           PanelBridgeRegistry.shared.origLogical(for: superCls) != nil {
+            return superCls
+        }
+    }
+    return currentIsa
+}
+
+private func makePanelBridgeRemoveObserverWithContextIMP() -> IMP {
+    let fn: @convention(c) (
+        UnsafeMutableRawPointer,
+        Selector,
+        UnsafeMutableRawPointer,
+        UnsafeMutableRawPointer,
+        UnsafeMutableRawPointer?
+    ) -> Void = { rawSelf, sel, rawObserver, rawKeyPath, context in
+        let keyPath = Unmanaged<NSString>.fromOpaque(rawKeyPath).takeUnretainedValue() as String
+        let begin = PanelBridgeRegistry.shared.beginRemoveObserver(
+            rawPtr: rawSelf,
+            observerBits: UInt(bitPattern: rawObserver),
+            keyPath: keyPath,
+            contextBits: context.map { UInt(bitPattern: $0) },
+            matchContext: true
+        )
+        defer { PanelBridgeRegistry.shared.endRemoveObserver(rawPtr: rawSelf) }
+
+        let currentIsa: AnyClass? = unisync_raw_object_getClass(rawSelf)
+        let targetIsa: AnyClass? = begin.targetIsa
+        let switched = begin.isOuter && targetIsa != nil && currentIsa != nil && (targetIsa! != currentIsa!)
+        if switched, let target: AnyClass = targetIsa {
+            _ = unisync_raw_object_setClass(rawSelf, target)
+        }
+        if let callImp = class_getMethodImplementation(NSWindow.self, sel) {
+            typealias RemObsCtxFn = @convention(c) (
+                UnsafeMutableRawPointer,
+                Selector,
+                UnsafeMutableRawPointer,
+                UnsafeMutableRawPointer,
+                UnsafeMutableRawPointer?
+            ) -> Void
+            unsafeBitCast(callImp, to: RemObsCtxFn.self)(
+                rawSelf,
+                sel,
+                rawObserver,
+                rawKeyPath,
+                context
+            )
+        }
+        if begin.isOuter, let current: AnyClass = currentIsa {
+            let postCallIsa: AnyClass? = unisync_raw_object_getClass(rawSelf)
+            let restoreIsa: AnyClass = resolvePostRemoveRestoreIsa(
+                currentIsa: current,
+                targetIsa: targetIsa,
+                postCallIsa: postCallIsa,
+                hasRemainingPostUpgradeKVO: begin.hasRemainingPostUpgradeKVO
+            )
+            if switched || restoreIsa != current {
+                _ = unisync_raw_object_setClass(rawSelf, restoreIsa)
+            }
+        }
+    }
+    return unsafeBitCast(fn, to: IMP.self)
+}
+
+private func makePanelBridgeRemoveObserverIMP() -> IMP {
+    let fn: @convention(c) (
+        UnsafeMutableRawPointer,
+        Selector,
+        UnsafeMutableRawPointer,
+        UnsafeMutableRawPointer
+    ) -> Void = { rawSelf, sel, rawObserver, rawKeyPath in
+        let keyPath = Unmanaged<NSString>.fromOpaque(rawKeyPath).takeUnretainedValue() as String
+        let begin = PanelBridgeRegistry.shared.beginRemoveObserver(
+            rawPtr: rawSelf,
+            observerBits: UInt(bitPattern: rawObserver),
+            keyPath: keyPath,
+            contextBits: nil,
+            matchContext: false
+        )
+        defer { PanelBridgeRegistry.shared.endRemoveObserver(rawPtr: rawSelf) }
+
+        let currentIsa: AnyClass? = unisync_raw_object_getClass(rawSelf)
+        let targetIsa: AnyClass? = begin.targetIsa
+        let switched = begin.isOuter && targetIsa != nil && currentIsa != nil && (targetIsa! != currentIsa!)
+        if switched, let target: AnyClass = targetIsa {
+            _ = unisync_raw_object_setClass(rawSelf, target)
+        }
+        if let callImp = class_getMethodImplementation(NSWindow.self, sel) {
+            typealias RemObsFn = @convention(c) (
+                UnsafeMutableRawPointer,
+                Selector,
+                UnsafeMutableRawPointer,
+                UnsafeMutableRawPointer
+            ) -> Void
+            unsafeBitCast(callImp, to: RemObsFn.self)(rawSelf, sel, rawObserver, rawKeyPath)
+        }
+        if begin.isOuter, let current: AnyClass = currentIsa {
+            let postCallIsa: AnyClass? = unisync_raw_object_getClass(rawSelf)
+            let restoreIsa: AnyClass = resolvePostRemoveRestoreIsa(
+                currentIsa: current,
+                targetIsa: targetIsa,
+                postCallIsa: postCallIsa,
+                hasRemainingPostUpgradeKVO: begin.hasRemainingPostUpgradeKVO
+            )
+            if switched || restoreIsa != current {
+                _ = unisync_raw_object_setClass(rawSelf, restoreIsa)
+            }
+        }
+    }
+    return unsafeBitCast(fn, to: IMP.self)
+}
+
+private func makePanelBridgeDeallocIMP() -> IMP {
+    // Strictly zero-retain C-ABI `dealloc`: never bridges `rawSelf` into Swift `AnyObject`
+    // (which would retain an object whose refcount is already 0).
+    let fn: @convention(c) (UnsafeMutableRawPointer, Selector) -> Void = { rawSelf, sel in
+        if let info = PanelBridgeRegistry.shared.beginDealloc(rawPtr: rawSelf) {
+            defer { PanelBridgeRegistry.shared.finishDealloc(rawPtr: rawSelf) }
+            if let origImp = class_getMethodImplementation(info.origLogical, sel) {
+                typealias DeallocFn = @convention(c) (UnsafeMutableRawPointer, Selector) -> Void
+                unsafeBitCast(origImp, to: DeallocFn.self)(rawSelf, sel)
+            }
+            return
+        }
+        if let currentIsa: AnyClass = unisync_raw_object_getClass(rawSelf) {
+            let lookupCls: AnyClass = isKVOSyntheticClass(currentIsa)
+                ? (class_getSuperclass(currentIsa) ?? currentIsa)
+                : currentIsa
+            if let origBase: AnyClass = PanelBridgeRegistry.shared.origLogical(for: lookupCls) {
+                _ = unisync_raw_object_setClass(rawSelf, origBase)
+                if let origImp = class_getMethodImplementation(origBase, sel) {
+                    typealias DeallocFn = @convention(c) (UnsafeMutableRawPointer, Selector) -> Void
+                    unsafeBitCast(origImp, to: DeallocFn.self)(rawSelf, sel)
+                }
+            }
+        }
+    }
+    return unsafeBitCast(fn, to: IMP.self)
+}
+
+/// Safely upgrades `window` (including Tauri 2 `TaoWindow` or plain `NSWindow`) into an
+/// `NSPanel` subclass whose superclass is `targetBase` (`UniSyncKeyOnlyPanel` or
+/// `UniSyncPassiveHudPanel`), preserving subclass ivars, selectors, KVO observers, and `dealloc`.
+@MainActor
+private func upgradeWindowToPanel(
+    _ window: NSWindow,
+    targetBase: AnyClass,
+    modeTag: String
+) -> NSPanel? {
+    let rawPtr = Unmanaged.passUnretained(window).toOpaque()
+    guard let currentIsa: AnyClass = unisync_raw_object_getClass(rawPtr) else {
+        return nil
+    }
+
+    // Fast path: already a native instance of `targetBase` (or KVO wrapper directly over it).
+    if currentIsa == targetBase
+        || (isKVOSyntheticClass(currentIsa) && class_getSuperclass(currentIsa) == targetBase) {
+        return window as? NSPanel
+    }
+
+    let currentLogical: AnyClass = type(of: window)
+    let origLogical: AnyClass = PanelBridgeRegistry.shared.existingOrigLogical(rawPtr: rawPtr) ?? currentLogical
+
+    guard verifyPanelUpgradeMemorySafety(origClass: origLogical, targetBase: targetBase) else {
+        return nil
+    }
+
+    guard let bridgeClass: AnyClass = PanelBridgeRegistry.shared.getOrCreateBridgeClass(
+        origLogical: origLogical,
+        targetBase: targetBase,
+        modeTag: modeTag
+    ) else {
+        return nil
+    }
+
+    PanelBridgeRegistry.shared.ensureRecord(
+        rawPtr: rawPtr,
+        origIsa: currentIsa,
+        origLogicalClass: origLogical
+    )
+
+    // Idempotent fast path: already on `bridgeClass` (or KVO wrapper directly over `bridgeClass`).
+    if currentIsa != bridgeClass
+        && !(isKVOSyntheticClass(currentIsa) && class_getSuperclass(currentIsa) == bridgeClass) {
+        _ = unisync_raw_object_setClass(rawPtr, bridgeClass)
+    }
+
+    return window as? NSPanel
+}
+
 @_cdecl("unisync_macos_make_window_non_activating")
 public func unisync_macos_make_window_non_activating(_ windowPtr: UnsafeMutableRawPointer?) -> Int32 {
     guard let windowPtr else { return -1 }
     let ptr = SendableWindowPointer(raw: windowPtr)
 
-    runOnMainActor {
+    return runOnMainActor {
         let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
-        window.styleMask.insert(.nonactivatingPanel)
-        window.level = .floating
-        window.hidesOnDeactivate = false
-        window.collectionBehavior.insert([
+        let panel: NSPanel
+        if let existing = window as? NSPanel {
+            panel = existing
+        } else if let upgraded = upgradeWindowToPanel(
+            window,
+            targetBase: UniSyncPassiveHudPanel.self,
+            modeTag: "PassiveHud"
+        ) {
+            panel = upgraded
+        } else {
+            return -2
+        }
+
+        panel.styleMask.insert(.nonactivatingPanel)
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior.insert([
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
             .transient,
             .ignoresCycle,
         ])
-
-        if let panel = window as? NSPanel {
-            panel.isFloatingPanel = true
-            panel.becomesKeyOnlyIfNeeded = true
-        }
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        return panel.styleMask.contains(.nonactivatingPanel) ? 0 : -3
     }
-    return 0
 }
 
 @_cdecl("unisync_macos_configure_non_activating_floating_panel")
@@ -1098,25 +1844,719 @@ public func unisync_macos_configure_non_activating_floating_panel(
     guard let windowPtr else { return -1 }
     let ptr = SendableWindowPointer(raw: windowPtr)
 
-    runOnMainActor {
+    return runOnMainActor {
         let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
-        window.styleMask.insert(.nonactivatingPanel)
-        window.level = .floating
-        window.hidesOnDeactivate = false
-        window.collectionBehavior.insert([
+        let panel: NSPanel
+        if let existing = window as? NSPanel {
+            panel = existing
+        } else if let upgraded = upgradeWindowToPanel(
+            window,
+            targetBase: UniSyncPassiveHudPanel.self,
+            modeTag: "PassiveHud"
+        ) {
+            panel = upgraded
+        } else {
+            return -2
+        }
+
+        panel.styleMask.insert(.nonactivatingPanel)
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior.insert([
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
             .transient,
             .ignoresCycle,
         ])
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.worksWhenModal = true
+        return panel.styleMask.contains(.nonactivatingPanel) ? 0 : -3
+    }
+}
 
-        if let panel = window as? NSPanel {
-            panel.isFloatingPanel = true
-            panel.becomesKeyOnlyIfNeeded = true
-            panel.worksWhenModal = true
+@_cdecl("unisync_macos_configure_key_only_panel")
+public func unisync_macos_configure_key_only_panel(_ windowPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let windowPtr else { return -1 }
+    let ptr = SendableWindowPointer(raw: windowPtr)
+
+    return runOnMainActor {
+        let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
+        guard let panel = upgradeWindowToPanel(
+            window,
+            targetBase: UniSyncKeyOnlyPanel.self,
+            modeTag: "KeyOnly"
+        ) else {
+            return -2
+        }
+
+        applyKeyOnlyPanelProperties(panel)
+        let ok = panel.styleMask.contains(.nonactivatingPanel)
+            && !panel.styleMask.contains(.titled)
+            && panel.canBecomeKey
+            && !panel.canBecomeMain
+            && panel.isFloatingPanel
+            && !panel.becomesKeyOnlyIfNeeded
+        return ok ? 0 : -3
+    }
+}
+
+@_cdecl("unisync_macos_configure_passive_hud_panel")
+public func unisync_macos_configure_passive_hud_panel(_ windowPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let windowPtr else { return -1 }
+    let ptr = SendableWindowPointer(raw: windowPtr)
+
+    return runOnMainActor {
+        let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
+        guard let panel = upgradeWindowToPanel(
+            window,
+            targetBase: UniSyncPassiveHudPanel.self,
+            modeTag: "PassiveHud"
+        ) else {
+            return -2
+        }
+
+        applyPassiveHudPanelProperties(panel)
+        let ok = panel.styleMask.contains(.nonactivatingPanel)
+            && !panel.styleMask.contains(.titled)
+            && !panel.canBecomeKey
+            && !panel.canBecomeMain
+            && panel.isFloatingPanel
+            && panel.becomesKeyOnlyIfNeeded
+            && panel.worksWhenModal
+        return ok ? 0 : -3
+    }
+}
+
+@_cdecl("unisync_macos_summon_key_only_panel")
+public func unisync_macos_summon_key_only_panel(_ windowPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let windowPtr else { return -1 }
+    let ptr = SendableWindowPointer(raw: windowPtr)
+
+    runOnMainActor {
+        let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
+        if let panel = window as? UniSyncKeyOnlyPanel {
+            panel.summonKeyOnly()
+        } else {
+            // Strictly non-activating summon: orderFrontRegardless + makeKey, NEVER NSApp.activate.
+            window.orderFrontRegardless()
+            window.makeKey()
         }
     }
     return 0
+}
+
+@_cdecl("unisync_macos_summon_passive_hud_panel")
+public func unisync_macos_summon_passive_hud_panel(_ windowPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let windowPtr else { return -1 }
+    let ptr = SendableWindowPointer(raw: windowPtr)
+
+    runOnMainActor {
+        let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
+        if let panel = window as? UniSyncPassiveHudPanel {
+            panel.summonPassiveHud()
+        } else {
+            // Strictly passive summon: orderFrontRegardless ONLY (NO makeKey, NO NSApp.activate).
+            window.orderFrontRegardless()
+        }
+    }
+    return 0
+}
+
+@_cdecl("unisync_macos_dismiss_panel")
+public func unisync_macos_dismiss_panel(_ windowPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let windowPtr else { return -1 }
+    let ptr = SendableWindowPointer(raw: windowPtr)
+
+    runOnMainActor {
+        let window = Unmanaged<NSWindow>.fromOpaque(ptr.raw).takeUnretainedValue()
+        if let panel = window as? UniSyncKeyOnlyPanel {
+            panel.dismissPanel()
+        } else if let panel = window as? UniSyncPassiveHudPanel {
+            panel.dismissPanel()
+        } else {
+            window.orderOut(nil)
+        }
+    }
+    return 0
+}
+
+// MARK: - Panel Self-Test & Diagnostic Harness (Callable from Rust Unit / Main-Thread Tests)
+
+private final class PanelSelfTestDeinitCounter: @unchecked Sendable {
+    var windowDeinitCount: Int = 0
+    var fieldDeinitCount: Int = 0
+    var kvoAddedCount: Int = 0
+    var kvoRemovedCount: Int = 0
+    var kvoObservedCount: Int = 0
+}
+
+private final class PanelSelfTestIvarBox: @unchecked Sendable {
+    let counter: PanelSelfTestDeinitCounter
+    let label: String
+    init(counter: PanelSelfTestDeinitCounter, label: String) {
+        self.counter = counter
+        self.label = label
+    }
+    deinit {
+        counter.fieldDeinitCount += 1
+    }
+}
+
+/// Mock `NSWindow` subclass mirroring Tauri 2's `TaoWindow` structure (custom stored ivars,
+/// overridden `styleMask`/`canBecomeKey`/`canBecomeMain`, custom `@objc` selector, and `deinit`).
+@objc(UniSyncMockTaoWindow)
+private class UniSyncMockTaoWindow: NSWindow {
+    var focusableFlag: Bool = false
+    var magicNumber: Int = 0x51A7_E705
+    var ivarBox: PanelSelfTestIvarBox?
+    var styleMaskMutationCount: Int = 0
+
+    override var styleMask: NSWindow.StyleMask {
+        get { super.styleMask }
+        set {
+            styleMaskMutationCount += 1
+            super.styleMask = newValue
+        }
+    }
+
+    override var canBecomeKey: Bool { focusableFlag }
+    override var canBecomeMain: Bool { !focusableFlag }
+
+    @objc dynamic func readMagicNumber() -> Int {
+        magicNumber
+    }
+
+    deinit {
+        ivarBox?.counter.windowDeinitCount += 1
+    }
+}
+
+private final class PanelSelfTestKVOView: NSView {
+    private unowned(unsafe) var observedWindow: NSWindow?
+    private let counter: PanelSelfTestDeinitCounter
+
+    init(frame: NSRect, counter: PanelSelfTestDeinitCounter) {
+        self.counter = counter
+        super.init(frame: frame)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let old = observedWindow {
+            old.removeObserver(self, forKeyPath: "title")
+            counter.kvoRemovedCount += 1
+            observedWindow = nil
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let w = self.window {
+            w.addObserver(self, forKeyPath: "title", options: [.new], context: nil)
+            counter.kvoAddedCount += 1
+            observedWindow = w
+        }
+    }
+
+    override func observeValue(
+        forKeyPath keyPath: String?,
+        of object: Any?,
+        change: [NSKeyValueChangeKey: Any]?,
+        context: UnsafeMutableRawPointer?
+    ) {
+        counter.kvoObservedCount += 1
+    }
+}
+
+private struct PanelSelfTestReportDTO: Codable, Sendable {
+    var ns_window_instance_size: Int
+    var ns_panel_instance_size: Int
+    var key_only_panel_instance_size: Int
+    var passive_hud_panel_instance_size: Int
+    var mock_tao_window_instance_size: Int
+    var ns_panel_direct_ivars: UInt32
+    var key_only_panel_direct_ivars: UInt32
+    var passive_hud_panel_direct_ivars: UInt32
+    var popup_menu_level: Int
+    var cg_popup_menu_level: Int
+    var objc_runtime_verified: Bool
+    var live_appkit_verified: Bool
+    var session_key_focus_available: Bool
+    var key_window_acquired: Bool
+    var active_bridge_records_after: Int
+    var mock_deinit_count: Int
+    var mock_field_deinit_count: Int
+    var mock_kvo_removed_count: Int
+    var error: String?
+}
+
+/// Returns `true` only when macOS WindowServer is in an unlocked, on-console interactive GUI
+/// session where non-loginwindow processes are permitted to acquire key-window status.
+/// Returns `false` under lock screen (`CGSSessionScreenIsLocked == 1`), `loginwindow`, off-console
+/// headless CI runners, or Secure Event Input (`IsSecureEventInputEnabled()`).
+@MainActor
+private func isInteractiveSessionKeyFocusAvailable() -> Bool {
+    guard let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+        return false
+    }
+    if (sessionDict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true {
+        return false
+    }
+    if let onConsole = (sessionDict["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue, !onConsole {
+        return false
+    }
+    if let loginDone = (sessionDict["kCGSessionLoginDoneKey"] as? NSNumber)?.boolValue, !loginDone {
+        return false
+    }
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.loginwindow" {
+        return false
+    }
+    if IsSecureEventInputEnabled() {
+        return false
+    }
+    return true
+}
+
+@MainActor
+private func runLiveAppKitPanelSelfTest(_ report: inout PanelSelfTestReportDTO) -> String? {
+    _ = NSApplication.shared
+
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+    let expectedBehavior = uniSyncOverlayCollectionBehavior
+    let expectedLevel = uniSyncOverlayPanelLevel
+    let counter = PanelSelfTestDeinitCounter()
+    var sessionKeyFocusAvailable = isInteractiveSessionKeyFocusAvailable()
+    var nativeKeyAcquired = false
+    var upgradedKeyAcquired = false
+
+    // 1. Direct `UniSyncKeyOnlyPanel` instantiation, properties, summon/dismiss non-activating invariants
+    var err: String? = nil
+    autoreleasepool {
+        let panel = UniSyncKeyOnlyPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true
+        )
+        panel.isReleasedWhenClosed = false
+        if panel.styleMask.contains(.titled) { err = "KeyOnlyPanel kept .titled"; return }
+        if !panel.styleMask.contains(.nonactivatingPanel) { err = "KeyOnlyPanel missing .nonactivatingPanel"; return }
+        if !panel.canBecomeKey { err = "KeyOnlyPanel.canBecomeKey must be true"; return }
+        if panel.canBecomeMain { err = "KeyOnlyPanel.canBecomeMain must be false"; return }
+        if !panel.isFloatingPanel { err = "KeyOnlyPanel.isFloatingPanel must be true"; return }
+        if panel.becomesKeyOnlyIfNeeded { err = "KeyOnlyPanel.becomesKeyOnlyIfNeeded must be false"; return }
+        if panel.level != expectedLevel { err = "KeyOnlyPanel.level != .popUpMenu"; return }
+        if panel.collectionBehavior != expectedBehavior { err = "KeyOnlyPanel.collectionBehavior mismatch"; return }
+        if panel.hidesOnDeactivate { err = "KeyOnlyPanel.hidesOnDeactivate must be false"; return }
+        if panel.isOpaque { err = "KeyOnlyPanel.isOpaque must be false"; return }
+        if panel.backgroundColor != .clear { err = "KeyOnlyPanel.backgroundColor must be .clear"; return }
+
+        let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        panel.summonKeyOnly()
+        let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if !panel.isVisible { err = "KeyOnlyPanel.summonKeyOnly did not show panel"; return }
+        nativeKeyAcquired = panel.isKeyWindow
+        if !nativeKeyAcquired && sessionKeyFocusAvailable {
+            // Re-check session state in case macOS locked or entered Secure Event Input mid-test.
+            sessionKeyFocusAvailable = isInteractiveSessionKeyFocusAvailable()
+            if sessionKeyFocusAvailable {
+                err = "KeyOnlyPanel.summonKeyOnly did not become key window"; return
+            }
+        }
+        if panel.isMainWindow { err = "KeyOnlyPanel.summonKeyOnly must never become main window"; return }
+        if frontAfter == selfPID && frontBefore != selfPID {
+            err = "KeyOnlyPanel.summonKeyOnly unexpectedly stole frontmostApplication"; return
+        }
+        panel.dismissPanel()
+        if panel.isVisible { err = "KeyOnlyPanel.dismissPanel did not orderOut panel"; return }
+        if panel.isKeyWindow { err = "KeyOnlyPanel.dismissPanel did not resign key window"; return }
+        panel.close()
+    }
+    if let err { return err }
+
+    // 2. Direct `UniSyncPassiveHudPanel` instantiation, properties, passive summon/dismiss invariants
+    autoreleasepool {
+        let panel = UniSyncPassiveHudPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 280, height: 64),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true
+        )
+        panel.isReleasedWhenClosed = false
+        if panel.styleMask.contains(.titled) { err = "PassiveHudPanel kept .titled"; return }
+        if !panel.styleMask.contains(.nonactivatingPanel) { err = "PassiveHudPanel missing .nonactivatingPanel"; return }
+        if panel.canBecomeKey { err = "PassiveHudPanel.canBecomeKey must be false"; return }
+        if panel.canBecomeMain { err = "PassiveHudPanel.canBecomeMain must be false"; return }
+        if !panel.isFloatingPanel { err = "PassiveHudPanel.isFloatingPanel must be true"; return }
+        if !panel.becomesKeyOnlyIfNeeded { err = "PassiveHudPanel.becomesKeyOnlyIfNeeded must be true"; return }
+        if !panel.worksWhenModal { err = "PassiveHudPanel.worksWhenModal must be true"; return }
+        if panel.level != expectedLevel { err = "PassiveHudPanel.level != .popUpMenu"; return }
+        if panel.collectionBehavior != expectedBehavior { err = "PassiveHudPanel.collectionBehavior mismatch"; return }
+        if panel.hidesOnDeactivate { err = "PassiveHudPanel.hidesOnDeactivate must be false"; return }
+        if panel.isOpaque { err = "PassiveHudPanel.isOpaque must be false"; return }
+        if panel.backgroundColor != .clear { err = "PassiveHudPanel.backgroundColor must be .clear"; return }
+
+        let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        panel.summonPassiveHud()
+        let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if !panel.isVisible { err = "PassiveHudPanel.summonPassiveHud did not show panel"; return }
+        if panel.isKeyWindow { err = "PassiveHudPanel.summonPassiveHud stole key status"; return }
+        if panel.isMainWindow { err = "PassiveHudPanel.summonPassiveHud stole main status"; return }
+        if frontAfter == selfPID && frontBefore != selfPID {
+            err = "PassiveHudPanel.summonPassiveHud unexpectedly stole frontmostApplication"; return
+        }
+        panel.dismissPanel()
+        if panel.isVisible { err = "PassiveHudPanel.dismissPanel did not orderOut panel"; return }
+        panel.close()
+    }
+    if let err { return err }
+
+    // 3. Mock `TaoWindow`-like `NSWindow` subclass with custom ivars + pre/post-upgrade KVO + mode switch + dealloc
+    autoreleasepool {
+        let mock = UniSyncMockTaoWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: true
+        )
+        mock.isReleasedWhenClosed = false
+        mock.ivarBox = PanelSelfTestIvarBox(counter: counter, label: "tao-ivar-integrity")
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 240))
+        mock.contentView = root
+        let preKVO = PanelSelfTestKVOView(frame: NSRect(x: 0, y: 0, width: 180, height: 240), counter: counter)
+        root.addSubview(preKVO)
+
+        let rawPtr = Unmanaged.passUnretained(mock).toOpaque()
+        if unisync_macos_configure_key_only_panel(rawPtr) != 0 {
+            err = "configure_key_only_panel failed on UniSyncMockTaoWindow"; return
+        }
+        guard let upgradedKeyPanel = (mock as NSWindow) as? NSPanel else {
+            err = "UniSyncMockTaoWindow did not upgrade to NSPanel"; return
+        }
+        if !((mock as NSWindow) is UniSyncKeyOnlyPanel) {
+            err = "upgraded mock window is not kind of UniSyncKeyOnlyPanel"; return
+        }
+        if !mock.styleMask.contains(.nonactivatingPanel) || mock.styleMask.contains(.titled) {
+            err = "upgraded KeyOnly mock window styleMask invalid"; return
+        }
+        if !mock.canBecomeKey || mock.canBecomeMain {
+            err = "upgraded KeyOnly mock window key/main flags invalid"; return
+        }
+        if !upgradedKeyPanel.isFloatingPanel || upgradedKeyPanel.becomesKeyOnlyIfNeeded {
+            err = "upgraded KeyOnly mock panel flags invalid"; return
+        }
+        if mock.magicNumber != 0x51A7_E705 || mock.ivarBox?.label != "tao-ivar-integrity" {
+            err = "custom subclass ivars corrupted after KeyOnly upgrade"; return
+        }
+        if mock.styleMaskMutationCount < 1 {
+            err = "custom subclass styleMask override was not preserved"; return
+        }
+        if !mock.responds(to: NSSelectorFromString("readMagicNumber")) {
+            err = "custom subclass selector was not preserved"; return
+        }
+
+        // Attach a SECOND KVO observer AFTER upgrade, verify notifications & idempotent re-configure.
+        let postKVO = PanelSelfTestKVOView(frame: NSRect(x: 180, y: 0, width: 180, height: 240), counter: counter)
+        root.addSubview(postKVO)
+        let observedBefore = counter.kvoObservedCount
+        mock.title = "KeyOnlyUpdated"
+        if counter.kvoObservedCount <= observedBefore {
+            err = "post-upgrade KVO observer did not receive change notification"; return
+        }
+        if unisync_macos_configure_key_only_panel(rawPtr) != 0 {
+            err = "idempotent second configure_key_only_panel failed"; return
+        }
+
+        // Summon & dismiss KeyOnly via C-ABI
+        let frontBeforeKey = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if unisync_macos_summon_key_only_panel(rawPtr) != 0
+            || !mock.isVisible
+            || mock.isMainWindow
+            || (NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID && frontBeforeKey != selfPID) {
+            err = "summon_key_only_panel violated visibility, main-window, or non-activating invariant"; return
+        }
+        upgradedKeyAcquired = mock.isKeyWindow
+        if !upgradedKeyAcquired && sessionKeyFocusAvailable {
+            sessionKeyFocusAvailable = isInteractiveSessionKeyFocusAvailable()
+            if sessionKeyFocusAvailable {
+                err = "summon_key_only_panel did not acquire key window in unlocked interactive session"; return
+            }
+        }
+        if unisync_macos_dismiss_panel(rawPtr) != 0 || mock.isVisible || mock.isKeyWindow {
+            err = "dismiss_panel failed on upgraded KeyOnly mock window"; return
+        }
+
+        // Live mode switch: KeyOnly -> PassiveHud on the SAME window with active KVO views!
+        if unisync_macos_configure_passive_hud_panel(rawPtr) != 0 {
+            err = "configure_passive_hud_panel mode switch failed"; return
+        }
+        if !((mock as NSWindow) is UniSyncPassiveHudPanel) {
+            err = "mode-switched mock window is not kind of UniSyncPassiveHudPanel"; return
+        }
+        if mock.canBecomeKey || mock.canBecomeMain {
+            err = "mode-switched PassiveHud mock window key/main flags invalid"; return
+        }
+        if !upgradedKeyPanel.becomesKeyOnlyIfNeeded || !upgradedKeyPanel.worksWhenModal {
+            err = "mode-switched PassiveHud panel flags invalid"; return
+        }
+        if mock.magicNumber != 0x51A7_E705 || mock.ivarBox?.label != "tao-ivar-integrity" {
+            err = "custom subclass ivars corrupted after PassiveHud mode switch"; return
+        }
+        let frontBeforePassive = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if unisync_macos_summon_passive_hud_panel(rawPtr) != 0
+            || !mock.isVisible
+            || mock.isKeyWindow
+            || mock.isMainWindow
+            || (NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID && frontBeforePassive != selfPID) {
+            err = "summon_passive_hud_panel violated passive/non-activating invariant"; return
+        }
+        if unisync_macos_dismiss_panel(rawPtr) != 0 || mock.isVisible {
+            err = "dismiss_panel failed on PassiveHud mock window"; return
+        }
+        // Intentionally drop WITHOUT clearing `contentView` to prove dealloc tears down both
+        // pre-upgrade and post-upgrade KVO observers cleanly with zero NSRangeException!
+    }
+    if let err { return err }
+
+    // 4. Backward-compatible legacy APIs on fresh `UniSyncMockTaoWindow` instances
+    autoreleasepool {
+        let legacy1 = UniSyncMockTaoWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        legacy1.isReleasedWhenClosed = false
+        legacy1.ivarBox = PanelSelfTestIvarBox(counter: counter, label: "legacy-1")
+        let ptr1 = Unmanaged.passUnretained(legacy1).toOpaque()
+        if unisync_macos_make_window_non_activating(ptr1) != 0 {
+            err = "legacy make_window_non_activating failed on mock TaoWindow"; return
+        }
+        guard let p1 = (legacy1 as NSWindow) as? NSPanel else {
+            err = "legacy make_window_non_activating did not upgrade mock TaoWindow to NSPanel"; return
+        }
+        if !p1.styleMask.contains(.nonactivatingPanel) || !p1.isFloatingPanel || !p1.becomesKeyOnlyIfNeeded || p1.level != .floating {
+            err = "legacy make_window_non_activating properties invalid"; return
+        }
+        legacy1.close()
+
+        let legacy2 = UniSyncMockTaoWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        legacy2.isReleasedWhenClosed = false
+        legacy2.ivarBox = PanelSelfTestIvarBox(counter: counter, label: "legacy-2")
+        let ptr2 = Unmanaged.passUnretained(legacy2).toOpaque()
+        if unisync_macos_configure_non_activating_floating_panel(ptr2) != 0 {
+            err = "legacy configure_non_activating_floating_panel failed on mock TaoWindow"; return
+        }
+        guard let p2 = (legacy2 as NSWindow) as? NSPanel else {
+            err = "legacy configure_non_activating_floating_panel did not upgrade mock TaoWindow to NSPanel"; return
+        }
+        if !p2.styleMask.contains(.nonactivatingPanel) || !p2.isFloatingPanel || !p2.becomesKeyOnlyIfNeeded || !p2.worksWhenModal || p2.level != .floating {
+            err = "legacy configure_non_activating_floating_panel properties invalid"; return
+        }
+        legacy2.close()
+    }
+    if let err { return err }
+
+    // 5. Scrambled multi-KVO removal hardening: removing post-upgrade observer O2 first, then
+    //    pre-upgrade observer O1 (whose origIsa is NSKVONotifying_UniSyncMockTaoWindow) must not
+    //    leave a stale NSKVONotifying_* ISA when Foundation uninstalls KVO!
+    autoreleasepool {
+        final class PlainKVOObserver: NSObject {
+            var count = 0
+            override func observeValue(
+                forKeyPath keyPath: String?,
+                of object: Any?,
+                change: [NSKeyValueChangeKey: Any]?,
+                context: UnsafeMutableRawPointer?
+            ) {
+                count += 1
+            }
+        }
+        let obs1 = PlainKVOObserver()
+        let obs2 = PlainKVOObserver()
+        let obs3 = PlainKVOObserver()
+        let scrambled = UniSyncMockTaoWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        scrambled.isReleasedWhenClosed = false
+        scrambled.ivarBox = PanelSelfTestIvarBox(counter: counter, label: "scrambled-kvo")
+        scrambled.addObserver(obs1, forKeyPath: "title", options: [.new], context: nil)
+        let rawPtr = Unmanaged.passUnretained(scrambled).toOpaque()
+        if unisync_macos_configure_key_only_panel(rawPtr) != 0 {
+            err = "configure_key_only_panel failed on scrambled KVO mock window"; return
+        }
+        scrambled.addObserver(obs2, forKeyPath: "title", options: [.new], context: nil)
+        scrambled.removeObserver(obs2, forKeyPath: "title")
+        scrambled.removeObserver(obs1, forKeyPath: "title")
+
+        if let postIsa: AnyClass = unisync_raw_object_getClass(rawPtr), isKVOSyntheticClass(postIsa) {
+            err = "stale NSKVONotifying_* ISA remained after removing last pre-upgrade KVO observer: \(String(cString: class_getName(postIsa)))"; return
+        }
+        if !((scrambled as NSWindow) is UniSyncKeyOnlyPanel) {
+            err = "scrambled KVO mock window lost UniSyncKeyOnlyPanel class after KVO unwrap"; return
+        }
+
+        // Verify re-attaching a new KVO observer O3 after unwrap still fires and cleans up cleanly!
+        scrambled.addObserver(obs3, forKeyPath: "title", options: [.new], context: nil)
+        scrambled.title = "ReattachedKVO"
+        if obs3.count < 1 {
+            err = "re-attached KVO observer O3 did not receive notification after KVO unwrap"; return
+        }
+        scrambled.removeObserver(obs3, forKeyPath: "title")
+        if let postIsa3: AnyClass = unisync_raw_object_getClass(rawPtr), isKVOSyntheticClass(postIsa3) {
+            err = "stale NSKVONotifying_* ISA remained after removing re-attached observer O3"; return
+        }
+        scrambled.close()
+    }
+    if let err { return err }
+
+    report.session_key_focus_available = sessionKeyFocusAvailable
+    report.key_window_acquired = nativeKeyAcquired && upgradedKeyAcquired
+    report.mock_deinit_count = counter.windowDeinitCount
+    report.mock_field_deinit_count = counter.fieldDeinitCount
+    report.mock_kvo_removed_count = counter.kvoRemovedCount
+    report.active_bridge_records_after = PanelBridgeRegistry.shared.activeRecordCount()
+
+    if counter.windowDeinitCount != 4 {
+        return "expected 4 mock window deinits, got \(counter.windowDeinitCount)"
+    }
+    if counter.fieldDeinitCount != 4 {
+        return "expected 4 mock ivar box deinits (leak check), got \(counter.fieldDeinitCount)"
+    }
+    if counter.kvoAddedCount < 2 || counter.kvoRemovedCount != counter.kvoAddedCount {
+        return "unbalanced KVO observer lifecycle: added=\(counter.kvoAddedCount), removed=\(counter.kvoRemovedCount)"
+    }
+    if report.active_bridge_records_after != 0 {
+        return "expected 0 leaked PanelBridgeRegistry records after dealloc, got \(report.active_bridge_records_after)"
+    }
+
+    report.live_appkit_verified = true
+    return nil
+}
+
+/// Runs Objective-C runtime layout/bridge verification (safe on any thread) and, when invoked on
+/// the main thread or with an active AppKit runloop, full live AppKit `UniSyncKeyOnlyPanel`,
+/// `UniSyncPassiveHudPanel`, and `UniSyncMockTaoWindow` lifecycle + deallocation verification.
+@_cdecl("unisync_macos_panel_self_test")
+public func unisync_macos_panel_self_test(
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ outLen: UnsafeMutablePointer<Int>?
+) -> Int32 {
+    guard let outPtr, let outLen else { return -1 }
+
+    let nsWindowSize = class_getInstanceSize(NSWindow.self)
+    let nsPanelSize = class_getInstanceSize(NSPanel.self)
+    let keyOnlySize = class_getInstanceSize(UniSyncKeyOnlyPanel.self)
+    let passiveHudSize = class_getInstanceSize(UniSyncPassiveHudPanel.self)
+    let mockTaoSize = class_getInstanceSize(UniSyncMockTaoWindow.self)
+
+    let nsPanelIvars = directIvarCount(NSPanel.self)
+    let keyOnlyIvars = directIvarCount(UniSyncKeyOnlyPanel.self)
+    let passiveHudIvars = directIvarCount(UniSyncPassiveHudPanel.self)
+
+    let popUpLevel = uniSyncOverlayPanelLevel.rawValue
+    let cgPopUpLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+
+    var report = PanelSelfTestReportDTO(
+        ns_window_instance_size: nsWindowSize,
+        ns_panel_instance_size: nsPanelSize,
+        key_only_panel_instance_size: keyOnlySize,
+        passive_hud_panel_instance_size: passiveHudSize,
+        mock_tao_window_instance_size: mockTaoSize,
+        ns_panel_direct_ivars: nsPanelIvars,
+        key_only_panel_direct_ivars: keyOnlyIvars,
+        passive_hud_panel_direct_ivars: passiveHudIvars,
+        popup_menu_level: popUpLevel,
+        cg_popup_menu_level: cgPopUpLevel,
+        objc_runtime_verified: false,
+        live_appkit_verified: false,
+        session_key_focus_available: false,
+        key_window_acquired: false,
+        active_bridge_records_after: PanelBridgeRegistry.shared.activeRecordCount(),
+        mock_deinit_count: 0,
+        mock_field_deinit_count: 0,
+        mock_kvo_removed_count: 0,
+        error: nil
+    )
+
+    // 1. Thread-safe ObjC runtime ABI & dynamic bridge invariants
+    var failure: String? = nil
+    if !verifyPanelUpgradeMemorySafety(origClass: NSWindow.self, targetBase: UniSyncKeyOnlyPanel.self) {
+        failure = "ObjC safety gate failed for NSWindow -> UniSyncKeyOnlyPanel"
+    } else if !verifyPanelUpgradeMemorySafety(origClass: UniSyncMockTaoWindow.self, targetBase: UniSyncKeyOnlyPanel.self) {
+        failure = "ObjC safety gate failed for UniSyncMockTaoWindow -> UniSyncKeyOnlyPanel"
+    } else if !verifyPanelUpgradeMemorySafety(origClass: UniSyncMockTaoWindow.self, targetBase: UniSyncPassiveHudPanel.self) {
+        failure = "ObjC safety gate failed for UniSyncMockTaoWindow -> UniSyncPassiveHudPanel"
+    } else if mockTaoSize <= nsWindowSize {
+        failure = "expected UniSyncMockTaoWindow (\(mockTaoSize) B) > NSWindow (\(nsWindowSize) B)"
+    } else if popUpLevel != cgPopUpLevel {
+        failure = "NSWindow.Level.popUpMenu (\(popUpLevel)) != CGWindowLevelForKey(.popUpMenuWindow) (\(cgPopUpLevel))"
+    } else if let keyBridge: AnyClass = PanelBridgeRegistry.shared.getOrCreateBridgeClass(
+        origLogical: UniSyncMockTaoWindow.self,
+        targetBase: UniSyncKeyOnlyPanel.self,
+        modeTag: "KeyOnly"
+    ), let passiveBridge: AnyClass = PanelBridgeRegistry.shared.getOrCreateBridgeClass(
+        origLogical: UniSyncMockTaoWindow.self,
+        targetBase: UniSyncPassiveHudPanel.self,
+        modeTag: "PassiveHud"
+    ) {
+        if !isClassSubclass(keyBridge, of: UniSyncKeyOnlyPanel.self)
+            || !isClassSubclass(keyBridge, of: NSPanel.self) {
+            failure = "KeyOnly bridge class hierarchy does not descend from UniSyncKeyOnlyPanel/NSPanel"
+        } else if !isClassSubclass(passiveBridge, of: UniSyncPassiveHudPanel.self)
+            || !isClassSubclass(passiveBridge, of: NSPanel.self) {
+            failure = "PassiveHud bridge class hierarchy does not descend from UniSyncPassiveHudPanel/NSPanel"
+        } else if !class_respondsToSelector(keyBridge, NSSelectorFromString("readMagicNumber")) {
+            failure = "KeyOnly bridge did not preserve custom subclass selector"
+        } else {
+            report.objc_runtime_verified = true
+        }
+    } else {
+        failure = "failed to allocate dynamic bridge classes"
+    }
+
+    // 2. Full live AppKit instantiation & lifecycle checks when on main thread or active AppKit runloop
+    if failure == nil && (Thread.isMainThread || isAppKitRunLoopActive()) {
+        let initialReport = report
+        let (updatedReport, liveErr): (PanelSelfTestReportDTO, String?) = runOnMainActor {
+            var copy = initialReport
+            let err = runLiveAppKitPanelSelfTest(&copy)
+            return (copy, err)
+        }
+        report = updatedReport
+        if let liveErr {
+            failure = liveErr
+        }
+    }
+
+    report.error = failure
+
+    let encoded: Data
+    do {
+        encoded = try JSONEncoder().encode(report)
+    } catch {
+        allocateCString("failed to encode PanelSelfTestReportDTO: \(error)", outPtr: outPtr, outLen: outLen)
+        return -2
+    }
+
+    guard allocateCBytes(from: encoded, outPtr: outPtr, outLen: outLen) else {
+        return -3
+    }
+    return failure == nil ? 0 : 1
 }
 
 @_cdecl("unisync_macos_get_cursor_pos")
@@ -1720,4 +3160,532 @@ public func unisync_macos_sparkle_start() -> Int32 {
 @_cdecl("unisync_macos_sparkle_check_updates")
 public func unisync_macos_sparkle_check_updates() -> Int32 {
     return SparkleBridgeHolder.shared.checkForUpdatesInteractive() ? 0 : -1
+}
+
+// MARK: - Aether v5.1 AX Caret, Frontmost App & Screen Visible Frame
+
+private let unisyncMaxValidCaretHeight: Double = 200.0
+private let unisyncMaxValidCaretWidth: Double = 16_384.0
+private let unisyncCaretWindowTolerance: Double = 8.0
+
+private struct ScreenGeometrySnapshot: Sendable {
+    let frame: CGRect
+    let visibleFrame: CGRect
+}
+
+private struct FrontmostAppInfoPayload: Encodable {
+    let bundle_id: String?
+    let localized_name: String?
+    let ax_trusted: Bool
+}
+
+private func asAXUIElement(_ value: CFTypeRef?) -> AXUIElement? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    return (value as! AXUIElement)
+}
+
+private func asAXValue(_ value: CFTypeRef?) -> AXValue? {
+    guard let value, CFGetTypeID(value) == AXValueGetTypeID() else {
+        return nil
+    }
+    return (value as! AXValue)
+}
+
+private func nonEmptyString(_ value: String?) -> String? {
+    guard let value, !value.isEmpty else { return nil }
+    return value
+}
+
+private func collectScreenGeometrySnapshots() -> [ScreenGeometrySnapshot] {
+    return runOnMainIfAppRunning {
+        NSScreen.screens.map { screen in
+            ScreenGeometrySnapshot(frame: screen.frame, visibleFrame: screen.visibleFrame)
+        }
+    }
+}
+
+private func primaryHeightFromSnapshots(_ snapshots: [ScreenGeometrySnapshot]) -> Double {
+    if let primary = snapshots.first(where: {
+        abs(Double($0.frame.origin.x)) < 1e-6 && abs(Double($0.frame.origin.y)) < 1e-6
+    }) ?? snapshots.first {
+        let h = Double(primary.frame.size.height)
+        if h.isFinite && h > 0 {
+            return h
+        }
+    }
+    let cgHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
+    return (cgHeight.isFinite && cgHeight > 0) ? cgHeight : 0.0
+}
+
+private func appKitRectToCGLogical(_ rect: CGRect, primaryHeight: Double) -> CGRect {
+    return CGRect(
+        x: Double(rect.origin.x),
+        y: primaryHeight - Double(rect.maxY),
+        width: Double(rect.size.width),
+        height: Double(rect.size.height)
+    )
+}
+
+private func squaredDistanceToRect(x: Double, y: Double, rect: CGRect) -> Double {
+    let minX = Double(rect.minX)
+    let maxX = Double(rect.maxX)
+    let minY = Double(rect.minY)
+    let maxY = Double(rect.maxY)
+    var dx = 0.0
+    if x < minX {
+        dx = minX - x
+    } else if x > maxX {
+        dx = x - maxX
+    }
+    var dy = 0.0
+    if y < minY {
+        dy = minY - y
+    } else if y > maxY {
+        dy = y - maxY
+    }
+    return dx * dx + dy * dy
+}
+
+private func resolveCGVisibleFrame(
+    cgX: Double,
+    cgY: Double,
+    snapshots: [ScreenGeometrySnapshot]
+) -> CGRect? {
+    guard cgX.isFinite, cgY.isFinite else { return nil }
+
+    if snapshots.isEmpty {
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        let w = Double(mainBounds.size.width)
+        let h = Double(mainBounds.size.height)
+        if Double(mainBounds.origin.x).isFinite,
+           Double(mainBounds.origin.y).isFinite,
+           w.isFinite, h.isFinite, w > 0, h > 0 {
+            return mainBounds
+        }
+        return nil
+    }
+
+    let primaryHeight = primaryHeightFromSnapshots(snapshots)
+    guard primaryHeight.isFinite, primaryHeight > 0 else { return nil }
+
+    let converted: [(cgFrame: CGRect, cgVisible: CGRect)] = snapshots.compactMap { s in
+        let cgFrame = appKitRectToCGLogical(s.frame, primaryHeight: primaryHeight)
+        let cgVisible = appKitRectToCGLogical(s.visibleFrame, primaryHeight: primaryHeight)
+        guard Double(cgFrame.origin.x).isFinite,
+              Double(cgFrame.origin.y).isFinite,
+              Double(cgFrame.size.width).isFinite,
+              Double(cgFrame.size.height).isFinite,
+              cgFrame.size.width > 0,
+              cgFrame.size.height > 0,
+              Double(cgVisible.origin.x).isFinite,
+              Double(cgVisible.origin.y).isFinite,
+              Double(cgVisible.size.width).isFinite,
+              Double(cgVisible.size.height).isFinite,
+              cgVisible.size.width > 0,
+              cgVisible.size.height > 0 else {
+            return nil
+        }
+        return (cgFrame, cgVisible)
+    }
+
+    guard !converted.isEmpty else { return nil }
+
+    // Pass 1: half-open [minX, maxX) x [minY, maxY) in CoreGraphics top-left logical coordinates
+    // so shared display seams resolve deterministically (e.g. (0, 0) always selects primary).
+    for entry in converted {
+        let f = entry.cgFrame
+        if cgX >= Double(f.minX), cgX < Double(f.maxX),
+           cgY >= Double(f.minY), cgY < Double(f.maxY) {
+            return entry.cgVisible
+        }
+    }
+
+    // Pass 2: inclusive [minX, maxX] x [minY, maxY] to handle outer rightmost/bottommost edges.
+    for entry in converted {
+        let f = entry.cgFrame
+        if cgX >= Double(f.minX), cgX <= Double(f.maxX),
+           cgY >= Double(f.minY), cgY <= Double(f.maxY) {
+            return entry.cgVisible
+        }
+    }
+
+    // Pass 3: off-screen point fallback -> nearest screen by squared Euclidean distance.
+    var bestVisible = converted[0].cgVisible
+    var bestDistSq = squaredDistanceToRect(x: cgX, y: cgY, rect: converted[0].cgFrame)
+    for entry in converted.dropFirst() {
+        let distSq = squaredDistanceToRect(x: cgX, y: cgY, rect: entry.cgFrame)
+        if distSq < bestDistSq {
+            bestDistSq = distSq
+            bestVisible = entry.cgVisible
+        }
+    }
+    return bestVisible
+}
+
+private func isValidCaretRect(_ rect: CGRect, windowBounds: CGRect?) -> Bool {
+    let x = Double(rect.origin.x)
+    let y = Double(rect.origin.y)
+    let w = Double(rect.size.width)
+    let h = Double(rect.size.height)
+
+    guard x.isFinite, y.isFinite, w.isFinite, h.isFinite else {
+        return false
+    }
+    guard w >= 0.0, w <= unisyncMaxValidCaretWidth else {
+        return false
+    }
+    guard h > 0.0, h <= unisyncMaxValidCaretHeight else {
+        return false
+    }
+    // Reject degenerate (0, 0) origin commonly returned by Electron/Chromium/Java apps
+    // when AXBoundsForRange is unsupported or uninitialized.
+    if abs(x) < 1e-6 && abs(y) < 1e-6 {
+        return false
+    }
+    guard (x + w).isFinite, (y + h).isFinite else {
+        return false
+    }
+
+    if let win = windowBounds {
+        let wx = Double(win.origin.x)
+        let wy = Double(win.origin.y)
+        let ww = Double(win.size.width)
+        let wh = Double(win.size.height)
+        guard wx.isFinite, wy.isFinite, ww.isFinite, wh.isFinite, ww > 0.0, wh > 0.0 else {
+            return false
+        }
+        let minX = wx - unisyncCaretWindowTolerance
+        let maxX = wx + ww + unisyncCaretWindowTolerance
+        let minY = wy - unisyncCaretWindowTolerance
+        let maxY = wy + wh + unisyncCaretWindowTolerance
+        if x < minX || x > maxX || y < minY || y > maxY {
+            return false
+        }
+    }
+
+    return true
+}
+
+private func isPointNearAnyDisplay(x: Double, y: Double) -> Bool {
+    let snapshots = collectScreenGeometrySnapshots()
+    if snapshots.isEmpty {
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        guard mainBounds.size.width > 0, mainBounds.size.height > 0 else {
+            return false
+        }
+        let minX = Double(mainBounds.minX) - unisyncCaretWindowTolerance
+        let maxX = Double(mainBounds.maxX) + unisyncCaretWindowTolerance
+        let minY = Double(mainBounds.minY) - unisyncCaretWindowTolerance
+        let maxY = Double(mainBounds.maxY) + unisyncCaretWindowTolerance
+        return x >= minX && x <= maxX && y >= minY && y <= maxY
+    }
+
+    let primaryHeight = primaryHeightFromSnapshots(snapshots)
+    guard primaryHeight.isFinite, primaryHeight > 0 else { return false }
+
+    for snapshot in snapshots {
+        let cgFrame = appKitRectToCGLogical(snapshot.frame, primaryHeight: primaryHeight)
+        let minX = Double(cgFrame.minX) - unisyncCaretWindowTolerance
+        let maxX = Double(cgFrame.maxX) + unisyncCaretWindowTolerance
+        let minY = Double(cgFrame.minY) - unisyncCaretWindowTolerance
+        let maxY = Double(cgFrame.maxY) + unisyncCaretWindowTolerance
+        if x >= minX && x <= maxX && y >= minY && y <= maxY {
+            return true
+        }
+    }
+    return false
+}
+
+private func readAXElementFrame(_ element: AXUIElement) -> CGRect? {
+    AXUIElementSetMessagingTimeout(element, 0.08)
+    var posRaw: CFTypeRef?
+    var sizeRaw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRaw) == .success,
+          AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRaw) == .success,
+          let posVal = asAXValue(posRaw),
+          let sizeVal = asAXValue(sizeRaw),
+          AXValueGetType(posVal) == .cgPoint,
+          AXValueGetType(sizeVal) == .cgSize else {
+        return nil
+    }
+    var origin = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(posVal, .cgPoint, &origin),
+          AXValueGetValue(sizeVal, .cgSize, &size) else {
+        return nil
+    }
+    let rect = CGRect(origin: origin, size: size)
+    guard Double(rect.origin.x).isFinite,
+          Double(rect.origin.y).isFinite,
+          Double(rect.size.width).isFinite,
+          Double(rect.size.height).isFinite,
+          rect.size.width > 0,
+          rect.size.height > 0 else {
+        return nil
+    }
+    return rect
+}
+
+private func readFocusedWindowBounds(
+    systemWide: AXUIElement,
+    focusedElement: AXUIElement
+) -> CGRect? {
+    var winRaw: CFTypeRef?
+    if AXUIElementCopyAttributeValue(focusedElement, kAXWindowAttribute as CFString, &winRaw) == .success,
+       let winEl = asAXUIElement(winRaw),
+       let bounds = readAXElementFrame(winEl) {
+        return bounds
+    }
+
+    var appRaw: CFTypeRef?
+    if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRaw) == .success,
+       let appEl = asAXUIElement(appRaw) {
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        var focusedWinRaw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRaw) == .success,
+           let winEl = asAXUIElement(focusedWinRaw),
+           let bounds = readAXElementFrame(winEl) {
+            return bounds
+        }
+    }
+
+    var pid: pid_t = 0
+    if AXUIElementGetPid(focusedElement, &pid) == .success, pid > 0 {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        var focusedWinRaw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRaw) == .success,
+           let winEl = asAXUIElement(focusedWinRaw),
+           let bounds = readAXElementFrame(winEl) {
+            return bounds
+        }
+    }
+
+    return nil
+}
+
+private func readBoundsForRange(
+    focusedElement: AXUIElement,
+    rangeValue: AXValue
+) -> CGRect? {
+    var boundsRaw: CFTypeRef?
+    let err = AXUIElementCopyParameterizedAttributeValue(
+        focusedElement,
+        kAXBoundsForRangeParameterizedAttribute as CFString,
+        rangeValue,
+        &boundsRaw
+    )
+    guard err == .success,
+          let boundsVal = asAXValue(boundsRaw),
+          AXValueGetType(boundsVal) == .cgRect else {
+        return nil
+    }
+    var rect = CGRect.zero
+    guard AXValueGetValue(boundsVal, .cgRect, &rect) else {
+        return nil
+    }
+    return rect
+}
+
+private func isValidLiveAXCaretRect(_ rect: CGRect, windowBounds: CGRect?) -> Bool {
+    guard isValidCaretRect(rect, windowBounds: windowBounds) else {
+        return false
+    }
+    if windowBounds == nil {
+        return isPointNearAnyDisplay(x: Double(rect.origin.x), y: Double(rect.origin.y))
+    }
+    return true
+}
+
+private func queryAXCaretRect() -> CGRect? {
+    // Strictly non-prompting trust check; never trigger Accessibility prompt during hotkey open.
+    // Never toggle AXEnhancedUserInterface globally on Chromium/Electron apps.
+    guard AXIsProcessTrusted() else {
+        return nil
+    }
+
+    let systemWide = AXUIElementCreateSystemWide()
+    var focusedRaw: CFTypeRef?
+    let focusedErr = AXUIElementCopyAttributeValue(
+        systemWide,
+        kAXFocusedUIElementAttribute as CFString,
+        &focusedRaw
+    )
+    guard focusedErr == .success, let focusedElement = asAXUIElement(focusedRaw) else {
+        return nil
+    }
+    AXUIElementSetMessagingTimeout(focusedElement, 0.08)
+
+    var rangeRaw: CFTypeRef?
+    let rangeErr = AXUIElementCopyAttributeValue(
+        focusedElement,
+        kAXSelectedTextRangeAttribute as CFString,
+        &rangeRaw
+    )
+    guard rangeErr == .success,
+          let rangeValue = asAXValue(rangeRaw),
+          AXValueGetType(rangeValue) == .cfRange else {
+        return nil
+    }
+
+    let windowBounds = readFocusedWindowBounds(systemWide: systemWide, focusedElement: focusedElement)
+
+    if let rect = readBoundsForRange(focusedElement: focusedElement, rangeValue: rangeValue),
+       isValidLiveAXCaretRect(rect, windowBounds: windowBounds) {
+        return rect
+    }
+
+    // If a multi-line selection exceeded height bounds, retry once with a zero-length caret range
+    // at the start of the selection.
+    var cfRange = CFRange(location: 0, length: 0)
+    if AXValueGetValue(rangeValue, .cfRange, &cfRange),
+       cfRange.length > 0,
+       cfRange.location >= 0 {
+        var collapsed = CFRange(location: cfRange.location, length: 0)
+        if let collapsedValue = AXValueCreate(.cfRange, &collapsed),
+           let rect = readBoundsForRange(focusedElement: focusedElement, rangeValue: collapsedValue),
+           isValidLiveAXCaretRect(rect, windowBounds: windowBounds) {
+            return rect
+        }
+    }
+
+    return nil
+}
+
+private func currentMousePointerCG() -> CGPoint {
+    if let ev = CGEvent(source: nil) {
+        let loc = ev.location
+        if Double(loc.x).isFinite, Double(loc.y).isFinite {
+            return loc
+        }
+    }
+    // NSEvent.mouseLocation uses AppKit bottom-left origin; flip via primary display height.
+    let pt = NSEvent.mouseLocation
+    let cgHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
+    let primaryHeight: Double
+    if cgHeight.isFinite && cgHeight > 0 {
+        primaryHeight = cgHeight
+    } else {
+        primaryHeight = primaryHeightFromSnapshots(collectScreenGeometrySnapshots())
+    }
+    return CGPoint(x: Double(pt.x), y: primaryHeight - Double(pt.y))
+}
+
+/// Returns the focused text caret rect (via `AXUIElement` when trusted & valid) or falls back
+/// instantly (<0.1ms) to the global mouse pointer in CoreGraphics top-left logical coordinates.
+///
+/// `outSource`: `0` = `TextCaret`, `1` = `MousePointer`.
+@_cdecl("unisync_macos_get_caret_rect")
+public func unisync_macos_get_caret_rect(
+    _ outX: UnsafeMutablePointer<Double>?,
+    _ outY: UnsafeMutablePointer<Double>?,
+    _ outWidth: UnsafeMutablePointer<Double>?,
+    _ outHeight: UnsafeMutablePointer<Double>?,
+    _ outSource: UnsafeMutablePointer<Int32>?
+) -> Int32 {
+    guard let outX, let outY, let outWidth, let outHeight, let outSource else {
+        return -1
+    }
+
+    if let caret = queryAXCaretRect() {
+        outX.pointee = Double(caret.origin.x)
+        outY.pointee = Double(caret.origin.y)
+        outWidth.pointee = Double(caret.size.width)
+        outHeight.pointee = Double(caret.size.height)
+        outSource.pointee = 0
+        return 0
+    }
+
+    let mouse = currentMousePointerCG()
+    outX.pointee = Double(mouse.x)
+    outY.pointee = Double(mouse.y)
+    outWidth.pointee = 0.0
+    outHeight.pointee = 0.0
+    outSource.pointee = 1
+    return 0
+}
+
+/// Returns JSON `{ "bundle_id": ..., "localized_name": ..., "ax_trusted": ... }` for the active
+/// external application (falling back to `PreviousAppTracker.shared` when UniSync itself is
+/// frontmost, ignoring terminated apps) and non-prompting `AXIsProcessTrusted()`.
+///
+/// Allocates output via `allocateCBytes`; caller MUST free via `unisync_macos_free_buffer`.
+@_cdecl("unisync_macos_get_frontmost_app_info")
+public func unisync_macos_get_frontmost_app_info(
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ outLen: UnsafeMutablePointer<Int>?
+) -> Int32 {
+    guard let outPtr, let outLen else {
+        return -1
+    }
+
+    let axTrusted = AXIsProcessTrusted()
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+
+    let appInfo: (bundleId: String?, localizedName: String?) = runOnMainIfAppRunning {
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != selfPID,
+           !frontmost.isTerminated {
+            PreviousAppTracker.shared.remember(frontmost.processIdentifier)
+            return (
+                nonEmptyString(frontmost.bundleIdentifier),
+                nonEmptyString(frontmost.localizedName)
+            )
+        }
+
+        if let prevPID = PreviousAppTracker.shared.getPID(),
+           prevPID != selfPID,
+           let prevApp = NSRunningApplication(processIdentifier: prevPID),
+           !prevApp.isTerminated {
+            return (
+                nonEmptyString(prevApp.bundleIdentifier),
+                nonEmptyString(prevApp.localizedName)
+            )
+        }
+
+        return (nil, nil)
+    }
+
+    let payload = FrontmostAppInfoPayload(
+        bundle_id: appInfo.bundleId,
+        localized_name: appInfo.localizedName,
+        ax_trusted: axTrusted
+    )
+    guard let jsonData = try? JSONEncoder().encode(payload) else {
+        allocateCString("failed to encode frontmost app info", outPtr: outPtr, outLen: outLen)
+        return -1
+    }
+    return allocateCBytes(from: jsonData, outPtr: outPtr, outLen: outLen) ? 0 : -1
+}
+
+/// Resolves the `NSScreen` containing CoreGraphics top-left logical point `(cgX, cgY)` and
+/// returns its `visibleFrame` converted to CoreGraphics top-left logical coordinates.
+@_cdecl("unisync_macos_visible_frame_for_point")
+public func unisync_macos_visible_frame_for_point(
+    _ cgX: Double,
+    _ cgY: Double,
+    _ outX: UnsafeMutablePointer<Double>?,
+    _ outY: UnsafeMutablePointer<Double>?,
+    _ outWidth: UnsafeMutablePointer<Double>?,
+    _ outHeight: UnsafeMutablePointer<Double>?
+) -> Int32 {
+    guard let outX, let outY, let outWidth, let outHeight else {
+        return -1
+    }
+    guard cgX.isFinite, cgY.isFinite else {
+        return -1
+    }
+
+    let snapshots = collectScreenGeometrySnapshots()
+    guard let visible = resolveCGVisibleFrame(cgX: cgX, cgY: cgY, snapshots: snapshots) else {
+        return -1
+    }
+
+    outX.pointee = Double(visible.origin.x)
+    outY.pointee = Double(visible.origin.y)
+    outWidth.pointee = Double(visible.size.width)
+    outHeight.pointee = Double(visible.size.height)
+    return 0
 }
