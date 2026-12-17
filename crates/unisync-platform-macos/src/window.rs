@@ -191,6 +191,8 @@ pub struct PanelSelfTestReport {
     pub cg_popup_menu_level: i64,
     pub objc_runtime_verified: bool,
     pub live_appkit_verified: bool,
+    pub session_key_focus_available: bool,
+    pub key_window_acquired: bool,
     pub active_bridge_records_after: usize,
     pub mock_deinit_count: usize,
     pub mock_field_deinit_count: usize,

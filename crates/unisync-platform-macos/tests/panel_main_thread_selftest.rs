@@ -74,6 +74,12 @@ fn main() {
             report.live_appkit_verified,
             "live AppKit panel checks must run and pass on main thread"
         );
+        if report.session_key_focus_available {
+            assert!(
+                report.key_window_acquired,
+                "key-only panels must acquire key-window status when macOS session is unlocked/interactive"
+            );
+        }
         assert!(report.ns_window_instance_size > 0);
         assert_eq!(
             report.ns_window_instance_size, report.ns_panel_instance_size,
@@ -101,12 +107,12 @@ fn main() {
             "all bridged window records must be cleaned up on dealloc"
         );
         assert_eq!(
-            report.mock_deinit_count, 3,
-            "all 3 upgraded mock NSWindow subclass instances must run deinit"
+            report.mock_deinit_count, 4,
+            "all 4 upgraded mock NSWindow subclass instances must run deinit"
         );
         assert_eq!(
-            report.mock_field_deinit_count, 3,
-            "all 3 custom ARC ivar boxes must be released without leaking"
+            report.mock_field_deinit_count, 4,
+            "all 4 custom ARC ivar boxes must be released without leaking"
         );
         assert!(
             report.mock_kvo_removed_count >= 2,
@@ -118,7 +124,8 @@ fn main() {
             println!(
                 "panel_main_thread_selftest PASS: NSWindow={}B, NSPanel={}B (ivars={}), \
                  KeyOnly={}B (ivars={}), PassiveHud={}B (ivars={}), MockTao={}B, \
-                 level=.popUpMenu ({} == CG {}), deinits={}/{}, kvo_removed={}, leaked_records={}",
+                 level=.popUpMenu ({} == CG {}), key_focus_avail={}, key_acquired={}, \
+                 deinits={}/{}, kvo_removed={}, leaked_records={}",
                 report.ns_window_instance_size,
                 report.ns_panel_instance_size,
                 report.ns_panel_direct_ivars,
@@ -129,6 +136,8 @@ fn main() {
                 report.mock_tao_window_instance_size,
                 report.popup_menu_level,
                 report.cg_popup_menu_level,
+                report.session_key_focus_available,
+                report.key_window_acquired,
                 report.mock_deinit_count,
                 report.mock_field_deinit_count,
                 report.mock_kvo_removed_count,

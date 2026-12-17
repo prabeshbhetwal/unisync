@@ -1377,17 +1377,17 @@ private final class PanelBridgeRegistry: @unchecked Sendable {
         keyPath: String,
         contextBits: UInt?,
         matchContext: Bool
-    ) -> (isOuter: Bool, targetIsa: AnyClass?) {
+    ) -> (isOuter: Bool, targetIsa: AnyClass?, hasRemainingPostUpgradeKVO: Bool) {
         let key = UInt(bitPattern: rawPtr)
         lock.lock()
         defer { lock.unlock() }
         guard var rec = recordsByWindow[key] else {
-            return (false, nil)
+            return (false, nil, false)
         }
         rec.removeDepth += 1
         if rec.removeDepth > 1 {
             recordsByWindow[key] = rec
-            return (false, nil)
+            return (false, nil, !rec.postUpgradeKVO.isEmpty)
         }
         let targetIsa: AnyClass
         if let idx = rec.postUpgradeKVO.lastIndex(where: { entry in
@@ -1399,8 +1399,9 @@ private final class PanelBridgeRegistry: @unchecked Sendable {
         } else {
             targetIsa = rec.origIsa
         }
+        let hasRemaining = !rec.postUpgradeKVO.isEmpty
         recordsByWindow[key] = rec
-        return (true, targetIsa)
+        return (true, targetIsa, hasRemaining)
     }
 
     func endRemoveObserver(rawPtr: UnsafeMutableRawPointer) {
@@ -1593,6 +1594,32 @@ private func makePanelBridgeAddObserverIMP() -> IMP {
     return unsafeBitCast(fn, to: IMP.self)
 }
 
+/// Resolves the ISA to restore after a `removeObserver` call completes.
+/// Unwraps a `NSKVONotifying_<Bridge>` ISA back to `<Bridge>` whenever either:
+/// 1. Foundation uninstalled KVO during `callImp` (`targetIsa` was `NSKVONotifying_*` and
+///    `postCallIsa` is no longer `NSKVONotifying_*`), OR
+/// 2. No post-upgrade KVO observers remain registered on this bridged window
+///    (`!hasRemainingPostUpgradeKVO`).
+/// This guarantees we never leave a stale `NSKVONotifying_*` ISA with 0 post-upgrade observers,
+/// while keeping KVO active whenever any post-upgrade observer is still attached.
+private func resolvePostRemoveRestoreIsa(
+    currentIsa: AnyClass,
+    targetIsa: AnyClass?,
+    postCallIsa: AnyClass?,
+    hasRemainingPostUpgradeKVO: Bool
+) -> AnyClass {
+    let targetWasKVO = targetIsa.map(isKVOSyntheticClass) ?? false
+    let postCallIsKVO = postCallIsa.map(isKVOSyntheticClass) ?? false
+    let kvoUninstalled = targetWasKVO && !postCallIsKVO
+    if isKVOSyntheticClass(currentIsa) && (kvoUninstalled || !hasRemainingPostUpgradeKVO) {
+        if let superCls: AnyClass = class_getSuperclass(currentIsa),
+           PanelBridgeRegistry.shared.origLogical(for: superCls) != nil {
+            return superCls
+        }
+    }
+    return currentIsa
+}
+
 private func makePanelBridgeRemoveObserverWithContextIMP() -> IMP {
     let fn: @convention(c) (
         UnsafeMutableRawPointer,
@@ -1633,8 +1660,17 @@ private func makePanelBridgeRemoveObserverWithContextIMP() -> IMP {
                 context
             )
         }
-        if switched, let current: AnyClass = currentIsa {
-            _ = unisync_raw_object_setClass(rawSelf, current)
+        if begin.isOuter, let current: AnyClass = currentIsa {
+            let postCallIsa: AnyClass? = unisync_raw_object_getClass(rawSelf)
+            let restoreIsa: AnyClass = resolvePostRemoveRestoreIsa(
+                currentIsa: current,
+                targetIsa: targetIsa,
+                postCallIsa: postCallIsa,
+                hasRemainingPostUpgradeKVO: begin.hasRemainingPostUpgradeKVO
+            )
+            if switched || restoreIsa != current {
+                _ = unisync_raw_object_setClass(rawSelf, restoreIsa)
+            }
         }
     }
     return unsafeBitCast(fn, to: IMP.self)
@@ -1672,8 +1708,17 @@ private func makePanelBridgeRemoveObserverIMP() -> IMP {
             ) -> Void
             unsafeBitCast(callImp, to: RemObsFn.self)(rawSelf, sel, rawObserver, rawKeyPath)
         }
-        if switched, let current: AnyClass = currentIsa {
-            _ = unisync_raw_object_setClass(rawSelf, current)
+        if begin.isOuter, let current: AnyClass = currentIsa {
+            let postCallIsa: AnyClass? = unisync_raw_object_getClass(rawSelf)
+            let restoreIsa: AnyClass = resolvePostRemoveRestoreIsa(
+                currentIsa: current,
+                targetIsa: targetIsa,
+                postCallIsa: postCallIsa,
+                hasRemainingPostUpgradeKVO: begin.hasRemainingPostUpgradeKVO
+            )
+            if switched || restoreIsa != current {
+                _ = unisync_raw_object_setClass(rawSelf, restoreIsa)
+            }
         }
     }
     return unsafeBitCast(fn, to: IMP.self)
@@ -2042,11 +2087,40 @@ private struct PanelSelfTestReportDTO: Codable, Sendable {
     var cg_popup_menu_level: Int
     var objc_runtime_verified: Bool
     var live_appkit_verified: Bool
+    var session_key_focus_available: Bool
+    var key_window_acquired: Bool
     var active_bridge_records_after: Int
     var mock_deinit_count: Int
     var mock_field_deinit_count: Int
     var mock_kvo_removed_count: Int
     var error: String?
+}
+
+/// Returns `true` only when macOS WindowServer is in an unlocked, on-console interactive GUI
+/// session where non-loginwindow processes are permitted to acquire key-window status.
+/// Returns `false` under lock screen (`CGSSessionScreenIsLocked == 1`), `loginwindow`, off-console
+/// headless CI runners, or Secure Event Input (`IsSecureEventInputEnabled()`).
+@MainActor
+private func isInteractiveSessionKeyFocusAvailable() -> Bool {
+    guard let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+        return false
+    }
+    if (sessionDict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true {
+        return false
+    }
+    if let onConsole = (sessionDict["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue, !onConsole {
+        return false
+    }
+    if let loginDone = (sessionDict["kCGSessionLoginDoneKey"] as? NSNumber)?.boolValue, !loginDone {
+        return false
+    }
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.loginwindow" {
+        return false
+    }
+    if IsSecureEventInputEnabled() {
+        return false
+    }
+    return true
 }
 
 @MainActor
@@ -2057,6 +2131,9 @@ private func runLiveAppKitPanelSelfTest(_ report: inout PanelSelfTestReportDTO) 
     let expectedBehavior = uniSyncOverlayCollectionBehavior
     let expectedLevel = uniSyncOverlayPanelLevel
     let counter = PanelSelfTestDeinitCounter()
+    var sessionKeyFocusAvailable = isInteractiveSessionKeyFocusAvailable()
+    var nativeKeyAcquired = false
+    var upgradedKeyAcquired = false
 
     // 1. Direct `UniSyncKeyOnlyPanel` instantiation, properties, summon/dismiss non-activating invariants
     var err: String? = nil
@@ -2084,7 +2161,14 @@ private func runLiveAppKitPanelSelfTest(_ report: inout PanelSelfTestReportDTO) 
         panel.summonKeyOnly()
         let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier
         if !panel.isVisible { err = "KeyOnlyPanel.summonKeyOnly did not show panel"; return }
-        if !panel.isKeyWindow { err = "KeyOnlyPanel.summonKeyOnly did not become key window"; return }
+        nativeKeyAcquired = panel.isKeyWindow
+        if !nativeKeyAcquired && sessionKeyFocusAvailable {
+            // Re-check session state in case macOS locked or entered Secure Event Input mid-test.
+            sessionKeyFocusAvailable = isInteractiveSessionKeyFocusAvailable()
+            if sessionKeyFocusAvailable {
+                err = "KeyOnlyPanel.summonKeyOnly did not become key window"; return
+            }
+        }
         if panel.isMainWindow { err = "KeyOnlyPanel.summonKeyOnly must never become main window"; return }
         if frontAfter == selfPID && frontBefore != selfPID {
             err = "KeyOnlyPanel.summonKeyOnly unexpectedly stole frontmostApplication"; return
@@ -2193,10 +2277,16 @@ private func runLiveAppKitPanelSelfTest(_ report: inout PanelSelfTestReportDTO) 
         let frontBeforeKey = NSWorkspace.shared.frontmostApplication?.processIdentifier
         if unisync_macos_summon_key_only_panel(rawPtr) != 0
             || !mock.isVisible
-            || !mock.isKeyWindow
             || mock.isMainWindow
             || (NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID && frontBeforeKey != selfPID) {
-            err = "summon_key_only_panel violated visibility, key-only, or non-activating invariant"; return
+            err = "summon_key_only_panel violated visibility, main-window, or non-activating invariant"; return
+        }
+        upgradedKeyAcquired = mock.isKeyWindow
+        if !upgradedKeyAcquired && sessionKeyFocusAvailable {
+            sessionKeyFocusAvailable = isInteractiveSessionKeyFocusAvailable()
+            if sessionKeyFocusAvailable {
+                err = "summon_key_only_panel did not acquire key window in unlocked interactive session"; return
+            }
         }
         if unisync_macos_dismiss_panel(rawPtr) != 0 || mock.isVisible || mock.isKeyWindow {
             err = "dismiss_panel failed on upgraded KeyOnly mock window"; return
@@ -2278,16 +2368,74 @@ private func runLiveAppKitPanelSelfTest(_ report: inout PanelSelfTestReportDTO) 
     }
     if let err { return err }
 
+    // 5. Scrambled multi-KVO removal hardening: removing post-upgrade observer O2 first, then
+    //    pre-upgrade observer O1 (whose origIsa is NSKVONotifying_UniSyncMockTaoWindow) must not
+    //    leave a stale NSKVONotifying_* ISA when Foundation uninstalls KVO!
+    autoreleasepool {
+        final class PlainKVOObserver: NSObject {
+            var count = 0
+            override func observeValue(
+                forKeyPath keyPath: String?,
+                of object: Any?,
+                change: [NSKeyValueChangeKey: Any]?,
+                context: UnsafeMutableRawPointer?
+            ) {
+                count += 1
+            }
+        }
+        let obs1 = PlainKVOObserver()
+        let obs2 = PlainKVOObserver()
+        let obs3 = PlainKVOObserver()
+        let scrambled = UniSyncMockTaoWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        scrambled.isReleasedWhenClosed = false
+        scrambled.ivarBox = PanelSelfTestIvarBox(counter: counter, label: "scrambled-kvo")
+        scrambled.addObserver(obs1, forKeyPath: "title", options: [.new], context: nil)
+        let rawPtr = Unmanaged.passUnretained(scrambled).toOpaque()
+        if unisync_macos_configure_key_only_panel(rawPtr) != 0 {
+            err = "configure_key_only_panel failed on scrambled KVO mock window"; return
+        }
+        scrambled.addObserver(obs2, forKeyPath: "title", options: [.new], context: nil)
+        scrambled.removeObserver(obs2, forKeyPath: "title")
+        scrambled.removeObserver(obs1, forKeyPath: "title")
+
+        if let postIsa: AnyClass = unisync_raw_object_getClass(rawPtr), isKVOSyntheticClass(postIsa) {
+            err = "stale NSKVONotifying_* ISA remained after removing last pre-upgrade KVO observer: \(String(cString: class_getName(postIsa)))"; return
+        }
+        if !((scrambled as NSWindow) is UniSyncKeyOnlyPanel) {
+            err = "scrambled KVO mock window lost UniSyncKeyOnlyPanel class after KVO unwrap"; return
+        }
+
+        // Verify re-attaching a new KVO observer O3 after unwrap still fires and cleans up cleanly!
+        scrambled.addObserver(obs3, forKeyPath: "title", options: [.new], context: nil)
+        scrambled.title = "ReattachedKVO"
+        if obs3.count < 1 {
+            err = "re-attached KVO observer O3 did not receive notification after KVO unwrap"; return
+        }
+        scrambled.removeObserver(obs3, forKeyPath: "title")
+        if let postIsa3: AnyClass = unisync_raw_object_getClass(rawPtr), isKVOSyntheticClass(postIsa3) {
+            err = "stale NSKVONotifying_* ISA remained after removing re-attached observer O3"; return
+        }
+        scrambled.close()
+    }
+    if let err { return err }
+
+    report.session_key_focus_available = sessionKeyFocusAvailable
+    report.key_window_acquired = nativeKeyAcquired && upgradedKeyAcquired
     report.mock_deinit_count = counter.windowDeinitCount
     report.mock_field_deinit_count = counter.fieldDeinitCount
     report.mock_kvo_removed_count = counter.kvoRemovedCount
     report.active_bridge_records_after = PanelBridgeRegistry.shared.activeRecordCount()
 
-    if counter.windowDeinitCount != 3 {
-        return "expected 3 mock window deinits, got \(counter.windowDeinitCount)"
+    if counter.windowDeinitCount != 4 {
+        return "expected 4 mock window deinits, got \(counter.windowDeinitCount)"
     }
-    if counter.fieldDeinitCount != 3 {
-        return "expected 3 mock ivar box deinits (leak check), got \(counter.fieldDeinitCount)"
+    if counter.fieldDeinitCount != 4 {
+        return "expected 4 mock ivar box deinits (leak check), got \(counter.fieldDeinitCount)"
     }
     if counter.kvoAddedCount < 2 || counter.kvoRemovedCount != counter.kvoAddedCount {
         return "unbalanced KVO observer lifecycle: added=\(counter.kvoAddedCount), removed=\(counter.kvoRemovedCount)"
@@ -2336,6 +2484,8 @@ public func unisync_macos_panel_self_test(
         cg_popup_menu_level: cgPopUpLevel,
         objc_runtime_verified: false,
         live_appkit_verified: false,
+        session_key_focus_available: false,
+        key_window_acquired: false,
         active_bridge_records_after: PanelBridgeRegistry.shared.activeRecordCount(),
         mock_deinit_count: 0,
         mock_field_deinit_count: 0,
