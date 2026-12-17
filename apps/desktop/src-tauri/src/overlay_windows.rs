@@ -524,7 +524,7 @@ mod macos_bridge {
         configure_key_only_panel, configure_passive_hud_panel, deactivate_and_restore_previous_app,
         dismiss_panel, get_caret_or_cursor_rect, get_frontmost_app_info, is_accessibility_trusted,
         remember_frontmost_app, simulate_paste_cmd_v, summon_key_only_panel,
-        summon_passive_hud_panel, visible_frame_for_logical_point,
+        summon_passive_hud_panel, visible_frame_for_logical_point, CaretRectSource,
     };
 
     pub fn configure_key_panel(win: &WebviewWindow) {
@@ -565,57 +565,69 @@ mod macos_bridge {
 
     pub fn capture_summon_context() -> CapturedPlatformSummon {
         let _ = remember_frontmost_app();
-        let can_auto_paste = is_accessibility_trusted(false);
-        let self_pid = std::process::id() as i32;
+        let frontmost = get_frontmost_app_info().ok();
+        let can_auto_paste = frontmost
+            .as_ref()
+            .map(|info| info.ax_trusted)
+            .unwrap_or_else(|| is_accessibility_trusted(false));
 
-        let target = get_frontmost_app_info().and_then(|info| {
-            if info.pid == self_pid {
-                return None;
-            }
-            let app_name = (!info.app_name.trim().is_empty()).then_some(info.app_name);
-            Some(TargetAppContext {
+        let target = frontmost.map(|info| {
+            let app_name = info
+                .localized_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let app_id = info
+                .bundle_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            TargetAppContext {
                 app_name,
-                app_id: info.bundle_id,
+                app_id,
                 is_elevated: false,
                 can_auto_paste,
                 win_hwnd: 0,
                 linux_x11_window_id: None,
-            })
+            }
         });
 
-        let (anchor, override_work_area) = match get_caret_or_cursor_rect() {
-            Ok(rect) => {
-                let source_dbg = format!("{:?}", rect.source).to_ascii_lowercase();
-                let source = if source_dbg.contains("caret") {
-                    AnchorSource::TextCaret
-                } else {
-                    AnchorSource::MousePointer
-                };
-                let ax = (rect.x as f64).round() as i32;
-                let ay = (rect.y as f64).round() as i32;
-                let work_area = visible_frame_for_logical_point(rect.x as f64, rect.y as f64).map(
-                    |frame| WorkAreaRect {
-                        x: (frame.x as f64).round() as i32,
-                        y: (frame.y as f64).round() as i32,
-                        width: (frame.width as f64).round() as i32,
-                        height: (frame.height as f64).round() as i32,
-                        scale_factor: frame.scale_factor as f64,
-                        is_primary: true,
+        let rect = get_caret_or_cursor_rect();
+        let source = match rect.source {
+            CaretRectSource::TextCaret => AnchorSource::TextCaret,
+            CaretRectSource::MousePointer => AnchorSource::MousePointer,
+        };
+        let (anchor, override_work_area) = if rect.x.is_finite() && rect.y.is_finite() {
+            let ax = rect.x.round() as i32;
+            let ay = rect.y.round() as i32;
+            let work_area =
+                visible_frame_for_logical_point(rect.x, rect.y).map(|frame| WorkAreaRect {
+                    x: frame.x.round() as i32,
+                    y: frame.y.round() as i32,
+                    width: frame.width.round() as i32,
+                    height: frame.height.round() as i32,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                });
+            (
+                AnchorRect {
+                    x: ax,
+                    y: ay,
+                    width: if rect.width.is_finite() {
+                        rect.width.round().max(0.0) as i32
+                    } else {
+                        0
                     },
-                );
-                (
-                    AnchorRect {
-                        x: ax,
-                        y: ay,
-                        width: (rect.width as f64).round() as i32,
-                        height: (rect.height as f64).round() as i32,
-                        source,
-                        space: CoordSpace::LogicalPt,
+                    height: if rect.height.is_finite() {
+                        rect.height.round().max(0.0) as i32
+                    } else {
+                        0
                     },
-                    work_area,
-                )
-            }
-            Err(_) => (
+                    source,
+                    space: CoordSpace::LogicalPt,
+                },
+                work_area,
+            )
+        } else {
+            (
                 AnchorRect {
                     x: 0,
                     y: 0,
@@ -625,7 +637,7 @@ mod macos_bridge {
                     space: CoordSpace::LogicalPt,
                 },
                 None,
-            ),
+            )
         };
 
         CapturedPlatformSummon {
