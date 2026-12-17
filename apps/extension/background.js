@@ -13,6 +13,11 @@ const DEFAULT_OTP_SETTINGS = Object.freeze({
   mutedDomains: [],
   defaultTtlSecs: 300,
 });
+const DEFAULT_SPACE_SETTINGS = Object.freeze({
+  browserProfileHint: "",
+  defaultSpace: "auto",
+  spaceFilter: "all",
+});
 
 let activeHost;
 let lastProbeAt = 0;
@@ -20,6 +25,7 @@ let queue = Promise.resolve();
 let vaultKeyPromise;
 let otpCache = { items: null, fetchedAt: 0, desktopActive: false };
 let otpSettingsCache = null;
+let spaceSettingsCache = null;
 
 function compareSemver(a, b) {
   const pa = String(a || "0.0.0")
@@ -156,6 +162,185 @@ function normalizeHostname(raw) {
   return host.replace(/^www\./, "");
 }
 
+function normalizeSpace(raw, fallback = "personal") {
+  if (raw === 1 || raw === "1") return "work";
+  if (raw === 0 || raw === "0") return "personal";
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "work") return "work";
+  if (s === "personal") return "personal";
+  return fallback;
+}
+
+function normalizeSpaceFilter(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "personal" || s === "work") return s;
+  return "all";
+}
+
+function extractTabDomain(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    const host = parsed.hostname.toLowerCase().replace(/^\.+|\.+$/g, "").replace(/^www\./, "");
+    return host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeSpaceSettings(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const profileRaw = src.browserProfileHint ?? src.browser_profile_hint ?? "";
+  const browserProfileHint = String(profileRaw || "").trim().slice(0, 128);
+  const defRaw = String(src.defaultSpace ?? src.default_space ?? "auto").trim().toLowerCase();
+  const defaultSpace = defRaw === "personal" || defRaw === "work" ? defRaw : "auto";
+  const spaceFilter = normalizeSpaceFilter(src.spaceFilter ?? src.space_filter ?? "all");
+  return {
+    browserProfileHint,
+    defaultSpace,
+    spaceFilter,
+  };
+}
+
+async function getSpaceSettings() {
+  if (spaceSettingsCache) return spaceSettingsCache;
+  try {
+    const stored = await extension.storage.local.get([
+      "unisync_space_settings",
+      "browser_profile_hint",
+    ]);
+    const base =
+      stored.unisync_space_settings && typeof stored.unisync_space_settings === "object"
+        ? stored.unisync_space_settings
+        : { browserProfileHint: stored.browser_profile_hint || "" };
+    spaceSettingsCache = sanitizeSpaceSettings(base);
+    return spaceSettingsCache;
+  } catch {
+    return { ...DEFAULT_SPACE_SETTINGS };
+  }
+}
+
+async function setSpaceSettings(patch) {
+  const current = await getSpaceSettings();
+  const next = sanitizeSpaceSettings({ ...current, ...(patch || {}) });
+  await extension.storage.local.set({
+    unisync_space_settings: next,
+    browser_profile_hint: next.browserProfileHint,
+  });
+  spaceSettingsCache = next;
+  return spaceSettingsCache;
+}
+
+async function getActiveTabDomain() {
+  try {
+    if (typeof globalThis.browser?.tabs?.query === "function") {
+      const tabs = await globalThis.browser.tabs.query({ active: true, currentWindow: true });
+      return extractTabDomain(tabs?.[0]?.url);
+    }
+    if (typeof extension?.tabs?.query === "function") {
+      const tabs = await new Promise((resolve) => {
+        try {
+          const maybePromise = extension.tabs.query(
+            { active: true, currentWindow: true },
+            (result) => {
+              if (extension.runtime?.lastError) resolve([]);
+              else resolve(Array.isArray(result) ? result : []);
+            },
+          );
+          if (maybePromise && typeof maybePromise.then === "function") {
+            maybePromise.then(
+              (res) => resolve(Array.isArray(res) ? res : []),
+              () => resolve([]),
+            );
+          }
+        } catch {
+          resolve([]);
+        }
+      });
+      return extractTabDomain(tabs?.[0]?.url);
+    }
+  } catch {
+    /* activeTab / tabs permission unavailable */
+  }
+  return undefined;
+}
+
+function buildNativeCopyPayload({ text, browser_profile_hint, browserProfileHint, tab_domain, tabDomain, space }) {
+  const payload = {
+    op: "copy",
+    text: String(text ?? ""),
+  };
+  const hint = String(browser_profile_hint ?? browserProfileHint ?? "").trim();
+  if (hint) payload.browser_profile_hint = hint.slice(0, 128);
+  const rawDom = tab_domain ?? tabDomain;
+  const dom =
+    rawDom && String(rawDom).includes("://")
+      ? extractTabDomain(String(rawDom))
+      : normalizeHostname(rawDom);
+  if (dom) payload.tab_domain = dom;
+  const resolvedSpace = normalizeSpace(space, "");
+  if (resolvedSpace === "personal" || resolvedSpace === "work") {
+    payload.space = resolvedSpace;
+  }
+  return payload;
+}
+
+function buildNativeListPayload({ query, smart_lens, smartLens, pinned_only, pinnedOnly, limit, space }) {
+  const payload = { op: "list" };
+  if (typeof query === "string" && query.trim()) payload.query = query.trim();
+  const lens = String(smart_lens ?? smartLens ?? "").trim();
+  if (lens) payload.smart_lens = lens;
+  if (Boolean(pinned_only ?? pinnedOnly)) payload.pinned_only = true;
+  const lim = Number(limit);
+  if (Number.isFinite(lim) && lim > 0) payload.limit = Math.max(1, Math.min(500, Math.round(lim)));
+  if (space !== undefined && space !== null && String(space).trim() !== "") {
+    payload.space = normalizeSpaceFilter(space);
+  }
+  return payload;
+}
+
+function normalizeWireClipItem(raw, fromDesktop = true) {
+  if (!raw || typeof raw !== "object") return null;
+  const otpNorm = raw.otp_info || raw.otpInfo ? normalizeWireOtpItem(raw, fromDesktop) : null;
+  const createdMs =
+    Number(raw.created_ms ?? raw.createdAt ?? raw.created ?? raw.updated_ms ?? raw.updatedAt ?? 0) ||
+    Date.now();
+  const updatedMs =
+    Number(raw.updated_ms ?? raw.updatedAt ?? raw.updated ?? createdMs) || createdMs;
+  const originName =
+    raw.origin_device_name ||
+    raw.source ||
+    (fromDesktop ? "UniSync Desktop" : "Browser");
+  const space = normalizeSpace(raw.space ?? raw.space_id ?? raw.spaceId, "personal");
+  const kind = raw.kind || raw.paste_type || undefined;
+  return {
+    id: String(raw.id || crypto.randomUUID()),
+    kind,
+    text: String(raw.text ?? raw.preview_text ?? raw.preview ?? otpNorm?.otpInfo?.code ?? ""),
+    name: raw.name || raw.file_name || undefined,
+    size: Number(raw.size ?? raw.size_bytes ?? raw.sizeBytes ?? 0) || undefined,
+    sizeBytes: Number(raw.size_bytes ?? raw.sizeBytes ?? raw.size ?? 0) || undefined,
+    pinned: Boolean(raw.pinned),
+    source: String(originName),
+    origin_device_name: String(originName),
+    createdAt: createdMs,
+    updatedAt: updatedMs,
+    created_ms: createdMs,
+    updated_ms: updatedMs,
+    space,
+    space_id: space === "work" ? 1 : 0,
+    smartLens: raw.smart_lens || raw.smartLens || undefined,
+    fromDesktop: Boolean(fromDesktop),
+    otpInfo: otpNorm?.otpInfo,
+    otp_info: otpNorm?.otp_info,
+    expiresAtMs: otpNorm?.expiresAtMs ?? (Number(raw.expires_at_ms ?? raw.expiresAtMs ?? 0) || undefined),
+    expires_at_ms: otpNorm?.expires_at_ms ?? (Number(raw.expires_at_ms ?? raw.expiresAtMs ?? 0) || undefined),
+  };
+}
+
 function normalizeOtpCode(raw) {
   const trimmed = String(raw || "").trim();
   const dashIdx = trimmed.indexOf("-");
@@ -289,6 +474,7 @@ function normalizeWireOtpItem(raw, fromDesktop = false) {
     preview_text: String(raw.preview_text ?? raw.preview ?? raw.text ?? code),
     origin_device_name: String(originName),
     source: String(originName),
+    space: normalizeSpace(raw.space ?? raw.space_id ?? raw.spaceId, "personal"),
     created_ms: createdMs,
     updated_ms: updatedMs,
     createdAt: createdMs,
@@ -801,11 +987,20 @@ async function dispatchVault(msg) {
       items.unshift({
         ...item,
         id,
+        space: normalizeSpace(item.space ?? item.space_id ?? previous?.space, "personal"),
         pinned: previous?.pinned || false,
         createdAt: previous?.createdAt || stamp,
         updatedAt: stamp,
       });
       changed = true;
+      break;
+    }
+    case "SET_ITEM_SPACE": {
+      const item = items.find((i) => i.id === msg.id);
+      if (item) {
+        item.space = normalizeSpace(msg.space, "personal");
+        changed = true;
+      }
       break;
     }
     case "PROMOTE_ITEM": {
@@ -877,9 +1072,13 @@ async function dispatchVault(msg) {
   if (changed) await putEncryptedItems(kept);
   const cachedProbe = await readCachedProbe();
   const extra = await extension.storage.local.get(["unisync_last_update_check"]);
+  const normalizedKept = kept.map((entry) => ({
+    ...entry,
+    space: normalizeSpace(entry.space ?? entry.space_id, "personal"),
+  }));
   return {
     ok: true,
-    items: kept,
+    items: normalizedKept,
     corrupted,
     createdId,
     desktopActive: Boolean(cachedProbe.activeHost),
@@ -1041,6 +1240,84 @@ async function dispatchAsync(msg) {
     };
   }
 
+  if (action === "get_space_settings" || action === "GET_SPACE_SETTINGS") {
+    const [settings, tabDomain] = await Promise.all([getSpaceSettings(), getActiveTabDomain()]);
+    return {
+      ok: true,
+      settings,
+      tab_domain: tabDomain || null,
+    };
+  }
+
+  if (action === "set_space_settings" || action === "SET_SPACE_SETTINGS") {
+    const patch = msg.settings && typeof msg.settings === "object" ? msg.settings : msg;
+    const settings = await setSpaceSettings(patch);
+    return { ok: true, settings };
+  }
+
+  if (action === "NATIVE_COPY" || action === "native_copy") {
+    const text = String(msg.text ?? "");
+    if (!text) return { ok: false, error: "missing text" };
+    const [spaceSettings, detectedDomain] = await Promise.all([
+      getSpaceSettings(),
+      msg.tab_domain || msg.tabDomain ? Promise.resolve(undefined) : getActiveTabDomain(),
+    ]);
+    const explicitSpace = normalizeSpace(msg.space, "");
+    const configuredSpace =
+      spaceSettings.defaultSpace === "personal" || spaceSettings.defaultSpace === "work"
+        ? spaceSettings.defaultSpace
+        : "";
+    const payload = buildNativeCopyPayload({
+      text,
+      browser_profile_hint: msg.browser_profile_hint ?? msg.browserProfileHint ?? spaceSettings.browserProfileHint,
+      tab_domain: msg.tab_domain ?? msg.tabDomain ?? detectedDomain,
+      space: explicitSpace || configuredSpace || undefined,
+    });
+    const host = await resolveActiveHost(Boolean(msg.force));
+    if (!host) {
+      return { ok: true, handled: false, desktopActive: false, payload };
+    }
+    const reply = await native(host, payload, 1800);
+    if (reply?.ok) {
+      invalidateOtpCache();
+      return { ok: true, handled: true, desktopActive: true, data: reply.data, payload };
+    }
+    return {
+      ok: true,
+      handled: false,
+      desktopActive: reply !== null,
+      error: reply?.error,
+      payload,
+    };
+  }
+
+  if (action === "NATIVE_LIST" || action === "native_list") {
+    const payload = buildNativeListPayload({
+      query: msg.query,
+      smart_lens: msg.smart_lens ?? msg.smartLens,
+      pinned_only: msg.pinned_only ?? msg.pinnedOnly,
+      limit: msg.limit ?? 50,
+      space: msg.space ?? "all",
+    });
+    const host = await resolveActiveHost(Boolean(msg.force));
+    if (!host) {
+      return { ok: true, items: [], desktopActive: false, payload };
+    }
+    const reply = await native(host, payload, 1200);
+    if (reply?.ok && Array.isArray(reply.data)) {
+      const normalized = reply.data
+        .map((entry) => normalizeWireClipItem(entry, true))
+        .filter(Boolean);
+      return { ok: true, items: normalized, desktopActive: true, payload };
+    }
+    return {
+      ok: true,
+      items: [],
+      desktopActive: reply !== null,
+      payload,
+    };
+  }
+
   if (action === "CAPTURE_DESKTOP") {
     const cached = await readCachedProbe();
     let host = cached.activeHost;
@@ -1048,9 +1325,45 @@ async function dispatchAsync(msg) {
       await probe(true);
       host = activeHost;
     }
-    if (host && (await native(host, { op: "capture_now", type: "capture_now" }, 1800))?.ok) {
-      invalidateOtpCache();
-      return { ok: true, handled: true, desktopActive: true };
+    const [spaceSettings, detectedDomain] = await Promise.all([
+      getSpaceSettings(),
+      msg.tab_domain || msg.tabDomain ? Promise.resolve(undefined) : getActiveTabDomain(),
+    ]);
+    const hint = String(
+      msg.browser_profile_hint ?? msg.browserProfileHint ?? spaceSettings.browserProfileHint ?? "",
+    ).trim();
+    const rawDom = msg.tab_domain ?? msg.tabDomain ?? detectedDomain;
+    const dom =
+      rawDom && String(rawDom).includes("://")
+        ? extractTabDomain(String(rawDom))
+        : normalizeHostname(rawDom);
+    const explicitSpace = normalizeSpace(msg.space, "");
+    const configuredSpace =
+      spaceSettings.defaultSpace === "personal" || spaceSettings.defaultSpace === "work"
+        ? spaceSettings.defaultSpace
+        : "";
+    const resolvedSpace = explicitSpace || configuredSpace || undefined;
+
+    if (host) {
+      const nativeMsg =
+        typeof msg.text === "string" && msg.text.length > 0
+          ? buildNativeCopyPayload({
+              text: msg.text,
+              browser_profile_hint: hint,
+              tab_domain: dom,
+              space: resolvedSpace,
+            })
+          : {
+              op: "capture_now",
+              type: "capture_now",
+              ...(hint ? { browser_profile_hint: hint.slice(0, 128) } : {}),
+              ...(dom ? { tab_domain: dom } : {}),
+              ...(resolvedSpace ? { space: resolvedSpace } : {}),
+            };
+      if ((await native(host, nativeMsg, 1800))?.ok) {
+        invalidateOtpCache();
+        return { ok: true, handled: true, desktopActive: true, payload: nativeMsg };
+      }
     }
     const fresh = await probe(true);
     return { ok: true, handled: false, desktopActive: fresh.desktopActive };
@@ -1063,12 +1376,23 @@ extension.storage?.onChanged?.addListener((changes, area) => {
   if (changes.unisync_otp_settings || changes.unisync_appearance) {
     otpSettingsCache = null;
   }
+  if (changes.unisync_space_settings || changes.browser_profile_hint) {
+    spaceSettingsCache = null;
+  }
 });
 
 const ASYNC_ACTIONS = new Set([
   "CHECK_UPDATES",
   "PROBE_DESKTOP",
   "CAPTURE_DESKTOP",
+  "NATIVE_COPY",
+  "native_copy",
+  "NATIVE_LIST",
+  "native_list",
+  "get_space_settings",
+  "GET_SPACE_SETTINGS",
+  "set_space_settings",
+  "SET_SPACE_SETTINGS",
   "get_active_otps",
   "GET_ACTIVE_OTPS",
   "consume_otp",

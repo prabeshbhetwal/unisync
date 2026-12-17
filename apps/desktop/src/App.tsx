@@ -1,79 +1,159 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
-  AlertCircle, ArrowDownToLine, ArrowLeftRight, Check, ClipboardList, Clock3, Cloud, Download, Lock,
-  PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Pin, Play, RefreshCw, Search,
-  Settings as SettingsIcon, Shield, ShieldCheck, Tag, Trash2, Upload, UsersRound, X, Zap,
-} from "lucide-react";
-import { api } from "./api";
+  api,
+  getDeviceTint,
+  getDeviceTintSlot,
+  screenItemLocally,
+} from "./api";
 import { defaults, useAppearance } from "./appearance";
-import { Brand } from "./brand";
-import { copyValue, formatSize, Inspector } from "./clips";
-import { historySectionFor, useHistory, type PendingRemoval } from "./history";
 import {
-  inlineRowTitle,
-  InlineStreamRow,
-  LensRibbon,
-  PeerFilterStrip,
-  type StreamLensTab,
-} from "./inline-stream";
-import { ReceiptPopover, type DeliveryReceiptSummary } from "./receipts";
-import { ShelfSurface } from "./shelf";
-import { DEFAULT_OTP_CONFIG, SMART_VIEWS, SMART_VIEW_MAP } from "./smart";
-import { getSmartActionSpec } from "./smart-actions";
-import { CircleHub, formatPolicyLimit, Modal, PairingRequest, SendFilesPage, Settings, Setup } from "./workspace";
+  CodePreview,
+  colorContrast,
+  colorValues,
+  copyValue,
+  fileName,
+  formatSize,
+  imageDetails,
+  ImageViewer,
+  kindOf,
+  linkDetails,
+  OtpCountdownBadge,
+  RichPreview,
+  textStats,
+  timeAgo,
+} from "./clips";
+import {
+  historySectionFor,
+  resolveClipSpace,
+  useHistory,
+  type PendingRemoval,
+} from "./history";
+import {
+  AlertTriangleIcon,
+  ArrowRightIcon,
+  BoltIcon,
+  BrandPrismMark,
+  CheckDoubleIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  ClipboardIcon,
+  ClockIcon,
+  CloseIcon,
+  CodeIcon,
+  CopyIcon,
+  DocumentTextIcon,
+  DownloadIcon,
+  EditIcon,
+  ExternalLinkIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FileIcon,
+  FolderIcon,
+  ForbiddenIcon,
+  HardDriveIcon,
+  ImageIcon,
+  LayersIcon,
+  LinkIcon,
+  LockIcon,
+  MaximizeIcon,
+  PaletteIcon,
+  PinIcon,
+  PlatformIcon,
+  PlugIcon,
+  PlusIcon,
+  RadarIcon,
+  RefreshIcon,
+  ScannerIcon,
+  SearchIcon,
+  SendIcon,
+  SettingsIcon,
+  ShieldCheckIcon,
+  ShieldKeyholeIcon,
+  ShieldWarningIcon,
+  SpaceGlyph,
+  SwapIcon,
+  TagIcon,
+  TeamDiamondMark,
+  TrashIcon,
+  UploadIcon,
+} from "./icons";
+import { VerificationMotif } from "./motif";
+import { computeBlake3DisplayHash, computeDeliveryReceipt } from "./receipts";
+import {
+  ConfirmModal,
+  PairDeviceModal,
+  PairingRequestDialog,
+  peerPresenceSummary,
+  SettingsModal,
+  sortCirclePeers,
+  sortNearbyPeers,
+  type SettingsTabId,
+} from "./SettingsModal";
+import {
+  computeOtpCountdown,
+  DEFAULT_OTP_CONFIG,
+  formatOtpDisplay,
+  hasRichFormatting,
+  inspectJsonText,
+  otpChannelLabel,
+  parseJwtEntity,
+} from "./smart";
+import { formatColorModes, stripTrackingParams } from "./smart-actions";
+import { TeamDispatchStudio } from "./TeamDispatchStudio";
+import { TeamInbox } from "./TeamInbox";
+import { TeamCircleModal, TeamPopover } from "./TeamPopover";
 import type {
-  Appearance, Arrival, DiscoveredPeerDto, FileTransferDto,
-  OtpConfigDto, PasteItemDto, PluginDto, StatusDto, UpdateCheckDto, UpdateProgressDto,
+  Appearance,
+  Arrival,
+  ClipKind,
+  DiscoveredPeerDto,
+  FileTransferDto,
+  HotkeyPrefsDto,
+  OtpConfigDto,
+  PasteItemDto,
+  PluginDto,
+  SpaceId,
+  SpaceScope,
+  SpacesStateDto,
+  StatusDto,
+  TeamArrivalOfferDto,
+  TeamCircleDto,
+  TeamDispatchBatchReceiptDto,
+  TeamInboxBundleDto,
+  UpdateCheckDto,
+  UpdateProgressDto,
 } from "./types";
 
-type View = "history" | "send" | "circle" | "settings";
-export type DesktopSurface = "workspace" | "shelf" | "beam";
-type ToastTone = "info" | "error";
-type Toast = { id: number; title: string; detail?: string; arrival?: Arrival; tone?: ToastTone };
-type Confirmation = Omit<React.ComponentProps<typeof Modal>, "cancel">;
-const isMac = /Mac/i.test(navigator.platform);
-const hotkey = isMac ? "⌘K" : "Ctrl+K";
-const settingsHotkey = isMac ? "⌘," : "Ctrl+,";
-
-export function resolveDesktopSurface(
-  view: View,
-  historySurface: "workspace" | "shelf",
-): DesktopSurface {
-  if (view === "send") return "beam";
-  return historySurface;
+type Notify = (title: string, detail?: string) => void;
+type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
+type ToastTone = "info" | "em" | "cyan" | "amb" | "error";
+interface Toast {
+  id: number;
+  title: string;
+  detail?: string;
+  arrival?: Arrival;
+  tone: ToastTone;
+  actionLabel?: string;
+  onAction?: () => void;
 }
-
-export function SurfaceSwitcher({
-  active,
-  onSelect,
-}: {
-  active: DesktopSurface | null;
-  onSelect: (surface: DesktopSurface) => void;
-}) {
-  const surfaces: readonly { id: DesktopSurface; label: string }[] = [
-    { id: "workspace", label: "Workspace" },
-    { id: "shelf", label: "Shelf" },
-    { id: "beam", label: "Beam" },
-  ];
-  return (
-    <div className="mode-pills" role="tablist" aria-label="UniSync surface">
-      {surfaces.map(item => (
-        <button
-          key={item.id}
-          type="button"
-          role="tab"
-          className="mode-pill"
-          data-surface={item.id}
-          aria-selected={active === item.id}
-          onClick={() => onSelect(item.id)}
-        >
-          {item.label}
-        </button>
-      ))}
-    </div>
-  );
+interface Confirmation {
+  title: string;
+  description: string;
+  action?: string;
+  confirm: () => void;
 }
+type ContentFilterId = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text" | "pinned";
+
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
+const IS_LINUX = typeof navigator !== "undefined" && /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
+const SEARCH_KBD = IS_MAC ? "⌘K" : "Ctrl+K";
+const STACK_KBD = IS_MAC ? "⌥⇧V" : "Alt+Shift+V";
+const SHELF_KBD = IS_MAC ? "⌘⇧V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V";
+const TEAM_KBD = IS_MAC ? "⌘⇧S" : "Ctrl+Shift+S";
+const LOAD_STACK_KBD = IS_MAC ? "⌘⇧E" : "Ctrl+Shift+E";
+const SPACE_KBD = IS_MAC ? "⌘`" : "Ctrl+`";
+const WHISPER_KEY = "unisync.v5.day1_whisper_dismissed";
 
 export function shouldOpenSettingsShortcut(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "key" | "isComposing">,
@@ -81,25 +161,9 @@ export function shouldOpenSettingsShortcut(
   return !event.isComposing && !event.altKey && (event.metaKey || event.ctrlKey) && event.key === ",";
 }
 
-function encryption(status: StatusDto, syncing: boolean) {
-  const others = status.peers.filter(peer => !peer.is_self);
-  const connected = others.filter(peer => peer.connected);
-  const seen = others.filter(peer => !peer.connected && peer.seen_on_lan).length;
-  const detail = others.length
-    ? "End-to-end encrypted. " + connected.length + " of " + others.length + " devices online" +
-      (seen ? " · " + seen + " nearby" : "") +
-      (connected.length ? " · " + connected.map(peer => peer.device_name).join(", ") : "")
-    : "Clipboard history stays on this device";
-  if (!others.length) return { label: "Local only", style: "local-only", Icon: Lock, detail };
-  if (syncing) return { label: "Encrypted · syncing", style: "syncing", Icon: RefreshCw, detail };
-  if (connected.length) return { label: "Encrypted · " + connected.length + " online", style: "online", Icon: ShieldCheck, detail };
-  if (status.relay_url) return { label: "Encrypted · via relay", style: "syncing", Icon: Cloud, detail };
-  return { label: "Encrypted · 0 online", style: "local-only", Icon: Shield, detail };
-}
-
 function formatSecCountdown(seconds: number) {
   const clamped = Math.max(0, Math.ceil(seconds));
-  return Math.floor(clamped / 60) + ":" + String(clamped % 60).padStart(2, "0");
+  return `${Math.floor(clamped / 60)}:${String(clamped % 60).padStart(2, "0")}`;
 }
 
 function useCountdownSeconds(expires: number | undefined, intervalMs: number) {
@@ -119,103 +183,485 @@ function useCountdownSeconds(expires: number | undefined, intervalMs: number) {
   return seconds;
 }
 
-/** Isolated countdown leaf so 250ms ticks never re-render App or ClipCard list, and never spam screen readers. */
-function UndoToast({ batch, onUndo }: { batch: PendingRemoval; onUndo: () => void }) {
-  const seconds = useCountdownSeconds(batch.expires, 250);
-  if (seconds <= 52) return null;
-  const toastRemaining = Math.max(0, Math.min(8, seconds - 52));
-  return <div className="toast undo-toast">
-    <Trash2 size={16} aria-hidden="true" />
-    <div className="grow">
-      <strong>{batch.ids.length === 1 ? "Clip removed" : batch.ids.length + " clips removed"}</strong>
-      <small aria-hidden="true">Undo available for {formatSecCountdown(seconds)}</small>
-    </div>
-    <button type="button" className="button ghost accent-text" onClick={onUndo} title={isMac ? "Undo (⌘Z)" : "Undo (Ctrl+Z)"}>Undo</button>
-    <progress aria-hidden="true" max={8} value={toastRemaining} />
-  </div>;
-}
-
 function RemovalChip({ batch, onUndo }: { batch: PendingRemoval; onUndo: () => void }) {
   const seconds = useCountdownSeconds(batch.expires, 1000);
   if (seconds <= 0) return null;
-  return <button type="button" className="button ghost removal-chip" onClick={onUndo} title={isMac ? "Restore removed clips (⌘Z)" : "Restore removed clips (Ctrl+Z)"}>
-    <Clock3 size={14} aria-hidden="true" />
-    <span>Recently removed · <span aria-hidden="true">{formatSecCountdown(seconds)}</span></span>
-  </button>;
+  return (
+    <button
+      type="button"
+      className="btn xs amb"
+      onClick={onUndo}
+      title={IS_MAC ? "Restore removed clips (⌘Z)" : "Restore removed clips (Ctrl+Z)"}
+    >
+      <ClockIcon size={11} aria-hidden="true" />
+      <span>Undo ({batch.ids.length}) · {formatSecCountdown(seconds)}</span>
+    </button>
+  );
 }
 
-function EncryptionDetails({ detail, onClose }: { detail: string; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const el = dialog.current;
-    if (el && !el.open) el.showModal();
-    return () => { if (el?.open) el.close(); };
-  }, []);
-  function close() {
-    if (dialog.current?.open) dialog.current.close();
-    onClose();
+function contentAccentColor(item: PasteItemDto): string {
+  if (item.otp_info) return "var(--sig-amber)";
+  if (item.primary_type === "Color" && item.color_info) return item.color_info.hex;
+  if (item.primary_type === "Image") return "var(--sig-iris)";
+  if (item.is_code_snippet) return "var(--sig-violet)";
+  if (item.primary_type === "Url") return "var(--sig-em)";
+  if (item.primary_type === "File") return "var(--sig-rose)";
+  return "var(--ink-2)";
+}
+
+function clipTypeLabel(item: PasteItemDto): string {
+  if (item.otp_info) return "2FA OTP";
+  const k = kindOf(item);
+  if (k === "Image") return "Screenshot";
+  if (k === "File") {
+    const ext = fileName(item).split(".").pop()?.toUpperCase();
+    return ext && ext.length <= 5 ? `${ext} File` : "File";
   }
-  return <dialog ref={dialog} className="confirm-dialog encryption-dialog"
-    aria-labelledby="encryption-title" onCancel={event => { event.preventDefault(); close(); }}>
-    <div className="row encryption-title">
-      <ShieldCheck size={22} aria-hidden="true" /><h2 id="encryption-title">End-to-end encryption</h2>
-    </div>
-    <p>Your clips and file transfers are encrypted before they leave your device. Only paired devices in your Device Circle can read them.</p>
-    <p>If UniSync uses a relay, it carries encrypted data and can’t read your clips or files.</p>
-    <div className="encryption-status"><span className="status-dot" aria-hidden="true" />{detail}</div>
-    <div className="row end"><button type="button" className="button secondary" autoFocus onClick={close}>Done</button></div>
-  </dialog>;
+  if (k === "Code") return item.code_language ? item.code_language.toUpperCase() : "Code";
+  if (k === "Url") return "Clean Link";
+  if (k === "Color") return "Color Swatch";
+  if (k === "Rich") return "Rich Text";
+  return "Plain Text";
 }
 
-export function RailFooter({
-  view,
-  encryptedDetail,
-  peerCount,
-  onlinePeers,
-  settingsShortcut = settingsHotkey,
-  settingsKeyShortcuts = isMac ? "Meta+," : "Control+,",
-  onOpenCircle,
-  onOpenSettings,
-}: {
-  view: View;
-  encryptedDetail: string;
-  peerCount: number;
-  onlinePeers: number;
-  settingsShortcut?: string;
-  settingsKeyShortcuts?: string;
-  onOpenCircle: () => void;
-  onOpenSettings: () => void;
-}) {
-  const statusCopy = peerCount ? onlinePeers + " online" : "Local only";
-  return <div className="rail-footer">
-    <button
-      type="button"
-      className={"circle-summary" + (view === "circle" ? " is-active" : "")}
-      title={encryptedDetail}
-      aria-label={"Device Circle, " + statusCopy}
-      onClick={onOpenCircle}
-    >
-      <span className="circle-icon"><UsersRound size={16} aria-hidden="true" /></span>
-      <span className="circle-copy">
-        <strong>Device Circle</strong>
-        <small className={onlinePeers > 0 ? "is-online" : "is-local"}>{statusCopy}</small>
-      </span>
-    </button>
-    <button
-      type="button"
-      className="nav-item rail-settings"
-      title={`Settings (${settingsShortcut})`}
-      aria-label="Settings"
-      aria-keyshortcuts={settingsKeyShortcuts}
-      aria-current={view === "settings" ? "page" : undefined}
-      onClick={onOpenSettings}
-    >
-      <SettingsIcon size={17} aria-hidden="true" />
-      <span>Settings</span>
-      <kbd aria-hidden="true">{settingsShortcut}</kbd>
-    </button>
-  </div>;
+function clipDisplayTitle(item: PasteItemDto): string {
+  if (item.otp_info) {
+    return `${item.otp_info.service_name || item.otp_info.domain_hint || "Verification Code"} · ${formatOtpDisplay(item.otp_info.code, false)}`;
+  }
+  if (item.primary_type === "File") return fileName(item);
+  if (item.primary_type === "Image") return item.file_name || `Image (${imageDetails(item) || "PNG"})`;
+  if (item.primary_type === "Color" && item.color_info) return item.color_info.hex.toUpperCase();
+  if (item.primary_type === "Url") return item.url_title || linkDetails(item.preview_text)?.hostname || item.preview_text.slice(0, 60);
+  const single = item.preview_text.replace(/\s+/g, " ").trim();
+  return single.slice(0, 72) || item.primary_type;
 }
+
+function renderKindBadge(item: PasteItemDto) {
+  if (item.otp_info) {
+    return (
+      <span className="kind-badge k-otp">
+        <ShieldKeyholeIcon size={14} active />
+      </span>
+    );
+  }
+  if (item.primary_type === "Color" && item.color_info) {
+    return (
+      <span
+        className="kind-badge"
+        style={{ background: item.color_info.hex, borderColor: "rgba(255,255,255,0.28)" }}
+      >
+        <span style={{ width: 8, height: 8, borderRadius: 99, background: "rgba(255,255,255,0.34)" }} />
+      </span>
+    );
+  }
+  if (item.primary_type === "Image") {
+    return (
+      <span className="kind-badge k-image" style={item.thumbnail_data_url ? { padding: 0 } : undefined}>
+        {item.thumbnail_data_url ? (
+          <img
+            src={item.thumbnail_data_url}
+            alt=""
+            style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+          />
+        ) : (
+          <ImageIcon size={14} />
+        )}
+      </span>
+    );
+  }
+  if (item.primary_type === "File") {
+    const ext = fileName(item).split(".").pop()?.toUpperCase().slice(0, 4);
+    return (
+      <span className="kind-badge k-pdf">
+        {ext ? <span className="mono" style={{ fontSize: 8.5 }}>{ext}</span> : <FileIcon size={14} />}
+      </span>
+    );
+  }
+  if (item.is_code_snippet) {
+    const shortLang = item.code_language?.slice(0, 3).toUpperCase();
+    return (
+      <span className="kind-badge k-code">
+        {shortLang ? <span className="mono" style={{ fontSize: 8.5 }}>{shortLang}</span> : <CodeIcon size={14} />}
+      </span>
+    );
+  }
+  if (item.primary_type === "Url") {
+    return (
+      <span className="kind-badge k-link">
+        <LinkIcon size={14} />
+      </span>
+    );
+  }
+  if (hasRichFormatting(item)) {
+    return (
+      <span className="kind-badge">
+        <span style={{ fontSize: 10.5, fontWeight: 700 }}>Aa</span>
+      </span>
+    );
+  }
+  return (
+    <span className="kind-badge">
+      <DocumentTextIcon size={13} />
+    </span>
+  );
+}
+
+// =============================================================================
+// Split-Flap 2FA Hero Component (Isolated 1Hz Timer)
+// =============================================================================
+
+function SplitFlapOtpHero({
+  item,
+  masked,
+  onToggleMask,
+  nativeClipboard,
+  onPasteOtp,
+  onCopyOtp,
+  onBurnOtp,
+  onDismissOtp,
+}: {
+  item: PasteItemDto;
+  masked: boolean;
+  onToggleMask: () => void;
+  nativeClipboard: boolean;
+  onPasteOtp: () => void;
+  onCopyOtp: () => void;
+  onBurnOtp: () => void;
+  onDismissOtp: (suppress: boolean) => void;
+}) {
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!item.expires_at_ms) return;
+    const t = window.setInterval(() => setTickNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [item.expires_at_ms]);
+
+  const otp = item.otp_info!;
+  const countdown = computeOtpCountdown(item.expires_at_ms, tickNow, item.created_ms);
+  const formatted = formatOtpDisplay(otp.code, masked);
+  const rawChars = formatted.replace(/\s+/g, "").split("");
+  const mid = Math.ceil(rawChars.length / 2);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 9, alignItems: "center", padding: "4px 0" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", justifyContent: "center" }}>
+        <span style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 590 }}>
+          {otp.service_name || otp.domain_hint || "Verification Code"}
+        </span>
+        <span className="kbd">{otpChannelLabel(otp.channel)}</span>
+        <OtpCountdownBadge expiresAtMs={item.expires_at_ms} createdAtMs={item.created_ms} />
+        <button
+          type="button"
+          className="btn xs icon-only"
+          aria-label={masked ? "Reveal code" : "Mask code"}
+          onClick={onToggleMask}
+        >
+          {masked ? <EyeIcon size={12} /> : <EyeOffIcon size={12} />}
+        </button>
+      </div>
+
+      <div className="split-flap-row" dir="ltr" aria-label={masked ? "Masked verification code" : otp.code}>
+        <div className="flap-grp">
+          {rawChars.slice(0, mid).map((ch, idx) => (
+            <div className="flap-digit" key={`a-${idx}`}>{ch}</div>
+          ))}
+        </div>
+        {rawChars.length > mid && (
+          <div className="flap-grp">
+            {rawChars.slice(mid).map((ch, idx) => (
+              <div className="flap-digit" key={`b-${idx}`}>{ch}</div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div style={{ width: "100%", maxWidth: 260, height: 4, borderRadius: 99, background: "var(--surface-well)", overflow: "hidden" }}>
+        <div
+          style={{
+            width: `${Math.round(countdown.progress * 100)}%`,
+            height: "100%",
+            borderRadius: 99,
+            background: countdown.urgent ? "var(--sig-rose)" : "linear-gradient(90deg, var(--sig-amber), var(--sig-em))",
+            transition: "width 900ms linear",
+          }}
+        />
+      </div>
+
+      <div className="mono" style={{ fontSize: 10, color: "var(--sig-amber)" }}>
+        {countdown.label} · Auto-excluded from Team Circles by Sensitive Item Shield
+      </div>
+
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>
+        {nativeClipboard && (
+          <button type="button" className="btn sm pri" onClick={onPasteOtp}>
+            <ClipboardIcon size={12} /> Auto-Paste &amp; Fill
+          </button>
+        )}
+        <button type="button" className="btn sm" onClick={onCopyOtp}>
+          <CopyIcon size={12} /> Copy Only
+        </button>
+        <button type="button" className="btn sm rose" onClick={onBurnOtp}>
+          <BoltIcon size={12} /> Burn Everywhere
+        </button>
+        <button type="button" className="btn sm" onClick={() => onDismissOtp(false)}>
+          <ForbiddenIcon size={12} /> Not OTP
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// =============================================================================
+// Welcome Prism & Pair Nearby Radar Onboarding (Stage 0 & Stage 1)
+// =============================================================================
+
+function OnboardingFlow({
+  status,
+  nearby,
+  onRefreshNearby,
+  onComplete,
+  onOpenTeamJoin,
+  run,
+  notify,
+}: {
+  status: StatusDto;
+  nearby: DiscoveredPeerDto[];
+  onRefreshNearby: () => Promise<void>;
+  onComplete: (name: string, enableCapture: boolean, autostart: boolean, enableSpaces: boolean) => Promise<void>;
+  onOpenTeamJoin: () => void;
+  run: Run;
+  notify: Notify;
+}) {
+  const [step, setStep] = useState<"welcome" | "pair">("welcome");
+  const [deviceName, setDeviceName] = useState(status.device_name);
+  const [enableCapture, setEnableCapture] = useState(true);
+  const [autostart, setAutostart] = useState(false);
+  const [enableSpaces, setEnableSpaces] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [requestingId, setRequestingId] = useState<string | null>(null);
+  const [showManualPin, setShowManualPin] = useState(false);
+  const [pinAddr, setPinAddr] = useState("");
+  const [pinCode, setPinCode] = useState("");
+
+  const pairedIds = useMemo(() => new Set(status.peers.map(p => p.device_id)), [status.peers]);
+  const unpaired = useMemo(() => sortNearbyPeers(nearby, pairedIds), [nearby, pairedIds]);
+
+  async function finishSetup() {
+    setBusy(true);
+    await onComplete(deviceName.trim() || status.device_name, enableCapture, autostart, enableSpaces);
+    setBusy(false);
+  }
+
+  return (
+    <div className="aether-app">
+      <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
+        <header className="top-bar">
+          <div className="top-left">
+            <div className="brand">
+              <BrandPrismMark size={20} />
+              <span>UniSync</span>
+            </div>
+          </div>
+          <div className="top-right">
+            <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
+              Aether v5.1 · Zero-Cloud E2EE
+            </span>
+          </div>
+        </header>
+
+        {step === "welcome" ? (
+          <main className="welcome-stage">
+            <div className="prism-monolith" aria-hidden="true">
+              <BrandPrismMark size={52} />
+            </div>
+            <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
+              UniSync Aether v5.1 · Local-First Encrypted Bridge
+            </span>
+            <h1 className="prism-title">
+              Copy on one device.
+              <br />
+              Paste on any other.
+            </h1>
+            <p className="prism-subtitle" style={{ fontSize: 12.5, color: "var(--ink-2)", maxWidth: 440, lineHeight: 1.55 }}>
+              Personal auto-sync across your screens in Signal Emerald, optional Personal &amp; Work Spaces, and push-only LAN Team Circles in Aether Cyan.
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 4 }}>
+              <button
+                type="button"
+                className="btn pill pri"
+                style={{ height: 36, padding: "0 18px", fontSize: 12 }}
+                onClick={() => {
+                  setStep("pair");
+                  void onRefreshNearby();
+                }}
+              >
+                <span>Pair Nearby Devices</span>
+                <ArrowRightIcon size={13} />
+              </button>
+              <button
+                type="button"
+                className="btn pill"
+                style={{ height: 36, padding: "0 15px", fontSize: 11.5 }}
+                disabled={busy}
+                onClick={() => void finishSetup()}
+              >
+                <LockIcon size={12} />
+                <span>{busy ? "Opening…" : "Explore Solo"}</span>
+              </button>
+            </div>
+          </main>
+        ) : (
+          <main className="welcome-stage">
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+              <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
+                Live mDNS Discovery · Zero-Knowledge SPAKE2
+              </span>
+              <h1 className="prism-title" style={{ fontSize: 24 }}>
+                Which screens join your Personal Circle?
+              </h1>
+            </div>
+
+            <div className="radar-card">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <RadarIcon size={15} active color="var(--sig-em)" />
+                  <strong style={{ fontSize: 12 }}>Nearby Devices ({unpaired.length})</strong>
+                </div>
+                <div style={{ display: "flex", gap: 5 }}>
+                  <button type="button" className="btn xs" onClick={() => setShowManualPin(v => !v)}>
+                    {showManualPin ? "Hide PIN" : "Manual PIN"}
+                  </button>
+                  <button type="button" className="btn xs" onClick={() => void onRefreshNearby()}>
+                    <RefreshIcon size={11} /> Scan
+                  </button>
+                </div>
+              </div>
+
+              {unpaired.length === 0 ? (
+                <div className="radar-peer" style={{ justifyContent: "flex-start" }}>
+                  <span className="dot" />
+                  <div style={{ fontSize: 11.5, color: "var(--ink-2)" }}>
+                    Listening on local Wi-Fi… Open UniSync on another device or continue solo and pair anytime from <strong>Devices ▾</strong>.
+                  </div>
+                </div>
+              ) : (
+                unpaired.map(peer => (
+                  <div className="radar-peer" key={peer.device_id}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                      <VerificationMotif seed={peer.device_id} compact />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 620 }} className="trunc">
+                          {peer.device_name}{" "}
+                          <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{peer.platform}</span>
+                        </div>
+                        <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-em)" }}>
+                          Direct LAN · {peer.addr}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn sm pri"
+                      disabled={Boolean(requestingId)}
+                      onClick={async () => {
+                        setRequestingId(peer.device_id);
+                        await run(() => api.requestNearbyPairing(peer.device_id), `Paired ${peer.device_name}`);
+                        setRequestingId(null);
+                      }}
+                    >
+                      {requestingId === peer.device_id ? "Waiting…" : "Confirm & Pair"}
+                    </button>
+                  </div>
+                ))
+              )}
+
+              {showManualPin && (
+                <form
+                  style={{ display: "flex", gap: 6, flexWrap: "wrap" }}
+                  onSubmit={async e => {
+                    e.preventDefault();
+                    if (!pinAddr.trim() || pinCode.length !== 6) return;
+                    await run(async () => {
+                      const pairedName = await api.pairWithPin(pinAddr.trim(), pinCode);
+                      notify("Device paired", pairedName);
+                      setPinAddr("");
+                      setPinCode("");
+                    });
+                  }}
+                >
+                  <input
+                    style={{ flex: 1, minWidth: 140, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    value={pinAddr}
+                    onChange={e => setPinAddr(e.target.value)}
+                    placeholder="Device IP:port or node ID"
+                  />
+                  <input
+                    className="mono"
+                    style={{ width: 92, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    value={pinCode}
+                    maxLength={6}
+                    onChange={e => setPinCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    placeholder="6-digit PIN"
+                  />
+                  <button type="submit" className="btn sm pri" disabled={!pinAddr.trim() || pinCode.length !== 6}>
+                    Pair
+                  </button>
+                </form>
+              )}
+
+              <div className="ws-settings-divider" />
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label className="setting-row">
+                  <span className="setting-label"><span>This device name</span></span>
+                  <input
+                    style={{ width: 185, height: 26, padding: "0 8px", borderRadius: 7, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    value={deviceName}
+                    maxLength={64}
+                    onChange={e => setDeviceName(e.target.value)}
+                  />
+                </label>
+                <label className="setting-row">
+                  <span className="setting-label">
+                    <span>Enable Personal &amp; Work Spaces</span>
+                    <small>Optional — separates Personal Emerald and Work Cobalt automatically.</small>
+                  </span>
+                  <input className="switch" type="checkbox" role="switch" checked={enableSpaces} onChange={e => setEnableSpaces(e.target.checked)} />
+                </label>
+                <label className="setting-row">
+                  <span className="setting-label"><span>Automatically save clipboard history</span></span>
+                  <input className="switch" type="checkbox" role="switch" checked={enableCapture} onChange={e => setEnableCapture(e.target.checked)} />
+                </label>
+                {status.native_clipboard && (
+                  <label className="setting-row">
+                    <span className="setting-label"><span>Launch at login</span></span>
+                    <input className="switch" type="checkbox" role="switch" checked={autostart} onChange={e => setAutostart(e.target.checked)} />
+                  </label>
+                )}
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 4, gap: 8, flexWrap: "wrap" }}>
+                <button type="button" className="btn xs cyan" onClick={onOpenTeamJoin}>
+                  <TeamDiamondMark size={9} /> Joining a coworker&apos;s LAN Team?
+                </button>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button type="button" className="btn sm" onClick={() => setStep("welcome")}>Back</button>
+                  <button type="button" className="btn sm pri" disabled={busy} onClick={() => void finishSetup()}>
+                    {busy ? "Starting…" : "Open Main Split"} <ArrowRightIcon size={12} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </main>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// =============================================================================
+// Main Split App (`main`) — Strict 2-Row Chrome (46px + 46px = 92px, CD-09)
+// =============================================================================
 
 export default function App() {
   const [status, setStatus] = useState<StatusDto>();
@@ -223,9 +669,6 @@ export default function App() {
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
   const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
-  const [droppedPaths, setDroppedPaths] = useState<string[]>([]);
-  const [nativeDragActive, setNativeDragActive] = useState(false);
-  const [historyDragActive, setHistoryDragActive] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -233,95 +676,180 @@ export default function App() {
   const [failure, setFailure] = useState("");
   const [version, setVersion] = useState(0);
   const [appearance, setAppearance] = useState<Appearance>(defaults);
-  const [view, setView] = useState<View>("history");
-  const [historySurface, setHistorySurface] = useState<"workspace" | "shelf">("workspace");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [peerFilter, setPeerFilter] = useState<string | null>(null);
-  const [receiptPopover, setReceiptPopover] = useState<{
-    item: PasteItemDto;
-    receipt: DeliveryReceiptSummary;
-    rect: { top: number; bottom: number; left: number; right: number };
-  } | null>(null);
-  const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
-  const [inspector, setInspector] = useState(false);
-  const [startAction, setStartAction] = useState<{ seq: number; itemId: string; action: "edit" | "ocr" } | null>(null);
-  const [pairOnOpen, setPairOnOpen] = useState(false);
-  const [confirm, setConfirm] = useState<Confirmation | null>(null);
-  const [showEncryption, setShowEncryption] = useState(false);
-  const [toasts, setToasts] = useState<Toast[]>([]);
-  const [syncUntil, setSyncUntil] = useState(0);
-  const [captureBusy, setCaptureBusy] = useState(false);
-  const [e2eeAnnouncement, setE2eeAnnouncement] = useState("");
 
-  const search = useRef<HTMLInputElement>(null);
+  // Aether v5.1 State
+  const [spacesState, setSpacesState] = useState<SpacesStateDto>({
+    enabled: false,
+    active_scope: "personal",
+    work_safe: false,
+    device_roles: {},
+    routing_rules: [],
+    auto_detect_app_space: true,
+    require_biometric_personal_unlock: false,
+  });
+  const [activeSpace, setActiveSpace] = useState<SpaceScope>("personal");
+  const [splitScope, setSplitScope] = useState<"clips" | "team-inbox">("clips");
+  const [contentFilter, setContentFilter] = useState<ContentFilterId>("all");
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
+  const [deviceFilterId, setDeviceFilterId] = useState<string | null>(null);
+
+  // Popovers & Modals
+  const [devicesOpen, setDevicesOpen] = useState(false);
+  const [deviceSearch, setDeviceSearch] = useState("");
+  const [deviceStatusTab, setDeviceStatusTab] = useState<"all" | "online" | "offline">("all");
+  const [teamPopoverOpen, setTeamPopoverOpen] = useState(false);
+  const [teamCircleModal, setTeamCircleModal] = useState<{ open: boolean; tab: "create" | "invite" | "join" }>({ open: false, tab: "create" });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
+  const [pairModalOpen, setPairModalOpen] = useState(false);
+  const [proofModalOpen, setProofModalOpen] = useState(false);
+  const [confirm, setConfirm] = useState<Confirmation | null>(null);
+
+  // Team Circle, Inbox & Split-Route Dispatch Studio
+  const [circles, setCircles] = useState<TeamCircleDto[]>([]);
+  const [activeCircleId, setActiveCircleId] = useState<string | null>(null);
+  const [teamInbox, setTeamInbox] = useState<TeamInboxBundleDto[]>([]);
+  const [dispatchStudioOpen, setDispatchStudioOpen] = useState(false);
+  const [dispatchStagedIds, setDispatchStagedIds] = useState<string[]>([]);
+  const [minimizedBeam, setMinimizedBeam] = useState<{
+    batchId: string;
+    activeDevices: number;
+    totalDevices: number;
+    percent: number;
+  } | null>(null);
+  const [veiledTeamOffers, setVeiledTeamOffers] = useState<TeamArrivalOfferDto[]>([]);
+
+  // Privacy Veil & Hotkey Prefs
+  const [privacyVeil, setPrivacyVeil] = useState(false);
+  const [hotkeyPrefs, setHotkeyPrefs] = useState<HotkeyPrefsDto>({
+    preset: "standard",
+    copied_stack: "Alt+Shift+V",
+    quick_shelf: IS_MAC ? "Command+Shift+V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V",
+    paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
+    main_window: null,
+    bare_digits_fast_paste: false,
+    experimental_auto_pop: false,
+  });
+
+  // Detail Stage Interactive State
+  const [ocrLensOpen, setOcrLensOpen] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrLiveText, setOcrLiveText] = useState<string | null>(null);
+  const [jwtDecodedView, setJwtDecodedView] = useState(false);
+  const [jsonPrettyView, setJsonPrettyView] = useState(true);
+  const [richPlainView, setRichPlainView] = useState(false);
+  const [codeWrap, setCodeWrap] = useState(false);
+  const [otpMaskOverride, setOtpMaskOverride] = useState<boolean | null>(null);
+  const [editDraft, setEditDraft] = useState<{ itemId: string; text: string; html: string } | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [fullImageSrc, setFullImageSrc] = useState<string | null>(null);
+  const [imageViewerOpen, setImageViewerOpen] = useState(false);
+  const [tagDraft, setTagDraft] = useState("");
+  const [runningPluginId, setRunningPluginId] = useState<string | null>(null);
+
+  // Responsive Breakpoint Measurement (CD-09: 728 / 960 / 1120px)
+  const [windowWidth, setWindowWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1120,
+  );
+  const [whisperDismissed, setWhisperDismissed] = useState(() => {
+    try {
+      return window.localStorage.getItem(WHISPER_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  // Toasts & Drag state
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [historyDragActive, setHistoryDragActive] = useState(false);
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const masterListRef = useRef<HTMLDivElement>(null);
   const startup = useRef(true);
   const updateCheckedOnBoot = useRef(false);
-  const viewRef = useRef<View>(view);
   const setupCompletedRef = useRef(false);
+  const privacyVeilRef = useRef(false);
+  const remoteArrivalsRef = useRef(false);
+  const copyActionRef = useRef<(item: PasteItemDto, plain?: boolean, auto?: boolean) => void>(() => {});
   const statusRequest = useRef(0);
   const transferRequest = useRef(0);
-  const notifiedTransfers = useRef(new Set<string>());
   const appearanceWrites = useRef(Promise.resolve());
   const savedAppearance = useRef(defaults);
   const toastId = useRef(0);
   const toastTimers = useRef(new Map<number, number>());
-  const syncTimer = useRef(0);
-  const startActionSeq = useRef(0);
-  const lastE2eeAnnounceMs = useRef(0);
-  const lastE2eeLabel = useRef("");
 
-  viewRef.current = view;
   setupCompletedRef.current = Boolean(status?.setup_completed);
+  privacyVeilRef.current = privacyVeil;
+  remoteArrivalsRef.current = Boolean(status?.remote_arrivals);
   useAppearance(appearance);
+
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => () => {
     for (const timer of toastTimers.current.values()) window.clearTimeout(timer);
     toastTimers.current.clear();
-    window.clearTimeout(syncTimer.current);
   }, []);
 
-  const dismiss = useCallback((id: number) => {
+  const dismissToast = useCallback((id: number) => {
     window.clearTimeout(toastTimers.current.get(id));
     toastTimers.current.delete(id);
-    setToasts(previous => previous.filter(toast => toast.id !== id));
+    setToasts(prev => prev.filter(t => t.id !== id));
   }, []);
 
-  const notify = useCallback((title: string, detail?: string, arrival?: Arrival, tone: ToastTone = "info") => {
-    const id = ++toastId.current;
-    setToasts(previous => {
-      const next = [...previous, { id, title, detail, arrival, tone }];
-      if (next.length > 3) {
-        const dropped = next.slice(0, next.length - 3);
-        for (const item of dropped) {
-          window.clearTimeout(toastTimers.current.get(item.id));
-          toastTimers.current.delete(item.id);
+  const notify = useCallback(
+    (
+      title: string,
+      detail?: string,
+      opts?: { arrival?: Arrival; tone?: ToastTone; actionLabel?: string; onAction?: () => void },
+    ) => {
+      const id = ++toastId.current;
+      const tone: ToastTone = opts?.tone ?? "em";
+      setToasts(prev => {
+        const next: Toast[] = [
+          ...prev,
+          { id, title, detail, arrival: opts?.arrival, tone, actionLabel: opts?.actionLabel, onAction: opts?.onAction },
+        ];
+        if (next.length > 3) {
+          for (const dropped of next.slice(0, next.length - 3)) {
+            window.clearTimeout(toastTimers.current.get(dropped.id));
+            toastTimers.current.delete(dropped.id);
+          }
+          return next.slice(-3);
         }
-        return next.slice(-3);
-      }
-      return next;
-    });
-    toastTimers.current.set(id, window.setTimeout(() => dismiss(id), 3600));
-  }, [dismiss]);
+        return next;
+      });
+      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), opts?.onAction ? 6500 : 3400));
+    },
+    [dismissToast],
+  );
 
-  const refresh = useCallback(() => { setVersion(current => current + 1); }, []);
-  const clearDroppedPaths = useCallback(() => setDroppedPaths([]), []);
+  const refresh = useCallback(() => setVersion(c => c + 1), []);
+
+  const effectiveSpaceScope: SpaceScope = spacesState.work_safe ? "work" : activeSpace;
 
   const history = useHistory({
     enabled: status?.setup_completed === true,
     version,
     localOnly: status?.local_only_delete ?? false,
     nativeClipboard: status?.native_clipboard ?? false,
+    spacesEnabled: spacesState.enabled,
+    activeSpace: effectiveSpaceScope,
+    originDeviceId: deviceFilterId,
     refresh,
-    notify,
+    notify: (title, detail) => notify(title, detail),
     confirm: setConfirm,
   });
 
+  // Load status, transfers, plugins, spaces, team circles, team inbox, hotkeys
   const loadStatus = useCallback(async () => {
-    const request = ++statusRequest.current;
+    const req = ++statusRequest.current;
     try {
       const current = await api.getStatus();
-      if (request !== statusRequest.current) return;
+      if (req !== statusRequest.current) return;
       setStatus(current);
       setFailure("");
       if (startup.current) {
@@ -331,30 +859,44 @@ export default function App() {
         startup.current = false;
       }
     } catch (error) {
-      if (request === statusRequest.current) setFailure(String(error));
+      if (req === statusRequest.current) setFailure(String(error));
     }
   }, []);
 
   const loadTransfers = useCallback(async () => {
-    const request = ++transferRequest.current;
+    const req = ++transferRequest.current;
     try {
       const fetched = await api.listTransfers();
-      if (request !== transferRequest.current) return;
-      setTransfers(previous => {
-        if (!previous.length) return fetched;
-        const prevMap = new Map(previous.map(item => [item.transfer_id, item]));
-        return fetched.map(item => {
-          const existing = prevMap.get(item.transfer_id);
-          return existing && existing.updated_at_ms > item.updated_at_ms ? existing : item;
-        });
-      });
-    } catch { /* Non-fatal */ }
+      if (req === transferRequest.current) setTransfers(fetched);
+    } catch { /* non-fatal */ }
   }, []);
 
   const refreshPlugins = useCallback(async () => {
     try {
       setPlugins(await api.listPlugins());
-    } catch { /* Non-fatal */ }
+    } catch { /* non-fatal */ }
+  }, []);
+
+  const refreshNearby = useCallback(async () => {
+    try {
+      setNearby(await api.getDiscoveredPeers(true));
+    } catch { /* non-fatal */ }
+  }, []);
+
+  const refreshCircles = useCallback(async () => {
+    try {
+      const list = await api.listTeamCircles();
+      setCircles(list);
+      setActiveCircleId(prev =>
+        prev && list.some(c => c.team_circle_id === prev) ? prev : list[0]?.team_circle_id ?? null,
+      );
+    } catch { /* non-fatal */ }
+  }, []);
+
+  const refreshTeamInbox = useCallback(async () => {
+    try {
+      setTeamInbox(await api.listTeamInbox());
+    } catch { /* non-fatal */ }
   }, []);
 
   useEffect(() => {
@@ -363,17 +905,20 @@ export default function App() {
   }, [version, loadStatus, loadTransfers]);
 
   useEffect(() => {
+    void api.getSpacesState().then(st => {
+      setSpacesState(st);
+      setActiveSpace(st.work_safe ? "work" : st.active_scope);
+    }, () => {});
+    void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
+    void refreshCircles();
+    void refreshTeamInbox();
+  }, [refreshCircles, refreshTeamInbox]);
+
+  useEffect(() => {
     if (!status?.setup_completed) return;
     void refreshPlugins();
     void api.getOtpConfig().then(setOtpConfig, () => {});
   }, [status?.setup_completed, status?.device_id, refreshPlugins]);
-
-  useEffect(() => {
-    if (view !== "circle" && view !== "settings") return;
-    let disposed = false;
-    void api.getDiscoveredPeers().then(peers => { if (!disposed) setNearby(peers); }, () => {});
-    return () => { disposed = true; };
-  }, [view, version]);
 
   const checkUpdates = useCallback(async (interactiveNative = false) => {
     setCheckingUpdate(true);
@@ -382,12 +927,12 @@ export default function App() {
       setUpdateInfo(info);
       if (interactiveNative) {
         notify(
-          info.update_available ? "Update available: v" + info.latest_version : "UniSync is up to date",
-          info.update_available ? "Ready to install" : "v" + info.current_version,
+          info.update_available ? `Update available: v${info.latest_version}` : "UniSync is up to date",
+          info.update_available ? "Ready to install" : `v${info.current_version}`,
         );
       }
     } catch (error) {
-      if (interactiveNative) notify("Update check failed", String(error), undefined, "error");
+      if (interactiveNative) notify("Update check failed", String(error), { tone: "error" });
     } finally {
       setCheckingUpdate(false);
     }
@@ -401,7 +946,7 @@ export default function App() {
       notify("Update ready", msg);
     } catch (error) {
       setUpdateProgress(null);
-      notify("Update install failed", String(error), undefined, "error");
+      notify("Update install failed", String(error), { tone: "error" });
     } finally {
       setInstallingUpdate(false);
     }
@@ -414,39 +959,10 @@ export default function App() {
     }
   }, [status?.setup_completed, status?.auto_check_updates, checkUpdates]);
 
-  const showView = useCallback((next: View, options?: { pairing?: boolean; anchor?: string }) => {
-    setPairOnOpen(Boolean(options?.pairing));
-    setSettingsAnchor(next === "settings" ? (options?.anchor ?? null) : null);
-    setReceiptPopover(null);
-    setView(next);
-  }, []);
+  const setActiveItem = history.setActive;
+  copyActionRef.current = history.actions.copy;
 
-  const selectSurface = useCallback((surface: DesktopSurface) => {
-    setReceiptPopover(null);
-    if (surface === "beam") {
-      showView("send");
-      return;
-    }
-    setHistorySurface(surface);
-    showView("history");
-  }, [showView]);
-
-  const openReceiptPopover = useCallback(
-    (item: PasteItemDto, receipt: DeliveryReceiptSummary, anchor: HTMLButtonElement) => {
-      const box = anchor.getBoundingClientRect();
-      setReceiptPopover(current =>
-        current && current.item.id === item.id
-          ? null
-          : {
-              item,
-              receipt,
-              rect: { top: box.top, bottom: box.bottom, left: box.left, right: box.right },
-            },
-      );
-    },
-    [],
-  );
-
+  // Event listeners (Existing + Aether v5.1) — stable deps, zero IPC listener churn
   useEffect(() => {
     let refreshTimer = 0;
     const stop = [
@@ -458,67 +974,87 @@ export default function App() {
         window.clearTimeout(refreshTimer);
         refresh();
       }),
+      api.onArrival(arrival => {
+        if (!privacyVeilRef.current && remoteArrivalsRef.current && !document.hidden) {
+          notify(
+            `From ${arrival.origin_device_name}`,
+            arrival.preview || arrival.primary_type,
+            {
+              arrival,
+              tone: "em",
+              actionLabel: "Paste",
+              onAction: () => {
+                void api
+                  .getItem(arrival.item_id)
+                  .then(item => copyActionRef.current(item, false, true))
+                  .catch(err => notify("Couldn't paste arrival", String(err), { tone: "error" }));
+              },
+            },
+          );
+        }
+      }),
       api.onPickerShown(next => {
-        if (next === "send" || next === "circle" || next === "settings") showView(next);
-        else showView("history");
+        if (next === "settings") {
+          setSettingsTab("general");
+          setSettingsOpen(true);
+        } else if (next === "circle") {
+          setPairModalOpen(true);
+        } else if (next === "send") {
+          setSettingsTab("transfers");
+          setSettingsOpen(true);
+        } else {
+          setSplitScope("clips");
+        }
       }),
       api.onTransferUpdated(dto => {
-        transferRequest.current += 1;
         setTransfers(prev => {
           const idx = prev.findIndex(t => t.transfer_id === dto.transfer_id);
           if (idx >= 0) {
-            if (prev[idx].updated_at_ms > dto.updated_at_ms && prev[idx].status === dto.status) return prev;
             const copy = [...prev];
             copy[idx] = dto;
             return copy;
           }
           return [dto, ...prev];
         });
-        const terminalKey = `${dto.transfer_id}:${dto.status}`;
-        if (!notifiedTransfers.current.has(terminalKey)) {
-          if (dto.status === "completed") {
-            notifiedTransfers.current.add(terminalKey);
-            notify(
-              dto.direction === "incoming" ? "Files received from " + dto.peer_device_name : "Sent to " + dto.peer_device_name,
-              dto.total_files + (dto.total_files === 1 ? " file · " : " files · ") + formatSize(dto.total_bytes),
-            );
-          } else if (dto.status === "failed" || dto.status === "declined" || dto.status === "cancelled") {
-            notifiedTransfers.current.add(terminalKey);
-            if (viewRef.current !== "send") {
-              const label =
-                dto.status === "failed"
-                  ? `Transfer with ${dto.peer_device_name} failed`
-                  : dto.status === "declined"
-                    ? `${dto.peer_device_name} declined transfer`
-                    : `Transfer with ${dto.peer_device_name} cancelled`;
-              notify(label, dto.error || undefined);
-            }
-          }
-        }
       }),
       api.onUpdateProgress(p => setUpdateProgress(p)),
       api.onShowUpdateTab(() => {
-        showView("settings", { anchor: "settings-updates" });
+        setSettingsTab("updates");
+        setSettingsOpen(true);
         void checkUpdates(true);
       }),
-      api.onOtpArrival(() => {
-        refresh();
+      api.onOtpArrival(() => refresh()),
+      api.onOtpExpired(() => refresh()),
+      api.onOtpConfigChanged(cfg => setOtpConfig(cfg)),
+      api.onTeamDispatchOpen(({ itemIds }) => {
+        setDispatchStagedIds(itemIds);
+        setDispatchStudioOpen(true);
       }),
-      api.onOtpExpired(() => {
-        refresh();
+      api.onFocusMainItem(({ itemId }) => {
+        setSplitScope("clips");
+        setActiveItem(itemId);
       }),
-      api.onOtpConfigChanged(nextCfg => {
-        setOtpConfig(nextCfg);
+      api.onSpacesChanged(st => {
+        setSpacesState(st);
+        if (st.work_safe) setActiveSpace("work");
+      }),
+      api.onTeamOfferArrival(offer => {
+        if (privacyVeilRef.current) {
+          setVeiledTeamOffers(prev => [offer, ...prev.filter(o => o.dispatch_id !== offer.dispatch_id)]);
+        } else {
+          notify(`Team arrival from ${offer.sender_display_name}`, `${offer.items.length} items · ${offer.team_circle_name}`, { tone: "cyan" });
+          void refreshTeamInbox();
+        }
       }),
     ];
-    for (const listener of stop) void listener.catch(() => {});
+    for (const l of stop) void l.catch(() => {});
     return () => {
       window.clearTimeout(refreshTimer);
-      for (const listener of stop) void listener.then(unlisten => unlisten(), () => {});
+      for (const l of stop) void l.then(un => un(), () => {});
     };
-  }, [refresh, notify, checkUpdates, showView]);
+  }, [refresh, checkUpdates, notify, refreshTeamInbox, setActiveItem]);
 
-  // Native OS file/folder drag-and-drop IN: strictly gated to File Transfers or History (post-setup).
+  // Native OS file drag-and-drop into Main Split captures into clipboard history
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -526,62 +1062,24 @@ export default function App() {
       .onDragDropEvent(event => {
         const type = event.payload.type;
         if (type === "enter" || type === "over") {
-          const hasPaths = "paths" in event.payload ? event.payload.paths.length > 0 : true;
-          setNativeDragActive(setupCompletedRef.current && viewRef.current === "send" && hasPaths);
-          setHistoryDragActive(setupCompletedRef.current && viewRef.current === "history" && hasPaths);
+          setHistoryDragActive(setupCompletedRef.current);
         } else if (type === "leave" || type === "drop") {
-          setNativeDragActive(false);
           setHistoryDragActive(false);
         }
         if (type === "drop" && event.payload.paths.length > 0 && setupCompletedRef.current) {
-          const paths = event.payload.paths;
-          if (viewRef.current === "send") {
-            setDroppedPaths(previous => [...previous, ...paths]);
-          } else if (viewRef.current === "history") {
-            void api.captureDroppedFiles(paths).then(
-              count => {
-                notify("Added to clipboard history", count + (count === 1 ? " file/folder" : " files/folders"));
-                refresh();
-              },
-              err => notify("Couldn’t add dropped files", String(err)),
-            );
-          }
+          void api.captureDroppedFiles(event.payload.paths).then(
+            count => {
+              notify("Captured dropped files", `${count} ${count === 1 ? "item" : "items"} added`);
+              refresh();
+            },
+            err => notify("Couldn't capture dropped files", String(err), { tone: "error" }),
+          );
         }
       })
       .then(fn => { if (disposed) fn(); else unlisten = fn; })
       .catch(() => {});
     return () => { disposed = true; unlisten?.(); };
   }, [notify, refresh]);
-
-  useEffect(() => {
-    const stop = api.onArrival(arrival => {
-      setSyncUntil(Date.now() + 1200);
-      window.clearTimeout(syncTimer.current);
-      syncTimer.current = window.setTimeout(() => setSyncUntil(0), 1200);
-      if (status?.remote_arrivals && !document.hidden) {
-        notify("From " + arrival.origin_device_name, arrival.preview || arrival.primary_type, arrival);
-      }
-    });
-    void stop.catch(() => {});
-    return () => { void stop.then(unlisten => unlisten(), () => {}); };
-  }, [status?.remote_arrivals, notify]);
-
-  // Throttle E2EE screen-reader announcements to at most once every 5s (DESIGN.md §14.3).
-  const encryptedState = status ? encryption(status, syncUntil > 0) : null;
-  useEffect(() => {
-    if (!encryptedState) return;
-    if (encryptedState.label === lastE2eeLabel.current) return;
-    const nowMs = Date.now();
-    if (!lastE2eeLabel.current) {
-      lastE2eeLabel.current = encryptedState.label;
-      return;
-    }
-    if (nowMs - lastE2eeAnnounceMs.current >= 5000) {
-      lastE2eeLabel.current = encryptedState.label;
-      lastE2eeAnnounceMs.current = nowMs;
-      setE2eeAnnouncement(encryptedState.detail);
-    }
-  }, [encryptedState?.label, encryptedState?.detail]);
 
   const run = useCallback(async (task: () => Promise<unknown>, success?: string) => {
     try {
@@ -590,7 +1088,7 @@ export default function App() {
       refresh();
       return true;
     } catch (error) {
-      notify("Couldn’t complete action", String(error));
+      notify("Couldn't complete action", String(error), { tone: "error" });
       return false;
     }
   }, [notify, refresh]);
@@ -602,580 +1100,2208 @@ export default function App() {
         await api.setAppearance(next);
         savedAppearance.current = next;
       } catch (error) {
-        setAppearance(current => current === next ? savedAppearance.current : current);
-        notify("Couldn’t save appearance", String(error));
+        setAppearance(cur => (cur === next ? savedAppearance.current : cur));
+        notify("Couldn't save appearance", String(error), { tone: "error" });
       }
     });
   }, [notify]);
 
-  async function capture() {
-    setCaptureBusy(true);
-    await run(async () => notify(await api.captureNow() ? "Clipboard captured" : "No new clipboard item to capture"));
-    setCaptureBusy(false);
-  }
-
-  const showDetails = useCallback((action?: "edit" | "ocr", itemId?: string) => {
-    setInspector(true);
-    if (action && itemId) {
-      setStartAction({ seq: ++startActionSeq.current, itemId, action });
+  // Map UI content filter chip -> history filters
+  const applyContentFilter = useCallback((nextFilter: ContentFilterId) => {
+    setContentFilter(nextFilter);
+    setMoreFiltersOpen(false);
+    if (nextFilter === "all") {
+      history.filters({ kind: null, smartLens: null, pinned: false });
+    } else if (nextFilter === "otp") {
+      history.filters({ kind: null, smartLens: "codes", pinned: false });
+    } else if (nextFilter === "pinned") {
+      history.filters({ kind: null, smartLens: null, pinned: true });
     } else {
-      setStartAction(null);
+      const map: Record<string, ClipKind> = {
+        image: "Image",
+        link: "Url",
+        code: "Code",
+        file: "File",
+        color: "Color",
+        text: "Text",
+      };
+      history.filters({ kind: map[nextFilter] ?? null, smartLens: null, pinned: false });
     }
-  }, []);
+  }, [history]);
 
-  // Stable global keyboard handler via ref — zero add/remove churn on renders.
+  const activeOtpCount = useMemo(() => {
+    const now = Date.now();
+    const fromItems = history.allItems.filter(
+      it => Boolean(it.otp_info) && (!it.expires_at_ms || it.expires_at_ms > now),
+    ).length;
+    return Math.max(fromItems, history.summary?.active_otps ?? 0);
+  }, [history.allItems, history.summary?.active_otps]);
+
+  const inboxItemCount = useMemo(
+    () => teamInbox.reduce((acc, b) => acc + b.items.length, 0),
+    [teamInbox],
+  );
+  const showTeamInboxTab = circles.length > 0 || inboxItemCount > 0;
+  const showScopeBar = spacesState.enabled || showTeamInboxTab;
+
+  // Reset detail-stage local state when active item changes
+  const selectedItem = history.activeItem ?? null;
+  useEffect(() => {
+    setOcrLensOpen(false);
+    setOcrLiveText(null);
+    setJwtDecodedView(false);
+    setRichPlainView(false);
+    setEditDraft(null);
+    setOtpMaskOverride(null);
+    setFullImageSrc(null);
+    setImageViewerOpen(false);
+  }, [selectedItem?.id]);
+
+  // Open Team Dispatch Studio with explicit staged IDs (CD-01, CD-11)
+  const openDispatchWithIds = useCallback(
+    (ids: string[]) => {
+      if (circles.length === 0) {
+        setTeamCircleModal({ open: true, tab: "create" });
+        notify("Create or join a LAN Team Circle first", "Your selection is preserved once connected", { tone: "cyan" });
+        return;
+      }
+      setDispatchStagedIds(ids.length > 0 ? ids : selectedItem ? [selectedItem.id] : []);
+      setDispatchStudioOpen(true);
+    },
+    [circles.length, notify, selectedItem],
+  );
+
+  // Move single or multiple clips across Spaces + learning toast (CD-17)
+  const moveClipSpace = useCallback(
+    async (item: PasteItemDto, target: SpaceId) => {
+      await api.setClipSpace(item.id, target);
+      history.actions.patchItem?.({ ...item, space_id: target });
+      const appName = item.source_app_name;
+      notify(
+        `Moved to ${target === "work" ? "Work" : "Personal"} Space`,
+        appName ? `Always route ${appName} to ${target === "work" ? "Work" : "Personal"}?` : undefined,
+        {
+          tone: target === "work" ? "info" : "em",
+          actionLabel: appName ? `Always route ${appName}` : undefined,
+          onAction: appName
+            ? () => {
+                void api
+                  .upsertSpaceRoutingRule({
+                    rule_id: `learned-${appName.toLowerCase().replace(/[^a-z0-9]/g, "-")}`,
+                    match_kind: "app_id",
+                    pattern: appName,
+                    target_space: target,
+                    priority: 5,
+                    enabled: true,
+                  })
+                  .then(next => {
+                    setSpacesState(next);
+                    notify(`Learned Auto-Route: ${appName} → ${target === "work" ? "Work" : "Personal"}`);
+                  });
+              }
+            : undefined,
+        },
+      );
+      refresh();
+    },
+    [history.actions, notify, refresh],
+  );
+
+  const bridgeClipOnce = useCallback(
+    async (item: PasteItemDto) => {
+      const currentSp = item.space_id ?? resolveClipSpace(item);
+      const target: SpaceId = currentSp === "work" ? "personal" : "work";
+      const res = await api.bridgeClipOnce(item.id, target, 900);
+      history.actions.patchItem?.({
+        ...item,
+        is_bridged: true,
+        bridged_expires_at_ms: res.expires_at_ms,
+      });
+      notify(
+        `Bridged once to ${target === "work" ? "Work" : "Personal"} Space`,
+        "15m ephemeral auto-burn · zero permanent cross-space residue",
+        { tone: "amb" },
+      );
+    },
+    [history.actions, notify],
+  );
+
+  const toggleWorkSafe = useCallback(async () => {
+    if (!spacesState.enabled) return;
+    const next = await api.setWorkSafe(!spacesState.work_safe);
+    setSpacesState(next);
+    if (next.work_safe) {
+      setActiveSpace("work");
+      notify("Work Safe engaged", "Personal Space locked behind shield");
+    } else {
+      notify("Work Safe released", "Personal Space unlocked");
+    }
+  }, [spacesState.enabled, spacesState.work_safe, notify]);
+
+  const cycleSpaceShortcut = useCallback(() => {
+    if (!spacesState.enabled) return;
+    if (spacesState.work_safe) {
+      notify("Personal Space locked by Work Safe", "Disable Work Safe to view Personal clips", { tone: "amb" });
+      return;
+    }
+    setSplitScope("clips");
+    setActiveSpace(prev => (prev === "personal" ? "work" : prev === "work" ? "both" : "personal"));
+  }, [spacesState.enabled, spacesState.work_safe, notify]);
+
+  // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
-    if (!status?.setup_completed || confirm || event.isComposing || document.querySelector("dialog[open]")) return;
+    if (!status?.setup_completed || event.isComposing) return;
+    if (settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || confirm) {
+      return;
+    }
     const target = event.target instanceof HTMLElement ? event.target : null;
-    const input = Boolean(target?.isContentEditable || target?.closest("input, textarea, select, [contenteditable]"));
-    const searchInput = target === search.current;
-    const inInspectorScroll = Boolean(target?.closest(".inspector-scroll"));
-    const cardHit = Boolean(target?.matches(".clip-card-hit"));
-    const interactive = Boolean(!cardHit && target?.closest("button, summary, a"));
+    const inInput = Boolean(target?.isContentEditable || target?.closest("input, textarea, select, [contenteditable]"));
+    const inSearch = target === searchRef.current;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
-    if ((mod && (key === "k" || key === "f")) || (!input && key === "/")) {
+    // ⌘K / Ctrl+K or / focuses Search
+    if ((mod && (key === "k" || key === "f")) || (!inInput && key === "/")) {
       event.preventDefault();
-      showView("history");
-      window.requestAnimationFrame(() => { search.current?.focus(); search.current?.select(); });
+      setSplitScope("clips");
+      window.requestAnimationFrame(() => {
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      });
       return;
     }
-    if (shouldOpenSettingsShortcut(event)) { event.preventDefault(); showView("settings"); return; }
-    if (mod && key === "\\") { event.preventDefault(); setCollapsed(value => !value); return; }
-    if (view !== "history") return;
-    if (key === "escape" && (!input || searchInput)) {
+
+    // ⌘, / Ctrl+, opens Settings Modal
+    if (shouldOpenSettingsShortcut(event)) {
       event.preventDefault();
-      if (receiptPopover) setReceiptPopover(null);
+      setSettingsOpen(v => !v);
+      return;
+    }
+
+    // ⌘D / Ctrl+D toggles Blip-style Devices Popover
+    if (mod && !event.shiftKey && key === "d") {
+      event.preventDefault();
+      setTeamPopoverOpen(false);
+      setDevicesOpen(v => !v);
+      return;
+    }
+
+    // ⌘⇧I / Ctrl+Shift+I toggles Team Inbox
+    if (mod && event.shiftKey && key === "i" && showTeamInboxTab) {
+      event.preventDefault();
+      setSplitScope(prev => (prev === "team-inbox" ? "clips" : "team-inbox"));
+      return;
+    }
+
+    // ⌘` / Ctrl+` switches Space (CD-18)
+    if (mod && key === "`" && spacesState.enabled) {
+      event.preventDefault();
+      cycleSpaceShortcut();
+      return;
+    }
+
+    // ⌘⇧S / Ctrl+Shift+S opens Split-Route Team Dispatch Studio when ≥1 item selected (CD-01)
+    if (mod && event.shiftKey && key === "s") {
+      if (history.multi.length > 0 || selectedItem) {
+        event.preventDefault();
+        openDispatchWithIds(history.multi.length > 0 ? history.multi : [selectedItem!.id]);
+      }
+      return;
+    }
+
+    // ⌘⇧E / Ctrl+Shift+E loads selection to Paste Stack when ≥2 selected (CD-04, CD-07)
+    if (mod && event.shiftKey && key === "e") {
+      if (history.multi.length >= 2) {
+        event.preventDefault();
+        void history.loadSelectedToStack(history.multi);
+      }
+      return;
+    }
+
+    // Layered Escape
+    if (key === "escape" && (!inInput || inSearch)) {
+      event.preventDefault();
+      if (devicesOpen) setDevicesOpen(false);
+      else if (teamPopoverOpen) setTeamPopoverOpen(false);
+      else if (moreFiltersOpen) setMoreFiltersOpen(false);
+      else if (editDraft) setEditDraft(null);
+      else if (history.multi.length > 0) history.clearSelection();
       else if (history.query) history.filters({ query: "" });
-      else if (history.multi.length) history.clearSelection();
-      else if (inspector) setInspector(false);
-      else if (expandedId) setExpandedId(null);
-      else search.current?.blur();
+      else searchRef.current?.blur();
       return;
     }
-    if ((!input || searchInput) && (key === "arrowup" || key === "arrowdown")) {
+
+    if (splitScope !== "clips") return;
+
+    // Arrow Up/Down navigation (+ Shift range selection)
+    if ((!inInput || inSearch) && (key === "arrowup" || key === "arrowdown")) {
       event.preventDefault();
-      const index = visibleHistoryItems.findIndex(item => item.id === activeVisibleItem?.id);
-      const offset = key === "arrowup" ? -1 : 1;
-      const next = visibleHistoryItems[Math.min(Math.max(index + offset, 0), visibleHistoryItems.length - 1)];
+      const idx = history.items.findIndex(i => i.id === selectedItem?.id);
+      const next = history.items[Math.min(Math.max(idx + (key === "arrowup" ? -1 : 1), 0), history.items.length - 1)];
       if (next) {
         history.select(next.id, event.shiftKey ? "range" : undefined);
-        window.requestAnimationFrame(() => {
-          const card = document.getElementById("clip-" + next.id);
-          card?.scrollIntoView({ block: "nearest", inline: "nearest" });
-          if (!searchInput) card?.querySelector<HTMLButtonElement>(".clip-card-hit")?.focus({ preventScroll: true });
-        });
       }
       return;
     }
-    if (input && !(searchInput && key === "enter")) return;
-    if (mod && key === "z") {
-      if (history.canUndo()) {
-        event.preventDefault();
-        history.undo();
-      }
+
+    if (inInput) return;
+
+    // ⌘A / Ctrl+A Select All visible
+    if (mod && key === "a") {
+      event.preventDefault();
+      history.selectAllVisible(history.items);
       return;
     }
-    if (mod && /^[1-9]$/.test(key)) {
-      const slot = visibleHistoryItems[Number(key) - 1];
-      if (slot) {
-        event.preventDefault();
-        history.actions.copy(slot, event.shiftKey, true);
-      }
+
+    // ⌘Z / Ctrl+Z Undo removal
+    if (mod && key === "z" && history.canUndo()) {
+      event.preventDefault();
+      history.undo();
       return;
     }
-    const clip = activeVisibleItem;
-    if (!clip) return;
-    if (key === "enter" && !interactive) {
+
+    if (!selectedItem) return;
+
+    // Bare X (ONLY when list focused in Main Split per CD-03) or Shift+Space toggles multi-select
+    if (
+      (key === "x" && !mod && !event.altKey) ||
+      (event.shiftKey && key === " ")
+    ) {
       event.preventDefault();
-      if (history.multi.length > 1) void history.pasteOrder(event.shiftKey);
-      else history.actions.copy(clip, event.shiftKey, false);
-    } else if (key === " " && !interactive && !inInspectorScroll) {
+      history.toggle(selectedItem.id);
+      return;
+    }
+
+    if (key === "enter") {
       event.preventDefault();
-      if (historySurface === "workspace") {
-        setExpandedId(current => (current === clip.id ? null : clip.id));
-      } else {
-        setInspector(value => !value);
-      }
-    } else if (key === "p" && !interactive && !event.altKey) {
+      history.actions.copy(selectedItem, event.shiftKey, false);
+    } else if ((mod && key === "p") || (!mod && key === "p")) {
       event.preventDefault();
-      history.actions.pin(clip);
-    } else if (mod && key === "e") {
+      history.actions.pin(selectedItem);
+    } else if (key === "delete" || (mod && key === "backspace")) {
       event.preventDefault();
-      showDetails("edit", clip.id);
-    } else if (!interactive && (key === "delete" || key === "backspace" || (mod && key === "x"))) {
-      event.preventDefault();
-      const cut = mod && key === "x";
-      const targets = history.multi.length
-        ? visibleHistoryItems.filter(item => history.multi.includes(item.id))
-        : [clip];
-      history.actions.remove(targets, cut);
+      const targets =
+        history.multi.length > 0
+          ? history.items.filter(it => history.multi.includes(it.id))
+          : [selectedItem];
+      history.actions.remove(targets);
     }
   };
 
   useEffect(() => {
-    const handle = (event: KeyboardEvent) => keydownRef.current(event);
-    window.addEventListener("keydown", handle);
-    return () => window.removeEventListener("keydown", handle);
+    const handler = (e: KeyboardEvent) => keydownRef.current(e);
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
   }, []);
 
-  const visibleHistoryItems = useMemo(
-    () =>
-      peerFilter
-        ? history.items.filter(item => item.origin_device_id === peerFilter)
-        : history.items,
-    [history.items, peerFilter],
+  // Responsive Row-2 Chip Calculation (CD-09: 728–959px -> 3 + Type▾, 960–1119px -> 5 + More▾, 1120px+ -> 6 + More▾)
+  const { primaryChips, overflowChips, overflowButtonLabel } = useMemo(() => {
+    const allOrdered: { id: ContentFilterId; label: string }[] = [
+      { id: "all", label: "All" },
+      ...(activeOtpCount > 0 ? [{ id: "otp" as const, label: `2FA (${activeOtpCount})` }] : []),
+      { id: "image", label: "Images" },
+      { id: "link", label: "Links" },
+      { id: "code", label: "Code" },
+      { id: "file", label: "Files" },
+      { id: "color", label: "Colors" },
+      { id: "text", label: "Text" },
+      { id: "pinned", label: "Pinned" },
+    ];
+    if (windowWidth < 960) {
+      const prim: { id: ContentFilterId; label: string }[] = [
+        { id: "all", label: "All" },
+        { id: "image", label: "Images" },
+        { id: "file", label: "Files" },
+      ];
+      const primSet = new Set(prim.map(p => p.id));
+      return {
+        primaryChips: prim,
+        overflowChips: allOrdered.filter(c => !primSet.has(c.id)),
+        overflowButtonLabel: "Type",
+      };
+    }
+    const maxPrimary = windowWidth < 1120 ? 5 : 6;
+    return {
+      primaryChips: allOrdered.slice(0, maxPrimary),
+      overflowChips: allOrdered.slice(maxPrimary),
+      overflowButtonLabel: "More",
+    };
+  }, [windowWidth, activeOtpCount]);
+
+  // Group clips chronologically for Master Stream
+  const groupedItems = useMemo(() => {
+    const order = ["Pinned", "Today", "Yesterday", "Earlier"] as const;
+    const buckets = new Map<string, PasteItemDto[]>();
+    for (const item of history.items) {
+      const label = historySectionFor(item, history.now);
+      const arr = buckets.get(label) ?? [];
+      arr.push(item);
+      buckets.set(label, arr);
+    }
+    return order
+      .map(label => ({ label, items: buckets.get(label) ?? [] }))
+      .filter(g => g.items.length > 0);
+  }, [history.items, history.now]);
+
+  // Device fleet for Blip-style Devices ▾ popover
+  const sortedPeers = useMemo(() => sortCirclePeers(status?.peers ?? []), [status?.peers]);
+  const remotePeers = useMemo(() => sortedPeers.filter(p => !p.is_self), [sortedPeers]);
+  const onlinePeerCount = useMemo(
+    () => sortedPeers.filter(p => p.is_self || p.connected).length,
+    [sortedPeers],
   );
-  const activeVisibleItem = useMemo(
+  const filteredPopoverPeers = useMemo(() => {
+    const q = deviceSearch.trim().toLowerCase();
+    return sortedPeers.filter(p => {
+      const online = p.is_self || p.connected;
+      if (deviceStatusTab === "online" && !online) return false;
+      if (deviceStatusTab === "offline" && online) return false;
+      if (!q) return true;
+      return p.device_name.toLowerCase().includes(q) || p.platform.toLowerCase().includes(q);
+    });
+  }, [sortedPeers, deviceSearch, deviceStatusTab]);
+
+  // Selected item detail metadata
+  const selectedReceipt = useMemo(
+    () => (selectedItem && status ? computeDeliveryReceipt(selectedItem, status.peers, status.clipboard_download_policy) : null),
+    [selectedItem, status],
+  );
+  const selectedShieldFindings = useMemo(
     () =>
-      visibleHistoryItems.find(item => item.id === history.activeItem?.id) ??
-      visibleHistoryItems[0],
-    [visibleHistoryItems, history.activeItem?.id],
+      selectedItem
+        ? screenItemLocally(selectedItem, { spacesEnabled: spacesState.enabled }).filter(f => f.layer <= 5)
+        : [],
+    [selectedItem, spacesState.enabled],
+  );
+  const selectedCleanUrl = useMemo(
+    () => (selectedItem && selectedItem.primary_type === "Url" ? stripTrackingParams(selectedItem.preview_text) : null),
+    [selectedItem],
+  );
+  const selectedColorBundle = useMemo(
+    () => (selectedItem?.color_info ? formatColorModes(selectedItem.color_info) : null),
+    [selectedItem],
+  );
+  const selectedColorVals = useMemo(
+    () => (selectedItem?.color_info ? colorValues(selectedItem.color_info) : null),
+    [selectedItem],
+  );
+  const selectedColorContrast = useMemo(
+    () => (selectedItem?.color_info ? colorContrast(selectedItem.color_info) : null),
+    [selectedItem],
+  );
+  const selectedJwt = useMemo(() => {
+    const ent = selectedItem?.detected_entities?.find(e => e.kind === "jwt");
+    return ent ? parseJwtEntity(ent) : null;
+  }, [selectedItem]);
+  const selectedJson = useMemo(
+    () => (selectedItem && !selectedItem.otp_info ? inspectJsonText(selectedItem.preview_text) : null),
+    [selectedItem],
+  );
+  const matchingPlugins = useMemo(() => {
+    if (!selectedItem) return [];
+    const k = kindOf(selectedItem);
+    return plugins.filter(
+      p =>
+        p.approved &&
+        !p.needs_reapproval &&
+        (p.supported_types.length === 0 ||
+          p.supported_types.some(
+            t =>
+              t === "*" ||
+              t.toLowerCase() === selectedItem.primary_type.toLowerCase() ||
+              t.toLowerCase() === k.toLowerCase(),
+          )),
+    );
+  }, [plugins, selectedItem]);
+
+  const activeCircle = useMemo(
+    () => circles.find(c => c.team_circle_id === activeCircleId) ?? circles[0] ?? null,
+    [circles, activeCircleId],
   );
 
-  const undo = history.recentRemoval;
-  const pendingOffers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
-  const activeTransfers = transfers.filter(t => t.status === "transferring" || t.status === "offered").length;
-
-  const toastStack = <div className="toast-stack">
-    {status?.nearby_pairing && !status.nearby_pairing.incoming && <div className="toast" role="status">
-      <ShieldCheck size={16} aria-hidden="true" />
-      <div className="grow">
-        <strong>Waiting for {status.nearby_pairing.device_name}</strong>
-        <small>Match this code on both devices · {status.nearby_pairing.verification_code}</small>
-      </div>
-    </div>}
-    {pendingOffers.map(offer => <div className="toast" key={offer.transfer_id} role="status">
-      <Download size={16} aria-hidden="true" />
-      <div className="grow overflow">
-        <strong>Incoming files from {offer.peer_device_name}</strong>
-        <small className="single-line">{offer.total_files} {offer.total_files === 1 ? "file" : "files"} · {formatSize(offer.total_bytes)}</small>
-      </div>
-      <button type="button" className="button primary" onClick={() => { showView("send"); void run(() => api.acceptTransfer(offer.transfer_id)); }}>Accept</button>
-      <button type="button" className="button ghost danger-text" onClick={() => void run(() => api.declineTransfer(offer.transfer_id, "Declined"))}>Decline</button>
-    </div>)}
-    {undo && <UndoToast key={undo.id} batch={undo} onUndo={history.undo} />}
-    {toasts.map(toast => <div
-      className={"toast" + (toast.tone === "error" ? " toast-error" : "")}
-      key={toast.id}
-      role={toast.tone === "error" ? "alert" : "status"}
-      aria-live={toast.tone === "error" ? "assertive" : "polite"}
-    >
-      {toast.tone === "error"
-        ? <AlertCircle size={16} aria-hidden="true" />
-        : toast.arrival
-          ? <ArrowDownToLine size={16} aria-hidden="true" />
-          : <Check size={16} aria-hidden="true" />}
-      <div className="grow overflow"><strong>{toast.title}</strong>{toast.detail && <small className="toast-detail" title={toast.detail}>{toast.detail}</small>}</div>
-      {toast.arrival && <button type="button" className="button ghost accent-text" onClick={() => {
-        const arrival = toast.arrival!;
-        dismiss(toast.id);
-        void run(async () => history.actions.copy(await api.getItem(arrival.item_id), false, true));
-      }}>Paste</button>}
-      <button type="button" className="icon-button" aria-label="Dismiss message" onClick={() => dismiss(toast.id)}><X size={15} /></button>
-    </div>)}
-  </div>;
-
-  const pairing = status?.nearby_pairing;
-  const pairingDialog = pairing?.incoming && <PairingRequest key={pairing.request_id} prompt={pairing} run={run} />;
-
-  if (!status) return <main className="startup">
-    <Brand size={48} /><h1>UniSync</h1>
-    <p role="status">{failure ? "Couldn’t load clipboard history" : "Opening UniSync…"}</p>
-    {failure && <>
-      <p>Your encrypted history and Circle keys are safe on disk.</p>
-      <small className="mono break-word">{failure}</small>
-      <button type="button" className="button primary" onClick={() => void loadStatus()}>Try again</button>
-    </>}
-  </main>;
-
-  if (!status.setup_completed) return <>
-    <Setup status={status} appearance={appearance} changeAppearance={changeAppearance}
-      complete={(name, enable, autostart, pair) => run(async () => {
-        await api.completeSetup(name, enable, autostart);
-        if (pair) showView("circle", { pairing: true });
-      })} />
-    {toastStack}
-    {pairingDialog}
-  </>;
-
-  const encrypted = encryptedState!;
-  const onlinePeers = status.peers.filter(peer => !peer.is_self && peer.connected).length;
-  const peerCount = status.peers.filter(peer => !peer.is_self).length;
-  const capturePaused = !status.capture_enabled || !status.automatic_clipboard_sync;
-  const activeSmartView = history.smartLens ? SMART_VIEW_MAP[history.smartLens] : null;
-  const historyTitle = history.pinned ? "Pinned" : activeSmartView ? activeSmartView.name : "Clipboard history";
-  const hasHistoryFilter = Boolean(history.query || history.tag || history.smartLens || history.pinned || peerFilter);
-  const clipCount = visibleHistoryItems.length + (history.hasMore && !peerFilter ? "+" : "") +
-    (visibleHistoryItems.length === 1 && !history.hasMore ? " clip" : " clips");
-  const nav = [
-    { label: "All History", Icon: ClipboardList, active: view === "history" && !history.pinned && !history.smartLens, click: () => { setPeerFilter(null); showView("history"); history.filters({ pinned: false, kind: null, smartLens: null, tag: "", query: "" }); } },
-    { label: "Pinned", Icon: Pin, count: history.summary?.pinned, active: view === "history" && history.pinned, click: () => { showView("history"); history.filters({ pinned: true, kind: null, smartLens: null, tag: "", query: "" }); } },
-    { label: "Transfers", Icon: ArrowLeftRight, count: activeTransfers > 0 ? activeTransfers : undefined, active: view === "send", click: () => showView("send") },
-    { label: "Circle", Icon: UsersRound, count: peerCount, active: view === "circle", click: () => showView("circle") },
-  ];
-  const activeItem = activeVisibleItem;
-  const activeSurface: DesktopSurface | null =
-    view === "history" || view === "send"
-      ? resolveDesktopSurface(view, historySurface)
-      : null;
-  const activeLensTab: StreamLensTab = history.pinned
-    ? "pinned"
-    : history.smartLens === "dev_design"
-      ? "dev_design"
-      : history.smartLens === "media"
-        ? "media"
-        : history.smartLens === "codes"
-          ? "codes"
-          : history.smartLens === "files"
-            ? "files"
-            : "all";
-  const focusedSpec = activeItem
-    ? getSmartActionSpec(activeItem, {
-        policy: status.clipboard_download_policy,
-        nativeClipboard: status.native_clipboard,
-      })
-    : null;
-  const policyFooterSummary =
-    status.clipboard_download_policy.effective.mode === "size_limit"
-      ? `Auto-sync ≤ ${formatPolicyLimit(status.clipboard_download_policy.effective.limit_bytes)}`
-      : status.clipboard_download_policy.effective.mode === "text_only"
-        ? "Text & links only"
-        : "History only";
-  const filteredPeerName = peerFilter
-    ? status.peers.find(p => p.device_id === peerFilter)?.device_name
-    : null;
-
-  const runFooterPrimaryAction = async () => {
-    if (!activeItem || !focusedSpec) return;
-    const act = focusedSpec.primaryAction;
-    if (act === "file-download" || act === "file-open") {
-      await run(
-        () => api.fileItemAction(activeItem.id, act === "file-open" ? "open" : "download"),
-        act === "file-open" ? "Opened file" : "Downloaded file",
-      );
-      return;
-    }
-    if (act === "otp-burn") {
-      if (status.native_clipboard) history.actions.pasteOtp?.(activeItem);
-      else history.actions.copyOtp?.(activeItem);
-      history.actions.burnOtp?.(activeItem);
-      return;
-    }
-    if (act === "url-clean" && focusedSpec.cleanUrl) {
-      copyValue(focusedSpec.cleanUrl.cleanUrl, notify, "Copied clean URL");
-      return;
-    }
-    if (act === "color-copy" && focusedSpec.colorFormats) {
-      copyValue(focusedSpec.colorFormats.hex, notify, `Copied ${focusedSpec.colorFormats.hex}`);
-      return;
-    }
-    if (act === "img-ocr") {
-      if (activeItem.ocr_text) {
-        copyValue(activeItem.ocr_text, notify, "Copied OCR text");
-      } else {
-        setExpandedId(activeItem.id);
-        await run(() => api.runOcr(activeItem.id, false), "Extracted text via native OCR");
-      }
-      return;
-    }
-    history.actions.copy(activeItem, false, false);
-  };
-
-  return <div className={"app-shell surface-standard" + (collapsed ? " rail-collapsed" : "")}>
-    <div className="sr-only" aria-live="polite" aria-atomic="true">
-      {history.announcement?.text || e2eeAnnouncement}
-    </div>
-    <header className="app-header">
-      <div className="brand-lockup"><Brand /><strong>UniSync</strong></div>
-      <SurfaceSwitcher active={activeSurface} onSelect={selectSurface} />
-      <button type="button" className={"encryption-chip " + encrypted.style} title={encrypted.detail} onClick={() => setShowEncryption(true)} aria-haspopup="dialog">
-        <encrypted.Icon size={14} aria-hidden="true" /><span>{encrypted.label}</span>
-      </button>
-      {view === "history" && <div className="search">
-        <Search size={16} aria-hidden="true" /><input ref={search} value={history.query}
-          placeholder={history.pinned ? "Search pinned clips…" : activeSmartView ? "Search " + activeSmartView.name.toLowerCase() + "…" : "Search clipboard…"}
-          aria-label={"Search " + (history.pinned ? "pinned clips" : activeSmartView ? activeSmartView.name.toLowerCase() : "clipboard")}
-          onChange={event => history.filters({ query: event.target.value })} />
-        {history.query ? <button type="button" className="icon-button" title="Clear search (Esc)" aria-label="Clear search" onClick={() => { history.filters({ query: "" }); search.current?.focus(); }}><X size={14} /></button> : <kbd>{hotkey}</kbd>}
-      </div>}
-      <div className="header-actions">
-        {updateInfo?.update_available && <button type="button" className="pill accent-pill" title={"Update to v" + updateInfo.latest_version}
-          onClick={() => showView("settings", { anchor: "settings-updates" })}>
-          <Download size={13} aria-hidden="true" />v{updateInfo.latest_version}
-        </button>}
-        {status.capture_now_available && capturePaused && <button
-          type="button"
-          className="button capture-button primary"
-          onClick={() => void capture()}
-          disabled={captureBusy}
-          title="Capture current clipboard now (automatic capture is paused)"
-          aria-label="Capture now"
-        >
-          <Zap size={15} aria-hidden="true" /><span>{captureBusy ? "Capturing…" : "Capture now"}</span>
-        </button>}
-        <button type="button" className={"icon-button " + (capturePaused ? "paused" : "")}
-          title={
-            !status.capture_enabled
-              ? "Resume automatic capture"
-              : !status.automatic_clipboard_sync
-                ? "Resume automatic clipboard sync"
-                : "Pause automatic capture"
-          }
-          aria-label={capturePaused ? "Resume capture" : "Pause capture"}
-          onClick={() => {
-            if (!status.automatic_clipboard_sync && status.capture_enabled) {
-              void run(() => api.setAutomaticClipboardSync(true), "Automatic clipboard sync enabled");
-            } else {
-              void run(() => api.setCaptureEnabled(!status.capture_enabled));
-            }
-          }}>
-          {capturePaused ? <Play size={16} /> : <Pause size={16} />}
-        </button>
-      </div>
-    </header>
-    <div className="app-body">
-      <nav className="rail" aria-label="Clipboard and settings">
-        <div className="rail-scroll">
-          <div className="rail-heading"><span>Workspace</span><button type="button" className="icon-button"
-            title={(collapsed ? "Expand navigation" : "Collapse navigation") + (isMac ? " (⌘\\)" : " (Ctrl+\\)")}
-            aria-label={collapsed ? "Expand navigation" : "Collapse navigation"} onClick={() => setCollapsed(value => !value)}>
-            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-          </button></div>
-          <div className="nav-group">{nav.map(({ label, Icon, count, active, click }) =>
-            <button type="button" className="nav-item" key={label} title={label} aria-current={active ? "page" : undefined} onClick={click}>
-              <Icon size={17} aria-hidden="true" /><span>{label}</span>{count !== undefined && <small>{count}</small>}
-            </button>)}</div>
-          <div className="rail-heading"><span>Smart Views</span></div>
-          <div className="nav-group">{SMART_VIEWS.map(({ id, name, Icon, tint }) => {
-            const count = history.summary?.smart_lens_counts?.[id] ?? 0;
-            const isLiveOtp = id === "codes" && count > 0;
-            return <button type="button" className="nav-item" key={id} title={name} aria-current={view === "history" && !history.pinned && id === history.smartLens ? "page" : undefined} onClick={() => {
-              showView("history");
-              history.filters({ smartLens: id, kind: null, pinned: false, tag: "", query: "" });
-            }}><Icon size={16} className={"type-" + tint} aria-hidden="true" /><span>{name}</span><small className={isLiveOtp ? "otp-live-badge" : undefined}>{count}</small></button>;
-          })}</div>
-          {!!history.summary?.tags.length && <div className="rail-tags">
-            <div className="rail-heading"><span>Quick tags</span></div>
-            <div className="nav-group">{history.summary.tags.slice(0, 6).map(([tag, count]) =>
-              <button type="button" className="nav-item" key={tag} title={tag} aria-pressed={view === "history" && history.tag === tag} onClick={() => {
-                showView("history"); history.filters({ tag: tag === history.tag ? "" : tag });
-              }}><Tag size={14} aria-hidden="true" /><span>{tag}</span><small>{count}</small></button>)}</div>
-          </div>}
+  // Startup / Failure Splash
+  if (!status) {
+    return (
+      <div className="aether-app">
+        <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
+          <main className="welcome-stage">
+            <div className="prism-monolith"><BrandPrismMark size={48} /></div>
+            <h1 className="prism-title" style={{ fontSize: 22 }}>UniSync</h1>
+            <p style={{ fontSize: 12, color: "var(--ink-2)" }} role="status">
+              {failure ? "Couldn't connect to local UniSync engine" : "Opening encrypted vault…"}
+            </p>
+            {failure && (
+              <>
+                <small className="mono" style={{ color: "var(--sig-rose)", maxWidth: 420, wordBreak: "break-word" }}>{failure}</small>
+                <button type="button" className="btn pri" onClick={() => void loadStatus()}>Try again</button>
+              </>
+            )}
+          </main>
         </div>
-        <RailFooter
-          view={view}
-          encryptedDetail={encrypted.detail}
-          peerCount={peerCount}
-          onlinePeers={onlinePeers}
-          onOpenCircle={() => showView("circle")}
-          onOpenSettings={() => showView("settings")}
+      </div>
+    );
+  }
+
+  // Stage 0 & 1 Onboarding (Welcome Prism & Pair Radar)
+  if (!status.setup_completed) {
+    return (
+      <>
+        <OnboardingFlow
+          status={status}
+          nearby={nearby}
+          onRefreshNearby={refreshNearby}
+          onOpenTeamJoin={() => setTeamCircleModal({ open: true, tab: "join" })}
+          onComplete={async (name, capture, auto, enableSp) => {
+            await run(async () => {
+              await api.completeSetup(name, capture, auto);
+              if (enableSp) {
+                const sp = await api.setSpacesEnabled(true);
+                setSpacesState(sp);
+              }
+            });
+          }}
+          run={run}
+          notify={(t, d) => notify(t, d)}
         />
-      </nav>
-      {view === "history" && historySurface === "shelf" && (
-        <ShelfSurface
-          items={visibleHistoryItems}
-          selfId={status.device_id}
-          peers={status.peers}
-          policy={status.clipboard_download_policy}
-          activeItemId={activeItem?.id ?? null}
-          now={history.now}
-          actions={history.actions}
-          maskByDefault={otpConfig.mask_by_default}
-          nativeClipboard={status.native_clipboard}
-          onSelectItem={id => history.select(id)}
-          onOpenReceipt={openReceiptPopover}
-          onSwitchMode={mode => selectSurface(mode)}
+        <TeamCircleModal
+          open={teamCircleModal.open}
+          initialTab={teamCircleModal.tab}
+          circles={circles}
+          activeCircleId={activeCircleId}
+          onClose={() => setTeamCircleModal(prev => ({ ...prev, open: false }))}
+          onCircleCreatedOrJoined={c => {
+            void refreshCircles();
+            setActiveCircleId(c.team_circle_id);
+          }}
+          notify={(t, d) => notify(t, d, { tone: "cyan" })}
         />
-      )}
-      {view === "history" && historySurface === "workspace" && <main className="history-workspace">
-        <section className="history-feed" aria-label="Clipboard history">
-          <div className="feed-heading">
-            <div className="feed-title"><h1>{historyTitle}</h1>
-              <span className="caption muted">{history.searching && visibleHistoryItems.length > 0 ? "Updating…" : clipCount}</span></div>
-            <div className="row">
-              <PeerFilterStrip
-                peers={status.peers}
-                selectedPeerId={peerFilter}
-                onSelectPeer={setPeerFilter}
-              />
-              {undo && <RemovalChip key={undo.id} batch={undo} onUndo={history.undo} />}
-              {activeItem && <button type="button" className="icon-button" aria-label="Toggle clip details" title="Toggle deep inspector drawer" aria-pressed={inspector}
-                onClick={() => setInspector(value => !value)}><PanelRight size={17} /></button>}
+      </>
+    );
+  }
+
+  const pendingIncomingTransfers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
+  const overflowFilterActive = overflowChips.some(c => c.id === contentFilter);
+  const selectedSpaceId: SpaceId = selectedItem ? selectedItem.space_id ?? resolveClipSpace(selectedItem) : "personal";
+  const selectedEditable = Boolean(
+    selectedItem &&
+      !selectedItem.otp_info &&
+      ["Text", "Code", "Rich", "Url"].includes(kindOf(selectedItem)),
+  );
+
+  // Team button label per CD-15 & Day-1 Progressive Disclosure
+  const teamButtonLabel =
+    circles.length === 0
+      ? "+ Team"
+      : circles.length === 1
+        ? circles[0].name
+        : `${circles.length} Teams`;
+
+  return (
+    <div
+      className="aether-app"
+      onClick={() => {
+        if (devicesOpen) setDevicesOpen(false);
+        if (teamPopoverOpen) setTeamPopoverOpen(false);
+        if (moreFiltersOpen) setMoreFiltersOpen(false);
+      }}
+    >
+      <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
+        {/* =================================================================
+            ROW 1 — TOP BAR (46px · Strict CD-09 + CD-18 Progressive Scope)
+            ================================================================= */}
+        <header className="top-bar">
+          <div className="top-left">
+            <div className="brand">
+              <BrandPrismMark size={20} />
+              <span className="hide-sm">UniSync</span>
             </div>
-          </div>
-          {status.nearby_pairing && (
-            <div className="sas-inline" role="status">
-              <div className="sas-txt">
-                <strong>
-                  {status.nearby_pairing.device_name} · SAS{" "}
-                  <span className="mono accent-text">
-                    {status.nearby_pairing.verification_code.slice(0, 3)}-
-                    {status.nearby_pairing.verification_code.slice(3)}
-                  </span>
-                </strong>
-                <span className="sas-sub">Verify to complete Circle sync</span>
+
+            {showScopeBar && (
+              <div className="seg" role="tablist" aria-label="Clipboard scope">
+                {spacesState.enabled ? (
+                  <>
+                    <button
+                      type="button"
+                      role="tab"
+                      className={
+                        splitScope === "clips" && effectiveSpaceScope === "personal"
+                          ? "on-em"
+                          : spacesState.work_safe
+                            ? "locked-tab"
+                            : ""
+                      }
+                      title={
+                        spacesState.work_safe
+                          ? "Locked by Work Safe (disable Work Safe to view Personal)"
+                          : `Personal Space (${SPACE_KBD})`
+                      }
+                      onClick={() => {
+                        if (spacesState.work_safe) {
+                          notify("Personal Space is locked by Work Safe", "Disable Work Safe to unlock", { tone: "amb" });
+                          return;
+                        }
+                        setSplitScope("clips");
+                        setActiveSpace("personal");
+                      }}
+                    >
+                      {spacesState.work_safe ? <LockIcon size={11} /> : <SpaceGlyph space="personal" size={9} />}
+                      <span>Personal</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      className={splitScope === "clips" && effectiveSpaceScope === "work" ? "on-work" : ""}
+                      title={`Work Space (${SPACE_KBD})`}
+                      onClick={() => {
+                        setSplitScope("clips");
+                        setActiveSpace("work");
+                      }}
+                    >
+                      <SpaceGlyph space="work" size={9} />
+                      <span>Work</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      className={
+                        splitScope === "clips" && effectiveSpaceScope === "both"
+                          ? "on"
+                          : spacesState.work_safe
+                            ? "locked-tab"
+                            : ""
+                      }
+                      title={spacesState.work_safe ? "Locked by Work Safe" : "Combined Personal + Work"}
+                      onClick={() => {
+                        if (spacesState.work_safe) return;
+                        setSplitScope("clips");
+                        setActiveSpace("both");
+                      }}
+                    >
+                      <SpaceGlyph space="both" size={9} />
+                      <span className="hide-md">Both</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    role="tab"
+                    className={splitScope === "clips" ? "on" : ""}
+                    onClick={() => setSplitScope("clips")}
+                  >
+                    <span>My Clips</span>
+                  </button>
+                )}
+
+                {showTeamInboxTab && (
+                  <button
+                    type="button"
+                    role="tab"
+                    className={splitScope === "team-inbox" ? "on-cyan" : ""}
+                    title="Isolated LAN Team Inbox (⌘⇧I)"
+                    onClick={() => setSplitScope("team-inbox")}
+                  >
+                    <TeamDiamondMark size={9} color="var(--sig-cyan)" />
+                    <span className="hide-md">{spacesState.enabled ? "Team" : "Team Inbox"}</span>
+                    {inboxItemCount > 0 && <span className="badge-cnt">{inboxItemCount}</span>}
+                  </button>
+                )}
               </div>
-              <button type="button" className="chip-act primary" onClick={() => showView("circle")}>
-                Verify
+            )}
+          </div>
+
+          <div className="top-right" onClick={e => e.stopPropagation()}>
+            {spacesState.enabled && (
+              <button
+                type="button"
+                className={`btn pill ${spacesState.work_safe ? "work" : ""}`}
+                title="Work Safe locks Personal Space during screen sharing"
+                onClick={() => void toggleWorkSafe()}
+              >
+                <LockIcon size={11} active={spacesState.work_safe} />
+                <span className="hide-md">{spacesState.work_safe ? "Work Safe ON" : "Work Safe"}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className={`btn pill ${devicesOpen ? "pri" : ""}`}
+              title={`Personal Circle Devices (${IS_MAC ? "⌘D" : "Ctrl+D"})`}
+              onClick={() => {
+                setTeamPopoverOpen(false);
+                setDevicesOpen(v => !v);
+              }}
+            >
+              <span className="dot" />
+              <span className="hide-md">Devices</span>
+              <span className="mono" style={{ opacity: 0.85 }}>
+                {onlinePeerCount}/{sortedPeers.length || 1}
+              </span>
+              <ChevronDownIcon size={11} />
+            </button>
+
+            <button
+              type="button"
+              className={`btn pill ${circles.length > 0 ? "cyan" : ""}`}
+              title="LAN Team Circles (Push-Only)"
+              onClick={() => {
+                setDevicesOpen(false);
+                setTeamPopoverOpen(v => !v);
+              }}
+            >
+              {circles.length > 0 && <TeamDiamondMark size={9} />}
+              <span className="trunc" style={{ maxWidth: 112 }}>{teamButtonLabel}</span>
+              {circles.length > 0 && <ChevronDownIcon size={11} />}
+            </button>
+
+            <button
+              type="button"
+              className="btn pill icon-only"
+              aria-label="Settings"
+              title={`Settings (${IS_MAC ? "⌘," : "Ctrl+,"})`}
+              onClick={() => {
+                setDevicesOpen(false);
+                setTeamPopoverOpen(false);
+                setSettingsTab("general");
+                setSettingsOpen(true);
+              }}
+            >
+              <SettingsIcon size={14} />
+            </button>
+          </div>
+        </header>
+
+        {/* =================================================================
+            PRIVACY VEIL STAGE (CD-15 Edge Case B: Hard-Suppresses Previews)
+            ================================================================= */}
+        {privacyVeil ? (
+          <div className="veil-stage">
+            <div className="veil-card" id="privacyVeilCard">
+              <ShieldCheckIcon size={24} active color="var(--sig-amber)" />
+              <span className="caps" style={{ color: "var(--sig-amber)" }}>Privacy Veil Engaged</span>
+              <div style={{ fontSize: 16, fontWeight: 630 }}>Clipboard &amp; Arrivals Optically Shielded</div>
+              <p style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>
+                Safe for screen sharing and presentations. Clip history, thumbnails, filenames, and rich Team Arrival Blades are hard-suppressed while Veil is ON.
+              </p>
+              {veiledTeamOffers.length > 0 && (
+                <div
+                  style={{
+                    width: "100%",
+                    padding: "8px 11px",
+                    borderRadius: 10,
+                    background: "var(--sig-cyan-sub)",
+                    border: "1px solid var(--sig-cyan-bdr)",
+                    color: "var(--sig-cyan)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 6,
+                  }}
+                >
+                  <TeamDiamondMark size={9} />
+                  <span>
+                    {veiledTeamOffers.length} shielded Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting · Unveil to review
+                  </span>
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn pri"
+                style={{ marginTop: 4 }}
+                onClick={() => {
+                  setPrivacyVeil(false);
+                  if (veiledTeamOffers.length > 0) {
+                    setVeiledTeamOffers([]);
+                    void refreshTeamInbox();
+                  }
+                }}
+              >
+                Unveil &amp; Resume Live View
               </button>
             </div>
-          )}
-          <LensRibbon
-            activeTab={activeLensTab}
-            onSelectTab={tab => {
-              if (tab === "all") {
-                history.filters({ pinned: false, smartLens: null, kind: null });
-              } else if (tab === "pinned") {
-                history.filters({ pinned: true, smartLens: null, kind: null });
-              } else {
-                history.filters({ pinned: false, smartLens: tab, kind: null });
-              }
-            }}
-          />
-          {(history.tag || filteredPeerName || capturePaused) && <div className="feed-filters">
-            {history.tag && <button type="button" className="filter" aria-pressed="true" onClick={() => history.filters({ tag: "" })}>{history.tag}<X size={12} aria-hidden="true" /></button>}
-            {filteredPeerName && <button type="button" className="filter" aria-pressed="true" onClick={() => setPeerFilter(null)}>From {filteredPeerName}<X size={12} aria-hidden="true" /></button>}
-            {!status.capture_enabled && <span className="pill paused"><Pause size={12} aria-hidden="true" />Capture paused</span>}
-            {status.capture_enabled && !status.automatic_clipboard_sync && <button type="button" className="pill paused" title="Automatic clipboard sync is off. Click to open Sync & Clipboard settings." onClick={() => showView("settings", { anchor: "settings-clipboard" })}><Pause size={12} aria-hidden="true" />Manual sync only</button>}
-          </div>}
-          <div className="history-scroll" aria-busy={history.loading || history.searching}>
-            <div className="inline-stream-container">
-              {history.listError && <div className={visibleHistoryItems.length ? "history-error" : "empty"} role="alert">
-                <p>Couldn’t refresh clips. Your saved history is intact.</p><small>{history.listError}</small><button type="button" className="button secondary" onClick={refresh}>Try again</button>
-              </div>}
-              {!visibleHistoryItems.length && !history.listError && <div className="empty">
-                <ClipboardList size={42} aria-hidden="true" />
-                <h2>{history.loading ? "Loading clips…" : hasHistoryFilter ? "No matching clips" : "Copy anything to start"}</h2>
-                {!history.loading && <p>
-                  {history.query || history.tag || filteredPeerName
-                    ? "No clips match the current filter. Clear your filters to view full history."
-                    : history.pinned
-                      ? "Pin important text, links, or images so they stay at the top of your feed."
-                      : activeSmartView
-                        ? activeSmartView.emptyHint
-                        : "Copied text, links, code, colors, images, and files appear here, encrypted on this device."}
-                </p>}
-                {!history.loading && (hasHistoryFilter ? (
-                  <button type="button" className="button secondary" onClick={() => { setPeerFilter(null); history.filters({ query: "", tag: "", kind: null, smartLens: null, pinned: false }); }}>
-                    Show all history
-                  </button>
-                ) : status.capture_now_available ? (
-                  <button type="button" className="button primary" disabled={captureBusy} onClick={() => void capture()}>
-                    <Zap size={15} aria-hidden="true" />{captureBusy ? "Capturing…" : "Capture current clipboard"}
-                  </button>
-                ) : null)}
-              </div>}
-              <div className="inline-stream-list" role="listbox" aria-label="Synced clipboard stream">
-                {visibleHistoryItems.map((item, index) => {
-                  const section = historySectionFor(item, history.now);
-                  const previous = visibleHistoryItems[index - 1];
-                  return <div className="inline-stream-group" key={item.id}>
-                    {!history.pinned && (!previous || historySectionFor(previous, history.now) !== section) &&
-                      <h2 className="feed-section">{section}</h2>}
-                    <InlineStreamRow
-                      item={item}
-                      selfId={status.device_id}
-                      peers={status.peers}
-                      policy={status.clipboard_download_policy}
-                      active={activeItem?.id === item.id}
-                      expanded={expandedId === item.id}
-                      sequence={history.multi.indexOf(item.id) + 1}
-                      fresh={Boolean(syncUntil && history.now - item.updated_ms < 2000)}
-                      now={history.now}
-                      dragItems={history.multi.includes(item.id) ? history.multi.map(id => visibleHistoryItems.find(clip => clip.id === id)!).filter(Boolean) : []}
-                      actions={history.actions}
-                      maskByDefault={otpConfig.mask_by_default}
-                      nativeClipboard={status.native_clipboard}
-                      onToggleSelect={() => history.toggle(item.id)}
-                      onToggleExpand={() => setExpandedId(current => (current === item.id ? null : item.id))}
-                      onOpenInspector={action => {
-                        history.setActive(item.id);
-                        showDetails(action, item.id);
-                      }}
-                      onOpenReceipt={openReceiptPopover}
-                      onSelect={event => {
-                        history.select(item.id, event.shiftKey ? "range" : event.ctrlKey || event.metaKey ? "toggle" : undefined);
-                      }}
-                    />
-                  </div>;
-                })}
-              </div>
-              {history.hasMore && <button type="button" className="button secondary load-more" disabled={history.searching} onClick={history.loadMore}>{history.searching ? "Loading…" : "Load more clips"}</button>}
-            </div>
           </div>
-          {historyDragActive && <div className="history-drop-overlay" aria-hidden="true">
-            <Upload size={28} />
-            <strong>Drop files or folders to add to clipboard history</strong>
-          </div>}
-          {history.multi.length > 0 ? <div className="selection-bar">
-            <strong>{history.multi.length} selected</strong>
-            {status.native_clipboard && <><button type="button" className="button primary" disabled={history.pasting} onClick={() => void history.pasteOrder()}>
-              {history.pasting ? "Pasting…" : "Paste in order"}</button>
-              <button type="button" className="button ghost" disabled={history.pasting} onClick={() => void history.pasteOrder(true)}>Plain</button></>}
-            <button type="button" className="icon-button danger-text" aria-label="Remove selected clips" title="Remove selected clips (Del)" onClick={() => history.actions.remove(visibleHistoryItems.filter(item => history.multi.includes(item.id)))}><Trash2 size={16} /></button>
-            <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)" onClick={history.clearSelection}><X size={16} /></button>
-          </div> : (
-            <footer className="ws-stream-footer">
-              <div className="ws-foot-l">
-                <span className={"s-dot" + (onlinePeers > 0 ? "" : " off")} aria-hidden="true" />
-                <span className="single-line">
-                  {onlinePeers > 0 ? `${onlinePeers} online` : "Local only"} · {policyFooterSummary} · Click row or Space to expand
-                </span>
-              </div>
-              {activeItem && focusedSpec && (
-                <div className="ws-foot-r">
+        ) : splitScope === "team-inbox" ? (
+          /* ===============================================================
+             ISOLATED TEAM INBOX VIEW (CD-14)
+             =============================================================== */
+          <TeamInbox
+            bundles={teamInbox}
+            spacesEnabled={spacesState.enabled}
+            defaultPromoteSpace={effectiveSpaceScope === "work" ? "work" : "personal"}
+            onRefreshInbox={refreshTeamInbox}
+            onRefreshHistory={refresh}
+            onBackToMyClips={() => setSplitScope("clips")}
+            notify={(t, d) => notify(t, d, { tone: "cyan" })}
+          />
+        ) : (
+          /* ===============================================================
+             MAIN SPLIT STUDIO — ROW 2 TOOLBAR (46px) + MASTER–DETAIL SPLIT
+             =============================================================== */
+          <>
+            <div className="dash-toolbar">
+              <label className="search-box">
+                <SearchIcon size={13} color="var(--ink-3)" aria-hidden="true" />
+                {deviceFilterId && (
+                  <span className="qs-scope-chip">
+                    <span className="trunc">
+                      {sortedPeers.find(p => p.device_id === deviceFilterId)?.device_name || "Device"}
+                    </span>
+                    <button
+                      type="button"
+                      style={{ color: "var(--ink-3)", lineHeight: 1 }}
+                      onClick={() => setDeviceFilterId(null)}
+                      aria-label="Clear device filter"
+                    >
+                      ×
+                    </button>
+                  </span>
+                )}
+                <input
+                  ref={searchRef}
+                  type="text"
+                  value={history.query}
+                  onChange={e => history.filters({ query: e.target.value })}
+                  placeholder="Search clips, OCR, @device…"
+                  aria-label="Search clipboard history"
+                />
+                {history.query && (
                   <button
                     type="button"
-                    className="ws-foot-btn"
-                    onClick={() => void runFooterPrimaryAction()}
+                    className="btn xs icon-only"
+                    style={{ width: 18, height: 18, border: "none" }}
+                    onClick={() => history.filters({ query: "" })}
+                    aria-label="Clear search"
                   >
-                    <span>{focusedSpec.label}</span>
-                    <kbd>↵</kbd>
+                    <CloseIcon size={11} />
+                  </button>
+                )}
+                <span className="kbd hide-sm">{SEARCH_KBD}</span>
+              </label>
+
+              <div
+                className="filter-strip"
+                role="tablist"
+                aria-label="Filter by content type"
+                onClick={e => e.stopPropagation()}
+              >
+                {primaryChips.map(chip => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    role="tab"
+                    className={`fchip ${contentFilter === chip.id ? "on" : ""}`}
+                    aria-selected={contentFilter === chip.id}
+                    onClick={() => applyContentFilter(chip.id)}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+                {overflowChips.length > 0 && (
+                  <button
+                    type="button"
+                    className={`fchip ${overflowFilterActive || moreFiltersOpen ? "on" : ""}`}
+                    onClick={() => setMoreFiltersOpen(v => !v)}
+                  >
+                    <span>{overflowButtonLabel}</span>
+                    <ChevronDownIcon size={11} />
+                  </button>
+                )}
+                {moreFiltersOpen && (
+                  <div className="dropdown-menu" role="menu">
+                    {overflowChips.map(chip => (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        role="menuitem"
+                        className={`dropdown-item ${contentFilter === chip.id ? "on" : ""}`}
+                        onClick={() => applyContentFilter(chip.id)}
+                      >
+                        <span>{chip.label}</span>
+                        {contentFilter === chip.id && <CheckIcon size={12} />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="split-layout">
+              {/* LEFT: MASTER STREAM (274–332px) */}
+              <aside
+                ref={masterListRef}
+                className={`master-pane ${history.multi.length > 0 ? "has-selection" : ""}`}
+                aria-label="Clipboard history list"
+              >
+                {historyDragActive && (
+                  <div
+                    style={{
+                      margin: "8px 8px 0",
+                      padding: "8px 10px",
+                      borderRadius: 10,
+                      background: "var(--sig-em-sub)",
+                      border: "1px dashed var(--sig-em-bdr)",
+                      color: "var(--sig-em)",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
+                    <UploadIcon size={13} /> Drop files to capture into clipboard
+                  </div>
+                )}
+
+                <div className="master-scroll">
+                  {history.loading ? (
+                    <div style={{ padding: "28px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
+                      Loading encrypted clips…
+                    </div>
+                  ) : history.listError ? (
+                    <div style={{ padding: "20px 12px", textAlign: "center", color: "var(--sig-rose)", fontSize: 11.5 }}>
+                      {history.listError}
+                    </div>
+                  ) : history.items.length === 0 ? (
+                    <div style={{ padding: "32px 14px", textAlign: "center", color: "var(--ink-3)", fontSize: 12, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
+                      <span>
+                        {history.query
+                          ? `No clips match "${history.query}"`
+                          : "Copy text, images, colors, links, or files to see them here."}
+                      </span>
+                      {(history.query || contentFilter !== "all" || deviceFilterId) && (
+                        <button
+                          type="button"
+                          className="btn xs"
+                          onClick={() => {
+                            setDeviceFilterId(null);
+                            applyContentFilter("all");
+                            history.filters({ query: "" });
+                          }}
+                        >
+                          Reset Filters
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    groupedItems.map((group, gIdx) => (
+                      <div key={group.label}>
+                        <div className="group-lbl">
+                          <span>
+                            {group.label} · <span className="mono">{group.items.length}</span>
+                          </span>
+                          {gIdx === 0 && history.items.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn xs cyan"
+                              onClick={() => history.selectAllVisible(history.items)}
+                            >
+                              {history.multi.length === history.items.length
+                                ? `Clear ${history.items.length}`
+                                : `Select ${history.items.length}`}
+                            </button>
+                          )}
+                        </div>
+                        {group.items.map(item => {
+                          const isActive = selectedItem?.id === item.id;
+                          const isChecked = history.multi.includes(item.id);
+                          const itemSpace: SpaceId = item.space_id ?? resolveClipSpace(item);
+                          const isWork = spacesState.enabled && itemSpace === "work";
+                          const isSensitive =
+                            Boolean(item.otp_info) ||
+                            screenItemLocally(item, { spacesEnabled: false }).some(f => f.severity === "block");
+                          const receipt = status
+                            ? computeDeliveryReceipt(item, status.peers, status.clipboard_download_policy)
+                            : null;
+                          return (
+                            <div
+                              key={item.id}
+                              id={`clip-${item.id}`}
+                              className={[
+                                "list-row",
+                                isActive ? (isWork ? "on work-on" : "on") : "",
+                                isChecked ? "checked" : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" ")}
+                              onClick={e => {
+                                if (e.metaKey || e.ctrlKey) {
+                                  history.select(item.id, "toggle");
+                                } else if (e.shiftKey) {
+                                  history.select(item.id, "range");
+                                } else {
+                                  history.select(item.id);
+                                }
+                              }}
+                              onDoubleClick={() => history.actions.copy(item, false, false)}
+                            >
+                              <button
+                                type="button"
+                                className={`row-chk ${isChecked ? "on" : ""}`}
+                                aria-label={`Select ${clipDisplayTitle(item)}`}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  history.toggle(item.id);
+                                }}
+                              >
+                                {isChecked && <CheckIcon size={10} />}
+                              </button>
+                              {renderKindBadge(item)}
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)", display: "flex", alignItems: "center", gap: 4 }}>
+                                  <span className="trunc">{clipDisplayTitle(item)}</span>
+                                  {isSensitive && (
+                                    <ShieldWarningIcon size={11} color="var(--sig-amber)" aria-label="Sensitive Shield protected" />
+                                  )}
+                                  {item.is_pinned && <PinIcon size={10} active color="var(--ink-3)" />}
+                                </div>
+                                <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)", marginTop: 1, display: "flex", alignItems: "center", gap: 4 }}>
+                                  {spacesState.enabled && effectiveSpaceScope === "both" && (
+                                    <span className={`dot ${itemSpace === "work" ? "work" : ""}`} style={{ width: 5, height: 5, boxShadow: "none" }} />
+                                  )}
+                                  <span className="trunc">
+                                    {item.origin_device_name} · {timeAgo(item.updated_ms, history.now)}
+                                  </span>
+                                  {item.is_bridged && (
+                                    <span style={{ color: "var(--sig-amber)" }}>· Bridged</span>
+                                  )}
+                                </div>
+                              </div>
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 9.5,
+                                  color: receipt?.state === "limit" ? "var(--sig-amber)" : "var(--sig-em)",
+                                  flexShrink: 0,
+                                }}
+                                title={receipt?.tooltip}
+                              >
+                                {receipt?.state === "all" || receipt?.state === "online" ? "✓✓" : receipt?.state === "limit" ? "↓" : "✓"}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))
+                  )}
+
+                  {history.hasMore && (
+                    <button
+                      type="button"
+                      className="btn xs"
+                      style={{ alignSelf: "center", marginTop: 8 }}
+                      onClick={history.loadMore}
+                    >
+                      Load more clips
+                    </button>
+                  )}
+                </div>
+              </aside>
+
+              {/* RIGHT: REFRACTIVE DETAIL STAGE (Flex 1) */}
+              <section className="detail-pane" aria-label="Refractive clip studio">
+                {!selectedItem ? (
+                  <div style={{ margin: "auto", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
+                    Select a clip from the stream to inspect, edit, verify BLAKE3 proofs, or beam.
+                  </div>
+                ) : (
+                  <>
+                    {/* Detail Top Header + BLAKE3 Proof Button */}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                        <span
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 99,
+                            background: contentAccentColor(selectedItem),
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span className="caps" style={{ color: "var(--ink-2)" }}>{clipTypeLabel(selectedItem)}</span>
+                        <span style={{ opacity: 0.3 }}>·</span>
+                        <span className="mono trunc" style={{ fontSize: 10, color: "var(--ink-3)" }}>
+                          {selectedItem.origin_device_name} · {selectedItem.source_app_name || "Clipboard"} · {timeAgo(selectedItem.updated_ms, history.now)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn sm em"
+                        title="Inspect per-device BLAKE3-256 cryptographic delivery proof"
+                        onClick={() => setProofModalOpen(true)}
+                      >
+                        <CheckDoubleIcon size={12} />
+                        <span className="mono">{selectedReceipt?.countLabel || "1/1"}</span>
+                      </button>
+                    </div>
+
+                    {/* Detail Hero Card */}
+                    <div className="detail-hero-card">
+                      {editDraft && editDraft.itemId === selectedItem.id ? (
+                        <form
+                          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                          onSubmit={async e => {
+                            e.preventDefault();
+                            setEditSaving(true);
+                            try {
+                              await api.editText(
+                                selectedItem.id,
+                                editDraft.text,
+                                selectedItem.primary_type === "Html" ? editDraft.html : undefined,
+                              );
+                              setEditDraft(null);
+                              notify("Clip updated");
+                              refresh();
+                            } catch (err) {
+                              notify("Couldn't save edit", String(err), { tone: "error" });
+                            } finally {
+                              setEditSaving(false);
+                            }
+                          }}
+                        >
+                          <textarea
+                            className="inline-edit-textarea mono"
+                            autoFocus
+                            rows={6}
+                            value={editDraft.text}
+                            onChange={e => setEditDraft({ ...editDraft, text: e.target.value })}
+                          />
+                          {selectedItem.primary_type === "Html" && (
+                            <textarea
+                              className="inline-edit-textarea mono"
+                              rows={4}
+                              value={editDraft.html}
+                              onChange={e => setEditDraft({ ...editDraft, html: e.target.value })}
+                            />
+                          )}
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button type="submit" className="btn sm pri" disabled={editSaving}>
+                              <CheckIcon size={12} /> {editSaving ? "Saving…" : "Save Changes"}
+                            </button>
+                            <button type="button" className="btn sm" onClick={() => setEditDraft(null)}>
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      ) : selectedItem.otp_info ? (
+                        <SplitFlapOtpHero
+                          item={selectedItem}
+                          masked={otpMaskOverride ?? otpConfig.mask_by_default}
+                          onToggleMask={() => setOtpMaskOverride(!(otpMaskOverride ?? otpConfig.mask_by_default))}
+                          nativeClipboard={status.native_clipboard}
+                          onPasteOtp={() => history.actions.pasteOtp?.(selectedItem)}
+                          onCopyOtp={() => history.actions.copyOtp?.(selectedItem)}
+                          onBurnOtp={() => history.actions.burnOtp?.(selectedItem)}
+                          onDismissOtp={sup => history.actions.dismissOtp?.(selectedItem, sup)}
+                        />
+                      ) : kindOf(selectedItem) === "Image" ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          <div className="detail-image-frame" style={{ height: 156, position: "relative" }}>
+                            {fullImageSrc || selectedItem.thumbnail_data_url ? (
+                              <img
+                                src={fullImageSrc ?? selectedItem.thumbnail_data_url ?? undefined}
+                                alt={selectedItem.file_name || "Captured image"}
+                                style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
+                              />
+                            ) : (
+                              <div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ink-3)" }}>
+                                <ImageIcon size={28} />
+                              </div>
+                            )}
+                            {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
+                              <div className="ocr-lens-box">
+                                <span className="caps" style={{ color: "var(--sig-em)" }}>Interactive OCR Lens</span>
+                                <span className="mono" style={{ fontSize: 10.5, color: "#F3F5FA", lineHeight: 1.45, overflowY: "auto" }}>
+                                  {ocrLiveText ?? selectedItem.ocr_text}
+                                </span>
+                                <div style={{ display: "flex", gap: 5, marginTop: 4 }}>
+                                  <button
+                                    type="button"
+                                    className="btn xs em"
+                                    onClick={() => copyValue((ocrLiveText ?? selectedItem.ocr_text)!, (t, d) => notify(t, d), "OCR text copied")}
+                                  >
+                                    <CopyIcon size={11} /> Copy OCR
+                                  </button>
+                                  <button type="button" className="btn xs" onClick={() => setOcrLensOpen(false)}>
+                                    Close Lens
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                            {!ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
+                              <span
+                                className="mono"
+                                style={{
+                                  position: "absolute",
+                                  right: 8,
+                                  bottom: 7,
+                                  fontSize: 9.5,
+                                  padding: "2px 7px",
+                                  borderRadius: 6,
+                                  background: "rgba(7,9,12,0.82)",
+                                  border: "1px solid var(--sig-iris-bdr)",
+                                  color: "var(--sig-iris)",
+                                }}
+                              >
+                                OCR Indexed
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }} className="trunc">
+                              {selectedItem.file_name || "Clipboard Image"}
+                            </span>
+                            <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                              <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>{imageDetails(selectedItem)}</span>
+                              <button
+                                type="button"
+                                className="btn xs"
+                                onClick={async () => {
+                                  try {
+                                    const img = fullImageSrc || (await api.getImage(selectedItem.id));
+                                    setFullImageSrc(img);
+                                    setImageViewerOpen(true);
+                                  } catch (err) {
+                                    notify("Couldn't load full-size image", String(err), { tone: "error" });
+                                  }
+                                }}
+                              >
+                                <MaximizeIcon size={11} /> Full Size
+                              </button>
+                              {!selectedItem.kept_offline && (
+                                <button
+                                  type="button"
+                                  className="btn xs"
+                                  onClick={() =>
+                                    void run(async () => {
+                                      const updated = await api.keepClipboardItemOffline(selectedItem.id);
+                                      if (updated) history.actions.patchItem?.(updated);
+                                    }, "Kept offline")
+                                  }
+                                >
+                                  <HardDriveIcon size={11} /> Keep Offline
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {imageViewerOpen && fullImageSrc && (
+                            <ImageViewer image={fullImageSrc} onClose={() => setImageViewerOpen(false)} />
+                          )}
+                        </div>
+                      ) : kindOf(selectedItem) === "Color" && selectedColorBundle && selectedColorVals ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          <div
+                            className="color-swatch-hero"
+                            style={{
+                              background: selectedColorVals.RGB,
+                              color: selectedColorContrast && selectedColorContrast.vsBlack >= selectedColorContrast.vsWhite ? "#05140E" : "#F8FAFC",
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                              <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", opacity: 0.85, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                                <PaletteIcon size={12} /> Swatch Token
+                              </span>
+                              {selectedColorContrast && (
+                                <span className="mono" style={{ fontSize: 9.5, fontWeight: 700, padding: "2px 7px", borderRadius: 99, background: "rgba(255,255,255,0.34)" }}>
+                                  White {selectedColorContrast.whiteGrade} · Dark {selectedColorContrast.blackGrade}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mono" style={{ fontSize: 23, fontWeight: 720, letterSpacing: "-0.02em" }}>
+                              {selectedColorBundle.hex}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                            {(
+                              [
+                                ["HEX", selectedColorBundle.hex],
+                                ["OKLCH", selectedColorBundle.oklch],
+                                ["RGB", selectedColorBundle.rgb],
+                                ["HSL", selectedColorBundle.hsl],
+                                ["CSS", selectedColorBundle.cssVar],
+                              ] as const
+                            ).map(([lbl, val]) => (
+                              <button
+                                key={lbl}
+                                type="button"
+                                className="btn sm mono"
+                                onClick={() => copyValue(val, (t, d) => notify(t, d), `Copied ${lbl}`)}
+                              >
+                                {val}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : kindOf(selectedItem) === "File" ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          <div className="pdf-folio">
+                            <div
+                              style={{
+                                width: 44,
+                                height: 52,
+                                borderRadius: 9,
+                                background: "var(--sig-rose-sub)",
+                                border: "1px solid var(--sig-rose-bdr)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                fontFamily: "var(--font-mono)",
+                                fontSize: 11,
+                                fontWeight: 700,
+                                color: "var(--sig-rose)",
+                                flexShrink: 0,
+                              }}
+                            >
+                              {fileName(selectedItem).split(".").pop()?.toUpperCase().slice(0, 4) || "FILE"}
+                            </div>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontSize: 13.5, fontWeight: 620 }} className="trunc">{fileName(selectedItem)}</div>
+                              <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)", marginTop: 2 }}>
+                                {formatSize(selectedItem.total_size_bytes)}
+                                {selectedItem.file_entries.length > 1 ? ` · ${selectedItem.file_entries.length} entries` : ""}
+                              </div>
+                              <div
+                                className="mono"
+                                style={{
+                                  fontSize: 9.5,
+                                  color: selectedItem.blob_cached_locally ? "var(--sig-em)" : "var(--sig-amber)",
+                                  marginTop: 3,
+                                }}
+                              >
+                                {selectedItem.blob_cached_locally
+                                  ? "Local BLAKE3 cache ready · Instant open & beam"
+                                  : `Metadata-first (>limit) · Lazy fetch from ${selectedItem.origin_device_name}`}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() => void run(() => api.fileItemAction(selectedItem.id, "open"))}
+                            >
+                              <FolderIcon size={12} /> Open
+                            </button>
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() => void run(() => api.fileItemAction(selectedItem.id, "download"), "Saved to Downloads")}
+                            >
+                              <DownloadIcon size={12} /> Download
+                            </button>
+                            {!selectedItem.kept_offline && (
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={() =>
+                                  void run(async () => {
+                                    const updated = await api.keepClipboardItemOffline(selectedItem.id);
+                                    if (updated) history.actions.patchItem?.(updated);
+                                  }, "Kept offline")
+                                }
+                              >
+                                <HardDriveIcon size={12} /> Keep Offline
+                              </button>
+                            )}
+                          </div>
+                          {selectedItem.file_entries.length > 1 && (
+                            <details style={{ fontSize: 11, color: "var(--ink-2)" }}>
+                              <summary style={{ cursor: "pointer" }}>Bundle manifest ({selectedItem.file_entries.length} entries)</summary>
+                              <div style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 6, maxHeight: 110, overflowY: "auto" }}>
+                                {selectedItem.file_entries.map((fe, idx) => (
+                                  <div key={idx} style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5 }} className="mono">
+                                    <span className="trunc">{fe.relative_path}</span>
+                                    <span style={{ color: "var(--ink-3)" }}>{fe.is_dir ? "Dir" : formatSize(fe.size_bytes)}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          )}
+                        </div>
+                      ) : kindOf(selectedItem) === "Code" || selectedJwt || selectedJson ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                            <span style={{ fontSize: 12, fontWeight: 600 }} className="trunc">
+                              {selectedJwt ? `JWT (${selectedJwt.alg || "Signed"})` : selectedJson ? selectedJson.summary : selectedItem.code_language || "Code Snippet"}
+                            </span>
+                            <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                              {selectedJson && (
+                                <div className="seg">
+                                  <button type="button" className={jsonPrettyView ? "on" : ""} onClick={() => setJsonPrettyView(true)}>Pretty</button>
+                                  <button type="button" className={!jsonPrettyView ? "on" : ""} onClick={() => setJsonPrettyView(false)}>Minify</button>
+                                </div>
+                              )}
+                              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--ink-3)" }}>
+                                <input type="checkbox" checked={codeWrap} onChange={e => setCodeWrap(e.target.checked)} />
+                                Wrap
+                              </label>
+                            </div>
+                          </div>
+                          {jwtDecodedView && selectedJwt ? (
+                            <pre className="detail-code-pre mono">
+                              {JSON.stringify({ header: selectedJwt.header, claims: selectedJwt.claims }, null, 2)}
+                            </pre>
+                          ) : selectedJson ? (
+                            <pre className="detail-code-pre mono">
+                              {jsonPrettyView ? selectedJson.formatted : selectedJson.minified}
+                            </pre>
+                          ) : (
+                            <div className="detail-code-pre">
+                              <CodePreview item={selectedItem} full wrap={codeWrap} />
+                            </div>
+                          )}
+                          {selectedShieldFindings.length > 0 && (
+                            <div className="mono" style={{ fontSize: 10, color: "var(--sig-amber)", display: "flex", alignItems: "center", gap: 5 }}>
+                              <ShieldWarningIcon size={12} />
+                              Flagged by Sensitive Item Shield ({selectedShieldFindings[0].label})
+                            </div>
+                          )}
+                        </div>
+                      ) : kindOf(selectedItem) === "Url" && selectedCleanUrl ? (
+                        <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)", display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <span className="mono" style={{ fontSize: 10, color: selectedCleanUrl.changed ? "var(--sig-em)" : "var(--ink-3)" }}>
+                              {selectedCleanUrl.changed
+                                ? `-${selectedCleanUrl.removedParams.length} tracking params stripped (${selectedCleanUrl.removedParams.slice(0, 3).join(", ")})`
+                                : "Clean URL · Zero tracking parameters"}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn xs"
+                              onClick={() => void api.openLink(selectedItem.id).catch(err => notify("Couldn't open link", String(err), { tone: "error" }))}
+                            >
+                              <ExternalLinkIcon size={11} /> Open
+                            </button>
+                          </div>
+                          {selectedItem.url_title && (
+                            <div style={{ fontSize: 13.5, fontWeight: 620, lineHeight: 1.3 }}>{selectedItem.url_title}</div>
+                          )}
+                          <div className="mono" style={{ fontSize: 11, color: "var(--sig-em)", wordBreak: "break-all" }}>
+                            {selectedCleanUrl.cleanUrl}
+                          </div>
+                          {selectedCleanUrl.changed && (
+                            <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)", textDecoration: "line-through", wordBreak: "break-all" }}>
+                              {selectedItem.preview_text}
+                            </div>
+                          )}
+                        </div>
+                      ) : hasRichFormatting(selectedItem) ? (
+                        <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)", maxHeight: 190, overflowY: "auto" }}>
+                          {richPlainView ? (
+                            <div className="mono" style={{ fontSize: 11, color: "var(--ink-2)", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+                              {selectedItem.preview_text}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: 12.5, lineHeight: 1.52 }}>
+                              <RichPreview htmlContent={selectedItem.html_content} previewText={selectedItem.preview_text} />
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)", fontSize: 12.5, lineHeight: 1.55, whiteSpace: "pre-wrap", maxHeight: 200, overflowY: "auto" }}>
+                          {selectedItem.preview_text}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Metadata Table (with v5.1 Space Reclassify + Bridge Once + BLAKE3 Digest) */}
+                    <div className="meta-table">
+                      {spacesState.enabled && (
+                        <div className="meta-row">
+                          <span className="meta-k">Space</span>
+                          <span className="meta-v" style={{ display: "flex", alignItems: "center", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                            <span className={`space-pip ${selectedSpaceId}`}>
+                              {selectedSpaceId === "work" ? "■ Work Space" : "● Personal Space"}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn xs"
+                              title="Reclassify item & optionally teach Auto-Route rule"
+                              onClick={() => void moveClipSpace(selectedItem, selectedSpaceId === "work" ? "personal" : "work")}
+                            >
+                              <SwapIcon size={11} /> Move to {selectedSpaceId === "work" ? "Personal" : "Work"}
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn xs ${selectedSpaceId === "work" ? "em" : "work"}`}
+                              title="Bridge strictly this 1 item across Spaces with 15m Auto-Burn"
+                              onClick={() => void bridgeClipOnce(selectedItem)}
+                            >
+                              Bridge Once (15m)
+                            </button>
+                          </span>
+                        </div>
+                      )}
+                      <div className="meta-row">
+                        <span className="meta-k">Origin</span>
+                        <span className="meta-v mono" style={{ fontSize: 10.5 }}>
+                          {selectedItem.origin_device_name} ({selectedItem.source_app_name || "Clipboard"}) · {new Date(selectedItem.updated_ms).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <div className="meta-row">
+                        <span className="meta-k">Format</span>
+                        <span className="meta-v" style={{ fontSize: 11 }}>
+                          {selectedItem.primary_type === "Text"
+                            ? `${textStats(selectedItem.preview_text, true)} · ${formatSize(selectedItem.total_size_bytes)}`
+                            : `${clipTypeLabel(selectedItem)} · ${formatSize(selectedItem.total_size_bytes)}`}
+                        </span>
+                      </div>
+                      <div className="meta-row">
+                        <span className="meta-k">Integrity</span>
+                        <span className="meta-v">
+                          <button
+                            type="button"
+                            className="mono"
+                            style={{ fontSize: 10.5, color: "var(--sig-em)", textDecoration: "underline", textUnderlineOffset: 3 }}
+                            onClick={() => setProofModalOpen(true)}
+                          >
+                            {computeBlake3DisplayHash(selectedItem)} · {selectedReceipt?.summaryText || "Verified"} ▸
+                          </button>
+                        </span>
+                      </div>
+                      <div className="meta-row">
+                        <span className="meta-k">Tags</span>
+                        <span className="meta-v" style={{ display: "flex", alignItems: "center", gap: 4, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                          {selectedItem.tags.map(t => (
+                            <button
+                              key={t}
+                              type="button"
+                              className="btn xs"
+                              onClick={() => void run(() => api.setTags(selectedItem.id, selectedItem.tags.filter(x => x !== t)))}
+                            >
+                              <TagIcon size={10} /> {t} ×
+                            </button>
+                          ))}
+                          <form
+                            style={{ display: "inline-flex", gap: 3 }}
+                            onSubmit={e => {
+                              e.preventDefault();
+                              const clean = tagDraft.trim();
+                              if (!clean || selectedItem.tags.includes(clean)) return;
+                              void run(() => api.setTags(selectedItem.id, [...selectedItem.tags, clean])).then(ok => {
+                                if (ok) setTagDraft("");
+                              });
+                            }}
+                          >
+                            <input
+                              style={{ width: 84, height: 21, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 10 }}
+                              value={tagDraft}
+                              onChange={e => setTagDraft(e.target.value)}
+                              placeholder="+ Tag"
+                              aria-label="Add tag"
+                            />
+                          </form>
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Approved Script Plugins (if any match) */}
+                    {matchingPlugins.length > 0 && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                        {matchingPlugins.map(p => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            className="btn xs"
+                            disabled={runningPluginId !== null}
+                            onClick={async () => {
+                              setRunningPluginId(p.id);
+                              try {
+                                const out = await api.runPluginOnItem(p.id, selectedItem.id);
+                                notify(p.name, out || "Plugin completed");
+                                refresh();
+                              } catch (err) {
+                                notify(`Plugin ${p.name} failed`, String(err), { tone: "error" });
+                              } finally {
+                                setRunningPluginId(null);
+                              }
+                            }}
+                          >
+                            <PlugIcon size={11} /> {runningPluginId === p.id ? `Running ${p.name}…` : p.name}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Quick Beam Strip: My Devices | ◆ Team */}
+                    <div className="quick-beam-strip">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span className="caps">Quick Beam · Personal &amp; Team</span>
+                        <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                          {onlinePeerCount}/{sortedPeers.length || 1} personal
+                          {activeCircle ? ` · ${activeCircle.online_member_count} team` : ""}
+                        </span>
+                      </div>
+                      <div className="qb-pills">
+                        {remotePeers.slice(0, 3).map(peer => (
+                          <button
+                            key={peer.device_id}
+                            type="button"
+                            className="qb-pill"
+                            onClick={() => {
+                              history.actions.copy(selectedItem, false, false);
+                              notify(
+                                peer.connected ? `Synced to ${peer.device_name}` : `Queued for ${peer.device_name}`,
+                                peer.connected ? "Direct E2EE Personal Circle" : "Delivers automatically on reconnect",
+                                { tone: peer.connected ? "em" : "amb" },
+                              );
+                            }}
+                          >
+                            <span className={`dot ${peer.connected ? "" : "off"}`} />
+                            <span>{peer.device_name}</span>
+                          </button>
+                        ))}
+                        {remotePeers.length === 0 && (
+                          <button type="button" className="qb-pill" onClick={() => setPairModalOpen(true)}>
+                            <PlusIcon size={11} /> Pair Device
+                          </button>
+                        )}
+                        <span className="qb-divider" />
+                        {activeCircle?.members.filter(m => !m.is_self).slice(0, 2).map(m => (
+                          <button
+                            key={m.user_id}
+                            type="button"
+                            className="qb-pill team-qb"
+                            title={`Dispatch to ${m.display_name}`}
+                            onClick={() => openDispatchWithIds([selectedItem.id])}
+                          >
+                            <TeamDiamondMark size={8} />
+                            <span>{m.display_name.split(" ")[0]}</span>
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          className="qb-pill team-qb"
+                          onClick={() => openDispatchWithIds([selectedItem.id])}
+                        >
+                          <TeamDiamondMark size={8} />
+                          <span>Split &amp; Route…</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Detail Bottom Action Bar */}
+                    <div className="detail-actions">
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {selectedCleanUrl?.changed ? (
+                          <button
+                            type="button"
+                            className="btn pri"
+                            onClick={() => copyValue(selectedCleanUrl.cleanUrl, (t, d) => notify(t, d), "Clean URL copied")}
+                          >
+                            <CopyIcon size={12} /> Copy Clean URL <span className="mono" style={{ opacity: 0.65 }}>↵</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn pri"
+                            onClick={() => history.actions.copy(selectedItem, false, false)}
+                          >
+                            <CopyIcon size={12} /> Copy <span className="mono" style={{ opacity: 0.65 }}>↵</span>
+                          </button>
+                        )}
+                        {(hasRichFormatting(selectedItem) || selectedItem.is_code_snippet) && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => history.actions.copy(selectedItem, true, false)}
+                          >
+                            Plain Text <span className="mono" style={{ opacity: 0.65 }}>⇧↵</span>
+                          </button>
+                        )}
+                        {selectedEditable && !editDraft && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              setEditDraft({
+                                itemId: selectedItem.id,
+                                text: selectedItem.preview_text,
+                                html: selectedItem.html_content ?? "",
+                              })
+                            }
+                          >
+                            <EditIcon size={12} /> Edit
+                          </button>
+                        )}
+                      </div>
+
+                      <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                        {kindOf(selectedItem) === "Image" && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={ocrBusy}
+                            onClick={async () => {
+                              if (ocrLiveText ?? selectedItem.ocr_text) {
+                                setOcrLensOpen(v => !v);
+                                return;
+                              }
+                              setOcrBusy(true);
+                              try {
+                                const text = await api.runOcr(selectedItem.id, false);
+                                setOcrLiveText(text || "No text detected.");
+                                setOcrLensOpen(true);
+                                refresh();
+                              } catch (err) {
+                                notify("OCR failed", String(err), { tone: "error" });
+                              } finally {
+                                setOcrBusy(false);
+                              }
+                            }}
+                          >
+                            <ScannerIcon size={12} />
+                            {ocrBusy ? "Scanning…" : ocrLensOpen ? "Hide OCR" : "OCR Lens"}
+                          </button>
+                        )}
+                        {selectedJwt && (
+                          <button type="button" className="btn sm" onClick={() => setJwtDecodedView(v => !v)}>
+                            {jwtDecodedView ? "Raw Token" : "Decode JWT"}
+                          </button>
+                        )}
+                        {hasRichFormatting(selectedItem) && (
+                          <button type="button" className="btn sm" onClick={() => setRichPlainView(v => !v)}>
+                            {richPlainView ? "View Styled" : "Plain Diff"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn sm icon-only"
+                          title={selectedItem.is_pinned ? "Unpin (P)" : "Pin (P)"}
+                          aria-label={selectedItem.is_pinned ? "Unpin" : "Pin"}
+                          onClick={() => history.actions.pin(selectedItem)}
+                        >
+                          <PinIcon size={13} active={selectedItem.is_pinned} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm rose icon-only"
+                          title="Delete (Del)"
+                          aria-label="Delete clip"
+                          onClick={() => history.actions.remove([selectedItem])}
+                        >
+                          <TrashIcon size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
+
+              {/* FLOATING SELECTION DOCK (42px · ONLY when selectedCount >= 1) */}
+              {history.multi.length > 0 && (
+                <div className="selection-dock" role="region" aria-label="Multi-select action dock">
+                  <span className="dot cyan" />
+                  <span className="mono" style={{ fontSize: 11, fontWeight: 660, color: "var(--ink-1)" }}>
+                    {history.multi.length} selected
+                  </span>
+                  <button
+                    type="button"
+                    className="btn xs"
+                    onClick={() => history.selectAllVisible(history.items)}
+                  >
+                    {history.multi.length === history.items.length ? "None" : "Select All"}
+                  </button>
+                  <button type="button" className="btn xs" onClick={history.clearSelection}>
+                    Clear
+                  </button>
+                  {history.multi.length >= 2 && (
+                    <button
+                      type="button"
+                      className="btn sm em"
+                      onClick={() => void history.loadSelectedToStack(history.multi)}
+                    >
+                      <LayersIcon size={12} /> Load Stack <span className="mono hide-sm" style={{ opacity: 0.7 }}>{LOAD_STACK_KBD}</span>
+                    </button>
+                  )}
+                  {spacesState.enabled && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={async () => {
+                        const target: SpaceId = effectiveSpaceScope === "work" ? "personal" : "work";
+                        const chosen = history.items.filter(i => history.multi.includes(i.id));
+                        for (const it of chosen) {
+                          await api.setClipSpace(it.id, target);
+                        }
+                        notify(`Moved ${chosen.length} clips to ${target === "work" ? "Work" : "Personal"} Space`);
+                        history.clearSelection();
+                        refresh();
+                      }}
+                    >
+                      <SwapIcon size={12} /> Move Space
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      const chosen = history.items.filter(i => history.multi.includes(i.id));
+                      for (const it of chosen) history.actions.pin(it);
+                    }}
+                  >
+                    <PinIcon size={12} /> Pin
                   </button>
                   <button
                     type="button"
-                    className="ws-foot-btn muted"
-                    onClick={() => setInspector(value => !value)}
+                    className="btn sm rose"
+                    onClick={() => {
+                      const chosen = history.items.filter(i => history.multi.includes(i.id));
+                      history.actions.remove(chosen);
+                    }}
                   >
-                    <span>Inspector</span>
+                    <TrashIcon size={12} /> Del
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm cyan-pri"
+                    onClick={() => openDispatchWithIds(history.multi)}
+                  >
+                    <TeamDiamondMark size={9} /> Split &amp; Route…{" "}
+                    <span className="mono hide-sm" style={{ opacity: 0.78 }}>{TEAM_KBD}</span>
                   </button>
                 </div>
               )}
-            </footer>
-          )}
-        </section>
-        {inspector && activeItem && <Inspector item={activeItem} key={activeItem.id} origin={status.peers.find(peer => peer.device_id === activeItem.origin_device_id)}
-          onClose={() => { setInspector(false); setStartAction(null); }}
-          startAction={startAction?.itemId === activeItem.id ? { seq: startAction.seq, action: startAction.action } : null}
-          onStartActionHandled={() => setStartAction(null)}
-          actions={history.actions} nativeClipboard={status.native_clipboard} plugins={plugins}
-          maskByDefault={otpConfig.mask_by_default} peers={status.peers} policy={status.clipboard_download_policy} />}
-      </main>}
-      {view === "send" && <SendFilesPage status={status} transfers={transfers} droppedPaths={droppedPaths}
-        nativeDragActive={nativeDragActive}
-        clearDroppedPaths={clearDroppedPaths} run={run} notify={notify} />}
-      {view === "circle" && <CircleHub status={status} nearby={nearby} run={run} notify={notify} pairOnOpen={pairOnOpen} />}
-      {view === "settings" && <Settings status={status} appearance={appearance} changeAppearance={changeAppearance}
-        updateInfo={updateInfo} updateProgress={updateProgress} checkingUpdate={checkingUpdate} installingUpdate={installingUpdate}
-        onCheckUpdates={checkUpdates} onInstallUpdate={installUpdate}
-        focusSection={settingsAnchor} onFocusSectionHandled={() => setSettingsAnchor(null)}
-        plugins={plugins} onRefreshPlugins={refreshPlugins}
-        run={run} notify={notify} removeUnpinned={history.clearUnpinned} />}
+            </div>
+          </>
+        )}
+
+        {/* =================================================================
+            BLIP-STYLE SEARCHABLE DEVICES ▾ POPOVER (3 -> 12 -> 50+ Devices)
+            ================================================================= */}
+        {devicesOpen && (
+          <div className="device-popover" role="dialog" aria-label="Personal Circle Devices" onClick={e => e.stopPropagation()}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="caps">
+                Personal Circle · {onlinePeerCount}/{sortedPeers.length || 1} Online
+              </span>
+              <button type="button" className="btn xs icon-only" aria-label="Close devices" onClick={() => setDevicesOpen(false)}>
+                <CloseIcon size={12} />
+              </button>
+            </div>
+            <label className="search-box" style={{ height: 28 }}>
+              <SearchIcon size={12} color="var(--ink-3)" />
+              <input
+                type="text"
+                autoFocus
+                value={deviceSearch}
+                onChange={e => setDeviceSearch(e.target.value)}
+                placeholder={`Search ${sortedPeers.length} devices…`}
+              />
+            </label>
+            <div style={{ display: "flex", gap: 4 }}>
+              {(
+                [
+                  ["all", `All (${sortedPeers.length})`],
+                  ["online", `Online (${onlinePeerCount})`],
+                  ["offline", `Offline (${Math.max(0, sortedPeers.length - onlinePeerCount)})`],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`btn xs ${deviceStatusTab === k ? "pri" : ""}`}
+                  onClick={() => setDeviceStatusTab(k)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <div className="dev-list">
+              {filteredPopoverPeers.map(peer => {
+                const summary = peerPresenceSummary(peer);
+                const slot = getDeviceTintSlot(peer.device_id, undefined, peer.color_slot);
+                const tint = getDeviceTint(slot);
+                const role = spacesState.device_roles[peer.device_id] ?? peer.space_role ?? "dual";
+                const isFiltered = deviceFilterId === peer.device_id;
+                return (
+                  <div className="dev-row" key={peer.device_id} style={{ borderColor: isFiltered ? "var(--sig-em-bdr)" : undefined }}>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, cursor: "pointer", flex: 1 }}
+                      onClick={() => {
+                        setDeviceFilterId(prev => (prev === peer.device_id ? null : peer.device_id));
+                        setSplitScope("clips");
+                        setDevicesOpen(false);
+                      }}
+                    >
+                      <PlatformIcon
+                        platform={peer.platform}
+                        size={14}
+                        color={tint.dark}
+                        style={{ opacity: summary.online ? 1 : 0.5 }}
+                        active={isFiltered}
+                      />
+                      <span className={`dot ${summary.online ? "" : "off"}`} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 11.5, fontWeight: 580, display: "flex", alignItems: "center", gap: 5 }}>
+                          <span className="trunc">{peer.device_name}</span>
+                          {spacesState.enabled && (
+                            <span className={`space-pip ${role}`}>
+                              {role === "work" ? "Work" : role === "personal" ? "Pers" : "Dual"}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mono trunc" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+                          {summary.detail}
+                        </div>
+                      </div>
+                    </div>
+                    {!peer.is_self && selectedItem && (
+                      <button
+                        type="button"
+                        className={`btn xs ${summary.online ? "em" : "amb"}`}
+                        onClick={() => {
+                          history.actions.copy(selectedItem, false, false);
+                          notify(summary.online ? `Beamed to ${peer.device_name}` : `Queued for ${peer.device_name}`);
+                        }}
+                      >
+                        {summary.online ? "Beam" : "Queue"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ display: "flex", gap: 5 }}>
+              <button
+                type="button"
+                className="btn sm pri"
+                style={{ flex: 1, justifyContent: "center" }}
+                onClick={() => {
+                  setDevicesOpen(false);
+                  void refreshNearby();
+                  setPairModalOpen(true);
+                }}
+              >
+                <PlusIcon size={12} /> Pair Device
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setDevicesOpen(false);
+                  setSettingsTab("transfers");
+                  setSettingsOpen(true);
+                }}
+              >
+                <SendIcon size={12} /> Transfers
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* =================================================================
+            LAN TEAM CIRCLE POPOVER
+            ================================================================= */}
+        <TeamPopover
+          open={teamPopoverOpen}
+          onClose={() => setTeamPopoverOpen(false)}
+          circles={circles}
+          activeCircleId={activeCircleId}
+          onSelectCircle={cid => setActiveCircleId(cid)}
+          onOpenCircleModal={tab => setTeamCircleModal({ open: true, tab })}
+          onOpenDispatchStudio={() => openDispatchWithIds(history.multi)}
+          onRefreshCircles={refreshCircles}
+          notify={(t, d) => notify(t, d, { tone: "cyan" })}
+        />
+
+        {/* =================================================================
+            BOTTOM STATUS BAR (38px)
+            ================================================================= */}
+        <footer className="bottom-bar">
+          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+            <span className={`dot ${privacyVeil ? "amb" : ""}`} />
+            <span className="mono trunc" style={{ color: "var(--ink-2)" }}>
+              {remotePeers.length > 0
+                ? `${onlinePeerCount}/${sortedPeers.length} synced · E2EE`
+                : "Local Vault · E2EE"}
+            </span>
+            {!whisperDismissed && remotePeers.length === 0 && (
+              <span className="hide-md" style={{ color: "var(--ink-3)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <span>· Tip: Press {STACK_KBD} anywhere to paste at cursor</span>
+                <button
+                  type="button"
+                  style={{ color: "var(--ink-3)" }}
+                  aria-label="Dismiss tip"
+                  onClick={() => {
+                    setWhisperDismissed(true);
+                    try { window.localStorage.setItem(WHISPER_KEY, "1"); } catch { /* ignore */ }
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            )}
+          </div>
+
+          <div className="hide-md" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)" }}>
+            <button
+              type="button"
+              className="mono"
+              style={{ fontSize: 10, color: "var(--ink-3)" }}
+              title="Open Quick Copied Stack"
+              onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
+            >
+              {STACK_KBD} Stack
+            </button>
+            <span>·</span>
+            <button
+              type="button"
+              className="mono"
+              style={{ fontSize: 10, color: "var(--ink-3)" }}
+              title="Open Quick Shelf"
+              onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
+            >
+              {SHELF_KBD} Shelf
+            </button>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {history.recentRemoval && <RemovalChip batch={history.recentRemoval} onUndo={history.undo} />}
+            {pendingIncomingTransfers.length > 0 && (
+              <button
+                type="button"
+                className="btn xs em"
+                onClick={() => {
+                  setSettingsTab("transfers");
+                  setSettingsOpen(true);
+                }}
+              >
+                <DownloadIcon size={11} /> {pendingIncomingTransfers.length} incoming file{pendingIncomingTransfers.length === 1 ? "" : "s"}
+              </button>
+            )}
+            {minimizedBeam && (
+              <button
+                type="button"
+                className="btn xs cyan"
+                onClick={() => {
+                  setMinimizedBeam(null);
+                  setDispatchStudioOpen(true);
+                }}
+              >
+                <TeamDiamondMark size={8} />
+                <span className="mono">
+                  Beaming {minimizedBeam.activeDevices}/{minimizedBeam.totalDevices} · {minimizedBeam.percent}%
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className={`rocker ${privacyVeil ? "veiled" : ""}`}
+              title="Privacy Veil optically shields clipboard & hard-suppresses rich Team Arrival Blades (CD-15)"
+              onClick={() => setPrivacyVeil(v => !v)}
+            >
+              <span className="rocker-knob" />
+              <span>{privacyVeil ? "Veil" : "Live"}</span>
+            </button>
+          </div>
+        </footer>
+
+        {/* =================================================================
+            BLAKE3-256 DELIVERY PROOF MODAL
+            ================================================================= */}
+        {proofModalOpen && selectedItem && selectedReceipt && (
+          <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="BLAKE3-256 Delivery Proof" onClick={() => setProofModalOpen(false)}>
+            <div className="modal-glass" onClick={e => e.stopPropagation()}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 620 }} className="trunc">
+                    BLAKE3-256 Proof · {clipDisplayTitle(selectedItem)}
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: "var(--sig-em)", marginTop: 2 }}>
+                    {selectedReceipt.summaryText}
+                  </div>
+                </div>
+                <button type="button" className="btn xs icon-only" aria-label="Close proof modal" onClick={() => setProofModalOpen(false)}>
+                  <CloseIcon size={12} />
+                </button>
+              </div>
+              <div className="dev-list" style={{ maxHeight: 260 }}>
+                {selectedReceipt.rows.map(row => (
+                  <div className="dev-row" key={row.deviceId}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <span className={`dot ${row.connected ? "" : "off"}`} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 11.5, fontWeight: 580 }} className="trunc">
+                          {row.deviceName}{" "}
+                          <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{row.platform}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 9.5,
+                        fontWeight: 620,
+                        color: row.tone === "limit" ? "var(--sig-amber)" : "var(--sig-em)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {row.statusLabel}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
+                  Digest {computeBlake3DisplayHash(selectedItem)} · TLS 1.3 QUIC
+                </span>
+                <button type="button" className="btn sm" onClick={() => setProofModalOpen(false)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* =================================================================
+            INTEGRATED MODALS: DISPATCH STUDIO, TEAM CIRCLE, PAIR, SETTINGS
+            ================================================================= */}
+        <TeamDispatchStudio
+          open={dispatchStudioOpen}
+          onClose={() => setDispatchStudioOpen(false)}
+          stagedItemIds={dispatchStagedIds}
+          items={history.allItems}
+          circles={circles}
+          activeCircleId={activeCircleId}
+          workSafe={spacesState.work_safe}
+          onMinimizeToBar={summary => {
+            setMinimizedBeam(summary);
+            if (summary) setDispatchStudioOpen(false);
+          }}
+          onBatchCreated={(receipt: TeamDispatchBatchReceiptDto) => {
+            notify(
+              `Dispatched to ${receipt.team_circle_name}`,
+              `${receipt.device_receipts.length} target ${receipt.device_receipts.length === 1 ? "device" : "devices"}`,
+              { tone: "cyan" },
+            );
+            history.clearSelection();
+          }}
+        />
+
+        <TeamCircleModal
+          open={teamCircleModal.open}
+          initialTab={teamCircleModal.tab}
+          circles={circles}
+          activeCircleId={activeCircleId}
+          onClose={() => setTeamCircleModal(prev => ({ ...prev, open: false }))}
+          onCircleCreatedOrJoined={c => {
+            void refreshCircles();
+            setActiveCircleId(c.team_circle_id);
+          }}
+          notify={(t, d) => notify(t, d, { tone: "cyan" })}
+        />
+
+        <PairDeviceModal
+          open={pairModalOpen}
+          onClose={() => setPairModalOpen(false)}
+          status={status}
+          nearby={nearby}
+          onRefreshNearby={refreshNearby}
+          onOpenTeamJoin={() => setTeamCircleModal({ open: true, tab: "join" })}
+          run={run}
+          notify={(t, d) => notify(t, d)}
+        />
+
+        <SettingsModal
+          open={settingsOpen}
+          initialTab={settingsTab}
+          onClose={() => setSettingsOpen(false)}
+          status={status}
+          appearance={appearance}
+          changeAppearance={changeAppearance}
+          spacesState={spacesState}
+          onSpacesStateChange={next => {
+            setSpacesState(next);
+            if (next.work_safe) setActiveSpace("work");
+          }}
+          hotkeyPrefs={hotkeyPrefs}
+          onHotkeyPrefsChange={setHotkeyPrefs}
+          transfers={transfers}
+          plugins={plugins}
+          onRefreshPlugins={refreshPlugins}
+          updateInfo={updateInfo}
+          updateProgress={updateProgress}
+          checkingUpdate={checkingUpdate}
+          installingUpdate={installingUpdate}
+          onCheckUpdates={checkUpdates}
+          onInstallUpdate={installUpdate}
+          onOpenPairDevice={() => {
+            void refreshNearby();
+            setPairModalOpen(true);
+          }}
+          run={run}
+          notify={(t, d) => notify(t, d)}
+          removeUnpinned={history.clearUnpinned}
+        />
+
+        {status.nearby_pairing?.incoming && (
+          <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run} />
+        )}
+
+        {confirm && (
+          <ConfirmModal
+            title={confirm.title}
+            description={confirm.description}
+            action={confirm.action}
+            cancel={() => setConfirm(null)}
+            confirm={() => {
+              const fn = confirm.confirm;
+              setConfirm(null);
+              fn();
+            }}
+          />
+        )}
+
+        {/* TOAST HOST */}
+        {toasts.length > 0 && (
+          <div className="toast-host" aria-live="polite" style={{ pointerEvents: "auto" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "center" }}>
+              {toasts.map(toast => (
+                <div
+                  key={toast.id}
+                  className={`toast-pill ${toast.tone === "amb" || toast.tone === "error" ? "amb" : toast.tone === "cyan" ? "cyan" : ""}`}
+                >
+                  {toast.tone === "error" ? (
+                    <AlertTriangleIcon size={13} color="var(--sig-rose)" />
+                  ) : toast.tone === "cyan" ? (
+                    <TeamDiamondMark size={9} />
+                  ) : toast.tone === "amb" ? (
+                    <ClockIcon size={12} color="var(--sig-amber)" />
+                  ) : (
+                    <CheckDoubleIcon size={12} color="var(--sig-em)" />
+                  )}
+                  <span>
+                    <strong>{toast.title}</strong>
+                    {toast.detail ? ` · ${toast.detail}` : ""}
+                  </span>
+                  {toast.actionLabel && toast.onAction && (
+                    <button
+                      type="button"
+                      className="btn xs em"
+                      onClick={() => {
+                        toast.onAction?.();
+                        dismissToast(toast.id);
+                      }}
+                    >
+                      {toast.actionLabel}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    style={{ color: "var(--ink-3)", display: "inline-flex" }}
+                    aria-label="Dismiss"
+                    onClick={() => dismissToast(toast.id)}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
-    {receiptPopover && (
-      <ReceiptPopover
-        title={inlineRowTitle(receiptPopover.item, otpConfig.mask_by_default)}
-        receipt={receiptPopover.receipt}
-        anchorRect={receiptPopover.rect}
-        onClose={() => setReceiptPopover(null)}
-      />
-    )}
-    {toastStack}
-    {pairingDialog}
-    {showEncryption && <EncryptionDetails detail={encrypted.detail} onClose={() => setShowEncryption(false)} />}
-    {confirm && <Modal {...confirm} cancel={() => setConfirm(null)} confirm={() => { setConfirm(null); confirm.confirm(); }} />}
-  </div>;
+  );
 }

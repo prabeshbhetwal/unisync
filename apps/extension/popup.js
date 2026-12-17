@@ -12,17 +12,22 @@ import {
   detectEntities,
   detectLocalOtp,
   download,
+  extractTabDomain,
   fileClip,
   formatOtpCode,
   formatOtpCountdown,
   formats,
   getPrimaryQuickAction,
   httpUrl,
+  inferBrowserSpace,
   isOtpExpired,
+  itemSpace,
   language,
   maskOtpCode,
   middleTruncate,
   normalizeOtpInfo,
+  normalizeSpace,
+  normalizeSpaceFilter,
   plain,
   prettifyJson,
   readClipboard,
@@ -31,6 +36,12 @@ import {
 } from "./clipboard.js";
 
 import { initAppearance } from "./appearance.js";
+import {
+  createContentKindIcon,
+  createSolarIcon,
+  createSpaceGlyph,
+  ensureSolarSprite,
+} from "./icons.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -45,26 +56,16 @@ const filters = {
   files: "Files",
 };
 
-const lensSymbols = {
-  codes: "◈",
-  notes: "¶",
-  web_contacts: "↗",
-  dev_design: "〈〉",
-  media: "▧",
-  files: "▤",
-};
-
-const lensColors = {
-  codes: "var(--accent-fg)",
-  notes: "var(--contentType-text)",
-  web_contacts: "var(--contentType-url)",
-  dev_design: "var(--contentType-code)",
-  media: "var(--contentType-image)",
-  files: "var(--contentType-file)",
-};
-
 let filter = "all",
+  spaceFilter = "all",
+  spaceSettings = {
+    browserProfileHint: "",
+    defaultSpace: "auto",
+    spaceFilter: "all",
+  },
+  activeTabDomain = "",
   localItems = [],
+  desktopItems = [],
   desktopOtps = [],
   all = [],
   visible = [],
@@ -92,29 +93,13 @@ const el = (tag, css, text) => {
 };
 
 function makeReceiptSvg(state) {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("class", "tc-svg");
-  svg.setAttribute("aria-hidden", "true");
   if (state === "limit") {
-    svg.setAttribute("viewBox", "0 0 10 10");
-    const p = document.createElementNS(ns, "path");
-    p.setAttribute("d", "M5 2v5.5M2.7 5.3 5 7.6 7.3 5.3");
-    svg.appendChild(p);
-  } else if (state === "local") {
-    svg.setAttribute("viewBox", "0 0 10 10");
-    const p = document.createElementNS(ns, "path");
-    p.setAttribute("d", "M2.5 5.3 4.3 7.1 7.7 3.3");
-    svg.appendChild(p);
-  } else {
-    svg.setAttribute("viewBox", "0 0 12 10");
-    const p1 = document.createElementNS(ns, "path");
-    p1.setAttribute("d", "M1.3 5.3 3.1 7.1 6.3 3.3");
-    const p2 = document.createElementNS(ns, "path");
-    p2.setAttribute("d", "M4.6 5.3 6.4 7.1 10.2 3.1");
-    svg.append(p1, p2);
+    return createSolarIcon("download-minimalistic", { size: 9, weight: "Linear" });
   }
-  return svg;
+  if (state === "local") {
+    return createSolarIcon("check", { size: 9, weight: "Linear" });
+  }
+  return createSolarIcon("check-read", { size: 10, weight: "Linear" });
 }
 
 function formatAge(timestamp, now) {
@@ -163,6 +148,102 @@ function sendRuntimeMessage(payload) {
   });
 }
 
+async function detectActiveTabDomain() {
+  try {
+    if (typeof globalThis.browser?.tabs?.query === "function") {
+      const tabs = await globalThis.browser.tabs.query({ active: true, currentWindow: true });
+      return extractTabDomain(tabs?.[0]?.url) || "";
+    }
+    if (typeof extension?.tabs?.query === "function") {
+      const tabs = await new Promise((resolve) => {
+        try {
+          const maybePromise = extension.tabs.query(
+            { active: true, currentWindow: true },
+            (result) => {
+              if (extension.runtime?.lastError) resolve([]);
+              else resolve(Array.isArray(result) ? result : []);
+            },
+          );
+          if (maybePromise && typeof maybePromise.then === "function") {
+            maybePromise.then(
+              (res) => resolve(Array.isArray(res) ? res : []),
+              () => resolve([]),
+            );
+          }
+        } catch {
+          resolve([]);
+        }
+      });
+      return extractTabDomain(tabs?.[0]?.url) || "";
+    }
+  } catch {
+    /* activeTab unavailable */
+  }
+  return "";
+}
+
+function resolveCaptureContext() {
+  const explicitSpace =
+    spaceFilter === "personal" || spaceFilter === "work"
+      ? spaceFilter
+      : spaceSettings.defaultSpace === "personal" || spaceSettings.defaultSpace === "work"
+        ? spaceSettings.defaultSpace
+        : undefined;
+  const inferredSpace = inferBrowserSpace({
+    explicitSpace,
+    defaultSpace: spaceSettings.defaultSpace,
+    browserProfileHint: spaceSettings.browserProfileHint,
+    tabDomain: activeTabDomain || undefined,
+  });
+  return {
+    explicitSpace,
+    inferredSpace,
+    browserProfileHint: spaceSettings.browserProfileHint || undefined,
+    tabDomain: activeTabDomain || undefined,
+  };
+}
+
+function renderSpaceBar() {
+  const bar = $("space-bar");
+  if (!bar) return;
+  for (const btn of bar.querySelectorAll("[data-space]")) {
+    const active = btn.dataset.space === spaceFilter;
+    btn.setAttribute("aria-pressed", String(active));
+  }
+  const workUse = $("space-work-icon")?.querySelector("use");
+  if (workUse) {
+    workUse.setAttribute(
+      "href",
+      spaceFilter === "work"
+        ? "#solar-case-minimalistic-duotone"
+        : "#solar-case-minimalistic-linear",
+    );
+  }
+  const ctx = resolveCaptureContext();
+  const metaEl = $("space-context-meta");
+  const labelEl = $("space-context-label");
+  if (metaEl && labelEl) {
+    metaEl.classList.toggle("ctx-work", ctx.inferredSpace === "work");
+    metaEl.classList.toggle("ctx-personal", ctx.inferredSpace !== "work");
+    const pieces = [];
+    if (ctx.browserProfileHint) pieces.push(ctx.browserProfileHint);
+    if (ctx.tabDomain) pieces.push(ctx.tabDomain);
+    labelEl.textContent = pieces.length
+      ? pieces.join(" · ")
+      : ctx.inferredSpace === "work"
+        ? "Work"
+        : "Personal";
+    const details = [
+      `Capture Space: ${ctx.inferredSpace === "work" ? "Work" : "Personal"}`,
+      ctx.browserProfileHint ? `Profile hint: ${ctx.browserProfileHint}` : null,
+      ctx.tabDomain ? `Tab domain: ${ctx.tabDomain}` : null,
+    ]
+      .filter(Boolean)
+      .join(" | ");
+    metaEl.title = details;
+  }
+}
+
 /** CSP-safe data URL -> Blob decoder (no fetch("data:...") required). */
 function dataUrlToBlob(dataUrl) {
   if (!dataUrl || typeof dataUrl !== "string") return undefined;
@@ -201,6 +282,7 @@ function enrichItem(raw, fromDesktop = false) {
     kind: otpInfo ? "text" : kind,
     text: raw.text ?? raw.preview_text ?? otpInfo?.code ?? "",
     source: raw.source ?? raw.origin_device_name ?? (fromDesktop ? "UniSync Desktop" : "Browser"),
+    space: itemSpace(raw),
     createdAt: raw.createdAt ?? raw.created ?? raw.created_ms ?? Date.now(),
     updatedAt: raw.updatedAt ?? raw.updated ?? raw.updated_ms ?? raw.createdAt ?? Date.now(),
     otpInfo: raw.otpDismissed ? undefined : otpInfo,
@@ -223,6 +305,18 @@ function rebuildAllItems() {
     if (seenIds.has(item.id)) continue;
     seenIds.add(item.id);
     if (item.otpInfo.normalizedCode) seenOtpCodes.add(item.otpInfo.normalizedCode);
+    merged.push(item);
+  }
+
+  for (const deskClip of desktopItems) {
+    const item = enrichItem(deskClip, true);
+    if (seenIds.has(item.id)) continue;
+    if (item.otpInfo) {
+      if (isOtpExpired(item, now)) continue;
+      if (item.otpInfo.normalizedCode && seenOtpCodes.has(item.otpInfo.normalizedCode)) continue;
+      if (item.otpInfo.normalizedCode) seenOtpCodes.add(item.otpInfo.normalizedCode);
+    }
+    seenIds.add(item.id);
     merged.push(item);
   }
 
@@ -257,6 +351,28 @@ async function refreshDesktopOtps(force = false) {
   }
 }
 
+async function refreshDesktopClips(force = false) {
+  if (!linked && !force) {
+    desktopItems = [];
+    return;
+  }
+  try {
+    const res = await sendRuntimeMessage({
+      type: "NATIVE_LIST",
+      space: spaceFilter,
+      limit: 50,
+      force,
+    });
+    if (Array.isArray(res?.items)) {
+      desktopItems = res.items;
+      rebuildAllItems();
+      render();
+    }
+  } catch {
+    /* keep existing items */
+  }
+}
+
 async function message(type, extra = {}) {
   const r = await sendRuntimeMessage({ type, ...extra });
   if (r?.vaultCorrupted) {
@@ -278,6 +394,10 @@ async function message(type, extra = {}) {
 function appearance(open) {
   $("preferences").hidden = !open;
   $("appearance").setAttribute("aria-expanded", String(open));
+  const useEl = $("appearance-icon")?.querySelector("use");
+  if (useEl) {
+    useEl.setAttribute("href", open ? "#solar-palette-duotone" : "#solar-palette-linear");
+  }
   if (open) $("theme").focus();
   else $("appearance").focus();
 }
@@ -304,6 +424,31 @@ function status() {
 }
 window.addEventListener("offline", status);
 window.addEventListener("online", status);
+
+function setSpaceFilter(nextSpace) {
+  const normalized = normalizeSpaceFilter(nextSpace);
+  if (normalized === spaceFilter) return;
+  spaceFilter = normalized;
+  spaceSettings = { ...spaceSettings, spaceFilter: normalized };
+  renderSpaceBar();
+  render();
+  void sendRuntimeMessage({
+    type: "set_space_settings",
+    settings: { spaceFilter: normalized },
+  }).catch(() => {});
+  if (linked) {
+    void refreshDesktopClips(false);
+  }
+  announce(
+    normalized === "all"
+      ? "Showing Personal and Work spaces."
+      : `Filtered to ${normalized === "work" ? "Work" : "Personal"} Space.`,
+  );
+}
+
+for (const btn of document.querySelectorAll("#space-bar [data-space]")) {
+  btn.addEventListener("click", () => setSpaceFilter(btn.dataset.space));
+}
 
 function chipAction(label, fn, extraClass = "") {
   const b = el("button", "chip-act" + (extraClass ? " " + extraClass : ""), label);
@@ -353,6 +498,7 @@ async function copy(item, plainOnly = false, forceBurn = false) {
       if (res?.items) localItems = res.items;
       if (shouldBurn) {
         desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+        desktopItems = desktopItems.filter((o) => o.id !== item.id);
         if (expandedId === item.id) expandedId = "";
       }
       rebuildAllItems();
@@ -416,6 +562,7 @@ async function burnOtp(item) {
   });
   if (res?.items) localItems = res.items;
   desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+  desktopItems = desktopItems.filter((o) => o.id !== item.id);
   revealedOtpIds.delete(item.id);
   if (expandedId === item.id) expandedId = "";
   rebuildAllItems();
@@ -514,9 +661,16 @@ function isOtpMasked(itemId) {
   return otpSettings.maskByDefault ? !revealed : revealed;
 }
 
+function matchesSpaceFilter(item) {
+  if (spaceFilter === "all") return true;
+  return itemSpace(item) === spaceFilter;
+}
+
 function renderFilterCounts() {
   const now = Date.now();
-  const activeItems = all.filter((i) => !i.removedUntil && !(i.otpInfo && isOtpExpired(i, now)));
+  const activeItems = all.filter(
+    (i) => !i.removedUntil && !(i.otpInfo && isOtpExpired(i, now)) && matchesSpaceFilter(i),
+  );
   const counts = {
     all: activeItems.length,
     pinned: 0,
@@ -550,7 +704,7 @@ function buildReceiptWidget(item, receipt) {
 
   const btn = el("button", `tick-circle rc-${receipt.state}`);
   btn.type = "button";
-  btn.title = `${receipt.label} — ${receipt.detail}`;
+  btn.title = `${receipt.label} - ${receipt.detail}`;
   btn.setAttribute("aria-label", `Delivery receipt: ${receipt.label}. ${receipt.detail}`);
   const isOpen = receiptOpenId === item.id;
   btn.setAttribute("aria-expanded", String(isOpen));
@@ -586,9 +740,24 @@ function buildReceiptWidget(item, receipt) {
   return wrap;
 }
 
+function buildSpaceBadge(space) {
+  const norm = normalizeSpace(space, "personal");
+  const badge = el("span", `pill space-badge-${norm}`);
+  badge.append(
+    createSpaceGlyph(norm, {
+      size: norm === "work" ? 11 : 8,
+      variant: norm === "work" ? "icon" : "pip",
+      active: true,
+    }),
+    el("span", "", norm === "work" ? "Work" : "Personal"),
+  );
+  return badge;
+}
+
 function buildExpandedBody(item, receipt, now) {
   const body = el("div", "acc-body");
   const isOtp = Boolean(item.otpInfo && !item.otpDismissed);
+  const clipSpace = itemSpace(item);
   const jwt = !isOtp && (item.kind === "text" || item.kind === "code")
     ? decodeJwtPreview(item.text, now)
     : undefined;
@@ -611,12 +780,16 @@ function buildExpandedBody(item, receipt, now) {
       ),
     );
     const pills = el("div", "inline-actions");
-    pills.append(el("span", "pill fidelity", (item.otpInfo.channel || "clipboard").toUpperCase()));
+    pills.append(
+      buildSpaceBadge(clipSpace),
+      el("span", "pill fidelity", (item.otpInfo.channel || "clipboard").toUpperCase()),
+    );
     if (item.otpInfo.domainHint) pills.append(el("span", "domain", item.otpInfo.domainHint));
     preview.append(pills);
   } else if (jwt) {
     const headRow = el("div", "inline-actions");
     headRow.append(
+      buildSpaceBadge(clipSpace),
       el("span", "pill", `JWT · ${jwt.alg}`),
       el(
         "span",
@@ -627,6 +800,9 @@ function buildExpandedBody(item, receipt, now) {
     body.append(headRow);
     preview.textContent = JSON.stringify(jwt.payload, null, 2);
   } else if (prettyJson) {
+    const headRow = el("div", "inline-actions");
+    headRow.append(buildSpaceBadge(clipSpace), el("span", "pill", "JSON"));
+    body.append(headRow);
     preview.textContent = prettyJson;
   } else {
     switch (item.kind) {
@@ -641,7 +817,11 @@ function buildExpandedBody(item, receipt, now) {
         info.append(
           el("strong", "", c.HEX),
           el("small", "", c.OKLCH),
-          el("small", "", `White ${contrast.vsWhite}:1 (${contrast.whiteGrade}) · Dark ${contrast.vsDark}:1 (${contrast.darkGrade})`),
+          el(
+            "small",
+            "",
+            `White ${contrast.vsWhite}:1 (${contrast.whiteGrade}) · Dark ${contrast.vsDark}:1 (${contrast.darkGrade})`,
+          ),
         );
         preview.append(wrap, info);
         break;
@@ -649,7 +829,7 @@ function buildExpandedBody(item, receipt, now) {
       case "url": {
         const parsed = httpUrl(item.text);
         const headRow = el("div", "inline-actions");
-        headRow.append(el("span", "domain", parsed?.hostname || "Link"));
+        headRow.append(buildSpaceBadge(clipSpace), el("span", "domain", parsed?.hostname || "Link"));
         if (cleanUrlInfo?.cleaned) {
           headRow.append(
             el(
@@ -662,7 +842,9 @@ function buildExpandedBody(item, receipt, now) {
         body.append(headRow);
         preview.textContent = item.text;
         if (cleanUrlInfo?.cleaned) {
-          preview.append(el("div", "url-clean-note", "Clean: " + middleTruncate(cleanUrlInfo.url, 56)));
+          preview.append(
+            el("div", "url-clean-note", "Clean: " + middleTruncate(cleanUrlInfo.url, 56)),
+          );
         }
         break;
       }
@@ -673,7 +855,9 @@ function buildExpandedBody(item, receipt, now) {
           img.alt = item.name || "Clipboard image";
           preview.append(img);
         } else {
-          preview.append(el("span", "img-fallback", "▧"));
+          const fallback = el("span", "img-fallback");
+          fallback.append(createSolarIcon("gallery", { size: 18, weight: "BoldDuotone" }));
+          preview.append(fallback);
         }
         preview.append(
           el(
@@ -739,7 +923,7 @@ function buildExpandedBody(item, receipt, now) {
     if (cleanUrlInfo?.cleaned) {
       acts.append(
         chipAction(
-          `Copy Clean URL (−${cleanUrlInfo.removedCount})`,
+          `Copy Clean URL (-${cleanUrlInfo.removedCount})`,
           () => copyRawValue(cleanUrlInfo.url, "Clean URL", item, true),
           "primary-chip",
         ),
@@ -749,11 +933,15 @@ function buildExpandedBody(item, receipt, now) {
       acts.append(chipAction("Copy URL", () => copy(item), "primary-chip"));
     }
     if (parsed) {
-      const openLink = el("a", "chip-act", "Open ↗");
+      const openLink = el("a", "chip-act");
       openLink.href = cleanUrlInfo?.cleaned ? cleanUrlInfo.url : parsed.href;
       openLink.target = "_blank";
       openLink.rel = "noreferrer";
       openLink.onclick = (e) => e.stopPropagation();
+      openLink.append(
+        el("span", "", "Open"),
+        createSolarIcon("arrow-right-up", { size: 11, weight: "Linear" }),
+      );
       acts.append(openLink);
     }
   } else if (item.kind === "color") {
@@ -825,7 +1013,25 @@ function buildExpandedBody(item, receipt, now) {
   }
 
   if (!item.fromDesktop && !isOtp) {
+    const nextSpace = clipSpace === "work" ? "personal" : "work";
+    const moveBtn = el("button", `chip-act space-move-${nextSpace}`);
+    moveBtn.type = "button";
+    moveBtn.append(
+      createSpaceGlyph(nextSpace, {
+        size: nextSpace === "work" ? 11 : 8,
+        variant: nextSpace === "work" ? "icon" : "pip",
+      }),
+      el("span", "", nextSpace === "work" ? "Move to Work" : "Move to Personal"),
+    );
+    moveBtn.onclick = (e) => {
+      e.stopPropagation();
+      void guard(async () => {
+        await message("SET_ITEM_SPACE", { id: item.id, space: nextSpace });
+        toast(`Moved to ${nextSpace === "work" ? "Work" : "Personal"} Space`);
+      })();
+    };
     acts.append(
+      moveBtn,
       chipAction(item.pinned ? "Unpin" : "Pin", () =>
         message("TOGGLE_PIN", { id: item.id }),
       ),
@@ -856,7 +1062,8 @@ function buildExpandedBody(item, receipt, now) {
     render();
   };
   const sz = bytes(item.size || item.sizeBytes || new Blob([item.text]).size);
-  meta.append(rcBtn, el("span", "", `${item.source || "Browser"} · ${sz}`));
+  const spaceTag = clipSpace === "work" ? "Work" : "Personal";
+  meta.append(rcBtn, el("span", "", `${spaceTag} · ${item.source || "Browser"} · ${sz}`));
   body.append(meta);
 
   return body;
@@ -868,6 +1075,7 @@ function render() {
   visible = all.filter((i) => {
     if (i.removedUntil) return false;
     if (i.otpInfo && isOtpExpired(i, now)) return false;
+    if (!matchesSpaceFilter(i)) return false;
     const lens = i.smartLens || classifySmartLens(i);
     const matchesFilter =
       filter === "all" ||
@@ -877,6 +1085,8 @@ function render() {
     const searchable = [
       i.text,
       i.source || "Browser",
+      itemSpace(i),
+      i.tabDomain,
       i.otpInfo?.serviceName,
       i.otpInfo?.domainHint,
       i.otpInfo?.code,
@@ -897,6 +1107,7 @@ function render() {
   for (let index = 0; index < visible.length; index++) {
     const item = visible[index];
     const lens = item.smartLens || classifySmartLens(item);
+    const clipSpace = itemSpace(item);
     const isOtp = Boolean(item.otpInfo && !item.otpDismissed);
     const isSelected = item.id === cursor;
     const isExpanded = item.id === expandedId;
@@ -910,6 +1121,7 @@ function render() {
       "clip-item" + (isSelected ? " selected" : "") + (isOtp ? " otp-card" : ""),
     );
     li.dataset.id = item.id;
+    li.dataset.space = clipSpace;
     li.dataset.expanded = String(isExpanded);
 
     const head = el("div", "clip-head");
@@ -934,8 +1146,8 @@ function render() {
       dot.setAttribute("aria-hidden", "true");
       rowL.append(dot);
     } else {
-      const glyph = el("span", "row-glyph", lensSymbols[lens] || "¶");
-      glyph.style.color = lensColors[lens] || "var(--text-secondary)";
+      const glyph = el("span", `row-glyph lens-${lens}`);
+      glyph.append(createContentKindIcon(lens, { size: 12, active: isExpanded || isOtp }));
       glyph.setAttribute("aria-hidden", "true");
       rowL.append(glyph);
     }
@@ -944,10 +1156,26 @@ function render() {
         ? `${maskOtpCode(item.otpInfo.normalizedCode || item.otpInfo.code)} · ${item.otpInfo.serviceName || "Verification code"}`
         : clipHeadline(item);
     rowL.append(el("span", "row-title", headlineText));
+
+    if (spaceFilter === "all") {
+      const spaceMark = el("span", "row-space");
+      spaceMark.title = clipSpace === "work" ? "Work Space" : "Personal Space";
+      spaceMark.setAttribute("aria-label", clipSpace === "work" ? "Work Space" : "Personal Space");
+      spaceMark.append(
+        createSpaceGlyph(clipSpace, {
+          size: clipSpace === "work" ? 11 : 7,
+          variant: clipSpace === "work" ? "icon" : "pip",
+          active: false,
+        }),
+      );
+      rowL.append(spaceMark);
+    }
+
     if (item.pinned) {
-      const pinMark = el("span", "row-pin", "★");
+      const pinMark = el("span", "row-pin");
       pinMark.title = "Pinned";
       pinMark.setAttribute("aria-label", "Pinned");
+      pinMark.append(createSolarIcon("pin", { size: 11, weight: "BoldDuotone" }));
       rowL.append(pinMark);
     }
 
@@ -976,8 +1204,9 @@ function render() {
 
     rowR.append(buildReceiptWidget(item, receipt));
 
-    const chev = el("span", "row-chev", "⌄");
+    const chev = el("span", "row-chev");
     chev.setAttribute("aria-hidden", "true");
+    chev.append(createSolarIcon("alt-arrow-down", { size: 12, weight: "Linear" }));
     rowR.append(chev);
 
     head.append(rowL, rowR);
@@ -996,6 +1225,8 @@ function render() {
   }
 
   if (!visible.length) {
+    const spacePrefix =
+      spaceFilter === "work" ? "Work " : spaceFilter === "personal" ? "Personal " : "";
     fragment.append(
       el(
         "li",
@@ -1003,7 +1234,9 @@ function render() {
         query
           ? "No matching clips."
           : filter === "all"
-            ? "Capture your clipboard, paste here, or add a file."
+            ? spacePrefix
+              ? `No ${spacePrefix.toLowerCase()}clips yet. Capture or switch Space.`
+              : "Capture your clipboard, paste here, or add a file."
             : filter === "codes"
               ? "No active verification codes."
               : "No " + filters[filter].toLowerCase() + " clips.",
@@ -1018,7 +1251,7 @@ function render() {
 async function save(item) {
   const { blob, ...meta } = item;
   if (blob && blob.size > 3 * 1024 * 1024)
-    throw Error("This attachment exceeds the popup’s 3 MB limit.");
+    throw Error("This attachment exceeds the popup's 3 MB limit.");
   const data = blob
     ? await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -1027,7 +1260,17 @@ async function save(item) {
         reader.readAsDataURL(blob);
       })
     : undefined;
-  return message("SAVE_CLIP", { item: { ...meta, data, size: blob?.size } });
+  const ctx = resolveCaptureContext();
+  return message("SAVE_CLIP", {
+    item: {
+      ...meta,
+      data,
+      size: blob?.size,
+      space: normalizeSpace(meta.space ?? ctx.inferredSpace, "personal"),
+      tabDomain: ctx.tabDomain,
+      browserProfileHint: ctx.browserProfileHint,
+    },
+  });
 }
 
 async function saveMany(items) {
@@ -1044,19 +1287,53 @@ async function saveMany(items) {
     expandedId = lastId;
   }
   render();
-  toast("Captured in this browser");
+  const ctx = resolveCaptureContext();
+  toast(`Captured in ${ctx.inferredSpace === "work" ? "Work" : "Personal"} Space`);
 }
 
 $("capture").onclick = guard(async () => {
+  const detectedDomain = await detectActiveTabDomain();
+  if (detectedDomain) {
+    activeTabDomain = detectedDomain;
+    renderSpaceBar();
+  }
+  const ctx = resolveCaptureContext();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
   status();
   if (linked) {
-    const r = await sendRuntimeMessage({ type: "CAPTURE_DESKTOP" });
+    let clipboardText = "";
+    try {
+      if (navigator.clipboard?.readText) {
+        clipboardText = await navigator.clipboard.readText();
+      }
+    } catch {
+      /* fall back to desktop OS capture */
+    }
+    if (clipboardText) {
+      const copyRes = await sendRuntimeMessage({
+        type: "NATIVE_COPY",
+        text: clipboardText,
+        browser_profile_hint: ctx.browserProfileHint,
+        tab_domain: ctx.tabDomain,
+        space: ctx.explicitSpace,
+      });
+      if (copyRes?.handled) {
+        await Promise.all([refreshDesktopOtps(true), refreshDesktopClips(false)]);
+        toast("Captured to UniSync Desktop");
+        return;
+      }
+    }
+    const r = await sendRuntimeMessage({
+      type: "CAPTURE_DESKTOP",
+      browser_profile_hint: ctx.browserProfileHint,
+      tab_domain: ctx.tabDomain,
+      space: ctx.explicitSpace,
+    });
     linked = Boolean(r?.desktopActive);
     status();
     if (r?.handled) {
-      await refreshDesktopOtps(true);
+      await Promise.all([refreshDesktopOtps(true), refreshDesktopClips(false)]);
       toast("Captured by desktop");
       return;
     }
@@ -1131,6 +1408,14 @@ window.addEventListener("keydown", (e) => {
   if (!$("preferences").hidden || e.target.matches("select")) return;
   const input = e.target === $("search");
   const mod = e.ctrlKey || e.metaKey;
+
+  // CD-18: Cmd/Ctrl + ` flips Personal <-> Work Space cleanly
+  if (mod && e.key === "`") {
+    e.preventDefault();
+    setSpaceFilter(spaceFilter === "work" ? "personal" : "work");
+    return;
+  }
+
   if ((!input && e.key === "/") || (mod && e.key.toLowerCase() === "f")) {
     e.preventDefault();
     $("search").focus();
@@ -1222,8 +1507,9 @@ if ($("check-updates")) {
   $("check-updates").onclick = () => {
     void guard(async () => {
       const btn = $("check-updates");
+      const labelSpan = btn.querySelector("span") || btn;
       btn.disabled = true;
-      btn.textContent = "Checking…";
+      labelSpan.textContent = "Checking…";
       try {
         const res = await sendRuntimeMessage({ type: "CHECK_UPDATES" });
         renderUpdateBanner(res);
@@ -1236,7 +1522,7 @@ if ($("check-updates")) {
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = "Updates";
+        labelSpan.textContent = "Updates";
       }
     })();
   };
@@ -1251,12 +1537,30 @@ extension.storage?.onChanged?.addListener((changes, area) => {
     otpSettings = { ...otpSettings, ...changes.unisync_otp_settings.newValue };
     render();
   }
+  if (changes.unisync_space_settings?.newValue) {
+    spaceSettings = { ...spaceSettings, ...changes.unisync_space_settings.newValue };
+    spaceFilter = normalizeSpaceFilter(spaceSettings.spaceFilter);
+    renderSpaceBar();
+    render();
+  }
 });
 
 void guard(async () => {
+  ensureSolarSprite();
   await initAppearance();
-  const settingsRes = await sendRuntimeMessage({ type: "get_otp_settings" }).catch(() => null);
+  const [settingsRes, spaceRes, directDomain] = await Promise.all([
+    sendRuntimeMessage({ type: "get_otp_settings" }).catch(() => null),
+    sendRuntimeMessage({ type: "get_space_settings" }).catch(() => null),
+    detectActiveTabDomain(),
+  ]);
   if (settingsRes?.settings) otpSettings = { ...otpSettings, ...settingsRes.settings };
+  if (spaceRes?.settings) {
+    spaceSettings = { ...spaceSettings, ...spaceRes.settings };
+    spaceFilter = normalizeSpaceFilter(spaceSettings.spaceFilter);
+  }
+  activeTabDomain = directDomain || spaceRes?.tab_domain || "";
+  renderSpaceBar();
+
   const state = await message("GET_STATE");
   renderUpdateBanner(state?.lastUpdateCheck);
   linked = Boolean(state?.desktopActive);
@@ -1264,7 +1568,7 @@ void guard(async () => {
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
   status();
-  await refreshDesktopOtps(linked);
+  await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();
 
 setInterval(() => {

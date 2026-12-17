@@ -6,8 +6,10 @@ import {
   clip,
   fileClip,
   language,
+  normalizeClipSpace,
   normalizeOtpInfo,
   plain,
+  resolveClipSpace,
   type Clip,
   type FileManifestEntry,
   type OtpInfo,
@@ -260,6 +262,7 @@ export async function sealClip(session: Session, item: Clip) {
     total_size_bytes: reps.reduce((sum, r) => sum + r.size_bytes, 0),
     expires_at_ms: item.expiresAtMs ?? null,
     relay_seen: [node],
+    space_id: resolveClipSpace(item),
     ...(otpWire ? { otp_info: otpWire } : {}),
   };
   const id = crypto.randomUUID(),
@@ -346,7 +349,9 @@ export async function openClip(
     envelope.envelope_id,
     Uint8Array.from(envelope.nonce),
   );
-  const r = decode(box.decrypt(Uint8Array.from(envelope.ciphertext))).PushPaste;
+  const decoded = decode(box.decrypt(Uint8Array.from(envelope.ciphertext)));
+  const spaced = decoded?.SpacedPaste ?? decoded?.PushSpacedPaste;
+  const r = spaced?.record ?? decoded?.PushPaste;
   if (!r || r.is_deleted || (r.expires_at_ms && r.expires_at_ms <= Date.now()))
     return;
   if (!(r.id instanceof Uint8Array) || r.id.length !== 16) return;
@@ -367,6 +372,7 @@ export async function openClip(
   const textRepBytes = toByteArray(textRep?.inline_data);
   const textFallback = textRepBytes ? new TextDecoder().decode(textRepBytes) : "";
   const source = "Circle · " + String(r.source_app_name || "Device");
+  const space = normalizeClipSpace(spaced?.space_id ?? r.space_id ?? r.space);
   const expiresAtMs =
     typeof r.expires_at_ms === "number" &&
     Number.isFinite(r.expires_at_ms) &&
@@ -379,6 +385,7 @@ export async function openClip(
     created: captured,
     updated,
     source,
+    space,
     pinned: Boolean(r.is_pinned),
     tags: Array.isArray(r.tags)
       ? r.tags.filter((t: unknown) => typeof t === "string")

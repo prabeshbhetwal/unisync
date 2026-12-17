@@ -1,0 +1,30 @@
+UniSync — Third-Party Notices & Attributions
+============================================
+
+UniSync is licensed under the GNU General Public License v3.0 or later
+(GPL-3.0-or-later). See LICENSE for the full license text.
+
+This distribution incorporates the following third-party design assets and
+typefaces under their respective open licenses:
+
+1. Solar Icons (@solar-icons/react)
+   - Original Artwork: Solar Icons by 480 Design (Figma Community)
+     https://www.figma.com/community/file/1166831539721848736
+   - React Component Package: @solar-icons/react (MIT / CC BY 4.0 artwork)
+     https://github.com/saoudi-h/solar-icons
+   - Artwork License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+     https://creativecommons.org/licenses/by/4.0/
+   - Full license text included in: LICENSE-SOLAR-CC-BY-4.0.txt
+   - Modifications: Rendered via UniSync's Aether v5.1 Two-Register Grammar
+     (Linear 1.75px resting register and BoldDuotone active/hero register)
+     with UniSync 4-Plane semantic color tokens. See design/icons/manifest.json.
+
+2. Inter v4 Variable (@fontsource-variable/inter)
+   - Author: Rasmus Andersson (https://rsms.me/inter/)
+   - License: SIL Open Font License 1.1 (OFL-1.1)
+   - Package: @fontsource-variable/inter
+
+3. Geist Mono Variable (@fontsource-variable/geist-mono)
+   - Author: Vercel Inc. (https://vercel.com/font)
+   - License: SIL Open Font License 1.1 (OFL-1.1)
+   - Package: @fontsource-variable/geist-mono

@@ -7,31 +7,32 @@ import {
   type ReactNode,
 } from "react";
 import {
-  Ban,
-  Braces,
-  Clock,
-  CloudDownload,
-  Code2,
-  Copy,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  File,
-  FileText,
-  Flame,
-  Globe,
-  HardDrive,
-  Hash,
-  Image,
-  KeyRound,
-  Mail,
-  Package,
-  Palette,
-  Phone,
-  ShieldCheck,
-  Sparkles,
-  Type,
-} from "lucide-react";
+  ArchiveIcon,
+  ClockIcon,
+  CloudIcon,
+  CodeIcon,
+  CopyIcon,
+  DocumentTextIcon,
+  ExternalLinkIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FileIcon,
+  ForbiddenIcon,
+  GlobeIcon,
+  HardDriveIcon,
+  ImageIcon,
+  KeyIcon,
+  LinkIcon,
+  MailIcon,
+  PaletteIcon,
+  ShieldCheckIcon,
+  ShieldKeyholeIcon,
+  ShieldWarningIcon,
+  SmartphoneIcon,
+  SparklesIcon,
+  TerminalIcon,
+  type SolarIconComponent,
+} from "../icons";
 import {
   bytes,
   colorContrast,
@@ -49,26 +50,27 @@ import {
   stripTrackingParams,
   type Clip,
   type DetectedEntity,
+  type Kind,
   type SmartLens,
 } from "../clips";
 
-export const glyphs = {
-  text: Type,
-  url: Globe,
-  code: Code2,
-  color: Palette,
-  image: Image,
-  file: File,
-  html: Sparkles,
+export const glyphs: Record<Kind, SolarIconComponent> = {
+  text: DocumentTextIcon,
+  url: LinkIcon,
+  code: CodeIcon,
+  color: PaletteIcon,
+  image: ImageIcon,
+  file: FileIcon,
+  html: SparklesIcon,
 };
 
-export const smartLensGlyphs: Record<SmartLens, typeof KeyRound> = {
-  codes: KeyRound,
-  notes: FileText,
-  web_contacts: Globe,
-  dev_design: Code2,
-  media: Image,
-  files: File,
+export const smartLensGlyphs: Record<SmartLens, SolarIconComponent> = {
+  codes: ShieldKeyholeIcon,
+  notes: DocumentTextIcon,
+  web_contacts: LinkIcon,
+  dev_design: CodeIcon,
+  media: ImageIcon,
+  files: FileIcon,
 };
 
 const Rich = memo(function Rich({ html }: { html: string }) {
@@ -146,7 +148,7 @@ const Code = memo(function Code({
                   ? "keyword"
                   : "fg";
           return (
-            <span key={i} style={{ color: "var(--code-" + role + ")" }}>
+            <span key={i} style={{ color: `var(--us-code-${role})` }}>
               {s}
             </span>
           );
@@ -189,7 +191,7 @@ const Picture = memo(function Picture({ item }: { item: Clip }) {
         />
       ) : (
         <div className="picture-placeholder" aria-hidden="true">
-          <Image />
+          <ImageIcon size={22} active color="var(--us-sig-iris)" />
         </div>
       )}
       <span>
@@ -201,7 +203,7 @@ const Picture = memo(function Picture({ item }: { item: Clip }) {
         </small>
       </span>
       <span className={"pill " + (item.lazy ? "lazy" : "cached")}>
-        {item.lazy ? <CloudDownload /> : <HardDrive />}
+        {item.lazy ? <CloudIcon size={12} /> : <HardDriveIcon size={12} />}
         {item.lazy ? "Preview" : "Cached"}
       </span>
     </div>
@@ -238,7 +240,7 @@ export function OtpCountdown({
   }
   return (
     <span className={"pill otp-countdown" + (urgent ? " urgent" : "")}>
-      <Clock aria-hidden="true" />
+      <ClockIcon size={12} />
       {formatOtpCountdown(expiresAtMs, now)}
     </span>
   );
@@ -264,21 +266,36 @@ const OtpCardBody = memo(function OtpCardBody({
   const rawCode = otp.normalizedCode || otp.code;
   const displayCode = masked ? maskOtpCode(rawCode) : formatOtpCode(rawCode);
   const channelLabel = otp.channel.toUpperCase();
+  const flapGroups = displayCode.split(" ");
 
   return (
     <div className="otp-smart-card">
       <div className="otp-header">
         <span className="pill otp-service">
-          <KeyRound aria-hidden="true" />
+          <ShieldKeyholeIcon size={12} active />
           {otp.serviceName || "Verification code"} · {channelLabel}
         </span>
         {otp.domainHint && <span className="domain">{otp.domainHint}</span>}
         <OtpCountdown expiresAtMs={item.expiresAtMs} />
       </div>
       <div className="otp-code-row">
-        <code className={"otp-code-value" + (masked ? " masked" : "")}>
-          {displayCode}
-        </code>
+        {detail ? (
+          <div className="split-flap-row" aria-label={displayCode}>
+            {flapGroups.map((group, gIdx) => (
+              <div className="flap-grp" key={gIdx}>
+                {Array.from(group).map((ch, cIdx) => (
+                  <span className="flap-digit" key={`${gIdx}-${cIdx}`}>
+                    {ch}
+                  </span>
+                ))}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <code className={"otp-code-value" + (masked ? " masked" : "")}>
+            {displayCode}
+          </code>
+        )}
         <div
           className="smart-inline-actions"
           onClick={(e) => e.stopPropagation()}
@@ -286,43 +303,39 @@ const OtpCardBody = memo(function OtpCardBody({
           {!inline && onCopyOtp && (
             <button
               type="button"
-              className="primary smart-btn"
+              className="btn pri sm"
               onClick={() => onCopyOtp(item)}
             >
-              <Copy aria-hidden="true" />
+              <CopyIcon size={12} />
               Copy
             </button>
           )}
           <button
             type="button"
-            className="smart-btn"
+            className="btn sm"
             aria-label={masked ? "Reveal code" : "Mask code"}
             onClick={() => setMasked((m) => !m)}
           >
-            {masked ? (
-              <Eye aria-hidden="true" />
-            ) : (
-              <EyeOff aria-hidden="true" />
-            )}
+            {masked ? <EyeIcon size={12} /> : <EyeOffIcon size={12} />}
             {masked ? "Reveal" : "Mask"}
           </button>
           {!inline && onBurnOtp && (
             <button
               type="button"
-              className="danger smart-btn"
+              className="btn rose sm"
               onClick={() => onBurnOtp(item)}
             >
-              <Flame aria-hidden="true" />
+              <ShieldWarningIcon size={12} />
               Burn
             </button>
           )}
           {!inline && onDismissOtp && (
             <button
               type="button"
-              className="smart-btn"
+              className="btn sm"
               onClick={() => onDismissOtp(item)}
             >
-              <Ban aria-hidden="true" />
+              <ForbiddenIcon size={12} />
               Not an OTP
             </button>
           )}
@@ -398,7 +411,7 @@ function EntityActionPills({
         if (ent.kind === "email" && ent.actionUrl) {
           return (
             <a key={key} className="entity-pill" href={ent.actionUrl}>
-              <Mail aria-hidden="true" />
+              <MailIcon size={12} />
               {ent.value}
             </a>
           );
@@ -406,7 +419,7 @@ function EntityActionPills({
         if (ent.kind === "phone" && ent.actionUrl) {
           return (
             <a key={key} className="entity-pill" href={ent.actionUrl}>
-              <Phone aria-hidden="true" />
+              <SmartphoneIcon size={12} />
               {ent.value}
             </a>
           );
@@ -420,9 +433,9 @@ function EntityActionPills({
               target="_blank"
               rel="noreferrer"
             >
-              <Package aria-hidden="true" />
+              <ArchiveIcon size={12} />
               {ent.label}
-              <ExternalLink aria-hidden="true" />
+              <ExternalLinkIcon size={11} />
             </a>
           );
         }
@@ -435,9 +448,9 @@ function EntityActionPills({
               target="_blank"
               rel="noreferrer"
             >
-              <Globe aria-hidden="true" />
+              <GlobeIcon size={12} />
               {ent.label}
-              <ExternalLink aria-hidden="true" />
+              <ExternalLinkIcon size={11} />
             </a>
           );
         }
@@ -449,7 +462,7 @@ function EntityActionPills({
               className="entity-pill"
               onClick={() => onCopyValue?.(ent.value, ent.label)}
             >
-              <Hash aria-hidden="true" />
+              <KeyIcon size={12} />
               {ent.label}
             </button>
           );
@@ -457,7 +470,7 @@ function EntityActionPills({
         if (ent.kind === "json") {
           return (
             <span key={key} className="entity-pill static">
-              <Braces aria-hidden="true" />
+              <TerminalIcon size={12} />
               {ent.label}
             </span>
           );
@@ -465,7 +478,7 @@ function EntityActionPills({
         if (ent.kind === "jwt") {
           return (
             <span key={key} className="entity-pill static">
-              <ShieldCheck aria-hidden="true" />
+              <ShieldCheckIcon size={12} />
               {ent.label}
             </span>
           );
@@ -496,8 +509,8 @@ const JwtPreviewCard = memo(function JwtPreviewCard({
   return (
     <div className="jwt-preview">
       <div className="jwt-head">
-        <span className="pill">
-          <ShieldCheck aria-hidden="true" />
+        <span className="pill jwt-pill">
+          <ShieldCheckIcon size={12} active />
           JWT · {decoded.alg}
         </span>
         {decoded.expired !== undefined && (
@@ -558,7 +571,7 @@ const JsonSmartBody = memo(function JsonSmartBody({
     <div className="json-smart">
       <div className="json-head">
         <span className="entity-pill static">
-          <Braces aria-hidden="true" />
+          <TerminalIcon size={12} />
           {label}
         </span>
         {formatted && (
@@ -648,8 +661,8 @@ export const ClipView = memo(function ClipView({
       const totalBytes = item.sizeBytes ?? item.blob?.size ?? 0;
       const entryCount = item.fileManifest?.length ?? 0;
       return (
-        <div className="file-preview">
-          <File aria-hidden="true" />
+        <div className="file-preview pdf-folio">
+          <FileIcon size={24} active color="var(--us-sig-rose)" />
           <span className="file-meta">
             {middleTruncate(item.name || item.text, detail ? 64 : 46)}
             <small>
@@ -659,7 +672,7 @@ export const ClipView = memo(function ClipView({
             </small>
           </span>
           <span className={"pill " + (item.lazy ? "lazy" : "cached")}>
-            {item.lazy ? <CloudDownload /> : <HardDrive />}
+            {item.lazy ? <CloudIcon size={12} /> : <HardDriveIcon size={12} />}
             {item.lazy ? "On native device" : "Cached"}
           </span>
         </div>
@@ -698,7 +711,7 @@ export const ClipView = memo(function ClipView({
         <div className="url-preview">
           <div className="url-head">
             <span className="domain">
-              <Globe aria-hidden="true" />
+              <LinkIcon size={12} color="var(--us-sig-em)" />
               {url?.hostname || "Link"}
             </span>
             {cleaned.cleaned && (
@@ -722,13 +735,13 @@ export const ClipView = memo(function ClipView({
               onClick={(e) => e.stopPropagation()}
             >
               <a
-                className="open-link"
+                className="btn sm"
                 aria-label={"Open " + url.hostname}
                 href={url.href}
                 target="_blank"
                 rel="noreferrer"
               >
-                Open link <ExternalLink aria-hidden="true" />
+                Open link <ExternalLinkIcon size={12} />
               </a>
             </div>
           )}

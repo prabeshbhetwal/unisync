@@ -1,34 +1,44 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDownToLine,
-  Check,
-  CircleDot,
-  ClipboardList,
-  Copy,
-  FolderDown,
-  History,
-  LockKeyhole,
-  Menu,
-  Pin,
-  Search,
-  Settings,
-  ShieldCheck,
-  Upload,
-  Zap,
-} from "lucide-react";
+  BoltIcon,
+  BrandPrismMark,
+  CheckIcon,
+  ChevronDownIcon,
+  ClipboardIcon,
+  ClockIcon,
+  CloseIcon,
+  CopyIcon,
+  DownloadIcon,
+  FolderIcon,
+  LockIcon,
+  PinIcon,
+  PlugIcon,
+  SearchIcon,
+  SettingsIcon,
+  ShieldCheckIcon,
+  SpaceGlyph,
+  UploadIcon,
+  type SolarIconComponent,
+} from "./icons";
 import {
   classifySmartLens,
   clipTimestamp,
   copyClip,
+  countClipsBySpace,
   fileClip,
+  filterClipsBySpace,
   isOtpExpired,
   promoteClipInList,
   readClipboard,
-  smartLenses,
+  resolveClipSpace,
   smartLensLabels,
+  smartLensShortLabels,
+  spaceLabels,
   transferred,
   type Clip,
+  type ClipSpace,
   type SmartLens,
+  type SpaceFilter,
 } from "./clips";
 import { loadClips, purge, resetVault, saveClips } from "./vault";
 import { receive, send, type Session } from "./relay";
@@ -42,14 +52,31 @@ import { Downloads } from "./components/Downloads";
 
 type Filter = SmartLens | "all" | "pinned";
 type Page = "history" | "relay" | "downloads" | "settings";
-const destinations = [
-  { id: "relay", name: "Relay & Circle", Icon: CircleDot },
-  { id: "downloads", name: "Apps & Downloads", Icon: FolderDown },
-  { id: "settings", name: "Settings", Icon: Settings },
-] as const;
+
+const destinations: ReadonlyArray<{
+  id: Exclude<Page, "history">;
+  name: string;
+  shortName: string;
+  Icon: SolarIconComponent;
+}> = [
+  { id: "relay", name: "Relay & Circle", shortName: "Relay", Icon: PlugIcon },
+  {
+    id: "downloads",
+    name: "Apps & Downloads",
+    shortName: "Apps",
+    Icon: FolderIcon,
+  },
+  { id: "settings", name: "Settings", shortName: "Settings", Icon: SettingsIcon },
+];
+
 const editable = (el: EventTarget | null) =>
   el instanceof HTMLElement &&
   (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const MOD_GLYPH = IS_MAC ? "⌘" : "Ctrl+";
 
 /** Isolated countdown leaf so 1s ticks never re-render the feed and never spam screen readers. */
 function UndoToast({
@@ -80,7 +107,7 @@ function UndoToast({
       <span>
         Clip removed · <span aria-hidden="true">{seconds}s</span>
       </span>
-      <button type="button" onClick={onUndo}>
+      <button type="button" className="btn sm" onClick={onUndo}>
         Undo
       </button>
     </div>
@@ -119,9 +146,12 @@ function groupStreamItems(list: Clip[], nowMs: number) {
     else earlier.push(item);
   }
   const sections: Array<{ key: string; label: string; items: Clip[] }> = [];
-  if (pinned.length) sections.push({ key: "pinned", label: "Pinned", items: pinned });
-  if (today.length) sections.push({ key: "today", label: "Today", items: today });
-  if (earlier.length) sections.push({ key: "earlier", label: "Earlier", items: earlier });
+  if (pinned.length)
+    sections.push({ key: "pinned", label: "Pinned", items: pinned });
+  if (today.length)
+    sections.push({ key: "today", label: "Today", items: today });
+  if (earlier.length)
+    sections.push({ key: "earlier", label: "Earlier", items: earlier });
   return sections;
 }
 
@@ -132,14 +162,15 @@ export default function App() {
     [failure, setFailure] = useState(""),
     [corrupted, setCorrupted] = useState(0);
   const [page, setPage] = useState<Page>("history"),
+    [spaceFilter, setSpaceFilter] = useState<SpaceFilter>("all"),
     [filter, setFilter] = useState<Filter>("all"),
+    [moreFiltersOpen, setMoreFiltersOpen] = useState(false),
     [query, search] = useState("");
   const [cursor, select] = useState(""),
     [expandedId, setExpandedId] = useState(""),
     [receiptOpenId, setReceiptOpenId] = useState(""),
     [ordered, setOrdered] = useState<string[]>([]),
-    [inspectorOpen, setInspectorOpen] = useState(false),
-    [nav, setNav] = useState(false);
+    [inspectorOpen, setInspectorOpen] = useState(false);
   const [notice, notify] = useState(""),
     [srAnnouncement, setSrAnnouncement] = useState(""),
     [drag, setDrag] = useState(false),
@@ -181,9 +212,16 @@ export default function App() {
     [items, clockNow],
   );
 
+  const spaceCounts = useMemo(() => countClipsBySpace(active), [active]);
+
+  const spaceScoped = useMemo(
+    () => filterClipsBySpace(active, spaceFilter),
+    [active, spaceFilter],
+  );
+
   const filterCounts = useMemo(() => {
     const counts: Record<Filter, number> = {
-      all: active.length,
+      all: spaceScoped.length,
       pinned: 0,
       codes: 0,
       notes: 0,
@@ -192,16 +230,16 @@ export default function App() {
       media: 0,
       files: 0,
     };
-    for (const item of active) {
+    for (const item of spaceScoped) {
       if (item.pinned) counts.pinned += 1;
       counts[classifySmartLens(item)] += 1;
     }
     return counts;
-  }, [active]);
+  }, [spaceScoped]);
 
   const visible = useMemo(() => {
-    const q = query.toLowerCase();
-    return active.filter(
+    const q = query.trim().toLowerCase();
+    return spaceScoped.filter(
       (i) =>
         (filter === "all" ||
           (filter === "pinned"
@@ -211,6 +249,7 @@ export default function App() {
           [
             i.text,
             i.source,
+            spaceLabels[resolveClipSpace(i)],
             ...i.tags,
             i.otpInfo?.serviceName,
             i.otpInfo?.domainHint,
@@ -222,7 +261,7 @@ export default function App() {
             .toLowerCase()
             .includes(q)),
     );
-  }, [active, filter, query]);
+  }, [spaceScoped, filter, query]);
 
   const sections = useMemo(
     () => groupStreamItems(visible, clockNow),
@@ -250,6 +289,9 @@ export default function App() {
     [ordered, visible],
   );
 
+  const captureSpace: ClipSpace =
+    spaceFilter === "work" ? "work" : "personal";
+
   const reload = useCallback(async () => {
     const { clips, corrupted: bad } = await loadClips();
     setItems((prev) => mergePreservingBlobs(prev, clips));
@@ -270,7 +312,6 @@ export default function App() {
       channel.current.onmessage = () =>
         void reload().catch((e) => notify(String(e)));
     }
-    // Low-frequency 30s clock for relative timestamps (never 1s global re-render storm).
     const timer = window.setInterval(() => setClockNow(Date.now()), 30_000);
     return () => {
       channel.current?.close();
@@ -304,7 +345,6 @@ export default function App() {
     [reload],
   );
 
-  // Schedule a single precise purge timer for the earliest removedUntil deadline.
   useEffect(() => {
     const pending = items.filter((i) => typeof i.removedUntil === "number");
     if (!pending.length) return;
@@ -332,7 +372,6 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [items, transaction]);
 
-  // Schedule a single precise timer to auto-hide & purge expired OTP items.
   useEffect(() => {
     const expiring = items.filter(
       (i) =>
@@ -398,7 +437,6 @@ export default function App() {
     };
   }, [confirmRemove]);
 
-  // Clear stuck drag overlay if drag is cancelled with Escape or window loses focus.
   useEffect(() => {
     const clearDrag = () => setDrag(false);
     window.addEventListener("dragend", clearDrag);
@@ -434,10 +472,10 @@ export default function App() {
     localStorage.setItem("unisync.welcomed", "1");
     setWelcome(false);
   }
-  function go(p: Page, f: Filter = "all") {
+  function go(p: Page, f?: Filter) {
     setPage(p);
-    setFilter(f);
-    setNav(false);
+    if (f !== undefined) setFilter(f);
+    setMoreFiltersOpen(false);
     setInspectorOpen(false);
     setReceiptOpenId("");
     setOrdered([]);
@@ -446,7 +484,7 @@ export default function App() {
     rangeBaseRef.current = [];
   }
   function focusSearch() {
-    go("history");
+    if (page !== "history") go("history");
     if (searchInput.current) searchInput.current.focus();
     else requestAnimationFrame(() => searchInput.current?.focus());
   }
@@ -458,6 +496,24 @@ export default function App() {
       await saveClips([updated]);
       return latest.map((i) => (i.id === item.id ? updated : i));
     }).catch(() => {});
+  }
+  function updateBatchSpace(targets: Clip[], space: ClipSpace) {
+    if (!targets.length) return;
+    const ids = new Set(targets.map((c) => c.id));
+    void transaction(async (latest) => {
+      const updatedList: Clip[] = [];
+      const next = latest.map((item) => {
+        if (!ids.has(item.id)) return item;
+        const patched = { ...item, space };
+        updatedList.push(patched);
+        return patched;
+      });
+      if (updatedList.length) await saveClips(updatedList);
+      return next;
+    }).catch(() => {});
+    notify(
+      `Moved ${targets.length} ${targets.length === 1 ? "clip" : "clips"} to ${spaceLabels[space]} Space`,
+    );
   }
   function toggle(id: string) {
     anchorRef.current = id;
@@ -538,24 +594,27 @@ export default function App() {
       notify("Clipboard is empty. Paste text or drop a file here.");
       return;
     }
+    const tagged = incoming.map((c) => ({
+      ...c,
+      space: c.space ?? captureSpace,
+    }));
     await transaction(async (latest) => {
-      await saveClips(incoming);
-      const ids = new Set(incoming.map((c) => c.id));
-      return [...incoming, ...latest.filter((c) => !ids.has(c.id))];
+      await saveClips(tagged);
+      const ids = new Set(tagged.map((c) => c.id));
+      return [...tagged, ...latest.filter((c) => !ids.has(c.id))];
     });
-    go("history");
+    go("history", "all");
     search("");
-    select(incoming[0].id);
-    setExpandedId(incoming[0].id);
+    select(tagged[0].id);
     notify(
-      incoming.length === 1
-        ? "Clip captured"
-        : incoming.length + " clips captured",
+      tagged.length === 1
+        ? `Clip captured · ${spaceLabels[resolveClipSpace(tagged[0])]}`
+        : `${tagged.length} clips captured`,
     );
   }
   async function capture() {
     try {
-      await add(await readClipboard());
+      await add(await readClipboard(captureSpace));
     } catch (e) {
       notify(
         e instanceof DOMException
@@ -593,7 +652,7 @@ export default function App() {
           ) {
             setPendingCopy({ items: list, index, plainOnly });
             notify(
-              `Browser paused sequential copy at ${index + 1} of ${list.length}. Click “Copy next” when back in this tab.`,
+              `Browser paused sequential copy at ${index + 1} of ${list.length}. Click "Copy next" when back in this tab.`,
             );
             return;
           }
@@ -653,6 +712,7 @@ export default function App() {
                 updated: clipTimestamp(incoming),
                 pinned: incoming.pinned,
                 tags: incoming.tags,
+                space: resolveClipSpace(incoming),
                 syncedViaRelay: true,
                 ...(incoming.otpInfo ? { otpInfo: incoming.otpInfo } : {}),
                 ...(incoming.expiresAtMs
@@ -716,7 +776,10 @@ export default function App() {
     } else {
       anchorRef.current = item.id;
       rangeBaseRef.current = [];
-      setExpandedId((prev) => (prev === item.id ? "" : item.id));
+      // On compact mobile viewports (<768px), tapping opens the slide-over Detail Stage.
+      if (typeof window !== "undefined" && window.innerWidth < 768) {
+        setInspectorOpen(true);
+      }
     }
   }
 
@@ -730,7 +793,7 @@ export default function App() {
     paste(e: ClipboardEvent) {
       if (editable(e.target) || welcome || confirmRemove || !e.clipboardData)
         return;
-      const clips = transferred(e.clipboardData);
+      const clips = transferred(e.clipboardData, captureSpace);
       if (clips.length) {
         e.preventDefault();
         void add(clips).catch(() => {});
@@ -749,17 +812,25 @@ export default function App() {
       }
       if (mod && !e.altKey && e.key === ",") {
         e.preventDefault();
-        go("settings");
+        go(page === "settings" ? "history" : "settings");
+        return;
+      }
+      // CD-18: Cmd+` / Ctrl+` cycles Space filter (Personal -> Work -> All)
+      if (mod && e.key === "`") {
+        e.preventDefault();
+        setPage("history");
+        setSpaceFilter((prev) =>
+          prev === "personal" ? "work" : prev === "work" ? "all" : "personal",
+        );
         return;
       }
       if (e.key === "Escape") {
-        // Progressive Escape: receipt flyout -> deep inspector -> mobile nav -> search -> multi-selection -> expanded accordion.
-        if (receiptOpenId) {
+        if (moreFiltersOpen) {
+          setMoreFiltersOpen(false);
+        } else if (receiptOpenId) {
           setReceiptOpenId("");
         } else if (inspectorOpen) {
           setInspectorOpen(false);
-        } else if (nav) {
-          setNav(false);
         } else if (query) {
           search("");
         } else if (ordered.length || pendingCopy) {
@@ -776,7 +847,6 @@ export default function App() {
       }
       if (
         page !== "history" ||
-        inspectorOpen ||
         (editable(e.target) && e.target !== searchInput.current)
       )
         return;
@@ -832,6 +902,12 @@ export default function App() {
         return;
       }
       if (editable(e.target)) return;
+      // CD-03: Bare X toggles selection in Main Split list
+      if (e.key.toLowerCase() === "x" && !mod && !e.altKey && current && !interactive) {
+        e.preventDefault();
+        toggle(current.id);
+        return;
+      }
       if (e.key === " " && current && !interactive) {
         e.preventDefault();
         setReceiptOpenId("");
@@ -868,45 +944,41 @@ export default function App() {
     };
   }, []);
 
-  const title =
-    filter === "all"
-      ? "Live Stream"
-      : filter === "pinned"
-        ? "Pinned"
-        : smartLensLabels[filter];
   const status = syncing
     ? "E2EE · syncing"
     : session
-      ? "E2EE · via relay"
-      : "Local only";
+      ? "E2EE · relay"
+      : "Local E2EE";
   const statusDetail = session
     ? `End-to-end encrypted via ${session.base}. Keys stay in this browser tab.`
     : "End-to-end encrypted locally in this browser. Connect a relay to sync with your Circle.";
-  const filters: Filter[] = ["all", "pinned", ...smartLenses];
-  function filterButton(f: Filter) {
-    const Icon =
-      f === "all" ? History : f === "pinned" ? Pin : smartLensGlyphs[f];
-    return (
-      <button
-        type="button"
-        key={f}
-        onClick={() => go("history", f)}
-        aria-current={page === "history" && filter === f ? "page" : undefined}
-        className={page === "history" && filter === f ? "active" : ""}
-      >
-        <Icon aria-hidden="true" />
-        {f === "all"
-          ? "Live Stream"
-          : f === "pinned"
-            ? "Pinned"
-            : smartLensLabels[f]}
-        <small>{filterCounts[f]}</small>
-      </button>
-    );
-  }
+
+  // CD-09: Responsive toolbar chips (2FA auto-hides when 0; More holds overflow)
+  const primaryChips: Array<{ id: Filter; label: string; hideMd?: boolean }> = [
+    { id: "all", label: "All" },
+    ...(filterCounts.codes > 0 || filter === "codes"
+      ? [{ id: "codes" as const, label: "2FA" }]
+      : []),
+    { id: "media", label: smartLensShortLabels.media },
+    { id: "web_contacts", label: smartLensShortLabels.web_contacts },
+    { id: "dev_design", label: smartLensShortLabels.dev_design, hideMd: true },
+    { id: "files", label: smartLensShortLabels.files, hideMd: true },
+  ];
+  const overflowChips: Array<{ id: Filter; label: string }> = [
+    { id: "pinned", label: "Pinned" },
+    { id: "notes", label: smartLensLabels.notes },
+    { id: "dev_design", label: smartLensLabels.dev_design },
+    { id: "files", label: smartLensLabels.files },
+  ];
+  const overflowActive = filter === "pinned" || filter === "notes";
+
   return (
     <div
-      className="app"
+      className="app aether-shell"
+      data-space={spaceFilter}
+      onClick={() => {
+        if (moreFiltersOpen) setMoreFiltersOpen(false);
+      }}
       onDragOver={(e) => {
         if (
           !welcome &&
@@ -925,61 +997,126 @@ export default function App() {
       onDrop={(e) => {
         e.preventDefault();
         setDrag(false);
-        if (!welcome) void add(transferred(e.dataTransfer)).catch(() => {});
+        if (!welcome)
+          void add(transferred(e.dataTransfer, captureSpace)).catch(() => {});
       }}
     >
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {srAnnouncement}
       </div>
-      <header>
-        <button
-          type="button"
-          className="icon menu"
-          onClick={() => setNav(!nav)}
-          aria-label="Show navigation"
-          aria-expanded={nav}
-        >
-          <Menu aria-hidden="true" />
-        </button>
-        <div className="brand">
-          <img src="./icon.svg" alt="" />
-          UniSync <span>Web</span>
-        </div>
-        <button
-          type="button"
-          className={"status " + (session ? "connected" : "")}
-          title={statusDetail}
-          aria-label={statusDetail}
-          onClick={() => go("relay")}
-        >
-          {session ? (
-            <ShieldCheck aria-hidden="true" />
-          ) : (
-            <LockKeyhole aria-hidden="true" />
-          )}
-          <span>{status}</span>
-        </button>
-        <div className="header-tools">
-          <button type="button" className="header-search" onClick={focusSearch}>
-            <Search aria-hidden="true" />
-            Search{" "}
-            <kbd>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl"} K</kbd>
-          </button>
+
+      {/* =================================================================
+          ROW 1 — LOCKED 46px TOP BAR (Brand · Space Filter · Controls)
+          ================================================================= */}
+      <header className="top-bar">
+        <div className="top-left">
           <button
             type="button"
-            className="primary"
+            className="brand brand-btn"
+            onClick={() => go("history")}
+            title="UniSync Web Companion"
+          >
+            <BrandPrismMark size={20} />
+            <span className="brand-name">UniSync</span>
+            <span className="brand-tag hide-sm">Web</span>
+          </button>
+
+          <div
+            className="seg space-filter-seg"
+            role="tablist"
+            aria-label="Space filter"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={page === "history" && spaceFilter === "personal"}
+              className={
+                page === "history" && spaceFilter === "personal" ? "on-em" : ""
+              }
+              title={`Personal Space (${MOD_GLYPH}\`)`}
+              onClick={() => {
+                setPage("history");
+                setSpaceFilter("personal");
+              }}
+            >
+              <SpaceGlyph space="personal" size={8} />
+              <span>Personal</span>
+              <span className="seg-cnt mono">{spaceCounts.personal}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={page === "history" && spaceFilter === "work"}
+              className={
+                page === "history" && spaceFilter === "work" ? "on-work" : ""
+              }
+              title={`Work Space (${MOD_GLYPH}\`)`}
+              onClick={() => {
+                setPage("history");
+                setSpaceFilter("work");
+              }}
+            >
+              <SpaceGlyph
+                space="work"
+                variant="icon"
+                size={12}
+                active={page === "history" && spaceFilter === "work"}
+              />
+              <span>Work</span>
+              <span className="seg-cnt mono">{spaceCounts.work}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={page === "history" && spaceFilter === "all"}
+              className={
+                page === "history" && spaceFilter === "all" ? "on" : ""
+              }
+              title={`All Spaces (${MOD_GLYPH}\`)`}
+              onClick={() => {
+                setPage("history");
+                setSpaceFilter("all");
+              }}
+            >
+              <SpaceGlyph space="both" size={8} />
+              <span>All</span>
+              <span className="seg-cnt mono hide-sm">{spaceCounts.all}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="top-right">
+          <button
+            type="button"
+            className={"btn pill status-pill " + (session ? "em" : "")}
+            title={statusDetail}
+            aria-label={statusDetail}
+            onClick={() => go("relay")}
+          >
+            {session ? (
+              <ShieldCheckIcon size={13} active />
+            ) : (
+              <LockIcon size={12} />
+            )}
+            <span className="hide-sm">{status}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn pri pill"
             aria-label="Capture clipboard"
             title="Capture clipboard"
             onClick={capture}
             disabled={!ready}
           >
-            <Zap aria-hidden="true" />
-            <span>Capture now</span>
+            <BoltIcon size={13} active />
+            <span className="hide-sm">Capture</span>
           </button>
+
           {session && (
             <button
               type="button"
-              className="icon"
+              className="btn icon-only"
               title="Lock relay"
               aria-label="Lock relay"
               onClick={() => {
@@ -987,320 +1124,478 @@ export default function App() {
                 notify("Relay locked.");
               }}
             >
-              <LockKeyhole aria-hidden="true" />
+              <LockIcon size={13} />
             </button>
           )}
-        </div>
-      </header>
-      <div className="workspace">
-        {nav && (
-          <button
-            type="button"
-            className="backdrop"
-            aria-label="Close navigation"
-            onClick={() => setNav(false)}
-          />
-        )}
-        <nav className={nav ? "rail open" : "rail"} aria-label="Workspace">
-          <div className="section-label">Workspace</div>
-          {filters.slice(0, 2).map(filterButton)}
-          <div className="section-label">Smart Views</div>
-          {filters.slice(2).map(filterButton)}
-          <div className="rail-end">
-            <hr />
-            {destinations.map(({ id, name, Icon }) => (
-              <button
-                type="button"
-                key={id}
-                aria-current={page === id ? "page" : undefined}
-                className={page === id ? "active" : ""}
-                onClick={() => go(id)}
-              >
-                <Icon aria-hidden="true" />
-                {name}
-              </button>
-            ))}
-          </div>
-        </nav>
-        {page === "history" ? (
-          <>
-            <main className="feed">
-              <div className="stream-shell">
-                <div className="feed-head">
-                  <div className="heading">
-                    <h1>{title}</h1>
-                    <span className="count">{visible.length}</span>
-                    <span className="stream-hint">
-                      Click or <kbd>Space</kbd> to expand · <kbd>↵</kbd> copy
-                    </span>
-                  </div>
-                  <label className="search">
-                    <Search aria-hidden="true" />
-                    <input
-                      ref={searchInput}
-                      value={query}
-                      onChange={(e) => search(e.target.value)}
-                      type="search"
-                      placeholder="Filter clipboard, URLs, colors, OTPs, files…"
-                      aria-label="Search clipboard"
-                    />
-                    <kbd>/</kbd>
-                  </label>
-                </div>
-                <div className="feed-list">
-                  {failure && (
-                    <div className="vault-alert" role="alert">
-                      <p>{failure}</p>
-                      <div className="actions">
-                        <button type="button" onClick={() => void reload()}>
-                          Retry
-                        </button>
-                        <button
-                          type="button"
-                          className="danger"
-                          onClick={() =>
-                            void resetVault()
-                              .then(({ clips }) => {
-                                setItems(clips);
-                                setCorrupted(0);
-                                setFailure("");
-                                setReady(true);
-                                notify("Local encrypted vault reset.");
-                              })
-                              .catch((e) => setFailure(String(e)))
-                          }
-                        >
-                          Reset local vault
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {corrupted > 0 && !failure && (
-                    <div className="vault-alert" role="status">
-                      <p>
-                        {corrupted} unreadable{" "}
-                        {corrupted === 1 ? "entry was" : "entries were"} skipped
-                        while opening local storage. Your other clips are
-                        intact.
-                      </p>
-                    </div>
-                  )}
-                  {(multi.length > 0 || pendingCopy) && (
-                    <div className="selection-bar">
-                      {pendingCopy ? (
-                        <>
-                          <button
-                            type="button"
-                            className="primary"
-                            disabled={copying}
-                            onClick={() =>
-                              void copy(
-                                pendingCopy.items,
-                                pendingCopy.plainOnly,
-                                pendingCopy.index,
-                              )
-                            }
-                          >
-                            <Copy aria-hidden="true" />
-                            Copy next ({pendingCopy.index + 1} of{" "}
-                            {pendingCopy.items.length})
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPendingCopy(null)}
-                          >
-                            Stop
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="primary"
-                            disabled={copying}
-                            onClick={() => void copy(multi)}
-                          >
-                            <Copy aria-hidden="true" />
-                            Copy {multi.length} in order
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOrdered([]);
-                              anchorRef.current = null;
-                              rangeBaseRef.current = [];
-                            }}
-                          >
-                            Clear
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                  <div className="stream-list">
-                    {sections.map((section) => (
-                      <div key={section.key} className="stream-group">
-                        <div className="group-lbl">{section.label}</div>
-                        {section.items.map((item) => (
-                          <InlineClipRow
-                            key={item.id}
-                            item={item}
-                            focused={current?.id === item.id}
-                            expanded={expandedId === item.id}
-                            receiptOpen={receiptOpenId === item.id}
-                            order={multi.findIndex((i) => i.id === item.id)}
-                            clockNow={clockNow}
-                            relayConnected={Boolean(session)}
-                            syncing={syncing}
-                            onFocusSelect={select}
-                            onRowClick={handleRowClick}
-                            onToggleOrder={toggle}
-                            onToggleReceipt={(id) =>
-                              setReceiptOpenId((prev) =>
-                                prev === id ? "" : id,
-                              )
-                            }
-                            onCloseReceipt={() => setReceiptOpenId("")}
-                            onCopy={(i, p) => void copy([i], p)}
-                            onCopyValue={copyValue}
-                            onCopyAndBurnOtp={copyAndBurnOtp}
-                            onBurnOtp={burnOtp}
-                            onDismissOtp={dismissOtp}
-                            onTogglePin={(i) =>
-                              update(i, { pinned: !i.pinned })
-                            }
-                            onRemove={remove}
-                            onOpenInspector={(i) => {
-                              select(i.id);
-                              setInspectorOpen(true);
-                            }}
-                            onSendRelay={
-                              session ? (i) => void transfer(i) : undefined
-                            }
-                          />
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                  {!visible.length && !failure && (
-                    <div className="empty">
-                      <ClipboardList aria-hidden="true" />
-                      <h2>
-                        {ready
-                          ? query
-                            ? "No matching clips"
-                            : "No clips here"
-                          : "Opening workspace…"}
-                      </h2>
-                      {ready && (
-                        <>
-                          <p>
-                            {query
-                              ? "Try a different search or clear your filter to browse all clips."
-                              : "Capture your clipboard, paste with Ctrl/⌘+V, or drop a file below."}
-                          </p>
-                          {query ? (
-                            <button type="button" onClick={() => search("")}>
-                              Clear search
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="primary"
-                              onClick={capture}
-                            >
-                              <Zap aria-hidden="true" />
-                              Capture now
-                            </button>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
+
+          <div className="top-nav-icons hide-mobile" role="navigation" aria-label="Workspace pages">
+            {destinations.map(({ id, name, Icon }) => {
+              const isCurrent = page === id;
+              return (
                 <button
                   type="button"
-                  className="dropzone"
-                  onClick={() => upload.current?.click()}
+                  key={id}
+                  className={"btn icon-only" + (isCurrent ? " on-nav" : "")}
+                  title={name}
+                  aria-label={name}
+                  aria-current={isCurrent ? "page" : undefined}
+                  onClick={() => go(isCurrent ? "history" : id)}
                 >
-                  <Upload aria-hidden="true" />
-                  <span>
-                    Paste or drop here <small>or choose a file</small>
+                  <Icon size={14} active={isCurrent} />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </header>
+
+      {/* =================================================================
+          ROW 2 — LOCKED 46px FEED TOOLBAR (Search + Responsive Chips)
+          Zero cluttered 3rd row, zero horizontal scrollbar (CD-09).
+          ================================================================= */}
+      {page === "history" && (
+        <div
+          className="dash-toolbar"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <label className="search-box">
+            <SearchIcon size={13} color="var(--us-ink-3)" />
+            <input
+              ref={searchInput}
+              value={query}
+              onChange={(e) => search(e.target.value)}
+              type="search"
+              placeholder="Search clips, URLs, colors, OTPs, files…"
+              aria-label="Search clipboard"
+            />
+            {query ? (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="Clear search"
+                onClick={() => search("")}
+              >
+                <CloseIcon size={11} />
+              </button>
+            ) : (
+              <kbd className="hide-sm">/</kbd>
+            )}
+          </label>
+
+          <div className="filter-strip" role="group" aria-label="Content filters">
+            {primaryChips.map((chip) => {
+              const isActive = filter === chip.id;
+              const isOtpChip = chip.id === "codes";
+              const ChipIcon =
+                chip.id === "all"
+                  ? ClockIcon
+                  : chip.id === "pinned"
+                    ? PinIcon
+                    : smartLensGlyphs[chip.id];
+              return (
+                <button
+                  type="button"
+                  key={chip.id}
+                  aria-pressed={isActive}
+                  className={
+                    "fchip" +
+                    (isActive ? " on" : "") +
+                    (isOtpChip ? " otp-chip" : "") +
+                    (chip.hideMd ? " hide-md" : "")
+                  }
+                  onClick={() => setFilter(chip.id)}
+                >
+                  <ChipIcon size={12} active={isActive} />
+                  <span>{chip.label}</span>
+                  {chip.id !== "all" && filterCounts[chip.id] > 0 && (
+                    <span className="fchip-cnt mono">
+                      {filterCounts[chip.id]}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            <div className="more-wrap">
+              <button
+                type="button"
+                className={"fchip" + (overflowActive ? " on" : "")}
+                aria-expanded={moreFiltersOpen}
+                aria-haspopup="menu"
+                onClick={() => setMoreFiltersOpen((v) => !v)}
+              >
+                <span>
+                  {filter === "pinned"
+                    ? "Pinned"
+                    : filter === "notes"
+                      ? "Notes"
+                      : "More"}
+                </span>
+                <ChevronDownIcon size={11} />
+              </button>
+              {moreFiltersOpen && (
+                <div className="dropdown-menu" role="menu">
+                  {overflowChips.map((chip) => {
+                    const isActive = filter === chip.id;
+                    const ChipIcon =
+                      chip.id === "pinned"
+                        ? PinIcon
+                        : chip.id === "all"
+                          ? ClockIcon
+                          : smartLensGlyphs[chip.id];
+                    return (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        key={chip.id}
+                        className={"dropdown-item" + (isActive ? " on" : "")}
+                        onClick={() => {
+                          setFilter(chip.id);
+                          setMoreFiltersOpen(false);
+                        }}
+                      >
+                        <span className="row">
+                          <ChipIcon size={13} active={isActive} />
+                          <span>{chip.label}</span>
+                        </span>
+                        <span className="mono muted">
+                          {filterCounts[chip.id]}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================
+          MAIN STAGE — MASTER–DETAIL SPLIT OR SUBPAGE
+          ================================================================= */}
+      {page === "history" ? (
+        <div className="split-layout">
+          <main className="master-pane" aria-label="Clipboard stream">
+            <div className="master-scroll">
+              {failure && (
+                <div className="vault-alert" role="alert">
+                  <p>{failure}</p>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => void reload()}
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm rose"
+                      onClick={() =>
+                        void resetVault()
+                          .then(({ clips }) => {
+                            setItems(clips);
+                            setCorrupted(0);
+                            setFailure("");
+                            setReady(true);
+                            notify("Local encrypted vault reset.");
+                          })
+                          .catch((e) => setFailure(String(e)))
+                      }
+                    >
+                      Reset local vault
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {corrupted > 0 && !failure && (
+                <div className="vault-alert" role="status">
+                  <p>
+                    {corrupted} unreadable{" "}
+                    {corrupted === 1 ? "entry was" : "entries were"} skipped
+                    while opening local storage. Your other clips are intact.
+                  </p>
+                </div>
+              )}
+
+              <div className="stream-list">
+                {sections.map((section) => (
+                  <div key={section.key} className="stream-group">
+                    <div className="group-lbl">
+                      <span>{section.label}</span>
+                      <span className="mono">{section.items.length}</span>
+                    </div>
+                    {section.items.map((item) => (
+                      <InlineClipRow
+                        key={item.id}
+                        item={item}
+                        focused={current?.id === item.id}
+                        expanded={expandedId === item.id}
+                        receiptOpen={receiptOpenId === item.id}
+                        order={multi.findIndex((i) => i.id === item.id)}
+                        hasSelection={multi.length > 0}
+                        clockNow={clockNow}
+                        relayConnected={Boolean(session)}
+                        syncing={syncing}
+                        onFocusSelect={select}
+                        onRowClick={handleRowClick}
+                        onToggleExpand={(id) =>
+                          setExpandedId((prev) => (prev === id ? "" : id))
+                        }
+                        onToggleOrder={toggle}
+                        onToggleReceipt={(id) =>
+                          setReceiptOpenId((prev) => (prev === id ? "" : id))
+                        }
+                        onCloseReceipt={() => setReceiptOpenId("")}
+                        onCopy={(i, p) => void copy([i], p)}
+                        onCopyValue={copyValue}
+                        onCopyAndBurnOtp={copyAndBurnOtp}
+                        onBurnOtp={burnOtp}
+                        onDismissOtp={dismissOtp}
+                        onTogglePin={(i) => update(i, { pinned: !i.pinned })}
+                        onChangeSpace={(i, target) => {
+                          update(i, { space: target });
+                          notify(`Moved to ${spaceLabels[target]} Space`);
+                        }}
+                        onRemove={remove}
+                        onOpenInspector={(i) => {
+                          select(i.id);
+                          setInspectorOpen(true);
+                        }}
+                        onSendRelay={
+                          session ? (i) => void transfer(i) : undefined
+                        }
+                      />
+                    ))}
+                  </div>
+                ))}
+              </div>
+
+              {!visible.length && !failure && (
+                <div className="empty">
+                  <ClipboardIcon size={30} active color="var(--us-ink-3)" />
+                  <h2>
+                    {ready
+                      ? query || filter !== "all" || spaceFilter !== "all"
+                        ? "No matching clips"
+                        : "No clips yet"
+                      : "Opening workspace…"}
+                  </h2>
+                  {ready && (
+                    <>
+                      <p>
+                        {query
+                          ? "Try a different search or clear your filters."
+                          : spaceFilter !== "all"
+                            ? `No clips in ${spaceLabels[spaceFilter]} Space yet. Capture here or switch to All Spaces.`
+                            : "Capture your clipboard, paste with Ctrl/Cmd+V, or drop a file below."}
+                      </p>
+                      <div className="actions" style={{ justifyContent: "center" }}>
+                        {(query || filter !== "all" || spaceFilter !== "all") && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                              search("");
+                              setFilter("all");
+                              setSpaceFilter("all");
+                            }}
+                          >
+                            Show all clips
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn pri"
+                          onClick={capture}
+                        >
+                          <BoltIcon size={13} active />
+                          Capture now
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="dropzone"
+              onClick={() => upload.current?.click()}
+            >
+              <UploadIcon size={14} color="var(--us-sig-em)" />
+              <span className="trunc">
+                Paste or drop into {spaceLabels[captureSpace]}
+              </span>
+              <kbd>{MOD_GLYPH}V</kbd>
+            </button>
+          </main>
+
+          <Inspector
+            key={current?.id ?? "empty"}
+            item={current}
+            open={inspectorOpen}
+            relayConnected={Boolean(session)}
+            close={() => setInspectorOpen(false)}
+            change={(item) => {
+              if (!current) return;
+              const changes: Partial<Clip> = {};
+              if (item.text !== current.text) changes.text = item.text;
+              if (item.pinned !== current.pinned) changes.pinned = item.pinned;
+              if (item.tags !== current.tags) changes.tags = item.tags;
+              if (item.space !== current.space) changes.space = item.space;
+              update(item, changes);
+            }}
+            copy={(i, p) => void copy([i], p)}
+            promote={(i) => void promote(i)}
+            remove={remove}
+            burnOtp={burnOtp}
+            dismissOtp={dismissOtp}
+            send={session ? (i) => void transfer(i) : undefined}
+            syncing={syncing}
+            notify={notify}
+          />
+
+          {(multi.length > 0 || pendingCopy) && (
+            <div className="selection-dock" role="region" aria-label="Selection actions">
+              {pendingCopy ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn pri sm"
+                    disabled={copying}
+                    onClick={() =>
+                      void copy(
+                        pendingCopy.items,
+                        pendingCopy.plainOnly,
+                        pendingCopy.index,
+                      )
+                    }
+                  >
+                    <CopyIcon size={12} />
+                    Copy next ({pendingCopy.index + 1} of{" "}
+                    {pendingCopy.items.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setPendingCopy(null)}
+                  >
+                    Stop
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="mono dock-count">
+                    {multi.length} selected
                   </span>
-                  <kbd>
-                    {navigator.platform.includes("Mac") ? "⌘" : "Ctrl"} V
-                  </kbd>
+                  <button
+                    type="button"
+                    className="btn pri sm"
+                    disabled={copying}
+                    onClick={() => void copy(multi)}
+                  >
+                    <CopyIcon size={12} />
+                    Copy in order
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm em"
+                    onClick={() => updateBatchSpace(multi, "personal")}
+                  >
+                    <SpaceGlyph space="personal" size={8} />
+                    Personal
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm work"
+                    onClick={() => updateBatchSpace(multi, "work")}
+                  >
+                    <SpaceGlyph space="work" variant="icon" size={11} />
+                    Work
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    onClick={() => {
+                      setOrdered([]);
+                      anchorRef.current = null;
+                      rangeBaseRef.current = [];
+                    }}
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        <main className="page-wrap">
+          {page === "relay" ? (
+            <RelayPanel
+              session={session}
+              syncing={syncing}
+              onConnect={setSession}
+              refresh={() => void transfer()}
+            />
+          ) : page === "downloads" ? (
+            <Downloads />
+          ) : (
+            <section className="page">
+              <div className="page-icon">
+                <SettingsIcon size={20} active />
+              </div>
+              <h1>Settings</h1>
+              <div className="panel">
+                <Appearance value={appearance} />
+              </div>
+              <div className="panel">
+                <h2>
+                  <ShieldCheckIcon size={16} active color="var(--us-sig-em)" />
+                  Browser workspace
+                </h2>
+                <p>
+                  {active.length} clips stored locally in encrypted browser
+                  storage ({spaceCounts.personal} Personal · {spaceCounts.work}{" "}
+                  Work).
+                </p>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setWelcome(true)}
+                >
+                  About local storage
                 </button>
               </div>
-            </main>
-            <Inspector
-              key={current?.id}
-              item={current}
-              open={inspectorOpen}
-              relayConnected={Boolean(session)}
-              close={() => setInspectorOpen(false)}
-              change={(item) => {
-                if (!current) return;
-                const changes: Partial<Clip> = {};
-                if (item.text !== current.text) changes.text = item.text;
-                if (item.pinned !== current.pinned)
-                  changes.pinned = item.pinned;
-                if (item.tags !== current.tags) changes.tags = item.tags;
-                update(item, changes);
-              }}
-              copy={(i, p) => void copy([i], p)}
-              promote={(i) => void promote(i)}
-              remove={remove}
-              burnOtp={burnOtp}
-              dismissOtp={dismissOtp}
-              send={session ? (i) => void transfer(i) : undefined}
-              syncing={syncing}
-              notify={notify}
-            />
-          </>
-        ) : (
-          <main className="page-wrap">
-            {page === "relay" ? (
-              <RelayPanel
-                session={session}
-                syncing={syncing}
-                onConnect={setSession}
-                refresh={() => void transfer()}
-              />
-            ) : page === "downloads" ? (
-              <Downloads />
-            ) : (
-              <section className="page">
-                <div className="page-icon">
-                  <Settings aria-hidden="true" />
-                </div>
-                <h1>Settings</h1>
-                <div className="panel">
-                  <Appearance value={appearance} />
-                </div>
-                <div className="panel">
-                  <h2>
-                    <ShieldCheck aria-hidden="true" />
-                    Browser workspace
-                  </h2>
-                  <p>
-                    {active.length} clips stored locally in encrypted browser
-                    storage.
-                  </p>
-                  <button type="button" onClick={() => setWelcome(true)}>
-                    About local storage
-                  </button>
-                </div>
-              </section>
-            )}
-          </main>
-        )}
-      </div>
-      <footer>
-        <LockKeyhole aria-hidden="true" /> Zero-knowledge E2EE: your relay only
-        sees ciphertext. Keys never leave this browser.{" "}
-        <span>UniSync Web</span>
+            </section>
+          )}
+        </main>
+      )}
+
+      {/* =================================================================
+          BOTTOM STATUS BAR (38px)
+          ================================================================= */}
+      <footer className="status-bar">
+        <span className="row status-bar-left">
+          <span
+            className={"dot" + (session ? "" : " off")}
+            aria-hidden="true"
+          />
+          <LockIcon size={12} color="var(--us-ink-3)" />
+          <span className="trunc">
+            Zero-knowledge E2EE · Keys stay in this browser
+          </span>
+        </span>
+        <span className="status-bar-hints hide-md mono">
+          {MOD_GLYPH}K Search · {MOD_GLYPH}` Space · ↵ Copy
+        </span>
+        <span className="status-bar-right">UniSync Web</span>
       </footer>
+
       <nav className="bottom-nav" aria-label="Mobile tabs">
         <button
           type="button"
@@ -1308,22 +1603,26 @@ export default function App() {
           aria-current={page === "history" ? "page" : undefined}
           onClick={() => go("history")}
         >
-          <History aria-hidden="true" />
-          Stream
+          <ClockIcon size={16} active={page === "history"} />
+          <span>Stream</span>
         </button>
-        {destinations.map(({ id, name, Icon }) => (
-          <button
-            type="button"
-            key={id}
-            className={page === id ? "active" : ""}
-            aria-current={page === id ? "page" : undefined}
-            onClick={() => go(id)}
-          >
-            <Icon aria-hidden="true" />
-            {name.split(" ")[0]}
-          </button>
-        ))}
+        {destinations.map(({ id, shortName, Icon }) => {
+          const activePage = page === id;
+          return (
+            <button
+              type="button"
+              key={id}
+              className={activePage ? "active" : ""}
+              aria-current={activePage ? "page" : undefined}
+              onClick={() => go(id)}
+            >
+              <Icon size={16} active={activePage} />
+              <span>{shortName}</span>
+            </button>
+          );
+        })}
       </nav>
+
       <input
         hidden
         multiple
@@ -1331,45 +1630,49 @@ export default function App() {
         ref={upload}
         onChange={(e) => {
           const list = Array.from(e.target.files || [], (f) =>
-            fileClip(f, f.name),
+            fileClip(f, f.name, captureSpace),
           );
           e.target.value = "";
           void add(list).catch(() => {});
         }}
       />
+
       {drag && (
         <div className="drop-overlay" aria-hidden="true">
-          <ArrowDownToLine />
-          Drop to capture
+          <DownloadIcon size={28} active color="var(--us-sig-em)" />
+          <span>Drop to capture into {spaceLabels[captureSpace]}</span>
         </div>
       )}
+
       <div className="toasts">
         {removed[0] && (
           <UndoToast key={removed[0].id} item={removed[0]} onUndo={undo} />
         )}
         {notice && (
-          <div role="status" aria-live="polite">
-            <Check aria-hidden="true" />
-            {notice}
+          <div role="status" aria-live="polite" className="toast-pill">
+            <CheckIcon size={13} active color="var(--us-sig-em)" />
+            <span>{notice}</span>
           </div>
         )}
       </div>
+
       <dialog ref={dialog} onCancel={dismiss}>
-        <img src="./icon.svg" width="48" alt="UniSync" />
+        <BrandPrismMark size={40} />
         <h1>Your private clipboard</h1>
         <p>
-          Clips and attachments stay encrypted in this browser. Your browser
-          profile holds the local key. Clearing site data removes the workspace.
+          Clips and attachments stay encrypted in this browser. Organize clips
+          across Personal and Work Spaces, and connect a self-hosted relay when
+          you want to sync encrypted clips with your Circle.
         </p>
         <p>
-          Click any row or press Space to expand inline previews and smart
-          actions. Connect a self-hosted relay when you want to sync encrypted
-          clips with your Circle.
+          Select any clip to inspect rich previews, decode JWTs, convert colors,
+          or reclassify its Space in one click.
         </p>
-        <button type="button" className="primary" onClick={dismiss}>
+        <button type="button" className="btn pri" onClick={dismiss}>
           Open workspace
         </button>
       </dialog>
+
       <dialog
         ref={confirmDialog}
         onCancel={(e) => {
@@ -1378,12 +1681,11 @@ export default function App() {
         }}
       >
         <h1>Remove pinned clip?</h1>
-        <p>
-          This clip is pinned. You can undo the removal for 60 seconds.
-        </p>
+        <p>This clip is pinned. You can undo the removal for 60 seconds.</p>
         <div className="actions">
           <button
             type="button"
+            className="btn"
             autoFocus
             onClick={() => setConfirmRemove(null)}
           >
@@ -1391,7 +1693,7 @@ export default function App() {
           </button>
           <button
             type="button"
-            className="danger"
+            className="btn rose"
             onClick={() => {
               const target = confirmRemove;
               setConfirmRemove(null);

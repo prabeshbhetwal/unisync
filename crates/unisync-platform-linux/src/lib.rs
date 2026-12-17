@@ -9,6 +9,7 @@
 
 pub mod media;
 pub mod state;
+pub mod window;
 
 pub use state::{
     escape_xdg_desktop_exec, evaluate_remote_clipboard_policy, is_attachment_record,
@@ -16,6 +17,12 @@ pub use state::{
     LinuxRemoteRevisionGuard, RemotePastePolicyDecision,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
+pub use window::{
+    command_exists_in_path, detect_overlay_capabilities, detect_wayland_compositor,
+    detect_wayland_compositor_from_env, parse_wm_class_property, resolve_overlay_capabilities_with,
+    LinuxAutoPasteBackend, LinuxAutoPasteCapability, LinuxCursorAnchor, LinuxOverlayAnchorStrategy,
+    LinuxOverlayCapabilities, LinuxWindowInfo, WaylandCompositor,
+};
 
 #[cfg(target_os = "linux")]
 mod desktop;
@@ -49,7 +56,8 @@ pub enum LinuxPlatformError {
     Engine(#[from] unisync_core::EngineError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DisplayBackend {
     Wayland,
     X11,
@@ -1164,4 +1172,10 @@ pub use platform::{
     read_clipboard_snapshot, read_clipboard_text, recognize_text_from_image_bytes, set_autostart,
     simulate_paste_ctrl_v, spawn_linux_clipboard_monitor, write_clipboard_files,
     write_clipboard_image, write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
+};
+
+#[cfg(target_os = "linux")]
+pub use window::{
+    configure_x11_overlay_window, get_linux_cursor_anchor, get_x11_active_window,
+    get_x11_active_window_info, get_x11_cursor_pos, restore_x11_active_window,
 };

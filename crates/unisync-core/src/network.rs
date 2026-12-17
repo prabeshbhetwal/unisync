@@ -2,6 +2,8 @@
 use crate::circle::CircleManager;
 use crate::clock::now_unix_ms;
 use crate::crypto::DeviceIdentity;
+use crate::team_circle::TeamCircleRegistry;
+use crate::team_join::TEAM_NEARBY_EKM_LABEL;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use quinn::{ClientConfig, Endpoint, RecvStream, SendStream, ServerConfig};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ED25519};
@@ -16,14 +18,21 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use unisync_protocol::{
-    decode_payload, encode_frame, DeviceId, EndpointAddr, PlatformKind, TransportTier, WireMessage,
-    MAX_FRAME_SIZE, MDNS_SERVICE_TYPE, PROTOCOL_VERSION, UNISYNC_ALPN,
+    decode_payload, decode_team_payload, encode_frame, encode_team_frame, DeviceId, EndpointAddr,
+    PlatformKind, TeamCircleId, TeamWireMessage, TransportTier, WireMessage, MAX_FRAME_SIZE,
+    MDNS_SERVICE_TYPE, PROTOCOL_VERSION, UNISYNC_ALPN,
 };
+pub use unisync_protocol::{TEAM_DISPATCH_ALPN, TEAM_JOIN_ALPN, TEAM_NEARBY_JOIN_ALPN};
 use zeroize::Zeroizing;
 
 /// ALPN for unpaired devices performing RFC 9382 SPAKE2 pairing over encrypted QUIC.
 pub const UNISYNC_PAIR_ALPN: &[u8] = b"/unisync/pair/1";
 pub(crate) const NEARBY_PAIR_ALPN: &[u8] = b"/unisync/pair/nearby/1";
+
+/// QUIC application error code sent when a non-Personal peer attempts `/unisync/sync/1`.
+pub const QUIC_ERR_UNTRUSTED_PERSONAL_PEER: u32 = 4001;
+/// QUIC application error code sent when a non-Team or revoked peer attempts `/unisync/team/1`.
+pub const QUIC_ERR_UNTRUSTED_TEAM_PEER: u32 = 4003;
 
 /// Default UDP/QUIC listen port (falls back to OS ephemeral port if occupied).
 pub const DEFAULT_QUIC_PORT: u16 = 14129;
@@ -52,6 +61,8 @@ pub enum NetworkError {
     Io(#[from] std::io::Error),
     #[error("peer {0} is not a trusted member of the active circle")]
     UntrustedPeer(DeviceId),
+    #[error("peer {0} is not a trusted member of an authorized team circle")]
+    UntrustedTeamPeer(DeviceId),
 }
 
 /// Discovered peer announcement from mDNS LAN / Mesh VPN discovery.
@@ -349,12 +360,236 @@ impl ClientCertVerifier for CircleCertVerifier {
     }
 }
 
+/// Custom TLS 1.3 verifier pinned strictly to [`TeamCircleRegistry`] for `/unisync/team/*` ALPNs.
+///
+/// Crucially, `TeamPeerVerifier` NEVER consults the Personal [`CircleManager`]: a Personal-only
+/// peer is cryptographically rejected on `/unisync/team/1`, and a Team peer revoked from Circle A
+/// fails verification for Circle A while remaining authorized for Circle B.
+#[derive(Debug, Clone)]
+pub struct TeamPeerVerifier {
+    team_circles: Arc<RwLock<TeamCircleRegistry>>,
+    team_circle_id: Option<TeamCircleId>,
+    allow_unpaired_for_join: bool,
+    expected_peer_ed25519: Option<[u8; 32]>,
+}
+
+impl TeamPeerVerifier {
+    /// Pins a peer strictly to an active, non-dissolved member of `team_circle_id`.
+    pub fn for_circle(
+        team_circles: Arc<RwLock<TeamCircleRegistry>>,
+        team_circle_id: TeamCircleId,
+        expected_peer_ed25519: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            team_circles,
+            team_circle_id: Some(team_circle_id),
+            allow_unpaired_for_join: false,
+            expected_peer_ed25519,
+        }
+    }
+
+    /// Pins a peer to any active, non-dissolved Team Circle in `team_circles`.
+    pub fn for_any_circle(
+        team_circles: Arc<RwLock<TeamCircleRegistry>>,
+        expected_peer_ed25519: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            team_circles,
+            team_circle_id: None,
+            allow_unpaired_for_join: false,
+            expected_peer_ed25519,
+        }
+    }
+
+    /// Permits ephemeral Ed25519 certs strictly for `/unisync/team/join/1` (SPAKE2) or
+    /// `/unisync/team/nearby/1` (Nearby Host Approval).
+    pub fn for_join(team_circles: Arc<RwLock<TeamCircleRegistry>>) -> Self {
+        Self {
+            team_circles,
+            team_circle_id: None,
+            allow_unpaired_for_join: true,
+            expected_peer_ed25519: None,
+        }
+    }
+
+    fn check_peer_cert(&self, cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+        let Some(pub_key) = extract_ed25519_pub_from_cert(cert) else {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        };
+        if self.allow_unpaired_for_join {
+            return Ok(());
+        }
+        if let Some(expected) = self.expected_peer_ed25519 {
+            if pub_key != expected {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ));
+            }
+        }
+        let guard = self.team_circles.read().expect("team_circles lock");
+        let authorized = match self.team_circle_id {
+            Some(tid) => guard.verify_peer_for_circle(tid, &pub_key).is_some(),
+            None => guard.verify_any_circle_peer(&pub_key).is_some(),
+        };
+        if authorized {
+            Ok(())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+}
+
+impl ServerCertVerifier for TeamPeerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.check_peer_cert(end_entity)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+impl ClientCertVerifier for TeamPeerVerifier {
+    fn root_hint_subjects(&self) -> &[RustlsDn] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.check_peer_cert(end_entity)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Incoming QUIC connection authenticated and quarantined strictly by its negotiated ALPN.
+#[derive(Debug)]
+pub enum IncomingConnection {
+    /// Authenticated Personal Circle peer on `/unisync/sync/1` (verified against `CircleManager`).
+    PersonalSync {
+        conn: quinn::Connection,
+        peer_ed25519: [u8; 32],
+        peer_id: DeviceId,
+    },
+    /// Unpaired peer initiating Personal SPAKE2 pairing on `/unisync/pair/1`.
+    PersonalPair {
+        conn: quinn::Connection,
+        peer_ed25519: [u8; 32],
+        peer_id: DeviceId,
+    },
+    /// Unpaired peer initiating Personal Nearby pairing on `/unisync/pair/nearby/1`.
+    PersonalNearbyPair {
+        conn: quinn::Connection,
+        peer_ed25519: [u8; 32],
+        peer_id: DeviceId,
+    },
+    /// Authenticated Team Circle peer on `/unisync/team/1` (verified against `TeamCircleRegistry`).
+    TeamDispatch {
+        conn: quinn::Connection,
+        peer_ed25519: [u8; 32],
+        peer_id: DeviceId,
+        authorized_circles: Vec<TeamCircleId>,
+    },
+    /// Peer initiating Team SPAKE2 Room Code / QR join on `/unisync/team/join/1`.
+    TeamJoin {
+        conn: quinn::Connection,
+        peer_ed25519: [u8; 32],
+        peer_id: DeviceId,
+    },
+    /// Peer initiating Team Nearby Host Approval join on `/unisync/team/nearby/1`.
+    TeamNearbyJoin {
+        conn: quinn::Connection,
+        peer_ed25519: [u8; 32],
+        peer_id: DeviceId,
+    },
+}
+
 /// Direct QUIC (TLS 1.3 mTLS) transport for Tier 1 (LAN) and Tier 2 (Tailscale / WireGuard / ZeroTier).
 pub struct QuicTransport {
     endpoint: Endpoint,
     local_addr: SocketAddr,
     identity: DeviceIdentity,
     circle: Arc<RwLock<Option<CircleManager>>>,
+    team_circles: Arc<RwLock<TeamCircleRegistry>>,
 }
 
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
@@ -366,18 +601,36 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
 
 impl QuicTransport {
     /// Binds a QUIC server+client endpoint using the device's Ed25519 identity cert.
-    /// Accepts both `/unisync/sync/1` (trusted circle peers) and `/unisync/pair/1` (SPAKE2 pairing).
+    /// Accepts Personal ALPNs (`/unisync/sync/1`, `/unisync/pair/1`, `/unisync/pair/nearby/1`)
+    /// and isolated Team ALPNs (`/unisync/team/1`, `/unisync/team/join/1`, `/unisync/team/nearby/1`).
     pub fn bind(
         bind_addr: SocketAddr,
         identity: DeviceIdentity,
         circle: Arc<RwLock<Option<CircleManager>>>,
     ) -> Result<Self, NetworkError> {
+        Self::bind_with_teams(
+            bind_addr,
+            identity,
+            circle,
+            Arc::new(RwLock::new(TeamCircleRegistry::new())),
+        )
+    }
+
+    /// Binds a QUIC server+client endpoint with both the Personal `CircleManager` and
+    /// cryptographically isolated `TeamCircleRegistry`.
+    pub fn bind_with_teams(
+        bind_addr: SocketAddr,
+        identity: DeviceIdentity,
+        circle: Arc<RwLock<Option<CircleManager>>>,
+        team_circles: Arc<RwLock<TeamCircleRegistry>>,
+    ) -> Result<Self, NetworkError> {
         let _ = default_provider().install_default();
         let (cert, key) = build_identity_cert(&identity)?;
 
         // Server accepts client certs (validated by Ed25519 possession in TLS 1.3; circle trust
-        // is enforced per-ALPN: `/unisync/sync/1` requires active circle membership, while
-        // `/unisync/pair/1` gates trust on the SPAKE2 PIN/QR handshake).
+        // is strictly quarantined per-ALPN: `/unisync/sync/1` requires Personal Circle membership,
+        // `/unisync/team/1` requires active Team Circle membership, while pairing/join ALPNs gate
+        // trust on SPAKE2 or Nearby Host Approval).
         let client_verifier = Arc::new(CircleCertVerifier {
             circle: circle.clone(),
             allow_unpaired_for_pake: true,
@@ -394,6 +647,9 @@ impl QuicTransport {
             UNISYNC_ALPN.to_vec(),
             UNISYNC_PAIR_ALPN.to_vec(),
             NEARBY_PAIR_ALPN.to_vec(),
+            TEAM_DISPATCH_ALPN.to_vec(),
+            TEAM_JOIN_ALPN.to_vec(),
+            TEAM_NEARBY_JOIN_ALPN.to_vec(),
         ];
 
         let quic_server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
@@ -421,6 +677,7 @@ impl QuicTransport {
             local_addr,
             identity,
             circle,
+            team_circles,
         })
     }
 
@@ -432,7 +689,11 @@ impl QuicTransport {
         &self.endpoint
     }
 
-    /// Dials a trusted circle peer pinned strictly to `expected_peer_ed25519` over TLS 1.3 mTLS.
+    pub fn team_circles(&self) -> &Arc<RwLock<TeamCircleRegistry>> {
+        &self.team_circles
+    }
+
+    /// Dials a trusted Personal Circle peer pinned strictly to `expected_peer_ed25519` over `/unisync/sync/1`.
     pub async fn connect_trusted_peer(
         &self,
         addr: SocketAddr,
@@ -475,6 +736,182 @@ impl QuicTransport {
             .map_err(|e| NetworkError::Quic(e.to_string()))
     }
 
+    /// Dials an authenticated Team Circle peer over `/unisync/team/1`, pinned strictly via
+    /// [`TeamPeerVerifier`] to `team_circle_id` and `expected_peer_ed25519`.
+    /// Personal-only peers (or peers revoked from `team_circle_id`) fail TLS 1.3 verification.
+    pub async fn connect_team_peer(
+        &self,
+        addr: SocketAddr,
+        team_circle_id: TeamCircleId,
+        expected_peer_ed25519: [u8; 32],
+    ) -> Result<quinn::Connection, NetworkError> {
+        let verifier = Arc::new(TeamPeerVerifier::for_circle(
+            self.team_circles.clone(),
+            team_circle_id,
+            Some(expected_peer_ed25519),
+        ));
+        let client_cfg = self.build_team_client_config(vec![TEAM_DISPATCH_ALPN.to_vec()], verifier)?;
+        self.endpoint
+            .connect_with(client_cfg, addr, "unisync.local")
+            .map_err(|e| NetworkError::Quic(e.to_string()))?
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))
+    }
+
+    /// Dials a Team Host over `/unisync/team/join/1` for SPAKE2 Room Code / QR joining.
+    pub async fn connect_team_join(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<quinn::Connection, NetworkError> {
+        let verifier = Arc::new(TeamPeerVerifier::for_join(self.team_circles.clone()));
+        let client_cfg = self.build_team_client_config(vec![TEAM_JOIN_ALPN.to_vec()], verifier)?;
+        self.endpoint
+            .connect_with(client_cfg, addr, "unisync.local")
+            .map_err(|e| NetworkError::Quic(e.to_string()))?
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))
+    }
+
+    /// Dials a Team Host over `/unisync/team/nearby/1` for LAN-only Nearby Host Approval.
+    pub async fn connect_team_nearby(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<quinn::Connection, NetworkError> {
+        let verifier = Arc::new(TeamPeerVerifier::for_join(self.team_circles.clone()));
+        let client_cfg =
+            self.build_team_client_config(vec![TEAM_NEARBY_JOIN_ALPN.to_vec()], verifier)?;
+        self.endpoint
+            .connect_with(client_cfg, addr, "unisync.local")
+            .map_err(|e| NetworkError::Quic(e.to_string()))?
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))
+    }
+
+    /// Verifies that `peer_ed25519` is currently an active, non-dissolved member of `team_circle_id`.
+    pub fn verify_team_peer_for_circle(
+        &self,
+        team_circle_id: TeamCircleId,
+        peer_ed25519: &[u8; 32],
+    ) -> Result<DeviceId, NetworkError> {
+        let guard = self.team_circles.read().expect("team_circles lock");
+        guard
+            .verify_peer_for_circle(team_circle_id, peer_ed25519)
+            .ok_or_else(|| NetworkError::UntrustedTeamPeer(DeviceId::from_ed25519_pub(peer_ed25519)))
+    }
+
+    /// Classifies an accepted QUIC connection by negotiated ALPN and enforces strict Personal-vs-Team
+    /// trust quarantine BEFORE any application stream is handled:
+    /// - `/unisync/sync/1` checks ONLY `self.circle` (Personal `CircleManager`).
+    /// - `/unisync/team/1` checks ONLY `self.team_circles` (`TeamCircleRegistry`).
+    ///
+    /// Unauthorized connections are closed immediately with `QUIC_ERR_UNTRUSTED_PERSONAL_PEER` (4001)
+    /// or `QUIC_ERR_UNTRUSTED_TEAM_PEER` (4003).
+    pub fn classify_and_authorize_incoming(
+        &self,
+        conn: quinn::Connection,
+    ) -> Result<IncomingConnection, NetworkError> {
+        let alpn = Self::negotiated_alpn(&conn);
+        let Some((peer_ed25519, peer_id)) = Self::peer_identity_from_connection(&conn) else {
+            conn.close(3u32.into(), b"missing peer cert");
+            return Err(NetworkError::Tls("missing peer Ed25519 certificate".into()));
+        };
+
+        match alpn.as_deref() {
+            Some(UNISYNC_ALPN) => {
+                let authorized = self
+                    .circle
+                    .read()
+                    .expect("circle lock")
+                    .as_ref()
+                    .is_some_and(|c| c.find_member_by_ed25519(&peer_ed25519).is_some());
+                if !authorized {
+                    conn.close(
+                        QUIC_ERR_UNTRUSTED_PERSONAL_PEER.into(),
+                        b"untrusted personal peer",
+                    );
+                    return Err(NetworkError::UntrustedPeer(peer_id));
+                }
+                Ok(IncomingConnection::PersonalSync {
+                    conn,
+                    peer_ed25519,
+                    peer_id,
+                })
+            }
+            Some(UNISYNC_PAIR_ALPN) => Ok(IncomingConnection::PersonalPair {
+                conn,
+                peer_ed25519,
+                peer_id,
+            }),
+            Some(NEARBY_PAIR_ALPN) => Ok(IncomingConnection::PersonalNearbyPair {
+                conn,
+                peer_ed25519,
+                peer_id,
+            }),
+            Some(TEAM_DISPATCH_ALPN) => {
+                let authorized_circles = self
+                    .team_circles
+                    .read()
+                    .expect("team_circles lock")
+                    .circles_for_peer(&peer_ed25519);
+                if authorized_circles.is_empty() {
+                    conn.close(QUIC_ERR_UNTRUSTED_TEAM_PEER.into(), b"untrusted team peer");
+                    return Err(NetworkError::UntrustedTeamPeer(peer_id));
+                }
+                Ok(IncomingConnection::TeamDispatch {
+                    conn,
+                    peer_ed25519,
+                    peer_id,
+                    authorized_circles,
+                })
+            }
+            Some(TEAM_JOIN_ALPN) => Ok(IncomingConnection::TeamJoin {
+                conn,
+                peer_ed25519,
+                peer_id,
+            }),
+            Some(TEAM_NEARBY_JOIN_ALPN) => Ok(IncomingConnection::TeamNearbyJoin {
+                conn,
+                peer_ed25519,
+                peer_id,
+            }),
+            _ => {
+                conn.close(2u32.into(), b"unknown alpn");
+                Err(NetworkError::Tls("unknown or missing ALPN protocol".into()))
+            }
+        }
+    }
+
+    /// Accepts the next incoming QUIC connection and runs ALPN-scoped authorization via
+    /// [`Self::classify_and_authorize_incoming`].
+    pub async fn accept_authorized(&self) -> Result<Option<IncomingConnection>, NetworkError> {
+        let Some(incoming) = self.endpoint.accept().await else {
+            return Ok(None);
+        };
+        let conn = incoming
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        self.classify_and_authorize_incoming(conn).map(Some)
+    }
+
+    /// Returns the negotiated TLS 1.3 ALPN protocol bytes for a live QUIC connection.
+    pub fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
+        conn.handshake_data()
+            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|h| h.protocol)
+    }
+
+    /// Exports 8 bytes of TLS 1.3 keying material (RFC 5705) bound to `team_circle_id`
+    /// for deriving the 6-digit SAS + 4-tile Visual Verification Motif on `/unisync/team/nearby/1`.
+    pub fn export_team_nearby_ekm(
+        conn: &quinn::Connection,
+        team_circle_id: TeamCircleId,
+    ) -> Result<[u8; 8], NetworkError> {
+        let mut out = [0u8; 8];
+        conn.export_keying_material(&mut out, TEAM_NEARBY_EKM_LABEL, &team_circle_id.0)
+            .map_err(|_| NetworkError::Tls("failed to export TLS keying material".into()))?;
+        Ok(out)
+    }
+
     fn build_client_config(
         &self,
         alpn: Vec<Vec<u8>>,
@@ -487,6 +924,25 @@ impl QuicTransport {
             allow_unpaired_for_pake: allow_unpaired,
             expected_peer_ed25519,
         });
+        self.build_tls_client_config(alpn, verifier, cert, key)
+    }
+
+    fn build_team_client_config(
+        &self,
+        alpn: Vec<Vec<u8>>,
+        verifier: Arc<TeamPeerVerifier>,
+    ) -> Result<ClientConfig, NetworkError> {
+        let (cert, key) = build_identity_cert(&self.identity)?;
+        self.build_tls_client_config(alpn, verifier, cert, key)
+    }
+
+    fn build_tls_client_config(
+        &self,
+        alpn: Vec<Vec<u8>>,
+        verifier: Arc<dyn ServerCertVerifier>,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<ClientConfig, NetworkError> {
         let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| NetworkError::Tls(e.to_string()))?
@@ -546,6 +1002,44 @@ pub async fn read_wire_message(recv: &mut RecvStream) -> Result<Option<WireMessa
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
     Ok(Some(decode_payload(&payload)?))
+}
+
+/// Writes a length-prefixed CBOR [`TeamWireMessage`] onto a `/unisync/team/*` QUIC `SendStream`.
+pub async fn write_team_wire_message(
+    send: &mut SendStream,
+    msg: &TeamWireMessage,
+) -> Result<(), NetworkError> {
+    let framed = encode_team_frame(msg)?;
+    send.write_all(&framed)
+        .await
+        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+    Ok(())
+}
+
+/// Reads a single length-prefixed CBOR [`TeamWireMessage`] from a `/unisync/team/*` QUIC `RecvStream`.
+pub async fn read_team_wire_message(
+    recv: &mut RecvStream,
+) -> Result<Option<TeamWireMessage>, NetworkError> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(NetworkError::Quic(e.to_string())),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(NetworkError::Protocol(
+            unisync_protocol::ProtocolError::FrameTooLarge {
+                size: len,
+                max: MAX_FRAME_SIZE,
+            },
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload)
+        .await
+        .map_err(|e| NetworkError::Quic(e.to_string()))?;
+    Ok(Some(decode_team_payload(&payload)?))
 }
 
 /// Tier 1 LAN / mDNS advertiser and browser (`_unisync._tcp.local.`).

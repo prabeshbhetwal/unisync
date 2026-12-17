@@ -1,17 +1,19 @@
 import { memo, useMemo, useState } from "react";
 import {
-  Ban,
-  ChevronDown,
-  Copy,
-  Download,
-  ExternalLink,
-  Flame,
-  Pin,
-  Send,
-  SlidersHorizontal,
-  Square,
-  Trash2,
-} from "lucide-react";
+  CheckIcon,
+  ChevronDownIcon,
+  CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  ForbiddenIcon,
+  PinIcon,
+  SendIcon,
+  ShieldWarningIcon,
+  SlidersIcon,
+  SpaceGlyph,
+  SwapIcon,
+  TrashIcon,
+} from "../icons";
 import {
   bytes,
   classifySmartLens,
@@ -26,9 +28,12 @@ import {
   httpUrl,
   language,
   prettifyJson,
+  resolveClipSpace,
   smartLensLabels,
+  spaceLabels,
   stripTrackingParams,
   type Clip,
+  type ClipSpace,
 } from "../clips";
 import { ClipView, OtpCountdown, smartLensGlyphs } from "./ClipView";
 import { ReceiptBadge, ReceiptGlyph } from "./ReceiptBadge";
@@ -47,17 +52,37 @@ function formatAge(timestamp: number, nowMs: number) {
           });
 }
 
+function kindBadgeClass(item: Clip, isOtp: boolean): string {
+  if (isOtp) return "kind-badge k-otp";
+  switch (item.kind) {
+    case "image":
+      return "kind-badge k-image";
+    case "code":
+      return "kind-badge k-code";
+    case "url":
+      return "kind-badge k-url";
+    case "file":
+      return "kind-badge k-file";
+    case "color":
+      return "kind-badge k-color";
+    default:
+      return "kind-badge";
+  }
+}
+
 export interface InlineClipRowProps {
   item: Clip;
   focused: boolean;
   expanded: boolean;
   receiptOpen: boolean;
   order: number;
+  hasSelection: boolean;
   clockNow: number;
   relayConnected: boolean;
   syncing: boolean;
   onFocusSelect: (id: string) => void;
   onRowClick: (e: React.MouseEvent, item: Clip) => void;
+  onToggleExpand: (id: string) => void;
   onToggleOrder: (id: string) => void;
   onToggleReceipt: (id: string) => void;
   onCloseReceipt: () => void;
@@ -67,6 +92,7 @@ export interface InlineClipRowProps {
   onBurnOtp: (item: Clip) => void;
   onDismissOtp: (item: Clip) => void;
   onTogglePin: (item: Clip) => void;
+  onChangeSpace: (item: Clip, target: ClipSpace) => void;
   onRemove: (item: Clip) => void;
   onOpenInspector: (item: Clip) => void;
   onSendRelay?: (item: Clip) => void;
@@ -78,11 +104,13 @@ export const InlineClipRow = memo(function InlineClipRow({
   expanded,
   receiptOpen,
   order,
+  hasSelection,
   clockNow,
   relayConnected,
   syncing,
   onFocusSelect,
   onRowClick,
+  onToggleExpand,
   onToggleOrder,
   onToggleReceipt,
   onCloseReceipt,
@@ -92,6 +120,7 @@ export const InlineClipRow = memo(function InlineClipRow({
   onBurnOtp,
   onDismissOtp,
   onTogglePin,
+  onChangeSpace,
   onRemove,
   onOpenInspector,
   onSendRelay,
@@ -100,10 +129,9 @@ export const InlineClipRow = memo(function InlineClipRow({
 
   const lens = classifySmartLens(item);
   const isOtp = Boolean(item.otpInfo && !item.otpDismissed);
+  const space = resolveClipSpace(item);
+  const nextSpace: ClipSpace = space === "work" ? "personal" : "work";
   const Icon = smartLensGlyphs[lens];
-  const iconColor = isOtp
-    ? "var(--accent-fg)"
-    : "var(--contentType-" + item.kind + ")";
 
   const headline = useMemo(() => clipHeadline(item), [item]);
   const quickAction = useMemo(() => getPrimaryQuickAction(item), [item]);
@@ -190,24 +218,29 @@ export const InlineClipRow = memo(function InlineClipRow({
       id={"clip-" + item.id}
       data-focused={focused ? "true" : "false"}
       data-expanded={expanded ? "true" : "false"}
+      data-space={space}
       data-over={receipt.state === "limit" ? "true" : "false"}
       onFocusCapture={() => onFocusSelect(item.id)}
       className={
-        "clip-item" +
-        (focused ? " selected" : "") +
+        "clip-item list-row-card" +
+        (focused ? " on" : "") +
+        (focused && space === "work" ? " work-on" : "") +
         (isOtp ? " otp-card" : "") +
-        (order >= 0 ? " multi-selected" : "")
+        (order >= 0 ? " multi-selected" : "") +
+        (hasSelection ? " has-selection" : "")
       }
     >
       <div className="clip-head">
         <button
           type="button"
           className="card-hit"
+          aria-current={focused ? "true" : undefined}
           aria-expanded={expanded}
           aria-label={
-            (expanded ? "Collapse " : "Expand ") +
             (isOtp ? "OTP code" : smartLensLabels[lens]) +
-            " from " +
+            " (" +
+            spaceLabels[space] +
+            ") from " +
             item.source +
             ": " +
             headline
@@ -217,12 +250,12 @@ export const InlineClipRow = memo(function InlineClipRow({
         <div className="row-l">
           <button
             type="button"
-            className={"order" + (order >= 0 ? " active" : "")}
-            title="Select for sequential copy"
+            className={"row-chk" + (order >= 0 ? " on" : "")}
+            title="Select for sequential copy (X or Cmd/Ctrl+Click)"
             aria-label={
               order >= 0
-                ? `Selected #${order + 1} for sequential copy`
-                : "Select for sequential copy"
+                ? `Selected #${order + 1} for batch actions`
+                : "Select clip"
             }
             aria-pressed={order >= 0}
             onClick={(e) => {
@@ -230,27 +263,63 @@ export const InlineClipRow = memo(function InlineClipRow({
               onToggleOrder(item.id);
             }}
           >
-            {order >= 0 ? order + 1 : <Square aria-hidden="true" />}
+            {order >= 0 ? (
+              <span className="mono">{order + 1}</span>
+            ) : (
+              <CheckIcon size={10} />
+            )}
           </button>
+
           {item.kind === "color" && colorInfo ? (
             <span
-              className="color-dot"
+              className="kind-badge k-color checker"
               aria-hidden="true"
-              style={{ backgroundColor: colorInfo.RGB }}
-            />
+              title={colorInfo.HEX}
+            >
+              <span
+                className="kind-color-fill"
+                style={{ backgroundColor: colorInfo.RGB }}
+              />
+            </span>
           ) : (
-            <Icon
-              className="row-type-icon"
-              aria-hidden="true"
-              style={{ color: iconColor }}
-            />
+            <span className={kindBadgeClass(item, isOtp)} aria-hidden="true">
+              <Icon size={14} active={focused || isOtp} />
+            </span>
           )}
-          <span className="row-title">{headline}</span>
-          <span className="row-src">{item.source}</span>
-          {item.pinned && (
-            <Pin className="row-pin" aria-label="Pinned" />
-          )}
+
+          <div className="row-body">
+            <div className="row-top-line">
+              <span className="row-title">{headline}</span>
+              {item.pinned && (
+                <PinIcon
+                  size={11}
+                  active
+                  className="row-pin"
+                  alt="Pinned"
+                />
+              )}
+            </div>
+            <div className="row-sub-line">
+              <span
+                className={`space-pip ${space}`}
+                title={`${spaceLabels[space]} Space`}
+              >
+                <SpaceGlyph
+                  space={space}
+                  size={space === "work" ? 9 : 7}
+                  variant={space === "work" ? "icon" : "pip"}
+                  active={focused}
+                />
+                <span>{spaceLabels[space]}</span>
+              </span>
+              <span className="row-src">{item.source}</span>
+              {item.tags.length > 0 && (
+                <span className="row-tag-hint">#{item.tags[0]}</span>
+              )}
+            </div>
+          </div>
         </div>
+
         <div className="row-r">
           <button
             type="button"
@@ -278,9 +347,19 @@ export const InlineClipRow = memo(function InlineClipRow({
             onToggle={() => onToggleReceipt(item.id)}
             onClose={onCloseReceipt}
           />
-          <span className="row-chev" aria-hidden="true">
-            <ChevronDown />
-          </span>
+          <button
+            type="button"
+            className="row-chev-btn"
+            title={expanded ? "Collapse inline preview" : "Expand inline preview (Space)"}
+            aria-label={expanded ? "Collapse inline preview" : "Expand inline preview"}
+            aria-expanded={expanded}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleExpand(item.id);
+            }}
+          >
+            <ChevronDownIcon size={13} />
+          </button>
         </div>
       </div>
 
@@ -310,7 +389,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       className="chip-act primary"
                       onClick={() => onCopyAndBurnOtp(item)}
                     >
-                      <Flame aria-hidden="true" />
+                      <ShieldWarningIcon size={12} />
                       Copy &amp; Burn
                     </button>
                     <button
@@ -318,7 +397,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       className="chip-act"
                       onClick={() => onCopy(item)}
                     >
-                      <Copy aria-hidden="true" />
+                      <CopyIcon size={12} />
                       Copy Only
                     </button>
                     <button
@@ -326,7 +405,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       className="chip-act"
                       onClick={() => onDismissOtp(item)}
                     >
-                      <Ban aria-hidden="true" />
+                      <ForbiddenIcon size={12} />
                       Not an OTP
                     </button>
                   </>
@@ -341,8 +420,8 @@ export const InlineClipRow = memo(function InlineClipRow({
                             onCopyValue(cleanUrlInfo.url, "Clean URL", item)
                           }
                         >
-                          <Copy aria-hidden="true" />
-                          Copy Clean URL (−{cleanUrlInfo.removedCount})
+                          <CopyIcon size={12} />
+                          Copy Clean URL (-{cleanUrlInfo.removedCount})
                         </button>
                         <button
                           type="button"
@@ -358,19 +437,23 @@ export const InlineClipRow = memo(function InlineClipRow({
                         className="chip-act primary"
                         onClick={() => onCopy(item)}
                       >
-                        <Copy aria-hidden="true" />
+                        <CopyIcon size={12} />
                         Copy URL
                       </button>
                     )}
                     {urlParsed && (
                       <a
                         className="chip-act"
-                        href={cleanUrlInfo?.cleaned ? cleanUrlInfo.url : urlParsed.href}
+                        href={
+                          cleanUrlInfo?.cleaned
+                            ? cleanUrlInfo.url
+                            : urlParsed.href
+                        }
                         target="_blank"
                         rel="noreferrer"
                       >
                         Open
-                        <ExternalLink aria-hidden="true" />
+                        <ExternalLinkIcon size={11} />
                       </a>
                     )}
                   </>
@@ -414,7 +497,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                         )
                       }
                     >
-                      <Copy aria-hidden="true" />
+                      <CopyIcon size={12} />
                       Copy Payload JSON
                     </button>
                     <button
@@ -447,7 +530,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                         onCopyValue(prettyJson, "Prettified JSON", item)
                       }
                     >
-                      <Copy aria-hidden="true" />
+                      <CopyIcon size={12} />
                       Copy Prettified
                     </button>
                     <button
@@ -475,7 +558,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       className="chip-act primary"
                       onClick={() => onCopy(item)}
                     >
-                      <Copy aria-hidden="true" />
+                      <CopyIcon size={12} />
                       Copy {language(item.text)}
                     </button>
                     <button
@@ -510,7 +593,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                         className="chip-act primary"
                         onClick={() => download(item)}
                       >
-                        <Download aria-hidden="true" />
+                        <DownloadIcon size={12} />
                         Download {sizeLabel}
                       </button>
                     )}
@@ -529,7 +612,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       className="chip-act primary"
                       onClick={() => onCopy(item)}
                     >
-                      <Copy aria-hidden="true" />
+                      <CopyIcon size={12} />
                       Copy PNG
                     </button>
                     {(!item.lazy || item.blob) && (
@@ -538,7 +621,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                         className="chip-act"
                         onClick={() => download(item)}
                       >
-                        <Download aria-hidden="true" />
+                        <DownloadIcon size={12} />
                         Download
                       </button>
                     )}
@@ -550,7 +633,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       className="chip-act primary"
                       onClick={() => onCopy(item)}
                     >
-                      <Copy aria-hidden="true" />
+                      <CopyIcon size={12} />
                       Copy Rich
                     </button>
                     <button
@@ -567,7 +650,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                     className="chip-act primary"
                     onClick={() => onCopy(item)}
                   >
-                    <Copy aria-hidden="true" />
+                    <CopyIcon size={12} />
                     Copy
                   </button>
                 )}
@@ -577,18 +660,26 @@ export const InlineClipRow = memo(function InlineClipRow({
                 <button
                   type="button"
                   className="chip-act"
-                  onClick={() => onTogglePin(item)}
+                  onClick={() => onChangeSpace(item, nextSpace)}
                 >
-                  <Pin aria-hidden="true" />
-                  {item.pinned ? "Unpin" : "Pin"}
+                  <SwapIcon size={12} />
+                  Move to {spaceLabels[nextSpace]}
                 </button>
                 <button
                   type="button"
                   className="chip-act"
+                  onClick={() => onTogglePin(item)}
+                >
+                  <PinIcon size={12} active={item.pinned} />
+                  {item.pinned ? "Unpin" : "Pin"}
+                </button>
+                <button
+                  type="button"
+                  className="chip-act mobile-only-act"
                   onClick={() => onOpenInspector(item)}
                 >
-                  <SlidersHorizontal aria-hidden="true" />
-                  Details &amp; Edit
+                  <SlidersIcon size={12} />
+                  Inspect
                 </button>
                 {onSendRelay && !item.lazy && (
                   <button
@@ -597,7 +688,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                     disabled={syncing}
                     onClick={() => onSendRelay(item)}
                   >
-                    <Send aria-hidden="true" />
+                    <SendIcon size={12} />
                     {syncing ? "Syncing…" : "Send"}
                   </button>
                 )}
@@ -606,7 +697,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                   className="chip-act danger"
                   onClick={() => onRemove(item)}
                 >
-                  <Trash2 aria-hidden="true" />
+                  <TrashIcon size={12} />
                   Remove
                 </button>
               </div>

@@ -251,6 +251,18 @@ pub enum WireMessage {
         verified_bytes: u64,
         ready: bool,
     },
+    /// Appended Personal-Circle-only variant syncing the user's own `UserIdentity` signing key
+    /// (wrapped under Personal `circle_secret_epoch_key`) across their own Personal Circle devices
+    /// so Team Circles group all their devices cleanly under one verified Person card.
+    PersonalUserIdentitySync {
+        user_id: crate::team::UserId,
+        display_name: String,
+        avatar_seed: u32,
+        user_ed25519_pub: [u8; 32],
+        nonce: [u8; 24],
+        encrypted_user_secret: Vec<u8>,
+        updated_at_ms: u64,
+    },
 }
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.
@@ -500,5 +512,32 @@ mod tests {
         assert!(crate::types::validate_relative_path("/etc/passwd").is_err());
         assert!(crate::types::validate_relative_path("C:foo.txt").is_err());
         assert!(crate::types::validate_relative_path("a\\b.txt").is_err());
+    }
+
+    #[test]
+    fn personal_user_identity_sync_roundtrips_and_team_wire_is_disjoint() {
+        let user_pub = [0x5Au8; 32];
+        let user_id = crate::team::UserId::from_ed25519_pub(&user_pub);
+        let msg = WireMessage::PersonalUserIdentitySync {
+            user_id,
+            display_name: "Maya Lin".into(),
+            avatar_seed: 0xDEAD_BEEF,
+            user_ed25519_pub: user_pub,
+            nonce: [0x33u8; 24],
+            encrypted_user_secret: vec![0x77; 48],
+            updated_at_ms: 1_750_000_000_000,
+        };
+        let framed = encode_frame(&msg).expect("encode PersonalUserIdentitySync");
+        let decoded = decode_payload(&framed[4..]).expect("decode PersonalUserIdentitySync");
+        assert_eq!(decoded, msg);
+
+        // TeamWireMessage payloads must NOT decode as Personal WireMessage and vice versa
+        let team_msg = crate::team::TeamWireMessage::TeamHeartbeat {
+            team_circle_id: crate::team::TeamCircleId([0x44; 16]),
+            timestamp_ms: 1_750_000_000_001,
+        };
+        let team_frame = crate::team::encode_team_frame(&team_msg).expect("encode team frame");
+        assert!(decode_payload(&team_frame[4..]).is_err());
+        assert!(crate::team::decode_team_payload(&framed[4..]).is_err());
     }
 }

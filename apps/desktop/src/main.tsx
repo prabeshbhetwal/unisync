@@ -1,17 +1,35 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/geist-mono";
+import "./styles.css";
 import App from "./App";
+import { AmbientHudWindow } from "./AmbientHud";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { OtpPillWindow } from "./OtpPill";
-import "./styles.css";
+import { QuickOverlayHost } from "./QuickOverlayHost";
+import { ShelfPopoverWindow } from "./ShelfPopover";
 
 const params = new URLSearchParams(window.location.search);
-const isOtpPillWindow = params.get("window") === "otp-pill";
+const windowRoute = params.get("window");
+
+function renderWindowRoot() {
+  switch (windowRoute) {
+    case "quick-overlay":
+      return <QuickOverlayHost />;
+    case "ambient-hud":
+      return <AmbientHudWindow />;
+    case "shelf-popover":
+      return <ShelfPopoverWindow />;
+    case "otp-pill":
+      return <OtpPillWindow />;
+    default:
+      return <App />;
+  }
+}
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <ErrorBoundary>
-      {isOtpPillWindow ? <OtpPillWindow /> : <App />}
-    </ErrorBoundary>
+    <ErrorBoundary>{renderWindowRoot()}</ErrorBoundary>
   </React.StrictMode>,
 );

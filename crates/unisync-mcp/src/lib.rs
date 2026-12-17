@@ -1331,6 +1331,7 @@ mod tests {
                 x25519_pub: identity.x25519_public_bytes(),
                 iroh_node_id: None,
                 endpoints: Vec::new(),
+                allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
             },
         )
         .unwrap();

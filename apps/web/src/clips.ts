@@ -127,6 +127,51 @@ export interface CleanUrlResult {
   removedParams: string[];
 }
 
+export const clipSpaces = ["personal", "work"] as const;
+export type ClipSpace = (typeof clipSpaces)[number];
+export type SpaceFilter = "all" | ClipSpace;
+
+export const spaceLabels: Record<ClipSpace, string> = {
+  personal: "Personal",
+  work: "Work",
+};
+
+export function normalizeClipSpace(raw: unknown): ClipSpace {
+  if (raw === 1) return "work";
+  if (typeof raw === "string") {
+    const norm = raw.trim().toLowerCase();
+    if (norm === "work" || norm === "1") return "work";
+  }
+  return "personal";
+}
+
+export function resolveClipSpace(
+  item: { space?: unknown; space_id?: unknown } | null | undefined,
+): ClipSpace {
+  if (!item) return "personal";
+  return normalizeClipSpace(item.space ?? item.space_id);
+}
+
+export function filterClipsBySpace<T extends { space?: unknown; space_id?: unknown }>(
+  items: readonly T[],
+  spaceFilter: SpaceFilter,
+): T[] {
+  if (spaceFilter === "all") return [...items];
+  return items.filter((item) => resolveClipSpace(item) === spaceFilter);
+}
+
+export function countClipsBySpace(
+  items: readonly { space?: unknown; space_id?: unknown }[],
+): Record<SpaceFilter, number> {
+  let personal = 0;
+  let work = 0;
+  for (const item of items) {
+    if (resolveClipSpace(item) === "work") work += 1;
+    else personal += 1;
+  }
+  return { all: personal + work, personal, work };
+}
+
 export interface Clip {
   id: string;
   kind: Kind;
@@ -143,6 +188,8 @@ export interface Clip {
   source: string;
   pinned: boolean;
   tags: string[];
+  /** UniSync v5.1 Space classification (CD-16/17). Defaults safely to "personal" for v1 records. */
+  space?: ClipSpace;
   removedUntil?: number;
   otpInfo?: OtpInfo;
   expiresAtMs?: number;
@@ -1152,6 +1199,7 @@ export function clip(
   kind = classify(text),
   source = "Browser",
   detectOtp = true,
+  space: ClipSpace = "personal",
 ): Clip {
   const now = Date.now();
   const base: Clip = {
@@ -1162,6 +1210,7 @@ export function clip(
     updated: now,
     pinned: false,
     tags: [],
+    space: normalizeClipSpace(space),
     source,
   };
   if (detectOtp && (kind === "text" || kind === "code")) {
@@ -1200,10 +1249,10 @@ export function promoteClipInList(
   );
 }
 
-export function fileClip(file: Blob, name: string) {
+export function fileClip(file: Blob, name: string, space: ClipSpace = "personal") {
   const image = /^image\/(png|jpeg|webp|gif|avif|bmp)$/i.test(file.type);
   return {
-    ...clip(name, image ? "image" : "file", "Browser", false),
+    ...clip(name, image ? "image" : "file", "Browser", false, space),
     blob: file,
     sizeBytes: file.size,
     name,
@@ -1296,15 +1345,19 @@ export function bytes(n: number) {
         : (n / 1073741824).toFixed(1) + " GB";
 }
 
-export function transferred(data: DataTransfer) {
+export function transferred(data: DataTransfer, space: ClipSpace = "personal") {
   if (data.files.length)
-    return Array.from(data.files, (f) => fileClip(f, f.name));
+    return Array.from(data.files, (f) => fileClip(f, f.name, space));
   const html = data.getData("text/html"),
     text = data.getData("text/plain") || data.getData("text/uri-list");
-  return html ? [clip(html, "html", "Browser", false)] : text ? [clip(text)] : [];
+  return html
+    ? [clip(html, "html", "Browser", false, space)]
+    : text
+      ? [clip(text, classify(text), "Browser", true, space)]
+      : [];
 }
 
-export async function readClipboard(): Promise<Clip[]> {
+export async function readClipboard(space: ClipSpace = "personal"): Promise<Clip[]> {
   if (!navigator.clipboard)
     throw Error("Paste into the workspace to capture your clipboard.");
   if (navigator.clipboard.read) {
@@ -1322,17 +1375,18 @@ export async function readClipboard(): Promise<Clip[]> {
             type === "text/html" ? "html" : undefined,
             "Browser",
             type !== "text/html",
+            space,
           ),
         );
       else
         result.push(
-          fileClip(blob, "Clipboard." + (type.split("/")[1] || "bin")),
+          fileClip(blob, "Clipboard." + (type.split("/")[1] || "bin"), space),
         );
     }
     return result;
   }
   const text = await navigator.clipboard.readText();
-  return text ? [clip(text)] : [];
+  return text ? [clip(text, classify(text), "Browser", true, space)] : [];
 }
 
 export async function copyClip(item: Clip, textOnly = false) {

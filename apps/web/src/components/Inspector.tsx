@@ -1,22 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Ban,
-  Check,
-  Copy,
-  Download,
-  ExternalLink,
-  Flame,
-  Pencil,
-  Pin,
-  Plus,
-  ScanText,
-  Send,
-  Trash2,
-  X,
-} from "lucide-react";
+  CheckIcon,
+  ClipboardIcon,
+  CloseIcon,
+  CopyIcon,
+  DownloadIcon,
+  EditIcon,
+  ExternalLinkIcon,
+  ForbiddenIcon,
+  PinIcon,
+  PlusIcon,
+  ScannerIcon,
+  SendIcon,
+  ShieldWarningIcon,
+  SpaceGlyph,
+  TrashIcon,
+} from "../icons";
 import {
   bytes,
   classifySmartLens,
+  clipHeadline,
   colorContrast,
   colorCssVar,
   deriveReceiptState,
@@ -26,11 +29,14 @@ import {
   formats,
   plain,
   prettifyJson,
+  resolveClipSpace,
   smartLensLabels,
+  spaceLabels,
   stripTrackingParams,
   type Clip,
+  type ClipSpace,
 } from "../clips";
-import { ClipView } from "./ClipView";
+import { ClipView, smartLensGlyphs } from "./ClipView";
 import { ReceiptGlyph } from "./ReceiptBadge";
 
 interface Props {
@@ -48,6 +54,7 @@ interface Props {
   syncing?: boolean;
   notify: (s: string) => void;
 }
+
 export function Inspector({
   item,
   open = false,
@@ -79,6 +86,10 @@ export function Inspector({
   );
   const entities = useMemo(() => (item ? detectEntities(item) : []), [item]);
   const isOtp = Boolean(item?.otpInfo && !item?.otpDismissed);
+  const space: ClipSpace = item ? resolveClipSpace(item) : "personal";
+  const lens = item ? classifySmartLens(item) : "notes";
+  const LensIcon = smartLensGlyphs[lens];
+
   const cleanUrlInfo = useMemo(
     () => (item?.kind === "url" ? stripTrackingParams(item.text) : null),
     [item?.kind, item?.text],
@@ -118,148 +129,404 @@ export function Inspector({
     );
   }
 
-  if (!open) return null;
+  function switchSpace(target: ClipSpace) {
+    if (!item || target === space) return;
+    change({ ...item, space: target });
+    notify(`Moved to ${spaceLabels[target]} Space`);
+  }
 
   return (
     <>
-      <button
-        type="button"
-        className="inspector-scrim"
-        aria-label="Close inspector"
-        onClick={close}
-      />
-      <aside className="inspector inspector-sheet" aria-label="Clip inspector">
-      <div className="pane-title">
-        <ScanText aria-hidden="true" />
-        <h2>Inspector</h2>
+      {open && (
         <button
           type="button"
-          className="icon close-inspector"
+          className="inspector-scrim"
+          aria-label="Close detail stage"
           onClick={close}
-          aria-label="Close inspector"
-          title="Close inspector (Esc)"
-        >
-          <X aria-hidden="true" />
-        </button>
-      </div>
-      {!item ? (
-        <p className="muted">Select a clip to see its contents.</p>
-      ) : (
-        <>
-          <div className="inspector-scroll">
-            <div className="section-label">Preview</div>
-            {item.kind === "html" && (
-              <div className="segment" role="group" aria-label="Rich text mode">
-                {["Rendered", "Source", "Plain"].map((m) => (
-                  <button
-                    type="button"
-                    aria-pressed={mode === m}
-                    key={m}
-                    onClick={() => setMode(m)}
-                  >
-                    <span data-text={m}>{m}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            <div className="detail-preview">
-              {editing ? (
-                <div
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      e.stopPropagation();
-                      edit(false);
+        />
+      )}
+      <aside
+        className={"detail-pane inspector" + (open ? " mobile-open" : "")}
+        aria-label="Detail stage"
+      >
+        {!item ? (
+          <div className="detail-empty">
+            <div className="detail-empty-card">
+              <ClipboardIcon size={28} active color="var(--us-ink-3)" />
+              <h2>Refractive Detail Stage</h2>
+              <p>
+                Select any clip from the stream to inspect rich previews,
+                decode JWTs, convert colors, or move clips between Personal and
+                Work Spaces.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="detail-scroll">
+            <div className="detail-hero-card">
+              <div className="detail-hero-head">
+                <div className="detail-hero-title">
+                  <span
+                    className={
+                      "kind-badge" +
+                      (isOtp
+                        ? " k-otp"
+                        : item.kind === "image"
+                          ? " k-image"
+                          : item.kind === "code"
+                            ? " k-code"
+                            : item.kind === "url"
+                              ? " k-url"
+                              : item.kind === "file"
+                                ? " k-file"
+                                : "")
                     }
-                  }}
-                >
-                  <textarea
-                    autoFocus
-                    aria-label="Edit clip"
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                  />
-                  <div className="actions" style={{ marginTop: 8 }}>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => {
-                        change({ ...item, text: draft });
-                        edit(false);
-                      }}
-                    >
-                      <Check aria-hidden="true" />
-                      Save
-                    </button>
-                    <button type="button" onClick={() => edit(false)}>
-                      Cancel
-                    </button>
+                    aria-hidden="true"
+                  >
+                    <LensIcon size={15} active />
+                  </span>
+                  <div className="detail-hero-meta">
+                    <div className="detail-hero-kicker">
+                      <span className="caps">{smartLensLabels[lens]}</span>
+                      <span className="caps-sep">·</span>
+                      <span className="detail-source">{item.source}</span>
+                    </div>
+                    <h2 className="trunc">{clipHeadline(item)}</h2>
                   </div>
                 </div>
-              ) : item.kind === "html" && mode !== "Rendered" ? (
-                <pre>{mode === "Plain" ? plain(item) : item.text}</pre>
-              ) : (
-                <ClipView
-                  item={item}
-                  detail
-                  onCopyOtp={(clipItem) => {
-                    copy(clipItem);
-                    flashCopied("main");
-                  }}
-                  onBurnOtp={burnOtp}
-                  onDismissOtp={dismissOtp}
-                  onCopyValue={(val, label) => copyRawValue(val, label, "ent-" + val)}
-                />
-              )}
-            </div>
-            {item.lazy && (
-              <p className="muted" style={{ marginBottom: 12 }}>
-                {item.kind === "image"
-                  ? "Preview synced over your relay. View or copy the full-resolution image on a paired desktop or mobile device."
-                  : "File details synced over your relay. Open or download the full file on a paired desktop or mobile device."}
-              </p>
-            )}
-            {item.fileManifest && item.fileManifest.length > 0 && (
-              <details open style={{ marginBottom: 12 }}>
-                <summary>Contents ({item.fileManifest.length})</summary>
-                <ul className="manifest-list">
-                  {item.fileManifest.map((entry, idx) => (
-                    <li key={entry.path + idx}>
-                      <span>{entry.path}</span>
-                      <small>{entry.isDir ? "Folder" : bytes(entry.size)}</small>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            {item.kind === "color" && (
-              <>
-                {[
-                  ...Object.entries(formats(item.text)),
-                  ["CSS Var", colorCssVar(item.text)] as [string, string],
-                ].map(([name, value]) => (
+
+                <div className="detail-hero-controls">
+                  <div
+                    className="seg space-toggle-seg"
+                    role="group"
+                    aria-label="Clip Space"
+                  >
+                    <button
+                      type="button"
+                      className={space === "personal" ? "on-em" : ""}
+                      aria-pressed={space === "personal"}
+                      title="Tag clip as Personal Space"
+                      onClick={() => switchSpace("personal")}
+                    >
+                      <SpaceGlyph space="personal" size={8} />
+                      <span>Personal</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={space === "work" ? "on-work" : ""}
+                      aria-pressed={space === "work"}
+                      title="Tag clip as Work Space"
+                      onClick={() => switchSpace("work")}
+                    >
+                      <SpaceGlyph
+                        space="work"
+                        variant="icon"
+                        size={11}
+                        active={space === "work"}
+                      />
+                      <span>Work</span>
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    className="format"
-                    key={name}
-                    onClick={() => copyRawValue(value, name, "fmt-" + name)}
+                    className="btn icon-only mobile-close-btn"
+                    onClick={close}
+                    aria-label="Close detail stage"
+                    title="Close (Esc)"
                   >
-                    <b>{name}</b>
-                    {value}
+                    <CloseIcon size={14} />
+                  </button>
+                </div>
+              </div>
+
+              {item.kind === "html" && (
+                <div className="seg" role="group" aria-label="Rich text mode">
+                  {["Rendered", "Source", "Plain"].map((m) => (
+                    <button
+                      type="button"
+                      className={mode === m ? "on" : ""}
+                      aria-pressed={mode === m}
+                      key={m}
+                      onClick={() => setMode(m)}
+                    >
+                      <span data-text={m}>{m}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="detail-preview">
+                {editing ? (
+                  <div
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        edit(false);
+                      }
+                    }}
+                  >
+                    <textarea
+                      autoFocus
+                      aria-label="Edit clip"
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                    />
+                    <div className="actions" style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn pri"
+                        onClick={() => {
+                          change({ ...item, text: draft });
+                          edit(false);
+                        }}
+                      >
+                        <CheckIcon size={13} />
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => edit(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : item.kind === "html" && mode !== "Rendered" ? (
+                  <pre className="detail-raw-pre">
+                    {mode === "Plain" ? plain(item) : item.text}
+                  </pre>
+                ) : (
+                  <ClipView
+                    item={item}
+                    detail
+                    onCopyOtp={(clipItem) => {
+                      copy(clipItem);
+                      flashCopied("main");
+                    }}
+                    onBurnOtp={burnOtp}
+                    onDismissOtp={dismissOtp}
+                    onCopyValue={(val, label) =>
+                      copyRawValue(val, label, "ent-" + val)
+                    }
+                  />
+                )}
+              </div>
+
+              {item.lazy && (
+                <p className="muted detail-note">
+                  {item.kind === "image"
+                    ? "Preview synced over your relay. View or copy the full-resolution image on a paired desktop or mobile device."
+                    : "File details synced over your relay. Open or download the full file on a paired desktop or mobile device."}
+                </p>
+              )}
+
+              {item.fileManifest && item.fileManifest.length > 0 && (
+                <details open className="detail-manifest">
+                  <summary className="caps">
+                    Contents ({item.fileManifest.length})
+                  </summary>
+                  <ul className="manifest-list">
+                    {item.fileManifest.map((entry, idx) => (
+                      <li key={entry.path + idx}>
+                        <span className="mono">{entry.path}</span>
+                        <small className="mono">
+                          {entry.isDir ? "Folder" : bytes(entry.size)}
+                        </small>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+
+              <div className="detail-actions">
+                <div className="actions">
+                  {cleanUrlInfo?.cleaned && (
+                    <button
+                      type="button"
+                      className="btn pri"
+                      onClick={() =>
+                        copyRawValue(cleanUrlInfo.url, "Clean URL", "clean-url")
+                      }
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={
+                          "icon-morph" +
+                          (copiedKey === "clean-url" ? " is-copied" : "")
+                        }
+                      >
+                        {copiedKey === "clean-url" ? (
+                          <CheckIcon size={13} />
+                        ) : (
+                          <CopyIcon size={13} />
+                        )}
+                      </span>
+                      {copiedKey === "clean-url" ? "Copied" : "Copy Clean URL"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={cleanUrlInfo?.cleaned ? "btn" : "btn pri"}
+                    onClick={() => {
+                      copy(item);
+                      flashCopied("main");
+                    }}
+                  >
                     <span
                       aria-hidden="true"
                       className={
                         "icon-morph" +
-                        (copiedKey === "fmt-" + name ? " is-copied" : "")
+                        (copiedKey === "main" ? " is-copied" : "")
                       }
                     >
-                      {copiedKey === "fmt-" + name ? (
-                        <Check aria-hidden="true" />
+                      {copiedKey === "main" ? (
+                        <CheckIcon size={13} />
                       ) : (
-                        <Copy aria-hidden="true" />
+                        <CopyIcon size={13} />
                       )}
                     </span>
+                    {copiedKey === "main"
+                      ? "Copied"
+                      : isOtp
+                        ? "Copy code"
+                        : "Copy"}
                   </button>
-                ))}
+                  {prettyJson && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        copyRawValue(
+                          prettyJson,
+                          "Prettified JSON",
+                          "pretty-json",
+                        )
+                      }
+                    >
+                      Prettify JSON
+                    </button>
+                  )}
+                  {!isOtp && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => copy(item, true)}
+                    >
+                      Copy plain
+                    </button>
+                  )}
+                  {isOtp && burnOtp && (
+                    <button
+                      type="button"
+                      className="btn rose"
+                      onClick={() => burnOtp(item)}
+                    >
+                      <ShieldWarningIcon size={13} />
+                      Burn
+                    </button>
+                  )}
+                  {isOtp && dismissOtp && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => dismissOtp(item)}
+                    >
+                      <ForbiddenIcon size={13} />
+                      Not an OTP
+                    </button>
+                  )}
+                  {!isOtp && ["html", "text", "code"].includes(item.kind) && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setDraft(item.text);
+                        edit(true);
+                      }}
+                    >
+                      <EditIcon size={13} />
+                      Edit
+                    </button>
+                  )}
+                </div>
+
+                <div className="actions">
+                  {(!item.lazy || item.blob) && !isOtp && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => download(item)}
+                    >
+                      <DownloadIcon size={12} />
+                      Download
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={"btn sm" + (item.pinned ? " em" : "")}
+                    onClick={() => change({ ...item, pinned: !item.pinned })}
+                  >
+                    <PinIcon size={12} active={item.pinned} />
+                    {item.pinned ? "Pinned" : "Pin"}
+                  </button>
+                  {send && !item.lazy && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={syncing}
+                      onClick={() => send(item)}
+                    >
+                      <SendIcon size={12} />
+                      {syncing ? "Encrypting…" : "Send to Circle"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn sm rose"
+                    onClick={() => remove(item)}
+                  >
+                    <TrashIcon size={12} />
+                    Remove
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {item.kind === "color" && (
+              <div className="detail-section-card">
+                <div className="caps" style={{ marginBottom: 8 }}>
+                  Color formats &amp; WCAG contrast
+                </div>
+                <div className="format-list">
+                  {[
+                    ...Object.entries(formats(item.text)),
+                    ["CSS Var", colorCssVar(item.text)] as [string, string],
+                  ].map(([name, value]) => (
+                    <button
+                      type="button"
+                      className="format"
+                      key={name}
+                      onClick={() => copyRawValue(value, name, "fmt-" + name)}
+                    >
+                      <b>{name}</b>
+                      <span className="mono trunc">{value}</span>
+                      <span
+                        aria-hidden="true"
+                        className={
+                          "icon-morph" +
+                          (copiedKey === "fmt-" + name ? " is-copied" : "")
+                        }
+                      >
+                        {copiedKey === "fmt-" + name ? (
+                          <CheckIcon size={12} active />
+                        ) : (
+                          <CopyIcon size={12} />
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                </div>
                 {contrast && (
                   <div className="contrast-readout" aria-label="Contrast ratios">
                     <span className="pill">
@@ -270,11 +537,12 @@ export function Inspector({
                     </span>
                   </div>
                 )}
-              </>
+              </div>
             )}
+
             {!isOtp && entities.filter((e) => e.kind !== "color").length > 0 && (
-              <div style={{ marginBottom: 14 }}>
-                <div className="section-label" style={{ marginBottom: 8 }}>
+              <div className="detail-section-card">
+                <div className="caps" style={{ marginBottom: 8 }}>
                   Detected entities
                 </div>
                 <div className="entity-inspector-list">
@@ -284,14 +552,18 @@ export function Inspector({
                       const key = `ins-${ent.kind}-${ent.value}`;
                       return (
                         <div key={key} className="entity-inspector-row">
-                          <span className="entity-inspector-label">{ent.label}</span>
+                          <span className="entity-inspector-label">
+                            {ent.label}
+                          </span>
                           <div className="actions">
                             {ent.actionUrl && (
                               <a
-                                className="pill"
+                                className="btn xs"
                                 href={ent.actionUrl}
                                 target={
-                                  ent.actionUrl.startsWith("http") ? "_blank" : undefined
+                                  ent.actionUrl.startsWith("http")
+                                    ? "_blank"
+                                    : undefined
                                 }
                                 rel={
                                   ent.actionUrl.startsWith("http")
@@ -300,13 +572,15 @@ export function Inspector({
                                 }
                               >
                                 Open
-                                <ExternalLink aria-hidden="true" />
+                                <ExternalLinkIcon size={11} />
                               </a>
                             )}
                             <button
                               type="button"
-                              className="pill"
-                              onClick={() => copyRawValue(ent.value, ent.label, key)}
+                              className="btn xs"
+                              onClick={() =>
+                                copyRawValue(ent.value, ent.label, key)
+                              }
                             >
                               {copiedKey === key ? "Copied" : "Copy"}
                             </button>
@@ -317,150 +591,96 @@ export function Inspector({
                 </div>
               </div>
             )}
-            <div className="actions">
-              {cleanUrlInfo?.cleaned && (
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() =>
-                    copyRawValue(cleanUrlInfo.url, "Clean URL", "clean-url")
-                  }
-                >
-                  <span
-                    aria-hidden="true"
-                    className={
-                      "icon-morph" +
-                      (copiedKey === "clean-url" ? " is-copied" : "")
-                    }
-                  >
-                    {copiedKey === "clean-url" ? (
-                      <Check aria-hidden="true" />
-                    ) : (
-                      <Copy aria-hidden="true" />
-                    )}
-                  </span>
-                  {copiedKey === "clean-url" ? "Copied" : "Copy Clean URL"}
-                </button>
-              )}
-              <button
-                type="button"
-                className={cleanUrlInfo?.cleaned ? undefined : "primary"}
-                onClick={() => {
-                  copy(item);
-                  flashCopied("main");
-                }}
-              >
-                <span
-                  aria-hidden="true"
-                  className={
-                    "icon-morph" + (copiedKey === "main" ? " is-copied" : "")
-                  }
-                >
-                  {copiedKey === "main" ? (
-                    <Check aria-hidden="true" />
-                  ) : (
-                    <Copy aria-hidden="true" />
-                  )}
+
+            <div className="meta-table">
+              <div className="meta-row">
+                <span className="meta-k">
+                  <ScannerIcon size={12} /> Space
                 </span>
-                {copiedKey === "main" ? "Copied" : isOtp ? "Copy code" : "Copy"}
-              </button>
-              {prettyJson && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    copyRawValue(prettyJson, "Prettified JSON", "pretty-json")
-                  }
-                >
-                  Prettify JSON
-                </button>
-              )}
-              {!isOtp && (
-                <button type="button" onClick={() => copy(item, true)}>
-                  Copy plain
-                </button>
-              )}
-              {isOtp && burnOtp && (
-                <button
-                  type="button"
-                  className="danger"
-                  onClick={() => burnOtp(item)}
-                >
-                  <Flame aria-hidden="true" />
-                  Burn
-                </button>
-              )}
-              {isOtp && dismissOtp && (
-                <button type="button" onClick={() => dismissOtp(item)}>
-                  <Ban aria-hidden="true" />
-                  Not an OTP
-                </button>
-              )}
-              {!isOtp && ["html", "text", "code"].includes(item.kind) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDraft(item.text);
-                    edit(true);
-                  }}
-                >
-                  <Pencil aria-hidden="true" />
-                  Edit
-                </button>
-              )}
-            </div>
-            <hr />
-            <div className="section-label">Details</div>
-            <dl>
-              <dt>Smart View</dt>
-              <dd>{smartLensLabels[classifySmartLens(item)]}</dd>
-              <dt>Source</dt>
-              <dd>{item.source}</dd>
+                <span className="meta-v">
+                  <span className={`space-pip ${space}`}>
+                    <SpaceGlyph
+                      space={space}
+                      size={space === "work" ? 10 : 8}
+                      variant={space === "work" ? "icon" : "pip"}
+                      active
+                    />
+                    {spaceLabels[space]}
+                  </span>
+                </span>
+              </div>
+              <div className="meta-row">
+                <span className="meta-k">Smart View</span>
+                <span className="meta-v">{smartLensLabels[lens]}</span>
+              </div>
+              <div className="meta-row">
+                <span className="meta-k">Source</span>
+                <span className="meta-v">{item.source}</span>
+              </div>
               {isOtp && item.otpInfo && (
                 <>
-                  <dt>Channel</dt>
-                  <dd>{item.otpInfo.channel.toUpperCase()}</dd>
+                  <div className="meta-row">
+                    <span className="meta-k">Channel</span>
+                    <span className="meta-v mono">
+                      {item.otpInfo.channel.toUpperCase()}
+                    </span>
+                  </div>
                   {item.otpInfo.serviceName && (
-                    <>
-                      <dt>Service</dt>
-                      <dd>{item.otpInfo.serviceName}</dd>
-                    </>
+                    <div className="meta-row">
+                      <span className="meta-k">Service</span>
+                      <span className="meta-v">{item.otpInfo.serviceName}</span>
+                    </div>
                   )}
                   {item.otpInfo.domainHint && (
-                    <>
-                      <dt>Domain</dt>
-                      <dd>{item.otpInfo.domainHint}</dd>
-                    </>
+                    <div className="meta-row">
+                      <span className="meta-k">Domain</span>
+                      <span className="meta-v mono">
+                        {item.otpInfo.domainHint}
+                      </span>
+                    </div>
                   )}
                   {item.expiresAtMs && (
-                    <>
-                      <dt>Expires in</dt>
-                      <dd>{formatOtpCountdown(item.expiresAtMs)}</dd>
-                    </>
+                    <div className="meta-row">
+                      <span className="meta-k">Expires in</span>
+                      <span className="meta-v mono">
+                        {formatOtpCountdown(item.expiresAtMs)}
+                      </span>
+                    </div>
                   )}
                 </>
               )}
-              <dt>Captured</dt>
-              <dd>{new Date(item.created).toLocaleString()}</dd>
+              <div className="meta-row">
+                <span className="meta-k">Captured</span>
+                <span className="meta-v mono">
+                  {new Date(item.created).toLocaleString()}
+                </span>
+              </div>
               {(item.updated ?? item.created) > item.created + 1000 && (
-                <>
-                  <dt>Last copied</dt>
-                  <dd>{new Date(item.updated!).toLocaleString()}</dd>
-                </>
+                <div className="meta-row">
+                  <span className="meta-k">Last copied</span>
+                  <span className="meta-v mono">
+                    {new Date(item.updated!).toLocaleString()}
+                  </span>
+                </div>
               )}
-              <dt>Size</dt>
-              <dd>
-                {bytes(
-                  item.sizeBytes ??
-                    item.blob?.size ??
-                    new Blob([item.text]).size,
-                )}
-              </dd>
-              <dt>Storage</dt>
-              <dd>Encrypted on device</dd>
+              <div className="meta-row">
+                <span className="meta-k">Size</span>
+                <span className="meta-v mono">
+                  {bytes(
+                    item.sizeBytes ??
+                      item.blob?.size ??
+                      new Blob([item.text]).size,
+                  )}
+                </span>
+              </div>
+              <div className="meta-row">
+                <span className="meta-k">Storage</span>
+                <span className="meta-v">Encrypted on device</span>
+              </div>
               {receipt && (
-                <>
-                  <dt>Receipt</dt>
-                  <dd className="inspector-receipt-dd">
+                <div className="meta-row">
+                  <span className="meta-k">Receipt</span>
+                  <span className="meta-v inspector-receipt-dd">
                     <span
                       className={`tick-circle tick-static rc-${receipt.state}`}
                       aria-hidden="true"
@@ -468,103 +688,77 @@ export function Inspector({
                       <ReceiptGlyph state={receipt.state} />
                     </span>
                     <span>{receipt.label}</span>
-                  </dd>
-                </>
+                  </span>
+                </div>
               )}
-            </dl>
-            <hr />
-            <div className="section-label">Tags</div>
-            <div className="actions">
-              {item.tags.map((t) => (
-                <button
-                  type="button"
-                  key={t}
-                  className="pill"
-                  title={"Remove tag " + t}
-                  aria-label={"Remove tag " + t}
-                  onClick={() =>
-                    change({ ...item, tags: item.tags.filter((v) => v !== t) })
-                  }
-                >
-                  {t}
-                  <X aria-hidden="true" />
-                </button>
-              ))}
             </div>
-            <form
-              className="tag-input"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const t = tag.trim();
-                if (!t) return;
-                if (item.tags.includes(t)) {
-                  setTagHint(`Tag “${t}” is already added.`);
-                  return;
-                }
-                setTagHint("");
-                change({ ...item, tags: [...item.tags, t] });
-                setTag("");
-              }}
-            >
-              <input
-                placeholder="Add a tag…"
-                aria-label="New tag"
-                value={tag}
-                maxLength={64}
-                onChange={(e) => {
-                  setTag(e.target.value);
-                  if (tagHint) setTagHint("");
+
+            <div className="detail-section-card">
+              <div className="caps" style={{ marginBottom: 8 }}>
+                Tags
+              </div>
+              {item.tags.length > 0 && (
+                <div className="actions" style={{ marginBottom: 8 }}>
+                  {item.tags.map((t) => (
+                    <button
+                      type="button"
+                      key={t}
+                      className="btn xs pill"
+                      title={"Remove tag " + t}
+                      aria-label={"Remove tag " + t}
+                      onClick={() =>
+                        change({
+                          ...item,
+                          tags: item.tags.filter((v) => v !== t),
+                        })
+                      }
+                    >
+                      #{t}
+                      <CloseIcon size={10} />
+                    </button>
+                  ))}
+                </div>
+              )}
+              <form
+                className="tag-input"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const t = tag.trim();
+                  if (!t) return;
+                  if (item.tags.includes(t)) {
+                    setTagHint(`Tag "${t}" is already added.`);
+                    return;
+                  }
+                  setTagHint("");
+                  change({ ...item, tags: [...item.tags, t] });
+                  setTag("");
                 }}
-              />
-              <button
-                type="submit"
-                className="icon"
-                title="Add tag"
-                aria-label="Add tag"
-                disabled={!tag.trim()}
               >
-                <Plus aria-hidden="true" />
-              </button>
-            </form>
-            {tagHint && <small role="status">{tagHint}</small>}
-            <hr />
-            <div className="actions">
-              {(!item.lazy || item.blob) && !isOtp && (
-                <button type="button" onClick={() => download(item)}>
-                  <Download aria-hidden="true" />
-                  Download
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => change({ ...item, pinned: !item.pinned })}
-              >
-                <Pin aria-hidden="true" />
-                {item.pinned ? "Unpin" : "Pin"}
-              </button>
-              <button
-                type="button"
-                className="danger"
-                onClick={() => remove(item)}
-              >
-                <Trash2 aria-hidden="true" />
-                Remove
-              </button>
-              {send && !item.lazy && (
+                <input
+                  placeholder="Add a tag…"
+                  aria-label="New tag"
+                  value={tag}
+                  maxLength={64}
+                  onChange={(e) => {
+                    setTag(e.target.value);
+                    if (tagHint) setTagHint("");
+                  }}
+                />
                 <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={() => send(item)}
+                  type="submit"
+                  className="btn icon-only"
+                  title="Add tag"
+                  aria-label="Add tag"
+                  disabled={!tag.trim()}
                 >
-                  <Send aria-hidden="true" />
-                  {syncing ? "Encrypting…" : "Send to Circle"}
+                  <PlusIcon size={13} />
                 </button>
-              )}
+              </form>
+              {tagHint && <small role="status">{tagHint}</small>}
             </div>
           </div>
-        </>
-      )}
-    </aside>
+        )}
+      </aside>
     </>
   );
 }

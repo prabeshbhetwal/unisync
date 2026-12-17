@@ -44,6 +44,411 @@ export type DetectedEntityKind =
   | "color"
   | "url";
 
+// =============================================================================
+// Aether v5.1 — UniSync Spaces (CD-16 – CD-19)
+// =============================================================================
+
+export type SpaceId = "personal" | "work";
+export type SpaceScope = "personal" | "work" | "both";
+export type DeviceSpaceRole = "personal" | "work" | "dual";
+export type SpaceRoutingMatchKind =
+  | "app_id"
+  | "domain"
+  | "browser_profile"
+  | "wifi_ssid"
+  | "os_focus"
+  | "schedule";
+
+export interface SpaceRoutingRuleDto {
+  rule_id: string;
+  match_kind: SpaceRoutingMatchKind;
+  pattern: string;
+  target_space: SpaceId;
+  priority: number;
+  enabled: boolean;
+}
+
+export interface SpacesStateDto {
+  enabled: boolean;
+  active_scope: SpaceScope;
+  work_safe: boolean;
+  device_roles: Record<string, DeviceSpaceRole>;
+  routing_rules: SpaceRoutingRuleDto[];
+  auto_detect_app_space: boolean;
+  require_biometric_personal_unlock: boolean;
+}
+
+// =============================================================================
+// Aether v5.1 — Quick Shelf Device Tabs (Pillar 2 · CD-10, CD-13)
+// =============================================================================
+
+export interface DeviceTabDto {
+  device_id: string;
+  display_name: string;
+  raw_device_name: string;
+  local_alias: string | null;
+  platform: string;
+  is_self: boolean;
+  online: boolean;
+  is_revoked: boolean;
+  is_pinned_tab: boolean;
+  pin_order: number | null;
+  color_slot: number;
+  space_role: DeviceSpaceRole;
+  total_clips: number;
+  clips_24h: number;
+  has_active_otp: boolean;
+  last_clip_ms: number | null;
+  last_seen_ms: number | null;
+  latency_ms: number | null;
+  score: number;
+}
+
+export interface ShelfTabStateDto {
+  devices: DeviceTabDto[];
+  archived_devices: DeviceTabDto[];
+  zero_clip_devices: DeviceTabDto[];
+  active_team_circles_count: number;
+  unread_team_inbox_count: number;
+  pinned_count: number;
+  total_personal_clips: number;
+  spaces_enabled: boolean;
+  active_space: SpaceScope;
+  work_safe: boolean;
+}
+
+export interface DeviceHitCountDto {
+  device_id: string;
+  device_name: string;
+  hit_count: number;
+}
+
+export interface DeviceTabPrefUpdate {
+  device_id: string;
+  local_alias?: string | null;
+  color_slot?: number | null;
+  is_pinned_tab?: boolean;
+  pin_order?: number | null;
+}
+
+// =============================================================================
+// Aether v5.1 — Sequential Paste Stack (Pillar 3 · CD-04, CD-07)
+// =============================================================================
+
+export type PasteStackMode = "fifo" | "lifo";
+
+export interface PasteStackItemDto {
+  item_id: string;
+  preview_text: string;
+  primary_type: PasteType;
+  origin_device_name: string;
+  is_otp: boolean;
+  expires_at_ms?: number | null;
+  enqueued_at_ms: number;
+}
+
+export interface PasteStackStateDto {
+  armed: boolean;
+  mode: PasteStackMode;
+  items: PasteStackItemDto[];
+  can_undo_last_pop: boolean;
+  last_popped_item?: PasteStackItemDto | null;
+  last_popped_at_ms?: number | null;
+  auto_pop_experimental: boolean;
+}
+
+// =============================================================================
+// Aether v5.1 — LAN Team Circle & 10/6/2 Selective Dispatch (Pillar 4 · CD-11–19)
+// =============================================================================
+
+export type TeamRole = "host" | "co_host" | "member";
+export type TeamTtlMode = "ephemeral_4h" | "today" | "persistent";
+export type TeamJoinPolicy = "code_and_nearby" | "code_or_qr_only" | "locked";
+export type TeamAutoAcceptPolicy = "ask_every_time" | "auto_accept_circle";
+
+export interface TeamMemberDeviceDto {
+  device_id: string;
+  device_name: string;
+  platform: string;
+  online: boolean;
+  latency_ms: number | null;
+  color_slot: number;
+  is_self?: boolean;
+}
+
+export interface TeamMemberUserDto {
+  user_id: string;
+  display_name: string;
+  initials: string;
+  fingerprint_short: string;
+  avatar_seed: string;
+  role: TeamRole;
+  color_slot: number;
+  is_self?: boolean;
+  auto_accept_sender?: boolean;
+  devices: TeamMemberDeviceDto[];
+}
+
+export interface TeamNearbyJoinRequestDto {
+  request_id: string;
+  team_circle_id: string;
+  user_id: string;
+  display_name: string;
+  device_name: string;
+  platform: string;
+  verification_code: string;
+  motif_seed: string;
+  requested_at_ms: number;
+}
+
+export interface TeamCircleDto {
+  team_circle_id: string;
+  name: string;
+  monogram: string;
+  local_role: TeamRole;
+  ttl_mode: TeamTtlMode;
+  expires_at_ms: number | null;
+  join_policy: TeamJoinPolicy;
+  lan_only: boolean;
+  allow_mesh_vpn: boolean;
+  allow_self_device_addition: boolean;
+  stealth_mdns: boolean;
+  auto_accept_policy: TeamAutoAcceptPolicy;
+  room_code: string | null;
+  qr_uri: string | null;
+  epoch: number;
+  status: "active" | "expired" | "dissolved";
+  members: TeamMemberUserDto[];
+  pending_join_requests: TeamNearbyJoinRequestDto[];
+  online_member_count: number;
+  online_device_count: number;
+  created_at_ms: number;
+}
+
+export type TeamShieldRuleId =
+  | "OtpCode"
+  | "JwtOrBearer"
+  | "SecretCredential"
+  | "PasswordHeuristic"
+  | "SensitiveFileOrOcr"
+  | "PersonalSpaceGuard"
+  | "PendingOcrAdvisory";
+
+export interface ShieldFindingDto {
+  item_id: string;
+  rule_id: TeamShieldRuleId;
+  layer: 1 | 2 | 3 | 4 | 5 | 6;
+  severity: "block" | "advisory";
+  label: string;
+  reason: string;
+  masked_preview: string;
+  overridable: boolean;
+}
+
+export type BlobAvailability = "LocalCached" | "RemoteOnline" | "RemoteOffline";
+
+export interface TeamDispatchStudioItemDto {
+  item: PasteItemDto;
+  blob_availability: BlobAvailability;
+  origin_device_online: boolean;
+  shield_findings: ShieldFindingDto[];
+  is_shielded: boolean;
+  is_pending_ocr: boolean;
+  override_approved: boolean;
+  space_id: SpaceId;
+}
+
+export interface TeamDispatchRouteDto {
+  recipient_user_id: string;
+  recipient_device_ids: string[];
+  item_ids: string[];
+  note?: string | null;
+  overridden_secret_item_ids?: string[];
+}
+
+export interface TeamDispatchPlanDto {
+  team_circle_id: string;
+  ttl_secs: number;
+  routes: TeamDispatchRouteDto[];
+}
+
+export type TeamDispatchState =
+  | "QueuedOffline"
+  | "Offering"
+  | "AwaitingConsent"
+  | "Streaming"
+  | "AcceptedVerified"
+  | "Declined"
+  | "Failed"
+  | "Cancelled";
+
+export interface TeamDispatchDeviceReceiptDto {
+  dispatch_id: string;
+  recipient_user_id: string;
+  recipient_user_name: string;
+  recipient_initials: string;
+  recipient_device_id: string;
+  recipient_device_name: string;
+  recipient_platform: string;
+  item_count: number;
+  accepted_item_count: number;
+  total_bytes: number;
+  transferred_bytes: number;
+  state: TeamDispatchState;
+  blake3_receipt: string | null;
+  error: string | null;
+  updated_at_ms: number;
+}
+
+export interface TeamDispatchBatchReceiptDto {
+  batch_id: string;
+  team_circle_id: string;
+  team_circle_name: string;
+  created_at_ms: number;
+  ttl_secs: number;
+  device_receipts: TeamDispatchDeviceReceiptDto[];
+}
+
+export interface TeamInboxItemDto {
+  team_item_id: string;
+  dispatch_id: string;
+  team_circle_id: string;
+  team_circle_name: string;
+  team_circle_monogram: string;
+  sender_user_id: string;
+  sender_display_name: string;
+  sender_device_name: string;
+  received_at_ms: number;
+  expires_at_ms: number | null;
+  primary_type: PasteType;
+  preview_text: string;
+  html_content?: string | null;
+  is_code_snippet: boolean;
+  code_language?: string | null;
+  color_info?: ColorInfoDto | null;
+  file_name?: string | null;
+  file_entries?: FileEntryDto[];
+  thumbnail_data_url?: string | null;
+  image_width?: number | null;
+  image_height?: number | null;
+  mime_type?: string | null;
+  total_size_bytes: number;
+  ocr_text?: string | null;
+  url_title?: string | null;
+  marked_sensitive: boolean;
+  blake3_receipt?: string | null;
+  promoted_paste_id: string | null;
+  saved_file_dir?: string | null;
+  is_dismissed: boolean;
+  note?: string | null;
+}
+
+export interface TeamInboxBundleDto {
+  dispatch_id: string;
+  team_circle_id: string;
+  team_circle_name: string;
+  team_circle_monogram: string;
+  sender_user_id: string;
+  sender_display_name: string;
+  sender_initials: string;
+  sender_device_name: string;
+  received_at_ms: number;
+  expires_at_ms: number | null;
+  note: string | null;
+  items: TeamInboxItemDto[];
+  has_sensitive_items: boolean;
+  unread: boolean;
+}
+
+export interface TeamArrivalOfferItemDto {
+  item_id: string;
+  primary_type: PasteType;
+  preview_text: string;
+  file_name?: string | null;
+  total_size_bytes: number;
+  thumbnail_data_url?: string | null;
+  marked_sensitive: boolean;
+}
+
+export interface TeamArrivalOfferDto {
+  dispatch_id: string;
+  team_circle_id: string;
+  team_circle_name: string;
+  team_circle_monogram: string;
+  sender_user_id: string;
+  sender_display_name: string;
+  sender_initials: string;
+  sender_device_name: string;
+  note: string | null;
+  offered_at_ms: number;
+  expires_at_ms: number | null;
+  total_bytes: number;
+  items: TeamArrivalOfferItemDto[];
+  has_sensitive_items: boolean;
+}
+
+// =============================================================================
+// Aether v5.1 — Overlays, Ambient HUD & Hotkeys (CD-01 – CD-12)
+// =============================================================================
+
+export type OverlayMode = "stack" | "shelf";
+
+export interface OverlayOpenPayload {
+  mode: OverlayMode;
+  target_app_name?: string | null;
+  target_app_id?: string | null;
+  target_is_elevated?: boolean;
+  can_auto_paste?: boolean;
+  initial_query?: string;
+  initial_device_id?: string | null;
+  initial_space?: SpaceScope;
+  peek_side?: "right" | "left";
+  work_safe?: boolean;
+  privacy_veil?: boolean;
+}
+
+export interface AmbientHudStateDto {
+  active_otps: PasteItemDto[];
+  paste_stack: PasteStackStateDto;
+  pending_team_offers: TeamArrivalOfferDto[];
+  privacy_veil: boolean;
+  work_safe: boolean;
+  mask_otp_by_default: boolean;
+}
+
+export type ShelfPopoverMode =
+  | { kind: "devices"; active_device_id?: string | null; space_scope?: SpaceScope }
+  | { kind: "quick-look"; item_id: string; item?: PasteItemDto | null };
+
+export type HotkeyPresetId = "standard" | "plain_text_purist" | "stack_only";
+
+export interface HotkeyPrefsDto {
+  preset: HotkeyPresetId;
+  copied_stack: string;
+  quick_shelf: string;
+  paste_next: string;
+  main_window: string | null;
+  bare_digits_fast_paste: boolean;
+  experimental_auto_pop: boolean;
+}
+
+// Locked Prop Contract shared between App.tsx and TeamDispatchStudio.tsx
+export interface TeamDispatchStudioProps {
+  open: boolean;
+  onClose: () => void;
+  stagedItemIds: string[];
+  items: PasteItemDto[];
+  circles: TeamCircleDto[];
+  activeCircleId: string | null;
+  workSafe: boolean;
+  onMinimizeToBar?: (summary: { batchId: string; activeDevices: number; totalDevices: number; percent: number } | null) => void;
+  onBatchCreated?: (receipt: TeamDispatchBatchReceiptDto) => void;
+}
+
+// =============================================================================
+// Existing UniSync DTOs (100% Backwards-Compatible + v5.1 Optional Fields)
+// =============================================================================
+
 export interface OtpInfoDto {
   code: string;
   normalized_code: string;
@@ -228,6 +633,10 @@ export interface PasteItemDto {
   expires_at_ms?: number | null;
   smart_lens?: SmartLens;
   detected_entities?: DetectedEntityDto[];
+  space_id?: SpaceId;
+  is_bridged?: boolean;
+  bridged_expires_at_ms?: number | null;
+  ocr_status?: "ready" | "pending" | "none";
 }
 
 export interface PeerDto {
@@ -248,6 +657,9 @@ export interface PeerDto {
   direct_close_reason: string | null;
   iroh_lookup_ready: boolean;
   iroh_close_reason: string | null;
+  space_role?: DeviceSpaceRole;
+  color_slot?: number;
+  latency_ms?: number | null;
 }
 
 export interface DiscoveredPeerDto {

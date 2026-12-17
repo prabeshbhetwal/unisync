@@ -1,8 +1,17 @@
 mod replication;
 mod nearby_pairing;
 mod clipboard_download;
+mod spaces;
+mod team;
+mod team_mdns;
+#[cfg(test)]
+#[path = "engine/v5_tests.rs"]
+mod v5_tests;
 pub use clipboard_download::{ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardDownloadPolicyState};
 pub use nearby_pairing::NearbyPairingPrompt;
+pub use spaces::*;
+pub use team::*;
+pub use team_mdns::{build_team_mdns_records, DiscoveredTeamRoom, TeamMdnsRecordSpec};
 use nearby_pairing::NearbyPairing;
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
@@ -13,7 +22,8 @@ use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault, SecretVaul
 use crate::iroh_transport::{read_iroh_message, write_iroh_message, IrohTransport};
 use crate::network::{
     enumerate_ranked_endpoints, read_wire_message, write_wire_message, DiscoveredPeer,
-    MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT, UNISYNC_PAIR_ALPN,
+    IncomingConnection, MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT,
+    QUIC_ERR_UNTRUSTED_PERSONAL_PEER, UNISYNC_PAIR_ALPN,
 };
 use crate::otp::{extract_otp, is_clean_single_token_otp, OtpCaptureInput, OtpConfig};
 use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle};
@@ -81,6 +91,10 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("IMAP error: {0}")]
     Imap(#[from] ImapError),
+    #[error("team circle error: {0}")]
+    TeamCircle(#[from] crate::team_circle::TeamCircleError),
+    #[error("team join error: {0}")]
+    TeamJoin(#[from] crate::team_join::TeamJoinError),
     #[error("engine state error: {0}")]
     State(String),
 }
@@ -213,6 +227,12 @@ pub enum EngineEvent {
         item_id: Uuid,
         is_otp: bool,
     },
+    TeamOfferArrived(TeamArrivalOfferSnapshot),
+    TeamReceiptUpdated(TeamDispatchBatchReceipt),
+    TeamCirclesChanged,
+    TeamNearbyJoinChanged,
+    TeamInboxChanged,
+    SpacesChanged(SpacesState),
 }
 
 /// Default rotating lifetime for an active 6-digit pairing PIN (seconds).
@@ -466,6 +486,9 @@ pub struct UniSyncEngine {
     storage: Arc<Storage>,
     blob_store: BlobStore,
     circle: Arc<RwLock<Option<CircleManager>>>,
+    team_circles: Arc<RwLock<crate::team_circle::TeamCircleRegistry>>,
+    team_runtime: Arc<team::TeamRuntime>,
+    spaces_runtime: Arc<spaces::SpacesRuntime>,
     quic: Arc<QuicTransport>,
     #[cfg(feature = "iroh-transport")]
     iroh: RwLock<Option<Arc<IrohTransport>>>,
@@ -516,13 +539,35 @@ impl UniSyncEngine {
 
         let clock = storage.restored_clock(device_id)?;
         let circle_slot: Arc<RwLock<Option<CircleManager>>> = Arc::new(RwLock::new(None));
+        let team_circles: Arc<RwLock<crate::team_circle::TeamCircleRegistry>> =
+            Arc::new(RwLock::new(crate::team_circle::TeamCircleRegistry::new()));
+        let spaces_runtime = Arc::new(spaces::SpacesRuntime::load_or_init(&storage)?);
+        let initial_allowed_spaces = spaces_runtime
+            .state
+            .read()
+            .expect("spaces lock")
+            .device_roles
+            .get(&device_id.to_hex())
+            .copied()
+            .unwrap_or(DeviceSpaceRole::Dual)
+            .to_mask();
 
-        // Bind Tier 1 & Tier 2 direct QUIC TLS 1.3 mTLS transport (with ephemeral port fallback)
-        let quic = match QuicTransport::bind(config.bind_addr, identity.clone(), circle_slot.clone()) {
+        // Bind Tier 1 & Tier 2 direct QUIC TLS 1.3 mTLS transport with Personal/Team firewall
+        let quic = match QuicTransport::bind_with_teams(
+            config.bind_addr,
+            identity.clone(),
+            circle_slot.clone(),
+            team_circles.clone(),
+        ) {
             Ok(q) => Arc::new(q),
             Err(_) if config.bind_addr.port() != 0 => {
                 let fallback = SocketAddr::new(config.bind_addr.ip(), 0);
-                Arc::new(QuicTransport::bind(fallback, identity.clone(), circle_slot.clone())?)
+                Arc::new(QuicTransport::bind_with_teams(
+                    fallback,
+                    identity.clone(),
+                    circle_slot.clone(),
+                    team_circles.clone(),
+                )?)
             }
             Err(e) => return Err(e.into()),
         };
@@ -585,20 +630,27 @@ impl UniSyncEngine {
             let _ = storage.write_config(LAST_CONFIG_DEVICE_NAME_KEY, cfg_n);
         }
         let _ = storage.write_config(LOCAL_DEVICE_NAME_KEY, &effective_name);
+        let team_runtime = Arc::new(team::TeamRuntime::load_or_init(
+            &storage,
+            &identity,
+            &config,
+            &team_circles,
+        )?);
 
-        // Load existing circle from SQLCipher (reconciling local device_name if needed)
+        // Load existing circle from SQLCipher (reconciling local device_name / allowed_spaces if needed)
         // or found a fresh circle (epoch 0).
         let circle_mgr = match existing_circle {
             Some(mut mgr) => {
-                let needs_name_sync = mgr
-                    .find_member(&device_id)
-                    .is_some_and(|m| m.device_name != effective_name);
-                if needs_name_sync {
+                let needs_profile_sync = mgr.find_member(&device_id).is_some_and(|m| {
+                    m.device_name != effective_name || m.allowed_spaces != initial_allowed_spaces
+                });
+                if needs_profile_sync {
                     let prof = build_local_profile(
                         &identity,
                         &config,
                         quic.local_addr(),
                         iroh_node_id.clone(),
+                        initial_allowed_spaces,
                     );
                     if mgr.current_epoch() == 0 && mgr.active_members().len() == 1 {
                         let fresh = CircleManager::create(&identity, prof)?;
@@ -621,6 +673,7 @@ impl UniSyncEngine {
                     &config,
                     quic.local_addr(),
                     iroh_node_id.clone(),
+                    initial_allowed_spaces,
                 );
                 let created = CircleManager::create(&identity, prof)?;
                 storage.save_circle_snapshot(created.snapshot())?;
@@ -662,6 +715,9 @@ impl UniSyncEngine {
             storage,
             blob_store,
             circle: circle_slot,
+            team_circles,
+            team_runtime,
+            spaces_runtime,
             quic,
             #[cfg(feature = "iroh-transport")]
             iroh: RwLock::new(iroh),
@@ -689,6 +745,7 @@ impl UniSyncEngine {
         });
 
         engine.start_connectivity();
+        engine.start_team_mdns();
         engine.start_clipboard_download_worker();
 
         // Spawn direct QUIC incoming accept loop
@@ -777,7 +834,12 @@ impl UniSyncEngine {
                         _ = stop.recv() => break,
                         _ = tick.tick() => {
                             let sweep_eng = eng.clone();
-                            let _ = tokio::task::spawn_blocking(move || sweep_eng.purge_expired_items()).await;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = sweep_eng.purge_expired_items();
+                                sweep_eng.purge_expired_bridges();
+                                sweep_eng.purge_expired_team_state();
+                            })
+                            .await;
                         }
                     }
                 }
@@ -818,6 +880,7 @@ impl UniSyncEngine {
             &cfg,
             self.quic.local_addr(),
             self.iroh_node_id(),
+            self.local_allowed_spaces(),
         )
     }
 
@@ -1136,6 +1199,7 @@ impl UniSyncEngine {
     pub fn shutdown(&self) {
         self.stop_imap_watcher();
         self.transfers.stop();
+        self.shutdown_team_runtime();
         self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
         #[cfg(feature = "iroh-transport")]
@@ -2347,7 +2411,10 @@ impl UniSyncEngine {
             CaptureDecision::CaptureSkippingApplePeers => SharingScope::NonApple,
             CaptureDecision::CaptureLocalOnly | CaptureDecision::Ignore { .. } => SharingScope::Local,
         };
-        let peers = self.live_replica_recipients(scope).await;
+        let resolved_space = self.resolve_space_for_capture(&rec).space;
+        let peers = self
+            .live_replica_recipients_for_space(scope, resolved_space, None)
+            .await;
         let browser_relay_key = self.browser_relay_key(scope, &rec);
         let dedup_window_secs = self.otp_config().dedup_window_secs;
         let outcome = self.storage.insert_paste_with_offers_and_otp_window(
@@ -2369,6 +2436,19 @@ impl UniSyncEngine {
                 return Ok(None);
             }
         };
+
+        if resolved_space != unisync_protocol::SpaceId::Personal {
+            self.storage
+                .set_item_space(saved.id, resolved_space, false)?;
+            let set_space_mut = PasteMutation::SetSpace {
+                item_id: saved.id,
+                space_id: resolved_space,
+                hlc: saved.updated_hlc,
+            };
+            let _ = self
+                .storage
+                .apply_mutation_inner(&set_space_mut, false, false)?;
+        }
 
         self.materialized_clipboard
             .lock()
@@ -2402,9 +2482,15 @@ impl UniSyncEngine {
         }
         let promoted_hlc = self.clock.tick();
         let scope = self.storage.item_replication_scope(item_id)?;
+        let (item_space, _) = self
+            .storage
+            .get_item_space(item_id)?
+            .unwrap_or((unisync_protocol::SpaceId::Personal, false));
+        let active_bridge = self.active_bridge_grant(item_id, now_unix_ms());
         let (peers, browser_relay_key) = match scope {
             Some(scope) if scope != SharingScope::Local => (
-                self.live_replica_recipients(scope).await,
+                self.live_replica_recipients_for_space(scope, item_space, active_bridge.as_ref())
+                    .await,
                 self.browser_relay_key(scope, &existing),
             ),
             _ => (Vec::new(), None),
@@ -2654,7 +2740,10 @@ impl UniSyncEngine {
         };
 
         let scope = SharingScope::Circle;
-        let peers = self.live_replica_recipients(scope).await;
+        let resolved_space = self.resolve_space_for_capture(&rec).space;
+        let peers = self
+            .live_replica_recipients_for_space(scope, resolved_space, None)
+            .await;
         let browser_relay_key = self.browser_relay_key(scope, &rec);
         let outcome = self.storage.insert_paste_with_offers_and_otp_window(
             &rec,
@@ -2670,6 +2759,19 @@ impl UniSyncEngine {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             _ => return Ok(None),
         };
+
+        if resolved_space != unisync_protocol::SpaceId::Personal {
+            self.storage
+                .set_item_space(saved.id, resolved_space, false)?;
+            let set_space_mut = PasteMutation::SetSpace {
+                item_id: saved.id,
+                space_id: resolved_space,
+                hlc: saved.updated_hlc,
+            };
+            let _ = self
+                .storage
+                .apply_mutation_inner(&set_space_mut, false, false)?;
+        }
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
         self.publish_live_replica(saved.id, &peers).await;
@@ -4308,45 +4410,92 @@ impl UniSyncEngine {
     }
 
     async fn handle_incoming_quic_connection(self: &Arc<Self>, conn: quinn::Connection) {
-        let alpn = conn
-            .handshake_data()
-            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-            .and_then(|h| h.protocol);
+        let alpn = QuicTransport::negotiated_alpn(&conn);
 
-        if alpn.as_deref() == Some(UNISYNC_PAIR_ALPN) {
-            self.handle_incoming_pairing_quic(conn).await;
+        // Personal sync (`/unisync/sync/1`) enforces strict Personal Circle membership, while still
+        // letting a recently-revoked Personal member receive its signed revocation notice via
+        // `accept_authenticated_peer`. Any Team-only peer or stranger is closed immediately with 4001.
+        if alpn.as_deref() == Some(UNISYNC_ALPN) {
+            let Some((peer_pub, peer_id)) = QuicTransport::peer_identity_from_connection(&conn)
+            else {
+                conn.close(3u32.into(), b"missing peer cert");
+                return;
+            };
+            let personal_known = {
+                let guard = self.circle.read().expect("circle lock");
+                guard.as_ref().is_some_and(|c| {
+                    c.find_member_by_ed25519(&peer_pub).is_some()
+                        || c.revocation_for(peer_id)
+                            .is_some_and(|(m, _)| m.ed25519_pub == peer_pub)
+                })
+            };
+            if !personal_known {
+                conn.close(
+                    QUIC_ERR_UNTRUSTED_PERSONAL_PEER.into(),
+                    b"untrusted personal peer",
+                );
+                return;
+            }
+            let link = ActivePeerLink {
+                device_id: peer_id,
+                initiator: peer_id,
+                session: Uuid::nil(),
+                tier: connectivity::route_tier(conn.remote_address().ip()),
+                remote_boot_id: None,
+                established_at: Instant::now(),
+                quic: Some(conn),
+                #[cfg(feature = "iroh-transport")]
+                iroh: None,
+            };
+            if let Err(error) = self.accept_authenticated_peer(link, peer_pub).await {
+                self.record_connect_error(peer_id, &error);
+            }
             return;
         }
 
-        if alpn.as_deref() == Some(crate::network::NEARBY_PAIR_ALPN) {
-            self.serve_nearby_pairing(conn).await;
-            return;
-        }
-
-        if alpn.as_deref() != Some(UNISYNC_ALPN) {
-            conn.close(2u32.into(), b"unknown alpn");
-            return;
-        }
-
-        // Verify peer Ed25519 key against active Signed Device Circle
-        let Some((peer_pub, peer_id)) = QuicTransport::peer_identity_from_connection(&conn) else {
-            conn.close(3u32.into(), b"missing peer cert");
-            return;
-        };
-
-        let link = ActivePeerLink {
-            device_id: peer_id,
-            initiator: peer_id,
-            session: Uuid::nil(),
-            tier: connectivity::route_tier(conn.remote_address().ip()),
-            remote_boot_id: None,
-            established_at: Instant::now(),
-            quic: Some(conn),
-            #[cfg(feature = "iroh-transport")]
-            iroh: None,
-        };
-        if let Err(error) = self.accept_authenticated_peer(link, peer_pub).await {
-            self.record_connect_error(peer_id, &error);
+        // All other ALPNs (Personal Pairing, Team Dispatch, Team Join, Team Nearby Join) pass
+        // through the central Personal/Team firewall (`QuicTransport::classify_and_authorize_incoming`).
+        match self.quic.classify_and_authorize_incoming(conn) {
+            Ok(IncomingConnection::PersonalPair { conn, .. }) => {
+                self.handle_incoming_pairing_quic(conn).await;
+            }
+            Ok(IncomingConnection::PersonalNearbyPair { conn, .. }) => {
+                self.serve_nearby_pairing(conn).await;
+            }
+            Ok(IncomingConnection::TeamDispatch {
+                conn,
+                peer_ed25519,
+                peer_id,
+                authorized_circles,
+            }) => {
+                self.handle_incoming_team_dispatch_conn(
+                    conn,
+                    peer_ed25519,
+                    peer_id,
+                    authorized_circles,
+                )
+                .await;
+            }
+            Ok(IncomingConnection::TeamJoin {
+                conn,
+                peer_ed25519,
+                peer_id,
+            }) => {
+                self.handle_incoming_team_join_quic(conn, peer_ed25519, peer_id)
+                    .await;
+            }
+            Ok(IncomingConnection::TeamNearbyJoin {
+                conn,
+                peer_ed25519,
+                peer_id,
+            }) => {
+                self.handle_incoming_team_nearby_join_quic(conn, peer_ed25519, peer_id)
+                    .await;
+            }
+            Ok(IncomingConnection::PersonalSync { .. }) => {}
+            Err(error) => {
+                debug!("incoming QUIC connection blocked by Personal/Team firewall: {error}");
+            }
         }
     }
 
@@ -4609,7 +4758,13 @@ impl UniSyncEngine {
                 }
             }
             WireMessage::PushPaste(rec) => {
-                // v1 did not distinguish history, scope, or live delivery.
+                // v1 did not distinguish history, scope, or live delivery (implicitly Personal Space).
+                if !crate::spaces::can_sync_space_to_peer(
+                    unisync_protocol::SpaceId::Personal,
+                    self.local_allowed_spaces(),
+                ) {
+                    return None;
+                }
                 match self.storage.insert_or_merge_paste(&rec, &[], false) {
                     Ok(InsertOutcome::Inserted(saved) | InsertOutcome::PromotedExisting(saved)) => {
                         self.clock.observe(saved.updated_hlc);
@@ -4725,8 +4880,17 @@ impl UniSyncEngine {
                 ..
             } => {
                 let allowed = self.replica_peer(from_peer).is_some_and(|(circle, peer)| {
-                    self.storage.may_serve_replica_blob(circle, from_peer, peer.platform, item_id, &blob_hash)
-                        .unwrap_or(false)
+                    self.can_replicate_item_to_peer(item_id, &peer).0
+                        && self
+                            .storage
+                            .may_serve_replica_blob(
+                                circle,
+                                from_peer,
+                                peer.platform,
+                                item_id,
+                                &blob_hash,
+                            )
+                            .unwrap_or(false)
                 });
                 if !allowed {
                     return Some(WireMessage::BlobNotFound { item_id, blob_hash });
@@ -4934,6 +5098,10 @@ impl UniSyncEngine {
                 if let Some((_, snap)) = self.transfers.mark_cancelled(transfer_id, reason) {
                     self.emit_transfer_updated(snap);
                 }
+                None
+            }
+            msg @ WireMessage::PersonalUserIdentitySync { .. } => {
+                self.handle_personal_user_identity_sync(&msg);
                 None
             }
             _ => None,
@@ -5611,6 +5779,7 @@ fn build_local_profile(
     config: &EngineConfig,
     bound: SocketAddr,
     iroh_node_id: Option<String>,
+    allowed_spaces: u8,
 ) -> DeviceProfile {
     let endpoints = if bound.ip().is_unspecified() {
         enumerate_ranked_endpoints(bound.port()).into_iter()
@@ -5630,6 +5799,7 @@ fn build_local_profile(
         x25519_pub: identity.x25519_public_bytes(),
         iroh_node_id,
         endpoints,
+        allowed_spaces,
     }
 }
 

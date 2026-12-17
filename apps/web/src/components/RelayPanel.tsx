@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { Cable, KeyRound, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  KeyIcon,
+  PlugIcon,
+  RefreshIcon,
+  ShieldCheckIcon,
+} from "../icons";
 import { connect, health, type Session } from "../relay";
 
 export function RelayPanel({
@@ -24,6 +29,7 @@ export function RelayPanel({
     [epoch, setEpoch] = useState("1");
   const [status, setStatus] = useState(""),
     [busy, setBusy] = useState(false);
+
   async function test(link: boolean) {
     setBusy(true);
     try {
@@ -46,10 +52,11 @@ export function RelayPanel({
       setBusy(false);
     }
   }
+
   return (
     <section className="page">
       <div className="page-icon">
-        <Cable aria-hidden="true" />
+        <PlugIcon size={20} active />
       </div>
       <h1>Relay &amp; Circle</h1>
       <p>
@@ -58,7 +65,7 @@ export function RelayPanel({
       </p>
       <div className="panel">
         <h2>
-          <ShieldCheck aria-hidden="true" />
+          <ShieldCheckIcon size={16} active color="var(--us-sig-em)" />
           Relay sync
         </h2>
         {session ? (
@@ -76,15 +83,19 @@ export function RelayPanel({
             <div className="actions">
               <button
                 type="button"
-                className="primary"
+                className="btn pri"
                 disabled={syncing}
                 onClick={refresh}
               >
-                <RefreshCw className={syncing ? "spin" : undefined} aria-hidden="true" />
+                <RefreshIcon
+                  size={14}
+                  className={syncing ? "spin" : undefined}
+                />
                 {syncing ? "Receiving…" : "Receive clips"}
               </button>
               <button
                 type="button"
+                className="btn"
                 onClick={() => {
                   onConnect();
                   setStatus("Relay locked.");
@@ -160,13 +171,14 @@ export function RelayPanel({
               credentials stay in memory for this tab only.
             </p>
             <div className="actions">
-              <button type="submit" disabled={busy} className="primary">
-                <KeyRound aria-hidden="true" />
+              <button type="submit" disabled={busy} className="btn pri">
+                <KeyIcon size={14} />
                 {busy ? "Connecting…" : "Connect"}
               </button>
               <button
                 disabled={busy}
                 type="button"
+                className="btn"
                 onClick={() => void test(false)}
               >
                 Test health
@@ -174,7 +186,11 @@ export function RelayPanel({
             </div>
           </form>
         )}
-        {status && <p role="status">{status}</p>}
+        {status && (
+          <p role="status" className="muted" style={{ marginTop: 10 }}>
+            {status}
+          </p>
+        )}
       </div>
     </section>
   );

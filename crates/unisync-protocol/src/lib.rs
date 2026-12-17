@@ -8,12 +8,14 @@
 pub mod circle;
 pub mod clipboard_download;
 pub mod pairing;
+pub mod team;
 pub mod types;
 pub mod wire;
 
 pub use circle::*;
 pub use clipboard_download::*;
 pub use pairing::*;
+pub use team::*;
 pub use types::*;
 pub use wire::*;
 
@@ -43,3 +45,25 @@ pub const DEFAULT_LOCAL_REF_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Default WAN file transfer cap (`u64::MAX` — unlimited size whenever peers are connected).
 pub const DEFAULT_WAN_MAX_FILE_BYTES: u64 = u64::MAX;
+
+/// Dedicated QUIC ALPN for authenticated Team Circle control, epoch sync & selective batch dispatch.
+/// NEVER shares a handler or cert verifier with `UNISYNC_ALPN` (`/unisync/sync/1`).
+pub const TEAM_DISPATCH_ALPN: &[u8] = b"/unisync/team/1";
+
+/// Dedicated QUIC ALPN for RFC 9382 SPAKE2 Team Circle joining (Room Code / QR).
+pub const TEAM_JOIN_ALPN: &[u8] = b"/unisync/team/join/1";
+
+/// Dedicated QUIC ALPN for LAN-only Nearby Host Approval joining (SAS + 4-tile Motif).
+pub const TEAM_NEARBY_JOIN_ALPN: &[u8] = b"/unisync/team/nearby/1";
+
+/// Separate mDNS service type for Team Circle discovery & blinded presence beacons.
+pub const MDNS_TEAM_SERVICE_TYPE: &str = "_unisync-team._tcp.local.";
+
+/// QR URI prefix for Team Circle invitations (`unisync://team/v1/<base64url-cbor>`).
+pub const TEAM_QR_URI_PREFIX: &str = "unisync://team/v1/";
+
+/// Maximum UTF-8 byte length for a Team Circle name or user display name.
+pub const MAX_TEAM_NAME_BYTES: usize = 64;
+
+/// Maximum items permitted in a single `TeamDispatchOffer` to bound manifest framing.
+pub const MAX_TEAM_DISPATCH_ITEMS: usize = 256;

@@ -1,59 +1,68 @@
 import { useState } from "react";
 import {
-  AppWindow,
-  Apple,
-  ArrowUpRight,
-  Globe,
-  Laptop,
-  Monitor,
-  PackageOpen,
-  Smartphone,
-} from "lucide-react";
+  ArchiveIcon,
+  ArrowUpRightIcon,
+  GlobeIcon,
+  LaptopIcon,
+  MonitorIcon,
+  SmartphoneIcon,
+  TabletIcon,
+  type SolarIconComponent,
+} from "../icons";
+
 const repo = "https://github.com/prabeshbhetwal/unisync";
-const platforms = [
+
+const platforms: ReadonlyArray<{
+  name: string;
+  format: string;
+  ext: RegExp;
+  folder: string;
+  Icon: SolarIconComponent;
+}> = [
   {
     name: "macOS",
     format: "DMG disk image",
     ext: /\.dmg$/i,
     folder: "desktop",
-    Icon: Apple,
+    Icon: LaptopIcon,
   },
   {
     name: "Windows",
     format: "EXE installer",
     ext: /\.exe$/i,
     folder: "desktop",
-    Icon: AppWindow,
+    Icon: MonitorIcon,
   },
   {
     name: "Linux",
     format: "AppImage / Debian package",
     ext: /\.(AppImage|deb)$/i,
     folder: "desktop",
-    Icon: Laptop,
+    Icon: MonitorIcon,
   },
   {
     name: "Android",
     format: "APK package",
     ext: /\.apk$/i,
     folder: "android",
-    Icon: Smartphone,
+    Icon: SmartphoneIcon,
   },
   {
-    name: "iOS",
+    name: "iOS & iPadOS",
     format: "iOS app",
     ext: /ios.*\.(zip|ipa)$/i,
     folder: "ios",
-    Icon: Monitor,
+    Icon: TabletIcon,
   },
   {
     name: "Browser extension",
     format: "Chrome · Edge · Firefox",
     ext: /extension.*\.zip$/i,
     folder: "extension",
-    Icon: Globe,
+    Icon: GlobeIcon,
   },
 ];
+
 export function Downloads() {
   const [assets, setAssets] = useState<{ name: string; url: string }[]>([]),
     [status, message] = useState("");
@@ -89,23 +98,32 @@ export function Downloads() {
   return (
     <section className="page">
       <div className="page-icon">
-        <PackageOpen />
+        <ArchiveIcon size={20} active />
       </div>
       <h1>Apps &amp; Downloads</h1>
-      <p>
-        UniSync on every screen. Free and open source (GPL-3.0).
-      </p>
+      <p>UniSync on every screen. Free and open source (GPL-3.0).</p>
       <div className="actions">
-        <button onClick={find}>Find published installers</button>
-        <a href={repo + "/releases"} target="_blank" rel="noreferrer">
-          GitHub Releases <ArrowUpRight />
+        <button type="button" className="btn pri" onClick={find}>
+          Find published installers
+        </button>
+        <a
+          className="btn"
+          href={repo + "/releases"}
+          target="_blank"
+          rel="noreferrer"
+        >
+          GitHub Releases <ArrowUpRightIcon size={13} />
         </a>
       </div>
-      <p role="status">{status}</p>
+      {status && (
+        <p role="status" className="muted" style={{ marginTop: 10 }}>
+          {status}
+        </p>
+      )}
       <div className="platforms">
         {platforms.map(({ name, format, ext, folder, Icon }) => (
           <article className="panel" key={name}>
-            <Icon />
+            <Icon size={20} active />
             <h2>{name}</h2>
             <p>{format}</p>
             {assets
@@ -113,7 +131,7 @@ export function Downloads() {
               .map((a) => (
                 <a key={a.url} href={a.url}>
                   {a.name}
-                  <ArrowUpRight />
+                  <ArrowUpRightIcon size={13} />
                 </a>
               ))}
             <a
@@ -121,7 +139,7 @@ export function Downloads() {
               target="_blank"
               rel="noreferrer"
             >
-              View source <ArrowUpRight />
+              View source <ArrowUpRightIcon size={13} />
             </a>
           </article>
         ))}

@@ -6699,6 +6699,8 @@ version = "0.7.1"
 dependencies = [
  "blake3",
  "image",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

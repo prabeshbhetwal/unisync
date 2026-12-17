@@ -87,6 +87,7 @@ fn test_device(
         iroh_node_id: None,
         // Even when both processes are running, they have no discovery or dial targets.
         endpoints: Vec::new(),
+        allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
     };
     (identity, profile, config)
 }
