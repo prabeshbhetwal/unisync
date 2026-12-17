@@ -105,3 +105,11 @@ pub use window::{
     resolve_paste_keycode, run_panel_self_test, simulate_paste_cmd_v, summon_key_only_panel,
     summon_passive_hud_panel, PanelSelfTestReport,
 };
+#[cfg(target_os = "macos")]
+pub use window::{
+    appkit_rect_to_cg_logical, cg_point_to_appkit, clamp_rect_to_visible_frame,
+    get_caret_or_cursor_rect, get_frontmost_app_info, is_valid_caret_rect,
+    resolve_visible_frame_for_logical_point, visible_frame_for_logical_point,
+    AppKitScreenGeometry, CaretOrCursorRect, CaretRectSource, FrontmostAppInfo, LogicalRect,
+    CARET_WINDOW_BOUNDS_TOLERANCE, MAX_VALID_CARET_HEIGHT, MAX_VALID_CARET_WIDTH,
+};

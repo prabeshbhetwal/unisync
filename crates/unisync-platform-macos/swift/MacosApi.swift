@@ -3011,3 +3011,531 @@ public func unisync_macos_sparkle_start() -> Int32 {
 public func unisync_macos_sparkle_check_updates() -> Int32 {
     return SparkleBridgeHolder.shared.checkForUpdatesInteractive() ? 0 : -1
 }
+
+// MARK: - Aether v5.1 AX Caret, Frontmost App & Screen Visible Frame
+
+private let unisyncMaxValidCaretHeight: Double = 200.0
+private let unisyncMaxValidCaretWidth: Double = 16_384.0
+private let unisyncCaretWindowTolerance: Double = 8.0
+
+private struct ScreenGeometrySnapshot: Sendable {
+    let frame: CGRect
+    let visibleFrame: CGRect
+}
+
+private struct FrontmostAppInfoPayload: Encodable {
+    let bundle_id: String?
+    let localized_name: String?
+    let ax_trusted: Bool
+}
+
+private func asAXUIElement(_ value: CFTypeRef?) -> AXUIElement? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    return (value as! AXUIElement)
+}
+
+private func asAXValue(_ value: CFTypeRef?) -> AXValue? {
+    guard let value, CFGetTypeID(value) == AXValueGetTypeID() else {
+        return nil
+    }
+    return (value as! AXValue)
+}
+
+private func nonEmptyString(_ value: String?) -> String? {
+    guard let value, !value.isEmpty else { return nil }
+    return value
+}
+
+private func collectScreenGeometrySnapshots() -> [ScreenGeometrySnapshot] {
+    return runOnMainIfAppRunning {
+        NSScreen.screens.map { screen in
+            ScreenGeometrySnapshot(frame: screen.frame, visibleFrame: screen.visibleFrame)
+        }
+    }
+}
+
+private func primaryHeightFromSnapshots(_ snapshots: [ScreenGeometrySnapshot]) -> Double {
+    if let primary = snapshots.first(where: {
+        abs(Double($0.frame.origin.x)) < 1e-6 && abs(Double($0.frame.origin.y)) < 1e-6
+    }) ?? snapshots.first {
+        let h = Double(primary.frame.size.height)
+        if h.isFinite && h > 0 {
+            return h
+        }
+    }
+    let cgHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
+    return (cgHeight.isFinite && cgHeight > 0) ? cgHeight : 0.0
+}
+
+private func appKitRectToCGLogical(_ rect: CGRect, primaryHeight: Double) -> CGRect {
+    return CGRect(
+        x: Double(rect.origin.x),
+        y: primaryHeight - Double(rect.maxY),
+        width: Double(rect.size.width),
+        height: Double(rect.size.height)
+    )
+}
+
+private func squaredDistanceToRect(x: Double, y: Double, rect: CGRect) -> Double {
+    let minX = Double(rect.minX)
+    let maxX = Double(rect.maxX)
+    let minY = Double(rect.minY)
+    let maxY = Double(rect.maxY)
+    var dx = 0.0
+    if x < minX {
+        dx = minX - x
+    } else if x > maxX {
+        dx = x - maxX
+    }
+    var dy = 0.0
+    if y < minY {
+        dy = minY - y
+    } else if y > maxY {
+        dy = y - maxY
+    }
+    return dx * dx + dy * dy
+}
+
+private func resolveCGVisibleFrame(
+    cgX: Double,
+    cgY: Double,
+    snapshots: [ScreenGeometrySnapshot]
+) -> CGRect? {
+    guard cgX.isFinite, cgY.isFinite else { return nil }
+
+    if snapshots.isEmpty {
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        let w = Double(mainBounds.size.width)
+        let h = Double(mainBounds.size.height)
+        if Double(mainBounds.origin.x).isFinite,
+           Double(mainBounds.origin.y).isFinite,
+           w.isFinite, h.isFinite, w > 0, h > 0 {
+            return mainBounds
+        }
+        return nil
+    }
+
+    let primaryHeight = primaryHeightFromSnapshots(snapshots)
+    guard primaryHeight.isFinite, primaryHeight > 0 else { return nil }
+
+    let converted: [(cgFrame: CGRect, cgVisible: CGRect)] = snapshots.compactMap { s in
+        let cgFrame = appKitRectToCGLogical(s.frame, primaryHeight: primaryHeight)
+        let cgVisible = appKitRectToCGLogical(s.visibleFrame, primaryHeight: primaryHeight)
+        guard Double(cgFrame.origin.x).isFinite,
+              Double(cgFrame.origin.y).isFinite,
+              Double(cgFrame.size.width).isFinite,
+              Double(cgFrame.size.height).isFinite,
+              cgFrame.size.width > 0,
+              cgFrame.size.height > 0,
+              Double(cgVisible.origin.x).isFinite,
+              Double(cgVisible.origin.y).isFinite,
+              Double(cgVisible.size.width).isFinite,
+              Double(cgVisible.size.height).isFinite,
+              cgVisible.size.width > 0,
+              cgVisible.size.height > 0 else {
+            return nil
+        }
+        return (cgFrame, cgVisible)
+    }
+
+    guard !converted.isEmpty else { return nil }
+
+    // Pass 1: half-open [minX, maxX) x [minY, maxY) in CoreGraphics top-left logical coordinates
+    // so shared display seams resolve deterministically (e.g. (0, 0) always selects primary).
+    for entry in converted {
+        let f = entry.cgFrame
+        if cgX >= Double(f.minX), cgX < Double(f.maxX),
+           cgY >= Double(f.minY), cgY < Double(f.maxY) {
+            return entry.cgVisible
+        }
+    }
+
+    // Pass 2: inclusive [minX, maxX] x [minY, maxY] to handle outer rightmost/bottommost edges.
+    for entry in converted {
+        let f = entry.cgFrame
+        if cgX >= Double(f.minX), cgX <= Double(f.maxX),
+           cgY >= Double(f.minY), cgY <= Double(f.maxY) {
+            return entry.cgVisible
+        }
+    }
+
+    // Pass 3: off-screen point fallback -> nearest screen by squared Euclidean distance.
+    var bestVisible = converted[0].cgVisible
+    var bestDistSq = squaredDistanceToRect(x: cgX, y: cgY, rect: converted[0].cgFrame)
+    for entry in converted.dropFirst() {
+        let distSq = squaredDistanceToRect(x: cgX, y: cgY, rect: entry.cgFrame)
+        if distSq < bestDistSq {
+            bestDistSq = distSq
+            bestVisible = entry.cgVisible
+        }
+    }
+    return bestVisible
+}
+
+private func isValidCaretRect(_ rect: CGRect, windowBounds: CGRect?) -> Bool {
+    let x = Double(rect.origin.x)
+    let y = Double(rect.origin.y)
+    let w = Double(rect.size.width)
+    let h = Double(rect.size.height)
+
+    guard x.isFinite, y.isFinite, w.isFinite, h.isFinite else {
+        return false
+    }
+    guard w >= 0.0, w <= unisyncMaxValidCaretWidth else {
+        return false
+    }
+    guard h > 0.0, h <= unisyncMaxValidCaretHeight else {
+        return false
+    }
+    // Reject degenerate (0, 0) origin commonly returned by Electron/Chromium/Java apps
+    // when AXBoundsForRange is unsupported or uninitialized.
+    if abs(x) < 1e-6 && abs(y) < 1e-6 {
+        return false
+    }
+    guard (x + w).isFinite, (y + h).isFinite else {
+        return false
+    }
+
+    if let win = windowBounds {
+        let wx = Double(win.origin.x)
+        let wy = Double(win.origin.y)
+        let ww = Double(win.size.width)
+        let wh = Double(win.size.height)
+        guard wx.isFinite, wy.isFinite, ww.isFinite, wh.isFinite, ww > 0.0, wh > 0.0 else {
+            return false
+        }
+        let minX = wx - unisyncCaretWindowTolerance
+        let maxX = wx + ww + unisyncCaretWindowTolerance
+        let minY = wy - unisyncCaretWindowTolerance
+        let maxY = wy + wh + unisyncCaretWindowTolerance
+        if x < minX || x > maxX || y < minY || y > maxY {
+            return false
+        }
+    }
+
+    return true
+}
+
+private func isPointNearAnyDisplay(x: Double, y: Double) -> Bool {
+    let snapshots = collectScreenGeometrySnapshots()
+    if snapshots.isEmpty {
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        guard mainBounds.size.width > 0, mainBounds.size.height > 0 else {
+            return false
+        }
+        let minX = Double(mainBounds.minX) - unisyncCaretWindowTolerance
+        let maxX = Double(mainBounds.maxX) + unisyncCaretWindowTolerance
+        let minY = Double(mainBounds.minY) - unisyncCaretWindowTolerance
+        let maxY = Double(mainBounds.maxY) + unisyncCaretWindowTolerance
+        return x >= minX && x <= maxX && y >= minY && y <= maxY
+    }
+
+    let primaryHeight = primaryHeightFromSnapshots(snapshots)
+    guard primaryHeight.isFinite, primaryHeight > 0 else { return false }
+
+    for snapshot in snapshots {
+        let cgFrame = appKitRectToCGLogical(snapshot.frame, primaryHeight: primaryHeight)
+        let minX = Double(cgFrame.minX) - unisyncCaretWindowTolerance
+        let maxX = Double(cgFrame.maxX) + unisyncCaretWindowTolerance
+        let minY = Double(cgFrame.minY) - unisyncCaretWindowTolerance
+        let maxY = Double(cgFrame.maxY) + unisyncCaretWindowTolerance
+        if x >= minX && x <= maxX && y >= minY && y <= maxY {
+            return true
+        }
+    }
+    return false
+}
+
+private func readAXElementFrame(_ element: AXUIElement) -> CGRect? {
+    AXUIElementSetMessagingTimeout(element, 0.08)
+    var posRaw: CFTypeRef?
+    var sizeRaw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRaw) == .success,
+          AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRaw) == .success,
+          let posVal = asAXValue(posRaw),
+          let sizeVal = asAXValue(sizeRaw),
+          AXValueGetType(posVal) == .cgPoint,
+          AXValueGetType(sizeVal) == .cgSize else {
+        return nil
+    }
+    var origin = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(posVal, .cgPoint, &origin),
+          AXValueGetValue(sizeVal, .cgSize, &size) else {
+        return nil
+    }
+    let rect = CGRect(origin: origin, size: size)
+    guard Double(rect.origin.x).isFinite,
+          Double(rect.origin.y).isFinite,
+          Double(rect.size.width).isFinite,
+          Double(rect.size.height).isFinite,
+          rect.size.width > 0,
+          rect.size.height > 0 else {
+        return nil
+    }
+    return rect
+}
+
+private func readFocusedWindowBounds(
+    systemWide: AXUIElement,
+    focusedElement: AXUIElement
+) -> CGRect? {
+    var winRaw: CFTypeRef?
+    if AXUIElementCopyAttributeValue(focusedElement, kAXWindowAttribute as CFString, &winRaw) == .success,
+       let winEl = asAXUIElement(winRaw),
+       let bounds = readAXElementFrame(winEl) {
+        return bounds
+    }
+
+    var appRaw: CFTypeRef?
+    if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRaw) == .success,
+       let appEl = asAXUIElement(appRaw) {
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        var focusedWinRaw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRaw) == .success,
+           let winEl = asAXUIElement(focusedWinRaw),
+           let bounds = readAXElementFrame(winEl) {
+            return bounds
+        }
+    }
+
+    var pid: pid_t = 0
+    if AXUIElementGetPid(focusedElement, &pid) == .success, pid > 0 {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        var focusedWinRaw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRaw) == .success,
+           let winEl = asAXUIElement(focusedWinRaw),
+           let bounds = readAXElementFrame(winEl) {
+            return bounds
+        }
+    }
+
+    return nil
+}
+
+private func readBoundsForRange(
+    focusedElement: AXUIElement,
+    rangeValue: AXValue
+) -> CGRect? {
+    var boundsRaw: CFTypeRef?
+    let err = AXUIElementCopyParameterizedAttributeValue(
+        focusedElement,
+        kAXBoundsForRangeParameterizedAttribute as CFString,
+        rangeValue,
+        &boundsRaw
+    )
+    guard err == .success,
+          let boundsVal = asAXValue(boundsRaw),
+          AXValueGetType(boundsVal) == .cgRect else {
+        return nil
+    }
+    var rect = CGRect.zero
+    guard AXValueGetValue(boundsVal, .cgRect, &rect) else {
+        return nil
+    }
+    return rect
+}
+
+private func isValidLiveAXCaretRect(_ rect: CGRect, windowBounds: CGRect?) -> Bool {
+    guard isValidCaretRect(rect, windowBounds: windowBounds) else {
+        return false
+    }
+    if windowBounds == nil {
+        return isPointNearAnyDisplay(x: Double(rect.origin.x), y: Double(rect.origin.y))
+    }
+    return true
+}
+
+private func queryAXCaretRect() -> CGRect? {
+    // Strictly non-prompting trust check; never trigger Accessibility prompt during hotkey open.
+    // Never toggle AXEnhancedUserInterface globally on Chromium/Electron apps.
+    guard AXIsProcessTrusted() else {
+        return nil
+    }
+
+    let systemWide = AXUIElementCreateSystemWide()
+    var focusedRaw: CFTypeRef?
+    let focusedErr = AXUIElementCopyAttributeValue(
+        systemWide,
+        kAXFocusedUIElementAttribute as CFString,
+        &focusedRaw
+    )
+    guard focusedErr == .success, let focusedElement = asAXUIElement(focusedRaw) else {
+        return nil
+    }
+    AXUIElementSetMessagingTimeout(focusedElement, 0.08)
+
+    var rangeRaw: CFTypeRef?
+    let rangeErr = AXUIElementCopyAttributeValue(
+        focusedElement,
+        kAXSelectedTextRangeAttribute as CFString,
+        &rangeRaw
+    )
+    guard rangeErr == .success,
+          let rangeValue = asAXValue(rangeRaw),
+          AXValueGetType(rangeValue) == .cfRange else {
+        return nil
+    }
+
+    let windowBounds = readFocusedWindowBounds(systemWide: systemWide, focusedElement: focusedElement)
+
+    if let rect = readBoundsForRange(focusedElement: focusedElement, rangeValue: rangeValue),
+       isValidLiveAXCaretRect(rect, windowBounds: windowBounds) {
+        return rect
+    }
+
+    // If a multi-line selection exceeded height bounds, retry once with a zero-length caret range
+    // at the start of the selection.
+    var cfRange = CFRange(location: 0, length: 0)
+    if AXValueGetValue(rangeValue, .cfRange, &cfRange),
+       cfRange.length > 0,
+       cfRange.location >= 0 {
+        var collapsed = CFRange(location: cfRange.location, length: 0)
+        if let collapsedValue = AXValueCreate(.cfRange, &collapsed),
+           let rect = readBoundsForRange(focusedElement: focusedElement, rangeValue: collapsedValue),
+           isValidLiveAXCaretRect(rect, windowBounds: windowBounds) {
+            return rect
+        }
+    }
+
+    return nil
+}
+
+private func currentMousePointerCG() -> CGPoint {
+    if let ev = CGEvent(source: nil) {
+        let loc = ev.location
+        if Double(loc.x).isFinite, Double(loc.y).isFinite {
+            return loc
+        }
+    }
+    // NSEvent.mouseLocation uses AppKit bottom-left origin; flip via primary display height.
+    let pt = NSEvent.mouseLocation
+    let cgHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
+    let primaryHeight: Double
+    if cgHeight.isFinite && cgHeight > 0 {
+        primaryHeight = cgHeight
+    } else {
+        primaryHeight = primaryHeightFromSnapshots(collectScreenGeometrySnapshots())
+    }
+    return CGPoint(x: Double(pt.x), y: primaryHeight - Double(pt.y))
+}
+
+/// Returns the focused text caret rect (via `AXUIElement` when trusted & valid) or falls back
+/// instantly (<0.1ms) to the global mouse pointer in CoreGraphics top-left logical coordinates.
+///
+/// `outSource`: `0` = `TextCaret`, `1` = `MousePointer`.
+@_cdecl("unisync_macos_get_caret_rect")
+public func unisync_macos_get_caret_rect(
+    _ outX: UnsafeMutablePointer<Double>?,
+    _ outY: UnsafeMutablePointer<Double>?,
+    _ outWidth: UnsafeMutablePointer<Double>?,
+    _ outHeight: UnsafeMutablePointer<Double>?,
+    _ outSource: UnsafeMutablePointer<Int32>?
+) -> Int32 {
+    guard let outX, let outY, let outWidth, let outHeight, let outSource else {
+        return -1
+    }
+
+    if let caret = queryAXCaretRect() {
+        outX.pointee = Double(caret.origin.x)
+        outY.pointee = Double(caret.origin.y)
+        outWidth.pointee = Double(caret.size.width)
+        outHeight.pointee = Double(caret.size.height)
+        outSource.pointee = 0
+        return 0
+    }
+
+    let mouse = currentMousePointerCG()
+    outX.pointee = Double(mouse.x)
+    outY.pointee = Double(mouse.y)
+    outWidth.pointee = 0.0
+    outHeight.pointee = 0.0
+    outSource.pointee = 1
+    return 0
+}
+
+/// Returns JSON `{ "bundle_id": ..., "localized_name": ..., "ax_trusted": ... }` for the active
+/// external application (falling back to `PreviousAppTracker.shared` when UniSync itself is
+/// frontmost, ignoring terminated apps) and non-prompting `AXIsProcessTrusted()`.
+///
+/// Allocates output via `allocateCBytes`; caller MUST free via `unisync_macos_free_buffer`.
+@_cdecl("unisync_macos_get_frontmost_app_info")
+public func unisync_macos_get_frontmost_app_info(
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ outLen: UnsafeMutablePointer<Int>?
+) -> Int32 {
+    guard let outPtr, let outLen else {
+        return -1
+    }
+
+    let axTrusted = AXIsProcessTrusted()
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+
+    let appInfo: (bundleId: String?, localizedName: String?) = runOnMainIfAppRunning {
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != selfPID,
+           !frontmost.isTerminated {
+            PreviousAppTracker.shared.remember(frontmost.processIdentifier)
+            return (
+                nonEmptyString(frontmost.bundleIdentifier),
+                nonEmptyString(frontmost.localizedName)
+            )
+        }
+
+        if let prevPID = PreviousAppTracker.shared.getPID(),
+           prevPID != selfPID,
+           let prevApp = NSRunningApplication(processIdentifier: prevPID),
+           !prevApp.isTerminated {
+            return (
+                nonEmptyString(prevApp.bundleIdentifier),
+                nonEmptyString(prevApp.localizedName)
+            )
+        }
+
+        return (nil, nil)
+    }
+
+    let payload = FrontmostAppInfoPayload(
+        bundle_id: appInfo.bundleId,
+        localized_name: appInfo.localizedName,
+        ax_trusted: axTrusted
+    )
+    guard let jsonData = try? JSONEncoder().encode(payload) else {
+        allocateCString("failed to encode frontmost app info", outPtr: outPtr, outLen: outLen)
+        return -1
+    }
+    return allocateCBytes(from: jsonData, outPtr: outPtr, outLen: outLen) ? 0 : -1
+}
+
+/// Resolves the `NSScreen` containing CoreGraphics top-left logical point `(cgX, cgY)` and
+/// returns its `visibleFrame` converted to CoreGraphics top-left logical coordinates.
+@_cdecl("unisync_macos_visible_frame_for_point")
+public func unisync_macos_visible_frame_for_point(
+    _ cgX: Double,
+    _ cgY: Double,
+    _ outX: UnsafeMutablePointer<Double>?,
+    _ outY: UnsafeMutablePointer<Double>?,
+    _ outWidth: UnsafeMutablePointer<Double>?,
+    _ outHeight: UnsafeMutablePointer<Double>?
+) -> Int32 {
+    guard let outX, let outY, let outWidth, let outHeight else {
+        return -1
+    }
+    guard cgX.isFinite, cgY.isFinite else {
+        return -1
+    }
+
+    let snapshots = collectScreenGeometrySnapshots()
+    guard let visible = resolveCGVisibleFrame(cgX: cgX, cgY: cgY, snapshots: snapshots) else {
+        return -1
+    }
+
+    outX.pointee = Double(visible.origin.x)
+    outY.pointee = Double(visible.origin.y)
+    outWidth.pointee = Double(visible.size.width)
+    outHeight.pointee = Double(visible.size.height)
+    return 0
+}
