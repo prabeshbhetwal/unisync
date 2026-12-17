@@ -1349,9 +1349,14 @@ mod tests {
             assert!(!v.excluded_by_default);
         }
         let avg_us = start.elapsed().as_micros() / 20;
+        let budget_us = if cfg!(debug_assertions) {
+            10_000
+        } else {
+            2_000
+        };
         assert!(
-            avg_us < 2_000,
-            "shield screening took {avg_us}us/item (budget <2000us)"
+            avg_us < budget_us,
+            "shield screening took {avg_us}us/item (budget <{budget_us}us)"
         );
     }
 }

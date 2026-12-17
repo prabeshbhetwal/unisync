@@ -1086,9 +1086,10 @@ fn six_layer_local_shield_accuracy_allowlist_and_latency() {
     assert_eq!(report.excluded_count, 20);
     assert_eq!(report.clean_count, 60);
     assert_eq!(report.pending_ocr_count, 20);
+    let budget_ms = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
     assert!(
-        avg_ms_per_item < 2.0,
-        "6-Layer Shield exceeded 2ms/item budget: {avg_ms_per_item:.3}ms/item (total {elapsed_ms:.2}ms)"
+        avg_ms_per_item < budget_ms,
+        "6-Layer Shield exceeded {budget_ms:.1}ms/item budget: {avg_ms_per_item:.3}ms/item (total {elapsed_ms:.2}ms)"
     );
 }
 
