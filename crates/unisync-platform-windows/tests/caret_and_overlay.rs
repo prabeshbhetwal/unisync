@@ -1,10 +1,13 @@
 //! Dedicated QA torture integration tests for `unisync-platform-windows` 3-tier caret/cursor
 //! resolution, DWM instant-overlay configuration, and foreground application metadata.
 
+#[cfg(windows)]
 use std::time::Duration;
+use unisync_platform_windows::is_valid_caret_rect;
+#[cfg(windows)]
 use unisync_platform_windows::{
     configure_instant_overlay_window, disable_dwm_transitions_and_round, get_app_info_for_hwnd,
-    get_caret_or_cursor_rect, get_caret_screen_rect, get_foreground_app_info, is_valid_caret_rect,
+    get_caret_or_cursor_rect, get_caret_screen_rect, get_foreground_app_info,
     normalize_process_display_name, CaretAnchorSource, ForegroundAppInfo, PlatformError,
     WindowsAnchorRect, DEFAULT_CARET_TIMEOUT,
 };
@@ -53,6 +56,7 @@ fn caret_rect_validation_torture_matrix() {
     assert!(is_valid_caret_rect(i32::MAX - 5, 100, 2, 20, 1.0, None));
 }
 
+#[cfg(windows)]
 #[test]
 fn normalize_process_display_name_handles_known_paths_quotes_and_multibyte_utf8() {
     assert_eq!(
@@ -85,6 +89,7 @@ fn normalize_process_display_name_handles_known_paths_quotes_and_multibyte_utf8(
     assert_eq!(normalize_process_display_name("café.exe"), "Café");
 }
 
+#[cfg(windows)]
 #[test]
 fn invalid_hwnd_rejected_by_overlay_dwm_and_app_info() {
     for bad in [0isize, -1isize, 0x1234isize, isize::MIN] {
@@ -100,6 +105,7 @@ fn invalid_hwnd_rejected_by_overlay_dwm_and_app_info() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn live_locked_desktop_safe_caret_cursor_and_foreground_probes() {
     assert_eq!(DEFAULT_CARET_TIMEOUT, Duration::from_millis(12));
