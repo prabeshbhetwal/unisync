@@ -99,7 +99,9 @@ pub use updater::{
 };
 #[cfg(target_os = "macos")]
 pub use window::{
-    configure_non_activating_floating_panel, deactivate_and_restore_previous_app,
-    get_cursor_screen_pos, is_accessibility_trusted, make_window_non_activating,
-    remember_frontmost_app, resolve_paste_keycode, simulate_paste_cmd_v,
+    configure_key_only_panel, configure_non_activating_floating_panel, configure_passive_hud_panel,
+    deactivate_and_restore_previous_app, dismiss_panel, get_cursor_screen_pos,
+    is_accessibility_trusted, make_window_non_activating, remember_frontmost_app,
+    resolve_paste_keycode, run_panel_self_test, simulate_paste_cmd_v, summon_key_only_panel,
+    summon_passive_hud_panel, PanelSelfTestReport,
 };
