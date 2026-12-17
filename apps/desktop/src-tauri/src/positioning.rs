@@ -6,6 +6,8 @@
 //! - Bottom-docked Quick Shelf geometry (`268px` / `256px`, `max 1440px`, `12px` margin)
 //! - `CD-10` responsive visible device tab caps (`K = 2..6`)
 
+#![allow(dead_code)]
+
 use serde::{Deserialize, Serialize};
 
 /// Default logical width of the Quick Copied Stack micro-popover (`332px`).

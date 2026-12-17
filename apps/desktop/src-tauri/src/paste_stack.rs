@@ -8,6 +8,8 @@
 //! `uuid/serde`). All serialized DTOs represent UUIDs as strings (or via a local custom helper) so
 //! this module compiles cleanly without the `uuid/serde` feature.
 
+#![allow(dead_code)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};

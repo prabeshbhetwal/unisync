@@ -415,6 +415,7 @@ impl TrackedClipboardOtps {
 
 /// Computes bottom-right work-area physical coordinates `(x, y)` for the compact floating OTP Pill,
 /// keeping the pill strictly inside the primary monitor work area with a clean margin.
+#[allow(dead_code)]
 pub(crate) fn compute_otp_pill_position(
     work_origin: (i32, i32),
     work_size: (u32, u32),

@@ -439,6 +439,7 @@ mod linux_bridge {
         LinuxOverlayAnchorStrategy,
     };
 
+    #[allow(dead_code)]
     pub fn apply_x11_overlay_hints(window_id: u32) -> Result<(), String> {
         configure_x11_overlay_window(window_id).map_err(|e| e.to_string())
     }
@@ -814,6 +815,7 @@ pub async fn restore_target_and_paste(runtime: &OverlayRuntimeState) -> Result<(
 
 /// Explicitly applies X11 EWMH utility/topmost/skip-taskbar hints to a known X11 window ID on Linux.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub fn apply_linux_x11_overlay_hints(window_id: u32) -> Result<(), String> {
     linux_bridge::apply_x11_overlay_hints(window_id)
 }
@@ -1114,6 +1116,7 @@ pub fn switch_quick_overlay_mode(
 
 /// Dynamically shrinks/grows an open Copied Stack (preserving its caret-pinned vertical edge)
 /// and optionally expands the `260px` Mini-Peek sidecar wing.
+#[allow(dead_code)]
 pub fn resize_quick_overlay_stack(
     app: &AppHandle,
     runtime: &OverlayRuntimeState,
@@ -1187,6 +1190,7 @@ pub fn cancel_auto_gc_generation(generation: &AtomicU64) -> u64 {
 }
 
 /// Schedules an async callback `on_expire` after `ttl` if `generation` still equals `token`.
+#[allow(dead_code)]
 pub fn spawn_guarded_auto_gc<F>(
     generation: Arc<AtomicU64>,
     ttl: Duration,

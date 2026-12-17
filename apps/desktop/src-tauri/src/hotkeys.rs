@@ -91,6 +91,7 @@ pub struct HotkeyPrefs {
 }
 
 /// Type alias matching the frontend DTO name in `apps/desktop/src/types.ts`.
+#[allow(dead_code)]
 pub type HotkeyPrefsDto = HotkeyPrefs;
 
 impl Default for HotkeyPrefs {
@@ -529,6 +530,7 @@ impl HotkeyRegistrationReport {
     }
 
     /// Returns `true` if every configured non-empty binding registered with zero errors.
+    #[allow(dead_code)]
     pub fn all_registered(&self) -> bool {
         self.failed.is_empty()
     }

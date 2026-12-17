@@ -18,8 +18,10 @@ pub const DEFAULT_CARET_TIMEOUT: Duration = Duration::from_millis(12);
 /// Maximum plausible logical caret height before scaling (`200px` at 1.0× DPI).
 const MAX_CARET_LOGICAL_HEIGHT: f64 = 200.0;
 /// Logical cursor tail clearance below the pointer tip (`16px` at 1.0× DPI).
+#[cfg(any(windows, test))]
 const CURSOR_TAIL_LOGICAL_CLEARANCE: f64 = 16.0;
 /// Sanity clamp bound for floating-point UIA coordinates before `i32` conversion.
+#[cfg(any(windows, test))]
 const MAX_ABS_SCREEN_COORD: f64 = 1_000_000.0;
 
 /// Which Windows positioning tier produced a [`WindowsAnchorRect`].
