@@ -453,14 +453,38 @@ for (const info of files.values()) {
 
 // ───────────────────────── Design-token parity ─────────────────────────
 const tokens = JSON.parse(readFileSync(join(repoRoot, "design/tokens.json"), "utf8"));
-const tokenHex = [];
-(function collect(o, path = "") {
-  if (typeof o === "string" && /^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$/.test(o) && /^(color|accent\.palettes|brand)/.test(path) && !/\.shadow\./.test(path)) tokenHex.push(o.toUpperCase());
-  else if (o && typeof o === "object") for (const [k, v] of Object.entries(o)) collect(v, path ? `${path}.${k}` : k);
-})(tokens);
-const tokenKey = (h) => h.replace("#", "").slice(0, 6) + (h.length === 9 ? ":" + h.slice(7) : "");
+function parseTokenColorKey(raw) {
+  if (typeof raw !== "string") return null;
+  if (raw === "transparent") return "000000:00";
+  const rgba = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i.exec(raw);
+  if (rgba) {
+    const rgb = [rgba[1], rgba[2], rgba[3]]
+      .map((n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase();
+    const alpha = Math.max(0, Math.min(255, Math.round(Number(rgba[4]) * 255)))
+      .toString(16)
+      .padStart(2, "0")
+      .toUpperCase();
+    return `${rgb}:${alpha}`;
+  }
+  if (/^#[0-9A-Fa-f]{6}$/.test(raw)) return raw.slice(1).toUpperCase();
+  if (/^#[0-9A-Fa-f]{8}$/.test(raw)) return `${raw.slice(1, 7).toUpperCase()}:${raw.slice(7).toUpperCase()}`;
+  return null;
+}
+const ANDROID_EXCLUDED_TOKEN_PATH =
+  /(\.shadow\.|\.(signal|deviceTint)\.|^color\.(dark|light)\.surface\.(void|bar|rowHover|rowActive)$|^color\.(dark|light)\.contentType\.otp$|^brand\.gradient\.warm$)/;
 const tokenBag = new Map();
-for (const h of tokenHex) tokenBag.set(tokenKey(h), (tokenBag.get(tokenKey(h)) ?? 0) + 1);
+(function collect(o, path = "") {
+  if (typeof o === "string") {
+    if (/^(color|accent\.palettes|brand\.gradient)/.test(path) && !ANDROID_EXCLUDED_TOKEN_PATH.test(path)) {
+      const key = parseTokenColorKey(o);
+      if (key) tokenBag.set(key, (tokenBag.get(key) ?? 0) + 1);
+    }
+  } else if (o && typeof o === "object") {
+    for (const [k, v] of Object.entries(o)) collect(v, path ? `${path}.${k}` : k);
+  }
+})(tokens);
 
 const paletteFile = join(ktRoot, "org/unisync/android/ui/theme/UniSyncPalette.kt");
 let paletteCount = 0;

@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  ClipboardPaste,
-  Copy,
-  Eye,
-  EyeOff,
-  Flame,
-  KeyRound,
-  ShieldOff,
-  X,
-} from "lucide-react";
 import { api } from "./api";
 import { defaults, useAppearance } from "./appearance";
+import {
+  BoltIcon,
+  CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ClipboardIcon,
+  CloseIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
+  ForbiddenIcon,
+  ShieldKeyholeIcon,
+} from "./icons";
 import {
   computeOtpCountdown,
   DEFAULT_OTP_CONFIG,
@@ -42,7 +42,16 @@ export interface OtpPillCardProps {
   onNext?: () => void;
 }
 
-/** Pure, SSR-testable presentation surface for UniSync's always-on-top Floating OTP Pill. */
+function renderSplitFlapGroups(code: string): string[][] | null {
+  const clean = code.replace(/[\s-]/g, "");
+  if (!clean || clean.length > 8) return null;
+  const chars = Array.from(clean);
+  if (chars.length === 6) return [chars.slice(0, 3), chars.slice(3, 6)];
+  if (chars.length === 8) return [chars.slice(0, 4), chars.slice(4, 8)];
+  return [chars];
+}
+
+/** Pure presentation surface for UniSync Aether v5.1 Split-Flap Floating OTP Pill (Solar Icons). */
 export function OtpPillCard({
   item,
   originDeviceName,
@@ -68,25 +77,26 @@ export function OtpPillCard({
   const service = otp.service_name || otp.domain_hint || "Verification Code";
   const channel = otpChannelLabel(otp.channel);
   const displayCode = formatOtpDisplay(otp.code, masked);
+  const flapGroups = masked ? null : renderSplitFlapGroups(otp.code);
   const countdown = computeOtpCountdown(item.expires_at_ms, nowMs, item.created_ms);
   const busy = busyAction !== null;
 
   return (
     <section
-      className={"otp-pill-surface" + (countdown.urgent ? " is-urgent" : "")}
+      className={"otp-pill-hud otp-pill-surface" + (countdown.urgent ? " is-urgent" : "")}
       aria-label={`${service} verification code from ${originDeviceName}`}
       data-expired={countdown.expired ? "true" : "false"}
     >
       <header className="otp-pill-head">
         <div className="otp-pill-title">
           <span className="otp-pill-badge" aria-hidden="true">
-            <KeyRound size={13} />
+            <ShieldKeyholeIcon active size={14} color="var(--sig-amber)" />
           </span>
-          <strong className="single-line" title={service}>
+          <strong className="trunc" title={service}>
             {service}
           </strong>
-          <span className="pill otp-channel-pill">{channel}</span>
-          <span className="otp-pill-origin single-line" title={`From ${originDeviceName}`}>
+          <span className="pill otp-channel-pill mono">{channel}</span>
+          <span className="otp-pill-origin trunc" title={`From ${originDeviceName}`}>
             {originDeviceName}
           </span>
         </div>
@@ -95,39 +105,39 @@ export function OtpPillCard({
             <div className="otp-pill-pager" role="group" aria-label="Switch active codes">
               <button
                 type="button"
-                className="icon-button otp-pill-mini-btn"
+                className="btn xs icon-only otp-pill-mini-btn"
                 aria-label="Previous code"
                 onClick={onPrev}
               >
-                <ChevronLeft size={13} />
+                <ChevronLeftIcon size={12} />
               </button>
               <small className="mono">
                 {index + 1}/{total}
               </small>
               <button
                 type="button"
-                className="icon-button otp-pill-mini-btn"
+                className="btn xs icon-only otp-pill-mini-btn"
                 aria-label="Next code"
                 onClick={onNext}
               >
-                <ChevronRight size={13} />
+                <ChevronRightIcon size={12} />
               </button>
             </div>
           )}
           <span
-            className={"pill otp-countdown-pill" + (countdown.urgent ? " is-urgent" : "")}
+            className={"pill otp-countdown-pill mono" + (countdown.urgent ? " is-urgent" : "")}
             aria-label={countdown.label}
           >
             {countdown.shortLabel}
           </span>
           <button
             type="button"
-            className="icon-button otp-pill-mini-btn"
+            className="btn xs icon-only otp-pill-mini-btn"
             aria-label="Close code pill"
             title="Dismiss popup"
             onClick={onClose}
           >
-            <X size={14} />
+            <CloseIcon size={12} />
           </button>
         </div>
       </header>
@@ -138,24 +148,38 @@ export function OtpPillCard({
           aria-label={masked ? "Verification code hidden" : `Verification code ${otp.code}`}
           dir="ltr"
         >
-          {displayCode}
+          {flapGroups ? (
+            <div className="otp-pill-flaps" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {flapGroups.map((group, gIdx) => (
+                <div key={gIdx} className="flap-grp" style={{ display: "flex", gap: 3 }}>
+                  {group.map((ch, cIdx) => (
+                    <span key={`${gIdx}-${cIdx}`} className="mini-flap">
+                      {ch}
+                    </span>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <span>{displayCode}</span>
+          )}
         </div>
         <div className="otp-pill-code-meta">
           {(autoCopied || copiedFeedback) && (
-            <span className="pill cached otp-copied-pill">
-              <Check size={11} aria-hidden="true" />
-              {copiedFeedback ? "Copied" : "Ready"}
+            <span className="pill otp-copied-pill mono">
+              <CheckIcon size={11} aria-hidden="true" />
+              <span>{copiedFeedback ? "Copied" : "Ready"}</span>
             </span>
           )}
           <button
             type="button"
-            className="icon-button otp-pill-mini-btn"
+            className="btn xs icon-only otp-pill-mini-btn"
             aria-label={masked ? "Reveal code" : "Mask code"}
             aria-pressed={!masked}
             title={masked ? "Reveal verification code" : "Mask verification code"}
             onClick={onToggleMask}
           >
-            {masked ? <Eye size={14} /> : <EyeOff size={14} />}
+            {masked ? <EyeIcon size={13} /> : <EyeOffIcon size={13} />}
           </button>
         </div>
       </div>
@@ -163,44 +187,44 @@ export function OtpPillCard({
       <footer className="otp-pill-actions">
         <button
           type="button"
-          className="button primary otp-pill-btn"
+          className="btn sm pri otp-pill-btn"
           disabled={busy || countdown.expired}
           onClick={onPaste}
         >
-          <ClipboardPaste size={13} aria-hidden="true" />
+          <ClipboardIcon size={12} aria-hidden="true" />
           <span>{busyAction === "paste" ? "Pasting…" : "Paste"}</span>
         </button>
         <button
           type="button"
-          className="button secondary otp-pill-btn"
+          className="btn sm otp-pill-btn"
           disabled={busy || countdown.expired}
           onClick={onCopy}
         >
           {copiedFeedback ? (
-            <Check size={13} aria-hidden="true" />
+            <CheckIcon size={12} aria-hidden="true" />
           ) : (
-            <Copy size={13} aria-hidden="true" />
+            <CopyIcon size={12} aria-hidden="true" />
           )}
           <span>{copiedFeedback ? "Copied" : "Copy"}</span>
         </button>
         <button
           type="button"
-          className="button ghost danger-text otp-pill-btn"
+          className="btn sm rose otp-pill-btn"
           disabled={busy}
-          title="Burn code across your Device Circle and clear clipboard"
+          title="Burn code across your Personal Circle and clear clipboard"
           onClick={onBurn}
         >
-          <Flame size={13} aria-hidden="true" />
+          <BoltIcon size={12} aria-hidden="true" />
           <span>Burn</span>
         </button>
         <button
           type="button"
-          className="button ghost otp-pill-btn otp-pill-not-otp"
+          className="btn sm otp-pill-btn otp-pill-not-otp"
           disabled={busy}
           title="Mark as not a verification code"
           onClick={onDismiss}
         >
-          <ShieldOff size={13} aria-hidden="true" />
+          <ForbiddenIcon size={12} aria-hidden="true" />
           <span>Not OTP</span>
         </button>
       </footer>
@@ -236,8 +260,10 @@ export function OtpPillWindow() {
   useAppearance(appearance);
 
   useEffect(() => {
+    document.documentElement.dataset.window = "otp-pill";
     document.documentElement.dataset.surface = "otp-pill";
     return () => {
+      delete document.documentElement.dataset.window;
       delete document.documentElement.dataset.surface;
       window.clearTimeout(copyTimer.current);
     };
@@ -246,11 +272,11 @@ export function OtpPillWindow() {
   const refreshActive = useCallback(async () => {
     try {
       const active = await api.listActiveOtps();
-      setEntries(prev => {
-        const prevMap = new Map(prev.map(entry => [entry.item.id, entry]));
+      setEntries((prev) => {
+        const prevMap = new Map(prev.map((entry) => [entry.item.id, entry]));
         return active
-          .filter(item => Boolean(item.otp_info))
-          .map(item => {
+          .filter((item) => Boolean(item.otp_info))
+          .map((item) => {
             const existing = prevMap.get(item.id);
             return {
               item,
@@ -272,29 +298,29 @@ export function OtpPillWindow() {
 
   useEffect(() => {
     const stops = [
-      api.onOtpArrival(arrival => {
-        setConfig(prev => ({ ...prev, mask_by_default: arrival.mask_by_default }));
-        setEntries(prev => [
+      api.onOtpArrival((arrival) => {
+        setConfig((prev) => ({ ...prev, mask_by_default: arrival.mask_by_default }));
+        setEntries((prev) => [
           {
             item: arrival.item,
             originDeviceName: arrival.origin_device_name || arrival.item.origin_device_name,
             autoCopied: arrival.auto_copied,
           },
-          ...prev.filter(entry => entry.item.id !== arrival.item.id),
+          ...prev.filter((entry) => entry.item.id !== arrival.item.id),
         ]);
         setActiveIndex(0);
         setNowMs(Date.now());
       }),
-      api.onOtpExpired(expired => {
-        setEntries(prev => {
-          const next = prev.filter(entry => entry.item.id !== expired.item_id);
+      api.onOtpExpired((expired) => {
+        setEntries((prev) => {
+          const next = prev.filter((entry) => entry.item.id !== expired.item_id);
           if (next.length === 0) {
             void api.hideOtpPill().catch(() => {});
           }
           return next;
         });
       }),
-      api.onOtpConfigChanged(nextConfig => {
+      api.onOtpConfigChanged((nextConfig) => {
         setConfig(nextConfig);
       }),
       api.onEngineChanged(() => {
@@ -303,7 +329,7 @@ export function OtpPillWindow() {
     ];
     for (const stop of stops) void stop.catch(() => {});
     return () => {
-      for (const stop of stops) void stop.then(unlisten => unlisten(), () => {});
+      for (const stop of stops) void stop.then((unlisten) => unlisten(), () => {});
     };
   }, [refreshActive]);
 
@@ -312,9 +338,9 @@ export function OtpPillWindow() {
     const interval = window.setInterval(() => {
       const stamp = Date.now();
       setNowMs(stamp);
-      setEntries(prev => {
+      setEntries((prev) => {
         const remaining = prev.filter(
-          entry => !entry.item.expires_at_ms || entry.item.expires_at_ms > stamp,
+          (entry) => !entry.item.expires_at_ms || entry.item.expires_at_ms > stamp,
         );
         if (remaining.length !== prev.length && remaining.length === 0) {
           void api.hideOtpPill().catch(() => {});
@@ -334,7 +360,7 @@ export function OtpPillWindow() {
   if (!current) {
     return (
       <main className="otp-pill-host otp-pill-empty">
-        <small>No active verification code</small>
+        <small className="mono">No active verification code</small>
       </main>
     );
   }
@@ -373,8 +399,8 @@ export function OtpPillWindow() {
     setBusyAction("burn");
     try {
       await api.consumeOtp(current.item.id, true);
-      setEntries(prev => {
-        const next = prev.filter(e => e.item.id !== current.item.id);
+      setEntries((prev) => {
+        const next = prev.filter((e) => e.item.id !== current.item.id);
         if (next.length === 0) void api.hideOtpPill().catch(() => {});
         return next;
       });
@@ -388,8 +414,8 @@ export function OtpPillWindow() {
     setBusyAction("dismiss");
     try {
       await api.dismissOtp(current.item.id, false);
-      setEntries(prev => {
-        const next = prev.filter(e => e.item.id !== current.item.id);
+      setEntries((prev) => {
+        const next = prev.filter((e) => e.item.id !== current.item.id);
         if (next.length === 0) void api.hideOtpPill().catch(() => {});
         return next;
       });
@@ -411,7 +437,7 @@ export function OtpPillWindow() {
         busyAction={busyAction}
         copiedFeedback={copiedId === current.item.id}
         onToggleMask={() =>
-          setMaskOverride(prev => ({
+          setMaskOverride((prev) => ({
             ...prev,
             [current.item.id]: !masked,
           }))
@@ -421,8 +447,8 @@ export function OtpPillWindow() {
         onBurn={() => void handleBurn()}
         onDismiss={() => void handleDismiss()}
         onClose={() => void api.hideOtpPill().catch(() => {})}
-        onPrev={() => setActiveIndex(idx => (idx - 1 + entries.length) % entries.length)}
-        onNext={() => setActiveIndex(idx => (idx + 1) % entries.length)}
+        onPrev={() => setActiveIndex((idx) => (idx - 1 + entries.length) % entries.length)}
+        onNext={() => setActiveIndex((idx) => (idx + 1) % entries.length)}
       />
     </main>
   );

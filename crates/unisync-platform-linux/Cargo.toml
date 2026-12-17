@@ -9,6 +9,7 @@ description = "Native Linux platform bridge for UniSync (X11 x11rb/xclip & Wayla
 [dependencies]
 blake3.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "tiff"] }
+serde.workspace = true
 thiserror.workspace = true
 unisync-protocol.workspace = true
 
@@ -20,5 +21,6 @@ tracing.workspace = true
 x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

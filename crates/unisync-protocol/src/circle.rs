@@ -1,6 +1,16 @@
-use crate::types::{CircleId, DeviceId, EndpointAddr, PlatformKind};
+use crate::types::{
+    CircleId, DeviceId, EndpointAddr, PlatformKind, SpaceId, SpaceRole, SPACE_MASK_DUAL,
+};
 use crate::wire::ProtocolError;
 use serde::{Deserialize, Serialize};
+
+fn default_allowed_spaces() -> u8 {
+    SPACE_MASK_DUAL
+}
+
+fn is_default_allowed_spaces(mask: &u8) -> bool {
+    *mask == SPACE_MASK_DUAL
+}
 
 /// Maximum UTF-8 byte length permitted for a device display name across wire frames and storage.
 pub const MAX_DEVICE_NAME_BYTES: usize = 256;
@@ -52,7 +62,32 @@ pub struct DeviceProfile {
     pub iroh_node_id: Option<String>,
     /// Recently observed LAN / Mesh VPN endpoints (LRU capped at 8).
     pub endpoints: Vec<EndpointAddr>,
+    /// Bitmask of Spaces this device is authorized to sync (`0b01` Personal, `0b10` Work, `0b11` Dual).
+    /// Omitted on wire when equal to `SPACE_MASK_DUAL` so legacy v1 CBOR round-trips byte-for-byte.
+    #[serde(
+        default = "default_allowed_spaces",
+        skip_serializing_if = "is_default_allowed_spaces"
+    )]
+    pub allowed_spaces: u8,
 }
+
+impl DeviceProfile {
+    pub fn allows_space(&self, space: SpaceId) -> bool {
+        (self.allowed_spaces & space.bit_mask()) != 0
+    }
+
+    pub fn space_role(&self) -> SpaceRole {
+        SpaceRole::from_mask(self.allowed_spaces)
+    }
+
+    pub fn with_allowed_spaces(mut self, mask: u8) -> Self {
+        self.allowed_spaces = mask;
+        self
+    }
+}
+
+/// Alias matching Master Blueprint §8.4 terminology (`MemberCert.allowed_spaces`).
+pub type MemberCert = DeviceProfile;
 
 /// Cryptographically signed membership action inside a circle epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,5 +233,70 @@ mod tests {
         assert!(!is_valid_wire_device_name("   "));
         assert!(!is_valid_wire_device_name("bad\rname"));
         assert!(!is_valid_wire_device_name(&"x".repeat(MAX_DEVICE_NAME_BYTES + 1)));
+    }
+
+    #[test]
+    fn device_profile_legacy_cbor_compat_and_space_roles() {
+        use crate::types::{SPACE_MASK_PERSONAL, SPACE_MASK_WORK};
+
+        #[derive(Serialize)]
+        struct LegacyDeviceProfile {
+            device_id: DeviceId,
+            device_name: String,
+            platform: PlatformKind,
+            os_version: String,
+            app_version: String,
+            ed25519_pub: [u8; 32],
+            x25519_pub: [u8; 32],
+            iroh_node_id: Option<String>,
+            endpoints: Vec<EndpointAddr>,
+        }
+
+        let dev_id = DeviceId::from_ed25519_pub(&[0x11; 32]);
+        let legacy = LegacyDeviceProfile {
+            device_id: dev_id,
+            device_name: "PraBookPro".into(),
+            platform: PlatformKind::MacOs,
+            os_version: "15.2".into(),
+            app_version: "0.7.1".into(),
+            ed25519_pub: [0x11; 32],
+            x25519_pub: [0x22; 32],
+            iroh_node_id: Some("node-abc".into()),
+            endpoints: vec![],
+        };
+
+        let mut legacy_cbor = Vec::new();
+        ciborium::into_writer(&legacy, &mut legacy_cbor).expect("encode legacy profile");
+
+        // Legacy CBOR decodes cleanly with allowed_spaces defaulted to SPACE_MASK_DUAL
+        let decoded: MemberCert =
+            ciborium::from_reader(legacy_cbor.as_slice()).expect("decode legacy profile");
+        assert_eq!(decoded.allowed_spaces, SPACE_MASK_DUAL);
+        assert_eq!(decoded.space_role(), SpaceRole::Dual);
+        assert!(decoded.allows_space(SpaceId::Personal));
+        assert!(decoded.allows_space(SpaceId::Work));
+
+        // Re-encoding with default SPACE_MASK_DUAL matches legacy CBOR byte-for-byte
+        let mut reencoded = Vec::new();
+        ciborium::into_writer(&decoded, &mut reencoded).expect("re-encode profile");
+        assert_eq!(reencoded, legacy_cbor);
+
+        // Non-default space masks serialize explicitly and preserve access semantics
+        let work_only = decoded.clone().with_allowed_spaces(SPACE_MASK_WORK);
+        assert_eq!(work_only.space_role(), SpaceRole::WorkOnly);
+        assert!(!work_only.allows_space(SpaceId::Personal));
+        assert!(work_only.allows_space(SpaceId::Work));
+
+        let mut work_cbor = Vec::new();
+        ciborium::into_writer(&work_only, &mut work_cbor).expect("encode work_only");
+        assert_ne!(work_cbor, legacy_cbor);
+        let work_decoded: DeviceProfile =
+            ciborium::from_reader(work_cbor.as_slice()).expect("decode work_only");
+        assert_eq!(work_decoded, work_only);
+
+        let personal_only = decoded.with_allowed_spaces(SPACE_MASK_PERSONAL);
+        assert_eq!(personal_only.space_role(), SpaceRole::PersonalOnly);
+        assert!(personal_only.allows_space(SpaceId::Personal));
+        assert!(!personal_only.allows_space(SpaceId::Work));
     }
 }

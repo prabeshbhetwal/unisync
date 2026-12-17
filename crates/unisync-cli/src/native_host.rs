@@ -7,8 +7,10 @@
 //!
 //! Supported operations (`op` / `type` / `action` / `cmd`):
 //! - `ping`
-//! - `list` (`query?`, `smart_lens?`, `pinned_only?`, `limit?`)
-//! - `copy` (`text`)
+//! - `list` (`query?`, `smart_lens?`, `space?` (`"personal"` | `"work"` | `"all"`), `pinned_only?`, `limit?`)
+//! - `copy` (`text`, `browser_profile_hint?`, `tab_domain?` / `domain?`, `space?` (`"personal"` | `"work"`))
+//! - `set_space` (`item_id`, `space` (`"personal"` | `"work"`))
+//! - `list_space_rules`
 //! - `active_otps`
 //! - `consume_otp` (`item_id`, `burn?`)
 //! - `dismiss_otp` (`item_id`, `suppress_sender?`)
@@ -23,7 +25,7 @@ use std::io;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use unisync_core::OtpCaptureInput;
-use unisync_protocol::OtpChannel;
+use unisync_protocol::{OtpChannel, SpaceId};
 
 /// Chrome/Firefox WebExtensions Native Messaging hard message cap (1 MiB).
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -143,6 +145,12 @@ pub async fn handle_native_message(data_dir: &Path, msg: &Value) -> Value {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let space = msg
+                .get("space")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let pinned_only = msg
                 .get("pinned_only")
                 .and_then(Value::as_bool)
@@ -158,6 +166,7 @@ pub async fn handle_native_message(data_dir: &Path, msg: &Value) -> Value {
                 IpcRequest::History {
                     query,
                     smart_lens,
+                    space,
                     pinned_only,
                     limit,
                 },
@@ -166,17 +175,57 @@ pub async fn handle_native_message(data_dir: &Path, msg: &Value) -> Value {
         }
         "copy" => match msg.get("text").and_then(Value::as_str) {
             Some(text) => {
+                let browser_profile_hint = msg
+                    .get("browser_profile_hint")
+                    .or_else(|| msg.get("browserProfileHint"))
+                    .or_else(|| msg.get("browser_profile"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let tab_domain = msg
+                    .get("tab_domain")
+                    .or_else(|| msg.get("tabDomain"))
+                    .or_else(|| msg.get("domain"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let space = match parse_optional_copy_space(msg.get("space")) {
+                    Ok(s) => s,
+                    Err(err) => return err_envelope(req_id, err),
+                };
                 forward_ipc(
                     data_dir,
                     req_id.clone(),
                     IpcRequest::CopyText {
                         text: text.to_string(),
+                        browser_profile_hint,
+                        tab_domain,
+                        space,
                     },
                 )
                 .await
             }
             None => err_envelope(req_id.clone(), "missing required string field 'text'"),
         },
+        "set_space" => match extract_item_id(msg) {
+            Some(item_id) => match parse_required_space(msg.get("space")) {
+                Ok(space) => {
+                    forward_ipc(
+                        data_dir,
+                        req_id.clone(),
+                        IpcRequest::SetItemSpace { item_id, space },
+                    )
+                    .await
+                }
+                Err(err) => err_envelope(req_id.clone(), err),
+            },
+            None => err_envelope(req_id.clone(), "missing required string field 'item_id'"),
+        },
+        "list_space_rules" => {
+            forward_ipc(data_dir, req_id.clone(), IpcRequest::ListSpaceRules).await
+        }
         "active_otps" => forward_ipc(data_dir, req_id.clone(), IpcRequest::ActiveOtps).await,
         "consume_otp" => match extract_item_id(msg) {
             Some(item_id) => {
@@ -255,6 +304,42 @@ fn extract_item_id(msg: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn parse_optional_copy_space(raw: Option<&Value>) -> Result<Option<SpaceId>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| "field 'space' must be a string ('personal' or 'work')".to_string())?
+        .trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
+    parse_strict_space(s).map(Some)
+}
+
+fn parse_required_space(raw: Option<&Value>) -> Result<SpaceId, String> {
+    let s = raw
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing required string field 'space' ('personal' or 'work')".to_string())?;
+    parse_strict_space(s)
+}
+
+fn parse_strict_space(raw: &str) -> Result<SpaceId, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "personal" => Ok(SpaceId::Personal),
+        "work" => Ok(SpaceId::Work),
+        _ => Err(format!(
+            "invalid space '{raw}' (expected 'personal' or 'work')"
+        )),
+    }
 }
 
 fn parse_capture_otp_input(msg: &Value) -> Result<OtpCaptureInput, String> {
@@ -498,6 +583,199 @@ mod tests {
         assert!(active_after["data"].as_array().unwrap().is_empty());
 
         // Close stdin -> host exits cleanly
+        drop(client_write);
+        host_task.await.unwrap().unwrap();
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn native_host_supports_space_context_auto_routing_filtering_and_reassignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "NativeSpaceTest".into(),
+            PlatformKind::MacOs,
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        engine
+            .storage()
+            .upsert_space_routing_rule(&unisync_core::SpaceRoutingRule {
+                rule_id: "corp-domain".into(),
+                match_kind: unisync_core::SpaceRuleMatchKind::Domain,
+                pattern: "acme.internal".into(),
+                target_space: SpaceId::Work,
+                priority: 5,
+                enabled: true,
+            })
+            .unwrap();
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.unwrap();
+
+        let (mut client_write, mut host_read) = tokio::io::duplex(65536);
+        let (mut host_write, mut client_read) = tokio::io::duplex(65536);
+        let data_dir = dir.path().to_path_buf();
+        let host_task = tokio::spawn(async move {
+            serve_native_host_io(&mut host_read, &mut host_write, &data_dir).await
+        });
+
+        // 1. list_space_rules exposes configured rules cleanly
+        write_native_message(
+            &mut client_write,
+            &json!({ "id": "r1", "op": "list_space_rules" }),
+        )
+        .await
+        .unwrap();
+        let rules = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(rules["ok"], true);
+        assert_eq!(rules["data"].as_array().unwrap().len(), 1);
+        assert_eq!(rules["data"][0]["rule_id"], "corp-domain");
+
+        // 2. copy with browser_profile_hint -> auto-routed to Work
+        write_native_message(
+            &mut client_write,
+            &json!({
+                "id": "w1",
+                "op": "copy",
+                "text": "deploy staging release",
+                "browser_profile_hint": "Work Profile"
+            }),
+        )
+        .await
+        .unwrap();
+        let w1 = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(w1["ok"], true);
+        assert_eq!(w1["data"]["space"], "work");
+
+        // 3. copy with custom rule tab_domain -> auto-routed to Work
+        write_native_message(
+            &mut client_write,
+            &json!({
+                "id": "w2",
+                "op": "copy",
+                "text": "internal runbook note",
+                "tab_domain": "docs.acme.internal"
+            }),
+        )
+        .await
+        .unwrap();
+        let w2 = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(w2["ok"], true);
+        assert_eq!(w2["data"]["space"], "work");
+        assert_eq!(w2["data"]["space_routing_tier"], "rule_match");
+
+        // 4. copy with domain alias (`linear.app` built-in heuristic) -> Work
+        write_native_message(
+            &mut client_write,
+            &json!({
+                "id": "w3",
+                "op": "copy",
+                "text": "PRO-46 milestone tracker",
+                "domain": "linear.app"
+            }),
+        )
+        .await
+        .unwrap();
+        let w3 = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(w3["ok"], true);
+        assert_eq!(w3["data"]["space"], "work");
+
+        // 5. copy with explicit space="personal" overrides work tab_domain
+        write_native_message(
+            &mut client_write,
+            &json!({
+                "id": "p1",
+                "op": "copy",
+                "text": "personal grocery list",
+                "tab_domain": "linear.app",
+                "space": "personal"
+            }),
+        )
+        .await
+        .unwrap();
+        let p1 = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(p1["ok"], true);
+        assert_eq!(p1["data"]["space"], "personal");
+        let p1_id = p1["data"]["id"].as_str().unwrap().to_string();
+
+        // 6. legacy copy without space/hints still succeeds and defaults to personal
+        write_native_message(
+            &mut client_write,
+            &json!({ "id": "p2", "op": "copy", "text": "legacy extension clip" }),
+        )
+        .await
+        .unwrap();
+        let p2 = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(p2["ok"], true);
+        assert_eq!(p2["data"]["space"], "personal");
+
+        // 7. invalid space rejected cleanly
+        write_native_message(
+            &mut client_write,
+            &json!({ "id": "bad", "op": "copy", "text": "x", "space": "mars" }),
+        )
+        .await
+        .unwrap();
+        let bad = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(bad["ok"], false);
+
+        // 8. list filtered by space="work", space="personal", and space="all"
+        write_native_message(
+            &mut client_write,
+            &json!({ "op": "list", "space": "work", "limit": 20 }),
+        )
+        .await
+        .unwrap();
+        let work_list = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(work_list["ok"], true);
+        let work_items = work_list["data"].as_array().unwrap();
+        assert_eq!(work_items.len(), 3);
+        assert!(work_items.iter().all(|i| i["space"] == "work"));
+
+        write_native_message(
+            &mut client_write,
+            &json!({ "op": "list", "space": "personal", "limit": 20 }),
+        )
+        .await
+        .unwrap();
+        let personal_list = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(personal_list["ok"], true);
+        let personal_items = personal_list["data"].as_array().unwrap();
+        assert_eq!(personal_items.len(), 2);
+        assert!(personal_items.iter().all(|i| i["space"] == "personal"));
+
+        write_native_message(
+            &mut client_write,
+            &json!({ "op": "list", "space": "all", "limit": 20 }),
+        )
+        .await
+        .unwrap();
+        let all_list = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(all_list["ok"], true);
+        assert_eq!(all_list["data"].as_array().unwrap().len(), 5);
+
+        // 9. set_space reassigns item from personal -> work
+        write_native_message(
+            &mut client_write,
+            &json!({ "op": "set_space", "item_id": p1_id, "space": "work" }),
+        )
+        .await
+        .unwrap();
+        let moved = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(moved["ok"], true);
+        assert_eq!(moved["data"]["space"], "work");
+
+        write_native_message(
+            &mut client_write,
+            &json!({ "op": "list", "space": "work", "limit": 20 }),
+        )
+        .await
+        .unwrap();
+        let work_after = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(work_after["data"].as_array().unwrap().len(), 4);
+
         drop(client_write);
         host_task.await.unwrap().unwrap();
         engine.shutdown();

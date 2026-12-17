@@ -32,6 +32,161 @@ export const smartLensShortLabels = {
     media: "Media",
     files: "Files",
 };
+export const spaces = ["personal", "work"];
+export const spaceFilters = ["all", "personal", "work"];
+export const spaceLabels = {
+    all: "All",
+    personal: "Personal",
+    work: "Work",
+};
+const WORK_PROFILE_RE = /\b(?:work|corp|corporate|office|company|enterprise|job|team|eng|business)\b/i;
+const PERSONAL_PROFILE_RE = /\b(?:personal|home|private|family|default)\b/i;
+const WORK_DOMAIN_SUFFIXES = [
+    "linear.app",
+    "slack.com",
+    "figma.com",
+    "notion.so",
+    "atlassian.net",
+    "jira.com",
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "vercel.com",
+    "aws.amazon.com",
+    "console.cloud.google.com",
+    "portal.azure.com",
+    "meet.google.com",
+    "zoom.us",
+    "teams.microsoft.com",
+    "datadoghq.com",
+    "sentry.io",
+];
+const PERSONAL_DOMAIN_SUFFIXES = [
+    "whatsapp.com",
+    "instagram.com",
+    "reddit.com",
+    "youtube.com",
+    "netflix.com",
+    "spotify.com",
+    "messenger.com",
+    "discord.com",
+    "twitch.tv",
+];
+export function normalizeSpace(raw, fallback = "personal") {
+    if (raw === 1 || raw === "1")
+        return "work";
+    if (raw === 0 || raw === "0")
+        return "personal";
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "work")
+        return "work";
+    if (s === "personal")
+        return "personal";
+    return fallback;
+}
+export function normalizeSpaceFilter(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "personal")
+        return "personal";
+    if (s === "work")
+        return "work";
+    if (s === "all" || s === "both")
+        return "all";
+    return "all";
+}
+export function itemSpace(item) {
+    return normalizeSpace(item?.space ?? item?.space_id ?? item?.spaceId, "personal");
+}
+export function filterClipsBySpace(items, spaceFilter = "all") {
+    const scope = normalizeSpaceFilter(spaceFilter);
+    if (scope === "all")
+        return Array.isArray(items) ? [...items] : [];
+    return (Array.isArray(items) ? items : []).filter((item) => itemSpace(item) === scope);
+}
+export function extractTabDomain(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string")
+        return undefined;
+    const trimmed = rawUrl.trim();
+    if (!trimmed)
+        return undefined;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+            return undefined;
+        const host = parsed.hostname.toLowerCase().replace(/^\.+|\.+$/g, "").replace(/^www\./, "");
+        return host || undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function domainMatchesList(domain, list) {
+    const host = normalizeHostname(domain);
+    if (!host)
+        return false;
+    return list.some((suffix) => host === suffix || host.endsWith("." + suffix));
+}
+export function inferBrowserSpace({ explicitSpace, defaultSpace, browserProfileHint, tabDomain } = {}) {
+    const explicit = normalizeSpace(explicitSpace, "");
+    if (explicit)
+        return explicit;
+    const configured = normalizeSpace(defaultSpace, "");
+    if (configured)
+        return configured;
+    const hint = String(browserProfileHint || "").trim();
+    if (hint) {
+        if (WORK_PROFILE_RE.test(hint))
+            return "work";
+        if (PERSONAL_PROFILE_RE.test(hint))
+            return "personal";
+    }
+    if (tabDomain) {
+        if (domainMatchesList(tabDomain, WORK_DOMAIN_SUFFIXES))
+            return "work";
+        if (domainMatchesList(tabDomain, PERSONAL_DOMAIN_SUFFIXES))
+            return "personal";
+    }
+    return "personal";
+}
+export function buildNativeCopyMessage({ text, browserProfileHint, browser_profile_hint, tabDomain, tab_domain, space } = {}) {
+    const payload = {
+        op: "copy",
+        text: String(text ?? ""),
+    };
+    const hint = String(browser_profile_hint ?? browserProfileHint ?? "").trim();
+    if (hint)
+        payload.browser_profile_hint = hint.slice(0, 128);
+    const rawDomain = tab_domain ?? tabDomain;
+    const normalizedDomain = rawDomain && String(rawDomain).includes("://")
+        ? extractTabDomain(String(rawDomain))
+        : normalizeHostname(rawDomain);
+    if (normalizedDomain)
+        payload.tab_domain = normalizedDomain;
+    const resolvedSpace = normalizeSpace(space, "");
+    if (resolvedSpace === "personal" || resolvedSpace === "work") {
+        payload.space = resolvedSpace;
+    }
+    return payload;
+}
+export function buildNativeListMessage({ query, smartLens, smart_lens, pinnedOnly, pinned_only, limit, space } = {}) {
+    const payload = { op: "list" };
+    const cleanQuery = typeof query === "string" ? query.trim() : "";
+    if (cleanQuery)
+        payload.query = cleanQuery;
+    const lens = String(smart_lens ?? smartLens ?? "").trim();
+    if (lens)
+        payload.smart_lens = lens;
+    if (Boolean(pinned_only ?? pinnedOnly))
+        payload.pinned_only = true;
+    const numericLimit = Number(limit);
+    if (Number.isFinite(numericLimit) && numericLimit > 0) {
+        payload.limit = Math.max(1, Math.min(500, Math.round(numericLimit)));
+    }
+    if (space !== undefined && space !== null && String(space).trim() !== "") {
+        payload.space = normalizeSpaceFilter(space);
+    }
+    return payload;
+}
 export const labels = {
     text: "Plain text",
     url: "Links",
@@ -930,7 +1085,7 @@ export function classify(text) {
         return "url";
     return language(text) !== "code" ? "code" : "text";
 }
-export function clip(text, kind = classify(text), source = "Browser", detectOtp = true) {
+export function clip(text, kind = classify(text), source = "Browser", detectOtp = true, space = "personal") {
     const now = Date.now();
     const base = {
         id: crypto.randomUUID(),
@@ -941,6 +1096,7 @@ export function clip(text, kind = classify(text), source = "Browser", detectOtp 
         pinned: false,
         tags: [],
         source,
+        space: normalizeSpace(space, "personal"),
     };
     if (detectOtp && (kind === "text" || kind === "code")) {
         const extracted = detectLocalOtp(text, { channel: "clipboard", now });

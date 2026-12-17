@@ -73,6 +73,12 @@ extern "C" {
 
     pub fn unisync_macos_make_window_non_activating(window_ptr: *mut c_void) -> i32;
     pub fn unisync_macos_configure_non_activating_floating_panel(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_configure_key_only_panel(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_configure_passive_hud_panel(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_summon_key_only_panel(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_summon_passive_hud_panel(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_dismiss_panel(window_ptr: *mut c_void) -> i32;
+    pub fn unisync_macos_panel_self_test(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     pub fn unisync_macos_get_cursor_pos(out_x: *mut f64, out_y: *mut f64) -> i32;
     pub fn unisync_macos_is_accessibility_trusted(prompt: bool) -> bool;
     pub fn unisync_macos_remember_frontmost_app() -> i32;
@@ -136,6 +142,26 @@ extern "C" {
     pub fn unisync_macos_sparkle_is_available() -> bool;
     pub fn unisync_macos_sparkle_start() -> i32;
     pub fn unisync_macos_sparkle_check_updates() -> i32;
+
+    pub fn unisync_macos_get_caret_rect(
+        out_x: *mut f64,
+        out_y: *mut f64,
+        out_width: *mut f64,
+        out_height: *mut f64,
+        out_source: *mut i32,
+    ) -> i32;
+    pub fn unisync_macos_get_frontmost_app_info(
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    pub fn unisync_macos_visible_frame_for_point(
+        cg_x: f64,
+        cg_y: f64,
+        out_x: *mut f64,
+        out_y: *mut f64,
+        out_width: *mut f64,
+        out_height: *mut f64,
+    ) -> i32;
 }
 
 /// RAII owner for a byte buffer allocated in Swift via `Darwin.malloc`.

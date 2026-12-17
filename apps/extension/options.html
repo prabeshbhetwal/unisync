@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark" data-accent="indigo">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -9,20 +9,150 @@
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body class="options">
+    <svg id="us-solar-sprite" class="solar-sprite-defs" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="us-prism-rim" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#E8EEF8" />
+          <stop offset="35%" stop-color="#2FE39A" />
+          <stop offset="70%" stop-color="#67E3F9" />
+          <stop offset="100%" stop-color="#F5D5A6" />
+        </linearGradient>
+        <linearGradient id="us-prism-core" x1="10" y1="10" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#FFFFFF" />
+          <stop offset="55%" stop-color="#2FE39A" />
+          <stop offset="100%" stop-color="#67E3F9" />
+        </linearGradient>
+      </defs>
+      <symbol id="us-brand-prism" viewBox="0 0 32 32">
+        <rect x="1" y="1" width="30" height="30" rx="9" fill="url(#us-prism-rim)" />
+        <rect x="4" y="4" width="24" height="24" rx="6.5" fill="var(--us-void, #07090C)" />
+        <path d="M16 9.2L22.8 16L16 22.8L9.2 16L16 9.2Z" fill="url(#us-prism-core)" fill-opacity="0.22" stroke="url(#us-prism-core)" stroke-width="1.5" />
+        <circle cx="16" cy="16" r="2.75" fill="url(#us-prism-core)" />
+      </symbol>
+      <symbol id="us-team-diamond" viewBox="0 0 16 16">
+        <path d="M8 1.4L14.6 8L8 14.6L1.4 8Z" fill="currentColor" />
+      </symbol>
+      <symbol id="us-space-personal-pip" viewBox="0 0 12 12">
+        <circle cx="6" cy="6" r="4.2" fill="currentColor" />
+      </symbol>
+      <symbol id="us-space-work-pip" viewBox="0 0 12 12">
+        <rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" />
+      </symbol>
+      <symbol id="us-space-both-pip" viewBox="0 0 21 12">
+        <circle cx="5.2" cy="6" r="3.8" fill="var(--us-sig-personal)" />
+        <rect x="11.2" y="2.2" width="7.6" height="7.6" rx="1.8" fill="var(--us-sig-work)" />
+      </symbol>
+      <symbol id="solar-check-linear" viewBox="0 0 24 24">
+        <path d="M4.5 12.5L9.5 17.5L19.5 6.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="solar-shield-keyhole-duotone" viewBox="0 0 24 24">
+        <path d="M12 2.4L4.2 5.5V11.3C4.2 16.3 7.5 20.5 12 21.8C16.5 20.5 19.8 16.3 19.8 11.3V5.5L12 2.4Z" fill="currentColor" style="opacity:var(--solar-secondary-opacity,0.38)" />
+        <circle cx="12" cy="10.5" r="2" fill="currentColor" />
+        <path d="M12 12.2V15.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+      </symbol>
+      <symbol id="solar-case-minimalistic-linear" viewBox="0 0 24 24">
+        <rect x="3.2" y="7.2" width="17.6" height="13.2" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.75" />
+        <path d="M8.8 7.2V5.4C8.8 4.3 9.7 3.4 10.8 3.4H13.2C14.3 3.4 15.2 4.3 15.2 5.4V7.2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+      </symbol>
+      <symbol id="solar-case-minimalistic-duotone" viewBox="0 0 24 24">
+        <rect x="2.8" y="7" width="18.4" height="13.8" rx="3.8" fill="currentColor" style="opacity:var(--solar-secondary-opacity,0.38)" />
+        <path d="M8.8 7V5.4C8.8 4.2 9.7 3.2 10.9 3.2H13.1C14.3 3.2 15.2 4.2 15.2 5.4V7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+        <rect x="8.5" y="12.2" width="7" height="2.4" rx="1.2" fill="currentColor" />
+      </symbol>
+      <symbol id="solar-palette-duotone" viewBox="0 0 24 24">
+        <path d="M12 2.5C6.75 2.5 2.5 6.75 2.5 12C2.5 17.25 6.75 21.5 12 21.5C13.8 21.5 14.75 20.5 14.75 19.2C14.75 18.55 14.5 17.98 14.12 17.55C13.78 17.16 13.62 16.68 13.62 16.15C13.62 15.12 14.46 14.3 15.5 14.3H17.4C19.65 14.3 21.5 12.55 21.5 10.45C21.5 6.06 17.25 2.5 12 2.5Z" fill="currentColor" style="opacity:var(--solar-secondary-opacity,0.38)" />
+        <circle cx="7.75" cy="11.5" r="1.5" fill="currentColor" />
+        <circle cx="10.5" cy="7.5" r="1.5" fill="currentColor" />
+        <circle cx="15" cy="7.5" r="1.5" fill="currentColor" />
+        <circle cx="17.25" cy="10.75" r="1.35" fill="currentColor" />
+      </symbol>
+      <symbol id="solar-refresh-linear" viewBox="0 0 24 24">
+        <path d="M19.2 10.5A7.5 7.5 0 0 0 6.2 7.2M4.8 13.5A7.5 7.5 0 0 0 17.8 16.8M6.2 4.2V7.6H9.6M17.8 19.8V16.4H14.4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="solar-lock-keyhole-duotone" viewBox="0 0 24 24">
+        <rect x="4.2" y="10" width="15.6" height="11" rx="3.5" fill="currentColor" style="opacity:var(--solar-secondary-opacity,0.38)" />
+        <path d="M8.2 10V7.5C8.2 5.4 9.9 3.7 12 3.7C14.1 3.7 15.8 5.4 15.8 7.5V10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+        <circle cx="12" cy="15.3" r="1.8" fill="currentColor" />
+      </symbol>
+    </svg>
     <header>
-      <img alt="" src="icons/icon.svg" />
-      <strong>UniSync</strong>
+      <span class="brand-group">
+        <svg class="brand-prism-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
+          <use href="#us-brand-prism"></use>
+        </svg>
+        <strong>UniSync</strong>
+      </span>
       <span id="options-status" class="status">Local only</span>
     </header>
     <main>
       <div class="options-hero">
         <h1>Extension settings</h1>
         <p class="hint">
-          End-to-end encrypted clipboard companion · Zero-eye-travel inline stream
+          End-to-end encrypted Aether v5.1 clipboard companion · Personal &amp; Work Spaces
         </p>
       </div>
       <section>
-        <h2>Smart Web OTP Auto-Fill</h2>
+        <div class="section-title-row">
+          <svg class="aether-icon" width="16" height="16" viewBox="0 0 24 24" style="color:var(--us-sig-work)" aria-hidden="true">
+            <use href="#solar-case-minimalistic-duotone"></use>
+          </svg>
+          <h2>Spaces &amp; Browser Profile Context</h2>
+        </div>
+        <p>
+          Configure a browser profile hint so UniSync Desktop automatically routes clips from
+          this profile and active tab domain into your Personal or Work Space.
+        </p>
+        <h3>Browser profile hint</h3>
+        <form id="space-profile-form" class="profile-form">
+          <input
+            id="space-profile-hint"
+            type="text"
+            maxlength="128"
+            placeholder="e.g. Work, Personal, or Work Profile"
+            aria-label="Browser profile hint"
+          />
+          <button id="space-profile-save" type="submit" class="primary">Save hint</button>
+        </form>
+        <div class="preset-pills" role="group" aria-label="Quick profile hint presets">
+          <button type="button" class="preset-pill personal" data-profile-preset="Personal">
+            <svg class="aether-icon" width="9" height="9" viewBox="0 0 12 12" aria-hidden="true">
+              <use href="#us-space-personal-pip"></use>
+            </svg>
+            <span>Personal</span>
+          </button>
+          <button type="button" class="preset-pill work" data-profile-preset="Work">
+            <svg class="aether-icon" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
+              <use href="#solar-case-minimalistic-linear"></use>
+            </svg>
+            <span>Work</span>
+          </button>
+          <button type="button" class="preset-pill work" data-profile-preset="Work Profile">
+            <svg class="aether-icon" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
+              <use href="#solar-case-minimalistic-linear"></use>
+            </svg>
+            <span>Work Profile</span>
+          </button>
+          <button type="button" class="preset-pill" data-profile-preset="">
+            <span>Clear hint</span>
+          </button>
+        </div>
+        <label class="select-row">
+          <span>Default Space for captures</span>
+          <select id="space-default">
+            <option value="auto">Auto-route (Profile + Tab Domain)</option>
+            <option value="personal">Personal Space</option>
+            <option value="work">Work Space</option>
+          </select>
+        </label>
+        <p id="space-status" class="hint" role="status" aria-live="polite"></p>
+      </section>
+      <section>
+        <div class="section-title-row">
+          <svg class="aether-icon" width="16" height="16" viewBox="0 0 24 24" style="color:var(--us-sig-amber)" aria-hidden="true">
+            <use href="#solar-shield-keyhole-duotone"></use>
+          </svg>
+          <h2>Smart Web OTP Auto-Fill</h2>
+        </div>
         <p>
           When you focus a verification code field, UniSync displays a private inline chip
           to paste active unexpired codes from your Circle or browser vault.
@@ -56,28 +186,43 @@
         <p id="otp-status" class="hint" role="status" aria-live="polite"></p>
       </section>
       <section>
-        <h2>Appearance</h2>
+        <div class="section-title-row">
+          <svg class="aether-icon" width="16" height="16" viewBox="0 0 24 24" style="color:var(--us-accent-fg)" aria-hidden="true">
+            <use href="#solar-palette-duotone"></use>
+          </svg>
+          <h2>Appearance</h2>
+        </div>
         <p class="hint">
-          Switch between Obsidian dark and Alabaster light with Cobalt or five other accents.
+          Switch between Obsidian Chrome Dark and Liquid Pearl Light with Cobalt or five other accents.
         </p>
         <label class="select-row">
-          <span>Theme</span>
+          <span>Material polarity</span>
           <select id="theme">
             <option value="system">System</option>
-            <option value="dark">Dark</option>
-            <option value="light">Light</option>
+            <option value="dark">Obsidian Chrome Dark</option>
+            <option value="light">Liquid Pearl Light</option>
           </select>
         </label>
         <h3>Accent color</h3>
         <div id="accents" role="group" aria-label="Accent color"></div>
       </section>
       <section>
-        <h2>Capture &amp; Desktop Bridge</h2>
+        <div class="section-title-row">
+          <svg class="aether-icon" width="16" height="16" viewBox="0 0 24 24" style="color:var(--us-sig-personal)" aria-hidden="true">
+            <use href="#solar-refresh-linear"></use>
+          </svg>
+          <h2>Capture &amp; Desktop Bridge</h2>
+        </div>
         <p id="bridge" role="status">Checking UniSync Desktop…</p>
         <button id="test" type="button">Check again</button>
       </section>
       <section>
-        <h2>Storage</h2>
+        <div class="section-title-row">
+          <svg class="aether-icon" width="16" height="16" viewBox="0 0 24 24" style="color:var(--us-ink-2)" aria-hidden="true">
+            <use href="#solar-lock-keyhole-duotone"></use>
+          </svg>
+          <h2>Storage</h2>
+        </div>
         <p id="count"></p>
         <p class="hint">
           History is encrypted in this browser profile. Pinned clips are kept

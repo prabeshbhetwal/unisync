@@ -5,9 +5,12 @@
 //! - Multi-representation capture & write (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`/`CF_DIB`, `CF_HDROP`)
 //! - Delayed `CF_HDROP` rendering (`WM_RENDERFORMAT`) for lazy on-demand remote file download on Ctrl+V
 //! - Privacy & loop guards (`UniSyncOrigin`, `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`)
-//! - Non-activating floating window helper (`WS_EX_NOACTIVATE`) & `SendInput` `Ctrl+V` auto-paste
+//! - Non-activating floating window helper (`WS_EX_NOACTIVATE`), instant DWM overlay
+//!   configuration (`DWMWA_TRANSITIONS_FORCEDISABLED`), foreground app metadata, 3-tier
+//!   STA UIA / Win32 caret & cursor positioning, and `SendInput` `Ctrl+V` auto-paste
 //! - Built-in Windows WinRT OCR (`Windows.Media.Ocr`) & `HKCU\Run` autostart
 
+pub mod caret;
 pub mod cf_html;
 pub mod media;
 pub mod notifications;
@@ -20,6 +23,10 @@ pub mod input;
 #[cfg(windows)]
 pub mod system;
 
+pub use caret::{
+    get_caret_or_cursor_rect, get_caret_screen_rect, is_valid_caret_rect, CaretAnchorSource,
+    WindowsAnchorRect, DEFAULT_CARET_TIMEOUT,
+};
 pub use notifications::{
     filetime_100ns_to_unix_ms, is_self_notification_app, map_notification_to_otp_input,
     notification_access_status, request_notification_access, NotificationAccessStatus,
@@ -57,8 +64,10 @@ pub use clipboard::{
 };
 #[cfg(windows)]
 pub use input::{
-    get_cursor_screen_pos, get_foreground_hwnd, is_foreground_window_elevated,
-    make_hwnd_non_activating, restore_foreground_hwnd, simulate_paste_ctrl_v,
+    configure_instant_overlay_window, disable_dwm_transitions_and_round, get_app_info_for_hwnd,
+    get_cursor_screen_pos, get_foreground_app_info, get_foreground_hwnd,
+    is_foreground_window_elevated, make_hwnd_non_activating, normalize_process_display_name,
+    restore_foreground_hwnd, simulate_paste_ctrl_v, ForegroundAppInfo,
 };
 #[cfg(windows)]
 pub use system::{recognize_text_from_image_bytes, set_autostart};

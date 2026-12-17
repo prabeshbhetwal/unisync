@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  Bell,
-  Check,
-  Chrome,
-  KeyRound,
-  Lock,
-  Mail,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  Trash2,
-  X,
-} from "lucide-react";
 import { api } from "./api";
+import {
+  BellIcon,
+  CheckIcon,
+  CloseIcon,
+  GlobeIcon,
+  LockIcon,
+  MailIcon,
+  PlusIcon,
+  RefreshIcon,
+  ShieldCheckIcon,
+  ShieldKeyholeIcon,
+  TrashIcon,
+} from "./icons";
 import { DEFAULT_OTP_CONFIG } from "./smart";
 import type {
   CustomOtpRuleDto,
@@ -47,13 +47,11 @@ export function OtpSettingsSection({
   const [captureStatus, setCaptureStatus] = useState<OtpCaptureStatusDto | null>(initialStatus);
   const [savingConfig, setSavingConfig] = useState(false);
 
-  // Custom rule draft
   const [ruleName, setRuleName] = useState("");
   const [rulePattern, setRulePattern] = useState("");
   const [ruleServiceHint, setRuleServiceHint] = useState("");
   const [ruleError, setRuleError] = useState("");
 
-  // Browser native host
   const [extIdsText, setExtIdsText] = useState(
     () => initialStatus?.native_host_extension_ids.join(", ") ?? "",
   );
@@ -61,7 +59,6 @@ export function OtpSettingsSection({
   const [requestingNotif, setRequestingNotif] = useState(false);
   const [nativeHostHint, setNativeHostHint] = useState("");
 
-  // Local IMAP Email OTP Bridge form
   const [imapHost, setImapHost] = useState(initialStatus?.imap_summary.host ?? "");
   const [imapPort, setImapPort] = useState(String(initialStatus?.imap_summary.port ?? 993));
   const [imapUser, setImapUser] = useState(initialStatus?.imap_summary.username ?? "");
@@ -131,7 +128,7 @@ export function OtpSettingsSection({
       if (message) notify(message);
       void api.getOtpCaptureStatus().then(syncFromStatus, () => {});
     } catch (error) {
-      notify("Couldn’t update OTP settings", String(error));
+      notify("Couldn't update OTP settings", String(error));
       void api.getOtpConfig().then(setConfig, () => {});
     } finally {
       setSavingConfig(false);
@@ -167,7 +164,7 @@ export function OtpSettingsSection({
     setRuleName("");
     setRulePattern("");
     setRuleServiceHint("");
-    void saveConfig(next, `Added rule “${name}”`);
+    void saveConfig(next, `Added rule "${name}"`);
   }
 
   function toggleCustomRule(id: string) {
@@ -194,7 +191,7 @@ export function OtpSettingsSection({
         ...config,
         suppressed_senders: config.suppressed_senders.filter(s => s !== sender),
       },
-      `Removed “${sender}” from suppressed senders`,
+      `Removed "${sender}" from suppressed senders`,
     );
   }
 
@@ -204,7 +201,7 @@ export function OtpSettingsSection({
         ...config,
         suppressed_apps: config.suppressed_apps.filter(a => a !== app),
       },
-      `Removed “${app}” from suppressed apps`,
+      `Removed "${app}" from suppressed apps`,
     );
   }
 
@@ -225,7 +222,7 @@ export function OtpSettingsSection({
         updated.notification_detail,
       );
     } catch (error) {
-      notify("Couldn’t request notification access", String(error));
+      notify("Couldn't request notification access", String(error));
     } finally {
       setRequestingNotif(false);
     }
@@ -255,7 +252,7 @@ export function OtpSettingsSection({
     } catch (error) {
       const msg = String(error);
       setNativeHostHint(msg);
-      notify("Couldn’t register browser native host", msg);
+      notify("Couldn't register browser native host", msg);
     } finally {
       setRegisteringHost(false);
     }
@@ -311,19 +308,13 @@ export function OtpSettingsSection({
       syncFromStatus(refreshed);
     } catch (error) {
       setImapError(String(error));
-      notify("Couldn’t update IMAP OTP bridge", String(error));
+      notify("Couldn't update IMAP OTP bridge", String(error));
     } finally {
       setImapSaving(false);
     }
   }
 
   const notifStatus = captureStatus?.notification_access ?? "unspecified";
-  const notifPillClass =
-    notifStatus === "allowed"
-      ? "cached"
-      : notifStatus === "denied"
-        ? "danger-pill"
-        : "paused";
   const notifLabel =
     notifStatus === "allowed"
       ? "Active"
@@ -334,26 +325,22 @@ export function OtpSettingsSection({
           : "Unavailable";
 
   return (
-    <section id="settings-otp" className="section">
-      <div className="ws-section-head">
-        <h2>
-          <KeyRound size={17} aria-hidden="true" />
-          OTP &amp; Verification Codes
-        </h2>
-        <div className="ws-section-meta">
-          <span className={config.enabled ? "pill cached" : "pill paused"}>
-            {config.enabled ? "Smart OTP on" : "Disabled"}
-          </span>
+    <section id="settings-otp" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+          <ShieldKeyholeIcon size={16} active color="var(--sig-amber)" aria-hidden="true" />
+          <h3>OTP &amp; 2FA Verification Codes</h3>
         </div>
+        <span className={`btn xs ${config.enabled ? "em" : ""}`} style={{ cursor: "default" }}>
+          {config.enabled ? "Smart OTP on" : "Disabled"}
+        </span>
       </div>
 
-      <div className="section-body">
+      <div className="settings-card">
         <label className="setting-row">
-          <span>
-            Enable smart OTP sync
-            <small style={{ display: "block" }}>
-              Detect ephemeral 2FA codes locally and sync only the code (never full messages) across your Circle.
-            </small>
+          <span className="setting-label">
+            <strong>Enable smart OTP sync</strong>
+            <small>Detect ephemeral 2FA codes locally and sync only the code across your Personal Circle.</small>
           </span>
           <input
             className="switch"
@@ -367,11 +354,9 @@ export function OtpSettingsSection({
         </label>
 
         <label className="setting-row">
-          <span>
-            Auto-copy incoming codes to clipboard
-            <small style={{ display: "block" }}>
-              Writes incoming codes ephemerally (excluded from Windows Win+V history) alongside the floating OTP pill.
-            </small>
+          <span className="setting-label">
+            <strong>Auto-copy incoming codes</strong>
+            <small>Writes incoming codes ephemerally (excluded from Windows Win+V history) alongside the Ambient HUD pill.</small>
           </span>
           <input
             className="switch"
@@ -380,18 +365,14 @@ export function OtpSettingsSection({
             aria-label="Auto-copy incoming codes to clipboard"
             disabled={savingConfig || !config.enabled}
             checked={config.auto_copy_incoming}
-            onChange={e =>
-              void saveConfig({ ...config, auto_copy_incoming: e.target.checked })
-            }
+            onChange={e => void saveConfig({ ...config, auto_copy_incoming: e.target.checked })}
           />
         </label>
 
         <label className="setting-row">
-          <span>
-            Auto-clear clipboard on expiry
-            <small style={{ display: "block" }}>
-              Clears the OS clipboard when a code expires or is burned — only if it still holds that exact code.
-            </small>
+          <span className="setting-label">
+            <strong>Auto-clear clipboard on expiry</strong>
+            <small>Clears the OS clipboard when a code expires or is burned — only if it still holds that exact code.</small>
           </span>
           <input
             className="switch"
@@ -401,20 +382,15 @@ export function OtpSettingsSection({
             disabled={savingConfig || !config.enabled}
             checked={config.auto_clear_clipboard_on_expiry}
             onChange={e =>
-              void saveConfig({
-                ...config,
-                auto_clear_clipboard_on_expiry: e.target.checked,
-              })
+              void saveConfig({ ...config, auto_clear_clipboard_on_expiry: e.target.checked })
             }
           />
         </label>
 
         <label className="setting-row">
-          <span>
-            Burn after paste across Circle
-            <small style={{ display: "block" }}>
-              Deletes the verification code from all paired devices right after you paste it.
-            </small>
+          <span className="setting-label">
+            <strong>Burn after paste across Circle</strong>
+            <small>Deletes the verification code from all paired devices right after you paste it.</small>
           </span>
           <input
             className="switch"
@@ -423,18 +399,14 @@ export function OtpSettingsSection({
             aria-label="Burn after paste across Circle"
             disabled={savingConfig || !config.enabled}
             checked={config.burn_after_paste}
-            onChange={e =>
-              void saveConfig({ ...config, burn_after_paste: e.target.checked })
-            }
+            onChange={e => void saveConfig({ ...config, burn_after_paste: e.target.checked })}
           />
         </label>
 
         <label className="setting-row">
-          <span>
-            Mask codes by default (screen-share safe)
-            <small style={{ display: "block" }}>
-              Displays codes as ••• ••• until you click the reveal eye toggle.
-            </small>
+          <span className="setting-label">
+            <strong>Mask codes by default (screen-share safe)</strong>
+            <small>Displays codes as ••• ••• until you click the reveal eye toggle.</small>
           </span>
           <input
             className="switch"
@@ -443,401 +415,405 @@ export function OtpSettingsSection({
             aria-label="Mask codes by default"
             disabled={savingConfig || !config.enabled}
             checked={config.mask_by_default}
-            onChange={e =>
-              void saveConfig({ ...config, mask_by_default: e.target.checked })
-            }
+            onChange={e => void saveConfig({ ...config, mask_by_default: e.target.checked })}
           />
         </label>
 
         <div className="setting-row">
-          <span>
-            Default expiry window
-            <small style={{ display: "block" }}>
-              Codes are automatically purged when they expire.
-            </small>
+          <span className="setting-label">
+            <strong>Default expiry window</strong>
+            <small>Codes are automatically purged when they expire.</small>
           </span>
-          <div className="segments" role="group" aria-label="Default OTP expiry">
+          <div className="seg" role="group" aria-label="Default OTP expiry">
             {TTL_PRESETS.map(preset => (
               <button
                 key={preset.secs}
                 type="button"
+                className={config.default_ttl_secs === preset.secs ? "on" : ""}
                 aria-pressed={config.default_ttl_secs === preset.secs}
                 disabled={savingConfig || !config.enabled}
-                onClick={() =>
-                  void saveConfig({ ...config, default_ttl_secs: preset.secs })
-                }
+                onClick={() => void saveConfig({ ...config, default_ttl_secs: preset.secs })}
               >
-                <span data-text={preset.label}>{preset.label}</span>
+                {preset.label}
               </button>
             ))}
           </div>
         </div>
+      </div>
 
-        {/* OS Notification / Messages OTP Bridge & Browser Extension Native Messaging */}
-        <div className="stack ws-settings-divider">
-          <div className="setting-row">
-            <div className="row">
-              <Bell size={15} aria-hidden="true" />
-              <strong>
-                {captureStatus?.platform === "macos"
-                  ? "macOS Messages OTP Bridge"
-                  : captureStatus?.platform === "linux"
-                    ? "Desktop OTP Capture Bridge"
-                    : "Windows Notification OTP Bridge"}
-              </strong>
-            </div>
-            <span className={"pill " + notifPillClass}>{notifLabel}</span>
+      {/* OS Notification / Messages Bridge & Browser Extension Native Messaging */}
+      <div className="settings-card">
+        <div className="setting-row">
+          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+            <BellIcon size={14} aria-hidden="true" />
+            <strong>
+              {captureStatus?.platform === "macos"
+                ? "macOS Messages OTP Bridge"
+                : captureStatus?.platform === "linux"
+                  ? "Desktop OTP Capture Bridge"
+                  : "Windows Notification OTP Bridge"}
+            </strong>
           </div>
-          <small>
-            {captureStatus?.notification_detail ||
-              "Watches incoming SMS and email OTP alerts locally without storing raw message bodies."}
-          </small>
-          {(captureStatus?.platform === "windows" ||
-            captureStatus?.platform === "macos" ||
-            !captureStatus) &&
-            notifStatus !== "allowed" && (
-              <div className="row wrap-row">
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={requestingNotif}
-                  onClick={() => void handleRequestNotificationAccess()}
-                >
-                  <Bell size={14} aria-hidden="true" />
-                  {requestingNotif
-                    ? "Checking access…"
-                    : captureStatus?.platform === "macos"
-                      ? "Open Full Disk Access Settings"
-                      : "Request Notification Access"}
-                </button>
-              </div>
-            )}
-
-          <div className="setting-row" style={{ marginTop: 6 }}>
-            <div className="row">
-              <Chrome size={15} aria-hidden="true" />
-              <strong>Browser Extension Native Messaging</strong>
-            </div>
-            <span
-              className={
-                captureStatus?.native_host_registered ? "pill cached" : "pill"
-              }
-            >
-              {captureStatus?.native_host_registered
-                ? `Registered (${captureStatus.native_host_browsers.length})`
-                : "Not set up"}
-            </span>
-          </div>
-          <small>
-            Registers <code className="mono">org.unisync.host</code> so the UniSync Chrome, Edge, Brave, and Firefox extension autofills active OTPs directly from this desktop app.
-          </small>
-          <div className="row wrap-row">
-            <input
-              className="grow mono"
-              value={extIdsText}
-              onChange={e => setExtIdsText(e.target.value)}
-              placeholder="Optional Chrome/Edge/Brave Extension ID (32 chars a–p)"
-              aria-label="Chromium Extension IDs"
-            />
-            <button
-              type="button"
-              className="button secondary"
-              disabled={registeringHost}
-              onClick={() => void handleRegisterNativeHost()}
-            >
-              <ShieldCheck size={14} aria-hidden="true" />
-              {registeringHost ? "Registering…" : "Register Native Host"}
-            </button>
-          </div>
-          {nativeHostHint && <small role="status">{nativeHostHint}</small>}
-        </div>
-
-        {/* Custom Regex / Keyword Rules & Suppressed Senders */}
-        <div className="stack ws-settings-divider">
-          <strong>Custom OTP extraction rules ({config.custom_rules.length})</strong>
-          <small>
-            Add custom regex rules with a capture group for regional banks or enterprise SSO formats.
-          </small>
-          {config.custom_rules.length > 0 && (
-            <div className="stack otp-rules-list">
-              {config.custom_rules.map(rule => (
-                <div className="otp-rule-row" key={rule.id}>
-                  <input
-                    className="switch"
-                    type="checkbox"
-                    role="switch"
-                    aria-label={`Toggle rule ${rule.name}`}
-                    checked={rule.enabled}
-                    onChange={() => toggleCustomRule(rule.id)}
-                  />
-                  <div className="grow overflow">
-                    <strong>{rule.name}</strong>
-                    {rule.service_hint && (
-                      <span className="pill" style={{ marginInlineStart: 6 }}>
-                        {rule.service_hint}
-                      </span>
-                    )}
-                    <small className="mono single-line" title={rule.pattern}>
-                      {rule.pattern}
-                    </small>
-                  </div>
-                  <button
-                    type="button"
-                    className="icon-button danger-text"
-                    aria-label={`Remove rule ${rule.name}`}
-                    onClick={() => removeCustomRule(rule.id)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          <form
-            className="stack"
-            onSubmit={e => {
-              e.preventDefault();
-              addCustomRule();
-            }}
+          <span
+            className={`btn xs ${notifStatus === "allowed" ? "em" : notifStatus === "denied" ? "rose" : "amb"}`}
+            style={{ cursor: "default" }}
           >
-            <div className="ws-field-grid">
-              <label>
-                Rule name
-                <input
-                  value={ruleName}
-                  onChange={e => setRuleName(e.target.value)}
-                  placeholder="e.g. Regional Bank"
-                />
-              </label>
-              <label>
-                Service hint (optional)
-                <input
-                  value={ruleServiceHint}
-                  onChange={e => setRuleServiceHint(e.target.value)}
-                  placeholder="e.g. CommBank"
-                />
-              </label>
-            </div>
-            <div className="row">
-              <input
-                className="grow mono"
-                value={rulePattern}
-                onChange={e => {
-                  setRulePattern(e.target.value);
-                  if (ruleError) setRuleError("");
-                }}
-                placeholder="Regex with capture group, e.g. (?i)netcode[:\s]+(\d{6})"
-                aria-label="Custom OTP regex pattern"
-              />
-              <button
-                type="submit"
-                className="button secondary"
-                disabled={!ruleName.trim() || !rulePattern.trim()}
-              >
-                <Plus size={14} aria-hidden="true" />
-                Add rule
-              </button>
-            </div>
-            {ruleError && (
-              <small role="alert" className="danger-text">
-                {ruleError}
-              </small>
-            )}
-          </form>
-
-          {(config.suppressed_senders.length > 0 ||
-            config.suppressed_apps.length > 0) && (
-            <div className="stack" style={{ marginTop: 4 }}>
-              <strong>Suppressed senders &amp; apps</strong>
-              <div className="pills wrap-row">
-                {config.suppressed_senders.map(sender => (
-                  <button
-                    type="button"
-                    key={`sender:${sender}`}
-                    className="pill removable"
-                    aria-label={`Unsuppress sender ${sender}`}
-                    onClick={() => removeSuppressedSender(sender)}
-                  >
-                    {sender}
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                ))}
-                {config.suppressed_apps.map(app => (
-                  <button
-                    type="button"
-                    key={`app:${app}`}
-                    className="pill removable"
-                    aria-label={`Unsuppress app ${app}`}
-                    onClick={() => removeSuppressedApp(app)}
-                  >
-                    App: {app}
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+            {notifLabel}
+          </span>
         </div>
-
-        {/* Optional Local-Only IMAP Email OTP Bridge */}
-        <div className="stack ws-settings-divider">
-          <div className="setting-row">
-            <div className="row">
-              <Mail size={15} aria-hidden="true" />
-              <strong>Local IMAP Email OTP Bridge (opt-in)</strong>
-            </div>
-            <span
-              className={
-                captureStatus?.imap_running ? "pill cached" : "pill"
-              }
-            >
-              {captureStatus?.imap_running ? "Watching" : imapEnabled ? "Configured" : "Off"}
-            </span>
-          </div>
-          <small>
-            Connects directly over TLS using read-only <code className="mono">BODY.PEEK</code> — unread flags are never touched, zero email bodies are stored or synced, and credentials stay sealed in your OS credential vault.
-          </small>
-
-          <form
-            className="stack"
-            onSubmit={e => {
-              e.preventDefault();
-              void handleSaveImap(true);
-            }}
-          >
-            <div className="ws-field-grid">
-              <label>
-                IMAP Host
-                <input
-                  value={imapHost}
-                  onChange={e => setImapHost(e.target.value)}
-                  placeholder="imap.gmail.com"
-                />
-              </label>
-              <label>
-                Port
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={imapPort}
-                  onChange={e => setImapPort(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="ws-field-grid">
-              <label>
-                Email / Username
-                <input
-                  value={imapUser}
-                  onChange={e => setImapUser(e.target.value)}
-                  placeholder="you@example.com"
-                />
-              </label>
-              <label>
-                <span>
-                  App Password{" "}
-                  {imapHasSavedPassword && (
-                    <span className="pill cached" style={{ marginInlineStart: 6 }}>
-                      <Lock size={10} aria-hidden="true" />
-                      In OS vault
-                    </span>
-                  )}
-                </span>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={imapPassword}
-                  onChange={e => setImapPassword(e.target.value)}
-                  placeholder={
-                    imapHasSavedPassword
-                      ? "Leave blank to keep vaulted password"
-                      : "App-specific password"
-                  }
-                />
-              </label>
-            </div>
-            <div className="ws-field-grid">
-              <label>
-                Mailbox
-                <input
-                  value={imapMailbox}
-                  onChange={e => setImapMailbox(e.target.value)}
-                  placeholder="INBOX"
-                />
-              </label>
-              <div className="row wrap-row" style={{ alignSelf: "end", paddingBottom: 4 }}>
-                <label className="row">
-                  <input
-                    type="checkbox"
-                    checked={imapUseTls}
-                    onChange={e => setImapUseTls(e.target.checked)}
-                  />
-                  <span>TLS</span>
-                </label>
-                <label className="row">
-                  <input
-                    type="checkbox"
-                    checked={imapUseIdle}
-                    onChange={e => setImapUseIdle(e.target.checked)}
-                  />
-                  <span>IMAP IDLE</span>
-                </label>
-              </div>
-            </div>
-
-            <div className="row wrap-row">
+        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+          {captureStatus?.notification_detail ||
+            "Watches incoming SMS and email OTP alerts locally without storing raw message bodies."}
+        </small>
+        {(captureStatus?.platform === "windows" ||
+          captureStatus?.platform === "macos" ||
+          !captureStatus) &&
+          notifStatus !== "allowed" && (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
               <button
                 type="button"
-                className="button secondary"
-                disabled={imapTesting || !imapHost.trim() || !imapUser.trim()}
-                onClick={() => void handleTestImap()}
+                className="btn sm"
+                disabled={requestingNotif}
+                onClick={() => void handleRequestNotificationAccess()}
               >
-                <RefreshCw
-                  size={14}
-                  className={imapTesting ? "ws-spin" : undefined}
-                  aria-hidden="true"
+                <BellIcon size={13} aria-hidden="true" />
+                {requestingNotif
+                  ? "Checking access…"
+                  : captureStatus?.platform === "macos"
+                    ? "Open Full Disk Access Settings"
+                    : "Request Notification Access"}
+              </button>
+            </div>
+          )}
+
+        <div className="ws-settings-divider" />
+
+        <div className="setting-row">
+          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+            <GlobeIcon size={14} aria-hidden="true" />
+            <strong>Browser Extension Native Messaging</strong>
+          </div>
+          <span
+            className={`btn xs ${captureStatus?.native_host_registered ? "em" : ""}`}
+            style={{ cursor: "default" }}
+          >
+            {captureStatus?.native_host_registered
+              ? `Registered (${captureStatus.native_host_browsers.length})`
+              : "Not set up"}
+          </span>
+        </div>
+        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+          Registers <code className="mono">org.unisync.host</code> so the UniSync Chrome, Edge, Brave, and Firefox extension autofills active OTPs directly from this desktop app.
+        </small>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <input
+            className="mono" style={{ flex: 1, minWidth: 0 }}
+            value={extIdsText}
+            onChange={e => setExtIdsText(e.target.value)}
+            placeholder="Optional Chromium Extension IDs (comma-separated)"
+            aria-label="Chromium Extension IDs"
+          />
+          <button
+            type="button"
+            className="btn sm"
+            disabled={registeringHost}
+            onClick={() => void handleRegisterNativeHost()}
+          >
+            <ShieldCheckIcon size={13} aria-hidden="true" />
+            {registeringHost ? "Registering…" : "Register Host"}
+          </button>
+        </div>
+        {nativeHostHint && <small style={{ color: "var(--ink-3)", fontSize: 10.5 }} role="status">{nativeHostHint}</small>}
+      </div>
+
+      {/* Custom Regex Rules & Suppressed Senders */}
+      <div className="settings-card">
+        <div className="setting-row">
+          <strong>Custom OTP extraction rules ({config.custom_rules.length})</strong>
+        </div>
+        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+          Add custom regex rules with a capture group for regional banks or enterprise SSO formats.
+        </small>
+        {config.custom_rules.length > 0 && (
+          <div className="settings-list">
+            {config.custom_rules.map(rule => (
+              <div className="dev-row" key={rule.id}>
+                <input
+                  className="switch"
+                  type="checkbox"
+                  role="switch"
+                  aria-label={`Toggle rule ${rule.name}`}
+                  checked={rule.enabled}
+                  onChange={() => toggleCustomRule(rule.id)}
                 />
-                {imapTesting ? "Testing…" : "Test Connection"}
-              </button>
-              <button
-                type="submit"
-                className="button primary"
-                disabled={imapSaving || !imapHost.trim() || !imapUser.trim()}
-              >
-                <Check size={14} aria-hidden="true" />
-                {imapSaving
-                  ? "Saving…"
-                  : imapEnabled
-                    ? "Save & Restart Bridge"
-                    : "Enable IMAP Bridge"}
-              </button>
-              {imapEnabled && (
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <strong style={{ fontSize: 11.5 }}>{rule.name}</strong>
+                    {rule.service_hint && (
+                      <span className="kbd">{rule.service_hint}</span>
+                    )}
+                  </div>
+                  <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }} title={rule.pattern}>
+                    {rule.pattern}
+                  </div>
+                </div>
                 <button
                   type="button"
-                  className="button ghost danger-text"
-                  disabled={imapSaving}
-                  onClick={() => void handleSaveImap(false)}
+                  className="btn xs rose icon-only"
+                  aria-label={`Remove rule ${rule.name}`}
+                  onClick={() => removeCustomRule(rule.id)}
                 >
-                  Disable Bridge
+                  <TrashIcon size={12} />
                 </button>
-              )}
-            </div>
+              </div>
+            ))}
+          </div>
+        )}
+        <form
+          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+          onSubmit={e => {
+            e.preventDefault();
+            addCustomRule();
+          }}
+        >
+          <div className="ws-field-grid">
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <span>Rule name</span>
+              <input
+                style={{ width: "100%" }}
+                value={ruleName}
+                onChange={e => setRuleName(e.target.value)}
+                placeholder="e.g. Regional Bank"
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <span>Service hint (optional)</span>
+              <input
+                style={{ width: "100%" }}
+                value={ruleServiceHint}
+                onChange={e => setRuleServiceHint(e.target.value)}
+                placeholder="e.g. CommBank"
+              />
+            </label>
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input
+              className="mono" style={{ flex: 1, minWidth: 0 }}
+              value={rulePattern}
+              onChange={e => {
+                setRulePattern(e.target.value);
+                if (ruleError) setRuleError("");
+              }}
+              placeholder="Regex with capture group, e.g. (?i)netcode[:\s]+(\d{6})"
+              aria-label="Custom OTP regex pattern"
+            />
+            <button
+              type="submit"
+              className="btn sm"
+              disabled={!ruleName.trim() || !rulePattern.trim()}
+            >
+              <PlusIcon size={13} aria-hidden="true" />
+              Add rule
+            </button>
+          </div>
+          {ruleError && (
+            <small role="alert" style={{ color: "var(--sig-rose)" }}>
+              {ruleError}
+            </small>
+          )}
+        </form>
 
-            {imapTestResult && (
-              <small className="cached pill" role="status">
-                <Check size={12} aria-hidden="true" />
-                Connected to {imapTestResult.mailbox} ({imapTestResult.unseen_count} unread ·{" "}
-                {imapTestResult.supports_idle ? "IDLE ready" : "Polling"})
-              </small>
-            )}
-            {imapError && (
-              <small role="alert" className="danger-text">
-                {imapError}
-              </small>
-            )}
-          </form>
+        {(config.suppressed_senders.length > 0 || config.suppressed_apps.length > 0) && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
+            <strong style={{ fontSize: 11 }}>Suppressed senders &amp; apps</strong>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              {config.suppressed_senders.map(sender => (
+                <button
+                  type="button"
+                  key={`sender:${sender}`}
+                  className="btn xs"
+                  aria-label={`Unsuppress sender ${sender}`}
+                  onClick={() => removeSuppressedSender(sender)}
+                >
+                  <span>{sender}</span>
+                  <CloseIcon size={11} aria-hidden="true" />
+                </button>
+              ))}
+              {config.suppressed_apps.map(app => (
+                <button
+                  type="button"
+                  key={`app:${app}`}
+                  className="btn xs"
+                  aria-label={`Unsuppress app ${app}`}
+                  onClick={() => removeSuppressedApp(app)}
+                >
+                  <span>App: {app}</span>
+                  <CloseIcon size={11} aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Optional Local-Only IMAP Email OTP Bridge */}
+      <div className="settings-card">
+        <div className="setting-row">
+          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+            <MailIcon size={14} aria-hidden="true" />
+            <strong>Local IMAP Email OTP Bridge (opt-in)</strong>
+          </div>
+          <span
+            className={`btn xs ${captureStatus?.imap_running ? "em" : ""}`}
+            style={{ cursor: "default" }}
+          >
+            {captureStatus?.imap_running ? "Watching" : imapEnabled ? "Configured" : "Off"}
+          </span>
         </div>
+        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+          Connects directly over TLS using read-only <code className="mono">BODY.PEEK</code> — unread flags are never touched, zero email bodies are stored or synced, and credentials stay sealed in your OS credential vault.
+        </small>
+
+        <form
+          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+          onSubmit={e => {
+            e.preventDefault();
+            void handleSaveImap(true);
+          }}
+        >
+          <div className="ws-field-grid">
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <span>IMAP Host</span>
+              <input
+                style={{ width: "100%" }}
+                value={imapHost}
+                onChange={e => setImapHost(e.target.value)}
+                placeholder="imap.gmail.com"
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <span>Port</span>
+              <input
+                className="mono" style={{ flex: 1, minWidth: 0 }}
+                type="number"
+                min={1}
+                max={65535}
+                value={imapPort}
+                onChange={e => setImapPort(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="ws-field-grid">
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <span>Email / Username</span>
+              <input
+                style={{ width: "100%" }}
+                value={imapUser}
+                onChange={e => setImapUser(e.target.value)}
+                placeholder="you@example.com"
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                App Password
+                {imapHasSavedPassword && (
+                  <span className="btn xs em" style={{ height: 17, cursor: "default" }}>
+                    <LockIcon size={10} aria-hidden="true" />
+                    In OS vault
+                  </span>
+                )}
+              </span>
+              <input
+                style={{ width: "100%" }}
+                type="password"
+                autoComplete="off"
+                value={imapPassword}
+                onChange={e => setImapPassword(e.target.value)}
+                placeholder={
+                  imapHasSavedPassword
+                    ? "Leave blank to keep vaulted password"
+                    : "App-specific password"
+                }
+              />
+            </label>
+          </div>
+          <div className="ws-field-grid">
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <span>Mailbox</span>
+              <input
+                style={{ width: "100%" }}
+                value={imapMailbox}
+                onChange={e => setImapMailbox(e.target.value)}
+                placeholder="INBOX"
+              />
+            </label>
+            <div className="settings-actions-row" style={{ alignSelf: "end", paddingBottom: 4 }}>
+              <label className="settings-check-inline">
+                <input
+                  type="checkbox"
+                  checked={imapUseTls}
+                  onChange={e => setImapUseTls(e.target.checked)}
+                />
+                <span>TLS</span>
+              </label>
+              <label className="settings-check-inline">
+                <input
+                  type="checkbox"
+                  checked={imapUseIdle}
+                  onChange={e => setImapUseIdle(e.target.checked)}
+                />
+                <span>IMAP IDLE</span>
+              </label>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={imapTesting || !imapHost.trim() || !imapUser.trim()}
+              onClick={() => void handleTestImap()}
+            >
+              <RefreshIcon size={13} className={imapTesting ? "aether-spin" : undefined} aria-hidden="true" />
+              {imapTesting ? "Testing…" : "Test Connection"}
+            </button>
+            <button
+              type="submit"
+              className="btn sm pri"
+              disabled={imapSaving || !imapHost.trim() || !imapUser.trim()}
+            >
+              <CheckIcon size={13} aria-hidden="true" />
+              {imapSaving
+                ? "Saving…"
+                : imapEnabled
+                  ? "Save & Restart Bridge"
+                  : "Enable IMAP Bridge"}
+            </button>
+            {imapEnabled && (
+              <button
+                type="button"
+                className="btn sm rose"
+                disabled={imapSaving}
+                onClick={() => void handleSaveImap(false)}
+              >
+                Disable Bridge
+              </button>
+            )}
+          </div>
+
+          {imapTestResult && (
+            <small style={{ color: "var(--sig-em)", display: "inline-flex", alignItems: "center", gap: 5 }} role="status">
+              <CheckIcon size={12} aria-hidden="true" />
+              Connected to {imapTestResult.mailbox} ({imapTestResult.unseen_count} unread ·{" "}
+              {imapTestResult.supports_idle ? "IDLE ready" : "Polling"})
+            </small>
+          )}
+          {imapError && (
+            <small role="alert" style={{ color: "var(--sig-rose)" }}>
+              {imapError}
+            </small>
+          )}
+        </form>
       </div>
     </section>
   );

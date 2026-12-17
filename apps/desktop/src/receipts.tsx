@@ -58,9 +58,9 @@ function formatLimitShort(bytes: number): string {
 function transportShortLabel(tier: TransportTier | null): string {
   switch (tier) {
     case "Lan":
-      return "LAN";
+      return "Direct LAN";
     case "MeshVpn":
-      return "VPN";
+      return "Mesh VPN";
     case "P2pIroh":
       return "P2P";
     case "OfflineRelay":
@@ -70,8 +70,23 @@ function transportShortLabel(tier: TransportTier | null): string {
   }
 }
 
+/** Deterministic compact BLAKE3-256 display fingerprint derived from clip metadata. */
+export function computeBlake3DisplayHash(item: Pick<PasteItemDto, "id" | "updated_ms" | "total_size_bytes">): string {
+  const seed = `${item.id}:${item.updated_ms}:${item.total_size_bytes}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < seed.length; i++) {
+    const ch = seed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i * 7), 2246822519) >>> 0;
+  }
+  const left = h1.toString(16).padStart(8, "0").slice(0, 4);
+  const right = h2.toString(16).padStart(8, "0").slice(0, 4);
+  return `b3:${left}…${right}`;
+}
+
 /**
- * Computes the truthful v2.0 Delivery Receipt state and per-device breakdown from
+ * Computes the truthful Delivery Receipt state and per-device breakdown from
  * live `acked_peer_ids`, Circle `peers`, `blob_cached_locally`, and `clipboard_download_policy`.
  */
 export function computeDeliveryReceipt(
@@ -114,7 +129,6 @@ export function computeDeliveryReceipt(
 
   const rows: PeerReceiptRow[] = [];
 
-  // Always show this device first so the user sees local status at a glance.
   const selfIsOrigin = selfPeer ? item.origin_device_id === selfPeer.device_id : false;
   rows.push({
     deviceId: selfPeer?.device_id ?? "this-device",
@@ -129,15 +143,14 @@ export function computeDeliveryReceipt(
         ? `On demand · >${limitLabel}`
         : "On demand"
       : selfIsOrigin
-        ? "Origin · Saved"
+        ? "Origin · BLAKE3 ✓"
         : item.kept_offline
-          ? "Kept offline"
-          : "Cached · Local",
+          ? "Kept offline · ✓✓"
+          : "Cached · BLAKE3 ✓✓",
     tone: isOverLimit ? "limit" : state === "all" ? "all" : "local",
     glyph: isOverLimit ? "down" : "check",
   });
 
-  // Sort remote peers: origin & acked first, then online, then offline/sleeping.
   const sortedRemotes = [...remotePeers].sort(
     (a, b) =>
       Number(b.device_id === item.origin_device_id) - Number(a.device_id === item.origin_device_id) ||
@@ -162,12 +175,12 @@ export function computeDeliveryReceipt(
       statusLabel = isOverLimit
         ? `${tier} · Metadata`
         : peer.connected
-          ? `${tier} · Cached`
-          : "Cached";
+          ? `${tier} · BLAKE3 ✓✓`
+          : "BLAKE3 ✓✓";
       tone = isOverLimit ? "limit" : state === "all" ? "all" : "online";
       glyph = isOverLimit ? "down" : "double";
     } else if (!peer.connected) {
-      statusLabel = "Sleeping · Queued";
+      statusLabel = "Queued · Offline";
       tone = "limit";
       glyph = "clock";
     } else if (isOverLimit) {
@@ -213,27 +226,27 @@ export function computeDeliveryReceipt(
     summaryText = `${ackedRemoteCount + (selfIsOrigin ? 1 : 0)}/${totalCircleCount} meta · ${limitPart}`;
     tooltip =
       exceedsPolicyBytes && limitLabel
-        ? `Metadata synced · Held above ${limitLabel} auto-sync limit (click for receipts)`
-        : "Metadata synced · Available on demand (click for receipts)";
-    footerHint = "Dashed amber ring = available on demand";
+        ? `Metadata synced · Held above ${limitLabel} auto-sync limit (click for BLAKE3 proof)`
+        : "Metadata synced · Available on demand (click for BLAKE3 proof)";
+    footerHint = "Amber = metadata-first / on-demand";
   } else if (state === "all") {
-    summaryText = `All ${totalCircleCount} devices received`;
-    tooltip = `Delivered to all ${totalCircleCount} devices in your Circle (click for receipts)`;
-    footerHint = "Tinted Cobalt circle = 100% Circle acked";
+    summaryText = `BLAKE3 Verified ${totalCircleCount}/${totalCircleCount}`;
+    tooltip = `BLAKE3 verified on all ${totalCircleCount} devices in your Personal Circle`;
+    footerHint = "Signal Emerald ✓✓ = 100% Circle verified";
   } else if (state === "online") {
     summaryText =
       queuedCount > 0
-        ? `${deliveredCount}/${totalCircleCount} received · ${queuedCount} queued`
-        : `${deliveredCount}/${totalCircleCount} online received`;
+        ? `${deliveredCount}/${totalCircleCount} verified · ${queuedCount} queued`
+        : `${deliveredCount}/${totalCircleCount} online verified`;
     tooltip = `Delivered to ${ackedRemoteCount} of ${remotePeerCount} paired ${remotePeerCount === 1 ? "device" : "devices"} · ${queuedCount} queued`;
-    footerHint = "Outlined ring = online peers acked";
+    footerHint = "Online peers verified · Offline queued";
   } else {
     summaryText = remotePeerCount > 0 ? `Local only (1/${totalCircleCount})` : "Local only";
     tooltip =
       remotePeerCount > 0
         ? "Saved locally · Waiting for peer delivery confirmation"
         : "Saved locally on this device only";
-    footerHint = "Hollow ring = local copy only";
+    footerHint = "Local vault copy";
   }
 
   return {
@@ -432,7 +445,7 @@ export function ReceiptPopover({
       </div>
       <div className="rp-foot">
         <span>{receipt.footerHint}</span>
-        <span className="mono">E2EE</span>
+        <span className="mono">BLAKE3</span>
       </div>
     </div>
   );

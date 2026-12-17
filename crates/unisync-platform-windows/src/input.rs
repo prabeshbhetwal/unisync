@@ -1,14 +1,24 @@
 use crate::PlatformError;
+use serde::Serialize;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::ptr;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, POINT};
+use tracing::debug;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_WINDOW_HANDLE, HWND, POINT,
+};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
@@ -16,8 +26,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
-    SetForegroundWindow, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const VK_V: u16 = 0x56;
@@ -43,6 +55,359 @@ pub fn make_hwnd_non_activating(hwnd: isize) -> Result<(), PlatformError> {
         }
     }
     Ok(())
+}
+
+/// Disables Windows DWM show/hide transition animations (`DWMWA_TRANSITIONS_FORCEDISABLED = 1`)
+/// for instant `0ms` snap and requests Windows 11 rounded corners (`DWMWCP_ROUND`), treating
+/// unsupported corner-preference responses on Windows 10 as a graceful no-op.
+pub fn disable_dwm_transitions_and_round(hwnd: isize) -> Result<(), PlatformError> {
+    if hwnd == 0 || unsafe { IsWindow(hwnd as HWND) } == 0 {
+        return Err(PlatformError::Win32 {
+            api: "IsWindow",
+            code: ERROR_INVALID_WINDOW_HANDLE,
+        });
+    }
+    let hwnd_win = hwnd as HWND;
+
+    let force_disabled: i32 = 1;
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd_win,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            &force_disabled as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        )
+    };
+    if hr < 0 {
+        return Err(PlatformError::Win32 {
+            api: "DwmSetWindowAttribute(DWMWA_TRANSITIONS_FORCEDISABLED)",
+            code: hr as u32,
+        });
+    }
+
+    let corner_pref = DWMWCP_ROUND;
+    let round_hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd_win,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corner_pref as *const _ as *const c_void,
+            size_of_val(&corner_pref) as u32,
+        )
+    };
+    if round_hr < 0 {
+        debug!(
+            hresult = format_args!("0x{:08X}", round_hr as u32),
+            "DWMWA_WINDOW_CORNER_PREFERENCE unavailable on this Windows build; continuing"
+        );
+    }
+
+    Ok(())
+}
+
+/// Configures an interactive quick-overlay window (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, explicitly
+/// clearing `WS_EX_NOACTIVATE` and `WS_EX_APPWINDOW`) so WebView2 receives native keyboard and
+/// IME input with zero global keyboard hooks, applies topmost frame flags via `SetWindowPos`,
+/// and disables DWM fade animations with rounded corners.
+pub fn configure_instant_overlay_window(hwnd: isize) -> Result<(), PlatformError> {
+    if hwnd == 0 || unsafe { IsWindow(hwnd as HWND) } == 0 {
+        return Err(PlatformError::Win32 {
+            api: "IsWindow",
+            code: ERROR_INVALID_WINDOW_HANDLE,
+        });
+    }
+    let hwnd_win = hwnd as HWND;
+
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE);
+        let updated = (ex_style
+            & !(WS_EX_NOACTIVATE as isize)
+            & !(WS_EX_APPWINDOW as isize))
+            | (WS_EX_TOOLWINDOW as isize)
+            | (WS_EX_TOPMOST as isize);
+        SetLastError(0);
+        let prev = SetWindowLongPtrW(hwnd_win, GWL_EXSTYLE, updated);
+        if prev == 0 {
+            let err = GetLastError();
+            if err != 0 {
+                return Err(PlatformError::Win32 {
+                    api: "SetWindowLongPtrW",
+                    code: err,
+                });
+            }
+        }
+
+        let ok = SetWindowPos(
+            hwnd_win,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        if ok == 0 {
+            return Err(PlatformError::Win32 {
+                api: "SetWindowPos",
+                code: GetLastError(),
+            });
+        }
+    }
+
+    disable_dwm_transitions_and_round(hwnd)
+}
+
+/// Metadata describing a target Win32 foreground window for truthful overlay target labeling
+/// (e.g. `"Paste → VS Code"`) and UIPI elevation handling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForegroundAppInfo {
+    pub hwnd: isize,
+    pub process_name: String,
+    pub executable_name: String,
+    pub window_title: String,
+    pub is_elevated: bool,
+}
+
+fn extract_executable_name(exe_path_or_name: &str) -> String {
+    let trimmed = exe_path_or_name.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .rsplit(['\\', '/'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn title_case_token(token: &str) -> String {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(token.len());
+    for upper in first.to_uppercase() {
+        out.push(upper);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+/// Converts a Windows executable path or filename (e.g. `C:\...\Code.exe`, `msedge.exe`,
+/// `WindowsTerminal.exe`) into a concise human-friendly application display name.
+pub fn normalize_process_display_name(exe_path_or_name: &str) -> String {
+    let filename = extract_executable_name(exe_path_or_name);
+    if filename.is_empty() {
+        return String::new();
+    }
+    let bytes = filename.as_bytes();
+    let stem = if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &filename[..filename.len() - 4]
+    } else {
+        filename.as_str()
+    };
+    let stem = stem.trim();
+    if stem.is_empty() {
+        return String::new();
+    }
+
+    let lower = stem.to_ascii_lowercase();
+    let known = match lower.as_str() {
+        "code" => Some("VS Code"),
+        "code - insiders" | "code-insiders" => Some("VS Code Insiders"),
+        "cursor" => Some("Cursor"),
+        "windsurf" => Some("Windsurf"),
+        "zed" => Some("Zed"),
+        "chrome" => Some("Chrome"),
+        "msedge" => Some("Edge"),
+        "firefox" => Some("Firefox"),
+        "brave" => Some("Brave"),
+        "arc" => Some("Arc"),
+        "opera" => Some("Opera"),
+        "vivaldi" => Some("Vivaldi"),
+        "windowsterminal" | "wt" => Some("Windows Terminal"),
+        "powershell" | "pwsh" => Some("PowerShell"),
+        "cmd" => Some("Command Prompt"),
+        "wezterm-gui" | "wezterm" => Some("WezTerm"),
+        "alacritty" => Some("Alacritty"),
+        "mintty" => Some("Git Bash"),
+        "explorer" => Some("File Explorer"),
+        "notepad" => Some("Notepad"),
+        "notepad++" => Some("Notepad++"),
+        "sublime_text" => Some("Sublime Text"),
+        "winword" => Some("Word"),
+        "excel" => Some("Excel"),
+        "powerpnt" => Some("PowerPoint"),
+        "outlook" | "olk" => Some("Outlook"),
+        "onenote" => Some("OneNote"),
+        "ms-teams" | "teams" => Some("Teams"),
+        "slack" => Some("Slack"),
+        "discord" => Some("Discord"),
+        "telegram" => Some("Telegram"),
+        "whatsapp" => Some("WhatsApp"),
+        "signal" => Some("Signal"),
+        "figma" => Some("Figma"),
+        "notion" => Some("Notion"),
+        "obsidian" => Some("Obsidian"),
+        "linear" => Some("Linear"),
+        "postman" => Some("Postman"),
+        "idea64" => Some("IntelliJ IDEA"),
+        "pycharm64" => Some("PyCharm"),
+        "webstorm64" => Some("WebStorm"),
+        "rustrover64" => Some("RustRover"),
+        "clion64" => Some("CLion"),
+        "goland64" => Some("GoLand"),
+        "rider64" => Some("Rider"),
+        "devenv" => Some("Visual Studio"),
+        "taskmgr" => Some("Task Manager"),
+        "mmc" => Some("Management Console"),
+        "regedit" => Some("Registry Editor"),
+        "1password" => Some("1Password"),
+        "bitwarden" => Some("Bitwarden"),
+        "keepassxc" => Some("KeePassXC"),
+        "keepass" => Some("KeePass"),
+        "putty" => Some("PuTTY"),
+        "unisync" | "unisync-desktop" => Some("UniSync"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+
+    stem.split(['_', '-'])
+        .flat_map(|part| part.split_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(title_case_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn read_window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+        .trim()
+        .to_string()
+}
+
+fn query_process_image_path(proc_handle: *mut c_void) -> Option<String> {
+    let mut cap = 512usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap];
+        let mut size = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size)
+        };
+        if ok != 0 {
+            let path = String::from_utf16_lossy(&buf[..size as usize]);
+            if !path.is_empty() {
+                return Some(path);
+            }
+            return None;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INSUFFICIENT_BUFFER && cap < 4096 {
+            cap = (cap * 2).min(4096);
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Inspects a specific Win32 `HWND` and returns its display process name, executable name,
+/// window title, and UIPI elevation state (`ERROR_ACCESS_DENIED` handled cleanly as elevated).
+pub fn get_app_info_for_hwnd(hwnd: isize) -> Option<ForegroundAppInfo> {
+    if hwnd == 0 {
+        return None;
+    }
+    let hwnd_win = hwnd as HWND;
+    if unsafe { IsWindow(hwnd_win) } == 0 {
+        return None;
+    }
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd_win, &mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+
+    let window_title = read_window_title(hwnd_win);
+    let self_elevated = process_is_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false);
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+
+    if proc_handle.is_null() {
+        let err = unsafe { GetLastError() };
+        let is_elevated = !self_elevated && err == ERROR_ACCESS_DENIED;
+        let process_name = if !window_title.is_empty() {
+            window_title.clone()
+        } else if is_elevated {
+            "Administrator".to_string()
+        } else {
+            String::new()
+        };
+        return Some(ForegroundAppInfo {
+            hwnd,
+            process_name,
+            executable_name: String::new(),
+            window_title,
+            is_elevated,
+        });
+    }
+
+    let full_path = query_process_image_path(proc_handle);
+    let is_elevated = if self_elevated {
+        false
+    } else {
+        match process_is_elevated(proc_handle) {
+            Some(elevated) => elevated,
+            None => {
+                let err = unsafe { GetLastError() };
+                err == ERROR_ACCESS_DENIED
+            }
+        }
+    };
+    unsafe {
+        CloseHandle(proc_handle);
+    }
+
+    let executable_name = full_path
+        .as_deref()
+        .map(extract_executable_name)
+        .unwrap_or_default();
+    let mut process_name = full_path
+        .as_deref()
+        .map(normalize_process_display_name)
+        .unwrap_or_default();
+
+    if !window_title.is_empty()
+        && (executable_name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+            || process_name.is_empty())
+    {
+        process_name = window_title.clone();
+    }
+
+    Some(ForegroundAppInfo {
+        hwnd,
+        process_name,
+        executable_name,
+        window_title,
+        is_elevated,
+    })
+}
+
+/// Captures [`ForegroundAppInfo`] for the currently focused Win32 foreground window.
+/// Returns `None` cleanly when no foreground window exists (e.g. locked desktop / UAC screen).
+pub fn get_foreground_app_info() -> Option<ForegroundAppInfo> {
+    get_foreground_hwnd().and_then(get_app_info_for_hwnd)
 }
 
 /// Returns the current physical cursor position `(x, y)` in virtual-screen coordinates
@@ -354,5 +719,135 @@ mod tests {
         let (release, paste) = build_paste_input_batches(&[], |_| 0x10);
         assert!(release.is_empty());
         assert_eq!(paste.len(), 4);
+    }
+
+    #[test]
+    fn normalize_process_display_name_maps_known_apps_and_paths() {
+        assert_eq!(
+            normalize_process_display_name(
+                r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+            ),
+            "VS Code"
+        );
+        assert_eq!(normalize_process_display_name("msedge.exe"), "Edge");
+        assert_eq!(
+            normalize_process_display_name("C:/Program Files/Google/Chrome/Application/chrome.EXE"),
+            "Chrome"
+        );
+        assert_eq!(
+            normalize_process_display_name("WindowsTerminal.exe"),
+            "Windows Terminal"
+        );
+        assert_eq!(normalize_process_display_name("pwsh.exe"), "PowerShell");
+        assert_eq!(normalize_process_display_name("notepad++.exe"), "Notepad++");
+        assert_eq!(normalize_process_display_name("1Password.exe"), "1Password");
+        assert_eq!(normalize_process_display_name("Taskmgr.exe"), "Task Manager");
+        assert_eq!(
+            normalize_process_display_name(r#""C:\Tools\my_custom-editor.exe""#),
+            "My Custom Editor"
+        );
+        assert_eq!(normalize_process_display_name("MyApp.exe"), "MyApp");
+        assert_eq!(normalize_process_display_name(""), "");
+        assert_eq!(normalize_process_display_name("   .exe  "), "");
+        // Non-ASCII / multi-byte UTF-8 names must never panic on char-boundary slicing.
+        assert_eq!(normalize_process_display_name("日本語"), "日本語");
+        assert_eq!(normalize_process_display_name(r"C:\Apps\日本語"), "日本語");
+        assert_eq!(normalize_process_display_name("日本語.EXE"), "日本語");
+        assert_eq!(normalize_process_display_name("ééa"), "Ééa");
+        assert_eq!(normalize_process_display_name("アプリ.exe"), "アプリ");
+    }
+
+    #[test]
+    fn dwm_and_overlay_reject_invalid_hwnds_cleanly() {
+        for bad_hwnd in [0isize, -1isize, 0x0000_0000_0000_1337isize] {
+            assert!(matches!(
+                disable_dwm_transitions_and_round(bad_hwnd),
+                Err(PlatformError::Win32 {
+                    api: "IsWindow",
+                    code: ERROR_INVALID_WINDOW_HANDLE,
+                })
+            ));
+            assert!(matches!(
+                configure_instant_overlay_window(bad_hwnd),
+                Err(PlatformError::Win32 {
+                    api: "IsWindow",
+                    code: ERROR_INVALID_WINDOW_HANDLE,
+                })
+            ));
+            assert!(get_app_info_for_hwnd(bad_hwnd).is_none());
+        }
+    }
+
+    #[test]
+    fn foreground_app_info_live_probe_is_locked_desktop_safe() {
+        fn assert_app_info_traits<T: std::fmt::Debug + Clone + PartialEq + Eq + Serialize>() {}
+        assert_app_info_traits::<ForegroundAppInfo>();
+
+        if let Some(info) = get_foreground_app_info() {
+            assert_ne!(info.hwnd, 0);
+            // Round-trip via explicit HWND lookup should succeed consistently unless focus closed mid-test.
+            let _ = get_app_info_for_hwnd(info.hwnd);
+        }
+    }
+
+    #[test]
+    fn configure_instant_overlay_and_app_info_work_on_real_hidden_hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP,
+        };
+
+        struct OwnedHwnd(HWND);
+        impl Drop for OwnedHwnd {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "UniSync Instant Overlay Probe\0".encode_utf16().collect();
+        let raw_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_APPWINDOW,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                332,
+                200,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!raw_hwnd.is_null(), "CreateWindowExW failed in test");
+        let _guard = OwnedHwnd(raw_hwnd);
+        let hwnd = raw_hwnd as isize;
+
+        configure_instant_overlay_window(hwnd)
+            .expect("configure_instant_overlay_window should succeed on a real popup HWND");
+
+        let ex_style = unsafe { GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE) };
+        assert_ne!(ex_style & (WS_EX_TOOLWINDOW as isize), 0);
+        assert_ne!(ex_style & (WS_EX_TOPMOST as isize), 0);
+        assert_eq!(ex_style & (WS_EX_NOACTIVATE as isize), 0);
+        assert_eq!(ex_style & (WS_EX_APPWINDOW as isize), 0);
+
+        let info = get_app_info_for_hwnd(hwnd)
+            .expect("get_app_info_for_hwnd should resolve owned test window");
+        assert_eq!(info.hwnd, hwnd);
+        assert_eq!(info.window_title, "UniSync Instant Overlay Probe");
+        assert!(
+            info.executable_name.to_ascii_lowercase().ends_with(".exe"),
+            "expected .exe executable name, got {:?}",
+            info.executable_name
+        );
+        assert!(!info.process_name.is_empty());
+        assert!(!info.is_elevated);
     }
 }

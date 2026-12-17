@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "./api";
+import { api, getClipSpaceOverride } from "./api";
 import type { ClipActions } from "./clips";
-import type { ClipKind, HistorySummary, PasteItemDto, SmartLens } from "./types";
+import type { ClipKind, HistorySummary, PasteItemDto, SmartLens, SpaceId, SpaceScope } from "./types";
 
 const pageSize = 60;
 const maxBackendLimit = 500;
@@ -95,11 +95,49 @@ export function historySectionFor(item: Pick<PasteItemDto, "is_pinned" | "update
   return item.updated_ms >= yesterday.getTime() ? "Yesterday" : "Earlier";
 }
 
-export function useHistory({ enabled, version, localOnly, nativeClipboard, refresh, notify, confirm }: {
+/** Infers deterministic Space for a clip when backend has not yet stamped `space_id` (CD-17). */
+export function resolveClipSpace(item: PasteItemDto): SpaceId {
+  const override = getClipSpaceOverride(item.id);
+  if (override?.space_id) return override.space_id;
+  if (item.space_id) return item.space_id;
+  const app = `${item.source_app_name || ""} ${item.source_app_id || ""}`.toLowerCase();
+  if (/(code|vscode|slack|figma|linear|jira|notion|terminal|iterm|intellij|xcode|cursor|warp|github)/.test(app)) {
+    return "work";
+  }
+  return "personal";
+}
+
+/** Sorts active unexpired 2FA OTPs to Slot 1 while preserving chronological recency (CD-14). */
+export function sortWithOtpPriority(records: readonly PasteItemDto[], now: number): PasteItemDto[] {
+  const activeOtps: PasteItemDto[] = [];
+  const rest: PasteItemDto[] = [];
+  for (const item of records) {
+    const isActiveOtp = Boolean(item.otp_info) && (!item.expires_at_ms || item.expires_at_ms > now);
+    if (isActiveOtp) activeOtps.push(item);
+    else rest.push(item);
+  }
+  return [...activeOtps, ...rest];
+}
+
+export function useHistory({
+  enabled,
+  version,
+  localOnly,
+  nativeClipboard,
+  spacesEnabled = false,
+  activeSpace = "both",
+  originDeviceId = null,
+  refresh,
+  notify,
+  confirm,
+}: {
   enabled: boolean;
   version: number;
   localOnly: boolean;
   nativeClipboard: boolean;
+  spacesEnabled?: boolean;
+  activeSpace?: SpaceScope;
+  originDeviceId?: string | null;
   refresh: () => void;
   notify: Notice;
   confirm: (value: Confirm) => void;
@@ -127,14 +165,12 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   const anchor = useRef<string | null>(null);
   const rangeBase = useRef<string[]>([]);
   const announcementSeq = useRef(0);
-  const scope = JSON.stringify([query, kind, smartLens, tag, pinned]);
+  const scope = JSON.stringify([query, kind, smartLens, tag, pinned, originDeviceId]);
 
   const announce = useCallback((text: string) => {
     setAnnouncement({ seq: ++announcementSeq.current, text });
   }, []);
 
-  // Fetch up to limit + 1 in a single IPC call (chunking only if limit + 1 > 500 backend cap).
-  // Stale-while-revalidate: previous result stays visible while a new search debounces/fetches.
   useEffect(() => {
     if (!enabled) return;
     let disposed = false;
@@ -142,7 +178,14 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
       setLoading(true);
       setListError(null);
       try {
-        const params = { query, kind, smartLens, tag, pinnedOnly: pinned };
+        const params = {
+          query,
+          kind,
+          smartLens,
+          tag,
+          pinnedOnly: pinned,
+          originDeviceId: originDeviceId ?? null,
+        };
         const needed = limit + 1;
         const batch: PasteItemDto[] = [];
         for (let offset = 0; offset < needed; offset += maxBackendLimit) {
@@ -165,7 +208,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [enabled, version, query, kind, smartLens, tag, pinned, limit, scope]);
+  }, [enabled, version, query, kind, smartLens, tag, pinned, originDeviceId, limit, scope]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -179,20 +222,17 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     };
   }, [enabled, version]);
 
-  // Low-frequency timestamp clock (30s) — never 250ms! Countdown UI ticks inside its own leaf component.
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Persist pending removals ONLY when pending actually changes (never on timer ticks).
   useEffect(() => {
     try {
       localStorage.setItem(pendingKey, JSON.stringify(pending));
     } catch { /* Ignore storage quota errors in restricted environments. */ }
   }, [pending]);
 
-  // Schedule a single exact timer for the earliest pending batch expiry.
   useEffect(() => {
     if (!enabled || !pending.length) return;
     const commitBatch = (batch: PendingRemoval) => {
@@ -233,7 +273,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
         }
         setPending(previous => previous.filter(item => item.id !== batch.id));
         committing.current.delete(batch.id);
-        if (failure) notify("Some clips couldn’t be removed", String(failure));
+        if (failure) notify("Some clips couldn't be removed", String(failure));
         refresh();
       })();
     };
@@ -262,10 +302,38 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   const hidden = useMemo(() => new Set(pending.flatMap(batch => batch.ids)), [pending]);
   const staleScope = Boolean(result && result.scope !== scope);
   const currentError = listError?.scope === scope ? listError.message : "";
-  const items = useMemo(
-    () => (result?.records.filter(clip => !hidden.has(clip.id)) ?? []),
-    [result, hidden],
-  );
+
+  const allHydratedItems = useMemo(() => {
+    const raw = result?.records.filter(clip => !hidden.has(clip.id)) ?? [];
+    return raw.map(clip => {
+      const override = getClipSpaceOverride(clip.id);
+      const resolvedSpace = override?.space_id ?? clip.space_id ?? resolveClipSpace(clip);
+      return {
+        ...clip,
+        space_id: resolvedSpace,
+        is_bridged: override?.is_bridged ?? clip.is_bridged ?? false,
+        bridged_expires_at_ms: override?.bridged_expires_at_ms ?? clip.bridged_expires_at_ms ?? null,
+      };
+    });
+  }, [result, hidden]);
+
+  const items = useMemo(() => {
+    let filtered = allHydratedItems;
+    if (originDeviceId) {
+      filtered = filtered.filter(clip => clip.origin_device_id === originDeviceId);
+    }
+    if (spacesEnabled && activeSpace !== "both") {
+      filtered = filtered.filter(clip => {
+        if (clip.space_id === activeSpace) return true;
+        if (clip.is_bridged && (!clip.bridged_expires_at_ms || clip.bridged_expires_at_ms > now)) {
+          return true;
+        }
+        return false;
+      });
+    }
+    return sortWithOtpPriority(filtered, now);
+  }, [allHydratedItems, originDeviceId, spacesEnabled, activeSpace, now]);
+
   const activeItem = useMemo(
     () => items.find(item => item.id === active) ?? items[0],
     [items, active],
@@ -279,7 +347,6 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     [pending],
   );
 
-  // Apply optimistic local patch to cached result (e.g., Keep offline) so UI updates immediately without flicker.
   const patchItem = useCallback((updated: PasteItemDto) => {
     setResult(previous => {
       if (!previous) return previous;
@@ -293,7 +360,6 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     });
   }, []);
 
-  // Immediately promote a re-copied clip to the top of its section (Pinned or Today) without waiting for reload.
   const promoteItem = useCallback((promoted: PasteItemDto) => {
     setNow(Date.now());
     setResult(previous =>
@@ -329,6 +395,12 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
       rangeBase.current = next;
       return next;
     });
+  }, []);
+
+  const selectAllVisible = useCallback((visibleItems: readonly PasteItemDto[]) => {
+    const ids = visibleItems.map(item => item.id);
+    setSelectedIds(prev => (prev.length === ids.length && ids.length > 0 ? [] : ids));
+    rangeBase.current = ids;
   }, []);
 
   const select = useCallback((id: string, mode?: "range" | "toggle") => {
@@ -373,13 +445,11 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
       announce(label);
       return;
     }
-    // If a batch is mid-commit right now, mark it cancelled so commitBatch stops deleting and calls restoreItem.
     const inFlight = [...pending].reverse().find(entry => committing.current.has(entry.id) && !cancelledCommits.current.has(entry.id));
     if (inFlight) {
       cancelledCommits.current.add(inFlight.id);
       return;
     }
-    // Fallback: if a batch already committed within the undo grace window, restore via backend restore_item.
     recentlyCommitted.current = recentlyCommitted.current.filter(entry => entry.expires > stamp);
     const committed = recentlyCommitted.current.pop();
     if (!committed) return;
@@ -410,7 +480,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
       refresh();
       if (!auto || !nativeClipboard) notify(plain ? "Copied plain text" : "Copied to clipboard");
     } catch (error) {
-      notify(auto ? "Couldn’t paste clip" : "Couldn’t copy clip", String(error));
+      notify(auto ? "Couldn't paste clip" : "Couldn't copy clip", String(error));
     }
   }, [nativeClipboard, notify, promoteItem, refresh]);
 
@@ -443,7 +513,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
             : (count === 1 ? "Removed clip. Undo available for 60 seconds." : `Removed ${count} clips. Undo available for 60 seconds.`),
         );
       } catch (error) {
-        notify("Couldn’t cut clip", String(error));
+        notify("Couldn't cut clip", String(error));
       }
     };
     if (filtered.some(item => item.is_pinned)) {
@@ -475,32 +545,37 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
             if (!unpinned.length) notify("No unpinned clips");
             else queueRemove(unpinned);
           } catch (error) {
-            notify("Couldn’t clear history", String(error));
+            notify("Couldn't clear history", String(error));
           }
         })();
       },
     });
   }, [confirm, notify, queueRemove]);
 
-  const pasteOrder = useCallback(async (plain = false) => {
-    if (pasting || !multi.length) return;
-    if (!nativeClipboard) {
-      notify("Sequential paste is unavailable on this desktop");
-      return;
-    }
+  /** CD-07: Load selection into user-paced FIFO Paste Stack instead of legacy 920ms sleep loop. */
+  const loadSelectedToStack = useCallback(async (idsToLoad?: string[]) => {
+    const targetIds = idsToLoad && idsToLoad.length > 0 ? idsToLoad : multi;
+    if (pasting || targetIds.length < 1) return;
     setPasting(true);
     try {
-      await api.pasteSequential(multi, plain);
-      setNow(Date.now());
-      refresh();
+      const selectedObjects = items.filter(item => targetIds.includes(item.id));
+      await api.loadPasteStack(targetIds, "fifo", selectedObjects);
+      notify(
+        `Loaded ${targetIds.length} ${targetIds.length === 1 ? "clip" : "clips"} to Paste Stack`,
+        "Press Paste Next to insert sequentially without stealing focus",
+      );
       setSelectedIds([]);
       rangeBase.current = [];
     } catch (error) {
-      notify("Couldn’t finish sequential paste", String(error));
+      notify("Couldn't load Paste Stack", String(error));
     } finally {
       setPasting(false);
     }
-  }, [pasting, multi, nativeClipboard, notify, refresh]);
+  }, [pasting, multi, items, notify]);
+
+  const pasteOrder = useCallback(async () => {
+    await loadSelectedToStack(multi);
+  }, [loadSelectedToStack, multi]);
 
   const pin = useCallback((item: PasteItemDto) => {
     void api.setPinned(item.id, !item.is_pinned).then(
@@ -508,16 +583,14 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
         if (!changed) notify("The clip is no longer available");
         refresh();
       },
-      error => notify("Couldn’t change pin", String(error)),
+      error => notify("Couldn't change pin", String(error)),
     );
   }, [notify, refresh]);
 
   const pasteOtp = useCallback((item: PasteItemDto) => {
     void api.pasteOtpItem(item.id).then(
-      () => {
-        refresh();
-      },
-      error => notify("Couldn’t paste verification code", String(error)),
+      () => { refresh(); },
+      error => notify("Couldn't paste verification code", String(error)),
     );
   }, [notify, refresh]);
 
@@ -527,7 +600,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
         notify("Verification code copied", "Excluded from clipboard history");
         refresh();
       },
-      error => notify("Couldn’t copy verification code", String(error)),
+      error => notify("Couldn't copy verification code", String(error)),
     );
   }, [notify, refresh]);
 
@@ -537,24 +610,22 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
         notify("Verification code burned across Circle");
         refresh();
       },
-      error => notify("Couldn’t burn verification code", String(error)),
+      error => notify("Couldn't burn verification code", String(error)),
     );
   }, [notify, refresh]);
 
   const dismissOtp = useCallback((item: PasteItemDto, suppressSender = false) => {
     void api.dismissOtp(item.id, suppressSender).then(
       () => {
-        notify(
-          suppressSender ? "Dismissed & sender suppressed" : "Marked as not an OTP",
-        );
+        notify(suppressSender ? "Dismissed & sender suppressed" : "Marked as not an OTP");
         refresh();
       },
-      error => notify("Couldn’t dismiss verification code", String(error)),
+      error => notify("Couldn't dismiss verification code", String(error)),
     );
   }, [notify, refresh]);
 
   const openActionUrl = useCallback((url: string) => {
-    void api.openActionUrl(url).catch(error => notify("Couldn’t open action", String(error)));
+    void api.openActionUrl(url).catch(error => notify("Couldn't open action", String(error)));
   }, [notify]);
 
   const actions = useMemo<ClipActions>(() => ({
@@ -575,7 +646,6 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
   const clearSelection = useCallback(() => {
     setSelectedIds([]);
     rangeBase.current = [];
-    setActive(null);
     anchor.current = null;
   }, []);
 
@@ -589,6 +659,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     pinned,
     filters,
     items,
+    allItems: allHydratedItems,
     summary,
     hasMore: result?.hasMore ?? false,
     loading: !result && !currentError && loading,
@@ -599,6 +670,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     multi,
     select,
     toggle,
+    selectAllVisible,
     clearSelection,
     now,
     recentRemoval,
@@ -607,6 +679,7 @@ export function useHistory({ enabled, version, localOnly, nativeClipboard, refre
     undo,
     clearUnpinned,
     pasteOrder,
+    loadSelectedToStack,
     pasting,
     actions,
     setActive,

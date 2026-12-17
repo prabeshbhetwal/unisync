@@ -1,0 +1,1337 @@
+//! End-to-end runtime & security tests for UniSync Aether v5.1:
+//! - Personal/Team QUIC firewall & Team Inbox quarantine
+//! - Team Circle lifecycle (Room Code SPAKE2, QR invite, rate limit, revocation, leave/dissolve)
+//! - Team Nearby Host Approval join (matching TLS EKM SAS + 4-tile visual motif, reject & approve)
+//! - 6-layer Sensitive Item Shield, selective dispatch, consent guard, capability-gated blob pulls,
+//!   idempotent promotion, and auto-accept sensitive-item invariant
+//! - Team mDNS stealth/join-policy/blinded `ptag` rotation
+//! - UniSync Spaces capture routing, Work-Only sync firewall, Bridge Once TTL, and Work-Safe mode
+//! - Quick Shelf Device Tabs deterministic color assignment, ranking, archived devices, and unread counts
+
+use super::*;
+use crate::spaces::{SpaceRoutingRule, SpaceRuleMatchKind};
+use crate::storage::{SearchFilter, ShelfSearchFilter, SortOrder};
+use crate::team_storage::TeamDispatchStatus;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::time::Duration;
+use tempfile::tempdir;
+use unisync_protocol::{
+    PairingMode, PlatformKind, SpaceId, TeamAutoAcceptPolicy, TeamJoinPolicy, TeamTtlMode,
+};
+
+fn loopback_config(dir: &Path, name: &str) -> EngineConfig {
+    let mut cfg = EngineConfig::default_for(dir.to_path_buf(), name.to_string(), PlatformKind::Linux);
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.enable_mdns = false;
+    cfg.enable_iroh = false;
+    cfg
+}
+
+fn test_probe(app_id: Option<&str>, app_name: Option<&str>) -> ClipboardProbe {
+    ClipboardProbe {
+        source_app_id: app_id.map(ToString::to_string),
+        source_app_name: app_name.map(ToString::to_string),
+        ..Default::default()
+    }
+}
+
+async fn pair_personal_engines(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
+    let offer = host
+        .start_pairing_acceptor(PairingMode::Pin6, 60)
+        .expect("start personal pairing acceptor");
+    let pin = offer.pin6.expect("pin6 present");
+    joiner
+        .pair_with_pin(host.local_quic_addr(), &pin)
+        .await
+        .expect("joiner pair_with_pin");
+    joiner
+        .connect_peer_quic(host.device_id(), host.local_quic_addr())
+        .await
+        .expect("connect personal peer quic");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let h_peers = host.connected_peers().await;
+            let j_peers = joiner.connected_peers().await;
+            if h_peers.iter().any(|(id, _)| *id == joiner.device_id())
+                && j_peers.iter().any(|(id, _)| *id == host.device_id())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both personal engines should establish bidirectional link");
+}
+
+async fn wait_for_condition<F, Fut>(timeout_dur: Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(timeout_dur, async {
+        loop {
+            if pred().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for expected runtime condition");
+}
+
+#[tokio::test]
+async fn personal_team_firewall_blocks_cross_domain_and_isolates_inbox() {
+    let d_alice = tempdir().unwrap();
+    let d_alice_lap = tempdir().unwrap();
+    let d_bob = tempdir().unwrap();
+
+    let alice = UniSyncEngine::start(loopback_config(d_alice.path(), "AliceDesktop"))
+        .await
+        .unwrap();
+    let alice_lap = UniSyncEngine::start(loopback_config(d_alice_lap.path(), "AliceLaptop"))
+        .await
+        .unwrap();
+    let bob = UniSyncEngine::start(loopback_config(d_bob.path(), "BobWorkstation"))
+        .await
+        .unwrap();
+
+    // 1. Pair Alice <-> AliceLaptop on Personal Circle.
+    pair_personal_engines(&alice, &alice_lap).await;
+
+    // 2. Create two Team Circles on Alice and have Bob join BOTH via 6-digit Room Code.
+    let circle_a = alice
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Design Sprint A".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let code_a = circle_a.room_code.clone().unwrap();
+    bob.join_team_circle_room_code(circle_a.team_circle_id, alice.local_quic_addr(), &code_a)
+        .await
+        .unwrap();
+
+    let circle_b = alice
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Design Sprint B".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let code_b = circle_b.room_code.clone().unwrap();
+    bob.join_team_circle_room_code(circle_b.team_circle_id, alice.local_quic_addr(), &code_b)
+        .await
+        .unwrap();
+
+    // 3. Firewall check A: Team-only peer (Bob) dialing Alice on Personal `/unisync/sync/1`
+    // MUST be rejected immediately with QUIC_ERR_UNTRUSTED_PERSONAL_PEER (4001).
+    let bob_personal_attempt = bob
+        .quic
+        .connect_trusted_peer(alice.local_quic_addr(), alice.identity.ed25519_public_bytes())
+        .await;
+    if let Ok(conn) = bob_personal_attempt {
+        let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("Alice must close untrusted personal connection from Team peer");
+        assert!(
+            matches!(
+                closed,
+                quinn::ConnectionError::ApplicationClosed(ref frame)
+                    if frame.error_code.into_inner()
+                        == u64::from(crate::network::QUIC_ERR_UNTRUSTED_PERSONAL_PEER)
+            ),
+            "expected QUIC_ERR_UNTRUSTED_PERSONAL_PEER (4001), got: {closed:?}"
+        );
+    }
+    assert!(
+        !alice
+            .connected_peers()
+            .await
+            .iter()
+            .any(|(id, _)| *id == bob.device_id()),
+        "Team-only peer must NEVER enter Personal connected_peers"
+    );
+
+    // 4. Firewall check B: Personal-only peer (AliceLaptop) dialing Alice on `/unisync/team/1`
+    // MUST be rejected immediately with QUIC_ERR_UNTRUSTED_TEAM_PEER (4003).
+    let lap_team_attempt = alice_lap
+        .quic
+        .connect_team_peer(
+            alice.local_quic_addr(),
+            circle_a.team_circle_id,
+            alice.identity.ed25519_public_bytes(),
+        )
+        .await;
+    if let Ok(conn) = lap_team_attempt {
+        let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("Alice must close untrusted team connection from Personal-only peer");
+        assert!(
+            matches!(
+                closed,
+                quinn::ConnectionError::ApplicationClosed(ref frame)
+                    if frame.error_code.into_inner()
+                        == u64::from(crate::network::QUIC_ERR_UNTRUSTED_TEAM_PEER)
+            ),
+            "expected QUIC_ERR_UNTRUSTED_TEAM_PEER (4003), got: {closed:?}"
+        );
+    }
+
+    // 5. Firewall check C: Revoke Bob from Circle A only -> Circle A fails, Circle B stays authorized!
+    let bob_user_id = bob.user_identity().user_id;
+    alice
+        .revoke_team_member(circle_a.team_circle_id, bob_user_id, None, None)
+        .await
+        .unwrap();
+    {
+        let reg = alice.team_circles_registry();
+        let guard = reg.read().unwrap();
+        assert_eq!(
+            guard.verify_peer_for_circle(
+                circle_a.team_circle_id,
+                &bob.identity.ed25519_public_bytes()
+            ),
+            None,
+            "Bob must be unauthorized on revoked Circle A"
+        );
+        assert_eq!(
+            guard.verify_peer_for_circle(
+                circle_b.team_circle_id,
+                &bob.identity.ed25519_public_bytes()
+            ),
+            Some(bob.device_id()),
+            "Bob must remain authorized on Circle B"
+        );
+    }
+
+    // 6. Firewall check D: Bob dispatches a clip on Circle B -> Alice accepts -> strictly quarantined!
+    let bob_clip = bob
+        .capture_manual_text(
+            "TEAM_QUARANTINE_CANARY_9911".into(),
+            None,
+            None,
+            &test_probe(None, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut alice_events = alice.subscribe();
+    let alice_uid = alice.user_identity().user_id;
+    let receipt = bob
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: circle_b.team_circle_id,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: alice_uid,
+                recipient_device_ids: vec![alice.device_id()],
+                item_ids: vec![bob_clip.id],
+                note: None,
+                overridden_secret_item_ids: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.device_receipts.len(), 1);
+
+    let offer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::TeamOfferArrived(snap)) = alice_events.recv().await {
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("Alice must receive TeamOfferArrived");
+
+    alice
+        .respond_team_offer(offer.dispatch_id, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .unwrap();
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let alice = alice.clone();
+        async move {
+            !alice
+                .list_team_inbox(Some(circle_b.team_circle_id))
+                .unwrap()
+                .is_empty()
+        }
+    })
+    .await;
+
+    let personal_hits = alice
+        .search_extended(&ShelfSearchFilter {
+            query: Some("TEAM_QUARANTINE_CANARY_9911".into()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        personal_hits.is_empty(),
+        "Team Inbox item MUST NEVER leak into Personal clipboard search_extended"
+    );
+    let visible_personal = alice
+        .search(&SearchFilter {
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !visible_personal
+            .iter()
+            .any(|r| r.plain_text_preview().as_deref() == Some("TEAM_QUARANTINE_CANARY_9911")),
+        "Team Inbox item MUST NEVER appear in Personal search"
+    );
+
+    alice.shutdown();
+    alice_lap.shutdown();
+    bob.shutdown();
+}
+
+#[tokio::test]
+async fn team_circle_lifecycle_qr_rate_limit_and_leave_cleanup() {
+    let d_host = tempdir().unwrap();
+    let d_joiner1 = tempdir().unwrap();
+    let d_joiner2 = tempdir().unwrap();
+
+    let host = UniSyncEngine::start(loopback_config(d_host.path(), "HostNode"))
+        .await
+        .unwrap();
+    let joiner1 = UniSyncEngine::start(loopback_config(d_joiner1.path(), "JoinerQR"))
+        .await
+        .unwrap();
+    let joiner2 = UniSyncEngine::start(loopback_config(d_joiner2.path(), "JoinerBrute"))
+        .await
+        .unwrap();
+
+    let created = host
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Backend Crew".into(),
+            monogram: Some("BC".into()),
+            ttl_mode: TeamTtlMode::EphemeralSession,
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            lan_only: true,
+            allow_mesh_vpn: false,
+            stealth_mdns: false,
+        })
+        .unwrap();
+    let qr_uri = created.qr_uri.clone().expect("active QR URI");
+    let old_code = created.room_code.clone().expect("active room code");
+
+    // 1. Joiner1 joins via `unisync://team/v1/...` QR invite!
+    let joined_view = joiner1.join_team_circle_code(&qr_uri).await.unwrap();
+    assert_eq!(joined_view.team_circle_id, created.team_circle_id);
+    assert_eq!(joined_view.name, "Backend Crew");
+
+    // 2. Joiner2 fails 3 wrong room code attempts, then 4th attempt is rate-limited.
+    let wrong_code = if old_code == "000000" { "999999" } else { "000000" };
+    for _ in 0..3 {
+        let err = joiner2
+            .join_team_circle_room_code(
+                created.team_circle_id,
+                host.local_quic_addr(),
+                wrong_code,
+            )
+            .await
+            .expect_err("wrong room code must fail");
+        assert!(!err.to_string().is_empty());
+    }
+    let fourth = joiner2
+        .join_team_circle_room_code(
+            created.team_circle_id,
+            host.local_quic_addr(),
+            &old_code,
+        )
+        .await
+        .expect_err("4th attempt after 3 failures must be rate-limited even with real code");
+    assert!(
+        fourth.to_string().to_lowercase().contains("rate")
+            || fourth.to_string().to_lowercase().contains("limit")
+            || fourth.to_string().to_lowercase().contains("lock"),
+        "expected rate-limit error, got: {fourth}"
+    );
+
+    // 3. Rotate join credentials produces a fresh room code & QR URI.
+    let (rotated_code, rotated_qr) = host
+        .rotate_team_join_credentials(created.team_circle_id, 3600)
+        .unwrap();
+    assert_eq!(rotated_code.len(), 6);
+    assert_ne!(rotated_qr, qr_uri);
+
+    // 4. Host sends two items to Joiner1; Joiner1 promotes one, leaves the circle ->
+    // unpromoted item is wiped, promoted Personal item survives!
+    let c1 = host
+        .capture_manual_text("PROMOTE_ME_SURVIVOR".into(), None, None, &test_probe(None, None))
+        .await
+        .unwrap()
+        .unwrap();
+    let c2 = host
+        .capture_manual_text("WIPE_ME_UNPROMOTED".into(), None, None, &test_probe(None, None))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut j1_events = joiner1.subscribe();
+    host.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: created.team_circle_id,
+        ttl_secs: 600,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: joiner1.user_identity().user_id,
+            recipient_device_ids: vec![joiner1.device_id()],
+            item_ids: vec![c1.id, c2.id],
+            note: None,
+            overridden_secret_item_ids: Vec::new(),
+        }],
+    })
+    .await
+    .unwrap();
+
+    let offer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::TeamOfferArrived(snap)) = j1_events.recv().await {
+                return snap;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    joiner1
+        .respond_team_offer(offer.dispatch_id, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .unwrap();
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let j1 = joiner1.clone();
+        let tid = created.team_circle_id;
+        async move {
+            j1.list_team_inbox(Some(tid))
+                .unwrap()
+                .iter()
+                .map(|b| b.items.len())
+                .sum::<usize>()
+                == 2
+        }
+    })
+    .await;
+
+    let bundles = joiner1.list_team_inbox(Some(created.team_circle_id)).unwrap();
+    let survivor_team_item = bundles
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .find(|i| i.row.title_preview.contains("PROMOTE_ME_SURVIVOR"))
+        .expect("survivor item in team inbox")
+        .row
+        .team_item_id;
+    let promoted_id = joiner1.promote_team_item(survivor_team_item, None).unwrap();
+
+    // Leave Team Circle on Joiner1
+    joiner1
+        .leave_team_circle(created.team_circle_id, false)
+        .await
+        .unwrap();
+    assert!(
+        joiner1.list_team_circles().unwrap().is_empty(),
+        "Joiner1 must no longer list left Team Circle"
+    );
+    let remaining_inbox: Vec<_> = joiner1
+        .list_team_inbox(Some(created.team_circle_id))
+        .unwrap()
+        .into_iter()
+        .flat_map(|b| b.items)
+        .collect();
+    assert!(
+        !remaining_inbox
+            .iter()
+            .any(|i| i.row.title_preview.contains("WIPE_ME_UNPROMOTED")),
+        "Unpromoted Team Inbox item must be wiped on leave"
+    );
+    assert!(
+        remaining_inbox
+            .iter()
+            .all(|i| i.row.promoted_paste_id.is_some()),
+        "No unpromoted Team Inbox rows may remain after leave"
+    );
+    assert!(
+        joiner1.storage().get_item(promoted_id).unwrap().is_some(),
+        "Promoted Personal item must survive leaving the Team Circle"
+    );
+
+    // Dissolve Team Circle on Host
+    host.leave_team_circle(created.team_circle_id, true)
+        .await
+        .unwrap();
+    assert!(host.list_team_circles().unwrap().is_empty());
+
+    host.shutdown();
+    joiner1.shutdown();
+    joiner2.shutdown();
+}
+
+#[tokio::test]
+async fn team_nearby_join_sas_motif_reject_and_approve() {
+    let d_host = tempdir().unwrap();
+    let d_joiner = tempdir().unwrap();
+
+    let host = UniSyncEngine::start(loopback_config(d_host.path(), "NearbyHost"))
+        .await
+        .unwrap();
+    let joiner = UniSyncEngine::start(loopback_config(d_joiner.path(), "NearbyJoiner"))
+        .await
+        .unwrap();
+    joiner
+        .set_user_display_name("Priya Patel".into())
+        .await
+        .unwrap();
+
+    let circle = host
+        .create_team_circle(CreateTeamCircleParams {
+            name: "War Room".into(),
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            ..Default::default()
+        })
+        .unwrap();
+    let host_addr = host.local_quic_addr();
+    let tid = circle.team_circle_id;
+
+    // 1. First nearby join request -> verify matching TLS 1.3 EKM SAS + 4-tile visual motif -> REJECT.
+    let joiner_prompt_1 = joiner
+        .request_team_nearby_join(tid, Some(host_addr))
+        .await
+        .expect("joiner nearby request 1");
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let h = host.clone();
+        async move {
+            h.list_team_circles()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.team_circle_id == tid)
+                .is_some_and(|c| !c.pending_join_requests.is_empty())
+        }
+    })
+    .await;
+
+    let host_prompt_1 = host
+        .list_team_circles()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.team_circle_id == tid)
+        .unwrap()
+        .pending_join_requests
+        .remove(0);
+    assert_eq!(host_prompt_1.verification_code, joiner_prompt_1.verification_code);
+    assert_eq!(host_prompt_1.motif, joiner_prompt_1.motif);
+    assert_eq!(host_prompt_1.motif.tiles.len(), 4);
+    assert_eq!(host_prompt_1.display_name, "Priya Patel");
+
+    host.respond_team_nearby_join(host_prompt_1.request_id, false)
+        .unwrap();
+    // Wait until joiner's background nearby join finishes cleanly without admitting it.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        joiner.list_team_circles().unwrap().is_empty(),
+        "rejected nearby join must NOT admit joiner"
+    );
+
+    // 2. Second nearby join request -> Host APPROVES -> Joiner installs verified snapshot!
+    let joiner_prompt_2 = joiner
+        .request_team_nearby_join(tid, Some(host_addr))
+        .await
+        .expect("joiner nearby request 2");
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let h = host.clone();
+        async move {
+            h.list_team_circles()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.team_circle_id == tid)
+                .is_some_and(|c| !c.pending_join_requests.is_empty())
+        }
+    })
+    .await;
+
+    let host_prompt_2 = host
+        .list_team_circles()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.team_circle_id == tid)
+        .unwrap()
+        .pending_join_requests
+        .remove(0);
+    assert_eq!(host_prompt_2.verification_code, joiner_prompt_2.verification_code);
+    host.respond_team_nearby_join(host_prompt_2.request_id, true)
+        .unwrap();
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let j = joiner.clone();
+        async move {
+            j.list_team_circles()
+                .unwrap()
+                .iter()
+                .any(|c| c.team_circle_id == tid && c.members.len() == 2)
+        }
+    })
+    .await;
+
+    host.shutdown();
+    joiner.shutdown();
+}
+
+#[tokio::test]
+async fn team_selective_dispatch_shield_capability_blobs_promotion_and_auto_accept_guard() {
+    let d_sender = tempdir().unwrap();
+    let d_recv = tempdir().unwrap();
+
+    let sender = UniSyncEngine::start(loopback_config(d_sender.path(), "SenderMac"))
+        .await
+        .unwrap();
+    let recv = UniSyncEngine::start(loopback_config(d_recv.path(), "ReceiverWin"))
+        .await
+        .unwrap();
+
+    let circle = sender
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Release Squad".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = circle.team_circle_id;
+    let code = circle.room_code.clone().unwrap();
+    recv.join_team_circle_room_code(tid, sender.local_quic_addr(), &code)
+        .await
+        .unwrap();
+
+    // Capture 4 clips on sender: clean text, AWS secret text, image 1, image 2.
+    let clean_text = sender
+        .capture_manual_text(
+            "Architecture doc link: https://example.org/spec".into(),
+            None,
+            None,
+            &test_probe(None, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let secret_text = sender
+        .capture_manual_text(
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".into(),
+            None,
+            None,
+            &test_probe(None, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let png1_bytes = b"\x89PNG\r\n\x1a\nIMAGE_ONE_PAYLOAD_BYTES_1234567890".to_vec();
+    let img1 = sender
+        .capture_manual_image(
+            png1_bytes.clone(),
+            "image/png".into(),
+            Some(64),
+            Some(64),
+            None,
+            &test_probe(None, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let png2_bytes = b"\x89PNG\r\n\x1a\nIMAGE_TWO_UNSELECTED_BYTES_9876543210".to_vec();
+    let img2 = sender
+        .capture_manual_image(
+            png2_bytes.clone(),
+            "image/png".into(),
+            Some(64),
+            Some(64),
+            None,
+            &test_probe(None, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let img1_hash = img1.representations[0].blob_ref.as_ref().unwrap().blob_hash;
+    let img2_hash = img2.representations[0].blob_ref.as_ref().unwrap().blob_hash;
+
+    // 1. 6-Layer Sensitive Item Shield screening check
+    let shield_report = sender
+        .screen_batch_shield(&[clean_text.id, secret_text.id, img1.id], Some(SpaceId::Work))
+        .unwrap();
+    assert_eq!(shield_report.verdicts.len(), 3);
+    assert!(!shield_report.verdicts[0].excluded_by_default);
+    assert!(
+        shield_report.verdicts[1].excluded_by_default
+            && !shield_report.verdicts[1].matches.is_empty(),
+        "AWS access key must be excluded_by_default with a shield match"
+    );
+    assert!(
+        shield_report.verdicts[2].pending_ocr_advisory,
+        "Unscanned image without OCR text must trigger pending_ocr_advisory"
+    );
+
+    // 2. Dispatch [clean_text, img1, img2] to Receiver
+    let mut recv_events = recv.subscribe();
+    let mut sender_events = sender.subscribe();
+    let recv_uid = recv.user_identity().user_id;
+    let initial_receipt = sender
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: recv_uid,
+                recipient_device_ids: vec![recv.device_id()],
+                item_ids: vec![clean_text.id, img1.id, img2.id],
+                note: Some("Release pack".into()),
+                overridden_secret_item_ids: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    let dispatch_id = initial_receipt.device_receipts[0].dispatch_id;
+
+    let offer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::TeamOfferArrived(snap)) = recv_events.recv().await {
+                if snap.dispatch_id == dispatch_id {
+                    return snap;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Receiver must receive TeamOfferArrived");
+    assert_eq!(offer.items.len(), 3);
+
+    // 3. Capability-gated blob pull check BEFORE consent: NEITHER blob is authorized!
+    assert!(
+        !sender
+            .check_team_blob_pull_authorized(dispatch_id, recv.device_id(), &img1_hash)
+            .unwrap(),
+        "img1 blob must NOT be authorized before recipient consents"
+    );
+    assert!(
+        !sender
+            .check_team_blob_pull_authorized(dispatch_id, recv.device_id(), &img2_hash)
+            .unwrap(),
+        "img2 blob must NOT be authorized before recipient consents"
+    );
+
+    // 4. Receiver accepts ONLY [clean_text, img1] (declining img2) AND sets auto_accept_sender = true!
+    let accepted_ids = vec![offer.items[0].team_item_id, offer.items[1].team_item_id];
+    recv.respond_team_offer(
+        dispatch_id,
+        TeamOfferAction::AcceptSubset,
+        Some(accepted_ids),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // 5. Wait for sender to receive verified BLAKE3 receipt (`AcceptedVerified`)
+    let verified_batch = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(EngineEvent::TeamReceiptUpdated(batch)) = sender_events.recv().await {
+                if batch.device_receipts.iter().any(|r| {
+                    r.dispatch_id == dispatch_id && r.status == TeamDispatchStatus::AcceptedVerified
+                }) {
+                    return batch;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Sender must receive AcceptedVerified receipt");
+    let dev_rcpt = verified_batch
+        .device_receipts
+        .iter()
+        .find(|r| r.dispatch_id == dispatch_id)
+        .unwrap();
+    assert_eq!(dev_rcpt.accepted_item_count, 2);
+    assert!(dev_rcpt.blake3_receipt.is_some());
+
+    // 6. Verify Receiver's Team Inbox has ONLY clean_text + img1, exact img1 blob bytes, NO img2 blob!
+    let bundles = recv.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(bundles.len(), 1);
+    assert_eq!(bundles[0].items.len(), 2);
+    let got_img1_bytes = recv
+        .get_team_inbox_blob(&img1_hash)
+        .unwrap()
+        .expect("accepted img1 blob must be stored in isolated team-blobs");
+    assert_eq!(got_img1_bytes, png1_bytes);
+    assert!(
+        recv.get_team_inbox_blob(&img2_hash).unwrap().is_none(),
+        "unselected img2 blob must NEVER be sent or stored"
+    );
+
+    // 7. Post-completion capability revocation check: img1 blob is no longer authorized!
+    wait_for_condition(Duration::from_secs(3), || {
+        let s = sender.clone();
+        let peer = recv.device_id();
+        async move {
+            !s.check_team_blob_pull_authorized(dispatch_id, peer, &img1_hash)
+                .unwrap()
+        }
+    })
+    .await;
+
+    // 8. Idempotent promotion of image item copies blob into Personal BlobStore
+    let team_img1_id = bundles[0]
+        .items
+        .iter()
+        .find(|i| i.row.primary_type == PasteType::Image)
+        .unwrap()
+        .row
+        .team_item_id;
+    let promoted_1 = recv.promote_team_item(team_img1_id, None).unwrap();
+    let promoted_2 = recv.promote_team_item(team_img1_id, None).unwrap();
+    assert_eq!(promoted_1, promoted_2, "promote_team_item must be idempotent");
+    let personal_blob = recv
+        .blob_store()
+        .get_bytes(&img1_hash)
+        .expect("promoted image blob must exist in Personal BlobStore");
+    assert_eq!(personal_blob, png1_bytes);
+
+    // 9. Dismissing a Team Inbox item hides it from list_team_inbox
+    let team_text_id = bundles[0]
+        .items
+        .iter()
+        .find(|i| i.row.primary_type != PasteType::Image)
+        .unwrap()
+        .row
+        .team_item_id;
+    assert!(recv.dismiss_team_inbox_item(team_text_id).unwrap());
+
+    // 10. Auto-accept guard invariant: even though `auto_accept_sender` was enabled on step 4,
+    // an overridden-secret item (`marked_sensitive = true`) MUST STILL prompt (`TeamOfferArrived`)!
+    let sensitive_receipt = sender
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 0, // falls back to 5-minute DEFAULT_OVERRIDDEN_SECRET_TTL_MS
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: recv_uid,
+                recipient_device_ids: vec![recv.device_id()],
+                item_ids: vec![secret_text.id],
+                note: None,
+                overridden_secret_item_ids: vec![secret_text.id],
+            }],
+        })
+        .await
+        .unwrap();
+    let sensitive_did = sensitive_receipt.device_receipts[0].dispatch_id;
+    let sensitive_offer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::TeamOfferArrived(snap)) = recv_events.recv().await {
+                if snap.dispatch_id == sensitive_did {
+                    return snap;
+                }
+            }
+        }
+    })
+    .await
+    .expect("marked_sensitive item must NEVER auto-accept; must emit TeamOfferArrived");
+    assert!(sensitive_offer.has_sensitive_items);
+    assert!(sensitive_offer.expires_at_ms.is_some());
+
+    // Decline the sensitive offer cleanly
+    recv.respond_team_offer(sensitive_did, TeamOfferAction::Decline, None, false)
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(5), || {
+        let s = sender.clone();
+        async move {
+            s.list_recent_team_receipts(Some(tid))
+                .iter()
+                .flat_map(|b| b.device_receipts.iter())
+                .any(|r| r.dispatch_id == sensitive_did && r.status == TeamDispatchStatus::Declined)
+        }
+    })
+    .await;
+
+    sender.shutdown();
+    recv.shutdown();
+}
+
+#[tokio::test]
+async fn team_mdns_stealth_join_policy_and_ptag_rotation() {
+    let d_host = tempdir().unwrap();
+    let d_member = tempdir().unwrap();
+
+    let host = UniSyncEngine::start(loopback_config(d_host.path(), "MdnsHost"))
+        .await
+        .unwrap();
+    let member = UniSyncEngine::start(loopback_config(d_member.path(), "MdnsMember"))
+        .await
+        .unwrap();
+
+    // 1. Public CodeAndNearby circle emits BOTH joinable room beacon (with plaintext name) & ptag presence.
+    let public_circle = host
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Design Ops".into(),
+            monogram: Some("DO".into()),
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            stealth_mdns: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let code = public_circle.room_code.clone().unwrap();
+    member
+        .join_team_circle_room_code(public_circle.team_circle_id, host.local_quic_addr(), &code)
+        .await
+        .unwrap();
+
+    let records_before = {
+        let reg = host.team_circles_registry();
+        let guard = reg.read().unwrap();
+        build_team_mdns_records(&guard, host.device_id(), "MdnsHost", now_unix_ms())
+    };
+    assert_eq!(records_before.len(), 2, "must emit room + presence records");
+    let room_rec = records_before
+        .iter()
+        .find(|r| r.properties.get("kind").map(String::as_str) == Some("room"))
+        .unwrap();
+    assert_eq!(
+        room_rec.properties.get("name").map(String::as_str),
+        Some("Design Ops")
+    );
+    assert_eq!(
+        room_rec.properties.get("monogram").map(String::as_str),
+        Some("DO")
+    );
+    let ptag_before = records_before
+        .iter()
+        .find(|r| r.properties.get("kind").map(String::as_str) == Some("presence"))
+        .unwrap()
+        .properties
+        .get("ptag")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        ptag_before.len(),
+        24,
+        "96-bit blinded ptag must be 24 hex chars"
+    );
+
+    // 2. Revoking a member rotates `team_secret_epoch_key`, immediately changing `ptag`!
+    host.revoke_team_member(
+        public_circle.team_circle_id,
+        member.user_identity().user_id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let records_after = {
+        let reg = host.team_circles_registry();
+        let guard = reg.read().unwrap();
+        build_team_mdns_records(&guard, host.device_id(), "MdnsHost", now_unix_ms())
+    };
+    let ptag_after = records_after
+        .iter()
+        .find(|r| r.properties.get("kind").map(String::as_str) == Some("presence"))
+        .unwrap()
+        .properties
+        .get("ptag")
+        .unwrap()
+        .clone();
+    assert_ne!(
+        ptag_before, ptag_after,
+        "revocation key rotation must immediately rotate blinded mDNS ptag"
+    );
+
+    // 3. Stealth + Locked circle emits ONLY opaque ptag presence (zero plaintext metadata, no room beacon).
+    host.leave_team_circle(public_circle.team_circle_id, true)
+        .await
+        .unwrap();
+    let _stealth_circle = host
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Top Secret Project".into(),
+            monogram: Some("TS".into()),
+            join_policy: TeamJoinPolicy::Locked,
+            stealth_mdns: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let stealth_records = {
+        let reg = host.team_circles_registry();
+        let guard = reg.read().unwrap();
+        build_team_mdns_records(&guard, host.device_id(), "MdnsHost", now_unix_ms())
+    };
+    assert_eq!(
+        stealth_records.len(),
+        1,
+        "Locked/stealth circle must emit ONLY blinded ptag presence beacon"
+    );
+    assert_eq!(
+        stealth_records[0].properties.get("kind").map(String::as_str),
+        Some("presence")
+    );
+    assert!(!stealth_records[0].properties.contains_key("name"));
+    assert!(!stealth_records[0].properties.contains_key("monogram"));
+    assert!(!stealth_records[0].properties.contains_key("host"));
+    assert!(stealth_records[0].properties.contains_key("ptag"));
+
+    host.shutdown();
+    member.shutdown();
+}
+
+#[tokio::test]
+async fn spaces_capture_routing_work_only_isolation_bridge_once_and_work_safe() {
+    let d_dual = tempdir().unwrap();
+    let d_work = tempdir().unwrap();
+
+    let dual = UniSyncEngine::start(loopback_config(d_dual.path(), "PersonalDualMac"))
+        .await
+        .unwrap();
+    let work = UniSyncEngine::start(loopback_config(d_work.path(), "CorpWorkLaptop"))
+        .await
+        .unwrap();
+
+    pair_personal_engines(&dual, &work).await;
+
+    // Enable Spaces on both devices and lock `work` to `DeviceSpaceRole::Work` (`WorkOnly`).
+    dual.set_spaces_enabled(true).unwrap();
+    work.set_spaces_enabled(true).unwrap();
+    work.set_device_space_role(work.device_id(), DeviceSpaceRole::Work)
+        .await
+        .unwrap();
+
+    // Wait until `dual` learns `work`'s signed `allowed_spaces = WorkOnly` profile epoch.
+    wait_for_condition(Duration::from_secs(5), || {
+        let d = dual.clone();
+        let w_id = work.device_id();
+        async move { d.device_space_role(w_id) == DeviceSpaceRole::Work }
+    })
+    .await;
+
+    // Configure explicit Space routing rules on `dual`.
+    dual.upsert_space_routing_rule(SpaceRoutingRule {
+        rule_id: "rule-vscode-work".into(),
+        match_kind: SpaceRuleMatchKind::AppId,
+        pattern: "Code.exe".into(),
+        target_space: SpaceId::Work,
+        priority: 100,
+        enabled: true,
+    })
+    .unwrap();
+    dual.upsert_space_routing_rule(SpaceRoutingRule {
+        rule_id: "rule-whatsapp-personal".into(),
+        match_kind: SpaceRuleMatchKind::AppId,
+        pattern: "WhatsApp.exe".into(),
+        target_space: SpaceId::Personal,
+        priority: 100,
+        enabled: true,
+    })
+    .unwrap();
+
+    // Capture a Work clip and two Personal clips on `dual`.
+    let work_clip = dual
+        .capture_manual_text(
+            "WORK_JIRA_TICKET_42".into(),
+            None,
+            None,
+            &test_probe(Some("Code.exe"), Some("VS Code")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let personal_clip_bridge = dual
+        .capture_manual_text(
+            "PERSONAL_BRIDGED_ADDRESS".into(),
+            None,
+            None,
+            &test_probe(Some("WhatsApp.exe"), Some("WhatsApp")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let personal_clip_private = dual
+        .capture_manual_text(
+            "PERSONAL_PRIVATE_DIARY".into(),
+            None,
+            None,
+            &test_probe(Some("WhatsApp.exe"), Some("WhatsApp")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        dual.get_item_space_info(work_clip.id).unwrap().space_id,
+        SpaceId::Work
+    );
+    assert_eq!(
+        dual.get_item_space_info(personal_clip_bridge.id)
+            .unwrap()
+            .space_id,
+        SpaceId::Personal
+    );
+
+    // Wait for `work` to receive `work_clip`.
+    wait_for_condition(Duration::from_secs(5), || {
+        let w = work.clone();
+        let id = work_clip.id;
+        async move { w.storage().get_item(id).unwrap().is_some() }
+    })
+    .await;
+    assert_eq!(
+        work.get_item_space_info(work_clip.id).unwrap().space_id,
+        SpaceId::Work
+    );
+    // Wait briefly and verify Personal clips NEVER leaked to `work`!
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        work.storage()
+            .get_item(personal_clip_bridge.id)
+            .unwrap()
+            .is_none(),
+        "Personal clip must NEVER sync to a WorkOnly device before bridging"
+    );
+    assert!(
+        work.storage()
+            .get_item(personal_clip_private.id)
+            .unwrap()
+            .is_none(),
+        "Private Personal clip must NEVER sync to a WorkOnly device"
+    );
+
+    // Bridge ONLY `personal_clip_bridge` once to Work with 900s TTL (`CD-19`)!
+    let envelope = dual
+        .bridge_clip_once(personal_clip_bridge.id, SpaceId::Work, 900)
+        .await
+        .unwrap();
+    assert_eq!(envelope.target_space, SpaceId::Work);
+    assert!(envelope.expires_at_ms.is_some());
+
+    // Wait for `work` to receive ONLY the bridged clip (with ephemeral TTL)!
+    wait_for_condition(Duration::from_secs(5), || {
+        let w = work.clone();
+        let id = personal_clip_bridge.id;
+        async move { w.storage().get_item(id).unwrap().is_some() }
+    })
+    .await;
+    let bridged_on_work = work
+        .storage()
+        .get_item(personal_clip_bridge.id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        bridged_on_work.expires_at_ms.is_some(),
+        "bridged clip on WorkOnly peer must carry ephemeral auto-burn expires_at_ms"
+    );
+    assert!(
+        work.storage()
+            .get_item(personal_clip_private.id)
+            .unwrap()
+            .is_none(),
+        "bridging one clip must NEVER leak sibling Personal clips"
+    );
+
+    // Work-Safe mode on `dual`: hides Personal clips from `search_extended` & forces Work capture!
+    let ws_state = dual.set_work_safe(true).unwrap();
+    assert!(ws_state.work_safe);
+    assert_eq!(ws_state.active_scope, SpaceScope::Work);
+
+    let visible_in_work_safe = dual
+        .search_extended(&ShelfSearchFilter {
+            limit: 50,
+            sort_order: SortOrder::ChronologicalOnly,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        visible_in_work_safe.iter().any(|r| r.id == work_clip.id),
+        "Work clip must stay visible in Work-Safe mode"
+    );
+    assert!(
+        !visible_in_work_safe
+            .iter()
+            .any(|r| r.id == personal_clip_private.id),
+        "Private Personal clip must be hidden in Work-Safe mode"
+    );
+
+    // Capture from WhatsApp while Work-Safe is active -> Tier 1 FocusLock forces Work!
+    let forced_work = dual
+        .capture_manual_text(
+            "CAPTURED_DURING_SCREENSHARE".into(),
+            None,
+            None,
+            &test_probe(Some("WhatsApp.exe"), Some("WhatsApp")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dual.get_item_space_info(forced_work.id).unwrap().space_id,
+        SpaceId::Work
+    );
+
+    dual.shutdown();
+    work.shutdown();
+}
+
+#[tokio::test]
+async fn shelf_tabs_deterministic_colors_ranking_prefs_archived_and_unread_team_count() {
+    let d_a = tempdir().unwrap();
+    let d_b = tempdir().unwrap();
+    let d_c = tempdir().unwrap();
+
+    let eng_a = UniSyncEngine::start(loopback_config(d_a.path(), "PraBookPro"))
+        .await
+        .unwrap();
+    let eng_b = UniSyncEngine::start(loopback_config(d_b.path(), "PrabeshPC"))
+        .await
+        .unwrap();
+    let eng_c = UniSyncEngine::start(loopback_config(d_c.path(), "TeammateNode"))
+        .await
+        .unwrap();
+
+    pair_personal_engines(&eng_a, &eng_b).await;
+
+    // Capture items on both A and B so both have clips and hit counts.
+    let _a1 = eng_a
+        .capture_manual_text("deploy checklist alpha".into(), None, None, &test_probe(None, None))
+        .await
+        .unwrap()
+        .unwrap();
+    let b1 = eng_b
+        .capture_manual_text("deploy checklist beta".into(), None, None, &test_probe(None, None))
+        .await
+        .unwrap()
+        .unwrap();
+    let _b2 = eng_b
+        .capture_manual_text("prabeshpc unique note".into(), None, None, &test_probe(None, None))
+        .await
+        .unwrap()
+        .unwrap();
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let a = eng_a.clone();
+        let id = b1.id;
+        async move { a.storage().get_item(id).unwrap().is_some() }
+    })
+    .await;
+
+    // Receive an unread Team Inbox clip from C on A.
+    let team = eng_a
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Mobile Sync".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = team.team_circle_id;
+    let code = team.room_code.clone().unwrap();
+    eng_c
+        .join_team_circle_room_code(tid, eng_a.local_quic_addr(), &code)
+        .await
+        .unwrap();
+    eng_a
+        .set_team_auto_accept_policy(tid, TeamAutoAcceptPolicy::AutoAcceptAll)
+        .unwrap();
+    let c_clip = eng_c
+        .capture_manual_text("unread team payload".into(), None, None, &test_probe(None, None))
+        .await
+        .unwrap()
+        .unwrap();
+    eng_c
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: eng_a.user_identity().user_id,
+                recipient_device_ids: vec![eng_a.device_id()],
+                item_ids: vec![c_clip.id],
+                note: None,
+                overridden_secret_item_ids: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let a = eng_a.clone();
+        async move {
+            a.get_shelf_tab_state(None)
+                .await
+                .unwrap()
+                .unread_team_inbox_count
+                == 1
+        }
+    })
+    .await;
+
+    // Check deterministic non-colliding color slots and per-device hit counts.
+    let tab_state = eng_a.get_shelf_tab_state(None).await.unwrap();
+    assert_eq!(tab_state.unread_team_inbox_count, 1);
+    assert_eq!(tab_state.devices.len(), 2);
+    let slot_a = tab_state
+        .devices
+        .iter()
+        .find(|d| d.device_id == eng_a.device_id())
+        .unwrap()
+        .color_slot;
+    let slot_b = tab_state
+        .devices
+        .iter()
+        .find(|d| d.device_id == eng_b.device_id())
+        .unwrap()
+        .color_slot;
+    assert_ne!(slot_a, slot_b, "8-slot color allocator must avoid collisions");
+    assert!(slot_a < 8 && slot_b < 8);
+
+    let hits = eng_a.search_device_hit_counts("deploy", None).unwrap();
+    assert!(hits
+        .iter()
+        .any(|h| h.device_id == eng_a.device_id() && h.hit_count == 1));
+    assert!(hits
+        .iter()
+        .any(|h| h.device_id == eng_b.device_id() && h.hit_count == 1));
+
+    // Set custom tab prefs on B: pin tab, alias, custom color slot -> B sorts first!
+    eng_a
+        .set_device_tab_pref(DeviceTabPrefUpdate {
+            device_id: eng_b.device_id(),
+            local_alias: Some(Some("Workstation".into())),
+            color_slot: Some(Some(5)),
+            is_pinned_tab: Some(true),
+            pin_order: Some(Some(1)),
+        })
+        .unwrap();
+    let updated_tabs = eng_a.get_shelf_tab_state(None).await.unwrap();
+    assert_eq!(updated_tabs.devices[0].device_id, eng_b.device_id());
+    assert_eq!(updated_tabs.devices[0].display_name, "Workstation");
+    assert_eq!(updated_tabs.devices[0].color_slot, 5);
+    assert!(updated_tabs.devices[0].is_pinned_tab);
+
+    // Revoke B from Personal Circle -> B moves to `archived_devices` while keeping its human name!
+    eng_a.revoke_device(eng_b.device_id(), "retired").await.unwrap();
+    let post_revoke_tabs = eng_a.get_shelf_tab_state(None).await.unwrap();
+    assert_eq!(post_revoke_tabs.devices.len(), 1);
+    let archived_b = post_revoke_tabs
+        .archived_devices
+        .iter()
+        .find(|d| d.device_id == eng_b.device_id())
+        .expect("revoked device with retained clips must appear in archived_devices");
+    assert!(archived_b.is_revoked);
+    assert_eq!(archived_b.display_name, "Workstation");
+    assert!(archived_b.total_clips >= 1);
+
+    // Mark Team Inbox item read -> unread count drops to 0.
+    let team_item_id = eng_a.list_team_inbox(Some(tid)).unwrap()[0].items[0]
+        .row
+        .team_item_id;
+    assert!(eng_a.mark_team_inbox_read(team_item_id).unwrap());
+    assert_eq!(
+        eng_a
+            .get_shelf_tab_state(None)
+            .await
+            .unwrap()
+            .unread_team_inbox_count,
+        0
+    );
+
+    eng_a.shutdown();
+    eng_b.shutdown();
+    eng_c.shutdown();
+}

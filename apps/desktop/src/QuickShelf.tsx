@@ -1,0 +1,2117 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import {
+  api,
+  DEVICE_TINTS,
+  getClipSpaceOverride,
+  getDeviceTintSlot,
+  screenItemsLocally,
+} from "./api";
+import {
+  ArrowUpRightIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  EyeIcon,
+  FilterIcon,
+  LayersIcon,
+  LockIcon,
+  PinIcon,
+  PlatformIcon,
+  SearchIcon,
+  ShieldWarningIcon,
+  SpaceGlyph,
+  TeamDiamondMark,
+  TrashIcon,
+} from "./icons";
+import {
+  DeviceOverflowPicker,
+  QuickLookMagnifier,
+  resolveDeviceTintColor,
+} from "./ShelfPopover";
+import { computeOtpCountdown } from "./smart";
+import type {
+  DeviceHitCountDto,
+  DeviceTabDto,
+  PasteItemDto,
+  PeerDto,
+  ShelfTabStateDto,
+  SpaceId,
+  SpaceScope,
+  TeamInboxBundleDto,
+  TeamInboxItemDto,
+} from "./types";
+
+type ShelfTypeFilter = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text";
+
+const TYPE_FILTER_OPTIONS: readonly { id: ShelfTypeFilter; label: string }[] = [
+  { id: "all", label: "All Types" },
+  { id: "otp", label: "2FA Codes" },
+  { id: "image", label: "Images" },
+  { id: "link", label: "Links" },
+  { id: "code", label: "Code" },
+  { id: "file", label: "Files" },
+  { id: "color", label: "Colors" },
+  { id: "text", label: "Text" },
+];
+
+const TEN_MB = 10 * 1024 * 1024;
+
+function isMacOs(): boolean {
+  return typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+}
+
+function formatTimeAgoShort(ms: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (sec < 60) return "now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  return `${Math.floor(sec / 86400)}d`;
+}
+
+function itemSpaceOf(item: PasteItemDto): SpaceId {
+  const override = getClipSpaceOverride(item.id);
+  if (override) return override.space_id;
+  return item.space_id ?? "personal";
+}
+
+function clipMatchesType(item: PasteItemDto, filter: ShelfTypeFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "otp") return Boolean(item.otp_info);
+  if (filter === "image") return item.primary_type === "Image";
+  if (filter === "link") return item.primary_type === "Url";
+  if (filter === "code") return item.is_code_snippet;
+  if (filter === "file") return item.primary_type === "File";
+  if (filter === "color") return item.primary_type === "Color";
+  if (filter === "text") {
+    return (
+      !item.otp_info &&
+      !item.is_code_snippet &&
+      (item.primary_type === "Text" || item.primary_type === "Html" || item.primary_type === "Rtf")
+    );
+  }
+  return true;
+}
+
+function clipMatchesQuery(item: PasteItemDto, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  if (q.startsWith("@")) {
+    return item.origin_device_name.toLowerCase().includes(q.slice(1));
+  }
+  const hay = [
+    item.preview_text,
+    item.file_name,
+    item.url_title,
+    item.ocr_text,
+    item.origin_device_name,
+    item.source_app_name,
+    item.code_language,
+    item.color_info?.hex,
+    item.otp_info?.service_name,
+    item.otp_info?.code,
+    ...item.tags,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(q);
+}
+
+function contentDotColor(item: PasteItemDto): string {
+  if (item.otp_info) return "var(--sig-amber)";
+  if (item.primary_type === "Color" && item.color_info) return item.color_info.hex;
+  if (item.primary_type === "Image") return "var(--sig-iris)";
+  if (item.is_code_snippet) return "var(--sig-violet)";
+  if (item.primary_type === "Url") return "var(--sig-em)";
+  if (item.primary_type === "File") return "var(--sig-rose)";
+  return "var(--ink-2)";
+}
+
+function cardTypeLabel(item: PasteItemDto): string {
+  if (item.otp_info) return "2FA Code";
+  if (item.primary_type === "Image") return "Screenshot";
+  if (item.primary_type === "Color") return "Color";
+  if (item.primary_type === "File") {
+    const ext = item.file_name?.split(".").pop()?.toUpperCase();
+    return ext && ext.length <= 5 ? `${ext} File` : "File";
+  }
+  if (item.is_code_snippet) return item.code_language ? item.code_language : "Code";
+  if (item.primary_type === "Url") return "Clean Link";
+  if (item.primary_type === "Html" || item.primary_type === "Rtf") return "Styled Text";
+  return "Plain Text";
+}
+
+function clipTelemetry(item: PasteItemDto): string {
+  if (item.otp_info) return "OTP";
+  if (item.primary_type === "Image") {
+    return item.total_size_bytes > 0 ? formatBytes(item.total_size_bytes) : "PNG";
+  }
+  if (item.primary_type === "File") return formatBytes(item.total_size_bytes);
+  if (item.primary_type === "Color") return "HEX";
+  if (item.is_code_snippet) {
+    const lines = item.preview_text.split("\n").length;
+    return `${lines}L`;
+  }
+  if (item.primary_type === "Url") {
+    try {
+      const u = new URL(item.preview_text.trim());
+      let utms = 0;
+      for (const k of u.searchParams.keys()) {
+        if (/^(utm_|fbclid|gclid)/i.test(k)) utms++;
+      }
+      return utms > 0 ? `-${utms} UTM` : "URL";
+    } catch {
+      return "URL";
+    }
+  }
+  return `${item.preview_text.length}c`;
+}
+
+/** CD-10 Responsive Device Tab Cap K (zero horizontal scroll in Row 1). */
+function computeDeviceTabCap(viewportW: number, showTeamTab: boolean, eligibleCount: number): number {
+  if (viewportW >= 1360) return showTeamTab ? 5 : 6;
+  if (viewportW >= 1200) return showTeamTab ? 4 : 5;
+  if (viewportW >= 1024) return eligibleCount <= 4 ? 4 : 3;
+  return eligibleCount <= 3 ? 3 : 2;
+}
+
+interface ContextMenuState {
+  device: DeviceTabDto;
+  x: number;
+  y: number;
+  renaming: boolean;
+  renameDraft: string;
+}
+
+export interface QuickShelfProps {
+  items: PasteItemDto[];
+  activeOtps: PasteItemDto[];
+  tabState: ShelfTabStateDto | null;
+  teamBundles: TeamInboxBundleDto[];
+  peers: PeerDto[];
+  query: string;
+  onQueryChange: (q: string) => void;
+  activeDeviceId: string | null;
+  onActiveDeviceChange: (deviceId: string | null) => void;
+  spaceScope: SpaceScope;
+  onSpaceScopeChange: (space: SpaceScope) => void;
+  workSafe: boolean;
+  privacyVeil: boolean;
+  onUnveil?: () => void;
+  targetAppName?: string | null;
+  targetIsElevated?: boolean;
+  canAutoPaste?: boolean;
+  bareDigitsFastPaste?: boolean;
+  sessionNonce?: number;
+  onPasteItem: (item: PasteItemDto, opts: { plainTextOnly: boolean; autoPaste: boolean }) => void;
+  onPinItem: (itemId: string, pinned: boolean) => void;
+  onDeleteItem: (itemId: string) => void;
+  onSwitchToStack: () => void;
+  onEscalateMain: (itemId?: string) => void;
+  onDismiss: () => void;
+  onRefresh?: () => void;
+}
+
+export function QuickShelf({
+  items,
+  activeOtps,
+  tabState,
+  teamBundles,
+  peers,
+  query,
+  onQueryChange,
+  activeDeviceId,
+  onActiveDeviceChange,
+  spaceScope,
+  onSpaceScopeChange,
+  workSafe,
+  privacyVeil,
+  onUnveil,
+  targetAppName = null,
+  targetIsElevated = false,
+  canAutoPaste = true,
+  bareDigitsFastPaste = false,
+  sessionNonce = 0,
+  onPasteItem,
+  onPinItem,
+  onDeleteItem,
+  onSwitchToStack,
+  onEscalateMain,
+  onDismiss,
+  onRefresh,
+}: QuickShelfProps) {
+  const isMac = useMemo(() => isMacOs(), []);
+  const modSymbol = isMac ? "⌘" : "Ctrl+";
+
+  // Active tab: "all" | "pinned" | "team" | <device_id>
+  const [utilityTab, setUtilityTab] = useState<"pinned" | "team" | null>(null);
+  const activeTab = utilityTab ?? activeDeviceId ?? "all";
+
+  const [typeFilter, setTypeFilter] = useState<ShelfTypeFilter>("all");
+  const [typeMenuOpen, setTypeMenuOpen] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [overflowSearch, setOverflowSearch] = useState("");
+  const [ephemeralDevId, setEphemeralDevId] = useState<string | null>(null);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [quickLookId, setQuickLookId] = useState<string | null>(null);
+  const [isDraggingOut, setIsDraggingOut] = useState(false);
+  const [dragTargetDevId, setDragTargetDevId] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [remoteHits, setRemoteHits] = useState<DeviceHitCountDto[]>([]);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [viewportW, setViewportW] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const toastTimer = useRef(0);
+  // Open-session order freeze (CD-10 / §4.2): prevents tabs shuffling under cursor/hotkeys while open
+  const frozenOrderRef = useRef<{ key: string; ids: string[] }>({ key: "", ids: [] });
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToastMsg(null), 2200);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+
+  useEffect(() => {
+    const onResize = () => setViewportW(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    const hasOtp = activeOtps.length > 0 || items.some((i) => Boolean(i.otp_info));
+    if (!hasOtp) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [activeOtps.length, items]);
+
+  const spacesEnabled = Boolean(tabState?.spaces_enabled);
+  const effectiveSpace: SpaceScope = workSafe ? "work" : spaceScope;
+
+  const showTeamTab =
+    (tabState?.active_team_circles_count ?? 0) > 0 ||
+    (tabState?.unread_team_inbox_count ?? 0) > 0 ||
+    teamBundles.length > 0;
+
+  const unreadTeamCount = useMemo(() => {
+    if (tabState && tabState.unread_team_inbox_count > 0) return tabState.unread_team_inbox_count;
+    return teamBundles.reduce((sum, b) => sum + b.items.length, 0);
+  }, [tabState, teamBundles]);
+
+  // Build eligible device list from tabState (fallback to peers if tabState not loaded yet)
+  const eligibleDevices: DeviceTabDto[] = useMemo(() => {
+    const base: DeviceTabDto[] =
+      tabState?.devices && tabState.devices.length > 0
+        ? tabState.devices
+        : peers.map((p, idx) => ({
+            device_id: p.device_id,
+            display_name: p.device_name,
+            raw_device_name: p.device_name,
+            local_alias: null,
+            platform: p.platform,
+            is_self: p.is_self,
+            online: p.is_self || p.connected,
+            is_revoked: false,
+            is_pinned_tab: false,
+            pin_order: null,
+            color_slot: getDeviceTintSlot(p.device_id, undefined, p.color_slot ?? idx % 8),
+            space_role: p.space_role ?? "dual",
+            total_clips: items.filter((it) => it.origin_device_id === p.device_id).length,
+            clips_24h: 0,
+            has_active_otp: false,
+            last_clip_ms: null,
+            last_seen_ms: p.last_seen_ms,
+            latency_ms: p.latency_ms ?? null,
+            score: p.is_self ? 10 : p.connected ? 1 : 0.2,
+          }));
+
+    const spaceScoped =
+      spacesEnabled && effectiveSpace !== "both"
+        ? base.filter((d) => d.space_role === "dual" || d.space_role === effectiveSpace)
+        : base;
+
+    // Open-session order freeze keyed by sessionNonce + space + pinned signature
+    const pinSig = spaceScoped
+      .filter((d) => d.is_pinned_tab)
+      .map((d) => `${d.device_id}:${d.pin_order ?? 0}`)
+      .join(",");
+    const freezeKey = `${sessionNonce}|${effectiveSpace}|${pinSig}`;
+    if (frozenOrderRef.current.key !== freezeKey) {
+      frozenOrderRef.current = {
+        key: freezeKey,
+        ids: spaceScoped.map((d) => d.device_id),
+      };
+    }
+
+    const rank = new Map(frozenOrderRef.current.ids.map((id, i) => [id, i]));
+    return [...spaceScoped].sort((a, b) => {
+      const ra = rank.get(a.device_id);
+      const rb = rank.get(b.device_id);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return b.score - a.score;
+    });
+  }, [tabState, peers, items, spacesEnabled, effectiveSpace, sessionNonce]);
+
+  const deviceById = useMemo(() => {
+    const map = new Map<string, DeviceTabDto>();
+    for (const d of eligibleDevices) map.set(d.device_id, d);
+    for (const d of tabState?.zero_clip_devices ?? []) map.set(d.device_id, d);
+    for (const d of tabState?.archived_devices ?? []) map.set(d.device_id, d);
+    return map;
+  }, [eligibleDevices, tabState]);
+
+  // Bounded Zone B plan with CD-10 Slot-K dashed replacement (never adds K+1!)
+  const tabPlan = useMemo(() => {
+    const capK = computeDeviceTabCap(viewportW, showTeamTab, eligibleDevices.length);
+    let visible = eligibleDevices.slice(0, capK);
+    let overflow = eligibleDevices.slice(capK);
+    let activeEphemeral: string | null = null;
+
+    if (ephemeralDevId) {
+      const picked =
+        overflow.find((d) => d.device_id === ephemeralDevId) ||
+        tabState?.zero_clip_devices.find((d) => d.device_id === ephemeralDevId) ||
+        tabState?.archived_devices.find((d) => d.device_id === ephemeralDevId);
+      if (picked && visible.length > 0) {
+        const replaced = visible[visible.length - 1];
+        visible = [...visible.slice(0, -1), picked];
+        overflow = [replaced, ...overflow.filter((d) => d.device_id !== picked.device_id)];
+        activeEphemeral = picked.device_id;
+      }
+    }
+    return { visible, overflow, activeEphemeral, capK };
+  }, [viewportW, showTeamTab, eligibleDevices, ephemeralDevId, tabState]);
+
+  const isDeviceTab = activeTab !== "all" && activeTab !== "pinned" && activeTab !== "team";
+  const activeDeviceObj = isDeviceTab ? deviceById.get(activeTab) ?? null : null;
+
+  // Merge active unexpired OTPs into personal clip list
+  const mergedPersonalItems = useMemo(() => {
+    const map = new Map<string, PasteItemDto>();
+    for (const otp of activeOtps) {
+      if (!otp.expires_at_ms || otp.expires_at_ms > nowMs) map.set(otp.id, otp);
+    }
+    for (const it of items) {
+      if (!map.has(it.id)) map.set(it.id, it);
+    }
+    return Array.from(map.values());
+  }, [activeOtps, items, nowMs]);
+
+  const itemById = useMemo(
+    () => new Map(mergedPersonalItems.map((it) => [it.id, it])),
+    [mergedPersonalItems],
+  );
+
+  // Team Inbox flattened items when Team tab is active
+  const visibleTeamItems: Array<{ item: TeamInboxItemDto; bundle: TeamInboxBundleDto }> = useMemo(() => {
+    if (activeTab !== "team") return [];
+    const q = query.trim().toLowerCase();
+    const out: Array<{ item: TeamInboxItemDto; bundle: TeamInboxBundleDto }> = [];
+    for (const bundle of teamBundles) {
+      for (const item of bundle.items) {
+        if (item.is_dismissed) continue;
+        if (q) {
+          const hay = [item.preview_text, item.file_name, bundle.sender_display_name, bundle.team_circle_name]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        out.push({ item, bundle });
+      }
+    }
+    return out;
+  }, [activeTab, teamBundles, query]);
+
+  // Cards for All / Device Tab / Pinned (CD-14: active unexpired 2FA auto-pins to Slot 1!)
+  const visiblePersonalCards = useMemo(() => {
+    if (activeTab === "team") return [];
+    let list = mergedPersonalItems;
+    if (spacesEnabled && effectiveSpace !== "both") {
+      list = list.filter((it) => itemSpaceOf(it) === effectiveSpace);
+    }
+    if (activeTab === "pinned") {
+      list = list.filter((it) => it.is_pinned);
+    } else if (isDeviceTab) {
+      list = list.filter((it) => it.origin_device_id === activeTab);
+    }
+    list = list.filter((it) => clipMatchesType(it, typeFilter) && clipMatchesQuery(it, query));
+    const sorted = [...list].sort((a, b) => b.updated_ms - a.updated_ms);
+
+    // CD-14: Active unexpired 2FA OTP auto-pins to Slot 1 in All & origin Device Tab
+    if (activeTab === "all" || isDeviceTab) {
+      const otpIdx = sorted.findIndex(
+        (it) => Boolean(it.otp_info) && (!it.expires_at_ms || it.expires_at_ms > nowMs),
+      );
+      if (otpIdx > 0) {
+        const [otp] = sorted.splice(otpIdx, 1);
+        sorted.unshift(otp);
+      }
+    }
+    return sorted;
+  }, [activeTab, mergedPersonalItems, spacesEnabled, effectiveSpace, isDeviceTab, typeFilter, query, nowMs]);
+
+  // Cross-Device Search Hit Counts (<2ms FTS5 escape rail when typing inside a Device Tab)
+  useEffect(() => {
+    if (!isDeviceTab || !query.trim()) {
+      setRemoteHits([]);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .searchDeviceHitCounts(query, spacesEnabled ? effectiveSpace : null)
+      .then((hits) => {
+        if (!cancelled) {
+          setRemoteHits(hits.filter((h) => h.device_id !== activeTab && h.hit_count > 0));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          // Local fallback hit count across mergedPersonalItems
+          const counts = new Map<string, DeviceHitCountDto>();
+          for (const it of mergedPersonalItems) {
+            if (it.origin_device_id === activeTab) continue;
+            if (!clipMatchesType(it, typeFilter) || !clipMatchesQuery(it, query)) continue;
+            const prev = counts.get(it.origin_device_id);
+            if (prev) prev.hit_count += 1;
+            else
+              counts.set(it.origin_device_id, {
+                device_id: it.origin_device_id,
+                device_name: it.origin_device_name,
+                hit_count: 1,
+              });
+          }
+          setRemoteHits(Array.from(counts.values()).sort((a, b) => b.hit_count - a.hit_count));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDeviceTab, activeTab, query, spacesEnabled, effectiveSpace, mergedPersonalItems, typeFilter]);
+
+  const totalRemoteHitCount = useMemo(
+    () => remoteHits.reduce((acc, h) => acc + h.hit_count, 0),
+    [remoteHits],
+  );
+
+  // Maintain valid focusedId
+  useEffect(() => {
+    if (activeTab === "team") {
+      if (!visibleTeamItems.some((x) => x.item.team_item_id === focusedId)) {
+        setFocusedId(visibleTeamItems[0]?.item.team_item_id ?? null);
+      }
+    } else if (!visiblePersonalCards.some((c) => c.id === focusedId)) {
+      setFocusedId(visiblePersonalCards[0]?.id ?? null);
+    }
+  }, [activeTab, visiblePersonalCards, visibleTeamItems, focusedId]);
+
+  // Cross-tab multi-select stats & live Shield exclusion check (CD-06 / CD-19)
+  const selectionMeta = useMemo(() => {
+    const selectedItems = selectedIds
+      .map((id) => itemById.get(id))
+      .filter((x): x is PasteItemDto => Boolean(x));
+    const devIds = new Set(selectedItems.map((it) => it.origin_device_id));
+    const findings = screenItemsLocally(selectedItems, { spacesEnabled });
+    const secretCount = Object.values(findings).filter((list) =>
+      list.some((f) => f.severity === "block"),
+    ).length;
+    return {
+      items: selectedItems,
+      deviceCount: devIds.size,
+      secretCount,
+    };
+  }, [selectedIds, itemById, spacesEnabled]);
+
+  // Tab switch helper
+  const selectTab = useCallback(
+    (next: "all" | "pinned" | "team" | string) => {
+      setOverflowOpen(false);
+      setTypeMenuOpen(false);
+      setCtxMenu(null);
+      if (next === "pinned" || next === "team") {
+        setUtilityTab(next);
+        setEphemeralDevId(null);
+      } else if (next === "all") {
+        setUtilityTab(null);
+        setEphemeralDevId(null);
+        onActiveDeviceChange(null);
+      } else {
+        setUtilityTab(null);
+        if (next !== ephemeralDevId) setEphemeralDevId(null);
+        onActiveDeviceChange(next);
+      }
+    },
+    [ephemeralDevId, onActiveDeviceChange],
+  );
+
+  const toggleSelectId = useCallback((id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }, []);
+
+  const cycleSpace = useCallback(() => {
+    if (!spacesEnabled) return;
+    if (workSafe) {
+      showToast("Work Safe is ON · Personal Space locked");
+      return;
+    }
+    const order: SpaceScope[] = ["work", "personal", "both"];
+    const next = order[(order.indexOf(effectiveSpace) + 1) % order.length];
+    onSpaceScopeChange(next);
+    selectTab("all");
+  }, [spacesEnabled, workSafe, effectiveSpace, onSpaceScopeChange, selectTab, showToast]);
+
+  const handleLoadSelectionToStack = useCallback(() => {
+    if (selectedIds.length < 2) return;
+    void api
+      .loadPasteStack(selectedIds, "fifo", selectionMeta.items)
+      .then(() => {
+        setSelectedIds([]);
+        onDismiss();
+      });
+  }, [selectedIds, selectionMeta.items, onDismiss]);
+
+  const handleShareToTeam = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    void api.openTeamDispatchWithItems(selectedIds).then(() => {
+      setSelectedIds([]);
+      onDismiss();
+    });
+  }, [selectedIds, onDismiss]);
+
+  const handleBatchPin = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    const allPinned = selectionMeta.items.every((it) => it.is_pinned);
+    for (const id of selectedIds) {
+      onPinItem(id, !allPinned);
+    }
+    showToast(allPinned ? `Unpinned ${selectedIds.length} clips` : `Pinned ${selectedIds.length} clips`);
+  }, [selectedIds, selectionMeta.items, onPinItem, showToast]);
+
+  const handleBatchDelete = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    for (const id of selectedIds) {
+      onDeleteItem(id);
+    }
+    showToast(`Deleted ${selectedIds.length} clips`);
+    setSelectedIds([]);
+  }, [selectedIds, onDeleteItem, showToast]);
+
+  // Complete Quick Shelf Keyboard Contract (CD-01 – CD-07, CD-10, CD-18)
+  useEffect(() => {
+    const orderedTabs: string[] = [
+      "all",
+      ...tabPlan.visible.map((d) => d.device_id),
+      "pinned",
+      ...(showTeamTab ? ["team"] : []),
+    ];
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      const lower = e.key.toLowerCase();
+      const inInput =
+        document.activeElement instanceof HTMLInputElement ||
+        document.activeElement instanceof HTMLTextAreaElement;
+
+      // CD-18: ⌘` / Ctrl+` Space flip
+      if (mod && (e.key === "`" || e.code === "Backquote")) {
+        e.preventDefault();
+        cycleSpace();
+        return;
+      }
+
+      // <4ms swap to Copied Stack: ⌥⇧V / Alt+Shift+V
+      if (e.altKey && e.shiftKey && lower === "v") {
+        e.preventDefault();
+        onSwitchToStack();
+        return;
+      }
+
+      // Escalate to Main Split: ⌘O / Ctrl+O
+      if (mod && !e.shiftKey && lower === "o") {
+        e.preventDefault();
+        setQuickLookId(null);
+        onEscalateMain(focusedId ?? undefined);
+        return;
+      }
+
+      // CD-01: ⌘⇧S / Ctrl+Shift+S -> Share to Team Dispatch when >=1 selected
+      if (mod && e.shiftKey && lower === "s" && selectedIds.length > 0) {
+        e.preventDefault();
+        handleShareToTeam();
+        return;
+      }
+
+      // CD-04 & CD-07: ⌘⇧E / Ctrl+Shift+E -> Load Selection to Paste Stack when >=2 selected
+      if (mod && e.shiftKey && lower === "e" && selectedIds.length >= 2) {
+        e.preventDefault();
+        handleLoadSelectionToStack();
+        return;
+      }
+
+      // CD-05: Utility tabs ⌘⇧P (Pinned) and ⌘⇧I (Team Inbox)
+      if (mod && e.shiftKey && lower === "p") {
+        e.preventDefault();
+        selectTab("pinned");
+        return;
+      }
+      if (mod && e.shiftKey && lower === "i" && showTeamTab) {
+        e.preventDefault();
+        selectTab("team");
+        return;
+      }
+
+      // Overflow Picker: ⌘D / Ctrl+D
+      if (mod && !e.shiftKey && lower === "d") {
+        e.preventDefault();
+        if (
+          tabPlan.overflow.length > 0 ||
+          (tabState?.zero_clip_devices.length ?? 0) > 0 ||
+          (tabState?.archived_devices.length ?? 0) > 0
+        ) {
+          setOverflowOpen((v) => !v);
+          setTypeMenuOpen(false);
+        }
+        return;
+      }
+
+      // CD-05: Prev/Next tab ⌘⇧[ / ⌘⇧]
+      if (mod && e.shiftKey && (e.key === "[" || e.key === "{")) {
+        e.preventDefault();
+        const curIdx = Math.max(0, orderedTabs.indexOf(activeTab));
+        selectTab(orderedTabs[(curIdx - 1 + orderedTabs.length) % orderedTabs.length]);
+        return;
+      }
+      if (mod && e.shiftKey && (e.key === "]" || e.key === "}")) {
+        e.preventDefault();
+        const curIdx = Math.max(0, orderedTabs.indexOf(activeTab));
+        selectTab(orderedTabs[(curIdx + 1) % orderedTabs.length]);
+        return;
+      }
+
+      // CD-05: Cross-OS direct tab shortcuts — macOS ⌃0–6 (Control+0–6); Win/Lin Alt+0–6
+      const tabMod = isMac ? e.ctrlKey && !e.metaKey && !e.altKey : e.altKey && !e.ctrlKey && !e.metaKey;
+      if (tabMod && /^[0-6]$/.test(e.key)) {
+        const slot = Number(e.key);
+        if (slot === 0) {
+          e.preventDefault();
+          selectTab("all");
+          return;
+        }
+        const targetDev = tabPlan.visible[slot - 1];
+        if (targetDev) {
+          e.preventDefault();
+          selectTab(targetDev.device_id);
+          return;
+        }
+      }
+
+      // Fast-Paste ⌘1–9 / Ctrl+1–9 (CD-03)
+      if (mod && !e.shiftKey && /^[1-9]$/.test(e.key) && activeTab !== "team") {
+        const target = visiblePersonalCards[Number(e.key) - 1];
+        if (target) {
+          e.preventDefault();
+          onPasteItem(target, { plainTextOnly: false, autoPaste: !e.altKey });
+        }
+        return;
+      }
+
+      // Optional bare 1–9 opt-in when search empty
+      if (
+        bareDigitsFastPaste &&
+        !inInput &&
+        !mod &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !query &&
+        /^[1-9]$/.test(e.key) &&
+        activeTab !== "team"
+      ) {
+        const target = visiblePersonalCards[Number(e.key) - 1];
+        if (target) {
+          e.preventDefault();
+          onPasteItem(target, { plainTextOnly: false, autoPaste: true });
+        }
+        return;
+      }
+
+      // Select all visible (⌘A when search unfocused)
+      if (mod && lower === "a" && !inInput && activeTab !== "team") {
+        e.preventDefault();
+        setSelectedIds(visiblePersonalCards.map((c) => c.id));
+        return;
+      }
+
+      // Pin (⌘P) & Delete (⌘Backspace / Shift+Delete)
+      if (mod && !e.shiftKey && lower === "p" && focusedId && activeTab !== "team") {
+        e.preventDefault();
+        const cur = itemById.get(focusedId);
+        if (cur) onPinItem(cur.id, !cur.is_pinned);
+        return;
+      }
+      if (((mod && e.key === "Backspace") || (e.shiftKey && e.key === "Delete")) && focusedId && activeTab !== "team") {
+        e.preventDefault();
+        onDeleteItem(focusedId);
+        return;
+      }
+
+      // Quick Look: ⌘Y or Ctrl+Space (always works)
+      if ((mod && lower === "y") || (e.ctrlKey && e.key === " ")) {
+        if (focusedId && activeTab !== "team") {
+          e.preventDefault();
+          setQuickLookId((cur) => (cur === focusedId ? null : focusedId));
+        }
+        return;
+      }
+
+      // Tab: 1-keystroke Cross-Device Escape Rail OR cycle tabs
+      if (e.key === "Tab") {
+        if (isDeviceTab && visiblePersonalCards.length === 0 && query.trim() && totalRemoteHitCount > 0) {
+          e.preventDefault();
+          selectTab("all");
+          return;
+        }
+        if (!inInput) {
+          e.preventDefault();
+          const curIdx = Math.max(0, orderedTabs.indexOf(activeTab));
+          const delta = e.shiftKey ? -1 : 1;
+          selectTab(orderedTabs[(curIdx + delta + orderedTabs.length) % orderedTabs.length]);
+          return;
+        }
+      }
+
+      // Layered Escape: 1. Menu/Popover/Quick Look -> 2. Clear Search -> 3. Clear Selection -> 4. Dismiss
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (ctxMenu || overflowOpen || typeMenuOpen || quickLookId) {
+          setCtxMenu(null);
+          setOverflowOpen(false);
+          setTypeMenuOpen(false);
+          setQuickLookId(null);
+          return;
+        }
+        if (query) {
+          onQueryChange("");
+          return;
+        }
+        if (selectedIds.length > 0) {
+          setSelectedIds([]);
+          return;
+        }
+        onDismiss();
+        return;
+      }
+
+      // Arrow left/right navigation (Shift+Arrow extends multi-select)
+      if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && !inInput && activeTab !== "team") {
+        if (visiblePersonalCards.length === 0) return;
+        e.preventDefault();
+        const idx = Math.max(0, visiblePersonalCards.findIndex((c) => c.id === focusedId));
+        const delta = e.key === "ArrowRight" ? 1 : -1;
+        const nextIdx = Math.max(0, Math.min(visiblePersonalCards.length - 1, idx + delta));
+        const nextCard = visiblePersonalCards[nextIdx];
+        if (nextCard) {
+          setFocusedId(nextCard.id);
+          if (e.shiftKey) {
+            setSelectedIds((prev) => (prev.includes(nextCard.id) ? prev : [...prev, nextCard.id]));
+          }
+        }
+        return;
+      }
+
+      // Enter: Paste focused card
+      if (e.key === "Enter" && !inInput && focusedId) {
+        if (activeTab === "team") {
+          const found = visibleTeamItems.find((t) => t.item.team_item_id === focusedId);
+          if (found) {
+            e.preventDefault();
+            void api.copyValue(found.item.preview_text, null);
+            showToast(`Copied "${found.item.file_name || "Team clip"}" (Team Inbox isolated)`);
+          }
+          return;
+        }
+        const card = itemById.get(focusedId);
+        if (card) {
+          e.preventDefault();
+          const originDev = deviceById.get(card.origin_device_id);
+          const uncachedOfflineLarge =
+            !card.blob_cached_locally &&
+            card.total_size_bytes > TEN_MB &&
+            originDev &&
+            !originDev.online;
+          if (uncachedOfflineLarge) {
+            showToast(`Needs ${originDev.display_name} online · ${formatBytes(card.total_size_bytes)}`);
+            return;
+          }
+          onPasteItem(card, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey });
+        }
+        return;
+      }
+
+      // Shift+Space: Toggle focused card selection
+      if (e.key === " " && e.shiftKey && !inInput && focusedId && activeTab !== "team") {
+        e.preventDefault();
+        toggleSelectId(focusedId);
+        return;
+      }
+
+      // Space (empty search): Read-Only Quick Look magnifier (CD-08)
+      if (e.key === " " && !e.shiftKey && !query && !inInput && focusedId && activeTab !== "team") {
+        e.preventDefault();
+        setQuickLookId((cur) => (cur === focusedId ? null : focusedId));
+        return;
+      }
+
+      // CD-03 Strict Type-Anywhere Law: ALL bare letters/digits/symbols focus & filter Search!
+      if (!inInput && !mod && !e.altKey && !e.ctrlKey && e.key.length === 1) {
+        e.preventDefault();
+        onQueryChange(query + e.key);
+        searchInputRef.current?.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    tabPlan.visible,
+    tabPlan.overflow.length,
+    tabState?.zero_clip_devices.length,
+    tabState?.archived_devices.length,
+    showTeamTab,
+    activeTab,
+    isMac,
+    isDeviceTab,
+    visiblePersonalCards,
+    visibleTeamItems,
+    focusedId,
+    selectedIds.length,
+    query,
+    totalRemoteHitCount,
+    ctxMenu,
+    overflowOpen,
+    typeMenuOpen,
+    quickLookId,
+    bareDigitsFastPaste,
+    itemById,
+    deviceById,
+    cycleSpace,
+    onSwitchToStack,
+    onEscalateMain,
+    handleShareToTeam,
+    handleLoadSelectionToStack,
+    selectTab,
+    onPasteItem,
+    onPinItem,
+    onDeleteItem,
+    toggleSelectId,
+    onQueryChange,
+    onDismiss,
+    showToast,
+  ]);
+
+  // Drag-out from card (drops shelf opacity to 0.45 + stages temp blobs for 15m purge)
+  const handleCardDragStart = (e: DragEvent<HTMLElement>, item: PasteItemDto) => {
+    const ids = selectedIds.includes(item.id) ? selectedIds : [item.id];
+    setIsDraggingOut(true);
+    e.dataTransfer.setData("text/plain", item.preview_text || item.file_name || item.id);
+    e.dataTransfer.setData("application/x-unisync-clip-ids", JSON.stringify(ids));
+    e.dataTransfer.effectAllowed = "copyMove";
+    void api.stageItemsForDrag(ids).catch(() => {});
+  };
+
+  const handleCardDragEnd = () => {
+    setIsDraggingOut(false);
+    setDragTargetDevId(null);
+  };
+
+  // Drag-onto-device-tab beam handler
+  const handleTabDrop = (e: DragEvent<HTMLButtonElement>, targetDev: DeviceTabDto) => {
+    e.preventDefault();
+    setDragTargetDevId(null);
+    setIsDraggingOut(false);
+    const clipIdsRaw = e.dataTransfer.getData("application/x-unisync-clip-ids");
+    if (clipIdsRaw) {
+      try {
+        const ids = JSON.parse(clipIdsRaw) as string[];
+        showToast(
+          targetDev.online
+            ? `Beaming ${ids.length} clip${ids.length === 1 ? "" : "s"} → ${targetDev.display_name}`
+            : `Queued ${ids.length} clip${ids.length === 1 ? "" : "s"} for ${targetDev.display_name} (offline)`,
+        );
+      } catch {
+        // ignore parse error
+      }
+      return;
+    }
+    const droppedFiles = Array.from(e.dataTransfer.files || []);
+    if (droppedFiles.length > 0) {
+      showToast(`Initiating QUIC transfer (${droppedFiles.length} file${droppedFiles.length === 1 ? "" : "s"}) → ${targetDev.display_name}`);
+    }
+  };
+
+  const handleDeviceContextMenu = (e: ReactMouseEvent<HTMLButtonElement>, dev: DeviceTabDto) => {
+    e.preventDefault();
+    setCtxMenu({
+      device: dev,
+      x: Math.min(e.clientX, Math.max(24, viewportW - 220)),
+      y: Math.max(12, e.clientY - 140),
+      renaming: false,
+      renameDraft: dev.display_name,
+    });
+  };
+
+  const onlinePeerCount = useMemo(
+    () => eligibleDevices.filter((d) => d.online).length,
+    [eligibleDevices],
+  );
+  const compactUtil = viewportW < 1040;
+  const quickLookItem = quickLookId ? itemById.get(quickLookId) ?? null : null;
+
+  const targetLabel = targetAppName || "App";
+  const pasteFooterHint = targetIsElevated
+    ? "↵ Copy (Admin)"
+    : canAutoPaste
+      ? `↵ Paste → ${targetLabel}`
+      : "↵ Copy";
+
+  function renderCardBody(item: PasteItemDto, originOffline: boolean) {
+    if (item.otp_info) {
+      const cd = computeOtpCountdown(item.expires_at_ms, nowMs, item.created_ms);
+      const digits = Array.from(item.otp_info.code.replace(/[\s-]/g, ""));
+      const mid = Math.ceil(digits.length / 2);
+      return (
+        <>
+          <div className="trunc" style={{ fontSize: 10.5, color: "var(--ink-2)", fontWeight: 570 }}>
+            {item.otp_info.service_name || "Verification Code"}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+            <div style={{ display: "flex", gap: 2 }}>
+              {digits.slice(0, mid).map((ch, i) => (
+                <span key={`a-${i}`} className="mini-flap">
+                  {ch}
+                </span>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 2 }}>
+              {digits.slice(mid).map((ch, i) => (
+                <span key={`b-${i}`} className="mini-flap">
+                  {ch}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="mono trunc" style={{ fontSize: 9, color: "var(--sig-amber)" }}>
+            {cd.label} · Slot 1 Auto-Pin
+          </div>
+        </>
+      );
+    }
+
+    if (item.primary_type === "Image") {
+      return (
+        <>
+          <div
+            style={{
+              height: 58,
+              borderRadius: 8,
+              overflow: "hidden",
+              border: "1px solid var(--rim-lo)",
+              position: "relative",
+              background: "var(--surface-well)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            {item.thumbnail_data_url ? (
+              <img
+                src={item.thumbnail_data_url}
+                alt={item.file_name || "Screenshot"}
+                style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+              />
+            ) : (
+              <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                Image
+              </span>
+            )}
+            {item.ocr_text && (
+              <span
+                className="mono"
+                style={{
+                  position: "absolute",
+                  right: 5,
+                  bottom: 4,
+                  fontSize: 8.5,
+                  padding: "1px 5px",
+                  borderRadius: 4,
+                  background: "rgba(7,9,12,0.82)",
+                  color: "var(--sig-iris)",
+                }}
+              >
+                OCR
+              </span>
+            )}
+          </div>
+          <div className="trunc" style={{ fontSize: 11, fontWeight: 590 }}>
+            {item.file_name || "Screenshot"}
+          </div>
+        </>
+      );
+    }
+
+    if (item.primary_type === "Color" && item.color_info) {
+      const hex = item.color_info.hex.toUpperCase();
+      const luma = item.color_info.r * 0.299 + item.color_info.g * 0.587 + item.color_info.b * 0.114;
+      return (
+        <>
+          <div
+            style={{
+              height: 40,
+              borderRadius: 8,
+              background: hex,
+              border: "1px solid var(--rim)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "0 9px",
+              color: luma > 150 ? "#0A0C10" : "#F3F5FA",
+            }}
+          >
+            <span className="mono" style={{ fontSize: 13, fontWeight: 720 }}>
+              {hex}
+            </span>
+            <span
+              className="mono"
+              style={{
+                fontSize: 8.5,
+                fontWeight: 700,
+                padding: "1.5px 5px",
+                borderRadius: 99,
+                background: "rgba(255,255,255,0.28)",
+              }}
+            >
+              {Math.round((item.color_info.a / 255) * 100)}%
+            </span>
+          </div>
+          <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-2)" }}>
+            rgb({item.color_info.r}, {item.color_info.g}, {item.color_info.b})
+          </div>
+        </>
+      );
+    }
+
+    if (item.primary_type === "File") {
+      const ext = item.file_name?.split(".").pop()?.toUpperCase().slice(0, 4) || "FILE";
+      const uncachedLarge = !item.blob_cached_locally && item.total_size_bytes > TEN_MB;
+      return (
+        <>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "7px 8px",
+              borderRadius: 9,
+              background: "var(--surface-well)",
+              border: "1px solid var(--rim-lo)",
+            }}
+          >
+            <span
+              className="mono"
+              style={{
+                padding: "5px 6px",
+                borderRadius: 6,
+                background: "var(--sig-rose-sub)",
+                color: "var(--sig-rose)",
+                fontSize: 9.5,
+                fontWeight: 700,
+                flexShrink: 0,
+              }}
+            >
+              {ext}
+            </span>
+            <div style={{ minWidth: 0 }}>
+              <div className="trunc" style={{ fontSize: 11, fontWeight: 600 }}>
+                {item.file_name || item.preview_text || "File"}
+              </div>
+              <div className="mono" style={{ fontSize: 9, color: "var(--ink-3)", marginTop: 1 }}>
+                {formatBytes(item.total_size_bytes)}
+              </div>
+            </div>
+          </div>
+          <div
+            className="mono trunc"
+            style={{
+              fontSize: 9,
+              color: uncachedLarge ? "var(--sig-amber)" : "var(--sig-em)",
+            }}
+          >
+            {uncachedLarge && originOffline
+              ? `Needs ${item.origin_device_name} online · ${formatBytes(item.total_size_bytes)}`
+              : uncachedLarge
+                ? "Metadata-first (>10 MB)"
+                : "Cached locally"}
+          </div>
+        </>
+      );
+    }
+
+    if (item.is_code_snippet) {
+      return (
+        <>
+          <div
+            className="mono"
+            style={{
+              padding: "6px 8px",
+              borderRadius: 8,
+              background: "var(--surface-well)",
+              border: "1px solid var(--rim-lo)",
+              fontSize: 9.5,
+              lineHeight: 1.4,
+              color: "var(--sig-violet)",
+              overflow: "hidden",
+              display: "-webkit-box",
+              WebkitLineClamp: 3,
+              WebkitBoxOrient: "vertical",
+            }}
+          >
+            {item.preview_text}
+          </div>
+          <div className="mono trunc" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+            {item.code_language || "Code snippet"}
+          </div>
+        </>
+      );
+    }
+
+    if (item.primary_type === "Url") {
+      let host = item.preview_text;
+      let utms = 0;
+      try {
+        const u = new URL(item.preview_text.trim());
+        host = u.hostname.replace(/^www\./, "");
+        for (const k of u.searchParams.keys()) {
+          if (/^(utm_|fbclid|gclid)/i.test(k)) utms++;
+        }
+      } catch {
+        // keep preview_text
+      }
+      return (
+        <>
+          <div
+            style={{
+              fontSize: 11.5,
+              fontWeight: 610,
+              lineHeight: 1.3,
+              display: "-webkit-box",
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: "vertical",
+              overflow: "hidden",
+            }}
+          >
+            {item.url_title || host}
+          </div>
+          <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-em)" }}>
+            {host}
+          </div>
+          {utms > 0 && (
+            <div className="mono trunc" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+              -{utms} UTM tracker{utms === 1 ? "" : "s"} stripped
+            </div>
+          )}
+        </>
+      );
+    }
+
+    return (
+      <div
+        style={{
+          fontSize: 11,
+          color: "var(--ink-1)",
+          lineHeight: 1.42,
+          display: "-webkit-box",
+          WebkitLineClamp: 4,
+          WebkitBoxOrient: "vertical",
+          overflow: "hidden",
+        }}
+      >
+        {item.preview_text}
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ position: "relative", width: "100%", maxWidth: 1440, margin: "0 auto" }}>
+      {/* Anchored +N Device Overflow Picker */}
+      {overflowOpen && (
+        <DeviceOverflowPicker
+          devices={tabPlan.overflow}
+          zeroClipDevices={tabState?.zero_clip_devices ?? []}
+          archivedDevices={tabState?.archived_devices ?? []}
+          activeDeviceId={isDeviceTab ? activeTab : null}
+          search={overflowSearch}
+          onSearchChange={setOverflowSearch}
+          onSelectDevice={(dev) => {
+            setEphemeralDevId(dev.device_id);
+            setUtilityTab(null);
+            onActiveDeviceChange(dev.device_id);
+            setOverflowOpen(false);
+          }}
+          onTogglePin={(dev) => {
+            void api
+              .setDeviceTabPref({
+                device_id: dev.device_id,
+                is_pinned_tab: !dev.is_pinned_tab,
+              })
+              .then(() => onRefresh?.());
+          }}
+          onClose={() => setOverflowOpen(false)}
+        />
+      )}
+
+      {/* CD-08 Read-Only Space Quick Look Magnifier */}
+      {quickLookItem && (
+        <QuickLookMagnifier
+          item={quickLookItem}
+          onPaste={(it) => {
+            setQuickLookId(null);
+            onPasteItem(it, { plainTextOnly: false, autoPaste: true });
+          }}
+          onInspectInMain={(id) => {
+            setQuickLookId(null);
+            onEscalateMain(id);
+          }}
+          onCopyOcr={(text) => {
+            void api.copyValue(text, null);
+            showToast("Copied OCR text to clipboard");
+          }}
+          onClose={() => setQuickLookId(null)}
+        />
+      )}
+
+      {/* Right-Click Context Menu on Device Tabs */}
+      {ctxMenu && (
+        <div
+          className="dropdown-menu"
+          style={{
+            position: "fixed",
+            left: ctxMenu.x,
+            top: ctxMenu.y,
+            zIndex: 80,
+            minWidth: 210,
+          }}
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {ctxMenu.renaming ? (
+            <form
+              style={{ display: "flex", gap: 4, padding: 4 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                const nextName = ctxMenu.renameDraft.trim();
+                if (nextName) {
+                  const p = ctxMenu.device.is_self
+                    ? api.setDeviceName(nextName)
+                    : api.setDeviceTabPref({
+                        device_id: ctxMenu.device.device_id,
+                        local_alias: nextName,
+                      });
+                  void p.then(() => {
+                    showToast(`Renamed tab to ${nextName}`);
+                    onRefresh?.();
+                  });
+                }
+                setCtxMenu(null);
+              }}
+            >
+              <input
+                type="text"
+                value={ctxMenu.renameDraft}
+                autoFocus
+                onChange={(e) =>
+                  setCtxMenu((prev) => (prev ? { ...prev, renameDraft: e.target.value } : null))
+                }
+                style={{
+                  flex: 1,
+                  fontSize: 11,
+                  padding: "3px 6px",
+                  borderRadius: 6,
+                  background: "var(--surface-well)",
+                  border: "1px solid var(--rim-hi)",
+                }}
+              />
+              <button type="submit" className="btn xs pri">
+                Save
+              </button>
+            </form>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="dropdown-item"
+                onClick={() =>
+                  setCtxMenu((prev) => (prev ? { ...prev, renaming: true } : null))
+                }
+              >
+                <span>Rename Device…</span>
+              </button>
+              <button
+                type="button"
+                className="dropdown-item"
+                onClick={() => {
+                  const dev = ctxMenu.device;
+                  void api
+                    .setDeviceTabPref({
+                      device_id: dev.device_id,
+                      is_pinned_tab: !dev.is_pinned_tab,
+                    })
+                    .then(() => {
+                      showToast(dev.is_pinned_tab ? "Unpinned device tab" : "Pinned device tab to Zone B");
+                      onRefresh?.();
+                    });
+                  setCtxMenu(null);
+                }}
+              >
+                <span>{ctxMenu.device.is_pinned_tab ? "Unpin Tab" : "Pin Tab"}</span>
+                <PinIcon active={ctxMenu.device.is_pinned_tab} size={11} />
+              </button>
+              <div style={{ padding: "5px 8px", display: "flex", flexDirection: "column", gap: 5 }}>
+                <span className="caps">Hardware Tint</span>
+                <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                  {DEVICE_TINTS.map((t) => (
+                    <button
+                      key={t.slot}
+                      type="button"
+                      title={t.name}
+                      aria-label={`Set tint ${t.name}`}
+                      style={{
+                        width: 15,
+                        height: 15,
+                        borderRadius: 99,
+                        background: resolveDeviceTintColor(t.slot),
+                        border:
+                          ctxMenu.device.color_slot === t.slot
+                            ? "2px solid var(--sig-pearl)"
+                            : "1px solid var(--rim)",
+                      }}
+                      onClick={() => {
+                        void api
+                          .setDeviceTabPref({
+                            device_id: ctxMenu.device.device_id,
+                            color_slot: t.slot,
+                          })
+                          .then(() => onRefresh?.());
+                        setCtxMenu(null);
+                      }}
+                    />
+                  ))}
+                </div>
+              </div>
+              {selectedIds.length > 0 && (
+                <button
+                  type="button"
+                  className="dropdown-item"
+                  onClick={() => {
+                    showToast(`Beaming ${selectedIds.length} clips → ${ctxMenu.device.display_name}`);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span>Beam Selection ({selectedIds.length})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="dropdown-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  onEscalateMain();
+                }}
+              >
+                <span>View in Main App</span>
+                <ArrowUpRightIcon size={11} />
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      <section
+        className={`quick-shelf-drawer${selectedIds.length > 0 ? " qs-has-sel" : ""}${
+          isDraggingOut ? " dragging-out" : ""
+        }`}
+        style={{
+          position: "relative",
+          left: "auto",
+          right: "auto",
+          bottom: "auto",
+          opacity: isDraggingOut ? 0.45 : 1,
+        }}
+        aria-label="Quick Shelf bottom overlay"
+        onClick={() => {
+          if (ctxMenu) setCtxMenu(null);
+        }}
+      >
+        {/* ROW 1 (44px): 3-Zone Bounded Strip — ZERO scroll, ZERO Select toggle, ZERO Main button (CD-10) */}
+        <div className="qs-row1">
+          <div className="qs-zones">
+            {/* Zone A: Space Pill (CD-18) + All Anchor */}
+            {spacesEnabled && (
+              <button
+                type="button"
+                className={`qs-space-btn ${effectiveSpace}`}
+                title={
+                  workSafe
+                    ? "Work Safe locked (Personal hidden)"
+                    : `Switch Space: Work → Personal → Both (${modSymbol}\`)`
+                }
+                onClick={cycleSpace}
+              >
+                {workSafe ? (
+                  <LockIcon size={11} />
+                ) : (
+                  <SpaceGlyph space={effectiveSpace} size={9} />
+                )}
+                <span>
+                  {effectiveSpace === "work"
+                    ? "Work"
+                    : effectiveSpace === "personal"
+                      ? "Personal"
+                      : "Both"}
+                </span>
+                <ChevronDownIcon size={10} />
+              </button>
+            )}
+
+            <button
+              type="button"
+              className={`qs-tab${activeTab === "all" ? " on" : ""}`}
+              title={`All Personal devices (${isMac ? "⌃0" : "Alt+0"})`}
+              onClick={() => selectTab("all")}
+            >
+              <span>All</span>
+            </button>
+
+            <span className="qs-vdiv" aria-hidden="true" />
+
+            {/* Zone B: Bounded Device Tabs K=2..5 + Slot-K Replacement + Conditional +N */}
+            {tabPlan.visible.map((dev, idx) => {
+              const isSelected = activeTab === dev.device_id;
+              const isEphemeral = tabPlan.activeEphemeral === dev.device_id;
+              const tint = resolveDeviceTintColor(dev.color_slot);
+              const shortcutHint = isMac ? `⌃${idx + 1}` : `Alt+${idx + 1}`;
+              return (
+                <button
+                  key={dev.device_id}
+                  type="button"
+                  className={`qs-tab${isSelected ? " on" : ""}${isEphemeral ? " ephemeral" : ""}${
+                    dragTargetDevId === dev.device_id ? " drag-target" : ""
+                  }`}
+                  title={`${dev.display_name} · ${dev.online ? "Online" : "Offline"} (${shortcutHint}) · Right-click for options`}
+                  onClick={() => selectTab(dev.device_id)}
+                  onContextMenu={(e) => handleDeviceContextMenu(e, dev)}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragTargetDevId(dev.device_id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragTargetDevId === dev.device_id) setDragTargetDevId(null);
+                  }}
+                  onDrop={(e) => handleTabDrop(e, dev)}
+                >
+                  <span
+                    style={{
+                      color: tint,
+                      opacity: dev.online ? 1 : 0.5,
+                      display: "inline-flex",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <PlatformIcon
+                      platform={dev.platform}
+                      active={isSelected}
+                      size={13}
+                      color={tint}
+                    />
+                  </span>
+                  <span className={`dot${dev.online ? "" : " off"}`} aria-hidden="true" />
+                  <span className="dev-lbl">{dev.display_name}</span>
+                  {isEphemeral ? (
+                    <span
+                      role="button"
+                      tabIndex={-1}
+                      title="Pin this device into Zone B"
+                      style={{ color: "var(--sig-em)", display: "inline-flex" }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void api
+                          .setDeviceTabPref({ device_id: dev.device_id, is_pinned_tab: true })
+                          .then(() => {
+                            setEphemeralDevId(null);
+                            showToast(`Pinned ${dev.display_name} to Zone B`);
+                            onRefresh?.();
+                          });
+                      }}
+                    >
+                      <PinIcon active size={11} />
+                    </span>
+                  ) : dev.is_pinned_tab ? (
+                    <span style={{ color: "var(--ink-3)", display: "inline-flex" }}>
+                      <PinIcon size={10} />
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+
+            {(tabPlan.overflow.length > 0 ||
+              (tabState?.zero_clip_devices.length ?? 0) > 0 ||
+              (tabState?.archived_devices.length ?? 0) > 0) && (
+              <button
+                type="button"
+                className={`qs-tab${overflowOpen ? " on" : ""}`}
+                title={`More devices (${modSymbol}D)`}
+                onClick={() => {
+                  setOverflowOpen((v) => !v);
+                  setTypeMenuOpen(false);
+                }}
+              >
+                <span className="mono" style={{ fontWeight: 650 }}>
+                  +{Math.max(1, tabPlan.overflow.length + (tabState?.zero_clip_devices.length ?? 0))}
+                </span>
+                <ChevronDownIcon size={10} />
+              </button>
+            )}
+
+            <span className="qs-vdiv" aria-hidden="true" />
+
+            {/* Zone C: Pinned + Progressively Disclosed Team Inbox */}
+            <button
+              type="button"
+              className={`qs-tab${activeTab === "pinned" ? " on" : ""}`}
+              title={`Pinned snippets (${modSymbol}⇧P)`}
+              onClick={() => selectTab("pinned")}
+            >
+              <PinIcon active={activeTab === "pinned"} size={12} />
+              {!compactUtil && <span>Pinned</span>}
+            </button>
+
+            {showTeamTab && (
+              <button
+                type="button"
+                className={`qs-tab team-tab${activeTab === "team" ? " on" : ""}`}
+                title={`Isolated Team Inbox (${modSymbol}⇧I)`}
+                onClick={() => selectTab("team")}
+              >
+                <TeamDiamondMark size={10} />
+                {!compactUtil && <span>Team Inbox</span>}
+                {unreadTeamCount > 0 && <span className="badge-cnt">{unreadTeamCount}</span>}
+              </button>
+            )}
+          </div>
+
+          {/* Right Tools: Type-Anywhere Search + Type Filter ONLY (CD-10) */}
+          <div className="qs-tools">
+            <label className="qs-search">
+              <SearchIcon size={12} color="var(--ink-3)" />
+              {activeDeviceObj && (
+                <span className="qs-scope-chip">
+                  <span className="trunc">{activeDeviceObj.display_name}</span>
+                  <button
+                    type="button"
+                    aria-label="Clear device filter"
+                    style={{ color: "var(--ink-3)", lineHeight: 1 }}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      selectTab("all");
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={query}
+                onChange={(e) => onQueryChange(e.target.value)}
+                placeholder={activeDeviceObj ? "Search…" : "Search all…"}
+                aria-label="Search Quick Shelf"
+              />
+              {isDeviceTab &&
+                query.trim() &&
+                visiblePersonalCards.length > 0 &&
+                totalRemoteHitCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn xs"
+                    style={{ height: 18, padding: "0 5px", fontSize: 9 }}
+                    title="Also found matches on other devices"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      selectTab("all");
+                    }}
+                  >
+                    All ({visiblePersonalCards.length + totalRemoteHitCount})
+                  </button>
+                )}
+            </label>
+
+            <button
+              type="button"
+              className={`btn sm icon-only${typeFilter !== "all" || typeMenuOpen ? " pri" : ""}`}
+              title="Filter by content type"
+              aria-label="Filter by content type"
+              onClick={() => {
+                setTypeMenuOpen((v) => !v);
+                setOverflowOpen(false);
+              }}
+            >
+              <FilterIcon active={typeFilter !== "all"} size={13} />
+            </button>
+
+            {typeMenuOpen && (
+              <div className="dropdown-menu" style={{ bottom: "calc(100% + 6px)", top: "auto", right: 0 }}>
+                {TYPE_FILTER_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`dropdown-item${typeFilter === opt.id ? " on" : ""}`}
+                    onClick={() => {
+                      setTypeFilter(opt.id);
+                      setTypeMenuOpen(false);
+                    }}
+                  >
+                    <span>{opt.label}</span>
+                    {typeFilter === opt.id && <CheckIcon size={11} />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ROW 2 (188px): Context-Adaptive 216x164px Card Rail (or Privacy Veil / Escape Rail) */}
+        <div className="qs-row2">
+          {privacyVeil ? (
+            <div className="qs-veil-rail" style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 14 }}>
+              <LockIcon active size={20} color="var(--sig-amber)" />
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 620 }}>Privacy Veil Engaged</div>
+                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+                  Clipboard optically shielded for screen sharing.
+                </div>
+              </div>
+              {onUnveil && (
+                <button type="button" className="btn sm pri" onClick={onUnveil}>
+                  Resume Live Sync
+                </button>
+              )}
+            </div>
+          ) : activeTab === "team" ? (
+            visibleTeamItems.length === 0 ? (
+              <div className="qs-escape-rail">
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 620 }}>Team Inbox is clear</div>
+                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+                    Accepted push-only LAN Team bundles appear here isolated from My Clips.
+                  </div>
+                </div>
+                <button type="button" className="btn sm" onClick={() => selectTab("all")}>
+                  Back to Personal
+                </button>
+              </div>
+            ) : (
+              visibleTeamItems.map(({ item, bundle }) => (
+                <article
+                  key={item.team_item_id}
+                  className={`qs-card${focusedId === item.team_item_id ? " focused" : ""}`}
+                  onClick={() => {
+                    setFocusedId(item.team_item_id);
+                    void api.copyValue(item.preview_text, null);
+                    showToast(`Copied "${item.file_name || "Team item"}" (Team Inbox isolated)`);
+                  }}
+                >
+                  <div className="qs-card-hairline" style={{ background: "var(--sig-cyan)" }} />
+                  <header className="qs-card-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                      <TeamDiamondMark size={9} />
+                      <span className="caps trunc" style={{ color: "var(--sig-cyan)" }}>
+                        {bundle.team_circle_name}
+                      </span>
+                    </div>
+                    <span className="mono" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+                      {formatBytes(item.total_size_bytes)}
+                    </span>
+                  </header>
+                  <div className="qs-card-body">
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        display: "-webkit-box",
+                        WebkitLineClamp: 3,
+                        WebkitBoxOrient: "vertical",
+                        overflow: "hidden",
+                      }}
+                    >
+                      {item.file_name || item.preview_text}
+                    </div>
+                  </div>
+                  <footer className="qs-card-foot" style={{ fontSize: 10, color: "var(--ink-2)" }}>
+                    <span className="trunc">{bundle.sender_display_name}</span>
+                    <button
+                      type="button"
+                      className="btn xs cyan"
+                      style={{ height: 18, fontSize: 9, padding: "0 5px" }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void api.promoteTeamItem(item.team_item_id).then(() => {
+                          showToast("Saved to My Clips");
+                          onRefresh?.();
+                        });
+                      }}
+                    >
+                      {item.promoted_paste_id ? "Saved" : "Save"}
+                    </button>
+                  </footer>
+                </article>
+              ))
+            )
+          ) : visiblePersonalCards.length === 0 ? (
+            <div className="qs-escape-rail">
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 620 }}>
+                  {activeDeviceObj
+                    ? `No matches in ${activeDeviceObj.display_name}`
+                    : "No clips match this view"}
+                </div>
+                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+                  {isDeviceTab && totalRemoteHitCount > 0
+                    ? `Found ${totalRemoteHitCount} clip${totalRemoteHitCount === 1 ? "" : "s"} on ${remoteHits
+                        .slice(0, 2)
+                        .map((h) => h.device_name)
+                        .join(" & ")} — Press Tab to Search All`
+                    : "Try clearing search or switching filters."}
+                </div>
+              </div>
+              {isDeviceTab && totalRemoteHitCount > 0 ? (
+                <button type="button" className="btn sm pri" onClick={() => selectTab("all")}>
+                  <span>Search All ({totalRemoteHitCount})</span>
+                  <span className="kbd" style={{ marginLeft: 3 }}>
+                    Tab
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    onQueryChange("");
+                    setTypeFilter("all");
+                  }}
+                >
+                  Reset Filter
+                </button>
+              )}
+            </div>
+          ) : (
+            visiblePersonalCards.map((item, idx) => {
+              const ordIdx = selectedIds.indexOf(item.id);
+              const isSelected = ordIdx !== -1;
+              const originDev = deviceById.get(item.origin_device_id);
+              const originOnline = originDev ? originDev.online : true;
+              const devTint = resolveDeviceTintColor(
+                originDev ? originDev.color_slot : getDeviceTintSlot(item.origin_device_id),
+              );
+              const showTopHairline = !isDeviceTab;
+
+              return (
+                <article
+                  key={item.id}
+                  className={`qs-card${focusedId === item.id ? " focused" : ""}${
+                    isSelected ? " selected" : ""
+                  }`}
+                  draggable
+                  onDragStart={(e) => handleCardDragStart(e, item)}
+                  onDragEnd={handleCardDragEnd}
+                  onMouseEnter={() => setFocusedId(item.id)}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                      toggleSelectId(item.id);
+                      return;
+                    }
+                    setFocusedId(item.id);
+                    const uncachedOfflineLarge =
+                      !item.blob_cached_locally &&
+                      item.total_size_bytes > TEN_MB &&
+                      !originOnline;
+                    if (uncachedOfflineLarge) {
+                      showToast(`Needs ${item.origin_device_name} online · ${formatBytes(item.total_size_bytes)}`);
+                      return;
+                    }
+                    onPasteItem(item, { plainTextOnly: false, autoPaste: !e.altKey });
+                  }}
+                >
+                  {showTopHairline && (
+                    <div className="qs-card-hairline" style={{ background: devTint }} />
+                  )}
+
+                  <header className="qs-card-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: 99,
+                          background: contentDotColor(item),
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span className="caps trunc" style={{ color: "var(--ink-2)" }}>
+                        {cardTypeLabel(item)}
+                      </span>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="btn xs icon-only"
+                        style={{ width: 18, height: 18, border: "none", color: "var(--ink-3)" }}
+                        title="Read-only Quick Look (Space)"
+                        aria-label="Quick Look"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setQuickLookId(item.id);
+                        }}
+                      >
+                        <EyeIcon size={11} />
+                      </button>
+
+                      {idx < 9 && (
+                        <span className="kbd qs-keycap">
+                          {isMac ? `⌘${idx + 1}` : `^${idx + 1}`}
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        className={`qs-ord-chk qs-chk-wrap${isSelected ? " on" : ""}`}
+                        title={`Select across tabs (${modSymbol}+Click or ⇧Space)`}
+                        aria-label={isSelected ? `Deselect item ${ordIdx + 1}` : "Select item"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelectId(item.id);
+                        }}
+                      >
+                        {isSelected ? ordIdx + 1 : ""}
+                      </button>
+                    </div>
+                  </header>
+
+                  <div className="qs-card-body">{renderCardBody(item, !originOnline)}</div>
+
+                  <footer className="qs-card-foot" style={{ fontSize: 10, color: "var(--ink-2)" }}>
+                    {isDeviceTab ? (
+                      <>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                          <span className="trunc" style={{ color: "var(--ink-1)", fontWeight: 580 }}>
+                            {item.source_app_name || "Clipboard"}
+                          </span>
+                          <span style={{ opacity: 0.4 }}>·</span>
+                          <span className="mono" style={{ color: "var(--ink-3)" }}>
+                            {formatTimeAgoShort(item.updated_ms, nowMs)}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          <span className="mono" style={{ color: "var(--ink-3)" }}>
+                            {clipTelemetry(item)}
+                          </span>
+                          <span className="mono" style={{ color: "var(--sig-em)" }}>
+                            ✓✓
+                          </span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                          <span
+                            style={{
+                              color: devTint,
+                              opacity: originOnline ? 1 : 0.5,
+                              display: "inline-flex",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <PlatformIcon
+                              platform={originDev?.platform || "Desktop"}
+                              size={12}
+                              color={devTint}
+                            />
+                          </span>
+                          <span className={`dot${originOnline ? "" : " off"}`} style={{ width: 5, height: 5 }} />
+                          <span className="trunc">{originDev?.display_name || item.origin_device_name}</span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          <span className="mono" style={{ color: "var(--ink-3)" }}>
+                            {formatTimeAgoShort(item.updated_ms, nowMs)}
+                          </span>
+                          <span className="mono" style={{ color: "var(--sig-em)" }}>
+                            ✓✓
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </footer>
+                </article>
+              );
+            })
+          )}
+        </div>
+
+        {/* ROW 3 (36px): CD-06 & CD-07 In-Place Footer Morph (ZERO height jump!) */}
+        {selectedIds.length > 0 ? (
+          <footer className="qs-row3 morph-sel" aria-label="Multi-select action dock">
+            <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+              <span className="dot cyan" aria-hidden="true" />
+              <span className="mono trunc" style={{ fontWeight: 660, color: "var(--ink-1)" }}>
+                {selectedIds.length} selected · {selectionMeta.deviceCount} device
+                {selectionMeta.deviceCount === 1 ? "" : "s"}
+              </span>
+              <button
+                type="button"
+                className="btn xs icon-only"
+                title="Clear selection (Esc)"
+                aria-label="Clear selection"
+                onClick={() => setSelectedIds([])}
+              >
+                <CloseIcon size={10} />
+              </button>
+              {selectionMeta.secretCount > 0 && (
+                <span
+                  className="btn xs amb"
+                  style={{ cursor: "default" }}
+                  title="Sensitive Item Shield will auto-exclude secrets in Team Dispatch"
+                >
+                  <ShieldWarningIcon size={11} color="var(--sig-amber)" />
+                  <span>
+                    {selectionMeta.secretCount} secret{selectionMeta.secretCount === 1 ? "" : "s"} excluded
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+              {selectedIds.length >= 2 && (
+                <button
+                  type="button"
+                  className="btn sm em"
+                  title={`Load selected clips into FIFO Paste Stack (${modSymbol}⇧E)`}
+                  onClick={handleLoadSelectionToStack}
+                >
+                  <LayersIcon active size={11} />
+                  <span>Load Stack</span>
+                  <span className="mono hide-sm" style={{ opacity: 0.75 }}>
+                    {modSymbol}⇧E
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn sm"
+                title="Pin or unpin selected clips"
+                onClick={handleBatchPin}
+              >
+                <PinIcon size={11} />
+                <span>Pin</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn sm rose"
+                title="Delete selected clips"
+                onClick={handleBatchDelete}
+              >
+                <TrashIcon size={11} />
+                <span>Del</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn sm cyan-pri"
+                title={`Open Split-Route Team Dispatch Studio (${modSymbol}⇧S)`}
+                onClick={handleShareToTeam}
+              >
+                <TeamDiamondMark size={10} />
+                <span>Share to Team ({selectedIds.length})…</span>
+                <span className="mono hide-sm" style={{ opacity: 0.75 }}>
+                  {modSymbol}⇧S
+                </span>
+              </button>
+            </div>
+          </footer>
+        ) : (
+          <footer className="qs-row3">
+            <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ink-2)", minWidth: 0 }}>
+              {toastMsg ? (
+                <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
+                  {toastMsg}
+                </span>
+              ) : activeDeviceObj && !activeDeviceObj.online ? (
+                <>
+                  <span className="dot off" aria-hidden="true" />
+                  <span className="mono trunc">
+                    {activeDeviceObj.display_name} · Offline · {activeDeviceObj.total_clips} clips
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="dot" aria-hidden="true" />
+                  <span className="mono trunc">
+                    Direct LAN · {onlinePeerCount}/{Math.max(1, eligibleDevices.length)} online
+                  </span>
+                </>
+              )}
+            </div>
+
+            <div className="mono hide-md" style={{ color: "var(--ink-3)", fontSize: 10 }}>
+              {pasteFooterHint} · ⇧↵ Plain · ␣ Look · ⇧␣ Select
+            </div>
+
+            <button
+              type="button"
+              className="btn xs"
+              title={`Open in Main Split (${modSymbol}O)`}
+              onClick={() => onEscalateMain(focusedId ?? undefined)}
+            >
+              <ArrowUpRightIcon size={11} />
+              <span>Main</span>
+            </button>
+          </footer>
+        )}
+      </section>
+    </div>
+  );
+}

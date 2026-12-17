@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 use unisync_protocol::{
-    CircleSnapshot, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteType, ReplicaState,
-    SharingScope, SmartLens,
+    CircleAction, CircleSnapshot, DeviceId, DeviceProfile, HlcTimestamp, PasteMutation,
+    PasteRecord, PasteType, PlatformKind, ReplicaState, SharingScope, SmartLens, SpaceId,
 };
 use uuid::Uuid;
 
@@ -56,6 +56,185 @@ pub struct SearchFilter {
     pub pinned_only: bool,
     pub limit: u32,
     pub offset: u32,
+}
+
+/// Ordering policy for clipboard history queries (`CD-14`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    /// Main Split default: pinned items first, then reverse chronological.
+    #[default]
+    PinnedFirst,
+    /// Quick Shelf / Copied Stack: index-backed reverse chronological with active unexpired OTP
+    /// promoted to Slot 1 (`index 0`) when `offset == 0`.
+    ChronologicalOnly,
+}
+
+/// Extended search filter adding Quick Shelf Device Tab scoping, UniSync Spaces filtering,
+/// and `SortOrder` while keeping [`SearchFilter`]'s 8 public fields 100% backward compatible.
+#[derive(Debug, Clone, Default)]
+pub struct ShelfSearchFilter {
+    pub query: Option<String>,
+    pub tag: Option<String>,
+    pub paste_type: Option<PasteType>,
+    pub smart_lens: Option<SmartLens>,
+    pub active_otp_only: bool,
+    pub pinned_only: bool,
+    pub limit: u32,
+    pub offset: u32,
+    pub origin_device_id: Option<DeviceId>,
+    pub space_id: Option<SpaceId>,
+    pub sort_order: SortOrder,
+}
+
+pub type ExtendedSearchFilter = ShelfSearchFilter;
+
+impl From<SearchFilter> for ShelfSearchFilter {
+    fn from(f: SearchFilter) -> Self {
+        Self {
+            query: f.query,
+            tag: f.tag,
+            paste_type: f.paste_type,
+            smart_lens: f.smart_lens,
+            active_otp_only: f.active_otp_only,
+            pinned_only: f.pinned_only,
+            limit: f.limit,
+            offset: f.offset,
+            origin_device_id: None,
+            space_id: None,
+            sort_order: SortOrder::PinnedFirst,
+        }
+    }
+}
+
+impl From<&SearchFilter> for ShelfSearchFilter {
+    fn from(f: &SearchFilter) -> Self {
+        Self {
+            query: f.query.clone(),
+            tag: f.tag.clone(),
+            paste_type: f.paste_type,
+            smart_lens: f.smart_lens,
+            active_otp_only: f.active_otp_only,
+            pinned_only: f.pinned_only,
+            limit: f.limit,
+            offset: f.offset,
+            origin_device_id: None,
+            space_id: None,
+            sort_order: SortOrder::PinnedFirst,
+        }
+    }
+}
+
+impl SearchFilter {
+    pub fn into_extended(self) -> ShelfSearchFilter {
+        ShelfSearchFilter::from(self)
+    }
+
+    pub fn with_origin_device(self, device_id: DeviceId) -> ShelfSearchFilter {
+        self.into_extended().with_origin_device(device_id)
+    }
+
+    pub fn with_space(self, space_id: SpaceId) -> ShelfSearchFilter {
+        self.into_extended().with_space(space_id)
+    }
+
+    pub fn with_sort_order(self, sort_order: SortOrder) -> ShelfSearchFilter {
+        self.into_extended().with_sort_order(sort_order)
+    }
+}
+
+impl ShelfSearchFilter {
+    pub fn with_origin_device(mut self, device_id: DeviceId) -> Self {
+        self.origin_device_id = Some(device_id);
+        self
+    }
+
+    pub fn with_space(mut self, space_id: SpaceId) -> Self {
+        self.space_id = Some(space_id);
+        self
+    }
+
+    pub fn with_sort_order(mut self, sort_order: SortOrder) -> Self {
+        self.sort_order = sort_order;
+        self
+    }
+
+    pub fn with_query(mut self, query: impl Into<String>) -> Self {
+        self.query = Some(query.into());
+        self
+    }
+
+    pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
+        self.tag = Some(tag.into());
+        self
+    }
+
+    pub fn with_paste_type(mut self, paste_type: PasteType) -> Self {
+        self.paste_type = Some(paste_type);
+        self
+    }
+
+    pub fn with_smart_lens(mut self, smart_lens: SmartLens) -> Self {
+        self.smart_lens = Some(smart_lens);
+        self
+    }
+
+    pub fn with_active_otp_only(mut self, active_otp_only: bool) -> Self {
+        self.active_otp_only = active_otp_only;
+        self
+    }
+
+    pub fn with_pinned_only(mut self, pinned_only: bool) -> Self {
+        self.pinned_only = pinned_only;
+        self
+    }
+
+    pub fn with_limit(mut self, limit: u32) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn with_offset(mut self, offset: u32) -> Self {
+        self.offset = offset;
+        self
+    }
+}
+
+/// Local-only Quick Shelf device tab customization (`device_tab_prefs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceTabPref {
+    pub device_id: DeviceId,
+    pub local_alias: Option<String>,
+    /// Optional hardware identity palette slot (`0..=7`).
+    pub color_slot: Option<u8>,
+    pub is_pinned_tab: bool,
+    pub pin_order: Option<u8>,
+    pub updated_at_ms: u64,
+}
+
+/// Historical device metadata cached from `CircleSnapshot.epoch_chain` (`device_directory_cache`)
+/// so revoked/archived devices never degrade to raw hex IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceDirectoryEntry {
+    pub device_id: DeviceId,
+    pub last_known_name: String,
+    pub platform: PlatformKind,
+    pub is_revoked: bool,
+    pub revoked_at_ms: Option<u64>,
+    pub last_seen_ms: Option<u64>,
+}
+
+/// Persisted Space auto-routing rule (`space_routing_rules`), shared directly with [`crate::spaces::SpaceRoutingRule`].
+pub type SpaceRoutingRuleRow = crate::spaces::SpaceRoutingRule;
+
+/// Index-only per-device activity summary for Quick Shelf tab scoring (`swarm-01` §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceActivityRow {
+    pub device_id: DeviceId,
+    pub total_clips: usize,
+    pub clips_24h: usize,
+    pub last_clip_ms: u64,
+    pub has_active_otp: bool,
 }
 
 /// Summary counts of active (non-deleted, non-expired) clipboard history.
@@ -118,6 +297,12 @@ fn write_side_index(
     Ok(())
 }
 
+/// Serializes SQLCipher `Connection::open` + `PRAGMA key` + initial `sqlite_master` verification
+/// across threads so concurrent first-open calls cannot race inside libtomcrypt's process-global
+/// cipher/hash/PRNG registration (`sqlcipher_extra_init` / `sqlcipher_ltc_activate`).
+#[cfg(feature = "sqlcipher")]
+static SQLCIPHER_OPEN_LOCK: Mutex<()> = Mutex::new(());
+
 impl Storage {
     /// Opens or creates the database at `path`, applying SQLCipher encryption with `master_key`
     /// when compiled with the default `sqlcipher` feature.
@@ -125,29 +310,49 @@ impl Storage {
         if let Some(parent) = path.as_ref().parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
-        Self::init_connection(conn, master_key)
+        Self::open_and_key(|| Connection::open(path.as_ref()), master_key)
     }
 
     /// Opens an in-memory encrypted database (for fast unit/E2E tests).
     pub fn open_in_memory(master_key: &[u8; 32]) -> Result<Self, StorageError> {
-        let conn = Connection::open_in_memory()?;
-        Self::init_connection(conn, master_key)
+        Self::open_and_key(Connection::open_in_memory, master_key)
     }
 
-    fn init_connection(conn: Connection, master_key: &[u8; 32]) -> Result<Self, StorageError> {
-        #[cfg(feature = "sqlcipher")]
-        {
-            use zeroize::Zeroizing;
+    fn open_and_key<F>(open_fn: F, master_key: &[u8; 32]) -> Result<Self, StorageError>
+    where
+        F: FnOnce() -> rusqlite::Result<Connection>,
+    {
+        let conn = {
+            #[cfg(feature = "sqlcipher")]
+            let _guard = SQLCIPHER_OPEN_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            #[cfg(feature = "sqlcipher")]
             unisync_sqlcipher::init();
-            let hex_key = Zeroizing::new(hex::encode(master_key));
-            let pragma_val = Zeroizing::new(format!("x'{}'", *hex_key));
-            conn.pragma_update(None, "key", pragma_val.as_str())?;
-            // Force immediate key verification on existing DBs
-            let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
-        }
-        #[cfg(not(feature = "sqlcipher"))]
-        let _ = master_key;
+
+            let conn = open_fn()?;
+
+            #[cfg(feature = "sqlcipher")]
+            {
+                use zeroize::Zeroizing;
+                let hex_key = Zeroizing::new(hex::encode(master_key));
+                let pragma_val = Zeroizing::new(format!("x'{}'", *hex_key));
+                conn.pragma_update(None, "key", pragma_val.as_str())?;
+                // Force immediate key verification on existing DBs while libtomcrypt init lock is held
+                let _: i64 =
+                    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+            }
+            #[cfg(not(feature = "sqlcipher"))]
+            let _ = master_key;
+
+            conn
+        };
+
+        Self::init_schema(conn)
+    }
+
+    fn init_schema(conn: Connection) -> Result<Self, StorageError> {
 
         conn.execute_batch(
             r#"
@@ -178,6 +383,8 @@ impl Storage {
                 expires_at_ms INTEGER,
                 is_otp INTEGER NOT NULL DEFAULT 0,
                 otp_normalized_code TEXT,
+                space_id INTEGER NOT NULL DEFAULT 0,
+                is_bridged INTEGER NOT NULL DEFAULT 0,
                 record_cbor BLOB NOT NULL
             );
 
@@ -345,18 +552,61 @@ impl Storage {
                 kept_offline INTEGER NOT NULL DEFAULT 0,
                 cached_bytes INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS device_tab_prefs (
+                device_id TEXT PRIMARY KEY,
+                local_alias TEXT,
+                color_slot INTEGER CHECK (color_slot IS NULL OR (color_slot >= 0 AND color_slot <= 7)),
+                is_pinned_tab INTEGER NOT NULL DEFAULT 0,
+                pin_order INTEGER,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS device_directory_cache (
+                device_id TEXT PRIMARY KEY,
+                last_known_name TEXT NOT NULL,
+                platform INTEGER NOT NULL,
+                is_revoked INTEGER NOT NULL DEFAULT 0,
+                revoked_at_ms INTEGER,
+                last_seen_ms INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS space_routing_rules (
+                rule_id TEXT PRIMARY KEY,
+                match_kind TEXT NOT NULL CHECK (match_kind IN ('app_id','domain','browser_profile','wifi_ssid','os_focus','schedule')),
+                pattern TEXT NOT NULL,
+                target_space INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_space_routing_rules_priority
+                ON space_routing_rules (enabled, priority ASC, rule_id ASC);
             "#,
         )?;
+
+        crate::team_storage::init_team_schema(&conn)?;
 
         let storage = Self {
             conn: Mutex::new(conn),
         };
         storage.migrate_deleted_at_ms()?;
         storage.migrate_otp_columns()?;
+        storage.migrate_space_columns()?;
         storage.migrate_component_sources()?;
         storage.migrate_legacy_blob_access()?;
+        storage.backfill_device_directory_if_empty()?;
         storage.reconcile_tasks_on_startup()?;
         Ok(storage)
+    }
+
+    /// Runs `f` with exclusive access to the underlying SQLCipher connection (used by `team_storage`).
+    pub(crate) fn with_conn<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StorageError>,
+    {
+        let mut conn = self.conn.lock().expect("db lock");
+        f(&mut conn)
     }
 
     /// Flushes and truncates the SQLite WAL file (safe to call on shutdown or before profile backup).
@@ -419,6 +669,67 @@ impl Storage {
             [],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn migrate_space_columns(&self) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let names: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(paste_items)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols
+        };
+        let has_space_id = names.iter().any(|n| n == "space_id");
+        let has_is_bridged = names.iter().any(|n| n == "is_bridged");
+        let tx = conn.transaction()?;
+        if !has_space_id {
+            tx.execute(
+                "ALTER TABLE paste_items ADD COLUMN space_id INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_is_bridged {
+            tx.execute(
+                "ALTER TABLE paste_items ADD COLUMN is_bridged INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        tx.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_paste_active_by_space_origin
+                ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, updated_phys_ms DESC, updated_logical DESC, is_otp, expires_at_ms)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_paste_active_by_origin
+                ON paste_items (is_deleted, local_only_deleted, origin_device_id, updated_phys_ms DESC, updated_logical DESC, is_otp, expires_at_ms)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_paste_active_by_space
+                ON paste_items (is_deleted, local_only_deleted, space_id, updated_phys_ms DESC, updated_logical DESC)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_paste_active_chrono
+                ON paste_items (is_deleted, local_only_deleted, updated_phys_ms DESC, updated_logical DESC)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+            "#,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn backfill_device_directory_if_empty(&self) -> Result<(), StorageError> {
+        let count: i64 = self.conn.lock().expect("db lock").query_row(
+            "SELECT COUNT(*) FROM device_directory_cache",
+            [],
+            |r| r.get(0),
+        )?;
+        if count == 0 {
+            if let Ok(Some(snap)) = self.load_circle_snapshot() {
+                let _ = self.backfill_device_directory_from_snapshot(&snap);
+            }
+        }
         Ok(())
     }
 
@@ -532,7 +843,8 @@ impl Storage {
         Ok(count)
     }
 
-    /// Persists the verified Signed Device Circle snapshot atomically.
+    /// Persists the verified Signed Device Circle snapshot atomically and backfills
+    /// `device_directory_cache` from its `epoch_chain` so revoked device names are preserved.
     pub fn save_circle_snapshot(&self, snapshot: &CircleSnapshot) -> Result<(), StorageError> {
         let mut bytes = Vec::new();
         ciborium::into_writer(snapshot, &mut bytes)
@@ -555,6 +867,7 @@ impl Storage {
             "UPDATE replica_state SET circle_id = ?1 WHERE circle_id = '' AND scope > 0",
             [&circle_id],
         )?;
+        backfill_device_directory_tx(&tx, snapshot)?;
         tx.commit()?;
         Ok(())
     }
@@ -576,6 +889,469 @@ impl Storage {
             }
             None => Ok(None),
         }
+    }
+
+    // ── Device Tab Prefs, Device Directory Cache & Space Routing Rules ─────────────────────────
+
+    /// Reads local Quick Shelf device tab customization for `device_id`.
+    pub fn get_device_tab_pref(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Option<DeviceTabPref>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        type DeviceTabPrefRow = (String, Option<String>, Option<i64>, bool, Option<i64>, i64);
+        let row: Option<DeviceTabPrefRow> = conn
+            .query_row(
+                "SELECT device_id, local_alias, color_slot, is_pinned_tab != 0, pin_order, updated_at_ms
+                 FROM device_tab_prefs WHERE device_id = ?1",
+                params![device_id.to_hex()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((did_s, local_alias, color_slot, is_pinned_tab, pin_order, updated_at_ms)) => {
+                let parsed_id = DeviceId::from_hex(&did_s)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                Ok(Some(DeviceTabPref {
+                    device_id: parsed_id,
+                    local_alias,
+                    color_slot: color_slot.map(|v| v as u8),
+                    is_pinned_tab,
+                    pin_order: pin_order.map(|v| v as u8),
+                    updated_at_ms: updated_at_ms as u64,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Upserts local Quick Shelf tab preferences for a device, enforcing `color_slot <= 7`,
+    /// clean alias validation (`<= 64B`, no control chars), and consistent `pin_order`.
+    pub fn set_device_tab_pref(&self, pref: &DeviceTabPref) -> Result<(), StorageError> {
+        if let Some(slot) = pref.color_slot {
+            if slot > 7 {
+                return Err(StorageError::Corrupt(format!(
+                    "device_tab_prefs.color_slot must be 0..=7, got {slot}"
+                )));
+            }
+        }
+        let normalized_alias: Option<String> = match pref.local_alias.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+                    return Err(StorageError::Corrupt(
+                        "device_tab_prefs.local_alias must be <= 64 UTF-8 bytes without control characters"
+                            .into(),
+                    ));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let effective_pin_order: Option<i64> = if !pref.is_pinned_tab {
+            None
+        } else if let Some(order) = pref.pin_order {
+            Some(order as i64)
+        } else {
+            let next_order: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(pin_order) + 1, 0) FROM device_tab_prefs
+                 WHERE is_pinned_tab = 1 AND device_id != ?1",
+                params![pref.device_id.to_hex()],
+                |r| r.get(0),
+            )?;
+            Some(next_order)
+        };
+
+        tx.execute(
+            "INSERT INTO device_tab_prefs (device_id, local_alias, color_slot, is_pinned_tab, pin_order, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET
+                local_alias = excluded.local_alias,
+                color_slot = excluded.color_slot,
+                is_pinned_tab = excluded.is_pinned_tab,
+                pin_order = excluded.pin_order,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                pref.device_id.to_hex(),
+                normalized_alias.as_deref(),
+                pref.color_slot.map(|v| v as i64),
+                pref.is_pinned_tab as i64,
+                effective_pin_order,
+                pref.updated_at_ms as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_device_tab_pref(&self, device_id: DeviceId) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let changed = conn.execute(
+            "DELETE FROM device_tab_prefs WHERE device_id = ?1",
+            params![device_id.to_hex()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Lists all local device tab preferences ordered by pinned tabs (`pin_order ASC`) first.
+    pub fn list_device_tab_prefs(&self) -> Result<Vec<DeviceTabPref>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT device_id, local_alias, color_slot, is_pinned_tab != 0, pin_order, updated_at_ms
+             FROM device_tab_prefs
+             ORDER BY is_pinned_tab DESC, COALESCE(pin_order, 255) ASC, device_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (did_s, local_alias, color_slot, is_pinned_tab, pin_order, updated_at_ms) = row?;
+            let device_id =
+                DeviceId::from_hex(&did_s).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+            out.push(DeviceTabPref {
+                device_id,
+                local_alias,
+                color_slot: color_slot.map(|v| v as u8),
+                is_pinned_tab,
+                pin_order: pin_order.map(|v| v as u8),
+                updated_at_ms: updated_at_ms as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Walks `snapshot.epoch_chain` (`Create` / `AddMember` / `UpdateProfile` / `RevokeMember`)
+    /// to populate/update `device_directory_cache`, preserving human names for revoked devices.
+    pub fn backfill_device_directory_from_snapshot(
+        &self,
+        snapshot: &CircleSnapshot,
+    ) -> Result<usize, StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let count = backfill_device_directory_tx(&tx, snapshot)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn list_device_directory(&self) -> Result<Vec<DeviceDirectoryEntry>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT device_id, last_known_name, platform, is_revoked != 0, revoked_at_ms, last_seen_ms
+             FROM device_directory_cache
+             ORDER BY is_revoked ASC, COALESCE(last_seen_ms, 0) DESC, device_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (did_s, last_known_name, platform_i, is_revoked, revoked_at_ms, last_seen_ms) =
+                row?;
+            let device_id =
+                DeviceId::from_hex(&did_s).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+            let platform = platform_from_u8(platform_i as u8).ok_or_else(|| {
+                StorageError::Corrupt(format!("invalid PlatformKind: {platform_i}"))
+            })?;
+            out.push(DeviceDirectoryEntry {
+                device_id,
+                last_known_name,
+                platform,
+                is_revoked,
+                revoked_at_ms: revoked_at_ms.map(|v| v as u64),
+                last_seen_ms: last_seen_ms.map(|v| v as u64),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_device_directory_entry(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Option<DeviceDirectoryEntry>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        type DeviceDirectoryRow = (String, String, i64, bool, Option<i64>, Option<i64>);
+        let row: Option<DeviceDirectoryRow> = conn
+            .query_row(
+                "SELECT device_id, last_known_name, platform, is_revoked != 0, revoked_at_ms, last_seen_ms
+                 FROM device_directory_cache WHERE device_id = ?1",
+                params![device_id.to_hex()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((did_s, last_known_name, platform_i, is_revoked, revoked_at_ms, last_seen_ms)) => {
+                let device_id = DeviceId::from_hex(&did_s)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                let platform = platform_from_u8(platform_i as u8).ok_or_else(|| {
+                    StorageError::Corrupt(format!("invalid PlatformKind: {platform_i}"))
+                })?;
+                Ok(Some(DeviceDirectoryEntry {
+                    device_id,
+                    last_known_name,
+                    platform,
+                    is_revoked,
+                    revoked_at_ms: revoked_at_ms.map(|v| v as u64),
+                    last_seen_ms: last_seen_ms.map(|v| v as u64),
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Resolves a human-friendly device name obeying `swarm-01` §2.5 priority:
+    /// 1. `device_tab_prefs.local_alias`
+    /// 2. Live `DeviceProfile.device_name` from `live_members`
+    /// 3. Historical `device_directory_cache.last_known_name` (eliminates raw hex fallback for revoked peers!)
+    /// 4. Final fallback: `Unknown Device · <4-hex>`
+    pub fn resolve_device_name(
+        &self,
+        device_id: DeviceId,
+        live_members: &[DeviceProfile],
+    ) -> String {
+        if let Ok(Some(pref)) = self.get_device_tab_pref(device_id) {
+            if let Some(alias) = pref.local_alias {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        if let Some(member) = live_members.iter().find(|m| m.device_id == device_id) {
+            let trimmed = member.device_name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Ok(Some(entry)) = self.get_device_directory_entry(device_id) {
+            let trimmed = entry.last_known_name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let hex_id = device_id.to_hex();
+        format!("Unknown Device · {}", &hex_id[..4.min(hex_id.len())])
+    }
+
+    /// Upserts a local Space auto-routing rule (`space_routing_rules`).
+    pub fn upsert_space_routing_rule(
+        &self,
+        rule: &SpaceRoutingRuleRow,
+    ) -> Result<(), StorageError> {
+        if rule.rule_id.trim().is_empty() {
+            return Err(StorageError::Corrupt(
+                "space_routing_rules.rule_id must not be empty".into(),
+            ));
+        }
+        if rule.pattern.trim().is_empty() {
+            return Err(StorageError::Corrupt(
+                "space_routing_rules.pattern must not be empty".into(),
+            ));
+        }
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO space_routing_rules (rule_id, match_kind, pattern, target_space, priority, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(rule_id) DO UPDATE SET
+                match_kind = excluded.match_kind,
+                pattern = excluded.pattern,
+                target_space = excluded.target_space,
+                priority = excluded.priority,
+                enabled = excluded.enabled",
+            params![
+                &rule.rule_id,
+                rule.match_kind.as_str(),
+                &rule.pattern,
+                rule.target_space.as_u8() as i64,
+                rule.priority as i64,
+                rule.enabled as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_space_routing_rule(&self, rule_id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let changed = conn.execute(
+            "DELETE FROM space_routing_rules WHERE rule_id = ?1",
+            params![rule_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Lists persisted Space auto-routing rules ordered by `priority ASC, rule_id ASC`.
+    pub fn list_space_routing_rules(&self) -> Result<Vec<SpaceRoutingRuleRow>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT rule_id, match_kind, pattern, target_space, priority, enabled != 0
+             FROM space_routing_rules
+             ORDER BY priority ASC, rule_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rule_id, kind_s, pattern, space_i, priority, enabled) = row?;
+            let match_kind = crate::spaces::SpaceRuleMatchKind::from_str_loose(&kind_s)
+                .ok_or_else(|| {
+                    StorageError::Corrupt(format!("invalid space_routing_rules.match_kind: {kind_s}"))
+                })?;
+            let target_space = SpaceId::from_u8(space_i as u8).ok_or_else(|| {
+                StorageError::Corrupt(format!("invalid space_routing_rules.target_space: {space_i}"))
+            })?;
+            out.push(SpaceRoutingRuleRow {
+                rule_id,
+                match_kind,
+                pattern,
+                target_space,
+                priority: priority as i32,
+                enabled,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Inserts or promotes a clipboard item into a specific UniSync Space (`Personal` or `Work`),
+    /// recording `is_bridged` and optional `local_blob_refs` manifest hashes atomically.
+    pub fn insert_paste_in_space(
+        &self,
+        rec: &PasteRecord,
+        space_id: SpaceId,
+        is_bridged: bool,
+        local_blob_refs: &[[u8; 32]],
+        is_local_capture: bool,
+    ) -> Result<InsertOutcome, StorageError> {
+        let extra = PasteSideIndex {
+            manifest_hashes: local_blob_refs,
+            component_sources: &[],
+        };
+        self.insert_paste_inner(
+            rec,
+            &[],
+            &extra,
+            is_local_capture,
+            SharingScope::Local,
+            &[],
+            None,
+            crate::otp::DEFAULT_OTP_DEDUP_WINDOW_SECS,
+            Some((space_id, is_bridged)),
+        )
+    }
+
+    /// Reassigns an existing clipboard item's Space and bridge flag.
+    pub fn set_item_space(
+        &self,
+        item_id: Uuid,
+        space_id: SpaceId,
+        is_bridged: bool,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let changed = conn.execute(
+            "UPDATE paste_items SET space_id = ?2, is_bridged = ?3 WHERE id = ?1",
+            params![item_id.to_string(), space_id.as_u8() as i64, is_bridged as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Reads `(space_id, is_bridged)` for a single clipboard item.
+    pub fn get_item_space(
+        &self,
+        item_id: Uuid,
+    ) -> Result<Option<(SpaceId, bool)>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let row: Option<(i64, bool)> = conn
+            .query_row(
+                "SELECT space_id, is_bridged != 0 FROM paste_items WHERE id = ?1",
+                params![item_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(s, bridged)| (SpaceId::from_u8(s as u8).unwrap_or_default(), bridged)))
+    }
+
+    /// Batch-loads `(space_id, is_bridged)` for many clipboard items without CBOR deserialization.
+    pub fn get_items_spaces(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, (SpaceId, bool)>, StorageError> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn.lock().expect("db lock");
+        let mut out = HashMap::with_capacity(item_ids.len());
+        for chunk in item_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, space_id, is_bridged != 0 FROM paste_items WHERE id IN ({placeholders})"
+            );
+            let id_strings: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
+            let params_refs: Vec<&dyn rusqlite::ToSql> = id_strings
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_refs.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id_s, space_i, bridged) = row?;
+                if let Ok(uuid) = Uuid::parse_str(&id_s) {
+                    let space = SpaceId::from_u8(space_i as u8).unwrap_or_default();
+                    out.insert(uuid, (space, bridged));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Inserts or promotes a clipboard item with:
@@ -658,6 +1434,35 @@ impl Storage {
         browser_relay_key: Option<&str>,
         otp_dedup_window_secs: u64,
     ) -> Result<InsertOutcome, StorageError> {
+        self.insert_paste_inner(
+            record,
+            local_ref_paths,
+            extra,
+            is_local_capture,
+            scope,
+            live_peers,
+            browser_relay_key,
+            otp_dedup_window_secs,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_paste_inner(
+        &self,
+        record: &PasteRecord,
+        local_ref_paths: &[(usize, PathBuf)],
+        extra: &PasteSideIndex<'_>,
+        is_local_capture: bool,
+        scope: SharingScope,
+        live_peers: &[DeviceId],
+        browser_relay_key: Option<&str>,
+        otp_dedup_window_secs: u64,
+        space_override: Option<(SpaceId, bool)>,
+    ) -> Result<InsertOutcome, StorageError> {
+        let target_space_i = space_override
+            .map(|(s, _)| s.as_u8() as i64)
+            .unwrap_or(SpaceId::Personal.as_u8() as i64);
         record
             .validate_file_paths()
             .map_err(StorageError::UnsafePath)?;
@@ -681,7 +1486,7 @@ impl Storage {
                 return Ok(InsertOutcome::IgnoredOlderThanExisting);
             }
             let record = replication::apply_pending(&tx, record.clone())?;
-            write_paste_row(&tx, &record, local_ref_paths)?;
+            write_paste_row_with_space(&tx, &record, local_ref_paths, space_override)?;
             write_side_index(&tx, record.id, extra)?;
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
             tx.commit()?;
@@ -702,6 +1507,7 @@ impl Storage {
                         "SELECT record_cbor FROM paste_items
                          WHERE is_otp = 1 AND otp_normalized_code = ?1
                            AND is_deleted = 0 AND local_only_deleted = 0
+                           AND space_id = ?4
                            AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
                            AND updated_phys_ms >= ?3
                          ORDER BY updated_phys_ms DESC, updated_logical DESC
@@ -709,7 +1515,8 @@ impl Storage {
                         params![
                             &incoming_otp.normalized_code,
                             ref_now_ms as i64,
-                            cutoff_ms
+                            cutoff_ms,
+                            target_space_i,
                         ],
                         |r| r.get(0),
                     )
@@ -779,7 +1586,7 @@ impl Storage {
                             )?;
                         }
                     }
-                    write_paste_row(&tx, &existing, &[])?;
+                    write_paste_row_with_space(&tx, &existing, &[], space_override)?;
                     update_cursor(&tx, existing.origin_device_id, existing.updated_hlc)?;
                     if existing.updated_hlc.node_id != existing.origin_device_id {
                         update_cursor(&tx, existing.updated_hlc.node_id, existing.updated_hlc)?;
@@ -801,6 +1608,7 @@ impl Storage {
                         "SELECT id FROM paste_items
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
+                           AND space_id = ?7
                            AND updated_phys_ms BETWEEN ?3 AND ?4
                            AND origin_device_id = ?5
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?6
@@ -815,7 +1623,8 @@ impl Storage {
                             min_ts,
                             max_ts,
                             record.origin_device_id.to_hex(),
-                            replication::scope_value(scope)
+                            replication::scope_value(scope),
+                            target_space_i,
                         ],
                         |r| r.get(0),
                     )
@@ -834,6 +1643,7 @@ impl Storage {
                             "SELECT record_cbor FROM paste_items
                              WHERE content_hash = ?1 AND primary_type = ?2
                                AND is_deleted = 0 AND local_only_deleted = 0
+                               AND space_id = ?6
                                AND updated_phys_ms >= ?3 AND is_pinned = 0
                                AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                                AND origin_device_id = ?4
@@ -848,7 +1658,8 @@ impl Storage {
                                 record.primary_type.as_u8() as i64,
                                 cutoff,
                                 record.origin_device_id.to_hex(),
-                                replication::scope_value(scope)
+                                replication::scope_value(scope),
+                                target_space_i,
                             ],
                             |r| r.get(0),
                         )
@@ -871,20 +1682,13 @@ impl Storage {
                             )?;
                         }
                         promoted.updated_hlc = record.updated_hlc;
-                        write_paste_row(&tx, &promoted, local_ref_paths)?;
+                        write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                         update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                         tx.commit()?;
                         return Ok(InsertOutcome::PromotedExisting(promoted));
                     }
                 }
             } else if record.primary_type == PasteType::File {
-                // Local file capture dedup:
-                // 1) Within a short burst window when this exact file bundle is STILL the latest
-                //    visible clipboard item (no intervening local or remote capture), suppress
-                //    redundant triggers (Explorer OLE re-renders, parallel monitor + manual capture).
-                // 2) Otherwise (intentional recopy after another copy or after the burst window,
-                //    within 24h), promote the existing untagged/unpinned row in place so history
-                //    stays deduplicated while peers still receive a fresh live clipboard offer.
                 let cutoff = record
                     .updated_hlc
                     .physical_ms
@@ -892,10 +1696,10 @@ impl Storage {
                 let latest_visible_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM paste_items
-                         WHERE is_deleted = 0 AND local_only_deleted = 0
+                         WHERE is_deleted = 0 AND local_only_deleted = 0 AND space_id = ?1
                          ORDER BY updated_phys_ms DESC, updated_logical DESC
                          LIMIT 1",
-                        [],
+                        params![target_space_i],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -907,6 +1711,7 @@ impl Storage {
                          FROM paste_items
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
+                           AND space_id = ?6
                            AND updated_phys_ms >= ?3
                            AND origin_device_id = ?4
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
@@ -922,7 +1727,8 @@ impl Storage {
                             record.primary_type.as_u8() as i64,
                             cutoff,
                             record.origin_device_id.to_hex(),
-                            replication::scope_value(scope)
+                            replication::scope_value(scope),
+                            target_space_i,
                         ],
                         |r| {
                             Ok((
@@ -972,7 +1778,7 @@ impl Storage {
                         )?;
                     }
                     promoted.updated_hlc = record.updated_hlc;
-                    write_paste_row(&tx, &promoted, local_ref_paths)?;
+                    write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                     write_side_index(&tx, promoted.id, extra)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                     tx.commit()?;
@@ -989,6 +1795,7 @@ impl Storage {
                         "SELECT record_cbor FROM paste_items
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
+                           AND space_id = ?6
                            AND updated_phys_ms >= ?3 AND is_pinned = 0
                            AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                            AND origin_device_id = ?4
@@ -1003,7 +1810,8 @@ impl Storage {
                             record.primary_type.as_u8() as i64,
                             cutoff,
                             record.origin_device_id.to_hex(),
-                            replication::scope_value(scope)
+                            replication::scope_value(scope),
+                            target_space_i,
                         ],
                         |r| r.get(0),
                     )
@@ -1020,7 +1828,7 @@ impl Storage {
                         replication::replace_live_offers(&tx, promoted.id, record.id, live_peers, browser_relay_key)?;
                     }
                     promoted.updated_hlc = record.updated_hlc;
-                    write_paste_row(&tx, &promoted, local_ref_paths)?;
+                    write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                     write_side_index(&tx, promoted.id, extra)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                     tx.commit()?;
@@ -1041,20 +1849,84 @@ impl Storage {
             }
         }
         let record = replication::apply_pending(&tx, record.clone())?;
-        write_paste_row(&tx, &record, local_ref_paths)?;
+        write_paste_row_with_space(&tx, &record, local_ref_paths, space_override)?;
         write_side_index(&tx, record.id, extra)?;
         update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
         tx.commit()?;
         Ok(InsertOutcome::Inserted(record.clone()))
     }
 
-    /// Applies a CRDT state mutation (delete tombstone, pin, tags, text edit, OCR text)
+    /// Applies a CRDT state mutation (delete tombstone, pin, tags, text edit, OCR text, space move)
     /// using Last-Write-Wins on `HlcTimestamp`. Returns `true` if state changed.
     pub fn apply_mutation(
         &self,
         mutation: &PasteMutation,
         local_only_delete: bool,
     ) -> Result<bool, StorageError> {
+        if let PasteMutation::SetSpace {
+            item_id,
+            space_id,
+            hlc,
+        } = mutation
+        {
+            if local_only_delete {
+                return Ok(false);
+            }
+            const SPACE_MUTATION_FIELD: i64 = 8;
+            let mut bytes = Vec::new();
+            ciborium::into_writer(mutation, &mut bytes)
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            let id_str = item_id.to_string();
+            let mut conn = self.conn.lock().expect("db lock");
+            let tx = conn.transaction()?;
+            let evicted: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
+                   AND NOT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1)",
+                params![&id_str],
+                |r| r.get(0),
+            )?;
+            if evicted {
+                return Ok(false);
+            }
+            let raw: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT record_cbor FROM paste_items WHERE id = ?1",
+                    params![&id_str],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(false);
+            };
+            let mut rec: PasteRecord = ciborium::from_reader(raw.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            if *hlc < rec.created_hlc {
+                return Ok(false);
+            }
+            let previous: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT mutation_cbor FROM replica_pending WHERE item_id = ?1 AND field = ?2",
+                    params![&id_str, SPACE_MUTATION_FIELD],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(prev_bytes) = previous {
+                let prev: PasteMutation = ciborium::from_reader(prev_bytes.as_slice())
+                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                if !replication::wins(*hlc, mutation, prev.hlc(), &prev)? {
+                    return Ok(false);
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO replica_pending (item_id, field, mutation_cbor) VALUES (?1, ?2, ?3)",
+                params![&id_str, SPACE_MUTATION_FIELD, bytes],
+            )?;
+            rec.updated_hlc = rec.updated_hlc.max(*hlc);
+            write_paste_row_with_space(&tx, &rec, &[], Some((*space_id, false)))?;
+            update_cursor(&tx, hlc.node_id, *hlc)?;
+            tx.commit()?;
+            return Ok(true);
+        }
         self.apply_mutation_inner(mutation, local_only_delete, false)
     }
 
@@ -1254,84 +2126,22 @@ impl Storage {
     }
 
     /// Queries visible (non-deleted, non-expired) clipboard history with FTS5 prefix search,
-    /// tag, type, Smart Lens, active OTP, and pin filters.
+    /// tag, type, Smart Lens, active OTP, and pin filters (backward-compatible entrypoint).
     pub fn search_items(&self, filter: &SearchFilter) -> Result<Vec<PasteRecord>, StorageError> {
+        self.search_items_extended(&ShelfSearchFilter::from(filter))
+    }
+
+    /// Extended query supporting Device Tab scoping (`origin_device_id`), UniSync Spaces (`space_id`),
+    /// and index-backed `SortOrder::ChronologicalOnly` with `CD-14` active-OTP Slot-1 promotion.
+    pub fn search_items_extended(
+        &self,
+        filter: &ShelfSearchFilter,
+    ) -> Result<Vec<PasteRecord>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
-        let limit = if filter.limit == 0 { 50 } else { filter.limit.min(500) } as usize;
-        let offset = filter.offset as usize;
-        let now = now_unix_ms() as i64;
-
-        let fts_query = filter
-            .query
-            .as_deref()
-            .map(build_fts_prefix_query)
-            .filter(|q| !q.is_empty());
-
-        let mut sql = String::from("SELECT p.record_cbor FROM paste_items p ");
-        let mut conditions = vec![
-            "p.is_deleted = 0".to_string(),
-            "p.local_only_deleted = 0".to_string(),
-            "(p.expires_at_ms IS NULL OR p.expires_at_ms > :now_ms)".to_string(),
-        ];
-
-        if fts_query.is_some() {
-            sql.push_str("JOIN paste_fts f ON f.item_id = p.id ");
-            conditions.push("paste_fts MATCH :fts".to_string());
-        }
-        if filter.tag.is_some() {
-            sql.push_str("JOIN item_tags t ON t.item_id = p.id ");
-            conditions.push("t.tag = :tag".to_string());
-        }
-        if filter.paste_type.is_some() {
-            conditions.push("p.primary_type = :ptype".to_string());
-        }
-        if filter.pinned_only {
-            conditions.push("p.is_pinned = 1".to_string());
-        }
-        if filter.active_otp_only || filter.smart_lens == Some(SmartLens::Codes) {
-            conditions.push("p.is_otp = 1".to_string());
-        }
-
-        let post_filter_lens = match filter.smart_lens {
-            Some(SmartLens::Codes) | None => None,
-            Some(SmartLens::Media) => {
-                conditions.push("p.is_otp = 0".to_string());
-                conditions.push("p.primary_type = 4".to_string());
-                None
-            }
-            Some(SmartLens::Files) => {
-                conditions.push("p.is_otp = 0".to_string());
-                conditions.push("p.primary_type = 3".to_string());
-                None
-            }
-            Some(lens @ (SmartLens::Notes | SmartLens::WebContacts | SmartLens::DevDesign)) => {
-                conditions.push("p.is_otp = 0".to_string());
-                conditions.push("p.primary_type NOT IN (3, 4)".to_string());
-                Some(lens)
-            }
-        };
-
-        sql.push_str("WHERE ");
-        sql.push_str(&conditions.join(" AND "));
-        sql.push_str(
-            " ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC",
-        );
-
-        let mut bindings: Vec<(&str, rusqlite::types::Value)> = vec![(":now_ms", now.into())];
-        if post_filter_lens.is_none() {
-            sql.push_str(" LIMIT :limit OFFSET :offset");
-            bindings.push((":limit", (limit as i64).into()));
-            bindings.push((":offset", (offset as i64).into()));
-        }
-        if let Some(q) = fts_query {
-            bindings.push((":fts", q.into()));
-        }
-        if let Some(tag) = &filter.tag {
-            bindings.push((":tag", tag.clone().into()));
-        }
-        if let Some(pt) = filter.paste_type {
-            bindings.push((":ptype", (pt.as_u8() as i64).into()));
-        }
+        let now_u64 = now_unix_ms();
+        let now = now_u64 as i64;
+        let (sql, bindings, post_filter_lens, limit, offset, has_fts) =
+            build_search_sql_and_bindings(filter, now);
 
         let mut stmt = conn.prepare(&sql)?;
         let refs: Vec<(&str, &dyn rusqlite::ToSql)> = bindings
@@ -1361,6 +2171,235 @@ impl Storage {
             } else {
                 out.push(rec);
             }
+        }
+
+        // CD-14 Slot-1 active-OTP parity in Quick Shelf / Copied Stack without disturbing
+        // SQLite's covering-index ORDER BY (zero temp B-tree sort!).
+        if filter.sort_order == SortOrder::ChronologicalOnly && offset == 0 && !out.is_empty() {
+            let is_active_otp = |r: &PasteRecord| {
+                r.otp_info.is_some() && r.expires_at_ms.is_none_or(|exp| exp > now_u64)
+            };
+            let has_otp_in_page = out.iter().any(is_active_otp);
+            if !has_otp_in_page
+                && !filter.pinned_only
+                && !filter.active_otp_only
+                && filter.smart_lens.is_none()
+                && !has_fts
+                && filter.tag.is_none()
+                && (filter.paste_type.is_none() || filter.paste_type == Some(PasteType::Text))
+            {
+                let mut otp_sql = String::from(
+                    "SELECT record_cbor FROM paste_items
+                     WHERE is_deleted = 0 AND local_only_deleted = 0
+                       AND is_otp = 1
+                       AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)",
+                );
+                let mut otp_bindings: Vec<(&str, rusqlite::types::Value)> =
+                    vec![(":now_ms", now.into())];
+                if let Some(space) = filter.space_id {
+                    otp_sql.push_str(" AND space_id = :space_id");
+                    otp_bindings.push((":space_id", (space.as_u8() as i64).into()));
+                }
+                if let Some(dev) = filter.origin_device_id {
+                    otp_sql.push_str(" AND origin_device_id = :origin_dev");
+                    otp_bindings.push((":origin_dev", dev.to_hex().into()));
+                }
+                otp_sql.push_str(" ORDER BY updated_phys_ms DESC, updated_logical DESC LIMIT 1");
+                let otp_refs: Vec<(&str, &dyn rusqlite::ToSql)> = otp_bindings
+                    .iter()
+                    .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+                    .collect();
+                let top_otp_raw: Option<Vec<u8>> = conn
+                    .query_row(&otp_sql, otp_refs.as_slice(), |r| r.get(0))
+                    .optional()?;
+                if let Some(bytes) = top_otp_raw {
+                    let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    if is_active_otp(&rec) && !out.iter().any(|existing| existing.id == rec.id) {
+                        out.insert(0, rec);
+                        if out.len() > limit {
+                            out.truncate(limit);
+                        }
+                    }
+                }
+            }
+
+            if out.iter().any(is_active_otp) {
+                let mut otps = Vec::new();
+                let mut rest = Vec::with_capacity(out.len());
+                for rec in out {
+                    if is_active_otp(&rec) {
+                        otps.push(rec);
+                    } else {
+                        rest.push(rec);
+                    }
+                }
+                otps.extend(rest);
+                out = otps;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Returns SQLite's `EXPLAIN QUERY PLAN` detail lines for [`Self::search_items_extended`]
+    /// to assert covering-index scans and zero temp B-tree sorts in tests/diagnostics.
+    pub fn explain_search_query_plan(
+        &self,
+        filter: &ShelfSearchFilter,
+    ) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let now = now_unix_ms() as i64;
+        let (sql, bindings, _, _, _, _) = build_search_sql_and_bindings(filter, now);
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain_sql)?;
+        let refs: Vec<(&str, &dyn rusqlite::ToSql)> = bindings
+            .iter()
+            .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+            .collect();
+        let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, String>(3))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Zero-CBOR index-only per-device activity summary (`swarm-01` §6.2) for Quick Shelf tab scoring.
+    pub fn device_activity_summary(
+        &self,
+        now_ms: u64,
+        space_id: Option<SpaceId>,
+    ) -> Result<Vec<DeviceActivityRow>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let cutoff_24h = now_ms.saturating_sub(86_400_000) as i64;
+        let now = now_ms as i64;
+        let mut out = Vec::new();
+
+        if let Some(space) = space_id {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    p.origin_device_id,
+                    COUNT(*) AS total_clips,
+                    SUM(CASE WHEN p.updated_phys_ms >= ?1 THEN 1 ELSE 0 END) AS clips_24h,
+                    MAX(p.updated_phys_ms) AS last_clip_ms,
+                    MAX(CASE WHEN p.is_otp = 1 THEN 1 ELSE 0 END) AS has_active_otp
+                 FROM paste_items p
+                 WHERE p.is_deleted = 0
+                   AND p.local_only_deleted = 0
+                   AND p.space_id = ?3
+                   AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?2)
+                 GROUP BY p.origin_device_id
+                 ORDER BY last_clip_ms DESC, p.origin_device_id ASC",
+            )?;
+            let rows = stmt.query_map(params![cutoff_24h, now, space.as_u8() as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (dev_hex, total, c24, last_ms, otp) = row?;
+                let device_id = DeviceId::from_hex(&dev_hex)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                out.push(DeviceActivityRow {
+                    device_id,
+                    total_clips: total.max(0) as usize,
+                    clips_24h: c24.max(0) as usize,
+                    last_clip_ms: last_ms.max(0) as u64,
+                    has_active_otp: otp != 0,
+                });
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    p.origin_device_id,
+                    COUNT(*) AS total_clips,
+                    SUM(CASE WHEN p.updated_phys_ms >= ?1 THEN 1 ELSE 0 END) AS clips_24h,
+                    MAX(p.updated_phys_ms) AS last_clip_ms,
+                    MAX(CASE WHEN p.is_otp = 1 THEN 1 ELSE 0 END) AS has_active_otp
+                 FROM paste_items p
+                 WHERE p.is_deleted = 0
+                   AND p.local_only_deleted = 0
+                   AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?2)
+                 GROUP BY p.origin_device_id
+                 ORDER BY last_clip_ms DESC, p.origin_device_id ASC",
+            )?;
+            let rows = stmt.query_map(params![cutoff_24h, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (dev_hex, total, c24, last_ms, otp) = row?;
+                let device_id = DeviceId::from_hex(&dev_hex)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                out.push(DeviceActivityRow {
+                    device_id,
+                    total_clips: total.max(0) as usize,
+                    clips_24h: c24.max(0) as usize,
+                    last_clip_ms: last_ms.max(0) as u64,
+                    has_active_otp: otp != 0,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Zero-CBOR cross-device FTS5 hit count query (`swarm-01` §6.2) powering the Quick Shelf
+    /// `"Found N clips on other devices — Press Tab to Search All"` escape hatch.
+    pub fn search_device_hit_counts(
+        &self,
+        query: &str,
+        paste_type: Option<PasteType>,
+        space_id: Option<SpaceId>,
+        now_ms: u64,
+    ) -> Result<Vec<(DeviceId, usize)>, StorageError> {
+        let fts_q = build_fts_prefix_query(query);
+        if fts_q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("db lock");
+        let mut sql = String::from(
+            "SELECT p.origin_device_id, COUNT(*) AS hit_count
+             FROM paste_fts f
+             JOIN paste_items p ON p.id = f.item_id
+             WHERE paste_fts MATCH :fts
+               AND p.is_deleted = 0
+               AND p.local_only_deleted = 0
+               AND (p.expires_at_ms IS NULL OR p.expires_at_ms > :now_ms)",
+        );
+        let mut bindings: Vec<(&str, rusqlite::types::Value)> = vec![
+            (":fts", fts_q.into()),
+            (":now_ms", (now_ms as i64).into()),
+        ];
+        if let Some(pt) = paste_type {
+            sql.push_str(" AND p.primary_type = :ptype");
+            bindings.push((":ptype", (pt.as_u8() as i64).into()));
+        }
+        if let Some(space) = space_id {
+            sql.push_str(" AND p.space_id = :space_id");
+            bindings.push((":space_id", (space.as_u8() as i64).into()));
+        }
+        sql.push_str(" GROUP BY p.origin_device_id ORDER BY hit_count DESC, p.origin_device_id ASC");
+
+        let refs: Vec<(&str, &dyn rusqlite::ToSql)> = bindings
+            .iter()
+            .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+            .collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(refs.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (dev_hex, count) = row?;
+            let device_id =
+                DeviceId::from_hex(&dev_hex).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+            out.push((device_id, count.max(0) as usize));
         }
         Ok(out)
     }
@@ -2138,6 +3177,15 @@ fn write_paste_row(
     rec: &PasteRecord,
     local_ref_paths: &[(usize, PathBuf)],
 ) -> Result<(), StorageError> {
+    write_paste_row_with_space(tx, rec, local_ref_paths, None)
+}
+
+pub(crate) fn write_paste_row_with_space(
+    tx: &rusqlite::Transaction<'_>,
+    rec: &PasteRecord,
+    local_ref_paths: &[(usize, PathBuf)],
+    space_override: Option<(SpaceId, bool)>,
+) -> Result<(), StorageError> {
     let mut cbor = Vec::new();
     ciborium::into_writer(rec, &mut cbor).map_err(|e| StorageError::Cbor(e.to_string()))?;
     let id_str = rec.id.to_string();
@@ -2207,6 +3255,13 @@ fn write_paste_row(
             cbor,
         ],
     )?;
+
+    if let Some((space_id, is_bridged)) = space_override {
+        tx.execute(
+            "UPDATE paste_items SET space_id = ?2, is_bridged = ?3 WHERE id = ?1",
+            params![&id_str, space_id.as_u8() as i64, is_bridged as i64],
+        )?;
+    }
 
     if rec.primary_type == PasteType::File {
         if let Some(blob) = rec
@@ -2416,6 +3471,246 @@ fn build_fts_prefix_query(raw: &str) -> String {
     terms.join(" AND ")
 }
 
+pub(crate) fn tokenize_fts_text(text: &str) -> String {
+    tokenize_for_fts(text)
+}
+
+pub(crate) fn fts_prefix_query(raw: &str) -> String {
+    build_fts_prefix_query(raw)
+}
+
+pub(crate) fn platform_as_u8(platform: PlatformKind) -> u8 {
+    platform as u8
+}
+
+pub(crate) fn platform_from_u8(v: u8) -> Option<PlatformKind> {
+    match v {
+        0 => Some(PlatformKind::MacOs),
+        1 => Some(PlatformKind::Windows),
+        2 => Some(PlatformKind::Linux),
+        3 => Some(PlatformKind::Android),
+        4 => Some(PlatformKind::Ios),
+        5 => Some(PlatformKind::Browser),
+        6 => Some(PlatformKind::Headless),
+        _ => None,
+    }
+}
+
+type SearchSqlPlan = (
+    String,
+    Vec<(&'static str, rusqlite::types::Value)>,
+    Option<SmartLens>,
+    usize,
+    usize,
+    bool,
+);
+
+fn build_search_sql_and_bindings(filter: &ShelfSearchFilter, now_ms: i64) -> SearchSqlPlan {
+    let limit = if filter.limit == 0 {
+        50
+    } else {
+        filter.limit.min(500)
+    } as usize;
+    let offset = filter.offset as usize;
+
+    let fts_query = filter
+        .query
+        .as_deref()
+        .map(build_fts_prefix_query)
+        .filter(|q| !q.is_empty());
+    let has_fts = fts_query.is_some();
+
+    let mut sql = String::from("SELECT p.record_cbor FROM paste_items p ");
+    let mut conditions = vec![
+        "p.is_deleted = 0".to_string(),
+        "p.local_only_deleted = 0".to_string(),
+        "(p.expires_at_ms IS NULL OR p.expires_at_ms > :now_ms)".to_string(),
+    ];
+
+    if has_fts {
+        sql.push_str("JOIN paste_fts f ON f.item_id = p.id ");
+        conditions.push("paste_fts MATCH :fts".to_string());
+    }
+    if filter.tag.is_some() {
+        sql.push_str("JOIN item_tags t ON t.item_id = p.id ");
+        conditions.push("t.tag = :tag".to_string());
+    }
+    if filter.space_id.is_some() {
+        conditions.push("p.space_id = :space_id".to_string());
+    }
+    if filter.origin_device_id.is_some() {
+        conditions.push("p.origin_device_id = :origin_dev".to_string());
+    }
+    if filter.paste_type.is_some() {
+        conditions.push("p.primary_type = :ptype".to_string());
+    }
+    if filter.pinned_only {
+        conditions.push("p.is_pinned = 1".to_string());
+    }
+    if filter.active_otp_only || filter.smart_lens == Some(SmartLens::Codes) {
+        conditions.push("p.is_otp = 1".to_string());
+    }
+
+    let post_filter_lens = match filter.smart_lens {
+        Some(SmartLens::Codes) | None => None,
+        Some(SmartLens::Media) => {
+            conditions.push("p.is_otp = 0".to_string());
+            conditions.push("p.primary_type = 4".to_string());
+            None
+        }
+        Some(SmartLens::Files) => {
+            conditions.push("p.is_otp = 0".to_string());
+            conditions.push("p.primary_type = 3".to_string());
+            None
+        }
+        Some(lens @ (SmartLens::Notes | SmartLens::WebContacts | SmartLens::DevDesign)) => {
+            conditions.push("p.is_otp = 0".to_string());
+            conditions.push("p.primary_type NOT IN (3, 4)".to_string());
+            Some(lens)
+        }
+    };
+
+    sql.push_str("WHERE ");
+    sql.push_str(&conditions.join(" AND "));
+    match filter.sort_order {
+        SortOrder::PinnedFirst => {
+            sql.push_str(" ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC");
+        }
+        SortOrder::ChronologicalOnly => {
+            sql.push_str(" ORDER BY p.updated_phys_ms DESC, p.updated_logical DESC");
+        }
+    }
+
+    let mut bindings: Vec<(&'static str, rusqlite::types::Value)> = vec![(":now_ms", now_ms.into())];
+    if post_filter_lens.is_none() {
+        sql.push_str(" LIMIT :limit OFFSET :offset");
+        bindings.push((":limit", (limit as i64).into()));
+        bindings.push((":offset", (offset as i64).into()));
+    }
+    if let Some(q) = fts_query {
+        bindings.push((":fts", q.into()));
+    }
+    if let Some(tag) = &filter.tag {
+        bindings.push((":tag", tag.clone().into()));
+    }
+    if let Some(space) = filter.space_id {
+        bindings.push((":space_id", (space.as_u8() as i64).into()));
+    }
+    if let Some(dev) = filter.origin_device_id {
+        bindings.push((":origin_dev", dev.to_hex().into()));
+    }
+    if let Some(pt) = filter.paste_type {
+        bindings.push((":ptype", (pt.as_u8() as i64).into()));
+    }
+
+    (sql, bindings, post_filter_lens, limit, offset, has_fts)
+}
+
+fn backfill_device_directory_tx(
+    tx: &rusqlite::Transaction<'_>,
+    snapshot: &CircleSnapshot,
+) -> Result<usize, StorageError> {
+    let mut map: HashMap<DeviceId, DeviceDirectoryEntry> = HashMap::new();
+    let record_profile = |map: &mut HashMap<DeviceId, DeviceDirectoryEntry>,
+                          prof: &DeviceProfile,
+                          ts: u64,
+                          clear_revoked: bool| {
+        map.entry(prof.device_id)
+            .and_modify(|e| {
+                if !prof.device_name.trim().is_empty() {
+                    e.last_known_name = prof.device_name.clone();
+                }
+                e.platform = prof.platform;
+                if clear_revoked {
+                    e.is_revoked = false;
+                    e.revoked_at_ms = None;
+                }
+                e.last_seen_ms = Some(e.last_seen_ms.map_or(ts, |prev| prev.max(ts)));
+            })
+            .or_insert_with(|| DeviceDirectoryEntry {
+                device_id: prof.device_id,
+                last_known_name: prof.device_name.clone(),
+                platform: prof.platform,
+                is_revoked: false,
+                revoked_at_ms: None,
+                last_seen_ms: Some(ts),
+            });
+    };
+
+    let mut epochs: Vec<&unisync_protocol::CircleEpoch> = snapshot.epoch_chain.iter().collect();
+    if epochs
+        .last()
+        .is_none_or(|e| e.body.epoch < snapshot.latest_epoch.body.epoch)
+    {
+        epochs.push(&snapshot.latest_epoch);
+    }
+
+    for epoch in epochs {
+        let ts = epoch.body.timestamp_ms;
+        match &epoch.body.action {
+            CircleAction::Create { founder } => {
+                record_profile(&mut map, founder, ts, true);
+            }
+            CircleAction::AddMember { member } => {
+                record_profile(&mut map, member, ts, true);
+            }
+            CircleAction::UpdateProfile { profile } => {
+                record_profile(&mut map, profile, ts, false);
+            }
+            CircleAction::RevokeMember {
+                revoked_device_id, ..
+            } => {
+                if let Some(entry) = map.get_mut(revoked_device_id) {
+                    entry.is_revoked = true;
+                    entry.revoked_at_ms = Some(ts);
+                }
+            }
+        }
+        for member in &epoch.body.members {
+            record_profile(&mut map, member, ts, true);
+        }
+        for revoked_id in &epoch.body.revoked_ids {
+            if let Some(entry) = map.get_mut(revoked_id) {
+                entry.is_revoked = true;
+                if entry.revoked_at_ms.is_none() {
+                    entry.revoked_at_ms = Some(ts);
+                }
+            }
+        }
+    }
+
+    let mut written = 0usize;
+    let mut stmt = tx.prepare(
+        "INSERT INTO device_directory_cache (
+            device_id, last_known_name, platform, is_revoked, revoked_at_ms, last_seen_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(device_id) DO UPDATE SET
+            last_known_name = excluded.last_known_name,
+            platform = excluded.platform,
+            is_revoked = excluded.is_revoked,
+            revoked_at_ms = CASE
+                WHEN excluded.is_revoked = 1 THEN COALESCE(excluded.revoked_at_ms, device_directory_cache.revoked_at_ms)
+                ELSE NULL
+            END,
+            last_seen_ms = MAX(
+                COALESCE(device_directory_cache.last_seen_ms, 0),
+                COALESCE(excluded.last_seen_ms, 0)
+            )",
+    )?;
+    for entry in map.values() {
+        stmt.execute(params![
+            entry.device_id.to_hex(),
+            &entry.last_known_name,
+            platform_as_u8(entry.platform) as i64,
+            entry.is_revoked as i64,
+            entry.revoked_at_ms.map(|v| v as i64),
+            entry.last_seen_ms.map(|v| v as i64),
+        ])?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2623,6 +3918,7 @@ mod tests {
             x25519_pub: identity.x25519_public_bytes(),
             iroh_node_id: None,
             endpoints: Vec::new(),
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
         };
         let mut membership = crate::circle::CircleManager::create(&identity, profile(&identity)).unwrap();
         membership.add_member(&identity, profile(&old_peer)).unwrap();
@@ -3061,6 +4357,32 @@ mod tests {
         assert_eq!(recovered[0].id, task_id);
     }
 
+    #[test]
+    fn sqlcipher_concurrent_opens_are_thread_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let mut handles = Vec::new();
+        for idx in 0..12u8 {
+            let db_path = dir.path().join(format!("concurrent_{idx}.db"));
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let key = [idx.wrapping_add(1); 32];
+                let storage = Storage::open(&db_path, &key).expect("concurrent Storage::open");
+                storage
+                    .write_config("ping", &format!("ok-{idx}"))
+                    .expect("write_config");
+                assert_eq!(
+                    storage.read_config("ping").unwrap().as_deref(),
+                    Some(format!("ok-{idx}").as_str())
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+    }
+
     fn make_file_record(
         dev: DeviceId,
         rel_path: &str,
@@ -3394,6 +4716,7 @@ mod tests {
             x25519_pub: id.x25519_public_bytes(),
             iroh_node_id: None,
             endpoints: Vec::new(),
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
         };
         let mut membership =
             crate::circle::CircleManager::create(&identity, make_prof(&identity)).unwrap();
@@ -3753,5 +5076,290 @@ mod tests {
             .promote_item(today_text.id, HlcTimestamp::new(now + 400, 4, mac))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn quick_shelf_covering_indexes_activity_summary_hit_counts_and_cd14_otp_slot1() {
+        let storage = Storage::open_in_memory(&[0x61; 32]).unwrap();
+        let dev_a = DeviceId([0xAA; 16]);
+        let dev_b = DeviceId([0xBB; 16]);
+        let now = now_unix_ms();
+
+        // Insert Personal & Work items across two devices + an older pinned clip + an active OTP
+        let mut old_pinned = make_text_record(dev_a, "old pinned template alpha", now - 50_000, 1);
+        old_pinned.is_pinned = true;
+        storage
+            .insert_paste_in_space(&old_pinned, SpaceId::Personal, false, &[], true)
+            .unwrap();
+
+        let mut active_otp = make_text_record(dev_a, "482910", now - 30_000, 2);
+        active_otp.expires_at_ms = Some(now + 300_000);
+        active_otp.otp_info = Some(unisync_protocol::OtpInfo {
+            code: "482910".into(),
+            normalized_code: "482910".into(),
+            service_name: Some("GitHub".into()),
+            domain_hint: Some("github.com".into()),
+            channel: unisync_protocol::OtpChannel::Sms,
+            sender_label: Some("GitHub".into()),
+            confidence: 95,
+            consumed_at_ms: None,
+        });
+        storage
+            .insert_paste_in_space(&active_otp, SpaceId::Personal, false, &[], true)
+            .unwrap();
+
+        let fresh_a = make_text_record(dev_a, "fresh personal note alpha", now - 5_000, 3);
+        storage
+            .insert_paste_in_space(&fresh_a, SpaceId::Personal, false, &[], true)
+            .unwrap();
+
+        let work_b = make_text_record(dev_b, "work architecture doc alpha", now - 2_000, 4);
+        storage
+            .insert_paste_in_space(&work_b, SpaceId::Work, false, &[], true)
+            .unwrap();
+
+        // 1. EXPLAIN QUERY PLAN asserts covering/partial index usage with ZERO temp B-tree sort!
+        let plan_chrono = storage
+            .explain_search_query_plan(
+                &SearchFilter::default().with_sort_order(SortOrder::ChronologicalOnly),
+            )
+            .unwrap();
+        let plan_chrono_joined = plan_chrono.join(" | ");
+        assert!(
+            plan_chrono_joined.contains("idx_paste_active_chrono"),
+            "expected idx_paste_active_chrono, got: {plan_chrono_joined}"
+        );
+        assert!(
+            !plan_chrono_joined.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in chrono plan: {plan_chrono_joined}"
+        );
+
+        let plan_space_origin = storage
+            .explain_search_query_plan(
+                &SearchFilter::default()
+                    .with_space(SpaceId::Work)
+                    .with_origin_device(dev_b)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+            )
+            .unwrap();
+        let plan_so_joined = plan_space_origin.join(" | ");
+        assert!(
+            plan_so_joined.contains("idx_paste_active_by_space_origin"),
+            "expected idx_paste_active_by_space_origin, got: {plan_so_joined}"
+        );
+        assert!(
+            !plan_so_joined.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in space+origin plan: {plan_so_joined}"
+        );
+
+        let plan_origin = storage
+            .explain_search_query_plan(
+                &SearchFilter::default()
+                    .with_origin_device(dev_a)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+            )
+            .unwrap();
+        let plan_o_joined = plan_origin.join(" | ");
+        assert!(
+            plan_o_joined.contains("idx_paste_active_by_origin"),
+            "expected idx_paste_active_by_origin, got: {plan_o_joined}"
+        );
+        assert!(
+            !plan_o_joined.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in origin plan: {plan_o_joined}"
+        );
+
+        // 2. CD-14 ChronologicalOnly promotes active unexpired OTP to Slot 1 without pinning old_pinned ahead of fresh_a
+        let shelf_dev_a = storage
+            .search_items_extended(
+                &SearchFilter::default()
+                    .with_space(SpaceId::Personal)
+                    .with_origin_device(dev_a)
+                    .with_sort_order(SortOrder::ChronologicalOnly)
+                    .with_limit(10),
+            )
+            .unwrap();
+        assert_eq!(
+            shelf_dev_a.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![active_otp.id, fresh_a.id, old_pinned.id]
+        );
+
+        // Main Split PinnedFirst still places old_pinned at index 0!
+        let main_split = storage.search_items(&SearchFilter::default()).unwrap();
+        assert_eq!(main_split[0].id, old_pinned.id);
+
+        // 3. Zero-CBOR device_activity_summary (global & space-scoped)
+        let all_activity = storage.device_activity_summary(now, None).unwrap();
+        assert_eq!(all_activity.len(), 2);
+        let row_a = all_activity.iter().find(|r| r.device_id == dev_a).unwrap();
+        assert_eq!(row_a.total_clips, 3);
+        assert_eq!(row_a.clips_24h, 3);
+        assert!(row_a.has_active_otp);
+        let work_activity = storage
+            .device_activity_summary(now, Some(SpaceId::Work))
+            .unwrap();
+        assert_eq!(work_activity.len(), 1);
+        assert_eq!(work_activity[0].device_id, dev_b);
+        assert_eq!(work_activity[0].total_clips, 1);
+
+        // 4. Zero-CBOR search_device_hit_counts
+        let hits = storage
+            .search_device_hit_counts("alpha", Some(PasteType::Text), None, now)
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0], (dev_a, 2));
+        assert_eq!(hits[1], (dev_b, 1));
+
+        let work_hits = storage
+            .search_device_hit_counts("alpha", None, Some(SpaceId::Work), now)
+            .unwrap();
+        assert_eq!(work_hits, vec![(dev_b, 1)]);
+    }
+
+    #[test]
+    fn device_tab_prefs_directory_backfill_space_rules_and_set_space_mutation() {
+        let storage = Storage::open_in_memory(&[0x62; 32]).unwrap();
+        let founder_id = crate::crypto::DeviceIdentity::generate();
+        let peer_id = crate::crypto::DeviceIdentity::generate();
+        let mk = |id: &crate::crypto::DeviceIdentity, name: &str, plat: PlatformKind| DeviceProfile {
+            device_id: id.device_id(),
+            device_name: name.into(),
+            platform: plat,
+            os_version: "1.0".into(),
+            app_version: "0.7.0".into(),
+            ed25519_pub: id.ed25519_public_bytes(),
+            x25519_pub: id.x25519_public_bytes(),
+            iroh_node_id: None,
+            endpoints: vec![],
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
+        };
+        let mut circle = crate::circle::CircleManager::create(
+            &founder_id,
+            mk(&founder_id, "PraBookPro", PlatformKind::MacOs),
+        )
+        .unwrap();
+        circle
+            .add_member(&founder_id, mk(&peer_id, "Pixel 9 Pro", PlatformKind::Android))
+            .unwrap();
+        circle
+            .revoke_member(&founder_id, peer_id.device_id(), "retired")
+            .unwrap();
+        storage.save_circle_snapshot(circle.snapshot()).unwrap();
+
+        // Revoked device name is preserved in device_directory_cache (zero raw hex fallback!)
+        let dir_entries = storage.list_device_directory().unwrap();
+        assert_eq!(dir_entries.len(), 2);
+        let revoked_entry = dir_entries
+            .iter()
+            .find(|e| e.device_id == peer_id.device_id())
+            .unwrap();
+        assert_eq!(revoked_entry.last_known_name, "Pixel 9 Pro");
+        assert!(revoked_entry.is_revoked);
+        assert!(revoked_entry.revoked_at_ms.is_some());
+        assert_eq!(
+            storage.resolve_device_name(peer_id.device_id(), circle.active_members()),
+            "Pixel 9 Pro"
+        );
+
+        // Local alias takes top priority; color_slot > 7 is rejected
+        assert!(storage
+            .set_device_tab_pref(&DeviceTabPref {
+                device_id: peer_id.device_id(),
+                local_alias: Some("Old Phone".into()),
+                color_slot: Some(8),
+                is_pinned_tab: true,
+                pin_order: Some(0),
+                updated_at_ms: 100,
+            })
+            .is_err());
+        storage
+            .set_device_tab_pref(&DeviceTabPref {
+                device_id: peer_id.device_id(),
+                local_alias: Some("Old Phone".into()),
+                color_slot: Some(3),
+                is_pinned_tab: true,
+                pin_order: Some(0),
+                updated_at_ms: 100,
+            })
+            .unwrap();
+        assert_eq!(
+            storage.resolve_device_name(peer_id.device_id(), circle.active_members()),
+            "Old Phone"
+        );
+        assert_eq!(storage.list_device_tab_prefs().unwrap().len(), 1);
+
+        // Space routing rules CRUD & priority order
+        storage
+            .upsert_space_routing_rule(&SpaceRoutingRuleRow {
+                rule_id: "r2".into(),
+                match_kind: crate::spaces::SpaceRuleMatchKind::WifiSsid,
+                pattern: "Office*".into(),
+                target_space: SpaceId::Work,
+                priority: 20,
+                enabled: true,
+            })
+            .unwrap();
+        storage
+            .upsert_space_routing_rule(&SpaceRoutingRuleRow {
+                rule_id: "r1".into(),
+                match_kind: crate::spaces::SpaceRuleMatchKind::AppId,
+                pattern: "com.microsoft.VSCode".into(),
+                target_space: SpaceId::Work,
+                priority: 5,
+                enabled: true,
+            })
+            .unwrap();
+        let rules = storage.list_space_routing_rules().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].rule_id, "r1");
+        assert!(storage.delete_space_routing_rule("r2").unwrap());
+        assert_eq!(storage.list_space_routing_rules().unwrap().len(), 1);
+
+        // Space item methods + PasteMutation::SetSpace LWW
+        let rec = make_text_record(founder_id.device_id(), "move me", 10_000, 1);
+        storage
+            .insert_paste_in_space(&rec, SpaceId::Personal, true, &[[0x77; 32]], true)
+            .unwrap();
+        assert_eq!(
+            storage.get_item_space(rec.id).unwrap(),
+            Some((SpaceId::Personal, true))
+        );
+        let batch_spaces = storage.get_items_spaces(&[rec.id]).unwrap();
+        assert_eq!(batch_spaces.get(&rec.id), Some(&(SpaceId::Personal, true)));
+
+        assert!(storage
+            .apply_mutation(
+                &PasteMutation::SetSpace {
+                    item_id: rec.id,
+                    space_id: SpaceId::Work,
+                    hlc: HlcTimestamp::new(20_000, 1, founder_id.device_id()),
+                },
+                false,
+            )
+            .unwrap());
+        assert_eq!(
+            storage.get_item_space(rec.id).unwrap(),
+            Some((SpaceId::Work, false))
+        );
+        // Stale SetSpace HLC must NOT overwrite newer SetSpace!
+        assert!(!storage
+            .apply_mutation(
+                &PasteMutation::SetSpace {
+                    item_id: rec.id,
+                    space_id: SpaceId::Personal,
+                    hlc: HlcTimestamp::new(15_000, 1, founder_id.device_id()),
+                },
+                false,
+            )
+            .unwrap());
+        assert_eq!(
+            storage.get_item_space(rec.id).unwrap(),
+            Some((SpaceId::Work, false))
+        );
+        assert!(storage.set_item_space(rec.id, SpaceId::Personal, true).unwrap());
+        assert_eq!(
+            storage.get_item_space(rec.id).unwrap(),
+            Some((SpaceId::Personal, true))
+        );
     }
 }

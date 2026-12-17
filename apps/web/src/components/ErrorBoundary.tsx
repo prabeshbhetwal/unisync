@@ -1,5 +1,10 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import { Check, Copy, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  CheckIcon,
+  CopyIcon,
+  RefreshIcon,
+  ShieldCheckIcon,
+} from "../icons";
 
 interface Props {
   children: ReactNode;
@@ -28,10 +33,13 @@ export class ErrorBoundary extends Component<Props, State> {
     ]
       .filter(Boolean)
       .join("\n");
-    void navigator.clipboard?.writeText(details).then(() => {
-      this.setState({ copied: true });
-      window.setTimeout(() => this.setState({ copied: false }), 1800);
-    }, () => {});
+    void navigator.clipboard?.writeText(details).then(
+      () => {
+        this.setState({ copied: true });
+        window.setTimeout(() => this.setState({ copied: false }), 1800);
+      },
+      () => {},
+    );
   };
 
   render() {
@@ -41,23 +49,29 @@ export class ErrorBoundary extends Component<Props, State> {
         <div className="panel">
           <h1>Workspace paused to recover</h1>
           <p>
-            The browser interface encountered an unexpected error. Your encrypted local clips remain safe in this browser’s storage.
+            The browser interface encountered an unexpected error. Your
+            encrypted local clips remain safe in this browser’s storage.
           </p>
-          <p>
-            <ShieldCheck /> Zero data lost — reload to restore your workspace.
+          <p className="row">
+            <ShieldCheckIcon size={15} active color="var(--us-sig-em)" />
+            <span>Zero data lost — reload to restore your workspace.</span>
           </p>
           <small className="mono">{this.state.error.message}</small>
           <div className="actions" style={{ marginTop: 16 }}>
             <button
               type="button"
-              className="primary"
+              className="btn pri"
               onClick={() => window.location.reload()}
             >
-              <RefreshCw />
+              <RefreshIcon size={14} />
               Reload workspace
             </button>
-            <button type="button" onClick={this.copyDetails}>
-              {this.state.copied ? <Check /> : <Copy />}
+            <button type="button" className="btn" onClick={this.copyDetails}>
+              {this.state.copied ? (
+                <CheckIcon size={14} active />
+              ) : (
+                <CopyIcon size={14} />
+              )}
               {this.state.copied ? "Details copied" : "Copy error details"}
             </button>
           </div>

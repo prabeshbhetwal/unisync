@@ -1,12 +1,12 @@
 import {
-  Code2,
-  FileText,
-  Folder,
-  Globe,
-  Image,
-  KeyRound,
-  type LucideIcon,
-} from "lucide-react";
+  CodeIcon,
+  DocumentTextIcon,
+  FolderIcon,
+  GlobeIcon,
+  ImageIcon,
+  ShieldKeyholeIcon,
+  type SolarIconComponent,
+} from "./icons";
 import type {
   DetectedEntityDto,
   OtpChannel,
@@ -22,7 +22,7 @@ export interface SmartViewDef {
   description: string;
   emptyHint: string;
   tint: string;
-  Icon: LucideIcon;
+  Icon: SolarIconComponent;
 }
 
 export const SMART_VIEWS: readonly SmartViewDef[] = [
@@ -33,7 +33,7 @@ export const SMART_VIEWS: readonly SmartViewDef[] = [
     description: "Ephemeral verification codes synced across your Circle.",
     emptyHint: "Verification codes captured from SMS, notifications, email, or clipboard appear here and expire automatically.",
     tint: "otp",
-    Icon: KeyRound,
+    Icon: ShieldKeyholeIcon,
   },
   {
     id: "notes",
@@ -42,7 +42,7 @@ export const SMART_VIEWS: readonly SmartViewDef[] = [
     description: "Plain text and formatted notes with instant Formatted / Plain switching.",
     emptyHint: "Plain text, rich text, and formatted documents will appear here as soon as you copy one.",
     tint: "text",
-    Icon: FileText,
+    Icon: DocumentTextIcon,
   },
   {
     id: "web_contacts",
@@ -51,7 +51,7 @@ export const SMART_VIEWS: readonly SmartViewDef[] = [
     description: "Links, email addresses, phone numbers, and package tracking numbers.",
     emptyHint: "Copied URLs, emails, phone numbers, and parcel tracking numbers will appear here with 1-click actions.",
     tint: "url",
-    Icon: Globe,
+    Icon: GlobeIcon,
   },
   {
     id: "dev_design",
@@ -60,7 +60,7 @@ export const SMART_VIEWS: readonly SmartViewDef[] = [
     description: "Code snippets, JSON, JWTs, UUIDs, and color tokens.",
     emptyHint: "Code snippets, JSON payloads, JWT tokens, UUIDs, and design colors will appear here.",
     tint: "code",
-    Icon: Code2,
+    Icon: CodeIcon,
   },
   {
     id: "media",
@@ -69,7 +69,7 @@ export const SMART_VIEWS: readonly SmartViewDef[] = [
     description: "Images with local OCR text extraction and QR inspection.",
     emptyHint: "Copied screenshots and images will appear here with instant OCR and full-resolution preview.",
     tint: "image",
-    Icon: Image,
+    Icon: ImageIcon,
   },
   {
     id: "files",
@@ -78,7 +78,7 @@ export const SMART_VIEWS: readonly SmartViewDef[] = [
     description: "On-demand and cached files & folders.",
     emptyHint: "Copied files and folders appear here ready for lazy on-demand paste or offline caching.",
     tint: "file",
-    Icon: Folder,
+    Icon: FolderIcon,
   },
 ] as const;
 

@@ -71,6 +71,7 @@ fn field(mutation: &PasteMutation) -> i64 {
         PasteMutation::SetUrlTitle { .. } => 5,
         PasteMutation::ConsumeOtp { .. } => 6,
         PasteMutation::DismissOtp { .. } => 7,
+        PasteMutation::SetSpace { .. } => 8,
     }
 }
 
@@ -169,6 +170,7 @@ fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
             rec.otp_info = None;
             rec.expires_at_ms = None;
         }
+        PasteMutation::SetSpace { .. } => {}
     }
     rec.updated_hlc = rec.updated_hlc.max(mutation.hlc());
 }
@@ -566,7 +568,7 @@ impl Storage {
             || bytes.len() > MAX_REPLICA_BYTES
             || encode(&incoming.base)?.len() > MAX_BASE_BYTES
             || incoming.base.updated_hlc < incoming.base.created_hlc
-            || incoming.mutations.len() > 8
+            || incoming.mutations.len() > 9
             || incoming
                 .mutations
                 .windows(2)
@@ -643,6 +645,16 @@ impl Storage {
         if changed {
             save_state(&tx, &state)?;
             write_paste_row(&tx, &rec, &[])?;
+            if let Some(PasteMutation::SetSpace { space_id, .. }) = state
+                .mutations
+                .iter()
+                .find(|m| matches!(m, PasteMutation::SetSpace { .. }))
+            {
+                tx.execute(
+                    "UPDATE paste_items SET space_id = ?1, is_bridged = 0 WHERE id = ?2",
+                    params![space_id.as_u8() as i64, &item],
+                )?;
+            }
             if !rec.is_deleted
                 && !local_only_deleted
                 && matches!(rec.primary_type, PasteType::File | PasteType::Image)

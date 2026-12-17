@@ -600,6 +600,124 @@ fn blob_file_name_rejects_unsafe_and_reserved_names() {
     }
 }
 
+/// Space bitmask constant allowing Personal Space only (`0b01`).
+pub const SPACE_MASK_PERSONAL: u8 = 0b01;
+
+/// Space bitmask constant allowing Work Space only (`0b10`).
+pub const SPACE_MASK_WORK: u8 = 0b10;
+
+/// Space bitmask constant allowing both Personal and Work Spaces (`0b11`).
+pub const SPACE_MASK_DUAL: u8 = 0b11;
+
+/// Logical Personal vs. Work partition inside a Personal Signed Device Circle (v5.1 Spaces).
+#[repr(u8)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceId {
+    #[default]
+    Personal = 0,
+    Work = 1,
+}
+
+impl SpaceId {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Personal),
+            1 => Some(Self::Work),
+            _ => None,
+        }
+    }
+
+    pub fn bit_mask(self) -> u8 {
+        match self {
+            Self::Personal => SPACE_MASK_PERSONAL,
+            Self::Work => SPACE_MASK_WORK,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Personal => "personal",
+            Self::Work => "work",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Personal => "Personal",
+            Self::Work => "Work",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "personal" | "home" | "private" | "0" => Some(Self::Personal),
+            "work" | "office" | "corp" | "business" | "1" => Some(Self::Work),
+            _ => None,
+        }
+    }
+}
+
+/// Hardware Space role describing which Spaces a device in a Personal Circle is authorized to sync.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceRole {
+    PersonalOnly,
+    WorkOnly,
+    #[default]
+    Dual,
+}
+
+impl SpaceRole {
+    pub fn from_mask(mask: u8) -> Self {
+        match mask & SPACE_MASK_DUAL {
+            SPACE_MASK_PERSONAL => Self::PersonalOnly,
+            SPACE_MASK_WORK => Self::WorkOnly,
+            SPACE_MASK_DUAL => Self::Dual,
+            _ => Self::PersonalOnly,
+        }
+    }
+
+    pub fn to_mask(self) -> u8 {
+        match self {
+            Self::PersonalOnly => SPACE_MASK_PERSONAL,
+            Self::WorkOnly => SPACE_MASK_WORK,
+            Self::Dual => SPACE_MASK_DUAL,
+        }
+    }
+
+    pub fn allows(self, space: SpaceId) -> bool {
+        (self.to_mask() & space.bit_mask()) != 0
+    }
+}
+
+/// Controlled single-item cross-Space bridge grant (e.g., `Bridge Once` with optional 15m auto-burn).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgedItemEnvelope {
+    pub record: PasteRecord,
+    pub source_space: SpaceId,
+    pub target_space: SpaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    pub bridged_at_ms: u64,
+}
+
+/// Wrapper pairing an unmodified `PasteRecord` with its v5.1 Space classification and bridge flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacedPasteRecord {
+    pub record: PasteRecord,
+    #[serde(default)]
+    pub space_id: SpaceId,
+    #[serde(default)]
+    pub is_bridged: bool,
+}
+
 /// CRDT state mutation synced across all devices in the Signed Device Circle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PasteMutation {
@@ -646,6 +764,11 @@ pub enum PasteMutation {
         item_id: Uuid,
         hlc: HlcTimestamp,
     },
+    SetSpace {
+        item_id: Uuid,
+        space_id: SpaceId,
+        hlc: HlcTimestamp,
+    },
 }
 
 impl PasteMutation {
@@ -659,7 +782,8 @@ impl PasteMutation {
             | Self::SetOcrText { item_id, .. }
             | Self::SetUrlTitle { item_id, .. }
             | Self::ConsumeOtp { item_id, .. }
-            | Self::DismissOtp { item_id, .. } => *item_id,
+            | Self::DismissOtp { item_id, .. }
+            | Self::SetSpace { item_id, .. } => *item_id,
         }
     }
 
@@ -673,7 +797,8 @@ impl PasteMutation {
             | Self::SetOcrText { hlc, .. }
             | Self::SetUrlTitle { hlc, .. }
             | Self::ConsumeOtp { hlc, .. }
-            | Self::DismissOtp { hlc, .. } => *hlc,
+            | Self::DismissOtp { hlc, .. }
+            | Self::SetSpace { hlc, .. } => *hlc,
         }
     }
 }
@@ -849,5 +974,110 @@ mod otp_protocol_tests {
             assert_eq!(pt.as_u8(), expected);
         }
         assert!(PasteType::from_u8(7).is_none());
+    }
+
+    #[test]
+    fn space_types_envelopes_and_set_space_mutation_round_trip() {
+        assert_eq!(SpaceId::default(), SpaceId::Personal);
+        assert_eq!(SpaceId::Personal.as_u8(), 0);
+        assert_eq!(SpaceId::Work.as_u8(), 1);
+        assert_eq!(SpaceId::from_u8(0), Some(SpaceId::Personal));
+        assert_eq!(SpaceId::from_u8(1), Some(SpaceId::Work));
+        assert_eq!(SpaceId::from_u8(2), None);
+        assert_eq!(SpaceId::Personal.bit_mask(), SPACE_MASK_PERSONAL);
+        assert_eq!(SpaceId::Work.bit_mask(), SPACE_MASK_WORK);
+        assert_eq!(SpaceId::Personal.as_str(), "personal");
+        assert_eq!(SpaceId::Work.as_str(), "work");
+        assert_eq!(SpaceId::Personal.display_label(), "Personal");
+        assert_eq!(SpaceId::Work.display_label(), "Work");
+        assert_eq!(SpaceId::from_str_loose(" Personal "), Some(SpaceId::Personal));
+        assert_eq!(SpaceId::from_str_loose("WORK"), Some(SpaceId::Work));
+        assert_eq!(SpaceId::from_str_loose("unknown"), None);
+        assert_eq!(serde_json::to_string(&SpaceId::Work).unwrap(), "\"work\"");
+
+        assert_eq!(SpaceRole::default(), SpaceRole::Dual);
+        assert_eq!(SpaceRole::from_mask(SPACE_MASK_PERSONAL), SpaceRole::PersonalOnly);
+        assert_eq!(SpaceRole::from_mask(SPACE_MASK_WORK), SpaceRole::WorkOnly);
+        assert_eq!(SpaceRole::from_mask(SPACE_MASK_DUAL), SpaceRole::Dual);
+        assert_eq!(SpaceRole::PersonalOnly.to_mask(), SPACE_MASK_PERSONAL);
+        assert_eq!(SpaceRole::WorkOnly.to_mask(), SPACE_MASK_WORK);
+        assert_eq!(SpaceRole::Dual.to_mask(), SPACE_MASK_DUAL);
+        assert!(SpaceRole::PersonalOnly.allows(SpaceId::Personal));
+        assert!(!SpaceRole::PersonalOnly.allows(SpaceId::Work));
+        assert!(!SpaceRole::WorkOnly.allows(SpaceId::Personal));
+        assert!(SpaceRole::WorkOnly.allows(SpaceId::Work));
+        assert!(SpaceRole::Dual.allows(SpaceId::Personal));
+        assert!(SpaceRole::Dual.allows(SpaceId::Work));
+        assert_eq!(
+            serde_json::to_string(&SpaceRole::PersonalOnly).unwrap(),
+            "\"personal_only\""
+        );
+
+        let dev = DeviceId([0x77; 16]);
+        let hlc = HlcTimestamp::new(1_735_000_000_000, 9, dev);
+        let id = Uuid::now_v7();
+        let rec = PasteRecord {
+            id,
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: *blake3::hash(b"work-note").as_bytes(),
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain".into(),
+                inline_data: Some(b"work-note".to_vec()),
+                blob_ref: None,
+                size_bytes: 9,
+            }],
+            source_app_id: Some("com.microsoft.VSCode".into()),
+            source_app_name: Some("VS Code".into()),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: vec![],
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 9,
+            expires_at_ms: None,
+            relay_seen: vec![dev],
+            otp_info: None,
+        };
+
+        let spaced = SpacedPasteRecord {
+            record: rec.clone(),
+            space_id: SpaceId::Work,
+            is_bridged: true,
+        };
+        let mut s_buf = Vec::new();
+        ciborium::into_writer(&spaced, &mut s_buf).unwrap();
+        let s_dec: SpacedPasteRecord = ciborium::from_reader(s_buf.as_slice()).unwrap();
+        assert_eq!(s_dec, spaced);
+
+        let bridged = BridgedItemEnvelope {
+            record: rec,
+            source_space: SpaceId::Personal,
+            target_space: SpaceId::Work,
+            expires_at_ms: Some(1_735_000_900_000),
+            bridged_at_ms: 1_735_000_000_000,
+        };
+        let mut b_buf = Vec::new();
+        ciborium::into_writer(&bridged, &mut b_buf).unwrap();
+        let b_dec: BridgedItemEnvelope = ciborium::from_reader(b_buf.as_slice()).unwrap();
+        assert_eq!(b_dec, bridged);
+
+        let set_space = PasteMutation::SetSpace {
+            item_id: id,
+            space_id: SpaceId::Work,
+            hlc,
+        };
+        assert_eq!(set_space.item_id(), id);
+        assert_eq!(set_space.hlc(), hlc);
+        let mut m_buf = Vec::new();
+        ciborium::into_writer(&set_space, &mut m_buf).unwrap();
+        let m_dec: PasteMutation = ciborium::from_reader(m_buf.as_slice()).unwrap();
+        assert_eq!(m_dec, set_space);
     }
 }

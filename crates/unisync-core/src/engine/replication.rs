@@ -3,8 +3,41 @@ use crate::crypto::{
     compute_relay_routing_tag, hkdf_sha256_32, open_relay_envelope, seal_relay_envelope_with_id,
 };
 use tokio::task::JoinSet;
-use unisync_protocol::{ReplicaState, SharingScope};
+use unisync_protocol::{BridgedItemEnvelope, PasteMutation, ReplicaState, SharingScope, SpaceId};
 use zeroize::Zeroizing;
+
+fn replica_state_digest(state: &ReplicaState) -> Option<[u8; 32]> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(state, &mut bytes).ok()?;
+    Some(*blake3::hash(&bytes).as_bytes())
+}
+
+fn replica_state_space(state: &ReplicaState) -> SpaceId {
+    state
+        .mutations
+        .iter()
+        .find_map(|m| match m {
+            PasteMutation::SetSpace { space_id, .. } => Some(*space_id),
+            _ => None,
+        })
+        .unwrap_or(SpaceId::Personal)
+}
+
+/// Applies a single-item cross-Space bridge grant (`CD-19`) onto an outbound copy of
+/// `ReplicaState` so a `WorkOnly` / `PersonalOnly` peer accepts the item into `target_space`
+/// with the bridge's ephemeral auto-burn TTL without modifying the sender's local item.
+fn apply_bridge_to_replica_state(state: &mut ReplicaState, grant: &BridgedItemEnvelope) {
+    state.base.expires_at_ms = grant.expires_at_ms;
+    state
+        .mutations
+        .retain(|m| !matches!(m, PasteMutation::SetSpace { .. }));
+    let hlc = state.base.updated_hlc.max(state.base.created_hlc);
+    state.mutations.push(PasteMutation::SetSpace {
+        item_id: state.base.id,
+        space_id: grant.target_space,
+        hlc,
+    });
+}
 
 const DIRECT_PAGE: u32 = 32;
 const MAILBOX_PAGE: u32 = 8;
@@ -37,6 +70,11 @@ impl UniSyncEngine {
             .expect("replication pages")
             .remove(&peer_id);
         self.replica_wake.notify_one();
+        // Propagate our Personal Circle UserIdentityKeys so all our own devices share one Team UserId.
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            eng.sync_user_identity_to_personal_peer(peer_id).await;
+        });
     }
 
     async fn negotiate_replica_hello(&self, link: &ActivePeerLink) -> bool {
@@ -105,7 +143,7 @@ impl UniSyncEngine {
         let Some((current_circle, peer)) = self.replica_peer(link.device_id) else {
             return;
         };
-        let Ok(Some(state)) =
+        let Ok(Some(mut state)) =
             self.storage
                 .direct_history_replica(circle, peer.device_id, id, now_unix_ms() as i64)
         else {
@@ -114,6 +152,18 @@ impl UniSyncEngine {
         if current_circle != circle || !state.scope.allows(peer.platform) {
             return;
         }
+        let (space_allowed, bridge_grant) = self.can_replicate_item_to_peer(id, &peer);
+        if !space_allowed {
+            return;
+        }
+        let ack_digest_override = if let Some(ref grant) = bridge_grant {
+            let local_digest = replica_state_digest(&state);
+            apply_bridge_to_replica_state(&mut state, grant);
+            let bridged_digest = replica_state_digest(&state);
+            local_digest.zip(bridged_digest)
+        } else {
+            None
+        };
         let message = WireMessage::ReplicaPush {
             state: Box::new(state),
             live: false,
@@ -122,9 +172,15 @@ impl UniSyncEngine {
             Self::replica_exchange(link, self, &message).await
         {
             if item_id == id {
+                let effective_digest = match ack_digest_override {
+                    Some((local_digest, bridged_digest)) if digest == bridged_digest => {
+                        local_digest
+                    }
+                    _ => digest,
+                };
                 let _ = self
                     .storage
-                    .acknowledge_direct_replica(link.device_id, id, digest);
+                    .acknowledge_direct_replica(link.device_id, id, effective_digest);
             }
         }
     }
@@ -142,7 +198,11 @@ impl UniSyncEngine {
         if current_circle != circle {
             return;
         }
-        let Ok(Some(offer)) = self.storage.claim_live_offer(
+        let (space_allowed, bridge_grant) = self.can_replicate_item_to_peer(id, &peer);
+        if !space_allowed {
+            return;
+        }
+        let Ok(Some(mut offer)) = self.storage.claim_live_offer(
             circle,
             peer.device_id,
             peer.platform,
@@ -154,7 +214,10 @@ impl UniSyncEngine {
         if legacy {
             // Legacy peers may relay a PushPaste without an audience or a live ACK.
             // Do NOT clear `browser_relay_offer` here so Web Companion stays reachable.
-            if offer.state.scope == SharingScope::Circle && offer.state.mutations.is_empty() {
+            if bridge_grant.is_none()
+                && offer.state.scope == SharingScope::Circle
+                && offer.state.mutations.is_empty()
+            {
                 let msg = WireMessage::PushPaste(offer.state.base);
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
@@ -164,6 +227,12 @@ impl UniSyncEngine {
             }
             return;
         }
+        let expected_ack_digest = if let Some(ref grant) = bridge_grant {
+            apply_bridge_to_replica_state(&mut offer.state, grant);
+            replica_state_digest(&offer.state).unwrap_or(offer.digest)
+        } else {
+            offer.digest
+        };
         let msg = WireMessage::ReplicaPush {
             state: Box::new(offer.state),
             live: true,
@@ -171,23 +240,39 @@ impl UniSyncEngine {
         if let Some(WireMessage::ReplicaAck { item_id, digest }) =
             Self::replica_exchange(link, self, &msg).await
         {
-            if item_id == id && digest == offer.digest {
-                let _ =
-                    self.storage
-                        .finish_live_offer(peer.device_id, id, &offer.capture_id, digest);
+            if item_id == id && digest == expected_ack_digest {
+                let _ = self.storage.finish_live_offer(
+                    peer.device_id,
+                    id,
+                    &offer.capture_id,
+                    offer.digest,
+                );
             }
         }
     }
 
-    pub(super) async fn live_replica_recipients(&self, scope: SharingScope) -> Vec<DeviceId> {
+    pub(super) async fn live_replica_recipients_for_space(
+        &self,
+        scope: SharingScope,
+        item_space: SpaceId,
+        bridge_grant: Option<&BridgedItemEnvelope>,
+    ) -> Vec<DeviceId> {
         if scope == SharingScope::Local {
             return Vec::new();
         }
+        let now = now_unix_ms();
         let ids: Vec<_> = self.peer_links.read().await.keys().copied().collect();
         ids.into_iter()
             .filter(|id| {
-                self.replica_peer(*id)
-                    .is_some_and(|(_, peer)| scope.allows(peer.platform))
+                self.replica_peer(*id).is_some_and(|(_, peer)| {
+                    scope.allows(peer.platform)
+                        && crate::spaces::should_sync_record_to_peer(
+                            item_space,
+                            self.effective_peer_allowed_spaces(&peer),
+                            bridge_grant,
+                            now,
+                        )
+                })
             })
             .collect()
     }
@@ -314,6 +399,16 @@ impl UniSyncEngine {
         if self.replica_peer(from_peer).is_none()
             || !state.scope.allows(self.local_profile().platform)
         {
+            return Ok(None);
+        }
+        // Strict Space boundary check (`CD-18`): never store a Space forbidden by this device's role.
+        let incoming_space = replica_state_space(&state);
+        if !crate::spaces::can_sync_space_to_peer(incoming_space, self.local_allowed_spaces()) {
+            debug!(
+                peer = %from_peer,
+                space = ?incoming_space,
+                "rejected replica outside local device allowed_spaces"
+            );
             return Ok(None);
         }
         let id = state.base.id;
@@ -593,8 +688,18 @@ impl UniSyncEngine {
                 if !state.scope.allows(peer.platform) {
                     continue;
                 }
+                let (space_allowed, bridge_grant) =
+                    self.can_replicate_item_to_peer(state.base.id, &peer);
+                if !space_allowed {
+                    continue;
+                }
+                let original_state = state.clone();
+                let mut outbound_state = state;
+                if let Some(ref grant) = bridge_grant {
+                    apply_bridge_to_replica_state(&mut outbound_state, grant);
+                }
                 let msg = WireMessage::ReplicaPush {
-                    state: Box::new(state),
+                    state: Box::new(outbound_state),
                     live: false,
                 };
                 if relay
@@ -604,9 +709,9 @@ impl UniSyncEngine {
                 {
                     break;
                 }
-                if let WireMessage::ReplicaPush { state, .. } = msg {
-                    let _ = self.storage.mark_mailbox_uploaded(&route, &state);
-                }
+                let _ = self
+                    .storage
+                    .mark_mailbox_uploaded(&route, &original_state);
             }
         }
     }
@@ -738,6 +843,7 @@ mod tests {
             x25519_pub: identity.x25519_public_bytes(),
             iroh_node_id: None,
             endpoints: Vec::new(),
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
         };
         let circle = CircleId([3; 16]);
         let epoch_key = [4; 32];
@@ -815,6 +921,7 @@ mod tests {
             x25519_pub: peer.x25519_public_bytes(),
             iroh_node_id: None,
             endpoints: Vec::new(),
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
         };
         let other = DeviceIdentity::generate();
         let other_prof = DeviceProfile {
@@ -827,6 +934,7 @@ mod tests {
             x25519_pub: other.x25519_public_bytes(),
             iroh_node_id: None,
             endpoints: Vec::new(),
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
         };
 
         // AddMember & UpdateProfile MUST NOT bump rotation_epoch used for relay mailboxes.

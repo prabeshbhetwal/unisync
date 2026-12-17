@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,13 +22,17 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::warn;
 use unisync_core::{
-    classify_smart_lens, detect_entities, ClipboardProbe, OtpCaptureInput, OtpConfig, SearchFilter,
-    UniSyncEngine,
+    classify_smart_lens, detect_entities, now_unix_ms, resolve_capture_space, CaptureContext,
+    ClipboardProbe, OtpCaptureInput, OtpConfig, SearchFilter, ShelfSearchFilter, TeamCircleRecord,
+    TeamInboxItemRow, UniSyncEngine,
 };
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
-use unisync_protocol::{DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, SmartLens};
+use unisync_protocol::{
+    DeviceId, DeviceProfile, HlcTimestamp, PairingMode, PasteMutation, PasteRecord, PasteType,
+    SmartLens, SpaceId, TeamCircleId, TeamRole,
+};
 use uuid::Uuid;
 
 /// Hard cap on a single incoming IPC request line (8 MiB).
@@ -54,6 +58,28 @@ struct IpcEnvelope {
     req: IpcRequest,
 }
 
+/// Overlay trigger action dispatched from local CLI / Wayland hotkeys (`CD-02`) to the desktop UI owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayTrigger {
+    Stack,
+    Shelf,
+    PasteNext,
+}
+
+impl OverlayTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stack => "stack",
+            Self::Shelf => "shelf",
+            Self::PasteNext => "paste_next",
+        }
+    }
+}
+
+/// Callback registered by the desktop UI owner to handle sub-5ms local overlay IPC triggers.
+pub type OverlayHandler = Arc<dyn Fn(OverlayTrigger) -> Result<(), String> + Send + Sync>;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum IpcRequest {
     Status,
@@ -61,11 +87,19 @@ pub enum IpcRequest {
         query: Option<String>,
         #[serde(default)]
         smart_lens: Option<String>,
+        #[serde(default)]
+        space: Option<String>,
         pinned_only: bool,
         limit: u32,
     },
     CopyText {
         text: String,
+        #[serde(default)]
+        browser_profile_hint: Option<String>,
+        #[serde(default)]
+        tab_domain: Option<String>,
+        #[serde(default)]
+        space: Option<SpaceId>,
     },
     /// Used by standalone MCP clients to add text (with optional tags and live Circle broadcast).
     AddClipboardText {
@@ -162,6 +196,29 @@ pub enum IpcRequest {
         transfer_id: String,
         reason: Option<String>,
     },
+    /// Wayland / scripting hotkey triggers (`CD-02`) routed to the desktop UI owner.
+    TriggerStack,
+    TriggerShelf,
+    PasteNext,
+    /// UniSync Spaces (`CD-16`–`CD-19`) auto-routing rules and item Space reassignment.
+    ListSpaceRules,
+    SetItemSpace {
+        item_id: String,
+        space: SpaceId,
+    },
+    /// LAN Team Circles and quarantined Team Inbox inspection (`CD-14`).
+    TeamList {
+        #[serde(default)]
+        include_inactive: bool,
+    },
+    TeamInbox {
+        #[serde(default)]
+        circle: Option<String>,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        include_dismissed: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -200,6 +257,7 @@ async fn handle_ipc_client(
     stream: TcpStream,
     engine: Arc<UniSyncEngine>,
     expected_token_hash: [u8; 32],
+    overlay_handler: Option<OverlayHandler>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let line = match read_bounded_line(read_half, MAX_IPC_REQUEST_BYTES).await {
@@ -226,7 +284,7 @@ async fn handle_ipc_client(
         return;
     }
 
-    let resp = dispatch_ipc(engine, env.req).await;
+    let resp = dispatch_ipc(engine, env.req, overlay_handler).await;
     let _ = write_ipc_resp(&mut write_half, resp).await;
 }
 
@@ -371,7 +429,11 @@ async fn status_payload(engine: &Arc<UniSyncEngine>) -> serde_json::Value {
     })
 }
 
-fn ipc_item_json(r: &PasteRecord) -> serde_json::Value {
+fn ipc_item_json_with_space(
+    r: &PasteRecord,
+    space: SpaceId,
+    is_bridged: bool,
+) -> serde_json::Value {
     serde_json::json!({
         "id": r.id.to_string(),
         "type": format!("{:?}", r.primary_type),
@@ -385,15 +447,161 @@ fn ipc_item_json(r: &PasteRecord) -> serde_json::Value {
         "otp_info": r.otp_info,
         "smart_lens": classify_smart_lens(r),
         "detected_entities": detect_entities(r),
+        "space": space.as_str(),
+        "is_bridged": is_bridged,
     })
 }
 
-async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcResponse {
+fn ipc_items_with_spaces(engine: &Arc<UniSyncEngine>, items: &[PasteRecord]) -> Vec<serde_json::Value> {
+    let ids: Vec<Uuid> = items.iter().map(|r| r.id).collect();
+    let spaces = engine.storage().get_items_spaces(&ids).unwrap_or_default();
+    items
+        .iter()
+        .map(|r| {
+            let (space, is_bridged) = spaces.get(&r.id).copied().unwrap_or((SpaceId::Personal, false));
+            ipc_item_json_with_space(r, space, is_bridged)
+        })
+        .collect()
+}
+
+fn parse_space_filter(raw: Option<&str>) -> Result<Option<SpaceId>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "all" => Ok(None),
+        "personal" => Ok(Some(SpaceId::Personal)),
+        "work" => Ok(Some(SpaceId::Work)),
+        _ => Err(format!(
+            "unknown space '{trimmed}' (expected 'personal', 'work', or 'all')"
+        )),
+    }
+}
+
+fn apply_space_assignment(
+    engine: &Arc<UniSyncEngine>,
+    item_id: Uuid,
+    updated_hlc: HlcTimestamp,
+    space_id: SpaceId,
+) -> Result<bool, String> {
+    let clock = engine
+        .storage()
+        .restored_clock(engine.device_id())
+        .map_err(|e| e.to_string())?;
+    let _ = clock.observe(updated_hlc);
+    let hlc = clock.tick();
+    let mutation = PasteMutation::SetSpace {
+        item_id,
+        space_id,
+        hlc,
+    };
+    engine
+        .storage()
+        .apply_mutation(&mutation, false)
+        .map_err(|e| e.to_string())
+}
+
+fn team_role_str(role: TeamRole) -> &'static str {
+    match role {
+        TeamRole::Host => "host",
+        TeamRole::CoHost => "co_host",
+        TeamRole::Member => "member",
+    }
+}
+
+fn team_circle_json(rec: &TeamCircleRecord, member_devices: usize) -> serde_json::Value {
+    serde_json::json!({
+        "team_circle_id": rec.team_circle_id.to_hex(),
+        "name": rec.name,
+        "monogram": rec.monogram,
+        "local_role": team_role_str(rec.local_role),
+        "ttl_mode": rec.ttl_mode.as_str(),
+        "expires_at_ms": rec.expires_at_ms,
+        "join_policy": rec.join_policy.as_str(),
+        "lan_only": rec.lan_only,
+        "allow_mesh_vpn": rec.allow_mesh_vpn,
+        "auto_accept_policy": rec.auto_accept_policy.as_str(),
+        "epoch": rec.epoch,
+        "status": rec.status.as_str(),
+        "member_devices": member_devices,
+        "created_at_ms": rec.created_at_ms,
+        "updated_at_ms": rec.updated_at_ms,
+    })
+}
+
+fn team_inbox_item_json(item: &TeamInboxItemRow) -> serde_json::Value {
+    serde_json::json!({
+        "team_item_id": item.team_item_id.to_string(),
+        "dispatch_id": item.dispatch_id.0.to_string(),
+        "team_circle_id": item.team_circle_id.to_hex(),
+        "sender_user_id": item.sender_user_id.to_hex(),
+        "sender_user_name": item.sender_user_name,
+        "sender_device_name": item.sender_device_name,
+        "type": format!("{:?}", item.primary_type),
+        "title_preview": item.title_preview,
+        "content_hash": hex::encode(item.content_hash),
+        "total_size_bytes": item.total_size_bytes,
+        "marked_sensitive": item.marked_sensitive,
+        "is_read": item.is_read,
+        "is_dismissed": item.is_dismissed,
+        "promoted_paste_id": item.promoted_paste_id.map(|id| id.to_string()),
+        "saved_file_dir": item.saved_file_dir,
+        "expires_at_ms": item.expires_at_ms,
+        "received_at_ms": item.received_at_ms,
+    })
+}
+
+fn resolve_team_circle_filter(
+    engine: &Arc<UniSyncEngine>,
+    raw: &str,
+) -> Result<TeamCircleId, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("team circle identifier must not be empty".into());
+    }
+    if let Ok(id) = TeamCircleId::from_hex(trimmed) {
+        return Ok(id);
+    }
+    let want = trimmed.to_ascii_lowercase();
+    let circles = engine
+        .storage()
+        .list_team_circles(false)
+        .map_err(|e| e.to_string())?;
+    let matches: Vec<TeamCircleId> = circles
+        .into_iter()
+        .filter(|c| {
+            c.team_circle_id.to_hex().starts_with(&want)
+                || c.name.eq_ignore_ascii_case(trimmed)
+                || c.monogram.eq_ignore_ascii_case(trimmed)
+        })
+        .map(|c| c.team_circle_id)
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(format!("invalid or unknown team circle '{trimmed}'")),
+        _ => Err(format!(
+            "ambiguous team circle '{trimmed}'; provide the full 32-character hex team_circle_id"
+        )),
+    }
+}
+
+/// Executes an [`IpcRequest`] directly against a local [`UniSyncEngine`] without a GUI overlay handler.
+/// Used by standalone CLI fallback paths when no daemon or desktop owner is running.
+pub async fn dispatch_ipc_local(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcResponse {
+    dispatch_ipc(engine, req, None).await
+}
+
+async fn dispatch_ipc(
+    engine: Arc<UniSyncEngine>,
+    req: IpcRequest,
+    overlay_handler: Option<OverlayHandler>,
+) -> IpcResponse {
     match req {
         IpcRequest::Status => ok_json(status_payload(&engine).await),
         IpcRequest::History {
             query,
             smart_lens,
+            space,
             pinned_only,
             limit,
         } => {
@@ -404,21 +612,47 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                 },
                 None => None,
             };
-            match engine.search(&SearchFilter {
+            let parsed_space = match parse_space_filter(space.as_deref()) {
+                Ok(s) => s,
+                Err(e) => return err_resp(e),
+            };
+            let filter = ShelfSearchFilter {
                 query,
                 smart_lens: parsed_lens,
+                space_id: parsed_space,
                 pinned_only,
                 limit,
                 ..Default::default()
-            }) {
-                Ok(items) => {
-                    let list: Vec<serde_json::Value> = items.iter().map(ipc_item_json).collect();
-                    ok_json(serde_json::Value::Array(list))
-                }
+            };
+            match engine.storage().search_items_extended(&filter) {
+                Ok(items) => ok_json(serde_json::Value::Array(ipc_items_with_spaces(&engine, &items))),
                 Err(e) => err_resp(e.to_string()),
             }
         }
-        IpcRequest::CopyText { text } => {
+        IpcRequest::CopyText {
+            text,
+            browser_profile_hint,
+            tab_domain,
+            space,
+        } => {
+            let rules = engine.storage().list_space_routing_rules().unwrap_or_default();
+            let capture_ctx = CaptureContext {
+                focus_lock: space,
+                device_role: engine.local_profile().space_role(),
+                browser_profile: browser_profile_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                active_domain: tab_domain
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                fallback_space: SpaceId::Personal,
+                ..Default::default()
+            };
+            let decision = resolve_capture_space(&capture_ctx, &rules);
             match engine
                 .capture_local_text(
                     text,
@@ -431,11 +665,31 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                 )
                 .await
             {
-                Ok(Some(rec)) => ok_json(serde_json::json!({
-                    "id": rec.id.to_string(),
-                    "type": format!("{:?}", rec.primary_type),
-                    "size_bytes": rec.total_size_bytes,
-                })),
+                Ok(Some(rec)) => {
+                    let current_space = engine
+                        .storage()
+                        .get_item_space(rec.id)
+                        .ok()
+                        .flatten()
+                        .map(|(s, _)| s)
+                        .unwrap_or_default();
+                    let resolved_space = if current_space != decision.space {
+                        match apply_space_assignment(&engine, rec.id, rec.updated_hlc, decision.space) {
+                            Ok(_) => decision.space,
+                            Err(e) => return err_resp(format!("failed assigning item space: {e}")),
+                        }
+                    } else {
+                        current_space
+                    };
+                    ok_json(serde_json::json!({
+                        "id": rec.id.to_string(),
+                        "type": format!("{:?}", rec.primary_type),
+                        "size_bytes": rec.total_size_bytes,
+                        "space": resolved_space.as_str(),
+                        "space_routing_tier": decision.tier,
+                        "space_routing_reason": decision.reason,
+                    }))
+                }
                 Ok(None) => err_resp("item suppressed by dedup or policy"),
                 Err(e) => err_resp(e.to_string()),
             }
@@ -599,6 +853,12 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                         .and_then(|rep| rep.inline_data.as_deref())
                         .map(|b| String::from_utf8_lossy(b).into_owned());
                     let preview = r.plain_text_preview().unwrap_or_default();
+                    let (space, is_bridged) = engine
+                        .storage()
+                        .get_item_space(r.id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or((SpaceId::Personal, false));
                     ok_json(serde_json::json!({
                         "id": r.id.to_string(),
                         "type": format!("{:?}", r.primary_type),
@@ -610,6 +870,8 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
                         "tags": r.tags,
                         "size_bytes": r.total_size_bytes,
                         "is_file": r.primary_type == PasteType::File,
+                        "space": space.as_str(),
+                        "is_bridged": is_bridged,
                     }))
                 }
                 None => err_resp("no clipboard item found"),
@@ -690,14 +952,19 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
             Err(e) => err_resp(e.to_string()),
         },
         IpcRequest::ActiveOtps => match engine.list_active_otps() {
-            Ok(items) => {
-                let list: Vec<serde_json::Value> = items.iter().map(ipc_item_json).collect();
-                ok_json(serde_json::Value::Array(list))
-            }
+            Ok(items) => ok_json(serde_json::Value::Array(ipc_items_with_spaces(&engine, &items))),
             Err(e) => err_resp(e.to_string()),
         },
         IpcRequest::CaptureOtp { input } => match engine.capture_otp(input).await {
-            Ok(Some(rec)) => ok_json(ipc_item_json(&rec)),
+            Ok(Some(rec)) => {
+                let (space, is_bridged) = engine
+                    .storage()
+                    .get_item_space(rec.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or((SpaceId::Personal, false));
+                ok_json(ipc_item_json_with_space(&rec, space, is_bridged))
+            }
             Ok(None) => ok_json(serde_json::Value::Null),
             Err(e) => err_resp(e.to_string()),
         },
@@ -852,6 +1119,97 @@ async fn dispatch_ipc(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcRespons
             },
             Err(e) => err_resp(e.to_string()),
         },
+        IpcRequest::TriggerStack | IpcRequest::TriggerShelf | IpcRequest::PasteNext => {
+            let trigger = match req {
+                IpcRequest::TriggerStack => OverlayTrigger::Stack,
+                IpcRequest::TriggerShelf => OverlayTrigger::Shelf,
+                IpcRequest::PasteNext => OverlayTrigger::PasteNext,
+                _ => unreachable!(),
+            };
+            let started = Instant::now();
+            match overlay_handler {
+                Some(handler) => match handler(trigger) {
+                    Ok(()) => ok_json(serde_json::json!({
+                        "action": trigger.as_str(),
+                        "dispatched": true,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    })),
+                    Err(msg) => err_resp(msg),
+                },
+                None => err_resp(
+                    "overlay trigger requires the desktop UI owner; headless daemon has no GUI surface",
+                ),
+            }
+        }
+        IpcRequest::ListSpaceRules => match engine.storage().list_space_routing_rules() {
+            Ok(rules) => ok_json(serde_json::to_value(rules).unwrap_or_default()),
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::SetItemSpace { item_id, space } => match Uuid::parse_str(item_id.trim()) {
+            Ok(id) => {
+                let rec = match engine.storage().get_item(id) {
+                    Ok(Some(rec)) if !rec.is_deleted => rec,
+                    Ok(_) => return err_resp("item not found"),
+                    Err(e) => return err_resp(e.to_string()),
+                };
+                match apply_space_assignment(&engine, id, rec.updated_hlc, space) {
+                    Ok(changed) => ok_json(serde_json::json!({
+                        "item_id": id.to_string(),
+                        "space": space.as_str(),
+                        "changed": changed,
+                    })),
+                    Err(e) => err_resp(e),
+                }
+            }
+            Err(e) => err_resp(format!("invalid item UUID: {e}")),
+        },
+        IpcRequest::TeamList { include_inactive } => {
+            match engine.storage().list_team_circles(!include_inactive) {
+                Ok(circles) => {
+                    let list: Vec<serde_json::Value> = circles
+                        .iter()
+                        .map(|circle| {
+                            let member_devices = engine
+                                .storage()
+                                .list_team_member_devices(circle.team_circle_id)
+                                .map(|rows| rows.len())
+                                .unwrap_or(0);
+                            team_circle_json(circle, member_devices)
+                        })
+                        .collect();
+                    ok_json(serde_json::Value::Array(list))
+                }
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
+        IpcRequest::TeamInbox {
+            circle,
+            limit,
+            include_dismissed,
+        } => {
+            let circle_id = match circle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => match resolve_team_circle_filter(&engine, raw) {
+                    Ok(id) => Some(id),
+                    Err(e) => return err_resp(e),
+                },
+                None => None,
+            };
+            let effective_limit = if limit == 0 { 50 } else { limit.min(500) };
+            match engine.storage().list_team_inbox_items(
+                circle_id,
+                include_dismissed,
+                now_unix_ms(),
+                effective_limit,
+                0,
+            ) {
+                Ok(items) => {
+                    let list: Vec<serde_json::Value> =
+                        items.iter().map(team_inbox_item_json).collect();
+                    ok_json(serde_json::Value::Array(list))
+                }
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
     }
 }
 
@@ -895,6 +1253,24 @@ impl Drop for OwnerIpc {
 /// Binds `127.0.0.1:0`, writes `cli-endpoint.json`, and serves the existing CLI commands
 /// on `engine`. The caller must already own `data_dir` so a second engine cannot start.
 pub async fn serve_owner_ipc(engine: Arc<UniSyncEngine>, data_dir: &Path) -> io::Result<OwnerIpc> {
+    serve_owner_ipc_inner(engine, data_dir, None).await
+}
+
+/// Like [`serve_owner_ipc`], additionally wiring a GUI [`OverlayHandler`] for `unisync stack`,
+/// `unisync shelf`, and `unisync paste-next` authenticated sub-5ms loopback triggers (`CD-02`).
+pub async fn serve_owner_ipc_with_overlay_handler(
+    engine: Arc<UniSyncEngine>,
+    data_dir: &Path,
+    overlay_handler: OverlayHandler,
+) -> io::Result<OwnerIpc> {
+    serve_owner_ipc_inner(engine, data_dir, Some(overlay_handler)).await
+}
+
+async fn serve_owner_ipc_inner(
+    engine: Arc<UniSyncEngine>,
+    data_dir: &Path,
+    overlay_handler: Option<OverlayHandler>,
+) -> io::Result<OwnerIpc> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let mut token_bytes = [0u8; 32];
@@ -918,7 +1294,10 @@ pub async fn serve_owner_ipc(engine: Arc<UniSyncEngine>, data_dir: &Path) -> io:
                 break;
             };
             let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    stream
+                }
                 Err(err) => {
                     warn!("owner IPC accept error: {err}");
                     drop(permit);
@@ -927,9 +1306,10 @@ pub async fn serve_owner_ipc(engine: Arc<UniSyncEngine>, data_dir: &Path) -> io:
                 }
             };
             let engine = engine.clone();
+            let overlay_handler = overlay_handler.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                handle_ipc_client(stream, engine, expected_hash).await;
+                handle_ipc_client(stream, engine, expected_hash, overlay_handler).await;
             });
         }
     });
@@ -1172,6 +1552,11 @@ fn write_endpoint_file(path: &Path, file: &CliEndpointFile) -> io::Result<()> {
     Ok(())
 }
 
+/// Returns `true` when `cli-endpoint.json` exists for `data_dir` (without printing diagnostics).
+pub fn has_owner_endpoint(data_dir: &Path) -> bool {
+    endpoint_file_path(data_dir).is_file()
+}
+
 /// Reads `cli-endpoint.json` or prints why the CLI cannot reach the running owner.
 pub fn load_owner_endpoint(data_dir: &Path) -> Result<(), i32> {
     let ep_path = endpoint_file_path(data_dir);
@@ -1213,6 +1598,7 @@ pub async fn transact(data_dir: &Path, req: IpcRequest) -> Result<IpcResponse, i
         );
         3
     })?;
+    let _ = stream.set_nodelay(true);
     let mut line = serde_json::to_string(&IpcEnvelope {
         token: ep.bearer_token,
         req,
@@ -1271,6 +1657,9 @@ mod tests {
             &dir,
             IpcRequest::CopyText {
                 text: "ephemeral-secret".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: None,
             },
         )
         .await
@@ -1416,5 +1805,491 @@ mod tests {
         engine.shutdown();
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_request_serde_preserves_legacy_copy_text_and_history_payloads() {
+        let legacy_copy: IpcRequest =
+            serde_json::from_str(r#"{"CopyText":{"text":"hello legacy"}}"#).unwrap();
+        match legacy_copy {
+            IpcRequest::CopyText {
+                text,
+                browser_profile_hint,
+                tab_domain,
+                space,
+            } => {
+                assert_eq!(text, "hello legacy");
+                assert!(browser_profile_hint.is_none());
+                assert!(tab_domain.is_none());
+                assert!(space.is_none());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let legacy_history: IpcRequest = serde_json::from_str(
+            r#"{"History":{"query":"abc","pinned_only":false,"limit":10}}"#,
+        )
+        .unwrap();
+        match legacy_history {
+            IpcRequest::History {
+                query,
+                smart_lens,
+                space,
+                pinned_only,
+                limit,
+            } => {
+                assert_eq!(query.as_deref(), Some("abc"));
+                assert!(smart_lens.is_none());
+                assert!(space.is_none());
+                assert!(!pinned_only);
+                assert_eq!(limit, 10);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn overlay_triggers_dispatch_fast_with_handler_and_report_truthfully_when_headless() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "OverlayTest".into(),
+            PlatformKind::Linux,
+        );
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+
+        // 1. Headless serve_owner_ipc (no GUI overlay handler): truthful actionable error.
+        let headless_ipc = serve_owner_ipc(engine.clone(), dir.path())
+            .await
+            .expect("headless ipc");
+        for req in [
+            IpcRequest::TriggerStack,
+            IpcRequest::TriggerShelf,
+            IpcRequest::PasteNext,
+        ] {
+            let resp = transact(dir.path(), req).await.expect("overlay ipc");
+            assert!(!resp.ok, "headless daemon must reject overlay triggers");
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("headless daemon has no GUI surface"),
+                "unexpected error: {:?}",
+                resp.error
+            );
+        }
+        drop(headless_ipc);
+
+        // 2. Desktop owner with registered OverlayHandler: authenticated loopback <5ms dispatch.
+        let observed = Arc::new(Mutex::new(Vec::<OverlayTrigger>::new()));
+        let observed_cb = observed.clone();
+        let handler: OverlayHandler = Arc::new(move |trigger| {
+            observed_cb.lock().unwrap().push(trigger);
+            Ok(())
+        });
+        let desktop_ipc = serve_owner_ipc_with_overlay_handler(engine.clone(), dir.path(), handler)
+            .await
+            .expect("desktop ipc");
+
+        for (req, expected_action, expected_trigger) in [
+            (IpcRequest::TriggerStack, "stack", OverlayTrigger::Stack),
+            (IpcRequest::TriggerShelf, "shelf", OverlayTrigger::Shelf),
+            (IpcRequest::PasteNext, "paste_next", OverlayTrigger::PasteNext),
+        ] {
+            let resp = transact(dir.path(), req).await.expect("trigger ipc");
+            assert!(resp.ok, "{resp:?}");
+            assert_eq!(resp.data["action"].as_str(), Some(expected_action));
+            assert_eq!(resp.data["dispatched"].as_bool(), Some(true));
+            let elapsed_ms = resp.data["elapsed_ms"].as_u64().unwrap();
+            assert!(
+                elapsed_ms <= 5,
+                "overlay handler dispatch should be sub-5ms, got {elapsed_ms}ms"
+            );
+            assert_eq!(*observed.lock().unwrap().last().unwrap(), expected_trigger);
+        }
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                OverlayTrigger::Stack,
+                OverlayTrigger::Shelf,
+                OverlayTrigger::PasteNext
+            ]
+        );
+        drop(desktop_ipc);
+
+        // 3. Handler error propagation
+        let err_handler: OverlayHandler =
+            Arc::new(|_| Err("paste stack is currently empty".into()));
+        let err_ipc = serve_owner_ipc_with_overlay_handler(engine.clone(), dir.path(), err_handler)
+            .await
+            .expect("err ipc");
+        let resp = transact(dir.path(), IpcRequest::PasteNext)
+            .await
+            .expect("paste-next err");
+        assert!(!resp.ok);
+        assert_eq!(resp.error.as_deref(), Some("paste stack is currently empty"));
+
+        drop(err_ipc);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ipc_space_rules_and_item_space_reassignment_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "SpaceIpcTest".into(),
+            PlatformKind::MacOs,
+        );
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let ipc = serve_owner_ipc(engine.clone(), dir.path()).await.expect("ipc");
+
+        // Seed two priority-ordered Space routing rules.
+        engine
+            .storage()
+            .upsert_space_routing_rule(&unisync_core::SpaceRoutingRule {
+                rule_id: "r-corp".into(),
+                match_kind: unisync_core::SpaceRuleMatchKind::Domain,
+                pattern: "acme.internal".into(),
+                target_space: SpaceId::Work,
+                priority: 20,
+                enabled: true,
+            })
+            .unwrap();
+        engine
+            .storage()
+            .upsert_space_routing_rule(&unisync_core::SpaceRoutingRule {
+                rule_id: "r-prof".into(),
+                match_kind: unisync_core::SpaceRuleMatchKind::BrowserProfile,
+                pattern: "Work*".into(),
+                target_space: SpaceId::Work,
+                priority: 10,
+                enabled: true,
+            })
+            .unwrap();
+
+        let rules_resp = transact(dir.path(), IpcRequest::ListSpaceRules)
+            .await
+            .expect("list rules");
+        assert!(rules_resp.ok, "{rules_resp:?}");
+        let rules = rules_resp.data.as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["rule_id"], "r-prof");
+        assert_eq!(rules[0]["priority"], 10);
+        assert_eq!(rules[1]["rule_id"], "r-corp");
+        assert_eq!(rules[1]["target_space"], "work");
+
+        // Capture a personal item, then reassign it to Work via SetItemSpace.
+        let copied = transact(
+            dir.path(),
+            IpcRequest::CopyText {
+                text: "quarterly sprint roadmap".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: None,
+            },
+        )
+        .await
+        .expect("copy");
+        assert!(copied.ok);
+        assert_eq!(copied.data["space"], "personal");
+        let item_id = copied.data["id"].as_str().unwrap().to_string();
+
+        let moved = transact(
+            dir.path(),
+            IpcRequest::SetItemSpace {
+                item_id: item_id.clone(),
+                space: SpaceId::Work,
+            },
+        )
+        .await
+        .expect("set space");
+        assert!(moved.ok, "{moved:?}");
+        assert_eq!(moved.data["space"], "work");
+        assert_eq!(moved.data["changed"], true);
+
+        let work_list = transact(
+            dir.path(),
+            IpcRequest::History {
+                query: None,
+                smart_lens: None,
+                space: Some("work".into()),
+                pinned_only: false,
+                limit: 20,
+            },
+        )
+        .await
+        .expect("work history");
+        assert!(work_list.ok);
+        assert_eq!(work_list.data.as_array().unwrap().len(), 1);
+        assert_eq!(work_list.data[0]["id"], item_id);
+        assert_eq!(work_list.data[0]["space"], "work");
+
+        let personal_list = transact(
+            dir.path(),
+            IpcRequest::History {
+                query: None,
+                smart_lens: None,
+                space: Some("personal".into()),
+                pinned_only: false,
+                limit: 20,
+            },
+        )
+        .await
+        .expect("personal history");
+        assert!(personal_list.ok);
+        assert!(personal_list.data.as_array().unwrap().is_empty());
+
+        // Invalid UUID and unknown UUID fail cleanly.
+        let bad_uuid = transact(
+            dir.path(),
+            IpcRequest::SetItemSpace {
+                item_id: "not-a-uuid".into(),
+                space: SpaceId::Personal,
+            },
+        )
+        .await
+        .expect("bad uuid");
+        assert!(!bad_uuid.ok);
+
+        let missing = transact(
+            dir.path(),
+            IpcRequest::SetItemSpace {
+                item_id: Uuid::now_v7().to_string(),
+                space: SpaceId::Personal,
+            },
+        )
+        .await
+        .expect("missing item");
+        assert!(!missing.ok);
+
+        drop(ipc);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ipc_team_list_and_team_inbox_queries_respect_quarantine_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "TeamIpcTest".into(),
+            PlatformKind::Linux,
+        );
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let ipc = serve_owner_ipc(engine.clone(), dir.path()).await.expect("ipc");
+
+        let now = now_unix_ms();
+        let founder_dev = unisync_core::DeviceIdentity::generate();
+        let founder_keys = unisync_core::UserIdentityKeys::generate();
+        let founder_user = founder_keys.make_profile("Maya Lin", 7).unwrap();
+        let founder_profile = DeviceProfile {
+            device_id: founder_dev.device_id(),
+            device_name: "MayaBook".into(),
+            platform: PlatformKind::MacOs,
+            os_version: "15.0".into(),
+            app_version: "0.7.1".into(),
+            ed25519_pub: founder_dev.ed25519_public_bytes(),
+            x25519_pub: founder_dev.x25519_public_bytes(),
+            endpoints: vec![],
+            iroh_node_id: None,
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
+        };
+        let policy = unisync_protocol::TeamCirclePolicy {
+            name: "Design Sprint".into(),
+            monogram: "DS".into(),
+            ttl_mode: unisync_protocol::TeamTtlMode::Persistent,
+            expires_at_ms: None,
+            join_policy: unisync_protocol::TeamJoinPolicy::CodeAndNearby,
+            lan_only: true,
+            allow_mesh_vpn: false,
+            allow_self_device_addition: true,
+            stealth_mdns: false,
+        };
+        let team_mgr = unisync_core::TeamCircleManager::create(
+            &founder_keys,
+            founder_user.clone(),
+            &founder_dev,
+            founder_profile,
+            policy,
+            now,
+        )
+        .unwrap();
+        let circle_id = team_mgr.team_circle_id();
+        engine
+            .storage()
+            .save_team_circle_snapshot(team_mgr.snapshot(), TeamRole::Host)
+            .unwrap();
+
+        let dispatch_id = unisync_protocol::DispatchId::new();
+        engine
+            .storage()
+            .insert_team_dispatch(&unisync_core::TeamDispatchRow {
+                dispatch_id,
+                batch_id: None,
+                team_circle_id: circle_id,
+                direction: unisync_core::TeamDispatchDirection::Incoming,
+                sender_user_id: founder_user.user_id,
+                sender_user_name: "Maya Lin".into(),
+                sender_device_id: founder_dev.device_id(),
+                sender_device_name: "MayaBook".into(),
+                recipient_user_id: founder_user.user_id,
+                recipient_user_name: "Local User".into(),
+                recipient_device_id: engine.device_id(),
+                recipient_device_name: "TeamIpcTest".into(),
+                status: unisync_core::TeamDispatchStatus::AcceptedVerified,
+                note: Some("sprint assets".into()),
+                total_items: 2,
+                accepted_items: 2,
+                total_bytes: 32,
+                transferred_bytes: 32,
+                aggregate_blake3: Some([0xAB; 32]),
+                error_reason: None,
+                expires_at_ms: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .unwrap();
+
+        let make_inbox = |title: &str, dismissed: bool, ts: u64| {
+            let item_id = Uuid::now_v7();
+            let bytes = title.as_bytes().to_vec();
+            let hash = *blake3::hash(&bytes).as_bytes();
+            TeamInboxItemRow {
+                team_item_id: item_id,
+                dispatch_id,
+                team_circle_id: circle_id,
+                sender_user_id: founder_user.user_id,
+                sender_user_name: "Maya Lin".into(),
+                sender_device_name: "MayaBook".into(),
+                primary_type: PasteType::Text,
+                title_preview: title.into(),
+                content_hash: hash,
+                total_size_bytes: bytes.len() as u64,
+                marked_sensitive: false,
+                is_read: false,
+                is_dismissed: dismissed,
+                promoted_paste_id: None,
+                saved_file_dir: None,
+                expires_at_ms: None,
+                received_at_ms: ts,
+                payload: unisync_protocol::TeamItemPayload {
+                    item_index: 0,
+                    team_item_id: item_id,
+                    primary_type: PasteType::Text,
+                    content_hash: hash,
+                    representations: vec![unisync_protocol::PasteRepresentation {
+                        rep_type: PasteType::Text,
+                        mime_type: "text/plain; charset=utf-8".into(),
+                        inline_data: Some(bytes.clone()),
+                        blob_ref: None,
+                        size_bytes: bytes.len() as u64,
+                    }],
+                    is_code_snippet: false,
+                    code_language: None,
+                    color_info: None,
+                    ocr_text: None,
+                    total_size_bytes: bytes.len() as u64,
+                },
+            }
+        };
+        let active_item = make_inbox("Hero spec link", false, now + 1);
+        let dismissed_item = make_inbox("Old draft note", true, now);
+        engine
+            .storage()
+            .insert_team_inbox_item(&active_item, "Design Sprint")
+            .unwrap();
+        engine
+            .storage()
+            .insert_team_inbox_item(&dismissed_item, "Design Sprint")
+            .unwrap();
+
+        // 1. TeamList returns the active circle with hex ID and member_devices count.
+        let circles_resp = transact(
+            dir.path(),
+            IpcRequest::TeamList {
+                include_inactive: false,
+            },
+        )
+        .await
+        .expect("team list");
+        assert!(circles_resp.ok, "{circles_resp:?}");
+        let circles = circles_resp.data.as_array().unwrap();
+        assert_eq!(circles.len(), 1);
+        assert_eq!(circles[0]["team_circle_id"], circle_id.to_hex());
+        assert_eq!(circles[0]["name"], "Design Sprint");
+        assert_eq!(circles[0]["monogram"], "DS");
+        assert_eq!(circles[0]["local_role"], "host");
+        assert_eq!(circles[0]["member_devices"], 1);
+
+        // 2. TeamInbox returns active item, supports circle filter by hex or name, and hides dismissed by default.
+        let inbox_resp = transact(
+            dir.path(),
+            IpcRequest::TeamInbox {
+                circle: Some(circle_id.to_hex()),
+                limit: 10,
+                include_dismissed: false,
+            },
+        )
+        .await
+        .expect("team inbox");
+        assert!(inbox_resp.ok, "{inbox_resp:?}");
+        let inbox = inbox_resp.data.as_array().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["team_item_id"], active_item.team_item_id.to_string());
+        assert_eq!(inbox[0]["title_preview"], "Hero spec link");
+
+        let by_name = transact(
+            dir.path(),
+            IpcRequest::TeamInbox {
+                circle: Some("Design Sprint".into()),
+                limit: 10,
+                include_dismissed: true,
+            },
+        )
+        .await
+        .expect("team inbox by name");
+        assert!(by_name.ok);
+        assert_eq!(by_name.data.as_array().unwrap().len(), 2);
+
+        // 3. Unknown circle returns an error.
+        let bad_circle = transact(
+            dir.path(),
+            IpcRequest::TeamInbox {
+                circle: Some("nonexistent-circle".into()),
+                limit: 10,
+                include_dismissed: false,
+            },
+        )
+        .await
+        .expect("bad circle");
+        assert!(!bad_circle.ok);
+
+        // 4. Personal History stays 100% isolated from quarantined Team Inbox items (CD-14).
+        let personal_hist = transact(
+            dir.path(),
+            IpcRequest::History {
+                query: None,
+                smart_lens: None,
+                space: None,
+                pinned_only: false,
+                limit: 20,
+            },
+        )
+        .await
+        .expect("history");
+        assert!(personal_hist.ok);
+        assert!(personal_hist.data.as_array().unwrap().is_empty());
+
+        drop(ipc);
+        engine.shutdown();
     }
 }

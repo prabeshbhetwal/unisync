@@ -19,6 +19,39 @@ function setOtpStatus(msg) {
   if (el) el.textContent = msg;
 }
 
+function setSpaceStatus(msg) {
+  const el = document.getElementById("space-status");
+  if (el) el.textContent = msg;
+}
+
+function renderSpaceSettings(settings) {
+  const hintInput = document.getElementById("space-profile-hint");
+  const defaultSelect = document.getElementById("space-default");
+  if (hintInput) hintInput.value = settings.browserProfileHint || "";
+  if (defaultSelect) defaultSelect.value = settings.defaultSpace || "auto";
+}
+
+async function refreshSpaceSettings() {
+  try {
+    const res = await sendRuntimeMessage({ type: "get_space_settings" });
+    if (res?.settings) renderSpaceSettings(res.settings);
+  } catch (err) {
+    setSpaceStatus(err?.message || "Could not load Space context settings.");
+  }
+}
+
+async function saveSpacePatch(patch, confirmation) {
+  try {
+    const res = await sendRuntimeMessage({ type: "set_space_settings", settings: patch });
+    if (res?.settings) {
+      renderSpaceSettings(res.settings);
+      if (confirmation) setSpaceStatus(confirmation);
+    }
+  } catch (err) {
+    setSpaceStatus(err?.message || "Failed to update Space context settings.");
+  }
+}
+
 function renderOtpSettings(settings) {
   const enabledEl = document.getElementById("otp-enabled");
   const burnEl = document.getElementById("otp-burn");
@@ -87,8 +120,8 @@ async function check(force = false) {
     const reply = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force });
     const active = Boolean(reply?.desktopActive);
     result.textContent = active
-      ? "Desktop active · Capture hands off to UniSync Desktop."
-      : "Local only · Capture uses the browser clipboard.";
+      ? "Desktop active · Capture hands off to UniSync Desktop with browser Space context."
+      : "Local only · Capture uses the encrypted browser vault.";
     if (statusChip) {
       statusChip.textContent = active ? "Desktop active" : "Local only";
       statusChip.classList.toggle("linked", active);
@@ -114,11 +147,38 @@ async function refreshStorageCount() {
     countEl.textContent =
       activeCount + (activeCount === 1 ? " clip stored locally." : " clips stored locally.");
   } catch (err) {
-    countEl.textContent = err?.message || "Couldn’t read encrypted browser vault.";
+    countEl.textContent = err?.message || "Couldn't read encrypted browser vault.";
   }
 }
 
 await initAppearance();
+
+document.getElementById("space-profile-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = document.getElementById("space-profile-hint");
+  const hint = String(input?.value || "").trim();
+  void saveSpacePatch(
+    { browserProfileHint: hint },
+    hint ? `Browser profile hint saved: "${hint}"` : "Browser profile hint cleared.",
+  );
+});
+
+for (const presetBtn of document.querySelectorAll("[data-profile-preset]")) {
+  presetBtn.addEventListener("click", () => {
+    const val = presetBtn.getAttribute("data-profile-preset") || "";
+    void saveSpacePatch(
+      { browserProfileHint: val },
+      val ? `Browser profile hint set to "${val}".` : "Browser profile hint cleared.",
+    );
+  });
+}
+
+document.getElementById("space-default")?.addEventListener("change", (e) => {
+  const val = e.target.value;
+  const label =
+    val === "work" ? "Work Space" : val === "personal" ? "Personal Space" : "Auto-route";
+  void saveSpacePatch({ defaultSpace: val }, `Default capture Space set to ${label}.`);
+});
 
 document.getElementById("otp-enabled")?.addEventListener("change", (e) => {
   void saveOtpPatch(
@@ -168,7 +228,10 @@ extension.storage?.onChanged?.addListener((changes, area) => {
   if (changes.unisync_otp_settings?.newValue) {
     renderOtpSettings(changes.unisync_otp_settings.newValue);
   }
+  if (changes.unisync_space_settings?.newValue) {
+    renderSpaceSettings(changes.unisync_space_settings.newValue);
+  }
 });
 
-await Promise.all([refreshOtpSettings(), refreshStorageCount()]);
+await Promise.all([refreshSpaceSettings(), refreshOtpSettings(), refreshStorageCount()]);
 void check(false);

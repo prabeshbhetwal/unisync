@@ -13,18 +13,17 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, Theme as WindowTheme,
-    WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    WindowEvent,
 };
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{info, warn};
 use unisync_core::{
     apply_verified_update, check_sparkle_appcast, classify_smart_lens, detect_entities,
     download_and_verify_update, pinned_sparkle_public_key, test_imap_connection, BlobStore,
     ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe, DiscoveredPeer,
-    EngineConfig, EngineEvent, ImapTestResult, OtpCaptureInput, OtpConfig, PrivacyPolicyConfig,
-    SearchFilter, TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine,
-    UpdateTarget, DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS,
-    DEFAULT_SPARKLE_FEED_URL,
+    EngineConfig, EngineEvent, ImapTestResult, ItemSpaceInfo, OtpCaptureInput, OtpConfig,
+    PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder, TransferDirection,
+    TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget, DEFAULT_PIN_PAIRING_TTL_SECS,
+    DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_mcp::{load_or_create_mcp_token, spawn_http_mcp_server, McpHandler, RunningMcpHttp};
 use unisync_plugins::{PluginAction, PluginError, PluginHost, PluginInput};
@@ -33,41 +32,44 @@ use unisync_presence::{
 };
 use unisync_protocol::{
     ColorInfo, DetectedEntity, DeviceId, DeviceProfile, HlcTimestamp, OtpInfo, PairingMode,
-    PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind, SmartLens,
+    PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind, SmartLens, SpaceId,
 };
 use uuid::Uuid;
 
 mod file_actions;
+mod hotkeys;
 mod manual_capture;
 mod native_security;
 mod otp_bridge;
+mod overlay_windows;
+mod paste_stack;
+mod positioning;
+mod v5_commands;
 
 const TRAY_ID: &str = "unisync-tray";
-const OTP_PILL_LABEL: &str = "otp-pill";
-const OTP_PILL_LOGICAL_WIDTH: f64 = 388.0;
-const OTP_PILL_LOGICAL_HEIGHT: f64 = 132.0;
-const OTP_PILL_MARGIN_PX: i32 = 18;
 const STAGING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STAGING_GC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const CHANGED_DEBOUNCE: Duration = Duration::from_millis(100);
 const TRANSFER_PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
+const OVERLAY_IPC_FILE_NAME: &str = "overlay-ipc.json";
+const MAX_OVERLAY_IPC_LINE_BYTES: usize = 256;
 
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn read_unpoisoned<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+pub(crate) fn read_unpoisoned<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     rw.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     rw.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    clear_clipboard_if_matches, get_foreground_hwnd, make_hwnd_non_activating,
-    notification_access_status, recognize_text_from_image_bytes,
+    clear_clipboard_if_matches, get_foreground_hwnd, notification_access_status,
+    recognize_text_from_image_bytes,
     request_notification_access as win_request_notification_access, restore_foreground_hwnd,
     set_autostart as platform_set_autostart, simulate_paste_ctrl_v, write_otp_to_clipboard,
     NotificationStatusReport, WindowsClipboardService, WindowsNotificationWatcher,
@@ -77,8 +79,7 @@ use unisync_platform_windows::{
 use unisync_platform_macos::{
     check_messages_access, check_native_sparkle_updates,
     clear_pasteboard_if_matches as mac_clear_pasteboard_if_matches,
-    configure_non_activating_floating_panel, deactivate_and_restore_previous_app,
-    is_accessibility_trusted, is_native_sparkle_available,
+    deactivate_and_restore_previous_app, is_accessibility_trusted, is_native_sparkle_available,
     recognize_text_from_image_bytes as mac_vision_ocr, recognize_text_thoroughly,
     remember_frontmost_app, set_autostart as mac_set_autostart, simulate_paste_cmd_v,
     start_native_sparkle, write_otp_to_pasteboard as mac_write_otp_to_pasteboard,
@@ -156,53 +157,59 @@ struct Appearance {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-struct DesktopPrefs {
-    hotkey: String,
-    local_only_delete: bool,
-    autostart: bool,
-    capture_enabled: bool,
-    automatic_clipboard_sync: bool,
-    excluded_apps: Vec<String>,
-    relay_url: Option<String>,
-    relay_token: Option<String>,
+pub(crate) struct DesktopPrefs {
+    pub(crate) hotkey: String,
     #[serde(default)]
-    setup_completed: bool,
+    pub(crate) hotkeys: Option<hotkeys::HotkeyPrefs>,
+    pub(crate) local_only_delete: bool,
+    pub(crate) autostart: bool,
+    pub(crate) capture_enabled: bool,
+    pub(crate) automatic_clipboard_sync: bool,
+    pub(crate) excluded_apps: Vec<String>,
+    pub(crate) relay_url: Option<String>,
+    pub(crate) relay_token: Option<String>,
     #[serde(default)]
-    device_name: Option<String>,
+    pub(crate) setup_completed: bool,
     #[serde(default)]
-    url_previews_enabled: bool,
+    pub(crate) device_name: Option<String>,
+    #[serde(default)]
+    pub(crate) url_previews_enabled: bool,
     #[serde(default = "default_true")]
-    incoming_sync_toasts: bool,
+    pub(crate) incoming_sync_toasts: bool,
     #[serde(default = "default_true")]
-    auto_accept_files: bool,
+    pub(crate) auto_accept_files: bool,
     #[serde(default)]
-    download_dir: Option<String>,
+    pub(crate) download_dir: Option<String>,
     #[serde(default = "default_media_ttl_days")]
-    media_ttl_days: u32,
+    pub(crate) media_ttl_days: u32,
     #[serde(default = "default_max_storage_mb")]
-    max_storage_mb: u32,
+    pub(crate) max_storage_mb: u32,
     #[serde(default = "default_true")]
-    auto_check_updates: bool,
+    pub(crate) auto_check_updates: bool,
     #[serde(default = "default_feed_url")]
-    sparkle_feed_url: String,
+    pub(crate) sparkle_feed_url: String,
     #[serde(default)]
-    mcp_enabled: bool,
+    pub(crate) mcp_enabled: bool,
     #[serde(flatten)]
     appearance: Appearance,
     #[serde(default = "default_true")]
-    remote_arrivals: bool,
+    pub(crate) remote_arrivals: bool,
     #[serde(default)]
-    native_host_extension_ids: Vec<String>,
+    pub(crate) native_host_extension_ids: Vec<String>,
+}
+
+impl DesktopPrefs {
+    pub(crate) fn effective_hotkeys(&self) -> hotkeys::HotkeyPrefs {
+        hotkeys::migrate_from_legacy_hotkey(&self.hotkey, self.hotkeys.clone())
+    }
 }
 
 impl Default for DesktopPrefs {
     fn default() -> Self {
+        let default_hotkeys = hotkeys::HotkeyPrefs::default();
         Self {
-            hotkey: if cfg!(target_os = "macos") {
-                "CommandOrControl+Shift+V".to_string()
-            } else {
-                "Ctrl+Shift+V".to_string()
-            },
+            hotkey: default_hotkeys.legacy_hotkey(),
+            hotkeys: Some(default_hotkeys),
             local_only_delete: false,
             autostart: false,
             capture_enabled: true,
@@ -304,15 +311,10 @@ fn effective_update_feed_url(override_url: Option<String>) -> String {
 // DTOs
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
-struct FileEntryDto {
-    relative_path: String,
-    size_bytes: u64,
-    is_dir: bool,
-}
+use v5_commands::dtos::{DeviceSpaceRoleDto, FileEntryDto, SpaceIdDto};
 
 #[derive(Debug, Clone, Serialize)]
-struct PasteItemDto {
+pub(crate) struct PasteItemDto {
     id: String,
     origin_device_id: String,
     origin_device_name: String,
@@ -345,6 +347,10 @@ struct PasteItemDto {
     expires_at_ms: Option<u64>,
     smart_lens: String,
     detected_entities: Vec<DetectedEntity>,
+    space_id: SpaceIdDto,
+    is_bridged: bool,
+    bridged_expires_at_ms: Option<u64>,
+    ocr_status: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -356,9 +362,9 @@ struct OtpArrivalEventDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct OtpExpiredEventDto {
-    item_id: String,
-    is_otp: bool,
+pub(crate) struct OtpExpiredEventDto {
+    pub(crate) item_id: String,
+    pub(crate) is_otp: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +401,9 @@ struct PeerDto {
     direct_close_reason: Option<String>,
     iroh_lookup_ready: bool,
     iroh_close_reason: Option<String>,
+    space_role: DeviceSpaceRoleDto,
+    color_slot: u8,
+    latency_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -534,6 +543,7 @@ struct StatusDto {
     automatic_clipboard_sync: bool,
     setup_completed: bool,
     hotkey: String,
+    hotkeys: hotkeys::HotkeyPrefs,
     local_only_delete: bool,
     autostart: bool,
     url_previews_enabled: bool,
@@ -578,32 +588,36 @@ struct TrayHandles {
     auto_sync_item: CheckMenuItem<tauri::Wry>,
 }
 
-struct AppState {
-    engine: Arc<UniSyncEngine>,
-    data_dir: PathBuf,
+pub(crate) struct AppState {
+    pub(crate) engine: Arc<UniSyncEngine>,
+    pub(crate) data_dir: PathBuf,
     /// Held until shutdown so the headless daemon cannot open the same database.
     data_owner: Mutex<Option<unisync_presence::DataDirGuard>>,
     /// Same authenticated CLI socket the headless daemon publishes.
     owner_ipc: Mutex<Option<unisync_cli::OwnerIpc>>,
     /// Authenticated loopback wake listener so second launches focus this tray instance.
     wake_listener: Mutex<Option<native_security::WakeListener>>,
+    /// Authenticated loopback overlay trigger listener for Linux Wayland / CLI overlay actions
+    /// (`stack`, `shelf`, `paste-next`, `show`, `toggle`, `send`, `circle`, `settings`).
+    overlay_ipc: Mutex<Option<OverlayTriggerListener>>,
     /// Tracked background tasks aborted cleanly during shutdown.
     background_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     /// Dynamic tray menu handles updated on peer/pause/auto-sync changes.
     tray_handles: Mutex<Option<TrayHandles>>,
-    prefs: RwLock<DesktopPrefs>,
+    pub(crate) prefs: RwLock<DesktopPrefs>,
     prefs_writer: Mutex<()>,
-    paste_lock: tokio::sync::Mutex<()>,
+    pub(crate) paste_lock: tokio::sync::Mutex<()>,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
     shutting_down: AtomicBool,
-    hotkey_registered: AtomicBool,
+    pub(crate) hotkey_registered: AtomicBool,
     pending_ui_refresh: AtomicBool,
     #[allow(dead_code)]
-    last_external_hwnd: AtomicIsize,
+    pub(crate) last_external_hwnd: AtomicIsize,
     tracked_clipboard_otps: Mutex<otp_bridge::TrackedClipboardOtps>,
     imap_running: AtomicBool,
     imap_last_error: Mutex<Option<String>>,
+    pub(crate) overlays: overlay_windows::OverlayRuntimeState,
     #[cfg(windows)]
     clipboard: Mutex<Option<WindowsClipboardService>>,
     #[cfg(windows)]
@@ -670,7 +684,7 @@ impl AppState {
         (roots, exact)
     }
 
-    fn record(&self, item_id: &str) -> Result<PasteRecord, String> {
+    pub(crate) fn record(&self, item_id: &str) -> Result<PasteRecord, String> {
         let id = Uuid::parse_str(item_id).map_err(|e| e.to_string())?;
         self.engine
             .storage()
@@ -680,7 +694,7 @@ impl AppState {
             .ok_or_else(|| "Clipboard item is no longer available".to_string())
     }
 
-    fn peer_name_for(&self, id: DeviceId) -> String {
+    pub(crate) fn peer_name_for(&self, id: DeviceId) -> String {
         self.engine
             .active_members()
             .into_iter()
@@ -721,11 +735,24 @@ impl AppState {
             })
             .unwrap_or_else(|| (String::new(), 0));
 
+        let color_slots = self.engine.device_color_slots();
         let peers = live_presence(&self.engine)
             .await
             .peers
             .into_iter()
-            .map(peer_dto)
+            .map(|p| {
+                let (space_role, color_slot) = DeviceId::from_hex(&p.device_id)
+                    .ok()
+                    .map(|dev_id| {
+                        let role = v5_commands::shelf::device_space_role_from_core(
+                            self.engine.device_space_role(dev_id),
+                        );
+                        let slot = color_slots.get(&dev_id).copied().unwrap_or(0);
+                        (role, slot)
+                    })
+                    .unwrap_or((DeviceSpaceRoleDto::Dual, 0));
+                peer_dto(p, space_role, color_slot)
+            })
             .collect();
 
         let (mcp_running, mcp_addr, mcp_token) = {
@@ -762,6 +789,9 @@ impl AppState {
             }
         };
 
+        let effective_hotkeys = prefs.effective_hotkeys();
+        let legacy_hotkey = effective_hotkeys.legacy_hotkey();
+
         StatusDto {
             device_id: self_id.to_hex(),
             device_name: prof.device_name,
@@ -774,7 +804,8 @@ impl AppState {
             capture_enabled: prefs.setup_completed && prefs.capture_enabled,
             automatic_clipboard_sync: prefs.automatic_clipboard_sync,
             setup_completed: prefs.setup_completed,
-            hotkey: prefs.hotkey,
+            hotkey: legacy_hotkey,
+            hotkeys: effective_hotkeys,
             local_only_delete: prefs.local_only_delete,
             autostart: prefs.autostart,
             url_previews_enabled: prefs.url_previews_enabled,
@@ -805,7 +836,19 @@ impl AppState {
         }
     }
 
-    fn record_to_dto(&self, rec: &PasteRecord) -> PasteItemDto {
+    pub(crate) fn record_to_dto(&self, rec: &PasteRecord) -> PasteItemDto {
+        let space_info = self
+            .engine
+            .get_item_space_info(rec.id)
+            .unwrap_or_default();
+        self.record_to_dto_with_space(rec, space_info)
+    }
+
+    pub(crate) fn record_to_dto_with_space(
+        &self,
+        rec: &PasteRecord,
+        space_info: ItemSpaceInfo,
+    ) -> PasteItemDto {
         let html_content = rec
             .representations
             .iter()
@@ -849,6 +892,18 @@ impl AppState {
             None => (None, Vec::new(), None, true),
         };
 
+        let ocr_status = if rec.primary_type != PasteType::Image {
+            "none"
+        } else if rec
+            .ocr_text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            "ready"
+        } else {
+            "pending"
+        };
+
         PasteItemDto {
             id: rec.id.to_string(),
             origin_device_id: rec.origin_device_id.to_hex(),
@@ -890,10 +945,14 @@ impl AppState {
             expires_at_ms: rec.expires_at_ms,
             smart_lens: classify_smart_lens(rec).as_str().to_string(),
             detected_entities: detect_entities(rec),
+            space_id: SpaceIdDto::from(space_info.space_id),
+            is_bridged: space_info.is_bridged,
+            bridged_expires_at_ms: space_info.bridged_expires_at_ms,
+            ocr_status,
         }
     }
 
-    async fn write_to_os_clipboard(
+    pub(crate) async fn write_to_os_clipboard(
         &self,
         rec: PasteRecord,
         plain_text_only: bool,
@@ -943,33 +1002,26 @@ impl AppState {
     }
 }
 
-fn apply_theme_to_window(window: &tauri::WebviewWindow, theme: Theme) {
-    let _ = window.set_theme(match theme {
+fn theme_to_window_theme(theme: Theme) -> Option<WindowTheme> {
+    match theme {
         Theme::System => None,
         Theme::Dark => Some(WindowTheme::Dark),
         Theme::Light => Some(WindowTheme::Light),
-    });
+    }
 }
 
 fn apply_theme(app: &AppHandle, theme: Theme) {
-    if let Some(window) = app.get_webview_window("main") {
-        apply_theme_to_window(&window, theme);
-    }
-    if let Some(pill) = app.get_webview_window(OTP_PILL_LABEL) {
-        apply_theme_to_window(&pill, theme);
+    let win_theme = theme_to_window_theme(theme);
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        overlay_windows::apply_theme_to_all_windows_with_runtime(app, &state.overlays, win_theme);
+    } else {
+        overlay_windows::apply_theme_to_all_windows(app, win_theme);
     }
 }
 
 #[cfg(windows)]
 fn is_own_window_hwnd(app: &AppHandle, hwnd: isize) -> bool {
-    for label in ["main", OTP_PILL_LABEL] {
-        if let Some(w) = app.get_webview_window(label) {
-            if w.hwnd().ok().map(|h| h.0 as isize) == Some(hwnd) {
-                return true;
-            }
-        }
-    }
-    false
+    overlay_windows::is_own_window_hwnd(app, hwnd)
 }
 
 #[cfg(windows)]
@@ -986,105 +1038,77 @@ fn remember_external_foreground_window(app: &AppHandle, win: &tauri::WebviewWind
     }
 }
 
-fn position_otp_pill(win: &tauri::WebviewWindow) {
-    let monitor = win
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| win.current_monitor().ok().flatten());
-    let Some(monitor) = monitor else {
-        return;
+/// Builds the unified [`overlay_windows::AmbientHudStateDto`] (Satellite 1: OTP Pill,
+/// Satellite 2: FIFO/LIFO Paste Stack HUD, Satellite 3: Team Arrival Blade) and updates
+/// the lazy non-activating `ambient-hud` window (`CD-12`, `CD-15`).
+pub(crate) fn build_ambient_hud_state(state: &Arc<AppState>) -> overlay_windows::AmbientHudStateDto {
+    let active_otps: Vec<serde_json::Value> = state
+        .engine
+        .list_active_otps()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|rec| serde_json::to_value(state.record_to_dto(rec)).ok())
+        .collect();
+    let paste_stack = state.overlays.paste_stack_state_dto();
+    let pending_team_offers: Vec<serde_json::Value> = state
+        .engine
+        .list_pending_team_offers()
+        .into_iter()
+        .map(v5_commands::team::team_arrival_offer_to_dto)
+        .filter_map(|dto| serde_json::to_value(dto).ok())
+        .collect();
+    let privacy_veil = {
+        let prefs = read_unpoisoned(&state.prefs);
+        !prefs.remote_arrivals && !prefs.capture_enabled
     };
-    let scale = monitor.scale_factor();
-    let work = monitor.work_area();
-    let size = win.outer_size().unwrap_or_else(|_| {
-        tauri::PhysicalSize::new(
-            (OTP_PILL_LOGICAL_WIDTH * scale).round() as u32,
-            (OTP_PILL_LOGICAL_HEIGHT * scale).round() as u32,
-        )
-    });
-    let margin = (OTP_PILL_MARGIN_PX as f64 * scale).round() as i32;
-    let (x, y) = otp_bridge::compute_otp_pill_position(
-        (work.position.x, work.position.y),
-        (work.size.width, work.size.height),
-        (size.width, size.height),
-        margin,
-    );
-    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let work_safe = state.engine.get_spaces_state().work_safe;
+    let mask_otp_by_default = state.engine.otp_config().mask_by_default;
+
+    overlay_windows::AmbientHudStateDto {
+        active_otps,
+        paste_stack,
+        pending_team_offers,
+        privacy_veil,
+        work_safe,
+        mask_otp_by_default,
+    }
+}
+
+/// Pushes live OTP, Paste Stack, and Team Offer state to the lazy `ambient-hud` window on the
+/// main thread (auto-showing when active, or hiding + starting its 60s auto-GC when empty).
+pub(crate) fn sync_ambient_hud(app: &AppHandle, state: &Arc<AppState>) {
+    let hud = build_ambient_hud_state(state);
+    let app_for_main = app.clone();
+    let state_for_main = state.clone();
+    if app
+        .run_on_main_thread(move || {
+            let _ =
+                overlay_windows::update_ambient_hud(&app_for_main, &state_for_main.overlays, &hud);
+        })
+        .is_err()
+    {
+        let _ = overlay_windows::update_ambient_hud(app, &state.overlays, &build_ambient_hud_state(state));
+    }
 }
 
 fn show_otp_pill_window(app: &AppHandle, state: &Arc<AppState>, payload: &OtpArrivalEventDto) {
-    let theme = read_unpoisoned(&state.prefs).appearance.theme;
-    let pill = match app.get_webview_window(OTP_PILL_LABEL) {
-        Some(existing) => Some(existing),
-        None => match WebviewWindowBuilder::new(
-            app,
-            OTP_PILL_LABEL,
-            WebviewUrl::App("index.html?window=otp-pill".into()),
-        )
-        .title("UniSync Verification Code")
-        .inner_size(OTP_PILL_LOGICAL_WIDTH, OTP_PILL_LOGICAL_HEIGHT)
-        .resizable(false)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .focused(false)
-        .visible(false)
-        .build()
-        {
-            Ok(created) => {
-                #[cfg(windows)]
-                if let Ok(hwnd) = created.hwnd() {
-                    let _ = make_hwnd_non_activating(hwnd.0 as isize);
-                }
-                #[cfg(target_os = "macos")]
-                if let Ok(ns_win) = created.ns_window() {
-                    let _ = unsafe { configure_non_activating_floating_panel(ns_win) };
-                }
-                Some(created)
-            }
-            Err(err) => {
-                warn!("failed creating floating OTP pill window: {err}");
-                None
-            }
-        },
-    };
-
-    if let Some(win) = pill {
-        apply_theme_to_window(&win, theme);
-        position_otp_pill(&win);
-        #[cfg(windows)]
-        if let Ok(hwnd) = win.hwnd() {
-            let _ = make_hwnd_non_activating(hwnd.0 as isize);
-        }
-        #[cfg(target_os = "macos")]
-        if let Ok(ns_win) = win.ns_window() {
-            let _ = unsafe { configure_non_activating_floating_panel(ns_win) };
-        }
-        let _ = win.show();
-    }
-
+    // Emit legacy `otp-arrival` event AND update the unified 4-label `ambient-hud` window (`CD-12`).
     let _ = app.emit("otp-arrival", payload);
+    let hud = build_ambient_hud_state(state);
+    let _ = overlay_windows::update_ambient_hud(app, &state.overlays, &hud);
 }
 
 fn hide_otp_pill_window(app: &AppHandle) {
-    if let Some(pill) = app.get_webview_window(OTP_PILL_LABEL) {
-        let _ = pill.hide();
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        overlay_windows::hide_ambient_hud(app, &state.overlays);
     }
 }
 
 fn sync_otp_pill_visibility(app: &AppHandle, state: &Arc<AppState>) {
-    let has_active = state
-        .engine
-        .list_active_otps()
-        .map(|items| !items.is_empty())
-        .unwrap_or(false);
-    if !has_active {
-        hide_otp_pill_window(app);
-    }
+    sync_ambient_hud(app, state);
 }
 
-async fn write_ephemeral_otp_clipboard(
+pub(crate) async fn write_ephemeral_otp_clipboard(
     state: &Arc<AppState>,
     record: &PasteRecord,
 ) -> Result<String, String> {
@@ -1131,7 +1155,7 @@ async fn write_ephemeral_otp_clipboard(
     Ok(paste_code)
 }
 
-async fn clear_tracked_otp_clipboard(
+pub(crate) async fn clear_tracked_otp_clipboard(
     state: &Arc<AppState>,
     item_id: Uuid,
     fallback_codes: Vec<String>,
@@ -1378,7 +1402,7 @@ fn ensure_window_on_visible_monitor(win: &tauri::WebviewWindow) {
 }
 
 /// Shows the centered Standard App Window (UniSync always runs as a standard native desktop window).
-fn show_standard_window(app: &AppHandle, reset_geometry: bool, page: Option<&str>) {
+pub(crate) fn show_standard_window(app: &AppHandle, reset_geometry: bool, page: Option<&str>) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
@@ -1431,6 +1455,309 @@ fn toggle_main_window(app: &AppHandle) {
         let _ = win.hide();
     } else {
         show_standard_window(app, false, None);
+    }
+}
+
+fn trigger_quick_overlay_from_hotkey(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    mode: overlay_windows::OverlayMode,
+) {
+    let already_open = app
+        .get_webview_window(overlay_windows::QUICK_OVERLAY_LABEL)
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if already_open && state.overlays.active_mode() == mode {
+        overlay_windows::hide_quick_overlay(app, &state.overlays);
+        return;
+    }
+
+    let privacy_veil = {
+        let prefs = read_unpoisoned(&state.prefs);
+        !prefs.remote_arrivals && !prefs.capture_enabled
+    };
+    let work_safe = state.engine.get_spaces_state().work_safe;
+
+    if already_open {
+        let partial = overlay_windows::OverlayOpenPartialPayload {
+            privacy_veil: Some(privacy_veil),
+            work_safe: Some(work_safe),
+            ..Default::default()
+        };
+        if let Err(err) =
+            overlay_windows::switch_quick_overlay_mode(app, &state.overlays, mode, Some(partial))
+        {
+            warn!("failed switching quick-overlay mode via hotkey: {err}");
+        }
+    } else {
+        let mut payload = overlay_windows::OverlayOpenPayload::for_mode(mode);
+        payload.privacy_veil = Some(privacy_veil);
+        payload.work_safe = Some(work_safe);
+        if let Err(err) = overlay_windows::open_quick_overlay(app, &state.overlays, payload) {
+            warn!("failed opening quick-overlay via hotkey: {err}");
+        }
+    }
+}
+
+/// Central dispatcher for all 4 global shortcut actions (`CD-01`–`CD-05`).
+pub(crate) fn handle_hotkey_action(app: &AppHandle, action: hotkeys::HotkeyAction) {
+    let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
+        return;
+    };
+    match action {
+        hotkeys::HotkeyAction::CopiedStack => {
+            trigger_quick_overlay_from_hotkey(app, &state, overlay_windows::OverlayMode::Stack);
+        }
+        hotkeys::HotkeyAction::QuickShelf => {
+            trigger_quick_overlay_from_hotkey(app, &state, overlay_windows::OverlayMode::Shelf);
+        }
+        hotkeys::HotkeyAction::PasteNext => {
+            let app_clone = app.clone();
+            let state_clone = state.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) =
+                    v5_commands::stack::paste_stack_next_inner(&app_clone, &state_clone, false)
+                        .await
+                {
+                    warn!("global Paste Next hotkey failed: {err}");
+                }
+            });
+        }
+        hotkeys::HotkeyAction::MainWindow => {
+            toggle_main_window(app);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Authenticated Loopback Overlay-IPC Listener (Wayland / CLI Overlay Triggers)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OverlayIpcEndpoint {
+    port: u16,
+    token: String,
+    pid: u32,
+}
+
+fn overlay_ipc_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(OVERLAY_IPC_FILE_NAME)
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_cli_overlay_action_from_args<I, S>(args: I) -> Option<overlay_windows::OwnerIpcOverlayAction>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref().trim();
+        if let Some(rest) = s.strip_prefix("--overlay=") {
+            return overlay_windows::OwnerIpcOverlayAction::parse(rest);
+        }
+        if s == "--overlay" || s == "overlay" {
+            if let Some(next) = iter.next() {
+                return overlay_windows::OwnerIpcOverlayAction::parse(next.as_ref());
+            }
+        }
+        if let Some(flag) = s.strip_prefix("--") {
+            if matches!(flag, "stack" | "shelf" | "paste-next" | "copied-stack" | "quick-shelf") {
+                return overlay_windows::OwnerIpcOverlayAction::parse(flag);
+            }
+        }
+    }
+    None
+}
+
+fn try_send_overlay_ipc_action(
+    data_dir: &Path,
+    action: &overlay_windows::OwnerIpcOverlayAction,
+) -> bool {
+    let path = overlay_ipc_file_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(endpoint) = serde_json::from_str::<OverlayIpcEndpoint>(&raw) else {
+        return false;
+    };
+    if endpoint.port == 0 || endpoint.token.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    if endpoint.pid != 0 {
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(endpoint.pid)
+        };
+    }
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), endpoint.port);
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let payload = format!("{} {}\n", endpoint.token, action.as_command_str());
+    if stream.write_all(payload.as_bytes()).is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    let mut reader = std::io::BufReader::new(stream.take(32));
+    std::io::BufRead::read_line(&mut reader, &mut reply).is_ok() && reply.trim() == "ok"
+}
+
+fn dispatch_owner_ipc_action(app: &AppHandle, action: overlay_windows::OwnerIpcOverlayAction) {
+    let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
+        return;
+    };
+    let app_for_main = app.clone();
+    let state_for_main = state.clone();
+    let run_action = move || {
+        let st_paste = state_for_main.clone();
+        let _ = overlay_windows::dispatch_owner_ipc_overlay_action(
+            &app_for_main,
+            &state_for_main.overlays,
+            action,
+            |app_h, main_action| match main_action {
+                overlay_windows::OwnerIpcOverlayAction::ShowMain => {
+                    show_standard_window(app_h, false, None);
+                }
+                overlay_windows::OwnerIpcOverlayAction::ToggleMain => {
+                    toggle_main_window(app_h);
+                }
+                overlay_windows::OwnerIpcOverlayAction::OpenPage(page) => {
+                    show_standard_window(app_h, false, Some(page.as_str()));
+                }
+                _ => {}
+            },
+            move |app_h| {
+                let app_async = app_h.clone();
+                let st_async = st_paste.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) =
+                        v5_commands::stack::paste_stack_next_inner(&app_async, &st_async, false)
+                            .await
+                    {
+                        warn!("owner_ipc paste-next failed: {err}");
+                    }
+                });
+                Ok(())
+            },
+        );
+    };
+    if app.run_on_main_thread(run_action).is_err() {
+        warn!("failed marshalling owner_ipc overlay action onto main thread");
+    }
+}
+
+struct OverlayTriggerListener {
+    task: tauri::async_runtime::JoinHandle<()>,
+    path: PathBuf,
+}
+
+impl OverlayTriggerListener {
+    async fn start<F>(data_dir: &Path, on_action: F) -> std::io::Result<Self>
+    where
+        F: Fn(overlay_windows::OwnerIpcOverlayAction) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await?;
+        let port = listener.local_addr()?.port();
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let endpoint = OverlayIpcEndpoint {
+            port,
+            token: token.clone(),
+            pid: std::process::id(),
+        };
+        let path = overlay_ipc_file_path(data_dir);
+        let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
+        let json = serde_json::to_vec(&endpoint).map_err(std::io::Error::other)?;
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+
+        let callback = Arc::new(on_action);
+        let expected_token = Arc::new(token);
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(8));
+        let task = tauri::async_runtime::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let cb = callback.clone();
+                let tok = expected_token.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _permit = permit;
+                    let (reader, mut writer) = stream.into_split();
+                    let mut buf = Vec::with_capacity(MAX_OVERLAY_IPC_LINE_BYTES);
+                    let mut limited =
+                        TokioBufReader::new(reader.take(MAX_OVERLAY_IPC_LINE_BYTES as u64));
+                    let read_res = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        limited.read_until(b'\n', &mut buf),
+                    )
+                    .await;
+                    if let Ok(Ok(_)) = read_res {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim();
+                        if let Some((provided, cmd)) = trimmed.split_once(' ') {
+                            if constant_time_eq_bytes(provided.as_bytes(), tok.as_bytes()) {
+                                if let Some(action) =
+                                    overlay_windows::OwnerIpcOverlayAction::parse(cmd)
+                                {
+                                    cb(action);
+                                    let _ = writer.write_all(b"ok\n").await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    let _ = writer.write_all(b"err\n").await;
+                });
+            }
+        });
+
+        Ok(Self { task, path })
+    }
+
+    fn stop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for OverlayTriggerListener {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1725,7 +2052,12 @@ async fn live_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::Presenc
     )
 }
 
-fn peer_dto(peer: PeerPresence) -> PeerDto {
+fn peer_dto(peer: PeerPresence, space_role: DeviceSpaceRoleDto, color_slot: u8) -> PeerDto {
+    let latency_ms = if peer.connected && peer.transport_tier.as_deref() == Some("Lan") {
+        Some(1.0)
+    } else {
+        None
+    };
     PeerDto {
         device_id: peer.device_id,
         device_name: peer.device_name,
@@ -1744,6 +2076,9 @@ fn peer_dto(peer: PeerPresence) -> PeerDto {
         direct_close_reason: peer.direct_close_reason,
         iroh_lookup_ready: peer.iroh_lookup_ready,
         iroh_close_reason: peer.iroh_close_reason,
+        space_role,
+        color_slot,
+        latency_ms,
     }
 }
 
@@ -1822,6 +2157,7 @@ async fn keep_clipboard_item_offline(
 
 #[tauri::command]
 async fn set_remote_arrivals(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
@@ -1833,7 +2169,9 @@ async fn set_remote_arrivals(
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    sync_ambient_hud(&app, state.inner());
+    Ok(())
 }
 
 async fn capture_clipboard(state: &Arc<AppState>) -> Result<bool, String> {
@@ -1892,6 +2230,21 @@ async fn capture_now(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
     capture_clipboard(&state).await
 }
 
+fn batch_records_to_dtos(state: &AppState, records: &[PasteRecord]) -> Vec<PasteItemDto> {
+    let ids: Vec<Uuid> = records.iter().map(|r| r.id).collect();
+    let space_map = state
+        .engine
+        .get_items_space_info(&ids)
+        .unwrap_or_default();
+    records
+        .iter()
+        .map(|record| {
+            let info = space_map.get(&record.id).copied().unwrap_or_default();
+            state.record_to_dto_with_space(record, info)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_search_items(
     state: Arc<AppState>,
@@ -1901,6 +2254,9 @@ async fn run_search_items(
     kind: Option<String>,
     smart_lens: Option<String>,
     pinned_only: bool,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
     limit: u32,
     offset: u32,
 ) -> Result<Vec<PasteItemDto>, String> {
@@ -1918,7 +2274,33 @@ async fn run_search_items(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .and_then(SmartLens::from_str_loose);
-    let mut filter = SearchFilter {
+    let parsed_origin = match origin_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hex_id) => Some(DeviceId::from_hex(hex_id).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let parsed_space = space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| match raw.to_ascii_lowercase().as_str() {
+            "personal" => Some(SpaceId::Personal),
+            "work" => Some(SpaceId::Work),
+            _ => None,
+        });
+    let parsed_sort = match sort_order
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("chronological") | Some("chronological_only") => SortOrder::ChronologicalOnly,
+        _ => SortOrder::PinnedFirst,
+    };
+    let mut filter = ShelfSearchFilter {
         query,
         tag,
         paste_type: pt,
@@ -1927,14 +2309,17 @@ async fn run_search_items(
         pinned_only,
         limit,
         offset,
+        origin_device_id: parsed_origin,
+        space_id: parsed_space,
+        sort_order: parsed_sort,
     };
     tokio::task::spawn_blocking(move || {
         if parsed_lens.is_some() || kind.is_none() {
-            let records = state.engine.search(&filter).map_err(|e| e.to_string())?;
-            return Ok(records
-                .iter()
-                .map(|record| state.record_to_dto(record))
-                .collect());
+            let records = state
+                .engine
+                .search_extended(&filter)
+                .map_err(|e| e.to_string())?;
+            return Ok(batch_records_to_dtos(&state, &records));
         }
         let kind = kind.expect("checked is_some above");
         filter.paste_type = match kind.as_str() {
@@ -1946,32 +2331,35 @@ async fn run_search_items(
             _ => None,
         };
         if !matches!(kind.as_str(), "Text" | "Code" | "Rich") {
-            let records = state.engine.search(&filter).map_err(|e| e.to_string())?;
-            return Ok(records
-                .iter()
-                .map(|record| state.record_to_dto(record))
-                .collect());
+            let records = state
+                .engine
+                .search_extended(&filter)
+                .map_err(|e| e.to_string())?;
+            return Ok(batch_records_to_dtos(&state, &records));
         }
         let mut skip = offset as usize;
         let take = if limit == 0 { 50 } else { limit.min(500) } as usize;
-        let mut records = Vec::with_capacity(take);
+        let mut matched: Vec<PasteRecord> = Vec::with_capacity(take);
         filter.limit = 100;
         filter.offset = 0;
         loop {
-            let batch = state.engine.search(&filter).map_err(|e| e.to_string())?;
+            let batch = state
+                .engine
+                .search_extended(&filter)
+                .map_err(|e| e.to_string())?;
             let finished = batch.len() < filter.limit as usize;
-            for record in batch.iter().filter(|record| clip_kind(record) == kind) {
+            for record in batch.into_iter().filter(|record| clip_kind(record) == kind) {
                 if skip > 0 {
                     skip -= 1;
                 } else {
-                    records.push(state.record_to_dto(record));
-                    if records.len() == take {
-                        return Ok(records);
+                    matched.push(record);
+                    if matched.len() == take {
+                        return Ok(batch_records_to_dtos(&state, &matched));
                     }
                 }
             }
             if finished {
-                return Ok(records);
+                return Ok(batch_records_to_dtos(&state, &matched));
             }
             filter.offset += filter.limit;
         }
@@ -1989,9 +2377,12 @@ async fn search_items(
     paste_type: Option<String>,
     kind: Option<String>,
     smart_lens: Option<String>,
-    pinned_only: bool,
-    limit: u32,
-    offset: u32,
+    pinned_only: Option<bool>,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
 ) -> Result<Vec<PasteItemDto>, String> {
     run_search_items(
         state.inner().clone(),
@@ -2000,9 +2391,12 @@ async fn search_items(
         paste_type,
         kind,
         smart_lens,
-        pinned_only,
-        limit,
-        offset,
+        pinned_only.unwrap_or(false),
+        origin_device_id,
+        space_id,
+        sort_order,
+        limit.unwrap_or(80),
+        offset.unwrap_or(0),
     )
     .await
 }
@@ -2017,6 +2411,9 @@ async fn list_items(
     kind: Option<String>,
     smart_lens: Option<String>,
     pinned_only: Option<bool>,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<Vec<PasteItemDto>, String> {
@@ -2028,6 +2425,9 @@ async fn list_items(
         kind,
         smart_lens,
         pinned_only.unwrap_or(false),
+        origin_device_id,
+        space_id,
+        sort_order,
         limit.unwrap_or(80),
         offset.unwrap_or(0),
     )
@@ -2724,9 +3124,16 @@ async fn paste_item(
     };
 
     if auto_paste {
-        let target_hwnd = state.last_external_hwnd.load(Ordering::Relaxed);
+        overlay_windows::hide_quick_overlay(&app, &state.overlays);
+        let mut target_hwnd = state.last_external_hwnd.load(Ordering::Relaxed);
+        let overlay_hwnd = state.overlays.last_target().win_hwnd;
+        if overlay_hwnd != 0 {
+            target_hwnd = overlay_hwnd;
+        }
         if let Some(win) = app.get_webview_window("main") {
-            let _ = win.hide();
+            if win.is_visible().unwrap_or(false) {
+                let _ = win.hide();
+            }
         }
         send_paste_keystroke(target_hwnd).await?;
     }
@@ -2784,6 +3191,8 @@ async fn copy_value(
     Ok(None)
 }
 
+/// Retired legacy `920ms` sleep loop (`CD-07`): loads selected items into `PasteStackState`
+/// (FIFO, armed) and triggers the first item cleanly with zero blocking sleep loops.
 #[tauri::command]
 async fn paste_sequential(
     app: AppHandle,
@@ -2791,37 +3200,8 @@ async fn paste_sequential(
     item_ids: Vec<String>,
     plain_text_only: bool,
 ) -> Result<(), String> {
-    let _paste = state.paste_lock.lock().await;
-    let records = item_ids
-        .iter()
-        .map(|id| state.record(id))
-        .collect::<Result<Vec<_>, _>>()?;
-    let count = records.len();
-    if count == 0 {
-        return Ok(());
-    }
-    let target_hwnd = state.last_external_hwnd.load(Ordering::Relaxed);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
-    tokio::time::sleep(Duration::from_millis(60)).await;
-
-    for (index, record) in records.into_iter().enumerate() {
-        let rec_id = record.id;
-        state.write_to_os_clipboard(record, plain_text_only).await?;
-        if let Err(err) = state.engine.promote_item(rec_id).await {
-            warn!(
-                item_id = %rec_id,
-                error = %err,
-                "failed to promote sequentially pasted clipboard item"
-            );
-        }
-        send_paste_keystroke(target_hwnd).await?;
-        if index + 1 < count {
-            tokio::time::sleep(Duration::from_millis(920)).await;
-        }
-    }
-    Ok(())
+    v5_commands::stack::paste_sequential_via_stack(&app, state.inner(), item_ids, plain_text_only)
+        .await
 }
 
 #[tauri::command]
@@ -3311,7 +3691,10 @@ fn clear_finished_transfers(app: AppHandle, state: State<'_, Arc<AppState>>) {
     let _ = app.emit("unisync://changed", ());
 }
 
-async fn persist_prefs_async(state: &Arc<AppState>, snapshot: DesktopPrefs) -> Result<(), String> {
+pub(crate) async fn persist_prefs_async(
+    state: &Arc<AppState>,
+    snapshot: DesktopPrefs,
+) -> Result<(), String> {
     let st = state.clone();
     tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
         .await
@@ -3338,6 +3721,7 @@ async fn apply_capture_enabled(
         warn!("failed saving desktop preferences: {error}");
     }
     refresh_tray(app, state).await;
+    sync_ambient_hud(app, state);
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -3900,17 +4284,33 @@ async fn set_hotkey(
     if clean.is_empty() {
         return Err("hotkey cannot be empty".into());
     }
-    let old = read_unpoisoned(&state.prefs).hotkey.clone();
-    let _ = app.global_shortcut().unregister(old.as_str());
-    if let Err(e) = app.global_shortcut().register(clean.as_str()) {
-        let restored = app.global_shortcut().register(old.as_str()).is_ok();
+    let mut updated_hotkeys = read_unpoisoned(&state.prefs).effective_hotkeys();
+    updated_hotkeys.quick_shelf = clean.clone();
+    hotkeys::validate_hotkey_prefs(&updated_hotkeys)?;
+
+    let report = hotkeys::register_hotkey_prefs(&app, &updated_hotkeys, handle_hotkey_action)?;
+    if !report.failed.is_empty() {
+        let old = read_unpoisoned(&state.prefs).effective_hotkeys();
+        let restored = hotkeys::register_hotkey_prefs(&app, &old, handle_hotkey_action)
+            .map(|r| r.any_registered())
+            .unwrap_or(false);
         state.hotkey_registered.store(restored, Ordering::Relaxed);
-        return Err(format!("failed to register hotkey '{clean}': {e}"));
+        let msg = report
+            .failed
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(msg);
     }
-    state.hotkey_registered.store(true, Ordering::Relaxed);
+
+    state
+        .hotkey_registered
+        .store(report.any_registered(), Ordering::Relaxed);
     let snapshot = {
         let mut prefs = write_unpoisoned(&state.prefs);
         prefs.hotkey = clean;
+        prefs.hotkeys = Some(updated_hotkeys);
         prefs.clone()
     };
     persist_prefs_async(state.inner(), snapshot).await?;
@@ -4124,9 +4524,12 @@ fn shutdown_app_services(app: &AppHandle) {
     if st.shutting_down.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = app.global_shortcut().unregister_all();
+    hotkeys::unregister_all_hotkeys(app);
     for handle in lock_unpoisoned(&st.background_tasks).drain(..) {
         handle.abort();
+    }
+    if let Some(mut overlay_ipc) = lock_unpoisoned(&st.overlay_ipc).take() {
+        overlay_ipc.stop();
     }
     if let Some(mut wake) = lock_unpoisoned(&st.wake_listener).take() {
         wake.stop();
@@ -4220,6 +4623,29 @@ fn build_macos_secret_vault(data_dir: &Path) -> Arc<dyn unisync_core::SecretVaul
     Arc::new(vault)
 }
 
+fn is_password_manager_record(rec: &PasteRecord) -> bool {
+    let app_text = format!(
+        "{} {}",
+        rec.source_app_id.as_deref().unwrap_or(""),
+        rec.source_app_name.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    const VAULTS: &[&str] = &[
+        "1password",
+        "bitwarden",
+        "keepass",
+        "keepassxc",
+        "keychain",
+        "dashlane",
+        "lastpass",
+        "protonpass",
+        "proton pass",
+        "enpass",
+        "keeper",
+    ];
+    VAULTS.iter().any(|v| app_text.contains(v))
+}
+
 fn is_main_window_inactive(app: &AppHandle) -> bool {
     app.get_webview_window("main").is_none_or(|win| {
         win.is_visible().ok() == Some(false) || win.is_minimized().ok() == Some(true)
@@ -4250,11 +4676,23 @@ pub fn run() {
         .unwrap_or_else(|| PathBuf::from(".unisync-data"));
     let _ = std::fs::create_dir_all(&data_dir);
 
+    let cli_overlay_action = parse_cli_overlay_action_from_args(std::env::args());
+
     // Single-instance check before creating the WebView: if another desktop instance already
-    // owns this data directory (e.g. minimized in the tray), wake & focus it cleanly and exit.
+    // owns this data directory (e.g. minimized in the tray), dispatch any Wayland/CLI overlay
+    // trigger (`stack` / `shelf` / `paste-next`) or wake & focus it cleanly and exit.
     let preacquired_owner = match unisync_presence::try_acquire_data_dir(&data_dir, "desktop") {
         Ok(guard) => Some(guard),
         Err(unisync_presence::AcquireError::Busy { role, .. }) if role == "desktop" => {
+            if let Some(ref action) = cli_overlay_action {
+                if try_send_overlay_ipc_action(&data_dir, action) {
+                    info!(
+                        action = action.as_command_str(),
+                        "dispatched overlay trigger to already-running UniSync desktop instance"
+                    );
+                    return;
+                }
+            }
             if native_security::try_wake_existing_desktop(&data_dir) {
                 info!("focused already-running UniSync desktop instance");
                 return;
@@ -4318,15 +4756,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        toggle_main_window(app);
-                    }
-                })
-                .build(),
-        )
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
             let handle = app.handle().clone();
             let data_owner = match preacquired_owner.take() {
@@ -4336,10 +4766,29 @@ pub fn run() {
             };
             let engine = tauri::async_runtime::block_on(UniSyncEngine::start(cfg))
                 .map_err(|e| format!("failed to start UniSyncEngine: {e}"))?;
-            let owner_ipc = tauri::async_runtime::block_on(unisync_cli::serve_owner_ipc(
-                engine.clone(),
-                &data_dir,
-            ))
+            let cli_overlay_handle = handle.clone();
+            let cli_overlay_handler: unisync_cli::OverlayHandler = Arc::new(move |trigger| {
+                let action = match trigger {
+                    unisync_cli::OverlayTrigger::Stack => {
+                        overlay_windows::OwnerIpcOverlayAction::OpenCopiedStack
+                    }
+                    unisync_cli::OverlayTrigger::Shelf => {
+                        overlay_windows::OwnerIpcOverlayAction::OpenQuickShelf
+                    }
+                    unisync_cli::OverlayTrigger::PasteNext => {
+                        overlay_windows::OwnerIpcOverlayAction::PasteStackNext
+                    }
+                };
+                dispatch_owner_ipc_action(&cli_overlay_handle, action);
+                Ok(())
+            });
+            let owner_ipc = tauri::async_runtime::block_on(
+                unisync_cli::serve_owner_ipc_with_overlay_handler(
+                    engine.clone(),
+                    &data_dir,
+                    cli_overlay_handler,
+                ),
+            )
             .map_err(|error| format!("failed to publish the CLI endpoint: {error}"))?;
 
             if !prefs.setup_completed && engine.active_members().len() > 1 {
@@ -4446,6 +4895,21 @@ pub fn run() {
                 }
             };
 
+            let overlay_ipc_handle = handle.clone();
+            let overlay_ipc_data_dir = data_dir.clone();
+            let overlay_ipc = match tauri::async_runtime::block_on(async move {
+                OverlayTriggerListener::start(&overlay_ipc_data_dir, move |action| {
+                    dispatch_owner_ipc_action(&overlay_ipc_handle, action);
+                })
+                .await
+            }) {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    warn!("failed starting Wayland/CLI overlay trigger listener: {error}");
+                    None
+                }
+            };
+
             let plugins_dir = data_dir.join("plugins");
             let _ = std::fs::create_dir_all(&plugins_dir);
             let plugin_host = PluginHost::new(plugins_dir, data_dir.join("plugin_approvals.json"));
@@ -4456,6 +4920,7 @@ pub fn run() {
                 data_owner: Mutex::new(Some(data_owner)),
                 owner_ipc: Mutex::new(Some(owner_ipc)),
                 wake_listener: Mutex::new(wake_listener),
+                overlay_ipc: Mutex::new(overlay_ipc),
                 background_tasks: Mutex::new(Vec::new()),
                 tray_handles: Mutex::new(None),
                 prefs: RwLock::new(prefs.clone()),
@@ -4470,6 +4935,7 @@ pub fn run() {
                 tracked_clipboard_otps: Mutex::new(otp_bridge::TrackedClipboardOtps::default()),
                 imap_running: AtomicBool::new(false),
                 imap_last_error: Mutex::new(None),
+                overlays: overlay_windows::OverlayRuntimeState::new(),
                 #[cfg(windows)]
                 clipboard: Mutex::new(clipboard_service),
                 #[cfg(windows)]
@@ -4511,7 +4977,8 @@ pub fn run() {
                 }
             }
 
-            // Periodic TTL garbage collector for `<data_dir>/staging/` materialized file bundles.
+            // Periodic TTL garbage collector for `<data_dir>/staging/` materialized file bundles
+            // (24h general bundles) plus dedicated `15m` drag-staging GC (`CD-15`).
             {
                 let staging_root = data_dir.join("staging");
                 let gc_task = tauri::async_runtime::spawn(async move {
@@ -4528,7 +4995,10 @@ pub fn run() {
                         tokio::time::sleep(STAGING_GC_INTERVAL).await;
                     }
                 });
-                lock_unpoisoned(&app_state.background_tasks).push(gc_task);
+                let drag_gc_task = overlay_windows::spawn_drag_staging_gc_task(data_dir.clone());
+                let mut tasks = lock_unpoisoned(&app_state.background_tasks);
+                tasks.push(gc_task);
+                tasks.push(drag_gc_task);
             }
 
             // Auto-start authenticated MCP server (sharing the live engine) if previously enabled
@@ -4770,6 +5240,57 @@ pub fn run() {
                                     let _ = ev_handle.emit("unisync://transfer", dto);
                                 }
                             }
+                            Ok(EngineEvent::LocalPasteCaptured(record)) => {
+                                if st.overlays.with_paste_stack(|stack| stack.is_armed()) {
+                                    let concealed = is_password_manager_record(&record);
+                                    let now = paste_stack::now_unix_ms();
+                                    let origin = st.peer_name_for(record.origin_device_id);
+                                    let (entry, meta) = paste_stack::paste_entry_from_record(
+                                        &record, origin, now, concealed,
+                                    );
+                                    let updated_dto = st.overlays.with_paste_stack(|stack| {
+                                        if matches!(
+                                            stack.enqueue_from_live_capture_with_meta(
+                                                entry, meta, now
+                                            ),
+                                            paste_stack::EnqueueOutcome::Enqueued { .. }
+                                        ) {
+                                            Some(stack.to_state_dto(now))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if let Some(dto) = updated_dto {
+                                        overlay_windows::emit_paste_stack_changed(&ev_handle, &dto);
+                                        sync_ambient_hud(&ev_handle, &st);
+                                    }
+                                }
+                                mark_changed = true;
+                            }
+                            Ok(EngineEvent::TeamOfferArrived(offer)) => {
+                                let dto = v5_commands::team::team_arrival_offer_to_dto(offer);
+                                let _ = ev_handle.emit(v5_commands::dtos::EVENT_TEAM_OFFER, &dto);
+                                sync_ambient_hud(&ev_handle, &st);
+                                mark_changed = true;
+                            }
+                            Ok(EngineEvent::TeamReceiptUpdated(receipt)) => {
+                                let dto = v5_commands::team::team_batch_receipt_to_dto(receipt);
+                                let _ = ev_handle.emit(v5_commands::dtos::EVENT_TEAM_RECEIPT, &dto);
+                            }
+                            Ok(EngineEvent::SpacesChanged(spaces_state)) => {
+                                let dto = v5_commands::spaces::spaces_state_to_dto(spaces_state);
+                                let _ = ev_handle.emit(v5_commands::dtos::EVENT_SPACES_CHANGED, &dto);
+                                sync_ambient_hud(&ev_handle, &st);
+                                mark_changed = true;
+                            }
+                            Ok(EngineEvent::TeamInboxChanged) => {
+                                sync_ambient_hud(&ev_handle, &st);
+                                mark_changed = true;
+                            }
+                            Ok(EngineEvent::TeamCirclesChanged)
+                            | Ok(EngineEvent::TeamNearbyJoinChanged) => {
+                                mark_changed = true;
+                            }
                             Ok(EngineEvent::ClipboardDownloadPolicyChanged)
                             | Ok(EngineEvent::ClipboardDownloadAvailabilityChanged(_)) => {
                                 mark_changed = true;
@@ -4860,11 +5381,22 @@ pub fn run() {
                 lock_unpoisoned(&app_state.background_tasks).push(sig_task);
             }
 
-            // Register global shortcut (`Ctrl+Shift+V` / `Cmd+Shift+V`)
-            let hotkey_ok = match app.global_shortcut().register(prefs.hotkey.as_str()) {
-                Ok(()) => true,
+            // Register multi-action global shortcuts (`CD-01`–`CD-05`) with non-breaking migration
+            // from legacy `DesktopPrefs.hotkey` (`copied_stack`, `quick_shelf`, `paste_next`, `main_window`).
+            let effective_hotkeys = prefs.effective_hotkeys();
+            let hotkey_ok = match hotkeys::register_hotkey_prefs(
+                &handle,
+                &effective_hotkeys,
+                handle_hotkey_action,
+            ) {
+                Ok(report) => {
+                    for (action, err) in &report.failed {
+                        warn!(action = ?action, "failed registering global shortcut: {err}");
+                    }
+                    report.any_registered()
+                }
                 Err(e) => {
-                    warn!("failed registering global shortcut {}: {e}", prefs.hotkey);
+                    warn!("failed validating/registering global shortcuts: {e}");
                     false
                 }
             };
@@ -5026,16 +5558,24 @@ pub fn run() {
                 });
             }
 
-            // Show centered Standard App Window on interactive launch unless `--minimized` was passed.
+            // Apply theme across all 4 canonical window labels and pre-warm `quick-overlay` (`CD-12`).
+            apply_theme(&handle, prefs.appearance.theme);
+            if let Err(err) = overlay_windows::prewarm_quick_overlay(&handle, &app_state.overlays) {
+                warn!("failed pre-warming quick-overlay webview: {err}");
+            }
+
+            // Show centered Standard App Window on interactive launch unless `--minimized` or a
+            // direct Wayland/CLI overlay action was passed.
             // Because `tauri.conf.json` keeps `"visible": false`, `--minimized` starts completely
             // silently in the tray with zero window flash.
-            apply_theme(&handle, prefs.appearance.theme);
             let start_minimized = std::env::args().any(|a| a == "--minimized");
-            if !start_minimized {
+            if let Some(action) = cli_overlay_action {
+                dispatch_owner_ipc_action(&handle, action);
+            } else if !start_minimized {
                 show_standard_window(&handle, true, None);
             }
 
-            info!("UniSync Desktop ready (Standard App Window + Sparkle + Unlimited File Transfers)");
+            info!("UniSync Desktop ready (Aether v5.1 Lean 4-Label Topology + Team Circles + Spaces)");
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -5044,7 +5584,11 @@ pub fn run() {
                     .app_handle()
                     .try_state::<Arc<AppState>>()
                     .is_some_and(|s| s.shutting_down.load(Ordering::Acquire));
-                if !shutting_down {
+                let persistent_label = matches!(
+                    window.label(),
+                    overlay_windows::MAIN_WINDOW_LABEL | overlay_windows::QUICK_OVERLAY_LABEL
+                );
+                if !shutting_down && persistent_label {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -5153,6 +5697,54 @@ pub fn run() {
             run_plugin_on_item,
             set_mcp_enabled,
             open_standard,
+            // Aether v5.1 — Quick Shelf Device Tabs (3)
+            v5_commands::shelf::get_shelf_tab_state,
+            v5_commands::shelf::search_device_hit_counts,
+            v5_commands::shelf::set_device_tab_pref,
+            // Aether v5.1 — LAN Team Circles, Selective Dispatch, Inbox & Shield (15)
+            v5_commands::team::open_team_dispatch_with_items,
+            v5_commands::team::list_team_circles,
+            v5_commands::team::create_team_circle,
+            v5_commands::team::join_team_circle_code,
+            v5_commands::team::request_team_nearby_join,
+            v5_commands::team::respond_team_nearby_join,
+            v5_commands::team::revoke_team_member,
+            v5_commands::team::leave_team_circle,
+            v5_commands::team::dispatch_team_batch,
+            v5_commands::team::cancel_team_dispatch,
+            v5_commands::team::list_team_inbox,
+            v5_commands::team::respond_team_offer,
+            v5_commands::team::promote_team_item,
+            v5_commands::team::dismiss_team_inbox_item,
+            v5_commands::team::screen_items_shield,
+            // Aether v5.1 — UniSync Spaces (7)
+            v5_commands::spaces::get_spaces_state,
+            v5_commands::spaces::set_spaces_enabled,
+            v5_commands::spaces::set_clip_space,
+            v5_commands::spaces::bridge_clip_once,
+            v5_commands::spaces::set_work_safe,
+            v5_commands::spaces::set_device_space_role,
+            v5_commands::spaces::upsert_space_routing_rule,
+            // Aether v5.1 — Sequential Paste Stack (9)
+            v5_commands::stack::get_paste_stack_state,
+            v5_commands::stack::arm_paste_stack,
+            v5_commands::stack::enqueue_paste_stack,
+            v5_commands::stack::dequeue_paste_stack,
+            v5_commands::stack::set_paste_stack_mode,
+            v5_commands::stack::load_paste_stack,
+            v5_commands::stack::paste_stack_next,
+            v5_commands::stack::clear_paste_stack,
+            v5_commands::stack::undo_paste_stack_pop,
+            // Aether v5.1 — Lean 4-Label Window Orchestration, Hotkeys & Drag Staging (9)
+            v5_commands::overlay::open_quick_overlay,
+            v5_commands::overlay::hide_quick_overlay,
+            v5_commands::overlay::switch_quick_overlay_mode,
+            v5_commands::overlay::open_shelf_popover,
+            v5_commands::overlay::hide_shelf_popover,
+            v5_commands::overlay::focus_main_item,
+            v5_commands::overlay::get_hotkey_prefs,
+            v5_commands::overlay::set_hotkey_prefs,
+            v5_commands::overlay::stage_items_for_drag,
         ])
         .build(tauri::generate_context!())
         .expect("error building UniSync desktop")
@@ -5474,6 +6066,119 @@ mod tests {
 
         assert!(engine.consume_otp(otp_rec.id, true).await.expect("burn otp"));
         assert!(engine.list_active_otps().expect("after burn").is_empty());
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn desktop_prefs_migrates_legacy_hotkey_and_parses_cli_wayland_overlay_actions() {
+        let legacy: DesktopPrefs = serde_json::from_value(serde_json::json!({
+            "hotkey": "Ctrl+Shift+H",
+            "setup_completed": true
+        }))
+        .expect("deserialize v0.7.1 DesktopPrefs without hotkeys field");
+        assert!(legacy.hotkeys.is_none());
+        let migrated = legacy.effective_hotkeys();
+        assert_eq!(migrated.quick_shelf, "Ctrl+Shift+H");
+        assert!(hotkeys::validate_hotkey_prefs(&migrated).is_ok());
+
+        assert_eq!(
+            parse_cli_overlay_action_from_args(["unisync-desktop", "--overlay", "stack"]),
+            Some(overlay_windows::OwnerIpcOverlayAction::OpenCopiedStack)
+        );
+        assert_eq!(
+            parse_cli_overlay_action_from_args(["unisync-desktop", "--overlay=shelf"]),
+            Some(overlay_windows::OwnerIpcOverlayAction::OpenQuickShelf)
+        );
+        assert_eq!(
+            parse_cli_overlay_action_from_args(["unisync-desktop", "--paste-next"]),
+            Some(overlay_windows::OwnerIpcOverlayAction::PasteStackNext)
+        );
+        assert_eq!(
+            parse_cli_overlay_action_from_args(["unisync-desktop", "--minimized"]),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn overlay_trigger_listener_authenticates_and_dispatches_wayland_actions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recv_cb = Arc::clone(&received);
+
+        let mut listener = OverlayTriggerListener::start(dir.path(), move |action| {
+            lock_unpoisoned(&recv_cb).push(action);
+        })
+        .await
+        .expect("start overlay trigger listener");
+
+        let dir_path = dir.path().to_path_buf();
+        let ok_stack = tokio::task::spawn_blocking(move || {
+            try_send_overlay_ipc_action(
+                &dir_path,
+                &overlay_windows::OwnerIpcOverlayAction::OpenCopiedStack,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(ok_stack);
+
+        let dir_path2 = dir.path().to_path_buf();
+        let ok_next = tokio::task::spawn_blocking(move || {
+            try_send_overlay_ipc_action(
+                &dir_path2,
+                &overlay_windows::OwnerIpcOverlayAction::PasteStackNext,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(ok_next);
+
+        let got = lock_unpoisoned(&received).clone();
+        assert_eq!(
+            got,
+            vec![
+                overlay_windows::OwnerIpcOverlayAction::OpenCopiedStack,
+                overlay_windows::OwnerIpcOverlayAction::PasteStackNext,
+            ]
+        );
+
+        listener.stop();
+        assert!(!overlay_ipc_file_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn v5_engine_spaces_shelf_and_team_dto_conversions_match_frontend_contract() {
+        let (_dir, engine) = test_engine("Desktop-V5-QA", PlatformKind::Windows).await;
+
+        let spaces = engine.set_spaces_enabled(true).expect("enable spaces");
+        let spaces_dto = v5_commands::spaces::spaces_state_to_dto(spaces);
+        assert!(spaces_dto.enabled);
+        let spaces_json = serde_json::to_value(&spaces_dto).expect("serialize spaces dto");
+        assert_eq!(spaces_json["enabled"], true);
+
+        let circle = engine
+            .create_team_circle(unisync_core::CreateTeamCircleParams {
+                name: "Design Sprint".into(),
+                monogram: Some("DS".into()),
+                ..Default::default()
+            })
+            .expect("create team circle");
+        let circle_dto = v5_commands::team::team_circle_view_to_dto(circle);
+        let circle_json = serde_json::to_value(&circle_dto).expect("serialize team circle dto");
+        assert_eq!(circle_json["name"], "Design Sprint");
+        assert_eq!(circle_json["monogram"], "DS");
+        assert_eq!(circle_json["ttl_mode"], "ephemeral_4h");
+        assert_eq!(circle_json["local_role"], "host");
+        assert_eq!(circle_json["status"], "active");
+
+        let tab_state = engine
+            .get_shelf_tab_state(None)
+            .await
+            .expect("get shelf tab state");
+        let tab_dto = v5_commands::shelf::shelf_tab_state_to_dto(tab_state);
+        assert_eq!(tab_dto.active_team_circles_count, 1);
+        assert!(tab_dto.spaces_enabled);
 
         engine.shutdown();
     }

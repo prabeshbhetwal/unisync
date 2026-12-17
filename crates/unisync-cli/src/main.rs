@@ -7,7 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use tracing::info;
 use unisync_cli::{
-    load_owner_endpoint, run_native_host_stdio, serve_owner_ipc, transact, IpcRequest,
+    dispatch_ipc_local, has_owner_endpoint, load_owner_endpoint, run_native_host_stdio,
+    serve_owner_ipc, transact, IpcRequest,
 };
 use unisync_core::{
     apply_verified_update, check_sparkle_appcast, classify_smart_lens, derive_sparkle_public_key,
@@ -16,7 +17,7 @@ use unisync_core::{
     EngineEvent, OtpCaptureInput, SparkleEnclosure, SparkleItem, UniSyncEngine, UpdateTarget,
     DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
 };
-use unisync_protocol::{OtpChannel, PlatformKind};
+use unisync_protocol::{OtpChannel, PlatformKind, SpaceId};
 
 #[derive(Parser)]
 #[command(
@@ -67,6 +68,9 @@ enum Commands {
         /// Optional Smart Lens filter (codes, notes, web_contacts, dev_design, media, files)
         #[arg(long)]
         lens: Option<String>,
+        /// Optional Space filter (all, personal, work)
+        #[arg(long)]
+        space: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -147,10 +151,79 @@ enum Commands {
     },
     /// Run the Chrome/Firefox WebExtensions Native Messaging stdio host bridged to local IPC
     NativeHost,
+    /// Trigger the Quick Copied Stack overlay via the running UniSync desktop owner (Wayland / scripting)
+    Stack {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger the Quick Shelf bottom overlay via the running UniSync desktop owner (Wayland / scripting)
+    Shelf {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pop and paste the next queued item from the Paste Stack via the running UniSync desktop owner
+    PasteNext {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage UniSync Spaces auto-routing rules and item Space assignments (Personal | Work)
+    Space {
+        #[command(subcommand)]
+        action: SpaceCmd,
+    },
+    /// Inspect LAN Team Circles and the quarantined Team Inbox
+    Team {
+        #[command(subcommand)]
+        action: TeamCmd,
+    },
     /// Export or verify a v0.2.0 Android migration archive.
     AndroidMigration {
         #[command(subcommand)]
         action: android_migration::MigrationCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpaceCmd {
+    /// List configured Personal / Work Space auto-routing rules
+    ListRules {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reassign a clipboard item to the Personal or Work Space
+    Set {
+        /// Clipboard item UUID
+        item_id: String,
+        /// Target Space (`personal` or `work`)
+        space: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    /// List locally tracked LAN Team Circles
+    List {
+        /// Include expired, left, revoked, and dissolved Team Circles
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List quarantined items in the LAN Team Inbox
+    Inbox {
+        /// Optional Team Circle ID (32-char hex), name, or monogram filter
+        #[arg(long)]
+        circle: Option<String>,
+        /// Maximum number of inbox items to list
+        #[arg(short, long, default_value_t = 20)]
+        limit: u32,
+        /// Include dismissed Team Inbox items
+        #[arg(long)]
+        include_dismissed: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -358,6 +431,16 @@ async fn main() {
                 std::process::exit(code);
             }
         }
+        Commands::Space { action } => {
+            if let Err(code) = run_space_command(&data_dir, action).await {
+                std::process::exit(code);
+            }
+        }
+        Commands::Team { action } => {
+            if let Err(code) = run_team_command(&data_dir, action).await {
+                std::process::exit(code);
+            }
+        }
         Commands::NativeHost => {
             if let Err(err) = run_native_host_stdio(&data_dir).await {
                 eprintln!("native-host error: {err}");
@@ -511,18 +594,21 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
     load_owner_endpoint(data_dir)?;
     let mut plain_paste_only = false;
     let mut format_history_text = false;
+    let mut format_overlay_text = false;
     let req = match cmd {
         Commands::Status => IpcRequest::Status,
         Commands::History {
             limit,
             pinned,
             lens,
+            space,
             json,
         } => {
             format_history_text = !json;
             IpcRequest::History {
                 query: None,
                 smart_lens: lens,
+                space,
                 pinned_only: pinned,
                 limit,
             }
@@ -530,6 +616,7 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         Commands::Search { query, limit } => IpcRequest::History {
             query: Some(query),
             smart_lens: None,
+            space: None,
             pinned_only: false,
             limit,
         },
@@ -550,7 +637,12 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
                         buf
                     }
                 };
-                IpcRequest::CopyText { text: body }
+                IpcRequest::CopyText {
+                    text: body,
+                    browser_profile_hint: None,
+                    tab_domain: None,
+                    space: None,
+                }
             }
         }
         Commands::Paste { id, json } => {
@@ -616,10 +708,24 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
                 reason,
             },
         },
+        Commands::Stack { json } => {
+            format_overlay_text = !json;
+            IpcRequest::TriggerStack
+        }
+        Commands::Shelf { json } => {
+            format_overlay_text = !json;
+            IpcRequest::TriggerShelf
+        }
+        Commands::PasteNext { json } => {
+            format_overlay_text = !json;
+            IpcRequest::PasteNext
+        }
         Commands::Daemon { .. }
         | Commands::Update { .. }
         | Commands::AndroidMigration { .. }
         | Commands::Otp { .. }
+        | Commands::Space { .. }
+        | Commands::Team { .. }
         | Commands::NativeHost => {
             unreachable!()
         }
@@ -630,6 +736,21 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
     if !resp.ok {
         eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
         return Err(1);
+    }
+
+    if format_overlay_text {
+        let action = resp
+            .data
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("overlay");
+        let elapsed_ms = resp
+            .data
+            .get("elapsed_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("Dispatched {action} ({elapsed_ms}ms)");
+        return Ok(());
     }
 
     if plain_paste_only {
@@ -883,6 +1004,256 @@ async fn run_otp_offline(data_dir: &Path, req: IpcRequest) -> Result<serde_json:
         Err(msg) => {
             eprintln!("Error: {msg}");
             Err(1)
+        }
+    }
+}
+
+fn parse_cli_space_arg(raw: &str) -> Result<SpaceId, i32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "personal" => Ok(SpaceId::Personal),
+        "work" => Ok(SpaceId::Work),
+        _ => {
+            eprintln!("Invalid space '{raw}' (expected 'personal' or 'work')");
+            Err(1)
+        }
+    }
+}
+
+async fn execute_ipc_or_offline(data_dir: &Path, req: IpcRequest) -> Result<serde_json::Value, i32> {
+    if has_owner_endpoint(data_dir) {
+        return match transact(data_dir, req).await {
+            Ok(resp) if resp.ok => Ok(resp.data),
+            Ok(resp) => {
+                eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
+                Err(1)
+            }
+            Err(code) => Err(code),
+        };
+    }
+
+    if let Err(err) = std::fs::create_dir_all(data_dir) {
+        eprintln!("Failed creating data directory: {err}");
+        return Err(1);
+    }
+    let _owner = match unisync_presence::try_acquire_data_dir(data_dir, "cli-offline") {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("UniSync data directory is locked by another process: {err}");
+            return Err(1);
+        }
+    };
+    let platform = if cfg!(target_os = "macos") {
+        PlatformKind::MacOs
+    } else if cfg!(windows) {
+        PlatformKind::Windows
+    } else {
+        PlatformKind::Linux
+    };
+    let mut cfg = EngineConfig::default_for(
+        data_dir.to_path_buf(),
+        "UniSync CLI".to_string(),
+        platform,
+    );
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.enable_mdns = false;
+    cfg.enable_iroh = false;
+
+    let engine = match UniSyncEngine::start(cfg).await {
+        Ok(eng) => eng,
+        Err(err) => {
+            eprintln!("Failed starting offline UniSync engine: {err}");
+            return Err(1);
+        }
+    };
+    let resp = dispatch_ipc_local(engine.clone(), req).await;
+    engine.shutdown();
+    if resp.ok {
+        Ok(resp.data)
+    } else {
+        eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
+        Err(1)
+    }
+}
+
+async fn run_space_command(data_dir: &Path, action: SpaceCmd) -> Result<(), i32> {
+    match action {
+        SpaceCmd::ListRules { json } => {
+            let data = execute_ipc_or_offline(data_dir, IpcRequest::ListSpaceRules).await?;
+            if !json {
+                if let Some(rules) = data.as_array() {
+                    if rules.is_empty() {
+                        println!("No Space auto-routing rules configured.");
+                        return Ok(());
+                    }
+                    for rule in rules {
+                        let id = rule.get("rule_id").and_then(|v| v.as_str()).unwrap_or("-");
+                        let kind = rule.get("match_kind").and_then(|v| v.as_str()).unwrap_or("?");
+                        let pattern = rule.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                        let target = rule
+                            .get("target_space")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("personal");
+                        let priority = rule.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let state = if rule.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                        {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        };
+                        println!(
+                            "[{priority:>3}] {id:<20} {kind}:{pattern} -> {target} ({state})"
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            Ok(())
+        }
+        SpaceCmd::Set {
+            item_id,
+            space,
+            json,
+        } => {
+            let parsed_id = uuid::Uuid::parse_str(item_id.trim()).map_err(|e| {
+                eprintln!("Invalid item UUID '{item_id}': {e}");
+                1
+            })?;
+            let target_space = parse_cli_space_arg(&space)?;
+            let data = execute_ipc_or_offline(
+                data_dir,
+                IpcRequest::SetItemSpace {
+                    item_id: parsed_id.to_string(),
+                    space: target_space,
+                },
+            )
+            .await?;
+            if !json {
+                println!(
+                    "Assigned item {parsed_id} to {} Space.",
+                    target_space.as_str()
+                );
+                return Ok(());
+            }
+            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            Ok(())
+        }
+    }
+}
+
+async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
+    match action {
+        TeamCmd::List { all, json } => {
+            let data = execute_ipc_or_offline(
+                data_dir,
+                IpcRequest::TeamList {
+                    include_inactive: all,
+                },
+            )
+            .await?;
+            if !json {
+                if let Some(circles) = data.as_array() {
+                    if circles.is_empty() {
+                        println!("No LAN Team Circles found.");
+                        return Ok(());
+                    }
+                    for circle in circles {
+                        let mono = circle.get("monogram").and_then(|v| v.as_str()).unwrap_or("TM");
+                        let name = circle.get("name").and_then(|v| v.as_str()).unwrap_or("Unnamed");
+                        let id = circle
+                            .get("team_circle_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let role = circle
+                            .get("local_role")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("member");
+                        let status = circle
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("active");
+                        let devices = circle
+                            .get("member_devices")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let epoch = circle.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+                        println!(
+                            "[{mono}] {name} ({id})  role={role}  status={status}  devices={devices}  epoch={epoch}"
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            Ok(())
+        }
+        TeamCmd::Inbox {
+            circle,
+            limit,
+            include_dismissed,
+            json,
+        } => {
+            let data = execute_ipc_or_offline(
+                data_dir,
+                IpcRequest::TeamInbox {
+                    circle,
+                    limit,
+                    include_dismissed,
+                },
+            )
+            .await?;
+            if !json {
+                if let Some(items) = data.as_array() {
+                    if items.is_empty() {
+                        println!("Team Inbox is empty.");
+                        return Ok(());
+                    }
+                    for item in items {
+                        let id = item
+                            .get("team_item_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                        let sender = item
+                            .get("sender_user_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown");
+                        let device = item
+                            .get("sender_device_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let unread = if item.get("is_read").and_then(|v| v.as_bool()).unwrap_or(false)
+                        {
+                            " "
+                        } else {
+                            "*"
+                        };
+                        let sensitive = if item
+                            .get("marked_sensitive")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            "[SENSITIVE] "
+                        } else {
+                            ""
+                        };
+                        let preview: String = item
+                            .get("title_preview")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .replace(['\r', '\n'], " ")
+                            .chars()
+                            .take(72)
+                            .collect();
+                        println!(
+                            "{unread} {id} [{kind}] from {sender} ({device}) {sensitive}{preview}"
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            Ok(())
         }
     }
 }
@@ -1251,5 +1622,202 @@ mod tests {
             assert!(notes.contains("Fixed"));
             assert!(notes.contains("• Fixed Windows updater lock handling."));
         }
+    }
+
+    #[test]
+    fn cli_parses_overlay_space_and_team_subcommands() {
+        // Overlay triggers (CD-02 Wayland / scripting)
+        let stack = Cli::try_parse_from(["unisync", "stack"]).unwrap();
+        assert!(matches!(stack.command, Commands::Stack { json: false }));
+
+        let stack_json = Cli::try_parse_from(["unisync", "stack", "--json"]).unwrap();
+        assert!(matches!(stack_json.command, Commands::Stack { json: true }));
+
+        let shelf = Cli::try_parse_from(["unisync", "shelf", "--json"]).unwrap();
+        assert!(matches!(shelf.command, Commands::Shelf { json: true }));
+
+        let paste_next = Cli::try_parse_from(["unisync", "paste-next"]).unwrap();
+        assert!(matches!(
+            paste_next.command,
+            Commands::PasteNext { json: false }
+        ));
+
+        let paste_next_json = Cli::try_parse_from(["unisync", "paste-next", "--json"]).unwrap();
+        assert!(matches!(
+            paste_next_json.command,
+            Commands::PasteNext { json: true }
+        ));
+
+        // Spaces subcommands
+        let rules = Cli::try_parse_from(["unisync", "space", "list-rules", "--json"]).unwrap();
+        assert!(matches!(
+            rules.command,
+            Commands::Space {
+                action: SpaceCmd::ListRules { json: true }
+            }
+        ));
+
+        let sample_id = uuid::Uuid::now_v7().to_string();
+        let set_space =
+            Cli::try_parse_from(["unisync", "space", "set", &sample_id, "work", "--json"])
+                .unwrap();
+        match set_space.command {
+            Commands::Space {
+                action:
+                    SpaceCmd::Set {
+                        item_id,
+                        space,
+                        json,
+                    },
+            } => {
+                assert_eq!(item_id, sample_id);
+                assert_eq!(space, "work");
+                assert!(json);
+            }
+            _ => panic!("expected Space::Set"),
+        }
+
+        // Team subcommands
+        let team_list = Cli::try_parse_from(["unisync", "team", "list", "--all", "--json"]).unwrap();
+        assert!(matches!(
+            team_list.command,
+            Commands::Team {
+                action: TeamCmd::List {
+                    all: true,
+                    json: true
+                }
+            }
+        ));
+
+        let team_inbox = Cli::try_parse_from([
+            "unisync",
+            "team",
+            "inbox",
+            "--circle",
+            "deadbeef",
+            "--limit",
+            "5",
+            "--include-dismissed",
+            "--json",
+        ])
+        .unwrap();
+        match team_inbox.command {
+            Commands::Team {
+                action:
+                    TeamCmd::Inbox {
+                        circle,
+                        limit,
+                        include_dismissed,
+                        json,
+                    },
+            } => {
+                assert_eq!(circle.as_deref(), Some("deadbeef"));
+                assert_eq!(limit, 5);
+                assert!(include_dismissed);
+                assert!(json);
+            }
+            _ => panic!("expected Team::Inbox"),
+        }
+
+        // History with optional --space filter
+        let hist = Cli::try_parse_from(["unisync", "history", "--space", "work", "--json"]).unwrap();
+        match hist.command {
+            Commands::History { space, json, .. } => {
+                assert_eq!(space.as_deref(), Some("work"));
+                assert!(json);
+            }
+            _ => panic!("expected History"),
+        }
+    }
+
+    #[test]
+    fn parse_cli_space_arg_accepts_personal_or_work_and_rejects_others() {
+        assert_eq!(parse_cli_space_arg("personal"), Ok(SpaceId::Personal));
+        assert_eq!(parse_cli_space_arg("WORK"), Ok(SpaceId::Work));
+        assert!(parse_cli_space_arg("team").is_err());
+        assert!(parse_cli_space_arg("").is_err());
+    }
+
+    #[tokio::test]
+    async fn space_and_team_commands_support_standalone_offline_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed local SQLCipher DB, then shut down so NO live cli-endpoint.json exists.
+        let seeded_item_id = {
+            let mut cfg = EngineConfig::default_for(
+                dir.path().to_path_buf(),
+                "OfflineSeed".into(),
+                PlatformKind::Linux,
+            );
+            cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.enable_mdns = false;
+            cfg.enable_iroh = false;
+            let engine = UniSyncEngine::start(cfg).await.unwrap();
+            engine
+                .storage()
+                .upsert_space_routing_rule(&unisync_core::SpaceRoutingRule {
+                    rule_id: "offline-rule".into(),
+                    match_kind: unisync_core::SpaceRuleMatchKind::AppId,
+                    pattern: "Slack".into(),
+                    target_space: SpaceId::Work,
+                    priority: 1,
+                    enabled: true,
+                })
+                .unwrap();
+            let rec = engine
+                .capture_local_text(
+                    "offline space test item".into(),
+                    None,
+                    None,
+                    &unisync_core::ClipboardProbe::default(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let id = rec.id.to_string();
+            engine.shutdown();
+            id
+        };
+
+        assert!(!has_owner_endpoint(dir.path()));
+
+        let rules = execute_ipc_or_offline(dir.path(), IpcRequest::ListSpaceRules)
+            .await
+            .expect("offline list rules");
+        assert_eq!(rules.as_array().unwrap().len(), 1);
+        assert_eq!(rules[0]["rule_id"], "offline-rule");
+
+        let moved = execute_ipc_or_offline(
+            dir.path(),
+            IpcRequest::SetItemSpace {
+                item_id: seeded_item_id.clone(),
+                space: SpaceId::Work,
+            },
+        )
+        .await
+        .expect("offline set space");
+        assert_eq!(moved["space"], "work");
+        assert_eq!(moved["changed"], true);
+
+        let teams = execute_ipc_or_offline(
+            dir.path(),
+            IpcRequest::TeamList {
+                include_inactive: false,
+            },
+        )
+        .await
+        .expect("offline team list");
+        assert!(teams.as_array().unwrap().is_empty());
+
+        let inbox = execute_ipc_or_offline(
+            dir.path(),
+            IpcRequest::TeamInbox {
+                circle: None,
+                limit: 20,
+                include_dismissed: false,
+            },
+        )
+        .await
+        .expect("offline team inbox");
+        assert!(inbox.as_array().unwrap().is_empty());
     }
 }

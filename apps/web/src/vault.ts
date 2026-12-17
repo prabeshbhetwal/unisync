@@ -1,5 +1,5 @@
 import { openDB, type DBSchema } from "idb";
-import { clip, type Clip } from "./clips";
+import { clip, normalizeClipSpace, type Clip } from "./clips";
 import { encode, decode } from "cborg";
 
 interface Sealed {
@@ -39,19 +39,29 @@ async function initialize() {
   const samples = [
     {
       ...clip(
-        "Design review notes\nKeep focus visible across light and dark surfaces.",
+        "Design review notes\nKeep focus visible across Obsidian Chrome Dark and Liquid Pearl Light surfaces.",
         "text",
         "Sample",
+        false,
+        "work",
       ),
       tags: ["design"],
     },
-    { ...clip("#14B8A6", "color", "Sample"), tags: ["palette"] },
+    { ...clip("#2FE39A", "color", "Sample", false, "work"), tags: ["palette"] },
     clip(
       "const circle = await connectRelay(endpoint)\nawait circle.sync()",
       "code",
       "Sample",
+      false,
+      "work",
     ),
-    clip("https://github.com/prabeshbhetwal/unisync", "url", "Sample"),
+    clip(
+      "https://github.com/prabeshbhetwal/unisync",
+      "url",
+      "Sample",
+      false,
+      "personal",
+    ),
   ];
   const initial = await Promise.all(
     samples.map((s, i) => seal({ ...s, created: s.created - i * 60000 }, key)),
@@ -116,9 +126,10 @@ export async function loadClips(): Promise<LoadedVault> {
         row.data,
       );
       const { bytes, mime, ...meta } = decode(new Uint8Array(decrypted));
+      const normalized = { ...meta, space: normalizeClipSpace(meta.space) };
       return bytes
-        ? { ...meta, blob: new Blob([bytes], { type: mime }) }
-        : meta;
+        ? { ...normalized, blob: new Blob([bytes], { type: mime }) }
+        : normalized;
     }),
   );
   const clips: Clip[] = [];

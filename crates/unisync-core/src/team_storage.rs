@@ -1,0 +1,2356 @@
+//! Disjoint SQLCipher 4 storage layer for LAN Team Circles, scoped blob capability grants,
+//! and the strictly quarantined Team Inbox (`CD-13`, `CD-14`, `swarm-03` Part 4).
+//!
+//! Security invariants:
+//! - All 8 Team tables are structurally disjoint from Personal `circle_state`, `paste_items`,
+//!   and `paste_fts`.
+//! - Incoming Team items NEVER touch `paste_items` or `paste_fts` until the user explicitly calls
+//!   [`Storage::promote_team_inbox_item_to_personal`], which is idempotent via `promoted_paste_id`.
+//! - Outgoing blob streaming is strictly capability-gated by [`Storage::authorize_team_blob_pull`]
+//!   on `(dispatch_id, recipient_device_id, blob_hash)` with `status = 'streaming'` and
+//!   `decision IN ('accepted', 'verified')`.
+
+use crate::storage::{
+    fts_prefix_query, platform_as_u8, platform_from_u8, tokenize_fts_text,
+    write_paste_row_with_space, Storage, StorageError,
+};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::ops::Deref;
+use unisync_protocol::{
+    BatchId, DeviceId, DispatchId, HlcTimestamp, PasteRecord, PasteType, PlatformKind, SpaceId,
+    TeamAutoAcceptPolicy, TeamCircleId, TeamCircleSnapshot, TeamItemPayload, TeamJoinPolicy,
+    TeamOfferItemSummary, TeamRole, TeamTtlMode, UserId,
+};
+use uuid::Uuid;
+
+/// Initializes all 8 completely disjoint Team Circle SQLCipher tables & indexes idempotently.
+pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        r#"
+        -- 1. Local Human Person Identity (singleton; private seed stays in SecretVault)
+        CREATE TABLE IF NOT EXISTS user_identity (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            user_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            avatar_seed INTEGER NOT NULL,
+            user_ed25519_pub BLOB NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        -- 2. Signed Team Circles (invariant Aether Cyan; 2-letter monogram per CD-13 & §6.7)
+        CREATE TABLE IF NOT EXISTS team_circles (
+            team_circle_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            monogram TEXT NOT NULL,
+            local_role INTEGER NOT NULL,
+            ttl_mode TEXT NOT NULL,
+            expires_at_ms INTEGER,
+            join_policy TEXT NOT NULL,
+            lan_only INTEGER NOT NULL DEFAULT 1,
+            allow_mesh_vpn INTEGER NOT NULL DEFAULT 0,
+            auto_accept_policy TEXT NOT NULL DEFAULT 'ask_every_time',
+            epoch INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            snapshot_cbor BLOB NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_team_circles_status_exp
+            ON team_circles (status, expires_at_ms);
+
+        -- 3. Materialized User -> Devices Index (fast roster rendering & blinded ptag resolution)
+        CREATE TABLE IF NOT EXISTS team_member_devices (
+            team_circle_id TEXT NOT NULL REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL,
+            user_display_name TEXT NOT NULL,
+            avatar_seed INTEGER NOT NULL,
+            user_role INTEGER NOT NULL,
+            device_id TEXT NOT NULL,
+            device_name TEXT NOT NULL,
+            platform INTEGER NOT NULL,
+            ed25519_pub BLOB NOT NULL,
+            auto_accept_sender INTEGER NOT NULL DEFAULT 0,
+            last_seen_ms INTEGER,
+            PRIMARY KEY (team_circle_id, device_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_team_member_devices_user
+            ON team_member_devices (team_circle_id, user_id);
+
+        -- 4. Sender-Local Split-Route Batch Grouping (NEVER transmitted over wire)
+        CREATE TABLE IF NOT EXISTS team_dispatch_batches (
+            batch_id TEXT PRIMARY KEY,
+            team_circle_id TEXT NOT NULL REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            total_unique_items INTEGER NOT NULL,
+            total_recipients INTEGER NOT NULL,
+            total_target_devices INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+
+        -- 5. Per-Recipient-Device Dispatch Ledger (Receipt Matrix + Consent Queue + Offline Outbox)
+        CREATE TABLE IF NOT EXISTS team_dispatches (
+            dispatch_id TEXT PRIMARY KEY,
+            batch_id TEXT REFERENCES team_dispatch_batches(batch_id) ON DELETE SET NULL,
+            team_circle_id TEXT NOT NULL REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            direction TEXT NOT NULL,
+            sender_user_id TEXT NOT NULL,
+            sender_user_name TEXT NOT NULL,
+            sender_device_id TEXT NOT NULL,
+            sender_device_name TEXT NOT NULL,
+            recipient_user_id TEXT NOT NULL,
+            recipient_user_name TEXT NOT NULL,
+            recipient_device_id TEXT NOT NULL,
+            recipient_device_name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            note TEXT,
+            total_items INTEGER NOT NULL,
+            accepted_items INTEGER NOT NULL DEFAULT 0,
+            total_bytes INTEGER NOT NULL,
+            transferred_bytes INTEGER NOT NULL DEFAULT 0,
+            aggregate_blake3 BLOB,
+            error_reason TEXT,
+            expires_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_team_dispatches_batch
+            ON team_dispatches (batch_id);
+        CREATE INDEX IF NOT EXISTS idx_team_dispatches_outbox
+            ON team_dispatches (direction, status, recipient_device_id)
+            WHERE direction = 'outgoing' AND status IN ('queued_offline', 'offering');
+        CREATE INDEX IF NOT EXISTS idx_team_dispatches_team_recent
+            ON team_dispatches (team_circle_id, created_at_ms DESC);
+
+        -- 6. Per-Item Dispatch Manifest, Scoped Blob Capability Grant & BLAKE3 Receipt
+        CREATE TABLE IF NOT EXISTS team_dispatch_items (
+            dispatch_id TEXT NOT NULL REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            item_index INTEGER NOT NULL,
+            team_item_id TEXT NOT NULL,
+            source_paste_id TEXT,
+            primary_type INTEGER NOT NULL,
+            title_preview TEXT NOT NULL,
+            content_hash BLOB NOT NULL,
+            blob_hash BLOB,
+            total_size_bytes INTEGER NOT NULL,
+            sender_overridden_secret INTEGER NOT NULL DEFAULT 0,
+            decision TEXT NOT NULL DEFAULT 'pending',
+            verified_blake3 BLOB,
+            summary_cbor BLOB NOT NULL,
+            PRIMARY KEY (dispatch_id, item_index)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_team_dispatch_blob_grant
+            ON team_dispatch_items (dispatch_id, blob_hash)
+            WHERE blob_hash IS NOT NULL;
+
+        -- 7. Strictly Quarantined Recipient Team Inbox (NEVER touches Personal paste_items/paste_fts)
+        CREATE TABLE IF NOT EXISTS team_inbox_items (
+            team_item_id TEXT PRIMARY KEY,
+            dispatch_id TEXT NOT NULL REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            team_circle_id TEXT NOT NULL REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            sender_user_id TEXT NOT NULL,
+            sender_user_name TEXT NOT NULL,
+            sender_device_name TEXT NOT NULL,
+            primary_type INTEGER NOT NULL,
+            title_preview TEXT NOT NULL,
+            content_hash BLOB NOT NULL,
+            total_size_bytes INTEGER NOT NULL,
+            marked_sensitive INTEGER NOT NULL DEFAULT 0,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            is_dismissed INTEGER NOT NULL DEFAULT 0,
+            promoted_paste_id TEXT,
+            saved_file_dir TEXT,
+            expires_at_ms INTEGER,
+            received_at_ms INTEGER NOT NULL,
+            payload_cbor BLOB NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_team_inbox_feed
+            ON team_inbox_items (is_dismissed, team_circle_id, received_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_team_inbox_expires
+            ON team_inbox_items (expires_at_ms) WHERE expires_at_ms IS NOT NULL;
+
+        -- 8. Dedicated FTS5 Index for Team Inbox (100% isolated from Personal paste_fts)
+        CREATE VIRTUAL TABLE IF NOT EXISTS team_inbox_fts USING fts5(
+            team_item_id UNINDEXED,
+            search_text,
+            sender_name,
+            team_name
+        );
+        "#,
+    )?;
+    Ok(())
+}
+
+/// Scoped accessor for Team Circle persistence methods sharing the same SQLCipher connection.
+#[derive(Clone, Copy)]
+pub struct TeamStore<'a> {
+    storage: &'a Storage,
+}
+
+impl<'a> Deref for TeamStore<'a> {
+    type Target = Storage;
+
+    fn deref(&self) -> &Self::Target {
+        self.storage
+    }
+}
+
+/// Persisted public human identity metadata (singleton `id = 1`; private Ed25519 seed stays in `SecretVault`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredUserIdentity {
+    pub user_id: UserId,
+    pub display_name: String,
+    pub avatar_seed: u32,
+    pub user_ed25519_pub: [u8; 32],
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamCircleStatus {
+    Active,
+    Expired,
+    Revoked,
+    Left,
+    Dissolved,
+}
+
+impl TeamCircleStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::Left => "left",
+            Self::Dissolved => "dissolved",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "active" => Ok(Self::Active),
+            "expired" => Ok(Self::Expired),
+            "revoked" => Ok(Self::Revoked),
+            "left" => Ok(Self::Left),
+            "dissolved" => Ok(Self::Dissolved),
+            other => Err(StorageError::Corrupt(format!(
+                "invalid team_circles.status: {other}"
+            ))),
+        }
+    }
+}
+
+/// Summary row for a locally persisted Team Circle (excluding raw `snapshot_cbor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamCircleRecord {
+    pub team_circle_id: TeamCircleId,
+    pub name: String,
+    pub monogram: String,
+    pub local_role: TeamRole,
+    pub ttl_mode: TeamTtlMode,
+    pub expires_at_ms: Option<u64>,
+    pub join_policy: TeamJoinPolicy,
+    pub lan_only: bool,
+    pub allow_mesh_vpn: bool,
+    pub auto_accept_policy: TeamAutoAcceptPolicy,
+    pub epoch: u64,
+    pub status: TeamCircleStatus,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Materialized `User -> Device` row from `team_member_devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMemberDeviceRow {
+    pub team_circle_id: TeamCircleId,
+    pub user_id: UserId,
+    pub user_display_name: String,
+    pub avatar_seed: u32,
+    pub user_role: TeamRole,
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub platform: PlatformKind,
+    pub ed25519_pub: [u8; 32],
+    pub auto_accept_sender: bool,
+    pub last_seen_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamDispatchDirection {
+    Outgoing,
+    Incoming,
+}
+
+impl TeamDispatchDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Outgoing => "outgoing",
+            Self::Incoming => "incoming",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "outgoing" => Ok(Self::Outgoing),
+            "incoming" => Ok(Self::Incoming),
+            other => Err(StorageError::Corrupt(format!(
+                "invalid team_dispatches.direction: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamDispatchStatus {
+    QueuedOffline,
+    Offering,
+    AwaitingConsent,
+    Streaming,
+    AcceptedVerified,
+    Declined,
+    Cancelled,
+    Failed,
+    Expired,
+}
+
+impl TeamDispatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QueuedOffline => "queued_offline",
+            Self::Offering => "offering",
+            Self::AwaitingConsent => "awaiting_consent",
+            Self::Streaming => "streaming",
+            Self::AcceptedVerified => "accepted_verified",
+            Self::Declined => "declined",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "queued_offline" => Ok(Self::QueuedOffline),
+            "offering" => Ok(Self::Offering),
+            "awaiting_consent" => Ok(Self::AwaitingConsent),
+            "streaming" => Ok(Self::Streaming),
+            "accepted_verified" => Ok(Self::AcceptedVerified),
+            "declined" => Ok(Self::Declined),
+            "cancelled" => Ok(Self::Cancelled),
+            "failed" => Ok(Self::Failed),
+            "expired" => Ok(Self::Expired),
+            other => Err(StorageError::Corrupt(format!(
+                "invalid team_dispatches.status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamDispatchItemDecision {
+    Pending,
+    Accepted,
+    Skipped,
+    Verified,
+    Failed,
+}
+
+impl TeamDispatchItemDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Skipped => "skipped",
+            Self::Verified => "verified",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "accepted" => Ok(Self::Accepted),
+            "skipped" => Ok(Self::Skipped),
+            "verified" => Ok(Self::Verified),
+            "failed" => Ok(Self::Failed),
+            other => Err(StorageError::Corrupt(format!(
+                "invalid team_dispatch_items.decision: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamDispatchBatchRow {
+    pub batch_id: BatchId,
+    pub team_circle_id: TeamCircleId,
+    pub total_unique_items: u32,
+    pub total_recipients: u32,
+    pub total_target_devices: u32,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamDispatchRow {
+    pub dispatch_id: DispatchId,
+    pub batch_id: Option<BatchId>,
+    pub team_circle_id: TeamCircleId,
+    pub direction: TeamDispatchDirection,
+    pub sender_user_id: UserId,
+    pub sender_user_name: String,
+    pub sender_device_id: DeviceId,
+    pub sender_device_name: String,
+    pub recipient_user_id: UserId,
+    pub recipient_user_name: String,
+    pub recipient_device_id: DeviceId,
+    pub recipient_device_name: String,
+    pub status: TeamDispatchStatus,
+    pub note: Option<String>,
+    pub total_items: u32,
+    pub accepted_items: u32,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub aggregate_blake3: Option<[u8; 32]>,
+    pub error_reason: Option<String>,
+    pub expires_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamDispatchItemRow {
+    pub dispatch_id: DispatchId,
+    pub item_index: u32,
+    pub team_item_id: Uuid,
+    pub source_paste_id: Option<Uuid>,
+    pub primary_type: PasteType,
+    pub title_preview: String,
+    pub content_hash: [u8; 32],
+    pub blob_hash: Option<[u8; 32]>,
+    pub total_size_bytes: u64,
+    pub sender_overridden_secret: bool,
+    pub decision: TeamDispatchItemDecision,
+    pub verified_blake3: Option<[u8; 32]>,
+    pub summary: TeamOfferItemSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamInboxItemRow {
+    pub team_item_id: Uuid,
+    pub dispatch_id: DispatchId,
+    pub team_circle_id: TeamCircleId,
+    pub sender_user_id: UserId,
+    pub sender_user_name: String,
+    pub sender_device_name: String,
+    pub primary_type: PasteType,
+    pub title_preview: String,
+    pub content_hash: [u8; 32],
+    pub total_size_bytes: u64,
+    pub marked_sensitive: bool,
+    pub is_read: bool,
+    pub is_dismissed: bool,
+    pub promoted_paste_id: Option<Uuid>,
+    pub saved_file_dir: Option<String>,
+    pub expires_at_ms: Option<u64>,
+    pub received_at_ms: u64,
+    pub payload: TeamItemPayload,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamPurgeSummary {
+    pub expired_circles: usize,
+    pub expired_dispatches: usize,
+    pub purged_inbox_items: usize,
+}
+
+fn role_to_i64(role: TeamRole) -> i64 {
+    match role {
+        TeamRole::Host => 0,
+        TeamRole::CoHost => 1,
+        TeamRole::Member => 2,
+    }
+}
+
+fn role_from_i64(v: i64) -> Result<TeamRole, StorageError> {
+    match v {
+        0 => Ok(TeamRole::Host),
+        1 => Ok(TeamRole::CoHost),
+        2 => Ok(TeamRole::Member),
+        other => Err(StorageError::Corrupt(format!("invalid TeamRole: {other}"))),
+    }
+}
+
+fn ttl_mode_to_str(mode: TeamTtlMode) -> &'static str {
+    match mode {
+        TeamTtlMode::EphemeralSession => "ephemeral_session",
+        TeamTtlMode::Today => "today",
+        TeamTtlMode::Persistent => "persistent",
+    }
+}
+
+fn ttl_mode_from_str(s: &str) -> Result<TeamTtlMode, StorageError> {
+    match s {
+        "ephemeral_session" => Ok(TeamTtlMode::EphemeralSession),
+        "today" => Ok(TeamTtlMode::Today),
+        "persistent" => Ok(TeamTtlMode::Persistent),
+        other => Err(StorageError::Corrupt(format!(
+            "invalid TeamTtlMode: {other}"
+        ))),
+    }
+}
+
+fn join_policy_to_str(p: TeamJoinPolicy) -> &'static str {
+    match p {
+        TeamJoinPolicy::CodeAndNearby => "code_and_nearby",
+        TeamJoinPolicy::CodeOrQrOnly => "code_or_qr_only",
+        TeamJoinPolicy::Locked => "locked",
+    }
+}
+
+fn join_policy_from_str(s: &str) -> Result<TeamJoinPolicy, StorageError> {
+    match s {
+        "code_and_nearby" => Ok(TeamJoinPolicy::CodeAndNearby),
+        "code_or_qr_only" => Ok(TeamJoinPolicy::CodeOrQrOnly),
+        "locked" => Ok(TeamJoinPolicy::Locked),
+        other => Err(StorageError::Corrupt(format!(
+            "invalid TeamJoinPolicy: {other}"
+        ))),
+    }
+}
+
+fn auto_accept_to_str(p: TeamAutoAcceptPolicy) -> &'static str {
+    match p {
+        TeamAutoAcceptPolicy::AskEveryTime => "ask_every_time",
+        TeamAutoAcceptPolicy::AutoAcceptUnder10Mb => "under_10mb",
+        TeamAutoAcceptPolicy::AutoAcceptAll => "all",
+    }
+}
+
+fn auto_accept_from_str(s: &str) -> Result<TeamAutoAcceptPolicy, StorageError> {
+    match s {
+        "ask_every_time" => Ok(TeamAutoAcceptPolicy::AskEveryTime),
+        "under_10mb" | "auto_accept_under_10mb" => Ok(TeamAutoAcceptPolicy::AutoAcceptUnder10Mb),
+        "all" | "auto_accept_all" => Ok(TeamAutoAcceptPolicy::AutoAcceptAll),
+        other => Err(StorageError::Corrupt(format!(
+            "invalid TeamAutoAcceptPolicy: {other}"
+        ))),
+    }
+}
+
+fn bytes_to_32(bytes: Vec<u8>, field: &str) -> Result<[u8; 32], StorageError> {
+    bytes.try_into().map_err(|v: Vec<u8>| {
+        StorageError::Corrupt(format!("{field} expected 32 bytes, got {}", v.len()))
+    })
+}
+
+fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, StorageError> {
+    Uuid::parse_str(raw)
+        .map_err(|e| StorageError::Corrupt(format!("invalid {field} UUID ({raw}): {e}")))
+}
+
+fn parse_team_id(raw: &str) -> Result<TeamCircleId, StorageError> {
+    TeamCircleId::from_hex(raw)
+        .map_err(|e| StorageError::Corrupt(format!("invalid TeamCircleId ({raw}): {e}")))
+}
+
+fn parse_user_id(raw: &str) -> Result<UserId, StorageError> {
+    UserId::from_hex(raw).map_err(|e| StorageError::Corrupt(format!("invalid UserId ({raw}): {e}")))
+}
+
+fn parse_device_id(raw: &str) -> Result<DeviceId, StorageError> {
+    DeviceId::from_hex(raw)
+        .map_err(|e| StorageError::Corrupt(format!("invalid DeviceId ({raw}): {e}")))
+}
+
+fn row_to_team_circle_record(row: &Row<'_>) -> rusqlite::Result<Result<TeamCircleRecord, StorageError>> {
+    let tid_s: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let monogram: String = row.get(2)?;
+    let role_i: i64 = row.get(3)?;
+    let ttl_s: String = row.get(4)?;
+    let expires_at_ms: Option<i64> = row.get(5)?;
+    let join_s: String = row.get(6)?;
+    let lan_only: bool = row.get(7)?;
+    let allow_mesh_vpn: bool = row.get(8)?;
+    let auto_accept_s: String = row.get(9)?;
+    let epoch: i64 = row.get(10)?;
+    let status_s: String = row.get(11)?;
+    let created_at_ms: i64 = row.get(12)?;
+    let updated_at_ms: i64 = row.get(13)?;
+
+    Ok((|| {
+        Ok(TeamCircleRecord {
+            team_circle_id: parse_team_id(&tid_s)?,
+            name,
+            monogram,
+            local_role: role_from_i64(role_i)?,
+            ttl_mode: ttl_mode_from_str(&ttl_s)?,
+            expires_at_ms: expires_at_ms.map(|v| v as u64),
+            join_policy: join_policy_from_str(&join_s)?,
+            lan_only,
+            allow_mesh_vpn,
+            auto_accept_policy: auto_accept_from_str(&auto_accept_s)?,
+            epoch: epoch as u64,
+            status: TeamCircleStatus::from_db_str(&status_s)?,
+            created_at_ms: created_at_ms as u64,
+            updated_at_ms: updated_at_ms as u64,
+        })
+    })())
+}
+
+fn row_to_team_dispatch(row: &Row<'_>) -> rusqlite::Result<Result<TeamDispatchRow, StorageError>> {
+    let dispatch_id_s: String = row.get(0)?;
+    let batch_id_s: Option<String> = row.get(1)?;
+    let team_id_s: String = row.get(2)?;
+    let direction_s: String = row.get(3)?;
+    let sender_user_id_s: String = row.get(4)?;
+    let sender_user_name: String = row.get(5)?;
+    let sender_device_id_s: String = row.get(6)?;
+    let sender_device_name: String = row.get(7)?;
+    let recipient_user_id_s: String = row.get(8)?;
+    let recipient_user_name: String = row.get(9)?;
+    let recipient_device_id_s: String = row.get(10)?;
+    let recipient_device_name: String = row.get(11)?;
+    let status_s: String = row.get(12)?;
+    let note: Option<String> = row.get(13)?;
+    let total_items: i64 = row.get(14)?;
+    let accepted_items: i64 = row.get(15)?;
+    let total_bytes: i64 = row.get(16)?;
+    let transferred_bytes: i64 = row.get(17)?;
+    let aggregate_blake3_raw: Option<Vec<u8>> = row.get(18)?;
+    let error_reason: Option<String> = row.get(19)?;
+    let expires_at_ms: Option<i64> = row.get(20)?;
+    let created_at_ms: i64 = row.get(21)?;
+    let updated_at_ms: i64 = row.get(22)?;
+
+    Ok((|| {
+        Ok(TeamDispatchRow {
+            dispatch_id: DispatchId(parse_uuid(&dispatch_id_s, "dispatch_id")?),
+            batch_id: batch_id_s
+                .as_deref()
+                .map(|s| parse_uuid(s, "batch_id").map(BatchId))
+                .transpose()?,
+            team_circle_id: parse_team_id(&team_id_s)?,
+            direction: TeamDispatchDirection::from_db_str(&direction_s)?,
+            sender_user_id: parse_user_id(&sender_user_id_s)?,
+            sender_user_name,
+            sender_device_id: parse_device_id(&sender_device_id_s)?,
+            sender_device_name,
+            recipient_user_id: parse_user_id(&recipient_user_id_s)?,
+            recipient_user_name,
+            recipient_device_id: parse_device_id(&recipient_device_id_s)?,
+            recipient_device_name,
+            status: TeamDispatchStatus::from_db_str(&status_s)?,
+            note,
+            total_items: total_items as u32,
+            accepted_items: accepted_items as u32,
+            total_bytes: total_bytes as u64,
+            transferred_bytes: transferred_bytes as u64,
+            aggregate_blake3: aggregate_blake3_raw
+                .map(|b| bytes_to_32(b, "aggregate_blake3"))
+                .transpose()?,
+            error_reason,
+            expires_at_ms: expires_at_ms.map(|v| v as u64),
+            created_at_ms: created_at_ms as u64,
+            updated_at_ms: updated_at_ms as u64,
+        })
+    })())
+}
+
+fn row_to_team_inbox_item(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<TeamInboxItemRow, StorageError>> {
+    let team_item_id_s: String = row.get(0)?;
+    let dispatch_id_s: String = row.get(1)?;
+    let team_id_s: String = row.get(2)?;
+    let sender_user_id_s: String = row.get(3)?;
+    let sender_user_name: String = row.get(4)?;
+    let sender_device_name: String = row.get(5)?;
+    let primary_type_i: i64 = row.get(6)?;
+    let title_preview: String = row.get(7)?;
+    let content_hash_raw: Vec<u8> = row.get(8)?;
+    let total_size_bytes: i64 = row.get(9)?;
+    let marked_sensitive: bool = row.get(10)?;
+    let is_read: bool = row.get(11)?;
+    let is_dismissed: bool = row.get(12)?;
+    let promoted_paste_id_s: Option<String> = row.get(13)?;
+    let saved_file_dir: Option<String> = row.get(14)?;
+    let expires_at_ms: Option<i64> = row.get(15)?;
+    let received_at_ms: i64 = row.get(16)?;
+    let payload_cbor: Vec<u8> = row.get(17)?;
+
+    Ok((|| {
+        let primary_type = PasteType::from_u8(primary_type_i as u8).ok_or_else(|| {
+            StorageError::Corrupt(format!("invalid PasteType: {primary_type_i}"))
+        })?;
+        let payload: TeamItemPayload = ciborium::from_reader(payload_cbor.as_slice())
+            .map_err(|e| StorageError::Cbor(e.to_string()))?;
+        Ok(TeamInboxItemRow {
+            team_item_id: parse_uuid(&team_item_id_s, "team_item_id")?,
+            dispatch_id: DispatchId(parse_uuid(&dispatch_id_s, "dispatch_id")?),
+            team_circle_id: parse_team_id(&team_id_s)?,
+            sender_user_id: parse_user_id(&sender_user_id_s)?,
+            sender_user_name,
+            sender_device_name,
+            primary_type,
+            title_preview,
+            content_hash: bytes_to_32(content_hash_raw, "content_hash")?,
+            total_size_bytes: total_size_bytes as u64,
+            marked_sensitive,
+            is_read,
+            is_dismissed,
+            promoted_paste_id: promoted_paste_id_s
+                .as_deref()
+                .map(|s| parse_uuid(s, "promoted_paste_id"))
+                .transpose()?,
+            saved_file_dir,
+            expires_at_ms: expires_at_ms.map(|v| v as u64),
+            received_at_ms: received_at_ms as u64,
+            payload,
+        })
+    })())
+}
+
+fn extract_team_inbox_search_text(item: &TeamInboxItemRow) -> String {
+    let mut parts = Vec::new();
+    if !item.title_preview.trim().is_empty() {
+        parts.push(item.title_preview.clone());
+    }
+    for rep in &item.payload.representations {
+        if let Some(bytes) = &rep.inline_data {
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                parts.push(s.to_string());
+            }
+        }
+        if let Some(blob) = &rep.blob_ref {
+            if let Some(name) = &blob.file_name {
+                parts.push(name.clone());
+            }
+            for entry in blob.file_manifest.iter().take(16) {
+                parts.push(entry.relative_path.clone());
+            }
+        }
+    }
+    if let Some(ocr) = &item.payload.ocr_text {
+        parts.push(ocr.clone());
+    }
+    tokenize_fts_text(&parts.join(" "))
+}
+
+impl Storage {
+    /// Returns a lightweight [`TeamStore`] handle backed by this [`Storage`].
+    pub fn team(&self) -> TeamStore<'_> {
+        TeamStore { storage: self }
+    }
+
+    // ── 1. User Identity ────────────────────────────────────────────────────────────────────────
+
+    /// Persists the local human `UserIdentity` public profile singleton (`id = 1`).
+    pub fn save_user_identity(&self, identity: &StoredUserIdentity) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO user_identity (id, user_id, display_name, avatar_seed, user_ed25519_pub, updated_at_ms)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    display_name = excluded.display_name,
+                    avatar_seed = excluded.avatar_seed,
+                    user_ed25519_pub = excluded.user_ed25519_pub,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    identity.user_id.to_hex(),
+                    &identity.display_name,
+                    identity.avatar_seed as i64,
+                    identity.user_ed25519_pub.as_slice(),
+                    identity.updated_at_ms as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Loads the local human `UserIdentity` public profile if initialized.
+    pub fn load_user_identity(&self) -> Result<Option<StoredUserIdentity>, StorageError> {
+        self.with_conn(|conn| {
+            let raw: Option<(String, String, i64, Vec<u8>, i64)> = conn
+                .query_row(
+                    "SELECT user_id, display_name, avatar_seed, user_ed25519_pub, updated_at_ms
+                     FROM user_identity WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            match raw {
+                Some((uid_s, display_name, avatar_seed, pub_bytes, updated_at_ms)) => {
+                    Ok(Some(StoredUserIdentity {
+                        user_id: parse_user_id(&uid_s)?,
+                        display_name,
+                        avatar_seed: avatar_seed as u32,
+                        user_ed25519_pub: bytes_to_32(pub_bytes, "user_ed25519_pub")?,
+                        updated_at_ms: updated_at_ms as u64,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    // ── 2. Team Circles & Materialized Member Devices ──────────────────────────────────────────
+
+    /// Atomically persists a verified `TeamCircleSnapshot` and materializes its active
+    /// `User -> Devices` roster into `team_member_devices`, preserving per-sender `auto_accept_sender`
+    /// toggles and `last_seen_ms` timestamps across epoch updates.
+    pub fn save_team_circle_snapshot(
+        &self,
+        snapshot: &TeamCircleSnapshot,
+        local_role: TeamRole,
+    ) -> Result<(), StorageError> {
+        let mut snapshot_cbor = Vec::new();
+        ciborium::into_writer(snapshot, &mut snapshot_cbor)
+            .map_err(|e| StorageError::Cbor(e.to_string()))?;
+
+        let body = &snapshot.latest_epoch.body;
+        let policy = &body.policy;
+        let tid_hex = body.team_circle_id.to_hex();
+        let status = if body.dissolved {
+            TeamCircleStatus::Dissolved
+        } else {
+            TeamCircleStatus::Active
+        };
+        let created_at_ms = snapshot
+            .epoch_chain
+            .first()
+            .map(|e| e.body.timestamp_ms)
+            .unwrap_or(body.timestamp_ms);
+        let updated_at_ms = body.timestamp_ms;
+
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO team_circles (
+                    team_circle_id, name, monogram, local_role, ttl_mode, expires_at_ms,
+                    join_policy, lan_only, allow_mesh_vpn, auto_accept_policy,
+                    epoch, status, snapshot_cbor, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ask_every_time', ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(team_circle_id) DO UPDATE SET
+                    name = excluded.name,
+                    monogram = excluded.monogram,
+                    local_role = excluded.local_role,
+                    ttl_mode = excluded.ttl_mode,
+                    expires_at_ms = excluded.expires_at_ms,
+                    join_policy = excluded.join_policy,
+                    lan_only = excluded.lan_only,
+                    allow_mesh_vpn = excluded.allow_mesh_vpn,
+                    epoch = excluded.epoch,
+                    status = CASE
+                        WHEN excluded.status = 'dissolved' THEN 'dissolved'
+                        ELSE team_circles.status
+                    END,
+                    snapshot_cbor = excluded.snapshot_cbor,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    &tid_hex,
+                    &policy.name,
+                    &policy.monogram,
+                    role_to_i64(local_role),
+                    ttl_mode_to_str(policy.ttl_mode),
+                    policy.expires_at_ms.map(|v| v as i64),
+                    join_policy_to_str(policy.join_policy),
+                    policy.lan_only as i64,
+                    policy.allow_mesh_vpn as i64,
+                    body.epoch as i64,
+                    status.as_str(),
+                    snapshot_cbor,
+                    created_at_ms as i64,
+                    updated_at_ms as i64,
+                ],
+            )?;
+
+            // Preserve existing per-sender auto_accept_sender & per-device last_seen_ms
+            let mut prev_user_auto: HashMap<String, bool> = HashMap::new();
+            let mut prev_device_seen: HashMap<String, Option<i64>> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT user_id, device_id, auto_accept_sender != 0, last_seen_ms
+                     FROM team_member_devices WHERE team_circle_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![&tid_hex], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (uid, did, auto_acc, seen) = row?;
+                    if auto_acc {
+                        prev_user_auto.insert(uid, true);
+                    }
+                    prev_device_seen.insert(did, seen);
+                }
+            }
+
+            tx.execute(
+                "DELETE FROM team_member_devices WHERE team_circle_id = ?1",
+                params![&tid_hex],
+            )?;
+
+            if !body.dissolved {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO team_member_devices (
+                        team_circle_id, user_id, user_display_name, avatar_seed, user_role,
+                        device_id, device_name, platform, ed25519_pub, auto_accept_sender, last_seen_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?;
+                for user in &body.users {
+                    let uid_hex = user.profile.user_id.to_hex();
+                    let auto_acc = prev_user_auto.get(&uid_hex).copied().unwrap_or(false);
+                    for dev in &user.devices {
+                        let did_hex = dev.profile.device_id.to_hex();
+                        let last_seen = prev_device_seen.get(&did_hex).copied().flatten();
+                        stmt.execute(params![
+                            &tid_hex,
+                            &uid_hex,
+                            &user.profile.display_name,
+                            user.profile.avatar_seed as i64,
+                            role_to_i64(user.role),
+                            &did_hex,
+                            &dev.profile.device_name,
+                            platform_as_u8(dev.profile.platform) as i64,
+                            dev.profile.ed25519_pub.as_slice(),
+                            auto_acc as i64,
+                            last_seen,
+                        ])?;
+                    }
+                }
+            }
+
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Loads the stored `TeamCircleSnapshot` for `team_circle_id` (`None` if absent or wiped).
+    pub fn load_team_circle_snapshot(
+        &self,
+        team_circle_id: TeamCircleId,
+    ) -> Result<Option<TeamCircleSnapshot>, StorageError> {
+        self.with_conn(|conn| {
+            let raw: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT snapshot_cbor FROM team_circles WHERE team_circle_id = ?1",
+                    params![team_circle_id.to_hex()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(bytes) if !bytes.is_empty() => Ok(Some(
+                    ciborium::from_reader(bytes.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?,
+                )),
+                _ => Ok(None),
+            }
+        })
+    }
+
+    /// Lists locally tracked Team Circles (either only `'active'` or all statuses).
+    pub fn list_team_circles(&self, active_only: bool) -> Result<Vec<TeamCircleRecord>, StorageError> {
+        self.with_conn(|conn| {
+            let sql = if active_only {
+                "SELECT team_circle_id, name, monogram, local_role, ttl_mode, expires_at_ms,
+                        join_policy, lan_only, allow_mesh_vpn, auto_accept_policy,
+                        epoch, status, created_at_ms, updated_at_ms
+                 FROM team_circles
+                 WHERE status = 'active'
+                 ORDER BY updated_at_ms DESC, team_circle_id ASC"
+            } else {
+                "SELECT team_circle_id, name, monogram, local_role, ttl_mode, expires_at_ms,
+                        join_policy, lan_only, allow_mesh_vpn, auto_accept_policy,
+                        epoch, status, created_at_ms, updated_at_ms
+                 FROM team_circles
+                 ORDER BY updated_at_ms DESC, team_circle_id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], row_to_team_circle_record)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn set_team_circle_status(
+        &self,
+        team_circle_id: TeamCircleId,
+        status: TeamCircleStatus,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_circles SET status = ?2, updated_at_ms = ?3 WHERE team_circle_id = ?1",
+                params![
+                    team_circle_id.to_hex(),
+                    status.as_str(),
+                    updated_at_ms as i64
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn set_team_auto_accept_policy(
+        &self,
+        team_circle_id: TeamCircleId,
+        policy: TeamAutoAcceptPolicy,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_circles SET auto_accept_policy = ?2, updated_at_ms = ?3
+                 WHERE team_circle_id = ?1",
+                params![
+                    team_circle_id.to_hex(),
+                    auto_accept_to_str(policy),
+                    updated_at_ms as i64
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Toggles per-sender `"Auto-accept from <User>"` across all bound devices of `sender_user_id`.
+    pub fn set_team_sender_auto_accept(
+        &self,
+        team_circle_id: TeamCircleId,
+        sender_user_id: UserId,
+        auto_accept: bool,
+    ) -> Result<usize, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_member_devices SET auto_accept_sender = ?3
+                 WHERE team_circle_id = ?1 AND user_id = ?2",
+                params![
+                    team_circle_id.to_hex(),
+                    sender_user_id.to_hex(),
+                    auto_accept as i64
+                ],
+            )?;
+            Ok(changed)
+        })
+    }
+
+    pub fn list_team_member_devices(
+        &self,
+        team_circle_id: TeamCircleId,
+    ) -> Result<Vec<TeamMemberDeviceRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT team_circle_id, user_id, user_display_name, avatar_seed, user_role,
+                        device_id, device_name, platform, ed25519_pub, auto_accept_sender != 0, last_seen_ms
+                 FROM team_member_devices
+                 WHERE team_circle_id = ?1
+                 ORDER BY user_role ASC, user_display_name ASC, device_id ASC",
+            )?;
+            let rows = stmt.query_map(params![team_circle_id.to_hex()], |row| {
+                let tid_s: String = row.get(0)?;
+                let uid_s: String = row.get(1)?;
+                let user_display_name: String = row.get(2)?;
+                let avatar_seed: i64 = row.get(3)?;
+                let user_role_i: i64 = row.get(4)?;
+                let did_s: String = row.get(5)?;
+                let device_name: String = row.get(6)?;
+                let platform_i: i64 = row.get(7)?;
+                let pub_raw: Vec<u8> = row.get(8)?;
+                let auto_accept_sender: bool = row.get(9)?;
+                let last_seen_ms: Option<i64> = row.get(10)?;
+                Ok((|| -> Result<TeamMemberDeviceRow, StorageError> {
+                    let platform = platform_from_u8(platform_i as u8).ok_or_else(|| {
+                        StorageError::Corrupt(format!("invalid PlatformKind: {platform_i}"))
+                    })?;
+                    Ok(TeamMemberDeviceRow {
+                        team_circle_id: parse_team_id(&tid_s)?,
+                        user_id: parse_user_id(&uid_s)?,
+                        user_display_name,
+                        avatar_seed: avatar_seed as u32,
+                        user_role: role_from_i64(user_role_i)?,
+                        device_id: parse_device_id(&did_s)?,
+                        device_name,
+                        platform,
+                        ed25519_pub: bytes_to_32(pub_raw, "ed25519_pub")?,
+                        auto_accept_sender,
+                        last_seen_ms: last_seen_ms.map(|v| v as u64),
+                    })
+                })())
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Wipes `snapshot_cbor` (zeroizing stored `team_secret_epoch_key`), removes member roster rows,
+    /// cancels non-terminal outgoing dispatches, and purges unpromoted `team_inbox_items` for the
+    /// circle while preserving any items already promoted into Personal `paste_items`.
+    pub fn wipe_team_circle_credentials(
+        &self,
+        team_circle_id: TeamCircleId,
+        new_status: TeamCircleStatus,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let tid_hex = team_circle_id.to_hex();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE team_circles
+                 SET status = ?2, snapshot_cbor = x'', updated_at_ms = ?3
+                 WHERE team_circle_id = ?1",
+                params![&tid_hex, new_status.as_str(), updated_at_ms as i64],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM team_member_devices WHERE team_circle_id = ?1",
+                params![&tid_hex],
+            )?;
+            tx.execute(
+                "UPDATE team_dispatches
+                 SET status = 'cancelled',
+                     error_reason = COALESCE(error_reason, ?2),
+                     updated_at_ms = ?3
+                 WHERE team_circle_id = ?1
+                   AND direction = 'outgoing'
+                   AND status IN ('queued_offline', 'offering', 'awaiting_consent', 'streaming')",
+                params![&tid_hex, new_status.as_str(), updated_at_ms as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM team_inbox_fts
+                 WHERE team_item_id IN (
+                     SELECT team_item_id FROM team_inbox_items
+                     WHERE team_circle_id = ?1 AND promoted_paste_id IS NULL
+                 )",
+                params![&tid_hex],
+            )?;
+            tx.execute(
+                "DELETE FROM team_inbox_items
+                 WHERE team_circle_id = ?1 AND promoted_paste_id IS NULL",
+                params![&tid_hex],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    // ── 3. Split-Route Batches, Dispatches & Item Capability Grants ────────────────────────────
+
+    pub fn create_dispatch_batch(&self, batch: &TeamDispatchBatchRow) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO team_dispatch_batches (
+                    batch_id, team_circle_id, total_unique_items,
+                    total_recipients, total_target_devices, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    batch.batch_id.0.to_string(),
+                    batch.team_circle_id.to_hex(),
+                    batch.total_unique_items as i64,
+                    batch.total_recipients as i64,
+                    batch.total_target_devices as i64,
+                    batch.created_at_ms as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn insert_team_dispatch(&self, dispatch: &TeamDispatchRow) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO team_dispatches (
+                    dispatch_id, batch_id, team_circle_id, direction,
+                    sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                    recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                    status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                    aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4,
+                    ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18,
+                    ?19, ?20, ?21, ?22, ?23
+                 )",
+                params![
+                    dispatch.dispatch_id.0.to_string(),
+                    dispatch.batch_id.map(|b| b.0.to_string()),
+                    dispatch.team_circle_id.to_hex(),
+                    dispatch.direction.as_str(),
+                    dispatch.sender_user_id.to_hex(),
+                    &dispatch.sender_user_name,
+                    dispatch.sender_device_id.to_hex(),
+                    &dispatch.sender_device_name,
+                    dispatch.recipient_user_id.to_hex(),
+                    &dispatch.recipient_user_name,
+                    dispatch.recipient_device_id.to_hex(),
+                    &dispatch.recipient_device_name,
+                    dispatch.status.as_str(),
+                    dispatch.note.as_deref(),
+                    dispatch.total_items as i64,
+                    dispatch.accepted_items as i64,
+                    dispatch.total_bytes as i64,
+                    dispatch.transferred_bytes as i64,
+                    dispatch.aggregate_blake3.as_ref().map(|h| h.as_slice()),
+                    dispatch.error_reason.as_deref(),
+                    dispatch.expires_at_ms.map(|v| v as i64),
+                    dispatch.created_at_ms as i64,
+                    dispatch.updated_at_ms as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn insert_team_dispatch_items(
+        &self,
+        items: &[TeamDispatchItemRow],
+    ) -> Result<(), StorageError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO team_dispatch_items (
+                        dispatch_id, item_index, team_item_id, source_paste_id,
+                        primary_type, title_preview, content_hash, blob_hash,
+                        total_size_bytes, sender_overridden_secret, decision,
+                        verified_blake3, summary_cbor
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )?;
+                for item in items {
+                    item.summary
+                        .validate_file_paths()
+                        .map_err(StorageError::UnsafePath)?;
+                    let mut summary_cbor = Vec::new();
+                    ciborium::into_writer(&item.summary, &mut summary_cbor)
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    stmt.execute(params![
+                        item.dispatch_id.0.to_string(),
+                        item.item_index as i64,
+                        item.team_item_id.to_string(),
+                        item.source_paste_id.map(|id| id.to_string()),
+                        item.primary_type.as_u8() as i64,
+                        &item.title_preview,
+                        item.content_hash.as_slice(),
+                        item.blob_hash.as_ref().map(|h| h.as_slice()),
+                        item.total_size_bytes as i64,
+                        item.sender_overridden_secret as i64,
+                        item.decision.as_str(),
+                        item.verified_blake3.as_ref().map(|h| h.as_slice()),
+                        summary_cbor,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn update_team_dispatch_status(
+        &self,
+        dispatch_id: DispatchId,
+        status: TeamDispatchStatus,
+        error_reason: Option<&str>,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_dispatches
+                 SET status = ?2, error_reason = ?3, updated_at_ms = ?4
+                 WHERE dispatch_id = ?1",
+                params![
+                    dispatch_id.0.to_string(),
+                    status.as_str(),
+                    error_reason,
+                    updated_at_ms as i64,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn update_team_dispatch_progress(
+        &self,
+        dispatch_id: DispatchId,
+        accepted_items: u32,
+        transferred_bytes: u64,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_dispatches
+                 SET accepted_items = ?2, transferred_bytes = ?3, updated_at_ms = ?4
+                 WHERE dispatch_id = ?1",
+                params![
+                    dispatch_id.0.to_string(),
+                    accepted_items as i64,
+                    transferred_bytes as i64,
+                    updated_at_ms as i64,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn complete_team_dispatch_verified(
+        &self,
+        dispatch_id: DispatchId,
+        accepted_items: u32,
+        transferred_bytes: u64,
+        aggregate_blake3: &[u8; 32],
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_dispatches
+                 SET status = 'accepted_verified',
+                     accepted_items = ?2,
+                     transferred_bytes = ?3,
+                     aggregate_blake3 = ?4,
+                     error_reason = NULL,
+                     updated_at_ms = ?5
+                 WHERE dispatch_id = ?1",
+                params![
+                    dispatch_id.0.to_string(),
+                    accepted_items as i64,
+                    transferred_bytes as i64,
+                    aggregate_blake3.as_slice(),
+                    updated_at_ms as i64,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_queued_offline_dispatches(
+        &self,
+        recipient_device_id: DeviceId,
+        now_ms: u64,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE direction = 'outgoing'
+                   AND status = 'queued_offline'
+                   AND recipient_device_id = ?1
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                 ORDER BY created_at_ms ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![recipient_device_id.to_hex(), now_ms as i64],
+                row_to_team_dispatch,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_dispatches_for_batch(
+        &self,
+        batch_id: BatchId,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE batch_id = ?1
+                 ORDER BY created_at_ms ASC, dispatch_id ASC",
+            )?;
+            let rows = stmt.query_map(params![batch_id.0.to_string()], row_to_team_dispatch)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_recent_team_dispatches(
+        &self,
+        team_circle_id: TeamCircleId,
+        limit: u32,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        let cap = if limit == 0 { 50 } else { limit.min(500) } as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE team_circle_id = ?1
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![team_circle_id.to_hex(), cap],
+                row_to_team_dispatch,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_dispatch_items(
+        &self,
+        dispatch_id: DispatchId,
+    ) -> Result<Vec<TeamDispatchItemRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, item_index, team_item_id, source_paste_id,
+                        primary_type, title_preview, content_hash, blob_hash,
+                        total_size_bytes, sender_overridden_secret != 0, decision,
+                        verified_blake3, summary_cbor
+                 FROM team_dispatch_items
+                 WHERE dispatch_id = ?1
+                 ORDER BY item_index ASC",
+            )?;
+            let rows = stmt.query_map(params![dispatch_id.0.to_string()], |row| {
+                let did_s: String = row.get(0)?;
+                let item_index: i64 = row.get(1)?;
+                let team_item_id_s: String = row.get(2)?;
+                let source_paste_id_s: Option<String> = row.get(3)?;
+                let primary_type_i: i64 = row.get(4)?;
+                let title_preview: String = row.get(5)?;
+                let content_hash_raw: Vec<u8> = row.get(6)?;
+                let blob_hash_raw: Option<Vec<u8>> = row.get(7)?;
+                let total_size_bytes: i64 = row.get(8)?;
+                let sender_overridden_secret: bool = row.get(9)?;
+                let decision_s: String = row.get(10)?;
+                let verified_blake3_raw: Option<Vec<u8>> = row.get(11)?;
+                let summary_cbor: Vec<u8> = row.get(12)?;
+                Ok((|| -> Result<TeamDispatchItemRow, StorageError> {
+                    let primary_type = PasteType::from_u8(primary_type_i as u8).ok_or_else(|| {
+                        StorageError::Corrupt(format!("invalid PasteType: {primary_type_i}"))
+                    })?;
+                    let summary: TeamOfferItemSummary =
+                        ciborium::from_reader(summary_cbor.as_slice())
+                            .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    Ok(TeamDispatchItemRow {
+                        dispatch_id: DispatchId(parse_uuid(&did_s, "dispatch_id")?),
+                        item_index: item_index as u32,
+                        team_item_id: parse_uuid(&team_item_id_s, "team_item_id")?,
+                        source_paste_id: source_paste_id_s
+                            .as_deref()
+                            .map(|s| parse_uuid(s, "source_paste_id"))
+                            .transpose()?,
+                        primary_type,
+                        title_preview,
+                        content_hash: bytes_to_32(content_hash_raw, "content_hash")?,
+                        blob_hash: blob_hash_raw
+                            .map(|b| bytes_to_32(b, "blob_hash"))
+                            .transpose()?,
+                        total_size_bytes: total_size_bytes as u64,
+                        sender_overridden_secret,
+                        decision: TeamDispatchItemDecision::from_db_str(&decision_s)?,
+                        verified_blake3: verified_blake3_raw
+                            .map(|b| bytes_to_32(b, "verified_blake3"))
+                            .transpose()?,
+                        summary,
+                    })
+                })())
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn update_dispatch_item_decision(
+        &self,
+        dispatch_id: DispatchId,
+        item_index: u32,
+        decision: TeamDispatchItemDecision,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_dispatch_items SET decision = ?3
+                 WHERE dispatch_id = ?1 AND item_index = ?2",
+                params![
+                    dispatch_id.0.to_string(),
+                    item_index as i64,
+                    decision.as_str()
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn mark_dispatch_item_verified(
+        &self,
+        dispatch_id: DispatchId,
+        item_index: u32,
+        verified_blake3: &[u8; 32],
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_dispatch_items
+                 SET decision = 'verified', verified_blake3 = ?3
+                 WHERE dispatch_id = ?1 AND item_index = ?2",
+                params![
+                    dispatch_id.0.to_string(),
+                    item_index as i64,
+                    verified_blake3.as_slice()
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Cancels all pending / active outgoing dispatches targeting a revoked device in `team_circle_id`,
+    /// immediately revoking any live capability grants for that device.
+    pub fn purge_outbox_for_device(
+        &self,
+        team_circle_id: TeamCircleId,
+        target_device_id: DeviceId,
+        now_ms: u64,
+    ) -> Result<usize, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_dispatches
+                 SET status = 'cancelled',
+                     error_reason = 'device_revoked',
+                     updated_at_ms = ?3
+                 WHERE team_circle_id = ?1
+                   AND direction = 'outgoing'
+                   AND recipient_device_id = ?2
+                   AND status IN ('queued_offline', 'offering', 'awaiting_consent', 'streaming')",
+                params![
+                    team_circle_id.to_hex(),
+                    target_device_id.to_hex(),
+                    now_ms as i64
+                ],
+            )?;
+            Ok(changed)
+        })
+    }
+
+    // ── 4. Scoped Capability-Grant Authorization ────────────────────────────────────────────────
+
+    /// Authorizes a peer device to pull `blob_hash` for `dispatch_id` ONLY IF:
+    /// 1. `dispatch_id` is an `'outgoing'` dispatch targeting `recipient_device_id`
+    /// 2. Its status is `'streaming'` and it is not expired (`expires_at_ms IS NULL OR > now_ms`)
+    /// 3. Its parent `team_circles` row is `'active'` and not expired
+    /// 4. `team_dispatch_items` holds a grant `(dispatch_id, blob_hash)` with
+    ///    `decision IN ('accepted', 'verified')`
+    pub fn authorize_team_blob_pull(
+        &self,
+        dispatch_id: DispatchId,
+        recipient_device_id: DeviceId,
+        blob_hash: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let allowed: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM team_dispatches d
+                    JOIN team_circles c ON c.team_circle_id = d.team_circle_id
+                    JOIN team_dispatch_items i ON i.dispatch_id = d.dispatch_id
+                    WHERE d.dispatch_id = ?1
+                      AND d.direction = 'outgoing'
+                      AND d.recipient_device_id = ?2
+                      AND d.status = 'streaming'
+                      AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?4)
+                      AND c.status = 'active'
+                      AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?4)
+                      AND i.blob_hash = ?3
+                      AND i.decision IN ('accepted', 'verified')
+                 )",
+                params![
+                    dispatch_id.0.to_string(),
+                    recipient_device_id.to_hex(),
+                    blob_hash.as_slice(),
+                    now_ms as i64,
+                ],
+                |r| r.get(0),
+            )?;
+            Ok(allowed)
+        })
+    }
+
+    // ── 5. Strictly Quarantined Team Inbox ──────────────────────────────────────────────────────
+
+    /// Inserts an accepted incoming Team item STRICTLY into `team_inbox_items` + `team_inbox_fts`.
+    /// NEVER writes to Personal `paste_items` or `paste_fts`.
+    pub fn insert_team_inbox_item(
+        &self,
+        item: &TeamInboxItemRow,
+        team_name: &str,
+    ) -> Result<(), StorageError> {
+        item.payload
+            .validate_file_paths()
+            .map_err(StorageError::UnsafePath)?;
+
+        let mut payload_cbor = Vec::new();
+        ciborium::into_writer(&item.payload, &mut payload_cbor)
+            .map_err(|e| StorageError::Cbor(e.to_string()))?;
+
+        let item_id_str = item.team_item_id.to_string();
+        let search_text = extract_team_inbox_search_text(item);
+        let sender_fts = tokenize_fts_text(&item.sender_user_name);
+        let team_fts = tokenize_fts_text(team_name);
+
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO team_inbox_items (
+                    team_item_id, dispatch_id, team_circle_id,
+                    sender_user_id, sender_user_name, sender_device_name,
+                    primary_type, title_preview, content_hash, total_size_bytes,
+                    marked_sensitive, is_read, is_dismissed,
+                    promoted_paste_id, saved_file_dir, expires_at_ms,
+                    received_at_ms, payload_cbor
+                 ) VALUES (
+                    ?1, ?2, ?3,
+                    ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13,
+                    ?14, ?15, ?16,
+                    ?17, ?18
+                 )
+                 ON CONFLICT(team_item_id) DO UPDATE SET
+                    title_preview = excluded.title_preview,
+                    total_size_bytes = excluded.total_size_bytes,
+                    marked_sensitive = excluded.marked_sensitive,
+                    saved_file_dir = COALESCE(excluded.saved_file_dir, team_inbox_items.saved_file_dir),
+                    expires_at_ms = excluded.expires_at_ms,
+                    payload_cbor = excluded.payload_cbor",
+                params![
+                    &item_id_str,
+                    item.dispatch_id.0.to_string(),
+                    item.team_circle_id.to_hex(),
+                    item.sender_user_id.to_hex(),
+                    &item.sender_user_name,
+                    &item.sender_device_name,
+                    item.primary_type.as_u8() as i64,
+                    &item.title_preview,
+                    item.content_hash.as_slice(),
+                    item.total_size_bytes as i64,
+                    item.marked_sensitive as i64,
+                    item.is_read as i64,
+                    item.is_dismissed as i64,
+                    item.promoted_paste_id.map(|id| id.to_string()),
+                    item.saved_file_dir.as_deref(),
+                    item.expires_at_ms.map(|v| v as i64),
+                    item.received_at_ms as i64,
+                    payload_cbor,
+                ],
+            )?;
+
+            tx.execute(
+                "DELETE FROM team_inbox_fts WHERE team_item_id = ?1",
+                params![&item_id_str],
+            )?;
+            if !item.is_dismissed {
+                tx.execute(
+                    "INSERT INTO team_inbox_fts (team_item_id, search_text, sender_name, team_name)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&item_id_str, &search_text, &sender_fts, &team_fts],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn list_team_inbox_items(
+        &self,
+        team_circle_id: Option<TeamCircleId>,
+        include_dismissed: bool,
+        now_ms: u64,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<TeamInboxItemRow>, StorageError> {
+        let cap = if limit == 0 { 50 } else { limit.min(500) } as i64;
+        let off = offset as i64;
+        let tid_hex = team_circle_id.map(|t| t.to_hex());
+
+        self.with_conn(|conn| {
+            let mut sql = String::from(
+                "SELECT team_item_id, dispatch_id, team_circle_id,
+                        sender_user_id, sender_user_name, sender_device_name,
+                        primary_type, title_preview, content_hash, total_size_bytes,
+                        marked_sensitive != 0, is_read != 0, is_dismissed != 0,
+                        promoted_paste_id, saved_file_dir, expires_at_ms,
+                        received_at_ms, payload_cbor
+                 FROM team_inbox_items
+                 WHERE (expires_at_ms IS NULL OR expires_at_ms > :now_ms)",
+            );
+            if !include_dismissed {
+                sql.push_str(" AND is_dismissed = 0");
+            }
+            if tid_hex.is_some() {
+                sql.push_str(" AND team_circle_id = :tid");
+            }
+            sql.push_str(" ORDER BY received_at_ms DESC, team_item_id DESC LIMIT :limit OFFSET :offset");
+
+            let mut bindings: Vec<(&str, rusqlite::types::Value)> = vec![
+                (":now_ms", (now_ms as i64).into()),
+                (":limit", cap.into()),
+                (":offset", off.into()),
+            ];
+            if let Some(tid) = tid_hex {
+                bindings.push((":tid", tid.into()));
+            }
+            let refs: Vec<(&str, &dyn rusqlite::ToSql)> = bindings
+                .iter()
+                .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+                .collect();
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(refs.as_slice(), row_to_team_inbox_item)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Searches ONLY `team_inbox_fts` + `team_inbox_items` (strictly isolated from Personal `paste_fts`).
+    pub fn search_team_inbox(
+        &self,
+        query: &str,
+        team_circle_id: Option<TeamCircleId>,
+        now_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<TeamInboxItemRow>, StorageError> {
+        let fts_q = fts_prefix_query(query);
+        if fts_q.is_empty() {
+            return self.list_team_inbox_items(team_circle_id, false, now_ms, limit, 0);
+        }
+        let cap = if limit == 0 { 50 } else { limit.min(500) } as i64;
+        let tid_hex = team_circle_id.map(|t| t.to_hex());
+
+        self.with_conn(|conn| {
+            let mut sql = String::from(
+                "SELECT i.team_item_id, i.dispatch_id, i.team_circle_id,
+                        i.sender_user_id, i.sender_user_name, i.sender_device_name,
+                        i.primary_type, i.title_preview, i.content_hash, i.total_size_bytes,
+                        i.marked_sensitive != 0, i.is_read != 0, i.is_dismissed != 0,
+                        i.promoted_paste_id, i.saved_file_dir, i.expires_at_ms,
+                        i.received_at_ms, i.payload_cbor
+                 FROM team_inbox_fts f
+                 JOIN team_inbox_items i ON i.team_item_id = f.team_item_id
+                 WHERE team_inbox_fts MATCH :fts
+                   AND i.is_dismissed = 0
+                   AND (i.expires_at_ms IS NULL OR i.expires_at_ms > :now_ms)",
+            );
+            if tid_hex.is_some() {
+                sql.push_str(" AND i.team_circle_id = :tid");
+            }
+            sql.push_str(" ORDER BY i.received_at_ms DESC, i.team_item_id DESC LIMIT :limit");
+
+            let mut bindings: Vec<(&str, rusqlite::types::Value)> = vec![
+                (":fts", fts_q.into()),
+                (":now_ms", (now_ms as i64).into()),
+                (":limit", cap.into()),
+            ];
+            if let Some(tid) = tid_hex {
+                bindings.push((":tid", tid.into()));
+            }
+            let refs: Vec<(&str, &dyn rusqlite::ToSql)> = bindings
+                .iter()
+                .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+                .collect();
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(refs.as_slice(), row_to_team_inbox_item)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn mark_team_inbox_read(&self, team_item_id: Uuid) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_inbox_items SET is_read = 1 WHERE team_item_id = ?1 AND is_read = 0",
+                params![team_item_id.to_string()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn dismiss_team_inbox_item(&self, team_item_id: Uuid) -> Result<bool, StorageError> {
+        let id_str = team_item_id.to_string();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE team_inbox_items SET is_dismissed = 1, is_read = 1 WHERE team_item_id = ?1",
+                params![&id_str],
+            )?;
+            tx.execute(
+                "DELETE FROM team_inbox_fts WHERE team_item_id = ?1",
+                params![&id_str],
+            )?;
+            tx.commit()?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Explicitly promotes a quarantined Team Inbox item into Personal `paste_items` (in `space_id`).
+    ///
+    /// **Idempotent dedup guard:** Stamps `team_inbox_items.promoted_paste_id` atomically; calling
+    /// this twice for the same `team_item_id` returns the exact same Personal `Uuid` without
+    /// inserting a duplicate row in `paste_items`.
+    pub fn promote_team_inbox_item_to_personal(
+        &self,
+        team_item_id: Uuid,
+        local_device_id: DeviceId,
+        hlc: HlcTimestamp,
+        space_id: SpaceId,
+    ) -> Result<Option<Uuid>, StorageError> {
+        let id_str = team_item_id.to_string();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let row_opt: Option<(Option<String>, String, String, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT i.promoted_paste_id, i.sender_user_name, c.name, i.payload_cbor
+                     FROM team_inbox_items i
+                     JOIN team_circles c ON c.team_circle_id = i.team_circle_id
+                     WHERE i.team_item_id = ?1",
+                    params![&id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            let Some((existing_promoted, sender_user_name, team_name, payload_cbor)) = row_opt
+            else {
+                return Ok(None);
+            };
+
+            // Idempotency guard: already promoted -> return the exact existing Personal Uuid
+            if let Some(promoted_str) = existing_promoted {
+                let existing_id = parse_uuid(&promoted_str, "promoted_paste_id")?;
+                return Ok(Some(existing_id));
+            }
+
+            let payload: TeamItemPayload = ciborium::from_reader(payload_cbor.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            payload
+                .validate_file_paths()
+                .map_err(StorageError::UnsafePath)?;
+
+            let new_paste_id = Uuid::now_v7();
+            let rec = PasteRecord {
+                id: new_paste_id,
+                origin_device_id: local_device_id,
+                created_hlc: hlc,
+                updated_hlc: hlc,
+                primary_type: payload.primary_type,
+                content_hash: payload.content_hash,
+                representations: payload.representations,
+                source_app_id: None,
+                source_app_name: Some(format!("{sender_user_name} · {team_name}")),
+                is_code_snippet: payload.is_code_snippet,
+                code_language: payload.code_language,
+                color_info: payload.color_info,
+                is_pinned: false,
+                is_deleted: false,
+                tags: vec![format!("from:{sender_user_name} · {team_name}")],
+                ocr_text: payload.ocr_text,
+                url_title: None,
+                total_size_bytes: payload.total_size_bytes,
+                // Promoted items survive ephemeral Team Circle expiry cleanly!
+                expires_at_ms: None,
+                relay_seen: vec![local_device_id],
+                otp_info: None,
+            };
+
+            write_paste_row_with_space(&tx, &rec, &[], Some((space_id, false)))?;
+            tx.execute(
+                "UPDATE team_inbox_items
+                 SET promoted_paste_id = ?2, is_read = 1
+                 WHERE team_item_id = ?1",
+                params![&id_str, new_paste_id.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(Some(new_paste_id))
+        })
+    }
+
+    /// Sweeps expired Team Circles, expired in-flight dispatches, and expired unpromoted Team Inbox
+    /// items (preserving anything already promoted to Personal `paste_items`).
+    pub fn purge_expired_team_data(&self, now_ms: u64) -> Result<TeamPurgeSummary, StorageError> {
+        let now = now_ms as i64;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+
+            // 1. Expire active circles past their TTL & wipe their secret snapshots/rosters
+            let expired_circle_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT team_circle_id FROM team_circles
+                     WHERE status = 'active' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+                )?;
+                let rows = stmt.query_map(params![now], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let expired_circles = expired_circle_ids.len();
+            for tid in &expired_circle_ids {
+                tx.execute(
+                    "UPDATE team_circles
+                     SET status = 'expired', snapshot_cbor = x'', updated_at_ms = ?2
+                     WHERE team_circle_id = ?1",
+                    params![tid, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM team_member_devices WHERE team_circle_id = ?1",
+                    params![tid],
+                )?;
+            }
+
+            // 2. Expire non-terminal dispatches past their TTL or belonging to non-active circles
+            let expired_dispatches = tx.execute(
+                "UPDATE team_dispatches
+                 SET status = 'expired', updated_at_ms = ?1
+                 WHERE status IN ('queued_offline', 'offering', 'awaiting_consent', 'streaming')
+                   AND (
+                       (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1)
+                       OR team_circle_id IN (
+                           SELECT team_circle_id FROM team_circles WHERE status != 'active'
+                       )
+                   )",
+                params![now],
+            )?;
+
+            // 3. Purge expired unpromoted Team Inbox items (and items from expired ephemeral/today circles)
+            let expired_inbox_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT i.team_item_id
+                     FROM team_inbox_items i
+                     JOIN team_circles c ON c.team_circle_id = i.team_circle_id
+                     WHERE i.promoted_paste_id IS NULL
+                       AND (
+                           (i.expires_at_ms IS NOT NULL AND i.expires_at_ms <= ?1)
+                           OR (c.status IN ('expired', 'dissolved') AND c.ttl_mode != 'persistent')
+                       )",
+                )?;
+                let rows = stmt.query_map(params![now], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let purged_inbox_items = expired_inbox_ids.len();
+            for item_id in &expired_inbox_ids {
+                tx.execute(
+                    "DELETE FROM team_inbox_fts WHERE team_item_id = ?1",
+                    params![item_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM team_inbox_items WHERE team_item_id = ?1",
+                    params![item_id],
+                )?;
+            }
+
+            tx.commit()?;
+            Ok(TeamPurgeSummary {
+                expired_circles,
+                expired_dispatches,
+                purged_inbox_items,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unisync_protocol::{
+        DeviceProfile, PasteRepresentation, TeamAction, TeamCirclePolicy, TeamDeviceEntry,
+        TeamEpoch, TeamEpochBody, TeamUserEntry, TeamUserProfile, UserDeviceBinding,
+        SPACE_MASK_DUAL,
+    };
+
+    fn make_test_snapshot(
+        team_id: TeamCircleId,
+        host_user: UserId,
+        host_dev: DeviceId,
+        peer_user: UserId,
+        peer_dev: DeviceId,
+        expires_at_ms: Option<u64>,
+    ) -> TeamCircleSnapshot {
+        let policy = TeamCirclePolicy {
+            name: "Design Sprint".into(),
+            monogram: "DS".into(),
+            ttl_mode: if expires_at_ms.is_some() {
+                TeamTtlMode::EphemeralSession
+            } else {
+                TeamTtlMode::Persistent
+            },
+            expires_at_ms,
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            lan_only: true,
+            allow_mesh_vpn: false,
+            allow_self_device_addition: true,
+            stealth_mdns: false,
+        };
+        let make_dev = |uid: UserId, did: DeviceId, name: &str| TeamDeviceEntry {
+            profile: DeviceProfile {
+                device_id: did,
+                device_name: name.into(),
+                platform: PlatformKind::MacOs,
+                os_version: "15.0".into(),
+                app_version: "0.7.0".into(),
+                ed25519_pub: [0x11; 32],
+                x25519_pub: [0x22; 32],
+                iroh_node_id: None,
+                endpoints: vec![],
+                allowed_spaces: SPACE_MASK_DUAL,
+            },
+            binding: UserDeviceBinding {
+                user_id: uid,
+                device_id: did,
+                issued_at_ms: 1_000,
+                signature: vec![0u8; 64],
+            },
+            added_at_ms: 1_000,
+        };
+        let host_profile = TeamUserProfile {
+            user_id: host_user,
+            display_name: "Prabesh".into(),
+            avatar_seed: 1,
+            user_ed25519_pub: [0x33; 32],
+        };
+        let peer_profile = TeamUserProfile {
+            user_id: peer_user,
+            display_name: "Maya Lin".into(),
+            avatar_seed: 2,
+            user_ed25519_pub: [0x44; 32],
+        };
+        let host_entry = make_dev(host_user, host_dev, "PraBookPro");
+        let peer_entry = make_dev(peer_user, peer_dev, "Maya MacBook");
+        let epoch0 = TeamEpoch {
+            body: TeamEpochBody {
+                team_circle_id: team_id,
+                epoch: 0,
+                prev_epoch_hash: [0; 32],
+                author_device_id: host_dev,
+                author_user_id: host_user,
+                timestamp_ms: 1_000,
+                action: TeamAction::Create {
+                    founder_user: host_profile.clone(),
+                    founder_device: host_entry.clone(),
+                    policy: policy.clone(),
+                },
+                policy,
+                users: vec![
+                    TeamUserEntry {
+                        profile: host_profile,
+                        role: TeamRole::Host,
+                        devices: vec![host_entry],
+                    },
+                    TeamUserEntry {
+                        profile: peer_profile,
+                        role: TeamRole::Member,
+                        devices: vec![peer_entry],
+                    },
+                ],
+                revoked_user_ids: vec![],
+                revoked_device_ids: vec![],
+                dissolved: false,
+            },
+            signature: vec![0u8; 64],
+        };
+        let epoch_hash = epoch0.epoch_hash().unwrap();
+        TeamCircleSnapshot {
+            latest_epoch: epoch0.clone(),
+            epoch_chain: vec![epoch0],
+            team_secret_epoch_key: [0xAB; 32],
+            key_epoch_hash: epoch_hash,
+        }
+    }
+
+    #[test]
+    fn scoped_capability_grant_and_quarantined_inbox_with_idempotent_promotion() {
+        let storage = Storage::open_in_memory(&[0x5A; 32]).unwrap();
+        let team_id = TeamCircleId([0x10; 16]);
+        let host_user = UserId([0x01; 16]);
+        let peer_user = UserId([0x02; 16]);
+        let host_dev = DeviceId([0xA1; 16]);
+        let peer_dev = DeviceId([0xB2; 16]);
+        let other_dev = DeviceId([0xC3; 16]);
+
+        // 1. User identity round-trip
+        let uid = StoredUserIdentity {
+            user_id: host_user,
+            display_name: "Prabesh".into(),
+            avatar_seed: 7,
+            user_ed25519_pub: [0x33; 32],
+            updated_at_ms: 1_000,
+        };
+        storage.save_user_identity(&uid).unwrap();
+        assert_eq!(storage.load_user_identity().unwrap(), Some(uid));
+
+        // 2. Save team circle snapshot & materialize member devices
+        let snap = make_test_snapshot(team_id, host_user, host_dev, peer_user, peer_dev, Some(50_000));
+        storage
+            .save_team_circle_snapshot(&snap, TeamRole::Host)
+            .unwrap();
+        let circles = storage.list_team_circles(true).unwrap();
+        assert_eq!(circles.len(), 1);
+        assert_eq!(circles[0].monogram, "DS");
+        assert_eq!(storage.list_team_member_devices(team_id).unwrap().len(), 2);
+        assert_eq!(
+            storage
+                .set_team_sender_auto_accept(team_id, peer_user, true)
+                .unwrap(),
+            1
+        );
+
+        // 3. Dispatch + Scoped Capability-Grant Authorization
+        let batch_id = BatchId(Uuid::now_v7());
+        let dispatch_id = DispatchId(Uuid::now_v7());
+        let accepted_blob = [0xAA; 32];
+        let skipped_blob = [0xBB; 32];
+        let unrelated_blob = [0xCC; 32];
+
+        storage
+            .create_dispatch_batch(&TeamDispatchBatchRow {
+                batch_id,
+                team_circle_id: team_id,
+                total_unique_items: 2,
+                total_recipients: 1,
+                total_target_devices: 1,
+                created_at_ms: 2_000,
+            })
+            .unwrap();
+        storage
+            .insert_team_dispatch(&TeamDispatchRow {
+                dispatch_id,
+                batch_id: Some(batch_id),
+                team_circle_id: team_id,
+                direction: TeamDispatchDirection::Outgoing,
+                sender_user_id: host_user,
+                sender_user_name: "Prabesh".into(),
+                sender_device_id: host_dev,
+                sender_device_name: "PraBookPro".into(),
+                recipient_user_id: peer_user,
+                recipient_user_name: "Maya Lin".into(),
+                recipient_device_id: peer_dev,
+                recipient_device_name: "Maya MacBook".into(),
+                status: TeamDispatchStatus::AwaitingConsent,
+                note: Some("Design assets".into()),
+                total_items: 2,
+                accepted_items: 0,
+                total_bytes: 2048,
+                transferred_bytes: 0,
+                aggregate_blake3: None,
+                error_reason: None,
+                expires_at_ms: Some(10_000),
+                created_at_ms: 2_000,
+                updated_at_ms: 2_000,
+            })
+            .unwrap();
+
+        let make_summary = |idx: u32, id: Uuid, hash: [u8; 32]| TeamOfferItemSummary {
+            item_index: idx,
+            team_item_id: id,
+            primary_type: PasteType::Image,
+            title_preview: format!("asset-{idx}.png"),
+            content_hash: hash,
+            total_size_bytes: 1024,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            thumbnail_bytes: None,
+            file_names: vec![],
+            marked_sensitive: false,
+        };
+        let item0_id = Uuid::now_v7();
+        let item1_id = Uuid::now_v7();
+        storage
+            .insert_team_dispatch_items(&[
+                TeamDispatchItemRow {
+                    dispatch_id,
+                    item_index: 0,
+                    team_item_id: item0_id,
+                    source_paste_id: None,
+                    primary_type: PasteType::Image,
+                    title_preview: "asset-0.png".into(),
+                    content_hash: accepted_blob,
+                    blob_hash: Some(accepted_blob),
+                    total_size_bytes: 1024,
+                    sender_overridden_secret: false,
+                    decision: TeamDispatchItemDecision::Pending,
+                    verified_blake3: None,
+                    summary: make_summary(0, item0_id, accepted_blob),
+                },
+                TeamDispatchItemRow {
+                    dispatch_id,
+                    item_index: 1,
+                    team_item_id: item1_id,
+                    source_paste_id: None,
+                    primary_type: PasteType::Image,
+                    title_preview: "asset-1.png".into(),
+                    content_hash: skipped_blob,
+                    blob_hash: Some(skipped_blob),
+                    total_size_bytes: 1024,
+                    sender_overridden_secret: false,
+                    decision: TeamDispatchItemDecision::Skipped,
+                    verified_blake3: None,
+                    summary: make_summary(1, item1_id, skipped_blob),
+                },
+            ])
+            .unwrap();
+
+        // While awaiting_consent / pending: MUST deny!
+        assert!(!storage
+            .authorize_team_blob_pull(dispatch_id, peer_dev, &accepted_blob, 3_000)
+            .unwrap());
+
+        // Transition to streaming + accepted item 0
+        storage
+            .update_team_dispatch_status(dispatch_id, TeamDispatchStatus::Streaming, None, 3_000)
+            .unwrap();
+        storage
+            .update_dispatch_item_decision(dispatch_id, 0, TeamDispatchItemDecision::Accepted)
+            .unwrap();
+
+        // Valid grant succeeds
+        assert!(storage
+            .authorize_team_blob_pull(dispatch_id, peer_dev, &accepted_blob, 3_500)
+            .unwrap());
+        // Wrong recipient rejected
+        assert!(!storage
+            .authorize_team_blob_pull(dispatch_id, other_dev, &accepted_blob, 3_500)
+            .unwrap());
+        // Skipped item rejected
+        assert!(!storage
+            .authorize_team_blob_pull(dispatch_id, peer_dev, &skipped_blob, 3_500)
+            .unwrap());
+        // Unrelated blob rejected
+        assert!(!storage
+            .authorize_team_blob_pull(dispatch_id, peer_dev, &unrelated_blob, 3_500)
+            .unwrap());
+        // Expired timestamp rejected
+        assert!(!storage
+            .authorize_team_blob_pull(dispatch_id, peer_dev, &accepted_blob, 10_000)
+            .unwrap());
+
+        // 4. Quarantined Team Inbox NEVER leaks into Personal paste_items / paste_fts
+        let inbox_id = Uuid::now_v7();
+        let inbox_text = b"Quarterly sprint roadmap secret-codename-zephyr".to_vec();
+        let inbox_hash = *blake3::hash(&inbox_text).as_bytes();
+        storage
+            .insert_team_inbox_item(
+                &TeamInboxItemRow {
+                    team_item_id: inbox_id,
+                    dispatch_id,
+                    team_circle_id: team_id,
+                    sender_user_id: peer_user,
+                    sender_user_name: "Maya Lin".into(),
+                    sender_device_name: "Maya MacBook".into(),
+                    primary_type: PasteType::Text,
+                    title_preview: "Quarterly sprint roadmap".into(),
+                    content_hash: inbox_hash,
+                    total_size_bytes: inbox_text.len() as u64,
+                    marked_sensitive: false,
+                    is_read: false,
+                    is_dismissed: false,
+                    promoted_paste_id: None,
+                    saved_file_dir: None,
+                    expires_at_ms: Some(40_000),
+                    received_at_ms: 4_000,
+                    payload: TeamItemPayload {
+                        item_index: 0,
+                        team_item_id: inbox_id,
+                        primary_type: PasteType::Text,
+                        content_hash: inbox_hash,
+                        representations: vec![PasteRepresentation {
+                            rep_type: PasteType::Text,
+                            mime_type: "text/plain".into(),
+                            inline_data: Some(inbox_text),
+                            blob_ref: None,
+                            size_bytes: 47,
+                        }],
+                        is_code_snippet: false,
+                        code_language: None,
+                        color_info: None,
+                        ocr_text: None,
+                        total_size_bytes: 47,
+                    },
+                },
+                "Design Sprint",
+            )
+            .unwrap();
+
+        // Personal search MUST NOT see Team Inbox item
+        assert!(storage.all_visible_items().unwrap().is_empty());
+        assert!(storage
+            .search_items(&crate::storage::SearchFilter {
+                query: Some("zephyr".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+
+        // Team Inbox FTS search DOES see it
+        let team_hits = storage
+            .search_team_inbox("zephyr", Some(team_id), 5_000, 10)
+            .unwrap();
+        assert_eq!(team_hits.len(), 1);
+        assert_eq!(team_hits[0].team_item_id, inbox_id);
+
+        // 5. Idempotent promotion to Personal Work Space
+        let hlc = HlcTimestamp::new(5_000, 1, host_dev);
+        let p1 = storage
+            .promote_team_inbox_item_to_personal(inbox_id, host_dev, hlc, SpaceId::Work)
+            .unwrap()
+            .expect("promoted");
+        let p2 = storage
+            .promote_team_inbox_item_to_personal(inbox_id, host_dev, hlc, SpaceId::Work)
+            .unwrap()
+            .expect("idempotent second call");
+        assert_eq!(p1, p2, "duplicate promotion must return identical Personal UUID");
+        assert_eq!(storage.all_visible_items().unwrap().len(), 1);
+        assert_eq!(storage.get_item_space(p1).unwrap(), Some((SpaceId::Work, false)));
+
+        // 6. Expiry purge expires circle & unpromoted items, leaving promoted Personal item intact
+        let purge = storage.purge_expired_team_data(60_000).unwrap();
+        assert_eq!(purge.expired_circles, 1);
+        assert!(storage.load_team_circle_snapshot(team_id).unwrap().is_none());
+        assert!(storage.get_item(p1).unwrap().is_some());
+    }
+}

@@ -992,6 +992,7 @@ mod tests {
             x25519_pub: id.x25519_public_bytes(),
             iroh_node_id: None,
             endpoints: vec![],
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
         }
     }
 

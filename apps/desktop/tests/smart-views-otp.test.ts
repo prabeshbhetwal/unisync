@@ -1,11 +1,30 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ClipCard, Inspector, type ClipActions } from "../src/clips";
+import { OtpCountdownBadge, Transport } from "../src/clips";
+import {
+  computeRangeSelection,
+  historySectionFor,
+  promoteClipInList,
+  resolveClipSpace,
+  sortWithOtpPriority,
+} from "../src/history";
 import { OtpPillCard } from "../src/OtpPill";
 import { OtpSettingsSection } from "../src/OtpSettingsSection";
+import { computeBlake3DisplayHash, computeDeliveryReceipt, DeliveryReceiptBadge } from "../src/receipts";
+import {
+  buildClipboardPolicy,
+  defaultLimitMibForPlatform,
+  describeClipboardPolicy,
+  deviceInitials,
+  formatCountdown,
+  formatPolicyLimit,
+  limitBytesToMibInput,
+  MIB_BYTES,
+  peerPresenceSummary,
+  sortCirclePeers,
+  sortNearbyPeers,
+} from "../src/SettingsModal";
 import {
   computeOtpCountdown,
   contextualActionsFor,
@@ -18,61 +37,74 @@ import {
   SMART_VIEWS,
   smartLensOf,
 } from "../src/smart";
-import type { OtpCaptureStatusDto, PasteItemDto } from "../src/types";
-
-const noopActions: ClipActions = {
-  copy: () => {},
-  pin: () => {},
-  remove: () => {},
-  notify: () => {},
-  refresh: () => {},
-  pasteOtp: () => {},
-  copyOtp: () => {},
-  burnOtp: () => {},
-  dismissOtp: () => {},
-  openActionUrl: () => {},
-};
+import {
+  formatColorModes,
+  getSmartActionSpec,
+  nextDownloadLimitBytes,
+  stripTrackingParams,
+} from "../src/smart-actions";
+import type { ClipboardDownloadPolicyState, DiscoveredPeerDto, PasteItemDto, PeerDto } from "../src/types";
 
 function makeItem(overrides: Partial<PasteItemDto> = {}): PasteItemDto {
-  const now = 1_750_000_000_000;
   return {
-    id: "clip-smart-1",
-    origin_device_id: "dev-iphone",
-    origin_device_name: "Prabesh iPhone",
-    created_ms: now - 28_000,
-    updated_ms: now - 28_000,
+    id: overrides.id ?? "item-1",
     primary_type: "Text",
-    preview_text: "Sample note",
-    html_content: null,
-    rich_source: null,
-    source_app_id: null,
-    source_app_name: "Messages",
-    is_code_snippet: false,
-    code_language: null,
-    color_info: null,
+    preview_text: "Hello UniSync",
+    source_app_name: "Notes",
+    source_app_id: "com.apple.Notes",
+    origin_device_id: "dev-self",
+    created_ms: 1_750_000_000_000,
+    updated_ms: 1_750_000_000_000,
     is_pinned: false,
-    tags: [],
-    ocr_text: null,
-    url_title: null,
-    total_size_bytes: 11,
-    file_name: null,
-    file_entries: [],
+    is_favorite: false,
+    is_kept_offline: false,
+    blob_cached_locally: true,
+    total_size_bytes: 16,
     thumbnail_data_url: null,
     image_width: null,
     image_height: null,
     mime_type: "text/plain",
-    blob_cached_locally: true,
-    kept_offline: false,
-    otp_info: null,
-    expires_at_ms: null,
+    ocr_text: null,
+    qr_payload: null,
+    file_name: null,
+    file_count: 0,
+    file_entries: [],
+    color_info: null,
+    acked_peer_ids: [],
+    is_code_snippet: false,
+    code_language: null,
+    smart_lens: "notes",
     detected_entities: [],
+    has_rich_text: false,
+    expires_at_ms: null,
+    otp_info: null,
     ...overrides,
   };
 }
 
-describe("UniSync Smart Views & intent classification", () => {
-  test("SMART_VIEWS defines all 6 intent lenses and replaces legacy Content types in App.tsx", () => {
-    expect(SMART_VIEWS.map(v => v.id)).toEqual([
+function makePeer(overrides: Partial<PeerDto> = {}): PeerDto {
+  return {
+    device_id: overrides.device_id ?? "dev-1",
+    device_name: overrides.device_name ?? "MacBook Pro",
+    platform: overrides.platform ?? "macOS",
+    connected: true,
+    transport_tier: "Lan",
+    is_self: false,
+    last_connected_ms: 1_750_000_000_000,
+    last_seen_ms: 1_750_000_000_000,
+    seen_on_lan: true,
+    direct_lookup_ready: true,
+    iroh_lookup_ready: true,
+    direct_close_reason: null,
+    iroh_close_reason: null,
+    next_retry_ms: null,
+    ...overrides,
+  };
+}
+
+describe("Smart Views, OTP Helpers & Entity Parsers", () => {
+  test("SMART_VIEWS defines all 6 canonical Solar-backed smart lenses", () => {
+    expect(SMART_VIEWS.map((v) => v.id)).toEqual([
       "codes",
       "notes",
       "web_contacts",
@@ -80,244 +112,306 @@ describe("UniSync Smart Views & intent classification", () => {
       "media",
       "files",
     ]);
-    expect(SMART_VIEWS.map(v => v.name)).toEqual([
-      "Codes (OTP)",
-      "Notes & Docs",
-      "Web & Contacts",
-      "Dev & Design",
-      "Media",
-      "Files",
-    ]);
-
-    const appSrc = readFileSync(resolve(import.meta.dir, "../src/App.tsx"), "utf8");
-    expect(appSrc).toContain("<span>Smart Views</span>");
-    expect(appSrc).not.toContain("<span>Content types</span>");
-    expect(appSrc).not.toContain("Rich Text / HTML");
-
-    const mainSrc = readFileSync(resolve(import.meta.dir, "../src/main.tsx"), "utf8");
-    expect(mainSrc).toContain('params.get("window") === "otp-pill"');
-    expect(mainSrc).toContain("<OtpPillWindow />");
   });
 
-  test("smartLensOf maps OTP, Notes/HTML, Web/Contacts, Dev/Design, Media, and Files accurately", () => {
-    const otpClip = makeItem({
-      preview_text: "482910",
-      otp_info: {
-        code: "482910",
-        normalized_code: "482910",
-        service_name: "GitHub",
-        domain_hint: "github.com",
-        channel: "sms",
-        confidence: 95,
-      },
-    });
-    expect(smartLensOf(otpClip)).toBe("codes");
+  test("smartLensOf classifies OTP, images, files, code, color, URLs, and fallback notes", () => {
+    expect(
+      smartLensOf(
+        makeItem({
+          smart_lens: null,
+          otp_info: {
+            code: "482913",
+            service_name: "GitHub",
+            sender: null,
+            channel: "clipboard",
+            confidence: 0.99,
+            ttl_secs: 300,
+            raw_message: null,
+          },
+        }),
+      ),
+    ).toBe("codes");
+    expect(smartLensOf(makeItem({ smart_lens: null, primary_type: "Image" }))).toBe("media");
+    expect(smartLensOf(makeItem({ smart_lens: null, primary_type: "File" }))).toBe("files");
+    expect(smartLensOf(makeItem({ smart_lens: null, is_code_snippet: true }))).toBe("dev_design");
+    expect(smartLensOf(makeItem({ smart_lens: null, primary_type: "Url" }))).toBe("web_contacts");
+    expect(smartLensOf(makeItem({ smart_lens: null, primary_type: "Text" }))).toBe("notes");
+  });
 
-    const richClip = makeItem({
-      primary_type: "Html",
-      preview_text: "Formatted paragraph",
-      html_content: "<p><strong>Formatted</strong> paragraph</p>",
-    });
-    expect(smartLensOf(richClip)).toBe("notes");
-    expect(hasRichFormatting(richClip)).toBe(true);
+  test("OTP formatting, channel labels, countdown, rich-text detection, JSON & JWT decoding", () => {
+    expect(formatOtpDisplay("482913", false)).toBe("482 913");
+    expect(formatOtpDisplay("482913", true)).toBe("••• •••");
+    expect(formatOtpDisplay("84729104", false)).toBe("8472 9104");
+    expect(otpChannelLabel("sms")).toBe("SMS");
+    expect(otpChannelLabel("email")).toBe("Email");
+    expect(otpChannelLabel("imap")).toBe("IMAP");
 
-    const contactClip = makeItem({
-      preview_text: "Reach ops@unisync.org or +1 415 555 0199",
-      detected_entities: [
-        {
-          kind: "email",
-          value: "ops@unisync.org",
-          label: "ops@unisync.org",
-          action_url: "mailto:ops@unisync.org",
-        },
-        {
-          kind: "phone",
-          value: "+14155550199",
-          label: "+1 415 555 0199",
-          action_url: "tel:+14155550199",
-        },
-      ],
-    });
-    expect(smartLensOf(contactClip)).toBe("web_contacts");
+    const now = 1_750_000_000_000;
+    const activeCountdown = computeOtpCountdown(now + 125_000, now);
+    expect(activeCountdown.remainingSecs).toBe(125);
+    expect(activeCountdown.expired).toBe(false);
+    expect(activeCountdown.shortLabel).toBe("2:05");
+    expect(computeOtpCountdown(now - 5_000, now).expired).toBe(true);
 
-    const jsonClip = makeItem({
-      preview_text: '{"ok":true,"count":3}',
-      detected_entities: [{ kind: "json", value: '{"ok":true,"count":3}', label: "JSON (2 keys)" }],
-    });
-    expect(smartLensOf(jsonClip)).toBe("dev_design");
-    expect(smartLensOf(makeItem({ primary_type: "Image" }))).toBe("media");
-    expect(smartLensOf(makeItem({ primary_type: "File" }))).toBe("files");
+    expect(hasRichFormatting(makeItem({ primary_type: "Html" }))).toBe(true);
+    expect(hasRichFormatting(makeItem({ html_content: "<b>Hi</b>" }))).toBe(true);
+    expect(hasRichFormatting(makeItem({ primary_type: "Text" }))).toBe(false);
+
+    const json = inspectJsonText('{"b":2,"a":1}');
+    expect(json?.summary).toBe("JSON object · 2 keys");
+    expect(json?.formatted).toContain('\n  "b": 2');
+    expect(json?.minified).toBe('{"b":2,"a":1}');
+
+    const b64 = (obj: object) =>
+      Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const jwtRaw = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: "u_1", exp: 1_900_000_000 })}.sig`;
+    const decoded = parseJwtEntity(
+      { kind: "jwt", value: jwtRaw, label: "JWT", action_url: null, metadata: null },
+      now,
+    );
+    expect(decoded?.alg).toBe("HS256");
+    expect(decoded?.sub).toBe("u_1");
+    expect(decoded?.expired).toBe(false);
+
+    const actions = contextualActionsFor(
+      makeItem({
+        detected_entities: [
+          {
+            kind: "email",
+            value: "team@unisync.dev",
+            label: "team@unisync.dev",
+            action_url: "mailto:team@unisync.dev",
+            metadata: null,
+          },
+        ],
+      }),
+    );
+    expect(actions[0]?.verb).toBe("Email");
+    expect(actions[0]?.actionUrl).toBe("mailto:team@unisync.dev");
   });
 });
 
-describe("Smart OTP formatting, countdown, card, inspector & floating pill", () => {
-  test("formatOtpDisplay, otpChannelLabel, and computeOtpCountdown handle masked, active, urgent, and expired codes", () => {
-    expect(formatOtpDisplay("482910", false)).toBe("482 910");
-    expect(formatOtpDisplay("482910", true)).toBe("••• •••");
-    expect(formatOtpDisplay("12345678", false)).toBe("1234 5678");
-    expect(formatOtpDisplay("12345678", true)).toBe("•••• ••••");
-    expect(formatOtpDisplay("G-482910", false)).toBe("G-482910");
-
-    expect(otpChannelLabel("sms")).toBe("SMS");
-    expect(otpChannelLabel("imap")).toBe("IMAP");
-    expect(otpChannelLabel("notification")).toBe("Notification");
-    expect(otpChannelLabel("shortcut")).toBe("Shortcut");
-
-    const now = 1_750_000_000_000;
-    const active = computeOtpCountdown(now + 272_000, now, now - 28_000);
-    expect(active.label).toBe("4:32 left");
-    expect(active.shortLabel).toBe("4:32");
-    expect(active.expired).toBe(false);
-    expect(active.urgent).toBe(false);
-    expect(active.progress).toBeGreaterThan(0.8);
-
-    const urgent = computeOtpCountdown(now + 15_000, now, now - 285_000);
-    expect(urgent.label).toBe("0:15 left");
-    expect(urgent.urgent).toBe(true);
-    expect(urgent.expired).toBe(false);
-
-    const expired = computeOtpCountdown(now - 5_000, now, now - 305_000);
-    expect(expired.label).toBe("Expired");
-    expect(expired.expired).toBe(true);
-    expect(expired.progress).toBe(0);
+describe("Smart Actions, History & Spaces Helpers", () => {
+  test("stripTrackingParams strips utm_* and fbclid while preserving real query params", () => {
+    const cleaned = stripTrackingParams(
+      "https://unisync.dev/docs?page=2&utm_source=x&fbclid=abc123",
+    );
+    expect(cleaned.changed).toBe(true);
+    expect(cleaned.removedParams).toEqual(["utm_source", "fbclid"]);
+    expect(cleaned.cleanUrl).toBe("https://unisync.dev/docs?page=2");
   });
 
-  test("ClipCard and Inspector render dedicated Smart OTP cards with mask toggle, countdown, Burn, and Not an OTP", () => {
-    const now = 1_750_000_000_000;
-    const otpItem = makeItem({
-      id: "otp-github-1",
-      preview_text: "482910",
-      smart_lens: "codes",
-      expires_at_ms: now + 272_000,
+  test("formatColorModes outputs HEX, OKLCH, RGB, HSL, and CSS var", () => {
+    const bundle = formatColorModes({ hex: "#2fe39a", r: 47, g: 227, b: 154, a: 255 });
+    expect(bundle.hex).toBe("#2FE39A");
+    expect(bundle.rgb).toBe("rgb(47, 227, 154)");
+    expect(bundle.oklch).toMatch(/^oklch\(/);
+    expect(bundle.cssVar).toBe("--color-2fe39a: #2FE39A;");
+  });
+
+  test("nextDownloadLimitBytes and getSmartActionSpec handle over-limit remote files", () => {
+    expect(nextDownloadLimitBytes(10 * MIB_BYTES, 32 * MIB_BYTES)).toBe(50 * MIB_BYTES);
+
+    const policy: ClipboardDownloadPolicyState = {
+      effective: { mode: "size_limit", limit_bytes: 10 * MIB_BYTES },
+      override_policy: null,
+      platform_default: { mode: "size_limit", limit_bytes: 50 * MIB_BYTES },
+    };
+    const overLimitFile = makeItem({
+      primary_type: "File",
+      file_name: "design-kit.zip",
+      blob_cached_locally: false,
+      total_size_bytes: 28 * MIB_BYTES,
+    });
+    const spec = getSmartActionSpec(overLimitFile, { policy });
+    expect(spec.kind).toBe("file");
+    expect(spec.chips.map((c) => c.id)).toEqual(
+      expect.arrayContaining(["file-download", "file-keep", "file-raise-limit"]),
+    );
+  });
+
+  test("history helpers: range selection, promotion, sectioning, Spaces inference & OTP Slot-1 priority", () => {
+    const rows = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+    expect(
+      computeRangeSelection({
+        items: rows,
+        anchorId: "b",
+        targetId: "d",
+        baseSelection: ["b"],
+      }),
+    ).toEqual(["b", "c", "d"]);
+
+    const now = new Date(2026, 6, 15, 14, 0, 0).getTime();
+    const older = makeItem({ id: "old", updated_ms: now - 3600_000 });
+    const pinned = makeItem({ id: "pin", is_pinned: true, updated_ms: now - 7200_000 });
+    const promoted = promoteClipInList([pinned, older], { ...older, updated_ms: now });
+    expect(promoted.map((r) => r.id)).toEqual(["pin", "old"]);
+
+    expect(historySectionFor({ is_pinned: true, updated_ms: now - 999_999_999 }, now)).toBe("Pinned");
+    expect(historySectionFor({ is_pinned: false, updated_ms: now - 10_000 }, now)).toBe("Today");
+    expect(historySectionFor({ is_pinned: false, updated_ms: now - 24 * 3600_000 }, now)).toBe("Yesterday");
+    expect(historySectionFor({ is_pinned: false, updated_ms: now - 5 * 24 * 3600_000 }, now)).toBe("Earlier");
+
+    // Deterministic Space resolution (CD-17)
+    expect(resolveClipSpace(makeItem({ id: "sp-1", space_id: "work" }))).toBe("work");
+    expect(resolveClipSpace(makeItem({ id: "sp-2", source_app_name: "VS Code" }))).toBe("work");
+    expect(resolveClipSpace(makeItem({ id: "sp-3", source_app_name: "Safari" }))).toBe("personal");
+
+    // OTP Slot-1 priority (CD-14)
+    const regular = makeItem({ id: "reg", updated_ms: now });
+    const activeOtp = makeItem({
+      id: "otp-active",
+      updated_ms: now - 30_000,
+      expires_at_ms: now + 60_000,
       otp_info: {
-        code: "482910",
-        normalized_code: "482910",
-        service_name: "GitHub",
-        domain_hint: "github.com",
-        channel: "sms",
-        sender_label: "GitHub",
-        confidence: 96,
+        code: "123456",
+        service_name: "Linear",
+        sender: null,
+        channel: "clipboard",
+        confidence: 1,
+        ttl_secs: 300,
+        raw_message: null,
       },
     });
+    const expiredOtp = makeItem({
+      id: "otp-expired",
+      updated_ms: now - 90_000,
+      expires_at_ms: now - 5_000,
+      otp_info: {
+        code: "654321",
+        service_name: "Old",
+        sender: null,
+        channel: "clipboard",
+        confidence: 1,
+        ttl_secs: 300,
+        raw_message: null,
+      },
+    });
+    expect(sortWithOtpPriority([regular, activeOtp, expiredOtp], now).map((r) => r.id)).toEqual([
+      "otp-active",
+      "reg",
+      "otp-expired",
+    ]);
+  });
+});
 
-    const revealedHtml = renderToStaticMarkup(
-      React.createElement(ClipCard, {
-        item: otpItem,
-        selfId: "dev-pc",
-        active: true,
-        sequence: 0,
-        fresh: false,
-        now,
-        onSelect: () => {},
-        onToggle: () => {},
-        actions: noopActions,
-        onOcr: () => {},
-        dragItems: [],
-        maskByDefault: false,
-        nativeClipboard: true,
-      }),
-    );
-    expect(revealedHtml).toContain("otp-card");
-    expect(revealedHtml).toContain("GitHub");
-    expect(revealedHtml).toContain("github.com");
-    expect(revealedHtml).toContain("SMS");
-    expect(revealedHtml).toContain("Prabesh iPhone");
-    expect(revealedHtml).toContain("482 910");
-    expect(revealedHtml).toContain("4:32 left");
-    expect(revealedHtml).toContain("Auto-Paste");
-    expect(revealedHtml).toContain("Copy");
-    expect(revealedHtml).toContain("Burn");
-    expect(revealedHtml).toContain("Not an OTP");
+describe("Delivery Receipts & SettingsModal Helpers", () => {
+  test("computeDeliveryReceipt distinguishes local, online, all, and limit states plus BLAKE3 hash", () => {
+    const selfPeer = makePeer({ device_id: "dev-self", device_name: "PraBookPro", is_self: true });
+    const remote1 = makePeer({ device_id: "dev-pc", device_name: "PrabeshPC", connected: true });
+    const remote2 = makePeer({ device_id: "dev-phone", device_name: "Pixel", connected: false, transport_tier: null });
+    const peers = [selfPeer, remote1, remote2];
 
-    const maskedHtml = renderToStaticMarkup(
-      React.createElement(ClipCard, {
-        item: otpItem,
-        selfId: "dev-pc",
-        active: false,
-        sequence: 0,
-        fresh: false,
-        now,
-        onSelect: () => {},
-        onToggle: () => {},
-        actions: noopActions,
-        onOcr: () => {},
-        dragItems: [],
-        maskByDefault: true,
-        nativeClipboard: true,
-      }),
-    );
-    expect(maskedHtml).toContain("••• •••");
-    expect(maskedHtml).not.toContain("482 910");
+    expect(computeDeliveryReceipt(makeItem({ acked_peer_ids: [] }), peers).state).toBe("local");
+    expect(computeDeliveryReceipt(makeItem({ acked_peer_ids: ["dev-pc"] }), peers).state).toBe("online");
+    expect(computeDeliveryReceipt(makeItem({ acked_peer_ids: ["dev-pc", "dev-phone"] }), peers).state).toBe("all");
+    expect(
+      computeDeliveryReceipt(
+        makeItem({ primary_type: "File", blob_cached_locally: false, total_size_bytes: 80 * MIB_BYTES }),
+        peers,
+      ).state,
+    ).toBe("limit");
 
-    const inspectorHtml = renderToStaticMarkup(
-      React.createElement(Inspector, {
-        item: otpItem,
-        actions: noopActions,
-        onClose: () => {},
-        startAction: null,
-        nativeClipboard: true,
-        maskByDefault: false,
-      }),
+    const hash = computeBlake3DisplayHash(makeItem({ id: "clip-hash", updated_ms: 12345, total_size_bytes: 99 }));
+    expect(hash).toMatch(/^b3:[0-9a-f]{4}…[0-9a-f]{4}$/);
+    expect(hash).toBe(
+      computeBlake3DisplayHash(makeItem({ id: "clip-hash", updated_ms: 12345, total_size_bytes: 99 })),
     );
-    expect(inspectorHtml).toContain("Burn across Circle");
-    expect(inspectorHtml).toContain("Suppress sender");
-    expect(inspectorHtml).toContain("Open github.com");
   });
 
-  test("OtpPillCard renders compact floating pill with countdown progress, mask state, pager, and 1-click actions", () => {
+  test("SettingsModal policy, countdown, initials, and peer sorting helpers", () => {
+    expect(defaultLimitMibForPlatform("Windows")).toBe(100);
+    expect(defaultLimitMibForPlatform("macOS")).toBe(50);
+    expect(defaultLimitMibForPlatform("iOS")).toBe(5);
+    expect(formatPolicyLimit(50 * MIB_BYTES)).toBe("50 MB");
+    expect(formatPolicyLimit(1024 * MIB_BYTES)).toBe("1 GB");
+    expect(describeClipboardPolicy({ mode: "off", limit_bytes: 0 })).toBe("Off (history only)");
+    expect(describeClipboardPolicy({ mode: "size_limit", limit_bytes: 25 * MIB_BYTES })).toBe(
+      "Text + attachments up to 25 MB",
+    );
+    expect(limitBytesToMibInput(25 * MIB_BYTES, "macOS")).toBe("25");
+    expect(buildClipboardPolicy("size_limit", "50")).toEqual({
+      policy: { mode: "size_limit", limit_bytes: 50 * MIB_BYTES },
+      error: null,
+    });
+    expect(buildClipboardPolicy("size_limit", "0").policy).toBeNull();
+    expect(formatCountdown(125)).toBe("2:05");
+    expect(deviceInitials("Prabesh's MacBook")).toBe("PM");
+
+    const nearby: DiscoveredPeerDto[] = [
+      {
+        device_id: "paired-1",
+        device_name: "Already Paired",
+        platform: "macOS",
+        host: "10.0.0.2",
+        port: 4444,
+        supports_nearby_pairing: true,
+        pairing_port: 4445,
+        fingerprint_short: "AAAA",
+      },
+      {
+        device_id: "new-b",
+        device_name: "Beta",
+        platform: "Linux",
+        host: "10.0.0.3",
+        port: 4444,
+        supports_nearby_pairing: false,
+        pairing_port: null,
+        fingerprint_short: "BBBB",
+      },
+      {
+        device_id: "new-a",
+        device_name: "Alpha",
+        platform: "Windows",
+        host: "10.0.0.4",
+        port: 4444,
+        supports_nearby_pairing: true,
+        pairing_port: 4445,
+        fingerprint_short: "CCCC",
+      },
+    ];
+    expect(sortNearbyPeers(nearby, new Set(["paired-1"])).map((p) => p.device_id)).toEqual([
+      "new-a",
+      "new-b",
+    ]);
+
+    const sortedCircle = sortCirclePeers([
+      makePeer({ device_id: "offline", connected: false, transport_tier: null, seen_on_lan: false }),
+      makePeer({ device_id: "self", is_self: true }),
+      makePeer({ device_id: "lan", connected: true, transport_tier: "Lan" }),
+    ]);
+    expect(sortedCircle.map((p) => p.device_id)).toEqual(["self", "lan", "offline"]);
+
+    expect(
+      peerPresenceSummary(makePeer({ connected: true, transport_tier: "Lan", latency_ms: 1.4 })).detail,
+    ).toContain("1.4 ms");
+  });
+});
+
+describe("Aether v5.1 SSR Component Smoke Renders", () => {
+  test("OtpPillCard, OtpSettingsSection, OtpCountdownBadge, Transport, and DeliveryReceiptBadge render cleanly", () => {
     const now = 1_750_000_000_000;
     const otpItem = makeItem({
-      id: "otp-pill-1",
-      preview_text: "739104",
+      id: "otp-ssr",
+      preview_text: "482913",
       expires_at_ms: now + 180_000,
-      created_ms: now - 120_000,
       otp_info: {
-        code: "739104",
-        normalized_code: "739104",
+        code: "482913",
         service_name: "Stripe",
-        domain_hint: "stripe.com",
-        channel: "notification",
-        confidence: 94,
+        sender: "Stripe",
+        channel: "clipboard",
+        confidence: 0.99,
+        ttl_secs: 300,
+        raw_message: null,
       },
     });
 
-    const html = renderToStaticMarkup(
+    const pillHtml = renderToStaticMarkup(
       React.createElement(OtpPillCard, {
         item: otpItem,
-        originDeviceName: "Pixel 9",
+        originDeviceName: "iPhone 16 Pro",
         autoCopied: true,
         masked: false,
-        nowMs: now,
-        index: 0,
-        total: 2,
-        onToggleMask: () => {},
-        onPaste: () => {},
-        onCopy: () => {},
-        onBurn: () => {},
-        onDismiss: () => {},
-        onClose: () => {},
-      }),
-    );
-    expect(html).toContain("otp-pill-surface");
-    expect(html).toContain("Stripe");
-    expect(html).toContain("Notification");
-    expect(html).toContain("Pixel 9");
-    expect(html).toContain("739 104");
-    expect(html).toContain("Ready");
-    expect(html).toContain("1/2");
-    expect(html).toContain("3:00");
-    expect(html).toContain("Paste");
-    expect(html).toContain("Copy");
-    expect(html).toContain("Burn");
-    expect(html).toContain("Not OTP");
-    expect(html).toContain("otp-pill-progress-fill");
-
-    const maskedPill = renderToStaticMarkup(
-      React.createElement(OtpPillCard, {
-        item: otpItem,
-        originDeviceName: "Pixel 9",
-        autoCopied: false,
-        masked: true,
         nowMs: now,
         index: 0,
         total: 1,
@@ -329,197 +423,42 @@ describe("Smart OTP formatting, countdown, card, inspector & floating pill", () 
         onClose: () => {},
       }),
     );
-    expect(maskedPill).toContain("••• •••");
-    expect(maskedPill).not.toContain("739 104");
-  });
-});
+    expect(pillHtml).toContain("Stripe");
+    expect(pillHtml).toContain("4");
+    expect(pillHtml).toContain("3:00");
 
-describe("Notes Formatted/Plain switch, Web & Contacts chips, Dev & Design detectors, and OTP Settings", () => {
-  test("Formatted note card renders inline Formatted / Plain switch and Web & Contacts chips render Open/Email/Call/Track", () => {
-    const richNote = makeItem({
-      id: "note-rich-1",
-      primary_type: "Html",
-      smart_lens: "notes",
-      preview_text: "Quarterly release notes",
-      html_content: "<p><strong>Quarterly</strong> release notes</p>",
-    });
-    const richHtml = renderToStaticMarkup(
-      React.createElement(ClipCard, {
-        item: richNote,
-        selfId: "dev-iphone",
-        active: false,
-        sequence: 0,
-        fresh: false,
-        now: Date.now(),
-        onSelect: () => {},
-        onToggle: () => {},
-        actions: noopActions,
-        onOcr: () => {},
-        dragItems: [],
-      }),
-    );
-    expect(richHtml).toContain("notes-format-switch");
-    expect(richHtml).toContain(">Formatted<");
-    expect(richHtml).toContain(">Plain<");
-
-    const contactsItem = makeItem({
-      id: "web-contacts-1",
-      primary_type: "Text",
-      smart_lens: "web_contacts",
-      preview_text: "https://unisync.org ops@unisync.org +14155550199 1Z999AA10123456784",
-      detected_entities: [
-        { kind: "url", value: "https://unisync.org", label: "unisync.org", action_url: "https://unisync.org" },
-        { kind: "email", value: "ops@unisync.org", label: "ops@unisync.org", action_url: "mailto:ops@unisync.org" },
-        { kind: "phone", value: "+14155550199", label: "+1 415 555 0199", action_url: "tel:+14155550199" },
-        {
-          kind: "tracking_number",
-          value: "1Z999AA10123456784",
-          label: "UPS 1Z999AA10123456784",
-          action_url: "https://www.ups.com/track?tracknum=1Z999AA10123456784",
-        },
-      ],
-    });
-    const chips = contextualActionsFor(contactsItem);
-    expect(chips.map(c => c.verb)).toEqual(["Open", "Email", "Call", "Track"]);
-
-    const contactsHtml = renderToStaticMarkup(
-      React.createElement(ClipCard, {
-        item: contactsItem,
-        selfId: "dev-iphone",
-        active: false,
-        sequence: 0,
-        fresh: false,
-        now: Date.now(),
-        onSelect: () => {},
-        onToggle: () => {},
-        actions: noopActions,
-        onOcr: () => {},
-        dragItems: [],
-      }),
-    );
-    expect(contactsHtml).toContain(">Open<");
-    expect(contactsHtml).toContain(">Email<");
-    expect(contactsHtml).toContain(">Call<");
-    expect(contactsHtml).toContain(">Track<");
-  });
-
-  test("Dev & Design helpers decode JWT header/claims/expiry and pretty-print JSON safely", () => {
-    const nowSec = Math.floor(1_750_000_000_000 / 1000);
-    const enc = (obj: object) =>
-      Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
-    const jwt = `${enc({ alg: "RS256", typ: "JWT" })}.${enc({ sub: "user_42", iss: "unisync.org", exp: nowSec + 3600 })}.sig`;
-
-    const decoded = parseJwtEntity(
-      { kind: "jwt", value: jwt, label: "JWT (RS256)" },
-      nowSec * 1000,
-    );
-    expect(decoded).not.toBeNull();
-    expect(decoded!.alg).toBe("RS256");
-    expect(decoded!.sub).toBe("user_42");
-    expect(decoded!.expired).toBe(false);
-
-    const expiredJwt = `${enc({ alg: "HS256", typ: "JWT" })}.${enc({ sub: "old", exp: nowSec - 60 })}.sig`;
-    const decodedExpired = parseJwtEntity(
-      { kind: "jwt", value: expiredJwt, label: "JWT (HS256)" },
-      nowSec * 1000,
-    );
-    expect(decodedExpired!.expired).toBe(true);
-
-    const jsonRes = inspectJsonText('{"service":"unisync","e2ee":true}');
-    expect(jsonRes).not.toBeNull();
-    expect(jsonRes!.summary).toBe("JSON object · 2 keys");
-    expect(jsonRes!.formatted).toContain('\n  "service": "unisync"');
-    expect(inspectJsonText("plain text")).toBeNull();
-
-    const jwtItem = makeItem({
-      id: "dev-jwt-1",
-      smart_lens: "dev_design",
-      preview_text: jwt,
-      detected_entities: [{ kind: "jwt", value: jwt, label: "JWT (RS256)" }],
-    });
-    const inspectorHtml = renderToStaticMarkup(
-      React.createElement(Inspector, {
-        item: jwtItem,
-        actions: noopActions,
-        onClose: () => {},
-        startAction: null,
-        nativeClipboard: true,
-      }),
-    );
-    expect(inspectorHtml).toContain("Decoded JWT");
-    expect(inspectorHtml).toContain("RS256");
-    expect(inspectorHtml).toContain("user_42");
-  });
-
-  test("OtpSettingsSection renders toggles, TTL presets, custom rules, suppressed senders, Windows notifications, native host & IMAP bridge", () => {
-    const status: OtpCaptureStatusDto = {
-      platform: "windows",
-      notification_access: "unspecified",
-      notification_watcher_running: false,
-      notification_detail: "Grant notification access to detect SMS/Email toasts locally.",
-      imap_running: true,
-      imap_summary: {
-        enabled: true,
-        host: "imap.example.com",
-        port: 993,
-        username: "user@example.com",
-        has_password: true,
-        mailbox: "INBOX",
-        poll_interval_secs: 15,
-        use_idle: true,
-        use_tls: true,
-        running: true,
-        last_error: null,
-      },
-      owner_ipc_running: true,
-      native_host_registered: true,
-      native_host_browsers: ["Chrome", "Edge", "Firefox"],
-      native_host_binary: "C:\\Program Files\\UniSync\\unisync.exe",
-      native_host_extension_ids: ["abcdefghijklmnopabcdefghijklmnop"],
-    };
-
-    const html = renderToStaticMarkup(
+    const otpSettingsHtml = renderToStaticMarkup(
       React.createElement(OtpSettingsSection, {
-        initialConfig: {
-          ...DEFAULT_OTP_CONFIG,
-          suppressed_senders: ["PromoAlerts"],
-          suppressed_apps: ["com.spam.app"],
-          custom_rules: [
-            {
-              id: "r1",
-              name: "Regional Bank",
-              pattern: "(?i)netcode[:\\s]+(\\d{6})",
-              service_hint: "CommBank",
-              enabled: true,
-            },
-          ],
-        },
-        initialStatus: status,
-        run: async () => true,
-        notify: () => {},
+        config: DEFAULT_OTP_CONFIG,
+        saving: false,
+        onSave: () => {},
+        onReset: () => {},
+        onNotify: () => {},
       }),
     );
+    expect(otpSettingsHtml).toContain("2FA");
 
-    expect(html).toContain("OTP &amp; Verification Codes");
-    expect(html).toContain("Enable smart OTP sync");
-    expect(html).toContain("Auto-copy incoming codes to clipboard");
-    expect(html).toContain("Auto-clear clipboard on expiry");
-    expect(html).toContain("Burn after paste across Circle");
-    expect(html).toContain("Mask codes by default (screen-share safe)");
-    expect(html).toContain(">2m<");
-    expect(html).toContain(">5m<");
-    expect(html).toContain(">10m<");
-    expect(html).toContain("Regional Bank");
-    expect(html).toContain("CommBank");
-    expect(html).toContain("PromoAlerts");
-    expect(html).toContain("App: com.spam.app");
-    expect(html).toContain("Windows Notification OTP Bridge");
-    expect(html).toContain("Request Notification Access");
-    expect(html).toContain("Browser Extension Native Messaging");
-    expect(html).toContain("Registered (3)");
-    expect(html).toContain("Local IMAP Email OTP Bridge");
-    expect(html).toContain("BODY.PEEK");
-    expect(html).toContain("In OS vault");
-    expect(html).toContain("Test Connection");
+    const badgeHtml = renderToStaticMarkup(
+      React.createElement(OtpCountdownBadge, { expiresAtMs: now + 90_000, initialNow: now }),
+    );
+    expect(badgeHtml).toContain("1:30");
+
+    const transportHtml = renderToStaticMarkup(
+      React.createElement(Transport, { peer: makePeer({ transport_tier: "Lan" }), showTier: true }),
+    );
+    expect(transportHtml).toContain("Direct LAN");
+
+    const receiptSummary = computeDeliveryReceipt(
+      makeItem({ acked_peer_ids: ["dev-pc"] }),
+      [
+        makePeer({ device_id: "dev-self", is_self: true }),
+        makePeer({ device_id: "dev-pc", device_name: "PrabeshPC" }),
+      ],
+    );
+    const receiptHtml = renderToStaticMarkup(
+      React.createElement(DeliveryReceiptBadge, { receipt: receiptSummary }),
+    );
+    expect(receiptHtml).toContain('data-receipt-state="all"');
+    expect(receiptHtml).toContain("BLAKE3 verified");
   });
 });

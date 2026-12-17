@@ -1,23 +1,29 @@
+import { createSolarIcon, ensureSolarSprite } from "./icons.js";
+
 const extension = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
 const accents = ["indigo", "teal", "sky", "violet", "emerald", "amber"];
 const accentLabels = {
   indigo: "Cobalt",
-  teal: "Teal",
+  teal: "Aether Cyan",
   sky: "Sky",
   violet: "Violet",
   emerald: "Emerald",
   amber: "Amber",
 };
-const media = matchMedia("(prefers-color-scheme: dark)");
+const mediaLight = matchMedia("(prefers-color-scheme: light)");
 let pref = { theme: "system", accent: "indigo" };
 let initialized = false;
+
+function resolveTheme(theme) {
+  if (theme === "dark" || theme === "light") return theme;
+  return mediaLight.matches ? "light" : "dark";
+}
 
 function apply(instant = false) {
   const root = document.documentElement;
   const update = () => {
-    root.dataset.theme =
-      pref.theme === "system" ? (media.matches ? "dark" : "light") : pref.theme;
+    root.dataset.theme = resolveTheme(pref.theme);
     root.dataset.accent = pref.accent;
     const themeSelect = $("theme");
     if (themeSelect) themeSelect.value = pref.theme;
@@ -26,7 +32,13 @@ function apply(instant = false) {
       for (const btn of accentsEl.children) {
         const chosen = btn.dataset.accent === pref.accent;
         btn.setAttribute("aria-pressed", String(chosen));
-        btn.firstChild.textContent = chosen ? "✓" : "";
+        const swatch = btn.firstChild;
+        if (swatch) {
+          swatch.textContent = "";
+          if (chosen) {
+            swatch.append(createSolarIcon("check", { size: 12, weight: "Linear" }));
+          }
+        }
       }
     }
   };
@@ -54,14 +66,16 @@ async function preference(fields) {
   }
 }
 
+ensureSolarSprite();
+
 const accentsEl = $("accents");
 if (accentsEl) {
   for (const accent of accents) {
     const btn = document.createElement("button"),
       swatch = document.createElement("i");
     btn.type = "button";
-    swatch.style.background = "var(--swatch-" + accent + ")";
-    swatch.style.color = "var(--swatch-on-" + accent + ")";
+    swatch.style.background = "var(--us-swatch-" + accent + ")";
+    swatch.style.color = "var(--us-swatch-on-" + accent + ")";
     btn.dataset.accent = accent;
     btn.append(swatch, accentLabels[accent] || accent);
     btn.onclick = () => preference({ accent });
@@ -91,7 +105,7 @@ export async function initAppearance() {
 
 const themeSelect = $("theme");
 if (themeSelect) themeSelect.onchange = () => preference({ theme: themeSelect.value });
-media.addEventListener("change", () => apply(false));
+mediaLight.addEventListener("change", () => apply(false));
 
 // Keep appearance live-synced between popup and options page.
 extension.storage?.onChanged?.addListener((changes, area) => {

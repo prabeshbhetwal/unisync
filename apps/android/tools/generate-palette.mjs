@@ -8,11 +8,24 @@ const here = dirname(fileURLToPath(import.meta.url));
 const tokens = JSON.parse(readFileSync(resolve(here, "../../../design/tokens.json"), "utf8"));
 const outPath = resolve(here, "../app/src/main/java/org/unisync/android/ui/theme/UniSyncPalette.kt");
 
-function color(hex) {
-  const h = hex.replace("#", "").toUpperCase();
-  if (h.length === 6) return `c(0x${h})`;
-  if (h.length === 8) return `ca(0x${h.slice(0, 6)}, 0x${h.slice(6)})`; // CSS #RRGGBBAA -> alpha separated
-  throw new Error(`bad color ${hex}`);
+function color(raw) {
+  if (raw === "transparent") return "ca(0x000000, 0x00)";
+  const rgba = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i.exec(raw);
+  if (rgba) {
+    const rgb = [rgba[1], rgba[2], rgba[3]]
+      .map((n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase();
+    const alpha = Math.max(0, Math.min(255, Math.round(Number(rgba[4]) * 255)))
+      .toString(16)
+      .padStart(2, "0")
+      .toUpperCase();
+    return `ca(0x${rgb}, 0x${alpha})`;
+  }
+  const h = raw.replace("#", "").toUpperCase();
+  if (/^[0-9A-F]{6}$/.test(h)) return `c(0x${h})`;
+  if (/^[0-9A-F]{8}$/.test(h)) return `ca(0x${h.slice(0, 6)}, 0x${h.slice(6)})`; // CSS #RRGGBBAA -> alpha separated
+  throw new Error(`bad color ${raw}`);
 }
 
 const pad = (n) => " ".repeat(n);
