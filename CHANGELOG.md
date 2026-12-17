@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+### Added
+- **Aether v5.1 Ground-Up Redesign & Solar Iconography**: Rebuilt the Desktop, Web Companion, and Browser Extension experience with `design/tokens.json` v5.1 (Obsidian Chrome Dark & Liquid Pearl Light), Solar Icons (CC-BY-4.0), self-hosted Inter & Geist Mono variable fonts, and strict 4-Plane color + shape semantics (`Personal` Emerald `●`, `Work` Executive Cobalt `■`, `Team` Aether Cyan `◆`, and 8 non-colliding hardware device tints).
+- **UniSync Spaces (Personal vs. Work Separation)**: Automatic 4-tier context routing (`<0.5ms`), domain-separated HKDF encryption keys (`k_space_personal` / `k_space_work`), per-device `allowed_spaces` sync grants, instant cross-space flip/peek (`⌘\`` / `Ctrl+\``), **Work Safe** lock, temporary 1-item **Bridge Once (15m)** handoff, and Layer-6 Personal Space Guard in Team Dispatch.
+- **Quick Shelf & Quick Copied Stack Native Overlays**: Added a lean 4-label Tauri overlay topology (`main`, pre-warmed `quick-overlay`, lazy `ambient-hud`, ephemeral `shelf-popover`) with a Paste-style bottom **Quick Shelf** (`⌘⇧V` / `Ctrl+Shift+V` / `Super+Shift+V`, `All` + scalable Device Tab Groups), a caret/cursor-anchored **Quick Copied Stack** (`⌥⇧V` / `Alt+Shift+V`) with `Space` Mini-Peek, user-paced **FIFO/LIFO Paste Stack** (`⌘E` / `⌘⇧E` / `⌃⇧V`), and native macOS non-activating `NSPanel` + `AXUIElement` caret anchoring, Windows UIA/Win32 caret + instant DWM transitions, and Linux X11/Wayland overlay triggers.
+- **LAN Team Circle & Selective Batch Dispatch**: Cryptographically isolated `/unisync/team/*` QUIC ALPN and wire protocol, Person → Devices tree with signed `UserDeviceBinding`, blinded `_unisync-team._tcp.local.` mDNS discovery, 6-Layer Local Sensitive Item Shield, Split-Route Dispatch Studio for multi-user/multi-device batches, live BLAKE3 Receipt Matrix, Veil-aware Arrival HUD, and quarantined `team_inbox_items`.
+- **CLI, Browser Extension & Web Parity**: Added `unisync stack`, `unisync shelf`, `unisync paste-next`, `unisync space`, and `unisync team` CLI commands bridged directly to the live desktop owner over `owner_ipc`, Space-aware Browser Extension Solar UI, and Aether v5.1 Web Companion & Android palette parity.
+
+### Improved
+- Simplified the main desktop app into a dedicated **Master–Detail Split Studio** with covering SQLCipher FTS5 search indexes and retired the legacy `920ms` sequential paste sleep loop in favor of zero-focus user-paced Paste Next.
+
 ## [0.7.1] - 2026-12-15
 
 ### Fixed
