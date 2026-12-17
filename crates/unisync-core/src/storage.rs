@@ -297,6 +297,12 @@ fn write_side_index(
     Ok(())
 }
 
+/// Serializes SQLCipher `Connection::open` + `PRAGMA key` + initial `sqlite_master` verification
+/// across threads so concurrent first-open calls cannot race inside libtomcrypt's process-global
+/// cipher/hash/PRNG registration (`sqlcipher_extra_init` / `sqlcipher_ltc_activate`).
+#[cfg(feature = "sqlcipher")]
+static SQLCIPHER_OPEN_LOCK: Mutex<()> = Mutex::new(());
+
 impl Storage {
     /// Opens or creates the database at `path`, applying SQLCipher encryption with `master_key`
     /// when compiled with the default `sqlcipher` feature.
@@ -304,29 +310,49 @@ impl Storage {
         if let Some(parent) = path.as_ref().parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
-        Self::init_connection(conn, master_key)
+        Self::open_and_key(|| Connection::open(path.as_ref()), master_key)
     }
 
     /// Opens an in-memory encrypted database (for fast unit/E2E tests).
     pub fn open_in_memory(master_key: &[u8; 32]) -> Result<Self, StorageError> {
-        let conn = Connection::open_in_memory()?;
-        Self::init_connection(conn, master_key)
+        Self::open_and_key(Connection::open_in_memory, master_key)
     }
 
-    fn init_connection(conn: Connection, master_key: &[u8; 32]) -> Result<Self, StorageError> {
-        #[cfg(feature = "sqlcipher")]
-        {
-            use zeroize::Zeroizing;
+    fn open_and_key<F>(open_fn: F, master_key: &[u8; 32]) -> Result<Self, StorageError>
+    where
+        F: FnOnce() -> rusqlite::Result<Connection>,
+    {
+        let conn = {
+            #[cfg(feature = "sqlcipher")]
+            let _guard = SQLCIPHER_OPEN_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            #[cfg(feature = "sqlcipher")]
             unisync_sqlcipher::init();
-            let hex_key = Zeroizing::new(hex::encode(master_key));
-            let pragma_val = Zeroizing::new(format!("x'{}'", *hex_key));
-            conn.pragma_update(None, "key", pragma_val.as_str())?;
-            // Force immediate key verification on existing DBs
-            let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
-        }
-        #[cfg(not(feature = "sqlcipher"))]
-        let _ = master_key;
+
+            let conn = open_fn()?;
+
+            #[cfg(feature = "sqlcipher")]
+            {
+                use zeroize::Zeroizing;
+                let hex_key = Zeroizing::new(hex::encode(master_key));
+                let pragma_val = Zeroizing::new(format!("x'{}'", *hex_key));
+                conn.pragma_update(None, "key", pragma_val.as_str())?;
+                // Force immediate key verification on existing DBs while libtomcrypt init lock is held
+                let _: i64 =
+                    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+            }
+            #[cfg(not(feature = "sqlcipher"))]
+            let _ = master_key;
+
+            conn
+        };
+
+        Self::init_schema(conn)
+    }
+
+    fn init_schema(conn: Connection) -> Result<Self, StorageError> {
 
         conn.execute_batch(
             r#"
@@ -4329,6 +4355,32 @@ mod tests {
         let recovered = reopened.claim_due_tasks(now_unix_ms() + 1000, 5).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, task_id);
+    }
+
+    #[test]
+    fn sqlcipher_concurrent_opens_are_thread_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let mut handles = Vec::new();
+        for idx in 0..12u8 {
+            let db_path = dir.path().join(format!("concurrent_{idx}.db"));
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let key = [idx.wrapping_add(1); 32];
+                let storage = Storage::open(&db_path, &key).expect("concurrent Storage::open");
+                storage
+                    .write_config("ping", &format!("ok-{idx}"))
+                    .expect("write_config");
+                assert_eq!(
+                    storage.read_config("ping").unwrap().as_deref(),
+                    Some(format!("ok-{idx}").as_str())
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
     }
 
     fn make_file_record(
