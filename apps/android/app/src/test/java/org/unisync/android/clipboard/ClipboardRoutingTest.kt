@@ -16,12 +16,15 @@ import android.os.PersistableBundle
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -34,7 +37,11 @@ import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.parseClipboardDownloadPolicyState
+import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.RandomAccessFile
 import java.util.Base64
 
 @RunWith(RobolectricTestRunner::class)
@@ -42,6 +49,9 @@ import java.util.Base64
 class ClipboardRoutingTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val clipboard: ClipboardManager get() = clipboardManager(context)
+
+    @After
+    fun clearCaptureCache() = ClipboardCapture.resetCacheForTesting()
 
     @Test
     fun capturesTextHtmlAndWebUriAsTextualRepresentations() {
@@ -111,6 +121,130 @@ class ClipboardRoutingTest {
     }
 
     @Test
+    fun imageIntentDataUsesTheSameUriAndHashAsDirectCopyWithoutFollowingTextOrArbitraryIntents() {
+        val uri = Uri.parse("content://fixtures/photo")
+        val image = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg")
+        val clip = ClipData.newIntent("Gallery", image)
+        val payload = capturePayload(clip)
+        assertEquals(listOf(uri), payload.attachments)
+        assertTrue("image/jpeg" in payload.advertisedTypes)
+        assertEquals(capturePayload(ClipData.newRawUri("Gallery", uri)).contentHash, payload.contentHash)
+        assertTrue(capturePayload(ClipData.newPlainText("Text", uri.toString())).attachments.isEmpty())
+        assertTrue(capturePayload(ClipData.newIntent("Other", Intent(Intent.ACTION_VIEW, uri))).attachments.isEmpty())
+        image.putExtra(SENSITIVE_EXTRA, true)
+        clipboard.setPrimaryClip(clip)
+        assertEquals(CaptureResult.SKIPPED, ClipboardCapture.read(context).second)
+        assertTrue(Intent(Intent.ACTION_SEND).apply { clipData = clip }.sharePayload().sensitive)
+    }
+
+    @Test
+    fun disablingAutoSyncWhileReadingTheImageDiscardsTheStageAndLeavesTheRevisionAvailable() = runBlocking {
+        val file = File(context.cacheDir, "photo").apply { writeBytes(byteArrayOf(-1, -40, -1, -32)) }
+        registerProvider(object : FixtureProvider() {
+            override fun getType(uri: Uri) = "image/jpeg"
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+                UniSyncPrefs.setAutomaticClipboardSync(context!!, false)
+                return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        })
+        clipboard.setPrimaryClip(ClipData.newRawUri("Gallery", Uri.parse("content://fixtures/slow")))
+        val payload = requireNotNull(ClipboardCapture.read(context).first)
+        val state = ReflectionHelpers.getStaticField<MutableStateFlow<UniSyncForegroundService.EngineState>>(
+            UniSyncForegroundService::class.java, "mutableEngineState"
+        )
+        state.value = UniSyncForegroundService.EngineState.READY
+        try {
+            val result = ClipboardCapture.capture(context, payload, "Fixture") {
+                UniSyncPrefs.automaticClipboardSync(context)
+            }
+            assertEquals(CaptureResult.PAUSED, result)
+            assertTrue(context.filesDir.resolve("clipboard-imports").listFiles().orEmpty().isEmpty())
+            assertEquals(payload, ClipboardCapture.read(context).first)
+        } finally {
+            UniSyncForegroundService.resetLifecycleForTesting()
+        }
+    }
+
+    @Test
+    fun galleryCopyFallsBackFromMissingTypedStreamAndRoutesBySignatureDespiteVendorMime() {
+        // Synthetic input at the reported size. Routing only reads the signature.
+        val bytes = byteArrayOf(-1, -40, -1, -32).copyOf(457 * 1024)
+        val source = File(context.cacheDir, "vendor-image").apply { writeBytes(bytes) }
+        val seen = mutableListOf<String>()
+        registerProvider(object : FixtureProvider() {
+            override fun getType(uri: Uri) = "application/vnd.fixture.gallery"
+            override fun getStreamTypes(uri: Uri, mimeTypeFilter: String) = arrayOf("image/jpeg")
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
+                ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY)
+
+            override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?): AssetFileDescriptor {
+                seen += mimeTypeFilter
+                if (mimeTypeFilter != "*/*") throw FileNotFoundException()
+                return AssetFileDescriptor(openFile(uri, "r"), 0, source.length())
+            }
+        })
+        val uri = Uri.parse("content://fixtures/photo")
+        clipboard.setPrimaryClip(ClipData("Gallery", arrayOf("image/jpeg"), ClipData.Item("photo.jpg", null, uri)))
+        val payload = requireNotNull(ClipboardCapture.read(context).first)
+        assertTrue(payload.text.isEmpty())
+        val staged = ClipboardCapture.stageAttachment(
+            context, payload.attachments.single(), payload.advertisedTypes, context.cacheDir
+        )
+        assertEquals("image/jpeg", seen.first())
+        assertEquals("application/vnd.fixture.gallery", staged.mimeType)
+        val routed = requireNotNull(singleDesktopImage(listOf(staged)))
+        assertEquals("image/jpeg", routed.mimeType)
+        assertArrayEquals(bytes, routed.file.readBytes())
+        assertNull(singleDesktopImage(listOf(staged, staged)))
+        ClipboardCapture.recordCaptured(context, payload.timestamp, payload.contentHash)
+        assertEquals(CaptureResult.ALREADY_CAPTURED, ClipboardCapture.read(context).second)
+    }
+
+    @Test
+    fun wildcardImageShareUsesImageStreamAndDoesNotRetryDeniedGrants() {
+        val file = File(context.cacheDir, "typed-file").apply { writeBytes(byteArrayOf(-1, -40, -1, -32)) }
+        val seen = mutableListOf<String>()
+        registerProvider(object : FixtureProvider() {
+            override fun getType(uri: Uri) = "application/vnd.fixture.gallery"
+            override fun getStreamTypes(uri: Uri, mimeTypeFilter: String) = arrayOf("text/plain", "image/jpeg")
+            override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?): AssetFileDescriptor {
+                seen += mimeTypeFilter
+                if (uri.lastPathSegment == "denied") throw SecurityException()
+                return AssetFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), 0, file.length())
+            }
+        })
+        val uri = Uri.parse("content://fixtures/virtual")
+        val payload = Intent(Intent.ACTION_SEND).apply {
+            type = "image/*"
+            putExtra(Intent.EXTRA_STREAM, uri)
+        }.sharePayload()
+        val staged = ClipboardCapture.stageAttachment(context, uri, payload.advertisedTypes, context.cacheDir)
+        assertEquals(listOf("image/jpeg"), seen)
+        assertEquals("image/jpeg", staged.mimeType)
+        assertArrayEquals(file.readBytes(), staged.file.readBytes())
+        seen.clear()
+        assertThrows(SecurityException::class.java) {
+            ClipboardCapture.stageAttachment(context, Uri.parse("content://fixtures/denied"), payload.advertisedTypes, context.cacheDir)
+        }
+        assertEquals(listOf("image/jpeg"), seen)
+        for (unsafe in listOf("file:///photo.jpg", "content://${fileProviderAuthority(context)}/private")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                ClipboardCapture.stageAttachment(context, Uri.parse(unsafe), payload.advertisedTypes, context.cacheDir)
+            }
+        }
+    }
+
+    @Test
+    fun oversizedImagesAndTextBeginningWithBmStayOnFilePath() {
+        val file = File(context.cacheDir, "test").apply { writeText("BM notes for a meeting") }
+        val attachment = LocalAttachment(file, "image/jpeg")
+        assertNull(singleDesktopImage(listOf(attachment)))
+        file.writeBytes(byteArrayOf(-1, -40, -1, -32))
+        RandomAccessFile(file, "rw").use { it.setLength(16L * 1024 * 1024 + 1) }
+        assertNull(singleDesktopImage(listOf(attachment)))
+    }
+
+    @Test
     fun streamsProviderBytesAndKeepsSameNamedAttachmentsDistinct() {
         val bytes = listOf("# First fixture\n".toByteArray(), "# Second fixture\n".toByteArray())
         val inputs = bytes.mapIndexed { index, value ->
@@ -160,6 +294,7 @@ class ClipboardRoutingTest {
         val stage = context.cacheDir.resolve("synthetic-stage").apply { mkdirs() }
         val imported = ClipboardCapture.stageAttachment(context, Uri.parse("content://fixtures/animation"), emptyList(), stage)
         assertEquals("image/gif", imported.mimeType)
+        assertNull(singleDesktopImage(listOf(imported)))
         assertNull(desktopImageBytes(imported.file))
         assertArrayEquals(gifBytes, imported.file.readBytes())
         // The fixture contains two GIF image descriptors with distinct pixel data.
@@ -401,6 +536,10 @@ class ClipboardRoutingTest {
 
     private abstract class FixtureProvider : ContentProvider() {
         override fun onCreate() = true
+        override fun query(
+            uri: Uri, projection: Array<out String>?, selection: String?,
+            selectionArgs: Array<out String>?, sortOrder: String?
+        ): MatrixCursor? = null
         override fun insert(uri: Uri, values: ContentValues?): Uri? = null
         override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
         override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0

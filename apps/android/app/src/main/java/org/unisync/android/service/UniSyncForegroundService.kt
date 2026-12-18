@@ -48,7 +48,7 @@ import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.IncomingPasteQueue
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.applyIncomingClipboard
-import org.unisync.android.clipboard.canAutoCaptureLegacy
+import org.unisync.android.clipboard.canAutoCaptureInService
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.clipboard.writeTextClip
@@ -105,14 +105,16 @@ class UniSyncForegroundService : Service() {
         }
     }
 
-    private val legacyClipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (!canAutoCaptureLegacy(UniSyncPrefs.automaticClipboardSync(this))) return@OnPrimaryClipChangedListener
-        val (clip, _) = ClipboardCapture.read(this)
-        if (clip != null) scope.launch {
-            if (!canAutoCaptureLegacy(UniSyncPrefs.automaticClipboardSync(this@UniSyncForegroundService))) {
-                return@launch
-            }
-            ClipboardCapture.capture(this@UniSyncForegroundService, clip, "Android")
+    private fun canObserveCopies(): Boolean =
+        !destroyed.get() && !stoppedByUser.get() && canAutoCaptureInService(this)
+
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (!canObserveCopies()) return@OnPrimaryClipChangedListener
+        val initial = ClipboardCapture.read(this)
+        scope.launch(Dispatchers.Main.immediate) {
+            val context = this@UniSyncForegroundService
+            val (clip, _) = ClipboardCapture.retryEmptyRead(context, initial, ::canObserveCopies)
+            if (clip != null) ClipboardCapture.capture(context, clip, "Android", ::canObserveCopies)
         }
     }
 
@@ -207,9 +209,9 @@ class UniSyncForegroundService : Service() {
 
         UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            clipboardManager(this).addPrimaryClipChangedListener(legacyClipboardListener)
-        }
+        // The selected IME's service can be unbound while Gallery has no text field.
+        clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
+        observingClipboard = true
 
         scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
@@ -469,8 +471,9 @@ class UniSyncForegroundService : Service() {
             receiverRegistered = false
         }
         UniSyncPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            clipboardManager(this).removePrimaryClipChangedListener(legacyClipboardListener)
+        if (observingClipboard) {
+            observingClipboard = false
+            clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
         }
         scope.cancel()
         markDestroyed()
@@ -627,6 +630,10 @@ class UniSyncForegroundService : Service() {
         private val clipboardAccessVersion = MutableStateFlow(0L)
         private val mainHasClipboardFocus = AtomicBoolean(false)
         private val stoppedByUser = AtomicBoolean(false)
+
+        // Both service lifecycles and clipboard callbacks run on the main thread.
+        internal var observingClipboard = false
+            private set
 
         internal fun reportMainClipboardFocus(hasFocus: Boolean) {
             if (!mainHasClipboardFocus.compareAndSet(!hasFocus, hasFocus)) return

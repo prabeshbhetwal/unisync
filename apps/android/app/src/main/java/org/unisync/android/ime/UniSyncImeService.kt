@@ -82,7 +82,10 @@ class UniSyncImeService : InputMethodService() {
     private var e2eeLabel: TextView? = null
     private var showPinned = false
     private var refreshJob: Job? = null
-    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureCurrentClipboard() }
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        // Only one observer reads a change. Keep the IME as the fallback when sync isn't running.
+        if (!UniSyncForegroundService.observingClipboard) captureCurrentClipboard()
+    }
 
     private fun systemDark(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -334,7 +337,10 @@ class UniSyncImeService : InputMethodService() {
                 clip == null -> readResult
                 !UniSyncForegroundService.startFromDefaultKeyboard(this@UniSyncImeService, explicit = announce) ->
                     CaptureResult.UNAVAILABLE
-                else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard")
+                else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard") {
+                    announce || (UniSyncPrefs.automaticClipboardSync(this@UniSyncImeService) &&
+                        isUniSyncKeyboardDefault(this@UniSyncImeService))
+                }
             }
             if (announce) Toast.makeText(this@UniSyncImeService, result.message, Toast.LENGTH_SHORT).show()
         }

@@ -68,6 +68,21 @@ fn signed_rule_bytes(
 // it independently even for manual downloads and unlimited rules.
 const MAX_MANIFEST_BYTES: u64 = 8 * MIB;
 
+// Never derive a filename from an arbitrary (possibly remote) MIME suffix.
+pub(super) fn image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/tiff" => "tiff",
+        "image/bmp" => "bmp",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        _ => "bin",
+    }
+}
+
 pub(super) fn spilled_manifest(record: &PasteRecord) -> Result<Option<&BlobRef>, &'static str> {
     let mut reps = record
         .representations
@@ -415,15 +430,7 @@ impl UniSyncEngine {
         if blob.total_size_bytes <= DEFAULT_LOCAL_REF_THRESHOLD_BYTES {
             return None;
         }
-        let ext = match image.mime_type.as_str() {
-            "image/png" => "png",
-            "image/jpeg" | "image/jpg" => "jpg",
-            "image/tiff" => "tiff",
-            "image/bmp" => "bmp",
-            "image/webp" => "webp",
-            "image/gif" => "gif",
-            _ => "bin",
-        };
+        let ext = image_extension(&image.mime_type);
         let mut file = record.clone();
         file.primary_type = PasteType::File;
         let mut rep = image.clone();
@@ -447,6 +454,28 @@ impl UniSyncEngine {
                     .effective
                     .allows_attachment(bytes)
         })
+    }
+
+    /// Resolve a previously announced image only if this exact revision is still
+    /// visible, allowed and cached. A background download alone is not a live copy.
+    pub fn downloaded_clipboard_image(
+        &self,
+        item: Uuid,
+        revision: HlcTimestamp,
+    ) -> Option<PasteRecord> {
+        let (record, space) = self
+            .storage
+            .get_visible_item_with_space(item, now_unix_ms())
+            .ok()??;
+        if record.primary_type != PasteType::Image
+            || record.updated_hlc != revision
+            || !crate::spaces::can_sync_space_to_peer(space, self.local_allowed_spaces())
+            || !self.can_auto_download_clipboard(&record)
+            || !self.bundle_available(attachment(&record)?.0)
+        {
+            return None;
+        }
+        Some(record)
     }
 
     pub fn clipboard_item_kept_offline(&self, item: Uuid) -> bool {

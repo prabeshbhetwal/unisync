@@ -15,7 +15,7 @@ data class CaptureLayers(
 
 enum class CaptureCoverage(val label: String, val explanation: String) {
     KEYBOARD(
-        "Clipboard switcher active",
+        "Keyboard enabled",
         "UniSync Clipboard Keyboard is enabled for one-tap history pasting and grabbing from any text field — tap ⌨ anytime to return to your typing keyboard."
     ),
     SHORTCUTS(

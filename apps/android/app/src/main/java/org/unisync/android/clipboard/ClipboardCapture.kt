@@ -21,9 +21,11 @@ import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
+import kotlin.UnsupportedOperationException
 
 internal data class ClipText(val text: String, val html: String? = null)
 
@@ -41,6 +43,7 @@ internal enum class CaptureResult(val message: String) {
     ALREADY_CAPTURED("This clipboard is already in UniSync"),
     EMPTY("No readable clipboard content. Try Share → UniSync in the source app."),
     SKIPPED("UniSync copies and clips marked sensitive are skipped"),
+    PAUSED("Automatic clipboard capture paused"),
     UNREADABLE("Couldn't read the attachment. Share the original through Share → UniSync."),
     UNAVAILABLE("UniSync is unavailable. Open the app and try again."),
     FAILED("Couldn't add this clip to UniSync")
@@ -55,6 +58,10 @@ internal fun clipboardManager(context: Context): ClipboardManager =
 
 internal fun ClipDescription.shouldSkipCapture(): Boolean =
     extras?.run { getBoolean(OWN_CLIP_EXTRA) || getBoolean(SENSITIVE_EXTRA) } == true
+
+private fun Intent.shouldSkipCapture(): Boolean =
+    getBooleanExtra(SENSITIVE_EXTRA, false) || getBooleanExtra(OWN_CLIP_EXTRA, false) ||
+        clipData?.description?.shouldSkipCapture() == true
 
 private fun ClipDescription.types(): List<String> =
     (0 until mimeTypeCount).map(::getMimeType)
@@ -149,10 +156,21 @@ internal fun capturePayload(
 ): CapturePayload {
     val uris = sharedUris.toMutableList()
     val texts = mutableListOf<ClipText>()
+    val types = (listOfNotNull(declaredType) + clip?.description?.types().orEmpty()).toMutableList()
     if (sharedText != null) texts += sharedText
     for (index in 0 until (clip?.itemCount ?: 0)) {
         val item = checkNotNull(clip).getItemAt(index)
-        val uri = item.uri
+        // Android can grant the data URI of a clipboard Intent, too. Never launch the
+        // Intent, follow arbitrary extras, or reinterpret a text string as a URI.
+        val imageIntent = item.intent?.takeIf {
+            item.uri == null && it.data?.scheme == "content" &&
+                (it.type?.startsWith("image/", ignoreCase = true) == true || clip.description.hasMimeType("image/*"))
+        }
+        if (imageIntent?.shouldSkipCapture() == true) {
+            return CapturePayload(emptyList(), emptyList(), emptyList(), sensitive = true)
+        }
+        imageIntent?.type?.let { types += it }
+        val uri = item.uri ?: imageIntent?.data
         if (uri != null && !uri.isWebLink()) {
             uris += uri
         } else {
@@ -171,7 +189,7 @@ internal fun capturePayload(
     return CapturePayload(
         attachments = attachments,
         text = finalText,
-        advertisedTypes = (listOfNotNull(declaredType) + clip?.description?.types().orEmpty()).distinct(),
+        advertisedTypes = types.distinct(),
         timestamp = timestamp,
         contentHash = computePayloadHash(attachments, finalText)
     )
@@ -192,9 +210,8 @@ internal fun Intent.sharePayload(): CapturePayload {
     val text = getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let {
         ClipText(it, getStringExtra(Intent.EXTRA_HTML_TEXT))
     }
-    return capturePayload(clipData, streams, text, type).copy(
-        sensitive = getBooleanExtra(SENSITIVE_EXTRA, false) || clipData?.description?.shouldSkipCapture() == true
-    )
+    val payload = capturePayload(clipData, streams, text, type)
+    return payload.copy(sensitive = payload.sensitive || shouldSkipCapture())
 }
 
 internal object ClipboardCapture {
@@ -250,6 +267,7 @@ internal object ClipboardCapture {
             val clip = manager.primaryClip ?: return null to CaptureResult.EMPTY
             if (clip.description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
             val payload = capturePayload(clip, timestamp = clip.description.timestamp)
+            if (payload.sensitive) return null to CaptureResult.SKIPPED
             if (payload.timestamp <= 0L && payload.contentHash.isNotEmpty()) {
                 ZeroTimestampTracker.observeIfNew(context, payload.contentHash)
                 if (alreadyCapturedPayload(context, payload)) {
@@ -270,12 +288,19 @@ internal object ClipboardCapture {
         return if (canRead()) read(context) else initial
     }
 
-    suspend fun capture(context: Context, payload: CapturePayload, source: String): CaptureResult =
+    suspend fun capture(
+        context: Context,
+        payload: CapturePayload,
+        source: String,
+        canCapture: () -> Boolean = { true }
+    ): CaptureResult =
         withContext(Dispatchers.IO) {
             if (payload.sensitive) return@withContext CaptureResult.SKIPPED
             if (payload.attachments.isEmpty() && payload.text.isEmpty()) return@withContext CaptureResult.EMPTY
             if (!UniSyncForegroundService.awaitEngine()) return@withContext CaptureResult.UNAVAILABLE
             captureLock.withLock {
+                // The keyboard or automatic sync setting can change during engine startup.
+                if (!canCapture()) return@withLock CaptureResult.PAUSED
                 if (alreadyCapturedPayload(context, payload)) {
                     return@withLock CaptureResult.ALREADY_CAPTURED
                 }
@@ -283,7 +308,7 @@ internal object ClipboardCapture {
                     if (payload.attachments.isEmpty()) {
                         engineResult(payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) })
                     } else {
-                        captureAttachments(context, payload, source)
+                        captureAttachments(context, payload, source, canCapture)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -297,7 +322,12 @@ internal object ClipboardCapture {
             }
         }
 
-    private fun captureAttachments(context: Context, payload: CapturePayload, source: String): CaptureResult {
+    private fun captureAttachments(
+        context: Context,
+        payload: CapturePayload,
+        source: String,
+        canCapture: () -> Boolean
+    ): CaptureResult {
         // The engine keeps files above its cache threshold as local references. Stage them in filesDir.
         val root = File(context.filesDir, "clipboard-imports").apply { mkdirs() }
         val stage = Files.createTempDirectory(root.toPath(), "capture-").toFile()
@@ -309,18 +339,15 @@ internal object ClipboardCapture {
             } catch (_: Exception) {
                 return CaptureResult.UNREADABLE
             }
-            val attachment = staged.singleOrNull()
-            if (attachment != null &&
-                (attachment.mimeType.startsWith("image/") || attachment.mimeType == "application/octet-stream")
-            ) {
+            // A slow provider can outlive the user's opt-in. Discard the stage without
+            // recording the revision so the user can still share the same image later.
+            if (!canCapture()) return CaptureResult.PAUSED
+            singleDesktopImage(staged)?.let { image ->
                 // Pass staged file path straight to Rust (`nativeCaptureImageFile`) to avoid
                 // allocating a duplicate multi-megabyte ByteArray on the JVM heap.
-                val imageMime = desktopImageMimeForFile(attachment.file)
-                if (imageMime != null) {
-                    return engineResult(
-                        listOf(UniSyncBridge.captureImageFile(attachment.file.absolutePath, imageMime, source))
-                    )
-                }
+                return engineResult(
+                    listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source))
+                )
             }
             // If JNI fails after committing, let maintenance check the persisted
             // source paths before it removes anything from this stage.
@@ -344,7 +371,8 @@ internal object ClipboardCapture {
     internal fun stageAttachment(context: Context, uri: Uri, advertised: List<String>, stage: File): LocalAttachment {
         val resolver = context.contentResolver
         // Only Android-granted content URIs are accepted from other apps.
-        require(uri.scheme == "content" && uri.authority?.substringAfter('@') != fileProviderAuthority(context))
+        val authority = uri.authority?.substringAfterLast('@')
+        require(uri.scheme == "content" && !authority.isNullOrBlank() && authority != fileProviderAuthority(context))
         val name = runCatching {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { if (it.moveToFirst()) it.getString(0) else null }
@@ -352,16 +380,29 @@ internal object ClipboardCapture {
         val providerType = runCatching { resolver.getType(uri) }.getOrNull()
         val offered = runCatching { resolver.getStreamTypes(uri, "*/*").orEmpty().mapNotNull(::concreteMime) }
             .getOrDefault(emptyList())
-        val typed = advertised.firstNotNullOfOrNull { concreteMime(it)?.takeIf(offered::contains) }
-        val raw = if (typed == null) {
-            try {
-                resolver.openInputStream(uri)
-            } catch (_: FileNotFoundException) {
-                null
-            }
-        } else null
-        val mime = typed ?: incomingMime(providerType.takeIf { raw != null }, offered, name, advertised)
-        val stream = raw ?: resolver.openTypedAssetFileDescriptor(uri, mime, null)?.createInputStream()
+        val imageProvider = providerType?.startsWith("image/", ignoreCase = true) == true
+        val imageRequested = imageProvider || advertised.any { it.startsWith("image/", ignoreCase = true) }
+        val candidates = if (imageRequested) offered.filter { it.startsWith("image/") } else offered
+        val requested = advertised.firstNotNullOfOrNull { concreteMime(it)?.takeIf(candidates::contains) }
+        // Prefer the original bytes of real images (including animated formats). Virtual
+        // documents can expose an image alongside a text or other representation.
+        val preferred = when {
+            imageProvider -> null
+            imageRequested -> requested ?: candidates.firstOrNull()
+            else -> requested
+        }
+        fun openTyped(type: String) = tryOpenStream {
+            resolver.openTypedAssetFileDescriptor(uri, type, null)?.createInputStream()
+        }
+        val typed = preferred?.let(::openTyped)
+        val raw = if (typed == null) tryOpenStream { resolver.openInputStream(uri) } else null
+        val mime = if (typed != null) checkNotNull(preferred) else incomingMime(
+            providerType.takeIf { raw != null || (imageProvider && candidates.isEmpty()) },
+            candidates, name, advertised
+        )
+        val stream = typed ?: raw
+            ?: mime.takeUnless { it == preferred }?.let(::openTyped)
+            ?: (if (imageRequested) openTyped("image/*") else null)
             ?: throw FileNotFoundException()
         val fileName = attachmentName(name, "attachment", mime)
         var file = File(stage, fileName)
@@ -380,6 +421,22 @@ internal object ClipboardCapture {
         results.all { it.optJSONObject("data")?.optBoolean("suppressed") == true } -> CaptureResult.SKIPPED
         else -> CaptureResult.CAPTURED
     }
+}
+
+// Missing representations are recoverable. A denied URI grant must end the import.
+private inline fun tryOpenStream(open: () -> InputStream?): InputStream? = try {
+    open()
+} catch (_: FileNotFoundException) {
+    null
+} catch (_: UnsupportedOperationException) {
+    null
+}
+
+/** Some Gallery providers advertise a vendor or text MIME for an image. Trust the bytes. */
+internal fun singleDesktopImage(attachments: List<LocalAttachment>): LocalAttachment? {
+    val attachment = attachments.singleOrNull() ?: return null
+    val mime = desktopImageMimeForFile(attachment.file) ?: return null
+    return attachment.copy(mimeType = mime)
 }
 
 /** Inspects only the 16-byte image header without loading the full image into the JVM heap. */
@@ -401,13 +458,17 @@ internal fun desktopImageMime(header: ByteArray): String? = when {
     header.size >= 3 && header[0] == (-1).toByte() && header[1] == (-40).toByte() && header[2] == (-1).toByte() -> "image/jpeg"
     header.size >= 4 && (header.copyOf(4).contentEquals(byteArrayOf(73, 73, 42, 0)) ||
         header.copyOf(4).contentEquals(byteArrayOf(77, 77, 0, 42))) -> "image/tiff"
-    header.size >= 2 && header[0] == 66.toByte() && header[1] == 77.toByte() -> "image/bmp"
+    // A text file beginning with "BM" isn't a bitmap. Check the reserved header fields.
+    header.size >= 14 && header[0] == 66.toByte() && header[1] == 77.toByte() &&
+        (6..9).all { header[it] == 0.toByte() } -> "image/bmp"
     else -> null
 }
 
 private fun concreteMime(mime: String?): String? =
     mime?.substringBefore(';')?.trim()?.lowercase()?.takeIf {
-        '/' in it && '*' !in it && it !in listOf("application/octet-stream", "text/uri-list", "vnd.android.document/directory")
+        '/' in it && '*' !in it && it !in listOf(
+            "application/octet-stream", "text/uri-list", ClipDescription.MIMETYPE_TEXT_INTENT, "vnd.android.document/directory"
+        )
     }
 
 internal fun incomingMime(provider: String?, streams: List<String>, name: String?, advertised: List<String>): String {

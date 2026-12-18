@@ -335,7 +335,7 @@ private func extractSnapshotImage(
     return nil
 }
 
-private func decodeImageForWrite(_ data: Data) -> (cgImage: CGImage, mime: String, uti: String)? {
+private func decodeImageForWrite(_ data: Data) -> (uti: String, companionPng: Data?)? {
     guard let src = CGImageSourceCreateWithData(data as CFData, nil),
           CGImageSourceGetCount(src) > 0,
           let sourceType = CGImageSourceGetType(src) as String?,
@@ -345,7 +345,28 @@ private func decodeImageForWrite(_ data: Data) -> (cgImage: CGImage, mime: Strin
           cgImage.height > 0 else {
         return nil
     }
-    return (cgImage, mapped.mime, mapped.uti)
+    // Keep the exact original. PNG-preferring paste targets also need a bitmap
+    // representation. Bound the extra work by decoded pixels, not file size.
+    if mapped.uti == "com.microsoft.bmp" {
+        return (mapped.uti, encodeCGImageAsPNG(cgImage))
+    }
+    if mapped.uti == "public.png" || cgImage.width > (16 * 1024 * 1024) / cgImage.height {
+        return (mapped.uti, nil)
+    }
+    let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+    let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+    if orientation == 1 {
+        return (mapped.uti, encodeCGImageAsPNG(cgImage))
+    }
+    // Camera JPEGs often store rotation in EXIF. Bake it into the PNG pixels
+    // at full resolution without changing the native data or copying metadata.
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: max(cgImage.width, cgImage.height)
+    ]
+    let upright = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
+    return (mapped.uti, upright.flatMap(encodeCGImageAsPNG))
 }
 
 private func collectLocalFilePaths(_ pb: NSPasteboard) -> [String] {
@@ -719,9 +740,7 @@ public func unisync_macos_pb_write_image(
     }
     let _ = stringFromBytes(utiPtr, utiLen)
 
-    // For BMP payloads (e.g. from Windows CF_DIB), transcode a companion PNG slot off the main thread
-    // so Chromium/Electron/Notes apps on macOS can paste while BMP-aware apps receive exact BMP.
-    let companionPng: Data? = (decoded.uti == "com.microsoft.bmp") ? encodeCGImageAsPNG(decoded.cgImage) : nil
+    let companionPng = decoded.companionPng
     let originData = dataFromBytes(originPtr, originLen) ?? Data("unisync".utf8)
     let targetUti = decoded.uti
 

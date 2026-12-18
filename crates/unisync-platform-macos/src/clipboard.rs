@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -22,9 +22,9 @@ use unisync_core::{
     evaluate_capture_policy, CaptureDecision, ClipboardDownloadMode, ClipboardProbe, EngineEvent,
     PrivacyPolicyConfig, SearchFilter, UniSyncEngine,
 };
-use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncEvents};
+use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncEvents, ClipboardSyncSession};
 use unisync_protocol::{
-    validate_relative_path, DeviceId, FileEntry, PasteRecord, PasteType, PlatformKind,
+    validate_relative_path, DeviceId, FileEntry, HlcTimestamp, PasteRecord, PasteType, PlatformKind,
 };
 use uuid::Uuid;
 
@@ -1571,6 +1571,51 @@ async fn prepare_passive_macos_remote_write(
     }
 }
 
+// A download can finish after the live fetch fails. Remember only the latest
+// live revision, never its bytes or an owning reference to the sync session.
+struct PendingImage {
+    item: Uuid,
+    revision: HlcTimestamp,
+    change_count: i64,
+    session: Weak<ClipboardSyncSession>,
+    deadline: Instant,
+}
+
+impl PendingImage {
+    fn resolve(
+        pending: &mut Option<Self>,
+        engine: &UniSyncEngine,
+        event: EngineEvent,
+    ) -> Option<(PasteRecord, Option<Self>)> {
+        match event {
+            EngineEvent::RemotePasteReceived(record) => {
+                *pending = None;
+                Some((record, None))
+            }
+            EngineEvent::ClipboardDownloadAvailabilityChanged(id) => {
+                // Availability alone is history-only. Consume a matching failed
+                // live fetch once, without resetting its pasteboard baseline.
+                let image = pending.take_if(|p| p.item == id)?;
+                let record = engine.downloaded_clipboard_image(id, image.revision)?;
+                Some((record, Some(image)))
+            }
+            EngineEvent::ClipboardDownloadPolicyChanged
+            | EngineEvent::SpacesChanged(_)
+            | EngineEvent::CircleUpdated { .. } => {
+                *pending = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn can_retry(&self, session: &Arc<ClipboardSyncSession>, change_count: i64) -> bool {
+        self.change_count == change_count
+            && Instant::now() < self.deadline
+            && self.session.ptr_eq(&Arc::downgrade(session))
+    }
+}
+
 async fn run_remote_paste_applier(
     engine: Arc<UniSyncEngine>,
     staging_root: PathBuf,
@@ -1578,6 +1623,7 @@ async fn run_remote_paste_applier(
     mut events: ClipboardSyncEvents,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut pending: Option<PendingImage> = None;
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -1589,15 +1635,22 @@ async fn run_remote_paste_applier(
                 let Some((event, session)) = ev else { break };
                 match event {
                     EngineEvent::LocalPasteCaptured(local_rec) => {
+                        pending = None;
                         poller_state
                             .lock()
                             .expect("poller state lock")
                             .record_local_hlc(local_rec.updated_hlc);
                     }
-                    EngineEvent::RemotePasteReceived(record) => {
+                    event => {
+                        let Some((record, retry)) = PendingImage::resolve(&mut pending, &engine, event) else {
+                            continue;
+                        };
                         // 1. Local pasteboard sequence/revision check FIRST (before collecting
                         //    text or pulling any remote image/file bytes).
                         let Some(baseline_cc) = session.commit(current_change_count) else { continue };
+                        if retry.as_ref().is_some_and(|p| !p.can_retry(&session, baseline_cc)) {
+                            continue;
+                        }
                         if let Err(reason) = poller_state
                             .lock()
                             .expect("poller state lock")
@@ -1627,12 +1680,24 @@ async fn run_remote_paste_applier(
 
                         let file_image = UniSyncEngine::large_image_file(&record);
                         let native_record = file_image.as_ref().unwrap_or(&record);
+                        let started = Instant::now();
                         let Some(prepared) = session
                             .while_active(prepare_passive_macos_remote_write(&engine, native_record))
                             .await else { continue };
                         let prepared = match prepared {
                             Ok(prepared) => prepared,
                             Err(err) => {
+                                if retry.is_none() && native_record.primary_type == PasteType::Image
+                                    && matches!(err, PlatformError::Engine(_))
+                                {
+                                    pending = Some(PendingImage {
+                                        item: record.id,
+                                        revision: record.updated_hlc,
+                                        change_count: baseline_cc,
+                                        session: Arc::downgrade(&session),
+                                        deadline: started + Duration::from_secs(15),
+                                    });
+                                }
                                 warn!(
                                     item_id = %record.id,
                                     error = %err,
@@ -1651,7 +1716,15 @@ async fn run_remote_paste_applier(
                                 );
                                 return;
                             }
+                            if retry.as_ref().is_some_and(|image| {
+                                engine.downloaded_clipboard_image(image.item, image.revision).is_none()
+                            }) {
+                                return;
+                            }
                             let current_cc = current_change_count();
+                            if retry.as_ref().is_some_and(|p| !p.can_retry(&session, current_cc)) {
+                                return;
+                            }
                             if let Err(reason) = poller_state
                                 .lock()
                                 .expect("poller state lock")
@@ -1719,7 +1792,6 @@ async fn run_remote_paste_applier(
                             }
                         });
                     }
-                    _ => {}
                 }
             }
         }
@@ -1759,4 +1831,70 @@ pub fn clean_staging_item(staging_root: &Path, item_id: Uuid) -> std::io::Result
         fs::remove_dir_all(dir)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unisync_core::EngineConfig;
+
+    #[tokio::test]
+    async fn image_retry_requires_the_original_live_copy_and_unchanged_pasteboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::default_for(
+            dir.path().to_owned(),
+            "Test Mac".into(),
+            PlatformKind::MacOs,
+        );
+        config.bind_addr = "127.0.0.1:0".parse().unwrap();
+        config.enable_mdns = false;
+        config.enable_iroh = false;
+        let engine = UniSyncEngine::start(config).await.unwrap();
+        let sync = AutomaticClipboardSync::new(engine.clone(), true);
+        let session = sync.session().unwrap();
+        let record = engine
+            .capture_local_image(
+                vec![1; 100],
+                "image/jpeg".into(),
+                None,
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let failed = || PendingImage {
+            item: record.id,
+            revision: record.updated_hlc,
+            change_count: 42,
+            session: Arc::downgrade(&session),
+            deadline: Instant::now() + Duration::from_secs(15),
+        };
+        let downloaded = EngineEvent::ClipboardDownloadAvailabilityChanged(record.id);
+        let mut pending = Some(failed());
+        let other = EngineEvent::ClipboardDownloadAvailabilityChanged(Uuid::new_v4());
+        assert!(PendingImage::resolve(&mut pending, &engine, other).is_none());
+        let (_, retry) = PendingImage::resolve(&mut pending, &engine, downloaded.clone()).unwrap();
+        let mut retry = retry.unwrap();
+        assert!(retry.can_retry(&session, 42));
+        assert!(!retry.can_retry(&session, 43));
+        assert!(PendingImage::resolve(&mut pending, &engine, downloaded.clone()).is_none());
+
+        pending = Some(failed());
+        let changed = EngineEvent::ClipboardDownloadPolicyChanged;
+        assert!(PendingImage::resolve(&mut pending, &engine, changed).is_none());
+        assert!(PendingImage::resolve(&mut pending, &engine, downloaded).is_none());
+        pending = Some(failed());
+        let next = EngineEvent::RemotePasteReceived(record.clone());
+        assert!(PendingImage::resolve(&mut pending, &engine, next).unwrap().1.is_none());
+        assert!(pending.is_none());
+
+        sync.set_enabled(false, || {});
+        sync.set_enabled(true, || {});
+        assert!(!retry.can_retry(&sync.session().unwrap(), 42));
+        retry.deadline = Instant::now();
+        assert!(!retry.can_retry(&session, 42));
+        engine.shutdown();
+    }
 }

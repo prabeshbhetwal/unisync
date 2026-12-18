@@ -135,10 +135,14 @@ fun CaptureScreen(
                 CaptureCoverage.BASIC -> PillStyle.INFO to UniSyncIcons.CheckCircle
             }
             val coverageLabel = if (prefs.automaticClipboardSync) coverage.label else "Automatic sync off"
-            val coverageExplanation = if (prefs.automaticClipboardSync) {
-                coverage.explanation
-            } else {
-                "Automatic capture and automatic Paste are off on this device. Use Share, the Quick Settings tile, or Grab current clipboard now to sync manually."
+            val coverageExplanation = when {
+                !prefs.automaticClipboardSync ->
+                    "Automatic capture and automatic Paste are off. Use Share → UniSync, the Quick Settings tile, or Grab current clipboard now."
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> coverage.explanation
+                layers.imeDefault ->
+                    "With the UniSync keyboard selected and background sync running, UniSync can capture copies in other apps. If a photo is missing, use Share → UniSync in Gallery."
+                else ->
+                    "Android blocks background clipboard reads unless UniSync is your selected keyboard. In Gallery, use Share → UniSync or tap the Sync Clipboard tile after copying."
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -222,7 +226,7 @@ fun CaptureScreen(
                 description = "A fast secondary clipboard-switcher panel (no letter keys). Keep your usual typing keyboard, switch to UniSync from the keyboard globe to paste history or grab a clip, then tap ⌨ to return in one tap.",
                 statusText = when {
                     !ime.imeEnabled -> "Not enabled"
-                    ime.imeDefault -> "Open now"
+                    ime.imeDefault -> "Selected"
                     else -> "Ready in switcher"
                 },
                 statusStyle = if (ime.imeEnabled) PillStyle.SUCCESS else PillStyle.NEUTRAL,

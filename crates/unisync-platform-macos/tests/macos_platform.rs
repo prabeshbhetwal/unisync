@@ -98,6 +98,27 @@ fn pasteboard_write_with_origin_marker_evaluates_to_ignore() {
 }
 
 #[test]
+fn gallery_jpeg_offers_native_data_and_a_readable_png_on_the_same_copy() {
+    let _lock = pasteboard_test_mutex().blocking_lock();
+    let _backup = PasteboardBackupGuard::capture();
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(64, 48)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    write_image_with_origin("gallery", jpeg.get_ref(), "image/jpeg").unwrap();
+
+    let snapshot = read_pasteboard_snapshot().unwrap();
+    let formats = &snapshot.probe.advertised_formats;
+    for expected in ["public.jpeg", "public.png", UNISYNC_ORIGIN_PASTEBOARD_TYPE] {
+        assert!(formats.iter().any(|format| format == expected));
+    }
+    let image = snapshot.image.unwrap();
+    assert_eq!(image.mime_type, "image/png");
+    assert_eq!((image.width, image.height), (Some(64), Some(48)));
+    assert!(image::load_from_memory(&image.bytes).is_ok());
+}
+
+#[test]
 fn pasteboard_raw_png_preserves_hidpi_dimensions_and_origin_marker() {
     let _lock = pasteboard_test_mutex().blocking_lock();
     let _backup = PasteboardBackupGuard::capture();

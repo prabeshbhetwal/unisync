@@ -1,13 +1,16 @@
 package org.unisync.android.clipboard
 
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.os.Looper
 import android.os.PersistableBundle
+import android.provider.Settings
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
@@ -26,6 +29,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowToast
 import org.robolectric.util.ReflectionHelpers
+import org.unisync.android.ime.UniSyncImeService
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.service.quickTileCaptureIntent
@@ -95,13 +99,77 @@ class AutomaticClipboardSyncAndTileTest {
         assertFalse(canAutoCaptureOnFocus(automaticSync = true, autoCaptureOnOpen = false))
         assertTrue(canAutoCaptureOnFocus(automaticSync = true, autoCaptureOnOpen = true))
 
-        assertFalse(canAutoCaptureLegacy(automaticSync = false))
-        assertTrue(canAutoCaptureLegacy(automaticSync = true))
-
         assertFalse(canAutoCaptureFromDefaultIme(automaticSync = false, explicit = false))
         assertTrue(canAutoCaptureFromDefaultIme(automaticSync = false, explicit = true))
         assertTrue(canAutoCaptureFromDefaultIme(automaticSync = true, explicit = false))
         assertTrue(canAutoCaptureFromDefaultIme(automaticSync = true, explicit = true))
+    }
+
+    @Test
+    fun serviceRequiresSelectedUniSyncKeyboardUnlockedDeviceAndAutomaticSync() {
+        val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        keyguard.setIsDeviceLocked(false)
+        fun selectKeyboard(component: String) {
+            Settings.Secure.putString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, component)
+        }
+        selectKeyboard("other.example/.Keyboard")
+        assertFalse(canAutoCaptureInService(context))
+        selectKeyboard(ComponentName(context, UniSyncImeService::class.java).flattenToShortString())
+        assertTrue(canAutoCaptureInService(context))
+        UniSyncPrefs.setAutomaticClipboardSync(context, false)
+        assertFalse(canAutoCaptureInService(context))
+        UniSyncPrefs.setAutomaticClipboardSync(context, true)
+        keyguard.setIsDeviceLocked(true)
+        assertFalse(canAutoCaptureInService(context))
+        keyguard.setIsDeviceLocked(false)
+        selectKeyboard("other.example/.Keyboard")
+        assertFalse(canAutoCaptureInService(context))
+    }
+
+    @Test
+    fun runningServiceObservesGalleryCopyWithDefaultKeyboardUnbound() {
+        UniSyncForegroundService.profileDirectory(context).mkdirs()
+        ClipboardCapture.resetCacheForTesting()
+        // Simulate a zero-timestamp device so we can observe a read without starting JNI.
+        val zeroTimestamp = ClipboardManager.OnPrimaryClipChangedListener {
+            ReflectionHelpers.callInstanceMethod<Void>(
+                clipboard.primaryClipDescription,
+                "setTimestamp",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, 0L)
+            )
+        }
+        clipboard.addPrimaryClipChangedListener(zeroTimestamp)
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).create()
+        try {
+            assertTrue(UniSyncForegroundService.observingClipboard)
+            val image = ClipData.newRawUri("Gallery", Uri.parse("content://fixtures/unbound"))
+            clipboard.setPrimaryClip(image)
+            assertTrue(UniSyncPrefs.lastObservedZeroTsHash(context).isEmpty())
+
+            Settings.Secure.putString(
+                context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
+                ComponentName(context, UniSyncImeService::class.java).flattenToString()
+            )
+            clipboard.setPrimaryClip(image)
+            assertEquals(computeClipHash(image), UniSyncPrefs.lastObservedZeroTsHash(context))
+
+            UniSyncPrefs.setAutomaticClipboardSync(context, false)
+            clipboard.setPrimaryClip(ClipData.newRawUri("Gallery", Uri.parse("content://fixtures/disabled")))
+            assertEquals(computeClipHash(image), UniSyncPrefs.lastObservedZeroTsHash(context))
+        } finally {
+            service.destroy()
+            clipboard.removePrimaryClipChangedListener(zeroTimestamp)
+            ClipboardCapture.resetCacheForTesting()
+        }
+        assertFalse(UniSyncForegroundService.observingClipboard)
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun legacyClipboardStillWorksWithoutSelectingTheKeyboard() {
+        assertTrue(canAutoCaptureInService(context))
+        UniSyncPrefs.setAutomaticClipboardSync(context, false)
+        assertFalse(canAutoCaptureInService(context))
     }
 
     @Test
