@@ -75,7 +75,6 @@ object OtpNotificationManager {
         val copyIntent = Intent(appContext, OtpNotificationActionReceiver::class.java).apply {
             action = OtpNotificationActionReceiver.ACTION_COPY_OTP
             putExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID, item.id)
-            putExtra(OtpNotificationActionReceiver.EXTRA_OTP_CODE, otp.normalizedCode)
             putExtra(OtpNotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
         }
         val copyPi = PendingIntent.getBroadcast(

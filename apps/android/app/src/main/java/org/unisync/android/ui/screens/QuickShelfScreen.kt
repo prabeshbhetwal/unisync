@@ -142,6 +142,7 @@ import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.summarizeJsonLocally
+import org.unisync.android.ui.theme.SHELF_DEVICE_TINTS
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncMicro
 import org.unisync.android.ui.theme.UniSyncSpacing
@@ -151,25 +152,6 @@ import java.util.Locale
 // =============================================================================
 // 1. Hardware Tint Palette & Quick Shelf Domain Models (Desktop Parity · PRO-81)
 // =============================================================================
-
-internal data class ShelfDeviceTintSpec(
-    val slot: Int,
-    val name: String,
-    val dark: Color,
-    val light: Color
-)
-
-/** Deterministic 8-slot hardware tint palette matching desktop `DEVICE_TINTS` (`CD-13`). */
-internal val SHELF_DEVICE_TINTS: List<ShelfDeviceTintSpec> = listOf(
-    ShelfDeviceTintSpec(0, "Periwinkle", Color(0xFF8EA0FF), Color(0xFF3F4CD3)),
-    ShelfDeviceTintSpec(1, "Coral Copper", Color(0xFFFB9A65), Color(0xFFB84B14)),
-    ShelfDeviceTintSpec(2, "Orchid Violet", Color(0xFFC49BFF), Color(0xFF6D3CC9)),
-    ShelfDeviceTintSpec(3, "Sage Mint", Color(0xFF7CE8B4), Color(0xFF1F7A52)),
-    ShelfDeviceTintSpec(4, "Warm Gold", Color(0xFFE8C66A), Color(0xFF8F6A08)),
-    ShelfDeviceTintSpec(5, "Blush Pink", Color(0xFFF59CC0), Color(0xFFB0356B)),
-    ShelfDeviceTintSpec(6, "Sky Glacier", Color(0xFF8AC4FF), Color(0xFF2563EB)),
-    ShelfDeviceTintSpec(7, "Titanium Slate", Color(0xFFA6B3C7), Color(0xFF475569))
-)
 
 internal fun resolveShelfDeviceTint(slot: Int, isDark: Boolean): Color {
     val count = SHELF_DEVICE_TINTS.size

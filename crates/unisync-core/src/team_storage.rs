@@ -1399,6 +1399,27 @@ impl Storage {
         })
     }
 
+    pub fn get_team_dispatch(
+        &self,
+        dispatch_id: DispatchId,
+    ) -> Result<Option<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE dispatch_id = ?1",
+                params![dispatch_id.0.to_string()],
+                row_to_team_dispatch,
+            )
+            .optional()?
+            .transpose()
+        })
+    }
+
     pub fn list_recent_team_dispatches(
         &self,
         team_circle_id: TeamCircleId,
@@ -1691,6 +1712,28 @@ impl Storage {
             }
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    pub fn get_team_inbox_item(
+        &self,
+        team_item_id: Uuid,
+    ) -> Result<Option<TeamInboxItemRow>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT team_item_id, dispatch_id, team_circle_id,
+                        sender_user_id, sender_user_name, sender_device_name,
+                        primary_type, title_preview, content_hash, total_size_bytes,
+                        marked_sensitive != 0, is_read != 0, is_dismissed != 0,
+                        promoted_paste_id, saved_file_dir, expires_at_ms,
+                        received_at_ms, payload_cbor
+                 FROM team_inbox_items
+                 WHERE team_item_id = ?1",
+                params![team_item_id.to_string()],
+                row_to_team_inbox_item,
+            )
+            .optional()?
+            .transpose()
         })
     }
 

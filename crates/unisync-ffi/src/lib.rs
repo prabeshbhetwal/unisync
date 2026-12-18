@@ -992,6 +992,9 @@ pub mod core_bridge {
         let Some(engine) = engine else {
             return err_str("engine not started");
         };
+        if let Err(reason) = workspace::require_visible(&engine, id) {
+            return err_str(reason);
+        }
         let (eligible, gated) = match engine.clipboard_delivery_audience(id) {
             Ok(audience) => audience,
             Err(error) => return err_str(error.to_string()),
@@ -1782,7 +1785,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.delete_item(id, local_only).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.delete_item(id, local_only).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "deleted": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1793,7 +1799,12 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.restore_item(id).await }) {
+        match on_runtime(move |eng| async move {
+            if !eng.item_in_active_space(id)? {
+                return Err(unisync_core::EngineError::State("Item unavailable in the current Space".into()));
+            }
+            eng.restore_item(id).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "restored": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1824,7 +1835,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.edit_text(id, new_text, new_html).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.edit_text(id, new_text, new_html).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "edited": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1839,7 +1853,10 @@ pub mod core_bridge {
             Ok(v) => v,
             Err(e) => return err_str(format!("invalid tags json: {e}")),
         };
-        match on_runtime(move |eng| async move { eng.set_tags(id, tags).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.set_tags(id, tags).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "updated": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1850,7 +1867,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.set_ocr_text(id, ocr_text).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.set_ocr_text(id, ocr_text).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "updated": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1874,7 +1894,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.set_pinned(id, pinned).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.set_pinned(id, pinned).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "pinned": pinned, "changed": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1957,7 +1980,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(item_id.trim()) else {
             return err_str("invalid item_id");
         };
-        match on_runtime(move |engine| async move { engine.dismiss_otp(id, suppress_sender).await })
+        match on_runtime(move |engine| async move {
+            workspace::require_visible(&engine, id).map_err(unisync_core::EngineError::State)?;
+            engine.dismiss_otp(id, suppress_sender).await
+        })
         {
             Ok(Ok(changed)) => ok_str(serde_json::json!({
                 "dismissed": changed,
@@ -4644,6 +4670,16 @@ mod clipboard_tests {
         engine.set_work_safe(true).unwrap();
         assert_eq!(request("workspace.visible", &args)["ok"], false);
         assert_eq!(request("workspace.sync", &args)["ok"], false);
+        for rejected in [
+            core_bridge::delete_item(id.into(), false),
+            core_bridge::edit_text(id.into(), "blocked".into(), None),
+            core_bridge::set_pinned(id.into(), true),
+            core_bridge::set_tags(id.into(), "[]".into()),
+            core_bridge::set_ocr_text(id.into(), "blocked".into()),
+            core_bridge::clipboard_delivery_status(id.into()),
+        ] {
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&rejected).unwrap()["ok"], false);
+        }
         assert_eq!(
             data(core_bridge::search_items(None, false, 10)),
             serde_json::json!([])

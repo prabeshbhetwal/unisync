@@ -64,6 +64,7 @@ internal object ClipboardFiles {
 
     suspend fun get(context: Context, item: PasteItem): List<LocalAttachment> = withContext(Dispatchers.IO) {
         lock.withLock {
+            check(UniSyncBridge.visibleInWorkspace(item.id)) { "Attachment unavailable" }
             val engineId = UUID.fromString(item.id)
             val image = item.primaryType.equals("Image", ignoreCase = true)
             val key = "${context.cacheDir}/$engineId/${item.fileName.orEmpty()}"
@@ -94,6 +95,7 @@ internal object ClipboardFiles {
                 }.toList()
             }
             check(files.isNotEmpty()) { "This selection has no files" }
+            check(UniSyncBridge.visibleInWorkspace(item.id)) { "Attachment unavailable" }
             materialized.put(key, files)
             files
         }

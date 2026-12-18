@@ -28,7 +28,6 @@ use crate::team_shield::{
     screen_batch, BatchShieldReport, OcrStatus, ShieldContext, ShieldVerdict,
     DEFAULT_OVERRIDDEN_SECRET_TTL_MS,
 };
-use rusqlite::OptionalExtension;
 use crate::team_storage::{
     StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
     TeamDispatchItemDecision, TeamDispatchItemRow, TeamDispatchRow, TeamDispatchStatus,
@@ -3417,38 +3416,14 @@ impl UniSyncEngine {
         &self,
         dispatch_id: DispatchId,
     ) -> Result<Option<TeamDispatchRow>, EngineError> {
-        let tid_opt: Option<TeamCircleId> = self.storage.with_conn(|conn| {
-            let raw: Option<String> = conn
-                .query_row(
-                    "SELECT team_circle_id FROM team_dispatches WHERE dispatch_id = ?1",
-                    rusqlite::params![dispatch_id.0.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match raw {
-                Some(hex_s) => Ok(TeamCircleId::from_hex(&hex_s).ok()),
-                None => Ok(None),
-            }
-        })?;
-        let Some(tid) = tid_opt else {
-            return Ok(None);
-        };
-        Ok(self
-            .storage
-            .list_recent_team_dispatches(tid, 500)?
-            .into_iter()
-            .find(|r| r.dispatch_id == dispatch_id))
+        Ok(self.storage.get_team_dispatch(dispatch_id)?)
     }
 
     fn load_team_inbox_item(
         &self,
         team_item_id: Uuid,
     ) -> Result<Option<TeamInboxItemRow>, EngineError> {
-        Ok(self
-            .storage
-            .list_team_inbox_items(None, true, 0, 500, 0)?
-            .into_iter()
-            .find(|r| r.team_item_id == team_item_id))
+        Ok(self.storage.get_team_inbox_item(team_item_id)?)
     }
 
     // ── QUIC /unisync/team/* Connection & Stream Handlers (Personal/Team Firewall) ──────────────

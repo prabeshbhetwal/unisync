@@ -1685,6 +1685,23 @@ impl Storage {
         &self,
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, (SpaceId, bool)>, StorageError> {
+        self.read_item_spaces(item_ids, false)
+    }
+
+    /// Read the immutable origin separately from the outgoing grant cache.
+    pub(crate) fn get_item_space_origins(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, (SpaceId, bool)>, StorageError> {
+        self.read_item_spaces(item_ids, true)
+    }
+
+    fn read_item_spaces(
+        &self,
+        item_ids: &[Uuid],
+        origins: bool,
+    ) -> Result<HashMap<Uuid, (SpaceId, bool)>, StorageError> {
+        let flag = if origins { "received_bridge" } else { "is_bridged" };
         if item_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1693,7 +1710,7 @@ impl Storage {
         for chunk in item_ids.chunks(500) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT id, space_id, is_bridged != 0 FROM paste_items WHERE id IN ({placeholders})"
+                "SELECT id, space_id, {flag} != 0 FROM paste_items WHERE id IN ({placeholders})"
             );
             let id_strings: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
             let params_refs: Vec<&dyn rusqlite::ToSql> = id_strings

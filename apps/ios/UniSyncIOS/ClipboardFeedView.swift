@@ -163,6 +163,9 @@ struct ClipboardFeedView: View {
                 }
             }
             .sheet(item: $shareItem) { ClipboardShareView(item: $0) }
+            .onChange(of: store.items.map(\.id)) { _, ids in
+                if let detail, !ids.contains(detail.id) { self.detail = nil }
+            }
             .sheet(item: $detail) { item in
                 PasteDetailSheet(item: item)
                     .presentationDetents(item.type == .file || item.type == .image ? [.large] : [.medium, .large])

@@ -1228,8 +1228,12 @@ impl UniSyncEngine {
         self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
         #[cfg(feature = "iroh-transport")]
-        if let Some(transport) = self.iroh.write().expect("iroh lock").take() {
-            self.close_iroh_transport(transport);
+        {
+            // Endpoint shutdown can wait on workers which still need the transport lock.
+            let transport = self.iroh.write().expect("iroh lock").take();
+            if let Some(transport) = transport {
+                self.close_iroh_transport(transport);
+            }
         }
         if let Some(mdns) = self.mdns.lock().expect("mdns lock").take() {
             mdns.shutdown();
@@ -2867,17 +2871,23 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         config: ImapOtpConfig,
     ) -> Result<(), EngineError> {
-        self.stop_imap_watcher();
+        let mut watcher = self.imap_watcher.lock().expect("imap watcher lock");
+        if !self.otp_config().enabled || self.get_spaces_state().work_safe {
+            return Err(EngineError::State("Mail codes are paused".into()));
+        }
+        if let Some(mut previous) = watcher.take() {
+            previous.stop();
+        }
         let eng = Arc::clone(self);
         let handle = spawn_imap_watcher(config, move |input| {
             let eng = Arc::clone(&eng);
             async move {
-                if let Err(err) = eng.capture_otp(input).await {
-                    warn!("failed capturing IMAP OTP: {err}");
+                if !eng.get_spaces_state().work_safe && eng.capture_otp(input).await.is_err() {
+                    warn!("Failed to capture a mail code");
                 }
             }
         })?;
-        *self.imap_watcher.lock().expect("imap watcher lock") = Some(handle);
+        *watcher = Some(handle);
         Ok(())
     }
 

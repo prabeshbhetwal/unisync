@@ -630,7 +630,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     _ = try? await MobileWorkspace.request("workspace.linkPreviews", ["enabled": true])
                 }
                 self.drainSharedQueue()
-                await MailCodes.resume()
+                Task { await MailCodes.resume() }
             case .failure(let error):
                 if error is CancellationError { return }
                 self.nativeState = .failed
@@ -892,6 +892,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 }.value
 
                 if let summary: WorkspaceSummary = try? Self.decode(responses.7), summary != self.workspaceSummary {
+                    if self.workspaceSummary?.work_safe == true && !summary.work_safe {
+                        Task { await MailCodes.resume() }
+                    }
                     self.workspaceSummary = summary
                 }
 
@@ -1503,64 +1506,54 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func copyOtp(_ item: PasteItem) {
-        let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
-        #if canImport(UIKit)
-        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
-        if let exp = item.expiresAt, exp > Date() {
-            options[.expirationDate] = exp
-        }
-        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: code]], options: options)
-        ownPasteboardChange = UIPasteboard.general.changeCount
-        lastObservedPasteboardChangeCount = ownPasteboardChange
-        #endif
-        hapticSuccessCount += 1
-        let burn = otpConfig.burnAfterPaste
-        if burn {
-            items.removeAll { $0.id == item.id }
-            activeOtps.removeAll { $0.id == item.id }
-            showToast("Copied & burned code", symbol: "flame.fill", kind: .success)
-        } else {
-            showToast("Copied verification code", symbol: "key.fill", kind: .success)
-        }
-        guard nativeReady else { return }
-        Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
-                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
-            }.value
-            guard let self else { return }
-            _ = try? Self.decode(response) as NativeOtpConsumeResult
-            self.refresh()
-        }
+        copyCode(item, burn: otpConfig.burnAfterPaste)
     }
 
     func copyAndBurnOtp(_ item: PasteItem) {
-        let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
-        #if canImport(UIKit)
-        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
-        if let exp = item.expiresAt, exp > Date() {
-            options[.expirationDate] = exp
+        copyCode(item, burn: true)
+    }
+
+    func requireVisible(_ id: UUID) async throws {
+        if nativeMode {
+            guard nativeReady else { throw NativeError(message: "The native engine is not ready.") }
+            _ = try await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
         }
-        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: code]], options: options)
-        ownPasteboardChange = UIPasteboard.general.changeCount
-        lastObservedPasteboardChangeCount = ownPasteboardChange
-        #endif
-        items.removeAll { $0.id == item.id }
-        activeOtps.removeAll { $0.id == item.id }
-        revealedOtpIDs.remove(item.id)
-        hapticSuccessCount += 1
-        showToast("Copied & burned code", symbol: "flame.fill", kind: .success)
-        guard nativeReady else { return }
-        Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
-                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true)
-            }.value
-            guard let self else { return }
-            _ = try? Self.decode(response) as NativeOtpConsumeResult
-            self.refresh()
+        try Task.checkCancellation()
+    }
+
+    private func copyCode(_ item: PasteItem, burn: Bool) {
+        Task {
+            do {
+                try await requireVisible(item.id)
+                guard item.expiresAt.map({ $0 > Date() }) ?? true else { return }
+                let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !code.isEmpty else { return }
+                #if canImport(UIKit)
+                writeLocalText(code, expirationDate: item.expiresAt, toastMessage: nil)
+                #else
+                return
+                #endif
+                if nativeReady {
+                    let response = await Task.detached(priority: .userInitiated) {
+                        UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
+                    }.value
+                    let _: NativeOtpConsumeResult = try Self.decode(response)
+                    refresh()
+                }
+                if burn {
+                    items.removeAll { $0.id == item.id }
+                    activeOtps.removeAll { $0.id == item.id }
+                    revealedOtpIDs.remove(item.id)
+                }
+                showToast(burn ? "Copied & burned code" : "Copied verification code",
+                          symbol: burn ? "flame.fill" : "key.fill", kind: .success)
+            } catch {
+                refresh()
+                message = "Could not complete the code action. Check the current Space and code expiry."
+            }
         }
     }
+
 
     func burnOtp(_ item: PasteItem) {
         items.removeAll { $0.id == item.id }
@@ -1890,6 +1883,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     /// Writes local-only text to `UIPasteboard.general` tagged with `com.unisync.origin`
     /// and updates `ownPasteboardChange` + `lastObservedPasteboardChangeCount` so UniSync
     /// never mistakes its own write for an external local copy or echo.
+    func writeInboxClipboard(_ data: Data, typeIdentifier: String, sensitive: Bool) {
+        #if canImport(UIKit)
+        let board = UIPasteboard.general
+        var values: [String: Any] = [typeIdentifier: data, ClipboardProvider.origin: Data([1])]
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        if sensitive {
+            values["org.nspasteboard.ConcealedType"] = Data()
+            values["org.nspasteboard.TransientType"] = Data()
+            options[.expirationDate] = Date().addingTimeInterval(60)
+        }
+        board.setItems([values], options: options)
+        ownPasteboardChange = board.changeCount
+        lastObservedPasteboardChangeCount = board.changeCount
+        hapticSuccessCount += 1
+        #endif
+    }
+
     func writeLocalText(
         _ value: String,
         expirationDate: Date? = nil,
@@ -2000,6 +2010,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         case .file:
             let urls = try await prepareAttachments(item)
             let providers = try urls.map(ClipboardProvider.fileProvider)
+            try await requireVisible(item.id)
             try await beforeWrite()
             try Task.checkCancellation()
             pasteboard.setItemProviders(providers, localOnly: true, expirationDate: nil)
@@ -2007,6 +2018,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             let bytes = try await fullImageData(item)
             let type = ClipboardProvider.imageType(bytes) ?? item.mimeType.flatMap { UTType(mimeType: $0) }
             guard let type else { throw NativeError(message: "The image format could not be identified.") }
+            try await requireVisible(item.id)
             try await beforeWrite()
             try Task.checkCancellation()
             pasteboard.setItems([[type.identifier: bytes, ClipboardProvider.origin: Data([1])]], options: [.localOnly: true])
@@ -2025,6 +2037,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 if let rtf = content.rtf_b64 { values[UTType.rtf.identifier] = rtf }
             }
             guard values.count > 1 else { throw NativeError(message: "No text representation is available.") }
+            try await requireVisible(item.id)
             try await beforeWrite()
             try Task.checkCancellation()
             guard canWriteText() else { return }
@@ -2061,17 +2074,24 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard let url = try await prepareAttachments(item).first else {
             throw NativeError(message: "Image data is unavailable.")
         }
-        return try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+        let bytes = try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+        try await requireVisible(item.id)
+        return bytes
     }
 
     func prepareAttachments(_ item: PasteItem) async throws -> [URL] {
         guard item.type == .file || item.type == .image else {
             throw NativeError(message: "This item has no attachments.")
         }
+        try await requireVisible(item.id)
         if let urls = materializedItems[item.id], urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) {
             return urls
         }
-        if let task = materializationTasks[item.id] { return try await task.value }
+        if let task = materializationTasks[item.id] {
+            let urls = try await task.value
+            try await requireVisible(item.id)
+            return urls
+        }
         guard !nativeMode || nativeReady else { throw NativeError(message: "The native engine is not ready.") }
         let native = nativeReady
         let directory = cacheDirectory.appending(path: "clipboard-materialized/\(item.id.uuidString)", directoryHint: .isDirectory)
@@ -2079,6 +2099,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         materializationTasks[item.id] = task
         defer { materializationTasks[item.id] = nil }
         let urls = try await task.value
+        try await requireVisible(item.id)
         materializedItems[item.id] = urls
         itemErrors[item.id] = nil
         if native, let index = items.firstIndex(where: { $0.id == item.id }) { items[index].cached = true }

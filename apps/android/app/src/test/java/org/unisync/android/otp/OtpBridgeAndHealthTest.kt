@@ -305,7 +305,7 @@ class OtpBridgeAndHealthTest {
     @Test
     fun incomingOtpNotificationRespectsMaskingAndCopyActionSetsSensitiveClip() {
         UniSyncPrefs.setOtpMaskByDefault(context, true)
-        val now = 1_700_000_000_000L
+        val now = System.currentTimeMillis()
         val item = PasteItem(
             id = "otp-item-1",
             originDeviceId = "peer-mac",
@@ -344,13 +344,11 @@ class OtpBridgeAndHealthTest {
         assertEquals("Copy Code", notif.actions[0].title.toString())
         assertEquals("Burn", notif.actions[1].title.toString())
 
-        // Trigger Copy Code broadcast action
-        val copyIntent = Intent(OtpNotificationActionReceiver.ACTION_COPY_OTP).apply {
-            putExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID, item.id)
-            putExtra(OtpNotificationActionReceiver.EXTRA_OTP_CODE, "482910")
-            putExtra(OtpNotificationActionReceiver.EXTRA_NOTIFICATION_ID, OtpNotificationManager.notificationIdFor(item.id))
-        }
-        OtpNotificationActionReceiver().onReceive(context, copyIntent)
+        val intent = shadowOf(notif.actions[0].actionIntent).savedIntent
+        assertEquals(item.id, intent.getStringExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID))
+        assertFalse(intent.hasExtra("org.unisync.android.extra.OTP_CODE"))
+        assertFalse(OtpNotificationActionReceiver.copyCode(context, item.copy(expiresAtMs = 1L)))
+        assertTrue(OtpNotificationActionReceiver.copyCode(context, item))
         val clip = clipboardManager(context).primaryClip
         assertNotNull(clip)
         assertEquals("482910", clip!!.getItemAt(0).text.toString())

@@ -466,7 +466,6 @@ class UniSyncForegroundService : Service() {
                                 UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", true))
                             }
                         }
-                        org.unisync.android.ui.screens.MailCodes.resume(applicationContext)
                     }
                     started
                 }
@@ -480,6 +479,7 @@ class UniSyncForegroundService : Service() {
                 }
                 engineReady = true
                 mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.READY)
+                launch(Dispatchers.IO) { org.unisync.android.ui.screens.MailCodes.resume(applicationContext) }
                 refreshShizuku()
                 // Initial network and resume callbacks can arrive before native startup.
                 scheduleConnectivityRefresh()

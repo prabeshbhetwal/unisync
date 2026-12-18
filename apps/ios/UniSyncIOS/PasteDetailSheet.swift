@@ -200,7 +200,7 @@ struct PasteDetailSheet: View {
                         DetectedEntityActionsBar(
                             entities: item.resolvedDetectedEntities,
                             onCopy: { value, toast in
-                                store.writeLocalText(value, toastMessage: toast, promoteItemID: item.id)
+                                copyText(value, toastMessage: toast, promoteItemID: item.id)
                             }
                         )
                         if let jwt = item.decodedJWT() {
@@ -218,7 +218,7 @@ struct PasteDetailSheet: View {
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                 Button("Copy Decoded Payload", systemImage: "doc.on.doc") {
-                                    store.writeLocalText(jwt.payloadJSON, toastMessage: "Copied JWT Payload", promoteItemID: item.id)
+                                    copyText(jwt.payloadJSON, toastMessage: "Copied JWT Payload", promoteItemID: item.id)
                                 }
                                 .frame(minHeight: 44)
                             }
@@ -239,7 +239,7 @@ struct PasteDetailSheet: View {
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                 Button("Copy Pretty JSON", systemImage: "curlybraces") {
-                                    store.writeLocalText(prettyJSON, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
+                                    copyText(prettyJSON, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
                                 }
                                 .frame(minHeight: 44)
                             }
@@ -264,7 +264,7 @@ struct PasteDetailSheet: View {
                                     .textSelection(.enabled)
                             }
                             Button("Copy Clean URL", systemImage: "sparkles") {
-                                store.writeLocalText(clean, toastMessage: "Copied Clean URL", promoteItemID: item.id)
+                                copyText(clean, toastMessage: "Copied Clean URL", promoteItemID: item.id)
                             }
                             .frame(minHeight: 44)
                         }
@@ -632,8 +632,15 @@ struct PasteDetailSheet: View {
         }
     }
 
-    private func copyText(_ value: String, promoteItemID: UUID? = nil) {
-        store.writeLocalText(value, toastMessage: "Copied", promoteItemID: promoteItemID)
+    private func copyText(_ value: String, toastMessage: String = "Copied", promoteItemID: UUID? = nil) {
+        Task {
+            do {
+                try await store.requireVisible(item.id)
+                store.writeLocalText(value, toastMessage: toastMessage, promoteItemID: promoteItemID)
+            } catch {
+                dismiss()
+            }
+        }
     }
 
     private func presentDocumentExporter(urls: [URL]) {

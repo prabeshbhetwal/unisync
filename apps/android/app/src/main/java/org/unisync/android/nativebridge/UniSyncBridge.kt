@@ -413,6 +413,9 @@ object UniSyncBridge {
         ensureLoaded()
         val data = resultData(nativeWorkspace(operation, args.toString()))
         if ((operation.startsWith("spaces.") && operation !in setOf("spaces.state", "spaces.item")) ||
+            operation == "stack.ack" || operation == "shelf.spaces.set" ||
+            operation == "shelf.clip.pin" || operation == "shelf.clip.action" ||
+            operation == "controls.run_gc" || operation == "controls.clear_finished_transfers" ||
             operation == "backup.restore" || operation == "inbox.promote" || operation == "workspace.sync"
         ) bumpStateVersion()
         return data

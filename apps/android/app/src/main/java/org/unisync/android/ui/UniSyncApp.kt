@@ -370,9 +370,13 @@ private fun MainScaffold(
         if (status == null) {
             summary = WorkspaceSummary()
         } else {
+            val locked = summary.space == "Work Safe"
             summary = withContext(Dispatchers.IO) {
                 runCatching { WorkspaceSummary.from(UniSyncBridge.workspace("workspace.summary")) }
-                    .getOrDefault(WorkspaceSummary())
+                    .getOrDefault(summary)
+            }
+            if (locked && summary.space != "Work Safe") {
+                org.unisync.android.ui.screens.MailCodes.resume(context.applicationContext)
             }
         }
     }
@@ -386,6 +390,8 @@ private fun MainScaffold(
 
     LaunchedEffect(openCodesRequested) {
         if (openCodesRequested) {
+            page = null
+            sourceId = null
             filterOrdinal = ClipFilter.CODES.ordinal
             onConsumeOpenCodes()
         }
@@ -397,7 +403,7 @@ private fun MainScaffold(
             if (query.isNotEmpty()) query = ""
             else if (filter != ClipFilter.ALL) filterOrdinal = ClipFilter.ALL.ordinal
         } else {
-            onTabChange(AppTab.CLIPBOARD)
+            onTabChange(if (tab == AppTab.CAPTURE) AppTab.SETTINGS else AppTab.CLIPBOARD)
         }
     }
 
@@ -619,16 +625,7 @@ private fun MainScaffold(
                             NavigationBarItem(
                                 selected = selected,
                                 onClick = { selectOrScrollTop(item) },
-                                icon = {
-                                    if (item == AppTab.TEAMS && summary.inbox + summary.requests > 0) {
-                                        androidx.compose.material3.BadgedBox(badge = {
-                                            androidx.compose.material3.Badge { Text((summary.inbox + summary.requests).toString()) }
-                                        }) { Icon(if (selected) item.selectedIcon else item.unselectedIcon, null) }
-                                    } else Icon(
-                                        if (selected) item.selectedIcon else item.unselectedIcon,
-                                        contentDescription = null
-                                    )
-                                },
+                                icon = { TabIcon(item, selected, summary.inbox + summary.requests) },
                                 label = {
                                     Text(
                                         item.label,
@@ -673,17 +670,12 @@ private fun MainScaffold(
                     containerColor = c.surface.base,
                     modifier = Modifier.fillMaxHeight()
                 ) {
-                    AppTab.entries.forEach { item ->
+                    AppTab.entries.filterNot { it == AppTab.CAPTURE }.forEach { item ->
                         val selected = item == tab
                         NavigationRailItem(
                             selected = selected,
                             onClick = { selectOrScrollTop(item) },
-                            icon = {
-                                Icon(
-                                    if (selected) item.selectedIcon else item.unselectedIcon,
-                                    contentDescription = null
-                                )
-                            },
+                            icon = { TabIcon(item, selected, summary.inbox + summary.requests) },
                             label = {
                                 Text(
                                     item.label,
@@ -841,5 +833,17 @@ private fun UniSyncTopBar(
         if (scrolled) {
             HorizontalDivider(color = c.border.subtle)
         }
+    }
+}
+
+@Composable
+private fun TabIcon(item: AppTab, selected: Boolean, count: Int) {
+    val icon = if (selected) item.selectedIcon else item.unselectedIcon
+    if (item == AppTab.TEAMS && count > 0) {
+        androidx.compose.material3.BadgedBox(badge = {
+            androidx.compose.material3.Badge { Text(count.toString()) }
+        }) { Icon(icon, contentDescription = null) }
+    } else {
+        Icon(icon, contentDescription = null)
     }
 }

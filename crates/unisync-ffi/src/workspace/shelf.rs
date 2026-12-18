@@ -745,6 +745,7 @@ fn spaces_info_dto(spaces: &SpacesState) -> SpacesInfoJson {
     let routing_rules = spaces
         .routing_rules
         .iter()
+        .filter(|_| !spaces.work_safe)
         .map(routing_rule_to_json)
         .collect();
     SpacesInfoJson {
@@ -2796,6 +2797,16 @@ async fn handle_spaces_set(engine: Arc<UniSyncEngine>, args: Value) -> Result<Va
         Some(raw) => Some(parse_device_id(raw)?),
         None => None,
     };
+
+    if engine.get_spaces_state().work_safe &&
+        (parsed.work_safe != Some(false) || parsed.enabled.is_some() || scope_opt.is_some()
+            || parsed.auto_detect_app_space.is_some() || parsed.require_biometric_personal_unlock.is_some()
+            || role_opt.is_some()) {
+        return Err("Turn off Work Safe before changing Space settings".into());
+    }
+    if parsed.work_safe == Some(true) && (role_opt.is_some() || parsed.enabled == Some(false)) {
+        return Err("Apply Work Safe separately from other Space changes".into());
+    }
 
     // Strict deterministic order: enabled -> work_safe -> active_scope -> preferences -> device_role.
     let eng_sync = Arc::clone(&engine);
