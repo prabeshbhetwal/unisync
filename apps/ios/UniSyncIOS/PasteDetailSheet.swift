@@ -433,6 +433,9 @@ struct PasteDetailSheet: View {
             case .textOnly:
                 return "Clipboard sync is set to text and links only. Use Download or Keep Offline to retrieve this attachment."
             case .sizeLimit:
+                guard let bytes = liveItem.byteSize, bytes >= 0, !policy.isUnlimited else {
+                    return "Attachment size unavailable. Use Download or Keep Offline to retrieve it."
+                }
                 return "This item exceeds your \(ClipboardDownloadPolicy.formatLimit(policy.limitBytes)) auto-download limit. Keep \(item.sourceDevice) online and tap Download or Keep Offline."
             }
         }

@@ -214,8 +214,9 @@ describe("Smart Actions, History & Spaces Helpers", () => {
 
     const policy: ClipboardDownloadPolicyState = {
       effective: { mode: "size_limit", limit_bytes: 10 * MIB_BYTES },
-      override_policy: null,
-      platform_default: { mode: "size_limit", limit_bytes: 50 * MIB_BYTES },
+      local: { mode: "size_limit", limit_bytes: 10 * MIB_BYTES },
+      shared: null,
+      uses_shared: false,
     };
     const overLimitFile = makeItem({
       primary_type: "File",
@@ -319,10 +320,36 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
     );
   });
 
+  test("custom caps round-trip bytes and never interpret malformed input as unlimited", () => {
+    for (const bytes of [1, 1024, 100 * MIB_BYTES, 251 * MIB_BYTES + 1, 2048 * MIB_BYTES, Number.MAX_SAFE_INTEGER - 1]) {
+      const input = limitBytesToMibInput(bytes, "Linux");
+      expect(buildClipboardPolicy("size_limit", input).policy?.limit_bytes).toBe(bytes);
+    }
+    expect(buildClipboardPolicy("size_limit", "317,5").policy?.limit_bytes).toBe(317.5 * MIB_BYTES);
+    for (const input of ["", "0", "-1", "NaN", "Infinity", "1e3", "0xff", "0.0000001", "8589934592", "8589934591.99999904632568359375"]) {
+      expect(buildClipboardPolicy("size_limit", input).policy).toBeNull();
+    }
+  });
+
+  test("only attachment mode can opt into unlimited and only real caps can be raised", () => {
+    const item = makeItem({ primary_type: "File", blob_cached_locally: false, total_size_bytes: 512 * MIB_BYTES });
+    for (const mode of ["size_limit", "off", "text_only"] as const) {
+      const effective = buildClipboardPolicy(mode, "", false).policy!;
+      expect(effective.limit_bytes).toBe(mode === "size_limit" ? Number.MAX_SAFE_INTEGER : 0);
+      const policy = { effective, local: effective, shared: null, uses_shared: false };
+      expect(getSmartActionSpec(item, { policy }).raiseLimitBytes).toBeNull();
+      expect(getSmartActionSpec(item, { policy }).isOverLimit).toBe(false);
+      const receipt = computeDeliveryReceipt(item, [], policy);
+      expect(receipt.exceedsPolicyBytes).toBe(false);
+      expect(receipt.limitLabel).toBeNull();
+    }
+    expect(describeClipboardPolicy(buildClipboardPolicy("size_limit", "0", false).policy!)).toContain("Unlimited");
+  });
+
   test("SettingsModal policy, countdown, initials, and peer sorting helpers", () => {
     expect(defaultLimitMibForPlatform("Windows")).toBe(100);
-    expect(defaultLimitMibForPlatform("macOS")).toBe(50);
-    expect(defaultLimitMibForPlatform("iOS")).toBe(5);
+    expect(defaultLimitMibForPlatform("macOS")).toBe(100);
+    expect(defaultLimitMibForPlatform("iOS")).toBe(100);
     expect(formatPolicyLimit(50 * MIB_BYTES)).toBe("50 MB");
     expect(formatPolicyLimit(1024 * MIB_BYTES)).toBe("1 GB");
     expect(describeClipboardPolicy({ mode: "off", limit_bytes: 0 })).toBe("Off (history only)");

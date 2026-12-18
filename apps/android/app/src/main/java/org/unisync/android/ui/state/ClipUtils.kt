@@ -17,6 +17,7 @@ import org.unisync.android.nativebridge.PeerDeliveryEntry
 import org.unisync.android.nativebridge.PeerDeliveryStatus
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.SmartLens
+import org.unisync.android.nativebridge.UNLIMITED_ATTACHMENT_BYTES
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Base64
@@ -622,7 +623,9 @@ fun nextDownloadLimitBytes(itemSizeBytes: Long): Long {
         val bytes = tier * BYTES_PER_MIB
         if (bytes >= needed) return bytes
     }
+    val maxLimit = UNLIMITED_ATTACHMENT_BYTES - 1
+    if (needed >= maxLimit) return maxLimit
     val mib = ((needed + BYTES_PER_MIB - 1) / BYTES_PER_MIB)
     val rounded = ((mib + 49L) / 50L) * 50L
-    return rounded * BYTES_PER_MIB
+    return minOf(rounded * BYTES_PER_MIB, maxLimit)
 }

@@ -18,7 +18,8 @@
 
 - On macOS, Windows, and Linux, closing the UniSync window leaves sync running in the menu bar or system tray. Choose **Quit UniSync** to stop it. **Start at login** is available in Settings.
 - On Android, use **Share → UniSync** from another app, the Quick Settings tile, or the optional UniSync clipboard keyboard. On iPhone and iPad, use **Share → UniSync** (even when closed via the App Group Share Extension) or tap **Paste** inside UniSync.
-- In **Clipboard & Sync**, choose **Off**, **Text and links only**, or an attachment size limit. **Use on this device** saves a local rule. **Apply to all paired devices** shares the rule across your Circle. A size limit covers the combined attachments in one copied item.
+- In **Clipboard & Sync**, choose **Off (history only)**, **Text and links only**, or **Text + attachments**. New desktop and mobile rules allow automatic downloads up to **100 MB** per copied selection. Existing saved rules stay in effect.
+- Under **Text + attachments**, use **Set a custom limit** to change the combined size in MB. Switch it off for unlimited automatic downloads by size. Choose **Apply to all paired devices** to share the rule across your Circle. Older versions can show unlimited as a very large numeric limit.
 - Larger files still appear in history. Use **Download** or **Keep offline** to fetch the file from a reachable paired device that has it.
 
 ## Quick Start

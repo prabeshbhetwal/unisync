@@ -909,7 +909,7 @@ mod tests {
             linux_default,
             ClipboardDownloadPolicy {
                 mode: ClipboardDownloadMode::SizeLimit,
-                limit_bytes: 25 * MIB,
+                limit_bytes: 100 * MIB,
             }
         );
 
@@ -968,15 +968,15 @@ mod tests {
         };
 
         let text = make_rec(2000, PasteType::Text, 11);
-        let file_25m = make_rec(2001, PasteType::File, 25 * MIB);
-        let file_over = make_rec(2002, PasteType::File, 25 * MIB + 1);
+        let file_100m = make_rec(2001, PasteType::File, 100 * MIB);
+        let file_over = make_rec(2002, PasteType::File, 100 * MIB + 1);
         let img_small = make_rec(2003, PasteType::Image, 1024);
 
         assert!(!evaluate_remote_clipboard_policy(off, &text).should_apply());
         assert!(evaluate_remote_clipboard_policy(text_only, &text).should_apply());
         assert!(!evaluate_remote_clipboard_policy(text_only, &img_small).should_apply());
-        assert!(!evaluate_remote_clipboard_policy(text_only, &file_25m).should_apply());
-        assert!(evaluate_remote_clipboard_policy(linux_default, &file_25m).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(text_only, &file_100m).should_apply());
+        assert!(evaluate_remote_clipboard_policy(linux_default, &file_100m).should_apply());
         assert!(!evaluate_remote_clipboard_policy(linux_default, &file_over).should_apply());
 
         // Revision guard: unpolled local clipboard change blocks before prepare & before write

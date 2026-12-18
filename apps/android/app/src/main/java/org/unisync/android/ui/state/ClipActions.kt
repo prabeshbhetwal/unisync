@@ -140,6 +140,7 @@ class ClipActions internal constructor(
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    check(UniSyncBridge.clipboardDownloadPolicy().effective.canRaiseLimitFor(item.totalSizeBytes))
                     UniSyncBridge.setClipboardDownloadPolicy(
                         ClipboardDownloadPolicy(ClipboardDownloadMode.SIZE_LIMIT, nextBytes),
                         applyToCircle = false

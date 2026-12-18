@@ -1,3 +1,4 @@
+import { attachmentLimit } from "./clipboard-policy";
 import { useEffect, useRef } from "react";
 import type {
   ClipboardDownloadPolicyState,
@@ -99,25 +100,22 @@ export function computeDeliveryReceipt(
   const ackedSet = new Set(item.acked_peer_ids ?? []);
 
   const isAttachment = item.primary_type === "File" || item.primary_type === "Image";
-  const isOverLimit = isAttachment && !item.blob_cached_locally;
+  const uncached = isAttachment && !item.blob_cached_locally;
   const effectivePolicy = policy?.effective ?? null;
-  const limitBytes =
-    effectivePolicy?.mode === "size_limit" && effectivePolicy.limit_bytes > 0
-      ? effectivePolicy.limit_bytes
-      : null;
+  const limitBytes = attachmentLimit(effectivePolicy);
   const limitLabel = limitBytes ? formatLimitShort(limitBytes) : null;
   const exceedsPolicyBytes = Boolean(
-    isOverLimit && limitBytes && item.total_size_bytes > limitBytes,
+    uncached && limitBytes && item.total_size_bytes > limitBytes,
   );
 
   const ackedRemoteCount = remotePeers.filter(peer => ackedSet.has(peer.device_id)).length;
   const onlineRemoteCount = remotePeers.filter(peer => peer.connected).length;
   const remotePeerCount = remotePeers.length;
   const totalCircleCount = remotePeerCount + 1;
-  const deliveredCount = (isOverLimit ? 0 : 1) + ackedRemoteCount;
+  const deliveredCount = (uncached ? 0 : 1) + ackedRemoteCount;
 
   let state: DeliveryReceiptState;
-  if (isOverLimit) {
+  if (uncached) {
     state = "limit";
   } else if (remotePeerCount === 0 || ackedRemoteCount === 0) {
     state = "local";
@@ -137,8 +135,8 @@ export function computeDeliveryReceipt(
     isSelf: true,
     isOrigin: selfIsOrigin,
     connected: true,
-    acked: !isOverLimit,
-    statusLabel: isOverLimit
+    acked: !uncached,
+    statusLabel: uncached
       ? limitLabel && exceedsPolicyBytes
         ? `On demand · >${limitLabel}`
         : "On demand"
@@ -147,8 +145,8 @@ export function computeDeliveryReceipt(
         : item.kept_offline
           ? "Kept offline · ✓✓"
           : "Cached · BLAKE3 ✓✓",
-    tone: isOverLimit ? "limit" : state === "all" ? "all" : "local",
-    glyph: isOverLimit ? "down" : "check",
+    tone: uncached ? "limit" : state === "all" ? "all" : "local",
+    glyph: uncached ? "down" : "check",
   });
 
   const sortedRemotes = [...remotePeers].sort(
@@ -172,19 +170,19 @@ export function computeDeliveryReceipt(
       tone = state === "all" ? "all" : "online";
       glyph = "check";
     } else if (acked) {
-      statusLabel = isOverLimit
+      statusLabel = uncached
         ? `${tier} · Metadata`
         : peer.connected
           ? `${tier} · BLAKE3 ✓✓`
           : "BLAKE3 ✓✓";
-      tone = isOverLimit ? "limit" : state === "all" ? "all" : "online";
-      glyph = isOverLimit ? "down" : "double";
+      tone = uncached ? "limit" : state === "all" ? "all" : "online";
+      glyph = uncached ? "down" : "double";
     } else if (!peer.connected) {
       statusLabel = "Queued · Offline";
       tone = "limit";
       glyph = "clock";
-    } else if (isOverLimit) {
-      statusLabel = limitLabel ? `On demand (>${limitLabel})` : "On demand";
+    } else if (uncached) {
+      statusLabel = exceedsPolicyBytes && limitLabel ? `On demand (>${limitLabel})` : "On demand";
       tone = "limit";
       glyph = "down";
     } else {
@@ -251,7 +249,7 @@ export function computeDeliveryReceipt(
 
   return {
     state,
-    isOverLimit,
+    isOverLimit: exceedsPolicyBytes,
     exceedsPolicyBytes,
     limitBytes,
     limitLabel,
