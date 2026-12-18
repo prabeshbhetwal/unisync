@@ -1,6 +1,11 @@
 pluginManagement {
     repositories {
         google()
+        // A cold CI worker needs Maven Central dependencies for Gradle plugins
+        // before any app tasks (including Robolectric setup) can run.
+        if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
+            maven("https://maven-central.storage-download.googleapis.com/maven2/")
+        }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -9,13 +14,10 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
-            // Maven Central can rate-limit these large test-only runtime JARs.
-            maven("https://maven-central.storage-download.googleapis.com/maven2/") {
-                content { includeModule("org.robolectric", "android-all-instrumented") }
-            }
-        }
         google()
+        if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
+            maven("https://maven-central.storage-download.googleapis.com/maven2/")
+        }
         mavenCentral()
     }
 }
