@@ -88,7 +88,7 @@ class SendBatchTest {
         val peers = listOf(pc.copy(connected = false), laptop, pc.copy(deviceId = "self", isSelf = true))
         val result = batch.offerToRecipients(listOf("b", "self", "removed", "a"), peers, "") { id, _, _ ->
             attempted.add(id)
-            if (id == "a") error("disconnected")
+            if (id == "a") return@offerToRecipients JSONObject().put("ok", false)
             accepted(id)
         }
         assertEquals(listOf("a", "b"), attempted.sorted())
@@ -110,6 +110,51 @@ class SendBatchTest {
         assertEquals(listOf("b"), attempted)
         assertEquals(0, result.started)
         assertEquals(setOf("removed", "b"), result.failed.toSet())
+        assertFalse(batch.stageDir.exists())
+    }
+
+    @Test
+    fun aMissingOwnerIsReleasedOnlyAfterConfirmedRevocation() = runBlocking {
+        val batch = stage()
+        batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ -> accepted("one") }
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("a") }
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { null }
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("b") }
+        assertFalse(batch.stageDir.exists())
+    }
+
+    @Test
+    fun nativeInterruptionDoesNotDeleteSourcesOrPreselectADuplicateRetry() = runBlocking {
+        val batch = stage()
+        val result = batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ ->
+            JSONObject().put("ok", false).put("unconfirmed", true)
+        }
+        assertEquals(1, result.unconfirmed)
+        assertTrue(result.failed.isEmpty())
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("recovered", "offered")))
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("recovered", "cancelled")))
+        assertFalse(batch.stageDir.exists())
+    }
+
+    @Test
+    fun interruptedBridgeKeepsUnidentifiedOfferAfterKnownPeerCompletes() = runBlocking {
+        val batch = stage()
+        val result = batch.offerToRecipients(listOf("a", "b"), listOf(laptop, pc), "") { id, _, _ ->
+            if (id == "a") error("interrupted after persisting the offer")
+            accepted(id)
+        }
+        assertEquals(1, result.started)
+        assertEquals(1, result.unconfirmed)
+        assertTrue(result.failed.isEmpty())
+        SendStageManager.cleanupCompletedTransfers(
+            context, listOf(transfer("b", "completed"), transfer("recovered", "offered"))
+        )
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("recovered", "completed")))
         assertFalse(batch.stageDir.exists())
     }
 

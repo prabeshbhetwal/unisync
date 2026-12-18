@@ -130,7 +130,7 @@ private fun CircleOverview() {
 }
 
 /**
- * 3-step onboarding `HorizontalPager` (DESIGN.md §10.6):
+ * 3-step onboarding `HorizontalPager` (DESIGN.md $10.6):
  * 1. Welcome & Encrypted Precision trust model (+ subtle v0.2.0 migration link)
  * 2. Device name, automatic capture preference, and live theme/accent picker
  * 3. Contextual Android 13+ notification rationale & Pair / Start Local CTAs
@@ -365,7 +365,7 @@ private fun WelcomeStep(onOpenMigration: (() -> Unit)?) {
                     .size(144.dp)
                     .background(
                         Brush.radialGradient(
-                            listOf(c.brand.via.copy(alpha = 0.30f), Color.Transparent)
+                            listOf(c.accent.fg.copy(alpha = 0.22f), Color.Transparent)
                         ),
                         CircleShape
                     ),

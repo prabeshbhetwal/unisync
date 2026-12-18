@@ -861,7 +861,7 @@ final class UniSyncSharedTests: XCTestCase {
 
         XCTAssertEqual(AccentPalette.teal.displayName, "Aether Cyan")
         for palette in AccentPalette.allCases {
-            for key in ["solid", "solidPressed", "onSolid", "fg", "subtle", "border"] {
+            for key in ["solid", "solidHover", "solidPressed", "onSolid", "fg", "subtle", "border", "ring"] {
                 XCTAssertNotNil(palette.hex(key, for: .dark))
                 XCTAssertNotNil(palette.hex(key, for: .light))
             }

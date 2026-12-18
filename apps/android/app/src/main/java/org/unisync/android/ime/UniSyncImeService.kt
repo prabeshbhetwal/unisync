@@ -175,6 +175,7 @@ class UniSyncImeService : InputMethodService() {
         }
         header.addView(ImageView(this).apply {
             setImageResource(R.drawable.unisync_mark)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
         })
         val titleCol = LinearLayout(this).apply {

@@ -22,8 +22,10 @@ internal object SendStageManager {
     private const val ROOT_DIR = "send-stage"
     private val TERMINAL_STATUSES = setOf("completed", "failed", "cancelled", "declined")
 
+    private data class Owners(val peersByTransfer: MutableMap<String, String>, val waitForIdle: Boolean)
+
     // A null entry protects the directory while copying or offering files to more peers.
-    private val pending = mutableMapOf<File, MutableSet<String>?>()
+    private val pending = mutableMapOf<File, Owners?>()
 
     fun rootDir(context: Context): File = File(context.cacheDir, ROOT_DIR)
 
@@ -96,25 +98,22 @@ internal object SendStageManager {
                 }.getOrDefault(false)
                 if (!ok) failed++
             }
-            if (staged.isEmpty()) bindOrDiscard(stageDir, emptySet())
+            if (staged.isEmpty()) bindOrDiscard(stageDir, emptyMap())
             return StagedSendResult(stageDir, staged, failed)
         } catch (t: Throwable) {
-            bindOrDiscard(stageDir, emptySet())
+            bindOrDiscard(stageDir, emptyMap())
             throw t
         }
     }
 
     /** Publish all owners atomically. A single failed offer cannot discard another peer's files. */
     @Synchronized
-    fun bindOrDiscard(stageDir: File, transferIds: Set<String>, unconfirmed: Boolean = false) {
-        when {
-            // No usable ID from the bridge. Only a fresh idle snapshot can release the files.
-            unconfirmed -> pending.remove(stageDir)
-            transferIds.isNotEmpty() -> pending[stageDir] = transferIds.toMutableSet()
-            else -> {
-                pending.remove(stageDir)
-                stageDir.deleteRecursively()
-            }
+    fun bindOrDiscard(stageDir: File, peersByTransfer: Map<String, String>, waitForIdle: Boolean = false) {
+        if (peersByTransfer.isNotEmpty() || waitForIdle) {
+            pending[stageDir] = Owners(peersByTransfer.toMutableMap(), waitForIdle)
+        } else {
+            pending.remove(stageDir)
+            stageDir.deleteRecursively()
         }
     }
 
@@ -122,27 +121,42 @@ internal object SendStageManager {
     @Synchronized
     fun refreshTransfers(context: Context): List<FileTransfer>? {
         val transfers = runCatching { UniSyncBridge.listTransfers() }.getOrNull() ?: return null
-        cleanupCompletedTransfers(context, transfers)
+        cleanupCompletedTransfers(context, transfers) {
+            runCatching { UniSyncBridge.getStatus()?.peers?.map { it.deviceId }?.toSet() }.getOrNull()
+        }
         return transfers
     }
 
     @Synchronized
-    internal fun cleanupCompletedTransfers(context: Context, transfers: List<FileTransfer>) {
-        val finished = transfers.filter { it.status in TERMINAL_STATUSES && !it.needsSources }
-            .mapTo(mutableSetOf()) { it.transferId }
+    internal fun cleanupCompletedTransfers(
+        context: Context,
+        transfers: List<FileTransfer>,
+        pairedIds: () -> Set<String>? = { null }
+    ) {
+        val byId = transfers.associateBy { it.transferId }
+        val paired by lazy(pairedIds)
+        val idle = transfers.none {
+            it.direction == "outgoing" && (it.status !in TERMINAL_STATUSES || it.needsSources)
+        }
         val entries = pending.iterator()
         while (entries.hasNext()) {
             val (dir, owners) = entries.next()
             if (owners == null) continue
-            owners.removeAll(finished)
-            if (owners.isEmpty()) {
+            owners.peersByTransfer.entries.removeAll { (id, peer) ->
+                val transfer = byId[id]
+                // A missing transfer alone is not proof of completion. Revocation removes
+                // its native receipt, so check current Circle membership before cleanup.
+                if (transfer == null) paired?.contains(peer) == false
+                else transfer.status in TERMINAL_STATUSES && !transfer.needsSources
+            }
+            if (owners.peersByTransfer.isEmpty() && (idle || !owners.waitForIdle)) {
                 entries.remove()
                 dir.deleteRecursively()
             }
         }
 
         // A service restart may resume an outgoing transfer from a previous process.
-        if (transfers.none { it.direction == "outgoing" && (it.status !in TERMINAL_STATUSES || it.needsSources) }) {
+        if (idle) {
             rootDir(context).listFiles()?.forEach { dir ->
                 if (dir !in pending) dir.deleteRecursively()
             }

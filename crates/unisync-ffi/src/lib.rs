@@ -1450,7 +1450,8 @@ pub mod core_bridge {
         match on_runtime(move |eng| async move { eng.send_files_to_peer(peer_id, pbs, note).await }) {
             Ok(Ok(snap)) => ok_str(transfer_to_json(&snap)),
             Ok(Err(e)) => err_str(e.to_string()),
-            Err(e) => err_str(e),
+            // The worker may have persisted the offer before the runtime stopped.
+            Err(e) => serde_json::json!({"ok": false, "error": e, "unconfirmed": true}).to_string(),
         }
     }
 

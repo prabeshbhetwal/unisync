@@ -771,7 +771,7 @@ private struct ShareExtensionRootView: View {
                     if isSending {
                         HStack(spacing: 8) {
                             ProgressView()
-                                .tint(appearance.accent.onSolid(for: effectiveScheme))
+                                .tint(UniSyncTokens.color("text.secondary", effectiveScheme))
                             Text(sendingLabel)
                         }
                         .frame(maxWidth: .infinity)

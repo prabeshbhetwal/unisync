@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -46,12 +47,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.SendStageManager
-import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
@@ -69,6 +70,7 @@ import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.FileAction
+import org.unisync.android.ui.state.SendFilesModel
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.state.tier
@@ -98,16 +100,17 @@ fun SendFilesScreen(
     var chosenIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val selectedIds = chosenIds.filter { it in recipientIds }
     LaunchedEffect(status != null, recipientIds) {
-        if (status != null) chosenIds = selectedIds
+        if (status != null) chosenIds = chosenIds.filter { it in recipientIds }
     }
     var pickerIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
     var note by rememberSaveable { mutableStateOf("") }
-    var sending by remember { mutableStateOf(false) }
+    val model = viewModel<SendFilesModel>()
+    val busy = model.sending || pickerIds.isNotEmpty() || model.feedback != null
 
     val downloadDir = remember(context) { receivedFilesDirectory(context).absolutePath }
 
-    LaunchedEffect(sending) {
+    LaunchedEffect(model.sending) {
         while (true) {
             withContext(Dispatchers.IO) {
                 SendStageManager.refreshTransfers(context)
@@ -123,41 +126,18 @@ fun SendFilesScreen(
         // The selection belongs to this picker launch, even if Circle changes while it is open.
         val targets = pickerIds
         pickerIds = emptyList()
-        if (uris.isEmpty() || targets.isEmpty()) return@rememberLauncherForActivityResult
-        val message = note
-        sending = true
-        scope.launch {
-            val (stage, result) = withContext(Dispatchers.IO) {
-                val staged = runCatching { SendStageManager.stageUris(context, uris) }.getOrNull()
-                val batch = staged?.takeIf { it.stagedPaths.isNotEmpty() }?.let {
-                    val paired = runCatching { UniSyncBridge.getStatus() }.getOrNull()?.peers.orEmpty()
-                    it.offerToRecipients(targets, paired, message)
-                }
-                staged to batch
-            }
-            sending = false
-            if (stage == null || result == null) {
-                actions.rejectFeedback()
-                actions.message("Couldn't read the selected files. Try picking them again.")
-                return@launch
-            }
+        model.send(context, uris, targets, note)
+    }
 
-            // A retry should never send duplicates to devices that already received an offer.
-            chosenIds = result.failed.filter { it in recipientIds }
+    LaunchedEffect(model.feedback) {
+        val feedback = model.feedback ?: return@LaunchedEffect
+        feedback.retryIds?.let { ids ->
+            chosenIds = if (status == null) ids else ids.filter { it in recipientIds }
             if (chosenIds.isEmpty()) note = ""
-            val failures = result.failed.map { id ->
-                recipients.firstOrNull { it.deviceId == id }?.deviceName ?: "Unpaired device"
-            }
-            if (result.started > 0) actions.confirmFeedback() else actions.rejectFeedback()
-            actions.message(buildList {
-                if (result.started > 0) {
-                    add(if (result.started == 1) "Started sending to 1 device" else "Started sending to ${result.started} devices")
-                }
-                if (failures.isNotEmpty()) add("Couldn't send to ${failures.joinToString()}")
-                if (result.unconfirmed > 0) add("Check recent transfers before retrying")
-                if (stage.failedCount > 0) add("Skipped ${stage.failedCount} unreadable file(s)")
-            }.joinToString(". "))
         }
+        if (feedback.started) actions.confirmFeedback() else actions.rejectFeedback()
+        actions.message(feedback.message)
+        model.acknowledge()
     }
 
     LazyColumn(
@@ -204,7 +184,7 @@ fun SendFilesScreen(
                             if (recipients.size > 1) {
                                 val allSelected = selectedIds.size == recipients.size
                                 TextButton(
-                                    enabled = !sending,
+                                    enabled = !busy,
                                     onClick = { chosenIds = if (allSelected) emptyList() else recipientIds }
                                 ) { Text(if (allSelected) "Clear all" else "Select all") }
                             }
@@ -224,7 +204,7 @@ fun SendFilesScreen(
                                     .clip(shape)
                                     .background(surface)
                                     .border(1.dp, if (selected) c.accent.border else c.border.subtle, shape)
-                                    .toggleable(value = selected, enabled = !sending, role = Role.Checkbox) {
+                                    .toggleable(value = selected, enabled = !busy, role = Role.Checkbox) {
                                         chosenIds = chosenIds.toggleRecipient(peer.deviceId)
                                     }
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -256,7 +236,7 @@ fun SendFilesScreen(
                                     )
                                 }
                                 if (peer.connected) TransportBadge(peer.tier())
-                                Checkbox(checked = selected, onCheckedChange = null, enabled = !sending)
+                                Checkbox(checked = selected, onCheckedChange = null, enabled = !busy)
                             }
                         }
                         if (recipients.any { it.deviceId in selectedIds && !it.connected }) {
@@ -267,7 +247,7 @@ fun SendFilesScreen(
                             )
                         }
                         OutlinedTextField(
-                            enabled = !sending,
+                            enabled = !busy,
                             value = note,
                             onValueChange = { note = it },
                             label = { Text("Optional note") },
@@ -278,10 +258,17 @@ fun SendFilesScreen(
                         )
                         Button(
                             onClick = {
-                                pickerIds = selectedIds
-                                filePicker.launch(arrayOf("*/*"))
+                                if (!model.sending && pickerIds.isEmpty() && selectedIds.isNotEmpty()) {
+                                    pickerIds = selectedIds
+                                    try {
+                                        filePicker.launch(arrayOf("*/*"))
+                                    } catch (_: ActivityNotFoundException) {
+                                        pickerIds = emptyList()
+                                        actions.message("No file picker is available.")
+                                    }
+                                }
                             },
-                            enabled = !sending && selectedIds.isNotEmpty() && pickerIds.isEmpty(),
+                            enabled = !busy && selectedIds.isNotEmpty(),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = c.accent.solid,
                                 contentColor = c.accent.onSolid
@@ -292,7 +279,7 @@ fun SendFilesScreen(
                         ) {
                             Text(
                                 when {
-                                    sending -> "Preparing transfers…"
+                                    model.sending -> "Preparing transfers…"
                                     selectedIds.isEmpty() -> "Select a device to send files"
                                     selectedIds.size == 1 -> "Choose files for 1 device"
                                     else -> "Choose files for ${selectedIds.size} devices"
@@ -438,7 +425,7 @@ fun SendFilesScreen(
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Decline", color = c.status.danger.fg) }
                         }
-                        if (t.status == "transferring" || (t.direction == "outgoing" && t.status == "offered")) {
+                        if (t.status == "transferring" || (t.direction == "outgoing" && (t.status == "offered" || t.needsSources))) {
                             TextButton(
                                 onClick = {
                                     scope.launch(Dispatchers.IO) {

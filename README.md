@@ -16,7 +16,7 @@
 
 ## Devices and Teams
 
-**Circle** pairs your own devices for clipboard sync and direct file transfers. On Android, open **Transfers**, check one or more recipients, then choose the files. Each device gets its own progress and cancellation controls. If an offer fails, only the failed recipients stay selected for a retry.
+**Circle** pairs your own devices for clipboard sync and direct file transfers. On Android, open **Transfers**, check one or more recipients, then choose the files. Each device gets its own progress and cancellation controls. If an offer fails, the affected paired devices stay selected. Pick the files again to retry.
 
 | Feature | Desktop (Mac, Windows, Linux) | Android | iPhone and iPad |
 | --- | --- | --- | --- |

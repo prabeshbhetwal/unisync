@@ -31,7 +31,7 @@ internal suspend fun StagedSendResult.offerToRecipients(
     // Once staging is complete, account for every native offer even if the tab closes.
     val paired = peers.filterNot { it.isSelf }.associateBy { it.deviceId }
     val failures = mutableListOf<String>()
-    val transfers = mutableSetOf<String>()
+    val transfers = mutableMapOf<String, String>()
     var unconfirmed = 0
     try {
         val message = note.trim().ifBlank { null }
@@ -42,15 +42,19 @@ internal suspend fun StagedSendResult.offerToRecipients(
             }
         }.awaitAll()
         for ((id, response) in ids.zip(responses)) {
+            // An interrupted bridge can return an error after Rust persisted an offer.
+            // Wait for a successful idle snapshot before deleting any unidentified sources.
             val transferId = response?.optJSONObject("data")?.optString("transfer_id")
             when {
-                response == null || !response.optBoolean("ok") -> failures.add(id)
+                id !in paired -> failures.add(id)
+                response == null || !response.has("ok") || response.optBoolean("unconfirmed") -> unconfirmed++
+                !response.optBoolean("ok") -> failures.add(id)
                 transferId.isNullOrBlank() || transferId == "null" -> unconfirmed++
-                else -> transfers.add(transferId)
+                else -> transfers[transferId] = id
             }
         }
         SendBatchResult(transfers.size, failures, unconfirmed)
     } finally {
-        SendStageManager.bindOrDiscard(stageDir, transfers, unconfirmed > 0)
+        SendStageManager.bindOrDiscard(stageDir, transfers, waitForIdle = unconfirmed > 0)
     }
 }

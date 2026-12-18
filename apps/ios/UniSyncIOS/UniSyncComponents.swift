@@ -391,16 +391,7 @@ struct DeliveryReceiptMark: View {
         if invertedOnVibrantFill {
             return state.kind == .all ? Color.white.opacity(0.24) : Color.white.opacity(0.10)
         }
-        if reduceTransparency {
-            switch state.kind {
-            case .local, .online:
-                return UniSyncTokens.color("surface.raised", scheme)
-            case .limit:
-                return UniSyncTokens.color("e2ee.attention.bg", scheme)
-            case .all:
-                return AccentPalette.indigo.color("subtle", for: scheme)
-            }
-        }
+        if reduceTransparency { return UniSyncTokens.color("surface.canvas", scheme) }
         return tokenSet.bg
     }
 
@@ -408,14 +399,7 @@ struct DeliveryReceiptMark: View {
         if invertedOnVibrantFill {
             return Color.white.opacity(state.kind == .all ? 0.45 : 0.35)
         }
-        if reduceTransparency {
-            switch state.kind {
-            case .local: return UniSyncTokens.color("border.default", scheme)
-            case .online: return UniSyncTokens.color("border.strong", scheme)
-            case .limit: return UniSyncTokens.color("status.warning.fg", scheme)
-            case .all: return AccentPalette.indigo.color("border", for: scheme)
-            }
-        }
+        if reduceTransparency { return inkColor }
         return tokenSet.ring
     }
 
@@ -425,10 +409,9 @@ struct DeliveryReceiptMark: View {
         }
         if reduceTransparency {
             switch state.kind {
-            case .local: return UniSyncTokens.color("text.tertiary", scheme)
-            case .online: return UniSyncTokens.color("text.secondary", scheme)
+            case .local: return UniSyncTokens.color("text.secondary", scheme)
+            case .online, .all: return UniSyncTokens.color("status.success.fg", scheme)
             case .limit: return UniSyncTokens.color("status.warning.fg", scheme)
-            case .all: return AccentPalette.indigo.fg(for: scheme)
             }
         }
         return tokenSet.ink
@@ -995,7 +978,7 @@ struct AccentPicker: View {
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 4)], spacing: 4) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 4)], spacing: 4) {
             ForEach(AccentPalette.allCases) { accent in
                 let selected = appearance.accent == accent
                 Button {
@@ -1023,7 +1006,7 @@ struct AccentPicker: View {
                         Text(accent.displayName)
                             .font(.caption2)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                            .lineLimit(1)
+                            .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .contentShape(Rectangle())
