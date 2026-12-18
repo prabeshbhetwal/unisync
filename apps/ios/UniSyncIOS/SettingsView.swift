@@ -9,6 +9,9 @@ struct SettingsView: View {
     @State private var deviceNameDraft = ""
     @State private var relayURLDraft = ""
     @State private var relayTokenDraft = ""
+    @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
+    @AppStorage("workspace.linkPreviews") private var linkPreviews = false
+    @State private var savingPreviewPreference = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
@@ -66,6 +69,22 @@ struct SettingsView: View {
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
                 Section("Privacy & Security") {
+                    Toggle("Arrival banners", isOn: $remoteArrivals)
+                    Toggle("Fetch link titles", isOn: Binding(get: { linkPreviews }, set: { enabled in
+                        savingPreviewPreference = true
+                        Task {
+                            defer { savingPreviewPreference = false }
+                            do {
+                                _ = try await MobileWorkspace.request("workspace.linkPreviews", ["enabled": enabled])
+                                linkPreviews = enabled
+                            } catch {
+                                store.showToast("Couldn’t change link previews", kind: .warning)
+                            }
+                        }
+                    }))
+                    .disabled(savingPreviewPreference || !store.nativeReady)
+                    Text("Fetching a title visits the eligible public URL when you copy it. The site sees your network address and the title can sync with the clip.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     E2EEStatusChip(status: store.circle, accessibilityID: nil)
                     Label {
                         Text("Device keys stay encrypted on this device and are excluded from iCloud backups.")

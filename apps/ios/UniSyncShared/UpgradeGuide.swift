@@ -14,6 +14,11 @@ struct UpgradeGuide: Identifiable {
     // One entry per iOS feature, dated to its last change in behaviour.
     static let catalog = [
         Tip(
+            id: "mobile-workspace", changedIn: "0.11.0",
+            title: "Teams and clipboard tools",
+            instruction: "Open Teams for membership, Team Inbox, Split & Route, Spaces, Quick Shelf and Copied Stack. In Transfers, select multiple devices before choosing files."
+        ),
+        Tip(
             id: "attachment-limit", changedIn: "0.9.0",
             title: "Choose an automatic download limit",
             instruction: "In Settings → Clipboard & Sync, choose text and attachments. Turn on the size limit to set a maximum, or turn it off for unlimited downloads."

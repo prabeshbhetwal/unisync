@@ -30,6 +30,7 @@ struct NativeRecord: Decodable, Sendable {
     let gated_peer_ids: [String]?
     let mime_type: String?
     let ocr_text: String?
+    var url_title: String? = nil
     let image_width: Int?
     let image_height: Int?
     let expires_at_ms: UInt64?
@@ -72,6 +73,7 @@ struct NativeRecord: Decodable, Sendable {
             mimeType: mime_type,
             codeLanguage: code_language,
             ocrText: ocr_text,
+            urlTitle: url_title,
             imageWidth: image_width,
             imageHeight: image_height,
             otpInfo: otp_info,

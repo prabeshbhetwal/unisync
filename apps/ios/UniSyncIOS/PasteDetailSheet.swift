@@ -250,6 +250,9 @@ struct PasteDetailSheet: View {
 
                 if item.type == .url {
                     Section("Link Actions") {
+                        if let title = liveItem.urlTitle, !title.isEmpty {
+                            Text(verbatim: title).font(.headline).lineLimit(3)
+                        }
                         if item.hasCleanableTrackingURL, let clean = item.cleanURLString {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Tracking parameters detected")

@@ -3367,6 +3367,21 @@ impl UniSyncEngine {
         Ok(changed)
     }
 
+    /// Count deliveries without loading their individual clip previews.
+    pub fn unread_team_deliveries(&self) -> Result<usize, EngineError> {
+        let count: i64 = self.storage.with_conn(|conn| {
+            let count = conn.query_row(
+                "SELECT COUNT(DISTINCT dispatch_id) FROM team_inbox_items
+                 WHERE is_dismissed = 0 AND is_read = 0
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)",
+                rusqlite::params![now_unix_ms() as i64],
+                |r| r.get(0),
+            )?;
+            Ok(count)
+        })?;
+        Ok(count.max(0) as usize)
+    }
+
     pub(super) fn count_unread_team_inbox(&self, now_ms: u64) -> Result<usize, EngineError> {
         let count: i64 = self.storage.with_conn(|conn| {
             let c = conn.query_row(

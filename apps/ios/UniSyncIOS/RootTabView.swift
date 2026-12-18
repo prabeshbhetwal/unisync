@@ -6,10 +6,13 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("onboarding.complete") private var onboardingComplete = false
+    @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
     @State private var upgradeGuide: UpgradeGuide?
     @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
+    @ObservedObject private var shortcuts = WorkspaceShortcuts.shared
+    @State private var workspacePath: [WorkspaceTool] = []
     @State private var incomingPairing: NativeNearbyPairing?
     @State private var alertMessage: String?
 
@@ -30,7 +33,7 @@ struct RootTabView: View {
             CirclePairingView()
                 .tabItem { Label("Circle", systemImage: "laptopcomputer.and.iphone") }
                 .tag(2)
-            WorkspaceHome()
+            WorkspaceHome(path: $workspacePath)
                 .tabItem { Label("Teams", systemImage: "person.3") }
                 .badge(store.workspaceSummary?.pending ?? 0)
                 .tag(4)
@@ -58,6 +61,12 @@ struct RootTabView: View {
                 .background(.thinMaterial)
             }
         }
+        .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active ? shortcuts.request : nil, initial: true) { _, tool in
+            guard let tool else { return }
+            tab = 4
+            workspacePath = [tool]
+            shortcuts.request = nil
+        }
         .onChange(of: store.requestedTab) { _, target in
             guard let target else { return }
             tab = target
@@ -68,7 +77,7 @@ struct RootTabView: View {
         }
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
-                if let arrival = store.arrival {
+                if remoteArrivals, let arrival = store.arrival {
                     ToastBanner(
                         text: "From \(arrival.item.sourceDevice) · \(arrival.item.type.title)",
                         symbol: "arrow.down.circle.fill",

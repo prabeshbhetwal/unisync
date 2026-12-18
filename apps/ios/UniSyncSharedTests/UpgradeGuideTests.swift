@@ -46,6 +46,8 @@ final class UpgradeGuideTests: XCTestCase {
         XCTAssertNil(tips(nil))
         XCTAssertNil(tips("dev"))
         XCTAssertEqual(tips("0.10.1"), ["attachment-limit", "second"])
+        XCTAssertEqual(tips("0.11.0"), ["mobile-workspace"])
+        XCTAssertNil(tips("0.11.0"))
         XCTAssertEqual(tips("1.0.0"), ["later"])
     }
 }

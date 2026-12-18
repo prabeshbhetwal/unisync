@@ -1114,6 +1114,11 @@ impl UniSyncEngine {
         self.config.write().expect("cfg lock").url_previews_enabled = enabled;
     }
 
+    pub fn storage_directories(&self) -> (PathBuf, PathBuf) {
+        let cfg = self.config.read().expect("cfg lock");
+        (cfg.data_dir.clone(), cfg.download_dir.clone())
+    }
+
     pub fn set_retention_policy(&self, media_ttl_ms: u64, max_storage_bytes: u64) {
         let mut cfg = self.config.write().expect("cfg lock");
         cfg.media_ttl_ms = media_ttl_ms;

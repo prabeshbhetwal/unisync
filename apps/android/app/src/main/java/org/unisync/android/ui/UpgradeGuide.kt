@@ -28,6 +28,10 @@ internal data class UpgradeTip(val id: String, val changedIn: String, val title:
 // Keep one entry per Android feature, dated to its last change in behaviour.
 internal val androidTips = listOf(
     UpgradeTip(
+        "mobile-workspace", "0.11.0", "Teams and clipboard tools",
+        "Open Teams to join a room, review offers, or send clips with Split & Route. Spaces, Quick Shelf and Copied Stack are there too. Capture methods moved to Settings."
+    ),
+    UpgradeTip(
         "attachment-limit", "0.9.0", "Choose an automatic download limit",
         "In Settings → Clipboard downloads, choose text and attachments. Turn on the size limit to set a maximum, or turn it off for unlimited downloads."
     )

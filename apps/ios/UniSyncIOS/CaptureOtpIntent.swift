@@ -85,6 +85,12 @@ struct UniSyncShortcutsProvider: AppShortcutsProvider {
 
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
+            intent: OpenWorkspaceIntent(),
+            phrases: ["Open \(\.$tool) in \(.applicationName)"],
+            shortTitle: "Open workspace",
+            systemImageName: "tray.2"
+        )
+        AppShortcut(
             intent: CaptureOtpIntent(),
             phrases: [
                 "Capture OTP in \(.applicationName)",

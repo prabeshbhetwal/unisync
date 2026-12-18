@@ -21,6 +21,7 @@ struct WorkspaceSummary: Decodable, Sendable, Equatable {
 }
 
 struct WorkspaceHome: View {
+    @Binding var path: [WorkspaceTool]
     @EnvironmentObject private var store: UniSyncStore
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
@@ -28,7 +29,7 @@ struct WorkspaceHome: View {
     var body: some View {
         let summary = store.workspaceSummary
         let effective = appearance.effectiveScheme(for: scheme)
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 Section {
                     NavigationLink {
@@ -37,9 +38,7 @@ struct WorkspaceHome: View {
                         Label("Teams & members", systemImage: "person.3")
                     }
                     .badge(summary?.requests ?? 0)
-                    NavigationLink {
-                        TeamInboxView().navigationTitle("Team Inbox")
-                    } label: {
+                    NavigationLink(value: WorkspaceTool.inbox) {
                         Label("Team Inbox", systemImage: "tray")
                     }
                     .badge((summary?.unread ?? 0) + (summary?.offers ?? 0))
@@ -63,20 +62,23 @@ struct WorkspaceHome: View {
                             Label("Spaces", systemImage: "rectangle.split.2x1")
                         }
                     }
-                    NavigationLink {
-                        QuickShelfView().navigationTitle("Quick Shelf")
-                    } label: {
+                    NavigationLink(value: WorkspaceTool.shelf) {
                         Label("Quick Shelf", systemImage: "tray.2")
                     }
-                    NavigationLink {
-                        CopiedStackView().navigationTitle("Copied Stack")
-                    } label: {
+                    NavigationLink(value: WorkspaceTool.stack) {
                         Label("Copied Stack", systemImage: "square.stack")
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effective))
             }
             .navigationTitle("Teams")
+            .navigationDestination(for: WorkspaceTool.self) { tool in
+                switch tool {
+                case .shelf: QuickShelfView().navigationTitle("Quick Shelf")
+                case .stack: CopiedStackView().navigationTitle("Copied Stack")
+                case .inbox: TeamInboxView().navigationTitle("Team Inbox")
+                }
+            }
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effective))
             .onAppear { store.refresh() }

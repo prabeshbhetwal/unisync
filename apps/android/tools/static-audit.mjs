@@ -202,7 +202,7 @@ for (const file of ktFiles) {
   }
 
   // top-level declarations (column 0)
-  const topRe = /^(?:@\w+(?:\([^)]*\))?\s*)*(?:(?:public|private|internal|data|enum|sealed|abstract|open|inline|const|suspend|operator|tailrec|annotation|value)\s+)*(class|object|interface|fun|val|var|typealias)\s+(?:<[^>]*>\s*)?(?:[\w<>?, ]+\.)?(\w+)/gm;
+  const topRe = /^(?:@\w+(?:\([^)]*\))?\s*)*(?:(?:public|private|internal|data|enum|sealed|abstract|open|inline|const|suspend|operator|tailrec|annotation|value)\s+)*(?:fun\s+(?=interface\b))?(class|object|interface|fun|val|var|typealias)\s+(?:<[^>]*>\s*)?(?:[\w<>?, ]+\.)?(\w+)/gm;
   for (const m of code.matchAll(topRe)) {
     const line = m[0];
     if (/^\s/.test(line)) continue;
@@ -228,7 +228,7 @@ const KOTLIN_DEFAULT_TYPES = new Set([
   "RuntimeException", "UnsupportedOperationException", "Math", "System", "Thread", "Runnable", "Suppress", "Deprecated", "OptIn", "Volatile",
   "Synchronized", "JvmStatic", "JvmField", "ByteArray", "IntArray", "Function", "Lazy", "StringBuilder", "Locale",
   "UnsatisfiedLinkError", "NoSuchElementException", "IllegalStateException", "IllegalArgumentException", "Void",
-  "ArrayList", "HashMap", "MutableCollection", "Sequence", "CharRange", "IntRange", "Annotation", "SuppressWarnings", "Override",
+  "ArrayList", "HashMap", "HashSet", "LinkedHashMap", "LinkedHashSet", "Comparator", "MutableCollection", "Sequence", "CharRange", "IntRange", "Annotation", "SuppressWarnings", "Override",
   "Error", "StackOverflowError", "Object", "Class", "Iterator", "ClosedRange", "START_STICKY", "START_NOT_STICKY",
   "JvmOverloads", "JvmName", "BuildConfig", "SuppressLint"
 ]);

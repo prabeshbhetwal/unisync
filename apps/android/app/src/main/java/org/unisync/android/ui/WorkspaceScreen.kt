@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.background
+import androidx.compose.material3.Button
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.DropdownMenu
@@ -72,6 +74,21 @@ internal data class WorkspaceSummary(
                 else -> "Both spaces"
             }
         )
+    }
+}
+
+@Composable
+internal fun HiddenWorkspace(reveal: () -> Unit) {
+    val c = UniSyncTheme.colors
+    Column(
+        Modifier.fillMaxSize().background(c.surface.canvas).padding(UniSyncSpacing.screen),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)
+    ) {
+        Icon(UniSyncIcons.VisibilityOff, null, tint = c.accent.fg)
+        Text("Content hidden", style = MaterialTheme.typography.titleLarge, color = c.text.primary)
+        Text("Capture, sync and notifications keep their current settings.", color = c.text.secondary)
+        Button(onClick = reveal) { Text("Show content") }
     }
 }
 

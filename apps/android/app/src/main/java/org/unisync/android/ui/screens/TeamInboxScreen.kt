@@ -7,14 +7,44 @@ import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -54,7 +84,7 @@ import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.io.File
 
-private enum class InboxTab { Inbox, History }
+private enum class InboxTab { INBOX, HISTORY }
 
 private fun JSONObject.rows(key: String): List<JSONObject> {
     val array = optJSONArray(key) ?: return emptyList()
@@ -145,7 +175,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var tab by remember { mutableStateOf(InboxTab.Inbox) }
+    var tab by remember { mutableStateOf(InboxTab.INBOX) }
     var team by remember { mutableStateOf<String?>(null) }
     var snapshot by remember { mutableStateOf(InboxSnapshot()) }
     var detail by remember { mutableStateOf<InboxDetail?>(null) }
@@ -168,7 +198,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 try {
-                    val data = inboxRequest(if (tab == InboxTab.Inbox) "list" else "history")
+                    val data = inboxRequest(if (tab == InboxTab.INBOX) "list" else "history")
                     snapshot = InboxSnapshot(
                         data.rows("offers").map(::Delivery),
                         data.rows("bundles").map(::Delivery),
@@ -259,7 +289,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            SegmentedControl(InboxTab.entries, tab, { it.name }, {
+            SegmentedControl(InboxTab.entries, tab, { if (it == InboxTab.INBOX) "Inbox" else "History" }, {
                 if (tab != it && !busy) {
                     tab = it
                     team = null
@@ -270,7 +300,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             }, Modifier.fillMaxWidth())
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (tab == InboxTab.Inbox) "Accepting keeps items here. Only Copy or Save moves them out."
+                    if (tab == InboxTab.INBOX) "Accepting keeps items here. Only Copy or Save moves them out."
                     else "Recent incoming transfers, including declined offers.",
                     Modifier.weight(1f), color = UniSyncTheme.colors.text.secondary, style = MaterialTheme.typography.bodySmall
                 )
@@ -292,7 +322,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             item {
                 UniSyncCard(Modifier.fillMaxWidth()) {
                     Icon(UniSyncIcons.ShieldIdle, null, tint = UniSyncTheme.colors.accent.fg)
-                    Text(if (tab == InboxTab.Inbox) "You’re all caught up" else "No transfers yet",
+                    Text(if (tab == InboxTab.INBOX) "You’re all caught up" else "No transfers yet",
                         Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleMedium)
                     Text("Items your teammates send to this device will appear here.", style = MaterialTheme.typography.bodyMedium)
                 }

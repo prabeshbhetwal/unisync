@@ -40,6 +40,7 @@ struct ClipboardFeedView: View {
     @State private var shareItem: PasteItem?
     @State private var selecting = false
     @State private var workspaceSelection: WorkspaceSelection?
+    @AppStorage("workspace.contentHidden") private var contentHidden = false
     @State private var importing = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
@@ -132,6 +133,8 @@ struct ClipboardFeedView: View {
                             Divider()
                             Button("Capture Clipboard", systemImage: "doc.on.clipboard") { store.captureFromPasteboard() }
                             Button("Import Files", systemImage: "folder") { importing = true }
+                            Button("Hide content", systemImage: "eye.slash") { contentHidden = true }
+                                .keyboardShortcut("h", modifiers: [.command, .shift])
                             Button("Select Items", systemImage: "checkmark.circle") {
                                 expandedItemID = nil
                                 selecting = true

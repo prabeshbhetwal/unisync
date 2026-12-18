@@ -152,9 +152,20 @@ fun UniSyncApp(
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
         var openCodesRequested by remember { mutableStateOf(false) }
+        var workspaceRequest by rememberSaveable { mutableStateOf<WorkspacePage?>(null) }
+        var contentHidden by rememberSaveable { mutableStateOf(false) }
 
         LaunchedEffect(requestedTab) {
             when (requestedTab) {
+                "shelf", "inbox", "stack" -> {
+                    tabOrdinal = AppTab.TEAMS.ordinal
+                    workspaceRequest = when (requestedTab) {
+                        "shelf" -> WorkspacePage.SHELF
+                        "inbox" -> WorkspacePage.INBOX
+                        else -> WorkspacePage.STACK
+                    }
+                    onConsumeRequestedTab()
+                }
                 UniSyncForegroundService.TAB_CAPTURE -> {
                     tabOrdinal = AppTab.CAPTURE.ordinal
                     onConsumeRequestedTab()
@@ -191,8 +202,13 @@ fun UniSyncApp(
                 onOpenMigration = onOpenMigration
             )
         } else {
-            MainScaffold(
+            if (contentHidden) {
+                HiddenWorkspace { contentHidden = false }
+            } else MainScaffold(
                 prefs = prefs,
+                hideContent = { contentHidden = true },
+                workspaceRequest = workspaceRequest,
+                consumeWorkspaceRequest = { workspaceRequest = null },
                 widthSizeClass = widthSizeClass,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal },
@@ -206,6 +222,9 @@ fun UniSyncApp(
 @Composable
 private fun MainScaffold(
     prefs: UniSyncPrefsState,
+    hideContent: () -> Unit,
+    workspaceRequest: WorkspacePage?,
+    consumeWorkspaceRequest: () -> Unit,
     widthSizeClass: WindowWidthSizeClass,
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
@@ -230,6 +249,13 @@ private fun MainScaffold(
     var page by rememberSaveable(tab) { mutableStateOf<WorkspacePage?>(null) }
     var sourceId by rememberSaveable(tab) { mutableStateOf<String?>(null) }
     var summary by remember { mutableStateOf(WorkspaceSummary()) }
+    LaunchedEffect(workspaceRequest) {
+        if (workspaceRequest != null) {
+            sourceId = null
+            page = workspaceRequest
+            consumeWorkspaceRequest()
+        }
+    }
     val settingsListState = rememberLazyListState()
 
     fun listStateFor(target: AppTab): LazyListState = when (target) {
@@ -466,7 +492,8 @@ private fun MainScaffold(
     }
 
     // Remote arrival Snackbars (DESIGN.md §8.6): coalesce rapid bursts and offer one-tap Copy.
-    LaunchedEffect(Unit) {
+    LaunchedEffect(prefs.remoteArrivals, summary.space) {
+        if (!prefs.remoteArrivals) return@LaunchedEffect
         val batch = mutableListOf<PasteItem>()
         var flushJob: Job? = null
         UniSyncBridge.remotePastes.collect { item ->
@@ -559,6 +586,7 @@ private fun MainScaffold(
                     chip = chip,
                     scrolled = isScrolled,
                     onChipClick = { showEncryption = true },
+                    hideContent = hideContent,
                     onCaptureNow = actions::captureNow
                 )
                 updateInfo?.takeIf {
@@ -767,6 +795,7 @@ private fun UniSyncTopBar(
     chip: org.unisync.android.ui.state.E2eeChipModel,
     scrolled: Boolean,
     onChipClick: () -> Unit,
+    hideContent: () -> Unit,
     onCaptureNow: () -> Unit
 ) {
     val c = UniSyncTheme.colors
@@ -796,6 +825,12 @@ private fun UniSyncTopBar(
                 overflow = TextOverflow.Ellipsis
             )
             E2eeStatusChip(model = chip, onClick = onChipClick)
+            UniSyncIconButton(
+                icon = UniSyncIcons.VisibilityOff,
+                contentDescription = "Hide content",
+                onClick = hideContent,
+                tint = c.text.secondary
+            )
             UniSyncIconButton(
                 icon = UniSyncIcons.Capture,
                 contentDescription = "Capture now",

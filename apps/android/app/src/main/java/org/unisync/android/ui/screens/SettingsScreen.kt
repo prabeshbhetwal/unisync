@@ -379,6 +379,28 @@ fun SettingsScreen(
 
         item {
             SettingsGroup("Privacy", UniSyncIcons.Privacy) {
+                SettingRow(
+                    title = "Arrival banners",
+                    subtitle = "Show a banner in UniSync when another device sends a clip.",
+                    trailing = { UniSyncSwitch(prefs.remoteArrivals, prefs::updateRemoteArrivals) }
+                )
+                SettingRow(
+                    title = "Fetch link titles",
+                    subtitle = "Visit eligible public URLs when you copy them. The site sees your network address and the title can sync with the clip.",
+                    trailing = {
+                        UniSyncSwitch(prefs.linkPreviews, { enabled ->
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
+                                    }
+                                }
+                                if (result.isSuccess) prefs.updateLinkPreviews(enabled)
+                                else actions.message("Couldn’t change link previews")
+                            }
+                        })
+                    }
+                )
                 SettingRow("Spaces", subtitle = "Personal, Work and routing rules",
                     onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.SPACES) })
                 SettingRow("Email codes", subtitle = "Manage optional IMAP verification codes",

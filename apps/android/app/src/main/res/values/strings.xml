@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">UniSync</string>
+    <string name="shortcut_shelf">Quick Shelf</string>
+    <string name="shortcut_inbox">Team Inbox</string>
+    <string name="shortcut_stack">Copied Stack</string>
 </resources>

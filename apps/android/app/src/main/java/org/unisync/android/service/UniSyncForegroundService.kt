@@ -461,6 +461,11 @@ class UniSyncForegroundService : Service() {
                     }.getOrDefault(false)
                     if (started) {
                         applyPersistedEngineSettings()
+                        if (UniSyncPrefs.getBoolean(applicationContext, UniSyncPrefs.KEY_LINK_PREVIEWS, false)) {
+                            runCatching {
+                                UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", true))
+                            }
+                        }
                         org.unisync.android.ui.screens.MailCodes.resume(applicationContext)
                     }
                     started

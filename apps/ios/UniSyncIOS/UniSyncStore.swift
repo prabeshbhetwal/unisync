@@ -576,6 +576,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 self.publishRuntimeSnapshot(active: self.appActive)
                 self.refresh()
                 self.startPresencePoll()
+                if UserDefaults.standard.bool(forKey: "workspace.linkPreviews") {
+                    _ = try? await MobileWorkspace.request("workspace.linkPreviews", ["enabled": true])
+                }
                 self.drainSharedQueue()
                 await MailCodes.resume()
             case .failure(let error):
@@ -1862,10 +1865,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
-    private func writeClipboard(
+    func writeClipboard(
         _ item: PasteItem,
         plainText: Bool,
-        canWriteText: () -> Bool = { true }
+        canWriteText: () -> Bool = { true },
+        beforeWrite: @MainActor () async throws -> Void = {}
     ) async throws {
         if nativeMode {
             _ = try await MobileWorkspace.request("workspace.visible", ["item_id": item.id.uuidString])
@@ -1875,12 +1879,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         case .file:
             let urls = try await prepareAttachments(item)
             let providers = try urls.map(ClipboardProvider.fileProvider)
+            try await beforeWrite()
             try Task.checkCancellation()
             pasteboard.setItemProviders(providers, localOnly: true, expirationDate: nil)
         case .image:
             let bytes = try await fullImageData(item)
             let type = ClipboardProvider.imageType(bytes) ?? item.mimeType.flatMap { UTType(mimeType: $0) }
             guard let type else { throw NativeError(message: "The image format could not be identified.") }
+            try await beforeWrite()
             try Task.checkCancellation()
             pasteboard.setItems([[type.identifier: bytes, ClipboardProvider.origin: Data([1])]], options: [.localOnly: true])
         default:
@@ -1898,6 +1904,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 if let rtf = content.rtf_b64 { values[UTType.rtf.identifier] = rtf }
             }
             guard values.count > 1 else { throw NativeError(message: "No text representation is available.") }
+            try await beforeWrite()
             try Task.checkCancellation()
             guard canWriteText() else { return }
             pasteboard.setItems([values], options: [.localOnly: true])
