@@ -281,6 +281,23 @@ class HardeningAndPrefsTest {
     }
 
     @Test
+    fun materializedCachePrunesOnlyUnavailableClipFolders() = runBlocking {
+        val root = File(context.cacheDir, "clipboard-items")
+        fun stage(name: String) = File(root, "$name/sub/file").apply {
+            parentFile?.mkdirs()
+            writeText("fixture")
+        }
+        val allowed = java.util.UUID.randomUUID().toString()
+        val kept = stage(allowed)
+        val hidden = stage(java.util.UUID.randomUUID().toString())
+        val inbox = stage("team")
+        ClipboardFiles.pruneUnavailable(context) { it == allowed }
+        assertTrue(kept.exists())
+        assertTrue(inbox.exists())
+        assertFalse(hidden.exists())
+    }
+
+    @Test
     fun sendStageManagerIsolatesDeduplicatesAndCleansUpSafely() = runBlocking {
         val srcA = File(context.cacheDir, "in-a").apply { writeText("alpha") }
         val srcB = File(context.cacheDir, "in-b").apply { writeText("beta") }

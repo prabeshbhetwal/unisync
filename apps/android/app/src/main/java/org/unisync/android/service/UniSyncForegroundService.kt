@@ -48,6 +48,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.IncomingPasteQueue
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.applyIncomingClipboard
@@ -273,6 +274,14 @@ class UniSyncForegroundService : Service() {
         // Serialize the visibility check and post with cleanup so a stale post cannot win.
         scope.launch {
             UniSyncBridge.stateVersion.collect { reconcileOtpAlerts() }
+        }
+        scope.launch {
+            combine(engineState, UniSyncBridge.stateVersion) { state, _ -> state }
+                .collect { state ->
+                    if (state == EngineState.READY) {
+                        ClipboardFiles.pruneUnavailable(this@UniSyncForegroundService)
+                    }
+                }
         }
         scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
