@@ -4,6 +4,8 @@ struct WorkspaceSummary: Decodable, Sendable, Equatable {
     let scope: String
     let spaces: Bool
     let work_safe: Bool
+    let work_only: Bool
+    var mailPaused: Bool { work_safe || work_only }
     let unread: Int
     let offers: Int
     let requests: Int

@@ -892,7 +892,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 }.value
 
                 if let summary: WorkspaceSummary = try? Self.decode(responses.7), summary != self.workspaceSummary {
-                    if self.workspaceSummary?.work_safe == true && !summary.work_safe {
+                    if self.workspaceSummary?.mailPaused == true && !summary.mailPaused {
                         Task { await MailCodes.resume() }
                     }
                     self.workspaceSummary = summary

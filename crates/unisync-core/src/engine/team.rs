@@ -1499,6 +1499,23 @@ impl UniSyncEngine {
         Ok(())
     }
 
+    fn team_join_address(&self, addr: &SocketAddr) -> bool {
+        if addr.port() == 0 || !self.dialable(addr) {
+            return false;
+        }
+        let ip = addr.ip().to_canonical();
+        if ip.is_loopback() {
+            return self.local_quic_addr().ip().is_loopback();
+        }
+        match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local()
+                || super::connectivity::route_tier(ip) == TransportTier::MeshVpn,
+            IpAddr::V6(v6) => v6.is_unique_local()
+                || (v6.is_unicast_link_local()
+                    && matches!(addr, SocketAddr::V6(addr) if addr.scope_id() != 0)),
+        }
+    }
+
     /// Joins a LAN Team Circle using either a `unisync://team/v1/...` QR invite URI or a 6-digit Room Code
     /// (locating the Host via `_unisync-team._tcp.local.` discovered rooms).
     pub async fn join_team_circle_code(
@@ -1525,7 +1542,7 @@ impl UniSyncEngine {
                     continue;
                 };
                 let addr = SocketAddr::new(ip, ep.port);
-                if !self.dialable(&addr) {
+                if !self.team_join_address(&addr) {
                     continue;
                 }
                 match self
@@ -1556,7 +1573,7 @@ impl UniSyncEngine {
                     .ok()
                     .map(|ip| SocketAddr::new(ip, e.port))
             })
-            .filter(|addr| self.dialable(addr))
+            .filter(|addr| self.team_join_address(addr))
             .collect();
         if let Some(room) = self
             .team_runtime
@@ -1569,7 +1586,7 @@ impl UniSyncEngine {
             for ep in room.endpoints {
                 if let Ok(ip) = ep.ip.parse::<IpAddr>() {
                     let addr = SocketAddr::new(ip, ep.port);
-                    if self.dialable(&addr) && !addrs.contains(&addr) {
+                    if self.team_join_address(&addr) && !addrs.contains(&addr) {
                         addrs.push(addr);
                     }
                 }
@@ -1629,6 +1646,9 @@ impl UniSyncEngine {
         mode: TeamJoinMode,
         secret_bytes: &[u8],
     ) -> Result<TeamCircleView, EngineError> {
+        if !self.team_join_address(&host_addr) {
+            return Err(EngineError::State("Invalid Team host address".into()));
+        }
         let now = now_unix_ms();
         let user_keys = self
             .team_runtime
@@ -1757,7 +1777,7 @@ impl UniSyncEngine {
                     r.endpoints.iter().find_map(|e| {
                         let ip = e.ip.parse::<IpAddr>().ok()?;
                         let sock = SocketAddr::new(ip, e.port);
-                        self.dialable(&sock).then_some(sock)
+                        self.team_join_address(&sock).then_some(sock)
                     })
                 })
                 .ok_or_else(|| {
@@ -1765,6 +1785,9 @@ impl UniSyncEngine {
                 })?,
         };
 
+        if !self.team_join_address(&target_addr) {
+            return Err(EngineError::State("Invalid nearby Team address".into()));
+        }
         let conn = timeout(
             TEAM_HANDSHAKE_TIMEOUT,
             self.quic.connect_team_nearby(target_addr),
@@ -3024,6 +3047,40 @@ impl UniSyncEngine {
         Ok(())
     }
 
+    fn team_sender_active(&self, team: TeamCircleId, user: UserId, device: DeviceId) -> bool {
+        let circles = self.team_circles.read().expect("team_circles lock");
+        circles.get(&team).is_some_and(|circle| {
+            !circle.is_dissolved() && circle.is_active_device(&self.device_id())
+                && circle.policy().expires_at_ms.is_none_or(|exp| exp > now_unix_ms())
+                && circle.find_device(&device).is_some_and(|(member, _)| member.profile.user_id == user)
+        })
+    }
+
+    fn team_offer_current(&self, offer: &TeamArrivalOfferSnapshot) -> bool {
+        offer.expires_at_ms.is_none_or(|exp| exp > now_unix_ms())
+            && self.team_sender_active(offer.team_circle_id, offer.sender_user_id, offer.sender_device_id)
+    }
+
+    /// Change local sender trust only for a current member, and notify other views.
+    pub fn set_team_sender_auto_accept(
+        &self,
+        team: TeamCircleId,
+        user: UserId,
+        enabled: bool,
+    ) -> Result<usize, EngineError> {
+        let circles = self.team_circles.read().expect("team_circles lock");
+        if !circles.get(&team).is_some_and(|circle| {
+            !circle.is_dissolved() && circle.is_active_device(&self.device_id())
+                && circle.policy().expires_at_ms.is_none_or(|exp| exp > now_unix_ms())
+                && circle.is_active_user(&user)
+        }) {
+            return Err(EngineError::State("Team member no longer available".into()));
+        }
+        let changed = self.storage.set_team_sender_auto_accept(team, user, enabled)?;
+        let _ = self.events.send(EngineEvent::TeamCirclesChanged);
+        Ok(changed)
+    }
+
     /// Returns all currently awaiting-consent incoming Team dispatch offers.
     pub fn list_pending_team_offers(&self) -> Vec<TeamArrivalOfferSnapshot> {
         let mut offers: Vec<TeamArrivalOfferSnapshot> = self
@@ -3034,6 +3091,7 @@ impl UniSyncEngine {
             .values()
             .map(|p| p.snapshot.clone())
             .collect();
+        offers.retain(|offer| self.team_offer_current(offer));
         offers.sort_by_key(|a| std::cmp::Reverse(a.offered_at_ms));
         offers
     }
@@ -3079,6 +3137,9 @@ impl UniSyncEngine {
         let tid = offer.snapshot.team_circle_id;
         let sender_dev = offer.snapshot.sender_device_id;
 
+        if action != TeamOfferAction::Decline && !self.team_offer_current(&offer.snapshot) {
+            return Err(EngineError::State("Team offer is no longer available".into()));
+        }
         if auto_accept_sender && action != TeamOfferAction::Decline {
             let _ = self.storage.set_team_sender_auto_accept(
                 tid,
@@ -3302,6 +3363,16 @@ impl UniSyncEngine {
 
         // Copy any blobs referenced by the Team Inbox item into Personal BlobStore before promotion.
         if let Some(inbox_item) = self.load_team_inbox_item(team_item_id)? {
+            let dispatch = self.load_team_dispatch(inbox_item.dispatch_id)?
+                .ok_or_else(|| EngineError::State("Team dispatch is unavailable".into()))?;
+            if inbox_item.is_dismissed || inbox_item.expires_at_ms.is_some_and(|exp| exp <= now_unix_ms())
+                || inbox_item.team_circle_id != dispatch.team_circle_id
+                || inbox_item.sender_user_id != dispatch.sender_user_id
+                || dispatch.recipient_device_id != self.device_id()
+                || !self.team_sender_active(dispatch.team_circle_id, dispatch.sender_user_id, dispatch.sender_device_id)
+            {
+                return Err(EngineError::State("Team item no longer available".into()));
+            }
             for rep in &inbox_item.payload.representations {
                 if let Some(bref) = &rep.blob_ref {
                     self.copy_team_blob_to_personal(&bref.blob_hash);
@@ -3477,7 +3548,8 @@ impl UniSyncEngine {
 
         let bound = self.local_quic_addr();
         addrs.retain(|addr| {
-            self.dialable(addr)
+            addr.port() != 0 && self.dialable(addr)
+                && !matches!(addr.ip().to_canonical(), IpAddr::V4(v4) if v4.is_broadcast())
                 && is_team_peer_addr_allowed(
                     addr.ip(),
                     None,

@@ -502,9 +502,7 @@ pub(crate) async fn handle(
             let uid = m.user_id;
             let trusted = flag(&args, "trusted")?;
             let changed = tokio::task::spawn_blocking(move || {
-                engine
-                    .storage()
-                    .set_team_sender_auto_accept(id, uid, trusted)
+                engine.set_team_sender_auto_accept(id, uid, trusted)
             })
             .await
             .map_err(|_| "Couldn’t update sender settings.")?

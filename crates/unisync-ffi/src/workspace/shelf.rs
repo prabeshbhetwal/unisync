@@ -740,6 +740,7 @@ fn spaces_info_dto(spaces: &SpacesState) -> SpacesInfoJson {
     let device_roles = spaces
         .device_roles
         .iter()
+        .filter(|_| !spaces.work_safe)
         .map(|(k, &v)| (k.clone(), v.as_str()))
         .collect();
     let routing_rules = spaces
@@ -790,7 +791,7 @@ fn require_movable(engine: &UniSyncEngine, id: Uuid) -> Result<ItemSpaceInfo, St
         return Err("Moving or bridging requires Spaces on and Work Safe off.".into());
     }
     let info = engine.get_item_space_info(id).map_err(|e| e.to_string())?;
-    if info.is_bridged && info.bridged_expires_at_ms.is_none() {
+    if info.is_received_bridge {
         return Err("This temporary copy cannot be moved or bridged.".into());
     }
     Ok(info)
@@ -2798,10 +2799,13 @@ async fn handle_spaces_set(engine: Arc<UniSyncEngine>, args: Value) -> Result<Va
         None => None,
     };
 
-    if engine.get_spaces_state().work_safe &&
-        (parsed.work_safe != Some(false) || parsed.enabled.is_some() || scope_opt.is_some()
-            || parsed.auto_detect_app_space.is_some() || parsed.require_biometric_personal_unlock.is_some()
-            || role_opt.is_some()) {
+    if engine.get_spaces_state().work_safe
+        && (parsed.work_safe != Some(false)
+            || parsed.enabled.is_some()
+            || parsed.auto_detect_app_space.is_some()
+            || parsed.require_biometric_personal_unlock.is_some()
+            || role_opt.is_some())
+    {
         return Err("Turn off Work Safe before changing Space settings".into());
     }
     if parsed.work_safe == Some(true) && (role_opt.is_some() || parsed.enabled == Some(false)) {
@@ -3282,6 +3286,14 @@ mod tests {
         .await
         .expect("enable work_safe");
         assert_eq!(ws["work_safe"], true);
+        assert_eq!(ws["routing_rules"], json!([]));
+        assert_eq!(ws["device_roles"], json!({}));
+        assert!(
+            handle(Arc::clone(&engine), "spaces.set", json!({"enabled":false}))
+                .await
+                .is_err()
+        );
+        assert!(engine.get_spaces_state().work_safe);
         assert_eq!(ws["effective_scope"], "work");
         assert_eq!(ws["personal_locked"], true);
 

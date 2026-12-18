@@ -30,6 +30,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -38,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -291,7 +293,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         bundle.items.firstOrNull { it.id == shown.item.id && it.sensitive == shown.item.sensitive }
                             ?.let { shown.copy(delivery = bundle, item = it) }
                     }
-                    if (tab == InboxTab.Inbox) InboxImages.sweep(context, snapshot.bundles)
+                    if (tab == InboxTab.INBOX) InboxImages.sweep(context, snapshot.bundles)
                     failed = false
                 } catch (e: CancellationException) {
                     throw e

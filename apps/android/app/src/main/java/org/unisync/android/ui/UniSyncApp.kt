@@ -370,12 +370,12 @@ private fun MainScaffold(
         if (status == null) {
             summary = WorkspaceSummary()
         } else {
-            val locked = summary.space == "Work Safe"
+            val previous = summary
             summary = withContext(Dispatchers.IO) {
                 runCatching { WorkspaceSummary.from(UniSyncBridge.workspace("workspace.summary")) }
-                    .getOrDefault(summary)
+                    .getOrDefault(previous)
             }
-            if (locked && summary.space != "Work Safe") {
+            if (previous.mailPaused && !summary.mailPaused) {
                 org.unisync.android.ui.screens.MailCodes.resume(context.applicationContext)
             }
         }

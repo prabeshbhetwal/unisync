@@ -1310,49 +1310,7 @@ class CopiedStackTest {
             }
         }
     }
-
-    private fun syntheticItemJson(
-        entryId: String,
-        clipId: String,
-        position: Int,
-        isNext: Boolean,
-        primaryType: String,
-        previewText: String,
-        fileName: String? = null,
-        available: Boolean = true,
-        stale: Boolean = false,
-        workSafeHidden: Boolean = false,
-        isCodeSnippet: Boolean = false,
-        codeLanguage: String? = null,
-        isPinned: Boolean = false,
-        isOtp: Boolean = false,
-        isExpired: Boolean = false,
-        expiresAtMs: Long? = null,
-        totalSizeBytes: Long = previewText.length.toLong(),
-    ): JSONObject = JSONObject().apply {
-        put("entry_id", entryId)
-        put("clip_id", clipId)
-        put("position", position)
-        put("is_next", isNext)
-        put("enqueued_at_ms", 1_700_000_000_000L)
-        put("available", available)
-        put("stale", stale)
-        put("work_safe_hidden", workSafeHidden)
-        put("primary_type", primaryType)
-        put("preview_text", previewText)
-        put("file_name", fileName ?: JSONObject.NULL)
-        put("origin_device_name", "Synthetic Phone")
-        put("source_app_name", "TestApp")
-        put("is_code_snippet", isCodeSnippet)
-        put("code_language", codeLanguage ?: JSONObject.NULL)
-        put("is_pinned", isPinned)
-        put("is_otp", isOtp)
-        put("is_expired", isExpired)
-        put("expires_at_ms", expiresAtMs ?: JSONObject.NULL)
-        put("total_size_bytes", totalSizeBytes)
-    }
-
-    private fun syntheticClip(
+private fun syntheticClip(
         id: String,
         previewText: String,
         primaryType: String = "Text",
@@ -1380,4 +1338,45 @@ class CopiedStackTest {
         expiresAtMs = expiresAtMs,
         otpInfo = otpInfo,
     )
+}
+
+private fun syntheticItemJson(
+    entryId: String,
+    clipId: String,
+    position: Int,
+    isNext: Boolean,
+    primaryType: String,
+    previewText: String,
+    fileName: String? = null,
+    available: Boolean = true,
+    stale: Boolean = false,
+    workSafeHidden: Boolean = false,
+    isCodeSnippet: Boolean = false,
+    codeLanguage: String? = null,
+    isPinned: Boolean = false,
+    isOtp: Boolean = false,
+    isExpired: Boolean = false,
+    expiresAtMs: Long? = null,
+    totalSizeBytes: Long = previewText.length.toLong(),
+): JSONObject = JSONObject().apply {
+    put("entry_id", entryId)
+    put("clip_id", clipId)
+    put("position", position)
+    put("is_next", isNext)
+    put("enqueued_at_ms", 1_700_000_000_000L)
+    put("available", available)
+    put("stale", stale)
+    put("work_safe_hidden", workSafeHidden)
+    put("primary_type", primaryType)
+    put("preview_text", previewText)
+    put("file_name", fileName ?: JSONObject.NULL)
+    put("origin_device_name", "Synthetic Phone")
+    put("source_app_name", "TestApp")
+    put("is_code_snippet", isCodeSnippet)
+    put("code_language", codeLanguage ?: JSONObject.NULL)
+    put("is_pinned", isPinned)
+    put("is_otp", isOtp)
+    put("is_expired", isExpired)
+    put("expires_at_ms", expiresAtMs ?: JSONObject.NULL)
+    put("total_size_bytes", totalSizeBytes)
 }

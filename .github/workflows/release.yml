@@ -410,11 +410,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check Swift 6 sources against the iOS SDK
         run: |
+          echo 'module UniSyncFFI { header "unisync_ffi.h" export * }' > crates/unisync-ffi/include/module.modulemap
           for target in UniSyncIOS UniSyncShareExtension; do
             flags=()
             if [[ "$target" == UniSyncShareExtension ]]; then flags+=(-application-extension); fi
             xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 -D UNISYNC_FFI_LINKED \
-              -target arm64-apple-ios17.0-simulator "${flags[@]}" apps/ios/UniSyncShared/*.swift apps/ios/"$target"/*.swift
+              -I crates/unisync-ffi/include -target arm64-apple-ios17.0-simulator "${flags[@]}" apps/ios/UniSyncShared/*.swift apps/ios/"$target"/*.swift
           done
 
   ios-xcframework:

@@ -227,7 +227,7 @@ const KOTLIN_DEFAULT_TYPES = new Set([
   "MutableMap", "MutableSet", "Collection", "Iterable", "Regex", "RegexOption", "Result", "Exception",
   "RuntimeException", "UnsupportedOperationException", "Math", "System", "Thread", "Runnable", "Suppress", "Deprecated", "OptIn", "Volatile",
   "Synchronized", "JvmStatic", "JvmField", "ByteArray", "IntArray", "Function", "Lazy", "StringBuilder", "Locale",
-  "UnsatisfiedLinkError", "NoSuchElementException", "IllegalStateException", "IllegalArgumentException", "Void",
+  "UnsatisfiedLinkError", "NoSuchElementException", "IllegalStateException", "IllegalArgumentException", "SecurityException", "Void",
   "ArrayList", "HashMap", "HashSet", "LinkedHashMap", "LinkedHashSet", "Comparator", "MutableCollection", "Sequence", "CharRange", "IntRange", "Annotation", "SuppressWarnings", "Override",
   "Error", "StackOverflowError", "Object", "Class", "Iterator", "ClosedRange", "START_STICKY", "START_NOT_STICKY",
   "JvmOverloads", "JvmName", "BuildConfig", "SuppressLint"
@@ -296,7 +296,8 @@ const USAGE_RE = {
   dp: /\b\d[\d_.]*\.dp\b|\)\.dp\b/, sp: /\b\d[\d_.]*\.sp\b|\)\.sp\b/, em: /\b\d[\d_.]*\.em\b|\)\.em\b/,
   getValue: /\bby\s+(?:remember|mutableStateOf|mutableIntStateOf|mutableLongStateOf|[\w.]+\.collectAsState|rememberSaveable|derivedStateOf|animate|t\.animate)/,
   setValue: /\bvar\s+\w+\s+by\s+(?:remember|mutableStateOf|mutableIntStateOf|mutableLongStateOf|rememberSaveable)/,
-  contentDescription: /\bcontentDescription\s*=\s*[^=][^\n]*\}\s*$|semantics[^\n]*\{\s*contentDescription\s*=/m,
+  contentDescription: /(?:semantics|clearAndSetSemantics)(?:\([^)]*\))?\s*\{[^}]*\bcontentDescription\s*=/m,
+  size: /(?<!\.channel)\.size\s*\(/,
   launch: /\bscope\.launch|\bCoroutineScope\([^)]*\)\.launch/,
   update: /\b_pending\.update\b/
 };

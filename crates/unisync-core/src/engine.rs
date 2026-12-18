@@ -2717,6 +2717,12 @@ impl UniSyncEngine {
         input: OtpCaptureInput,
     ) -> Result<Option<PasteRecord>, EngineError> {
         let cfg = self.otp_config();
+        let from_mail = input.channel == OtpChannel::Imap;
+        if from_mail && (self.get_spaces_state().work_safe
+            || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0)
+        {
+            return Ok(None);
+        }
         let Some(extracted) = extract_otp(&input, &cfg) else {
             return Ok(None);
         };
@@ -2761,24 +2767,45 @@ impl UniSyncEngine {
         };
 
         let scope = SharingScope::Circle;
-        let resolved_space = self.resolve_space_for_capture(&rec).space;
+        // Background mailbox captures must never follow the foreground Work filter.
+        let resolved_space = if from_mail {
+            unisync_protocol::SpaceId::Personal
+        } else {
+            self.resolve_space_for_capture(&rec).space
+        };
         let peers = self
             .live_replica_recipients_for_space(scope, resolved_space, None)
             .await;
         let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
             .then(|| self.browser_relay_key(scope, &rec))
             .flatten();
-        let outcome = self.storage.insert_paste_inner(
-            &rec,
-            &[],
-            &crate::storage::PasteSideIndex::default(),
-            true,
-            scope,
-            &peers,
-            browser_relay_key.as_deref(),
-            cfg.dedup_window_secs,
-            Some((resolved_space, false)),
-        )?;
+        let outcome = {
+            // The route lookup awaits peers. Recheck opt-in and hold the privacy
+            // settings through the synchronous insert, never through an await.
+            let _privacy = if from_mail {
+                let otp = self.otp_config.read().expect("otp cfg lock");
+                let spaces = self.spaces_runtime.state.read().expect("spaces lock");
+                if !otp.enabled || spaces.work_safe ||
+                    spaces.device_roles.get(&self.device_id().to_hex()) == Some(&DeviceSpaceRole::Work)
+                {
+                    return Ok(None);
+                }
+                Some((otp, spaces))
+            } else {
+                None
+            };
+            self.storage.insert_paste_inner(
+                &rec,
+                &[],
+                &crate::storage::PasteSideIndex::default(),
+                true,
+                scope,
+                &peers,
+                browser_relay_key.as_deref(),
+                cfg.dedup_window_secs,
+                Some((resolved_space, false)),
+            )?
+        };
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             _ => return Ok(None),
@@ -2872,7 +2899,9 @@ impl UniSyncEngine {
         config: ImapOtpConfig,
     ) -> Result<(), EngineError> {
         let mut watcher = self.imap_watcher.lock().expect("imap watcher lock");
-        if !self.otp_config().enabled || self.get_spaces_state().work_safe {
+        if !self.otp_config().enabled || self.get_spaces_state().work_safe
+            || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0
+        {
             return Err(EngineError::State("Mail codes are paused".into()));
         }
         if let Some(mut previous) = watcher.take() {

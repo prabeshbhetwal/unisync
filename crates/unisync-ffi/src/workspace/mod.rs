@@ -5,15 +5,15 @@ use std::sync::Arc;
 use unisync_core::UniSyncEngine;
 use unisync_protocol::{DeviceId, SpaceId};
 use uuid::Uuid;
+mod backup;
 pub(crate) mod controls;
-mod shelf;
-mod teams;
-mod inbox;
 mod dispatch;
+mod inbox;
+mod mail;
+mod shelf;
 mod spaces;
 mod stack;
-mod backup;
-mod mail;
+mod teams;
 
 pub(crate) fn scope(engine: &UniSyncEngine) -> Option<SpaceId> {
     let spaces = engine.get_spaces_state();
@@ -56,6 +56,16 @@ pub(crate) async fn request(
     let (feature, op) = operation
         .split_once('.')
         .ok_or("Invalid workspace operation")?;
+    // Both settings screens update the same policy. Keep validation and a
+    // change together so e.g. disabling Spaces cannot race enabling Work Safe.
+    static SPACE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _change = if (feature == "spaces" && !matches!(op, "state" | "item"))
+        || (feature == "shelf" && matches!(op.trim(), "spaces.set" | "clip.action"))
+    {
+        Some(SPACE_WRITES.lock().await)
+    } else {
+        None
+    };
     match feature {
         "controls" => controls::handle(engine, op, args).await,
         "shelf" => shelf::handle(engine, op, args).await,
@@ -68,7 +78,9 @@ pub(crate) async fn request(
         "mail" => mail::handle(engine, op, args).await,
         "workspace" => match op {
             "linkPreviews" => {
-                let enabled = args["enabled"].as_bool().ok_or("Expected a link preview preference")?;
+                let enabled = args["enabled"]
+                    .as_bool()
+                    .ok_or("Expected a link preview preference")?;
                 engine.set_url_previews_enabled(enabled);
                 Ok(json!({ "enabled": enabled }))
             }
@@ -81,6 +93,7 @@ pub(crate) async fn request(
                     "scope": scope(&engine).map(|s| s.as_str()).unwrap_or("both"),
                     "spaces": spaces.enabled,
                     "work_safe": spaces.enabled && spaces.work_safe,
+                    "work_only": engine.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0,
                     "unread": unread,
                     "offers": engine.list_pending_team_offers().len(),
                     "requests": engine.pending_team_nearby_joins().iter().filter(|join| join.incoming).count(),
