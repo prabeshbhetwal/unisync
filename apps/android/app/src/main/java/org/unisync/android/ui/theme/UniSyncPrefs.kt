@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import org.unisync.android.BuildConfig
 import org.unisync.android.security.AndroidKeystoreVault
 import java.util.Locale
 
@@ -74,6 +75,7 @@ object UniSyncPrefs {
     const val KEY_THEME_MODE = "themeMode"
     const val KEY_ACCENT = "accent"
     const val KEY_ONBOARDING_DONE = "onboardingDone"
+    const val KEY_GUIDE_VERSION = "onboarding.guideVersion"
     const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
     const val KEY_AUTO_CAPTURE_ON_OPEN = "autoCaptureOnOpen"
     const val KEY_LOCAL_ONLY_DELETES = "localOnlyDeletes"
@@ -115,7 +117,9 @@ object UniSyncPrefs {
         prefs(context).getBoolean(KEY_ONBOARDING_DONE, false)
 
     fun setOnboardingDone(context: Context, done: Boolean) {
-        prefs(context).edit().putBoolean(KEY_ONBOARDING_DONE, done).apply()
+        val edit = prefs(context).edit().putBoolean(KEY_ONBOARDING_DONE, done)
+        if (done) edit.putString(KEY_GUIDE_VERSION, BuildConfig.VERSION_NAME)
+        edit.apply()
     }
 
     fun automaticClipboardSync(context: Context): Boolean =

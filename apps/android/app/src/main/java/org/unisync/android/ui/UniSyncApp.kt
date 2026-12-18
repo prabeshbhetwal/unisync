@@ -345,6 +345,10 @@ private fun MainScaffold(
         }
     }
 
+    if (status?.nearbyPairing?.incoming != true) {
+        UpgradeGuide(onOpenSettings = { onTabChange(AppTab.SETTINGS) })
+    }
+
     status?.nearbyPairing?.takeIf { it.incoming }?.let { prompt ->
         var responding by remember(prompt.requestId) { mutableStateOf(false) }
         fun respond(approve: Boolean) {

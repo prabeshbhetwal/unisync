@@ -79,6 +79,7 @@ import {
 import { InlineImagePreview } from "./InlineImagePreview";
 import { VerificationMotif } from "./motif";
 import { isPrivacyShortcut, PrivacyToggle } from "./PrivacyToggle";
+import { useUpgradeGuide } from "./UpgradeGuide";
 import { computeBlake3DisplayHash, computeDeliveryReceipt } from "./receipts";
 import {
   ConfirmModal,
@@ -665,6 +666,7 @@ function OnboardingFlow({
 
 export default function App() {
   const [status, setStatus] = useState<StatusDto>();
+  const upgradeGuide = useUpgradeGuide(status);
   const [nearby, setNearby] = useState<DiscoveredPeerDto[]>([]);
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
@@ -3180,6 +3182,7 @@ export default function App() {
           removeUnpinned={history.clearUnpinned}
         />
 
+        {upgradeGuide}
         {status.nearby_pairing?.incoming && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run} />
         )}
