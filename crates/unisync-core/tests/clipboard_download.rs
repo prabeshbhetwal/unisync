@@ -5,10 +5,10 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use unisync_core::{
-    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, EngineConfig, SearchFilter,
-    UniSyncEngine,
+    ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, EngineConfig, EngineEvent,
+    SearchFilter, UniSyncEngine,
 };
-use unisync_protocol::{PairingMode, PasteRecord, PlatformKind};
+use unisync_protocol::{PairingMode, PasteRecord, PasteType, PlatformKind};
 
 const MIB: u64 = 1024 * 1024;
 const OFF: ClipboardDownloadPolicy = ClipboardDownloadPolicy {
@@ -299,6 +299,89 @@ async fn eligible_files_cache_and_large_items_keep_history_without_automatic_dow
     assert_eq!(std::fs::read(&materialized[0]).unwrap(), vec![0x47; 40_000]);
     assert_eq!(std::fs::read(&materialized[1]).unwrap(), vec![0x48; 40_000]);
     restarted.shutdown();
+}
+
+#[tokio::test]
+async fn android_gallery_image_reaches_mac_history_and_live_clipboard_under_limit() {
+    let mac_dir = tempdir().unwrap();
+    let phone_dir = tempdir().unwrap();
+    let mac = UniSyncEngine::start(config(mac_dir.path(), PlatformKind::MacOs))
+        .await
+        .unwrap();
+    let phone = UniSyncEngine::start(config(phone_dir.path(), PlatformKind::Android))
+        .await
+        .unwrap();
+    mac.set_clipboard_download_policy(up_to(50 * MIB), false)
+        .unwrap();
+    pair(&mac, &phone).await;
+    timeout(Duration::from_secs(20), async {
+        while phone.connected_peers().await.is_empty() || mac.connected_peers().await.is_empty() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("live clipboard connection");
+    let mut events = mac.subscribe();
+
+    // Test the opaque transfer without dimensions or a thumbnail, as sent by Android's file bridge.
+    let bytes = vec![0x75; 457 * 1024];
+    let sent = phone
+        .capture_local_image(
+            bytes.clone(),
+            "image/jpeg".into(),
+            None,
+            None,
+            None,
+            &ClipboardProbe {
+                platform: Some(PlatformKind::Android),
+                source_app_name: Some("Android clipboard".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let received = timeout(Duration::from_secs(20), async {
+        loop {
+            if let EngineEvent::RemotePasteReceived(record) = events.recv().await.unwrap() {
+                if record.id == sent.id {
+                    return record;
+                }
+            }
+        }
+    })
+    .await
+    .expect("live image event for the Mac pasteboard");
+    assert!(has_history(&mac, &received));
+    assert!(mac.can_auto_download_clipboard(&received));
+    assert_eq!(received.primary_type, PasteType::Image);
+    let rep = &received.representations[0];
+    assert_eq!(rep.mime_type, "image/jpeg");
+    let blob = rep.blob_ref.as_ref().unwrap();
+    assert!(blob.file_name.as_deref().unwrap().ends_with(".jpg"));
+    wait_for("automatic image download on Mac", || {
+        mac.bundle_available(blob)
+    })
+    .await;
+    assert_eq!(
+        mac.downloaded_clipboard_image(received.id, received.updated_hlc),
+        Some(received.clone())
+    );
+    let mut stale = received.updated_hlc;
+    stale.physical_ms -= 1;
+    assert!(mac.downloaded_clipboard_image(received.id, stale).is_none());
+    assert_eq!(
+        mac.load_representation_bytes(received.id, rep, Some(phone.device_id()))
+            .await
+            .unwrap(),
+        bytes
+    );
+    mac.set_clipboard_download_policy(TEXT, false).unwrap();
+    assert!(mac
+        .downloaded_clipboard_image(received.id, received.updated_hlc)
+        .is_none());
+    phone.shutdown();
+    mac.shutdown();
 }
 
 #[tokio::test]

@@ -517,7 +517,11 @@ mod tests {
         )
         .unwrap();
 
-        for format in [ImageFormat::Png, ImageFormat::Tiff] {
+        for (format, suffix) in [
+            (ImageFormat::Png, ".png"),
+            (ImageFormat::Tiff, ".tiff"),
+            (ImageFormat::Jpeg, ".jpg"),
+        ] {
             let bytes = fixture(format);
             let sent = mac
                 .capture_local_image(
@@ -542,11 +546,15 @@ mod tests {
             .await
             .expect("receive image metadata");
             let blob = received.representations[0].blob_ref.as_ref().unwrap();
-            assert!(blob.file_name.as_deref().unwrap().ends_with(".png"));
+            assert!(blob.file_name.as_deref().unwrap().ends_with(suffix));
             let local = load(&mac, sent.clone(), true, || panic!("unexpected pull"))
                 .await
                 .unwrap();
-            assert_eq!(decode_png(&local)[(1, 0)], Rgba([127, 128, 129, 64]));
+            if format == ImageFormat::Jpeg {
+                assert_eq!(local, encode(format, &bytes));
+            } else {
+                assert_eq!(decode_png(&local)[(1, 0)], Rgba([127, 128, 129, 64]));
+            }
             assert!(
                 load(&win, received.clone(), true, || panic!("unexpected pull"))
                     .await
@@ -593,6 +601,19 @@ mod tests {
                     .representations,
                 sent.representations
             );
+
+            // Older peers named every capture .png, even when the original was TIFF or JPEG.
+            if format != ImageFormat::Png {
+                let mut legacy = received.clone();
+                let blob = legacy.representations[0].blob_ref.as_mut().unwrap();
+                blob.file_name = Some("image-1.png".into());
+                assert_eq!(
+                    load(&win, legacy, true, || panic!("unexpected pull"))
+                        .await
+                        .unwrap(),
+                    local
+                );
+            }
 
             // Older inline records may also have an incorrect MIME type and no filename.
             let mut inline = received;

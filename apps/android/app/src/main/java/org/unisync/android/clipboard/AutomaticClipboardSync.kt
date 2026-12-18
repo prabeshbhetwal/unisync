@@ -1,14 +1,24 @@
 package org.unisync.android.clipboard
 
+import android.app.KeyguardManager
+import android.content.Context
+import android.os.Build
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.ui.state.isUniSyncKeyboardDefault
+import org.unisync.android.ui.theme.UniSyncPrefs
 
 internal fun canAutoCaptureOnFocus(automaticSync: Boolean, autoCaptureOnOpen: Boolean): Boolean =
     automaticSync && autoCaptureOnOpen
 
-internal fun canAutoCaptureLegacy(automaticSync: Boolean): Boolean = automaticSync
+// A foreground service keeps sync alive but grants no clipboard access. On Android 10+
+// only the selected default keyboard can observe copies while another app has focus.
+internal fun canAutoCaptureInService(context: Context): Boolean =
+    UniSyncPrefs.automaticClipboardSync(context) &&
+        context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false &&
+        (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || isUniSyncKeyboardDefault(context))
 
 internal fun canAutoCaptureFromDefaultIme(automaticSync: Boolean, explicit: Boolean): Boolean =
     explicit || automaticSync

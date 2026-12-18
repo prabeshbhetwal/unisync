@@ -17,10 +17,11 @@
 ## Background clipboard and downloads
 
 - On macOS, Windows, and Linux, closing the UniSync window leaves sync running in the menu bar or system tray. Choose **Quit UniSync** to stop it. **Start at login** is available in Settings.
-- On Android, use **Share → UniSync** from another app, the Quick Settings tile, or the optional UniSync clipboard keyboard. On iPhone and iPad, use **Share → UniSync** (even when closed via the App Group Share Extension) or tap **Paste** inside UniSync.
+- On Android 10 and later, background sync keeps paired devices connected. [Android limits clipboard reads](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data) to the focused app or the selected keyboard. To send a photo with your usual keyboard, choose **Gallery → Share → UniSync**. If you already copied it, tap **Sync Clipboard** in Quick Settings or open UniSync and choose **Capture → Grab current clipboard now**.
+- On iPhone and iPad, use **Share → UniSync** (even when closed via the App Group Share Extension) or tap **Paste** inside UniSync.
 - In **Clipboard & Sync**, choose **Off (history only)**, **Text and links only**, or **Text + attachments**. New desktop and mobile rules allow automatic downloads up to **100 MB** per copied selection. Existing saved rules stay in effect.
 - Under **Text + attachments**, use **Set a custom limit** to change the combined size in MB. Switch it off for unlimited automatic downloads by size. Choose **Apply to all paired devices** to share the rule across your Circle. Older versions can show unlimited as a very large numeric limit.
-- Larger files still appear in history. Use **Download** or **Keep offline** to fetch the file from a reachable paired device that has it.
+- The download limit applies after an item reaches the receiving device. If a photo is missing from both histories, try sharing it directly from Gallery. Larger files still appear in history. Use **Download** or **Keep offline** to fetch the file from a reachable paired device that has it.
 
 ## Quick Start
 

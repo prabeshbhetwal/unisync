@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -105,7 +106,9 @@ fun CaptureScreen(
     val context = LocalContext.current
     var tick by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { tick++ }
-    val layers: CaptureLayers = remember(tick, prefs.tileRequested) { readCaptureLayers(context, prefs.tileRequested) }
+    val layers: CaptureLayers = remember(tick, prefs.tileRequested, LocalWindowInfo.current.isWindowFocused) {
+        readCaptureLayers(context, prefs.tileRequested)
+    }
     val coverage = layers.coverage()
     val engineState by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
     val serviceRunning = engineState == UniSyncForegroundService.EngineState.READY
@@ -130,15 +133,23 @@ fun CaptureScreen(
             val (style, icon) = if (!prefs.automaticClipboardSync) {
                 PillStyle.NEUTRAL to null
             } else when (coverage) {
-                CaptureCoverage.KEYBOARD -> PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
+                CaptureCoverage.KEYBOARD -> if (layers.imeDefault && serviceRunning) {
+                    PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
+                } else PillStyle.INFO to UniSyncIcons.Keyboard
                 CaptureCoverage.SHORTCUTS -> PillStyle.INFO to UniSyncIcons.CheckCircle
                 CaptureCoverage.BASIC -> PillStyle.INFO to UniSyncIcons.CheckCircle
             }
             val coverageLabel = if (prefs.automaticClipboardSync) coverage.label else "Automatic sync off"
-            val coverageExplanation = if (prefs.automaticClipboardSync) {
-                coverage.explanation
-            } else {
-                "Automatic capture and automatic Paste are off on this device. Use Share, the Quick Settings tile, or Grab current clipboard now to sync manually."
+            val coverageExplanation = when {
+                !prefs.automaticClipboardSync ->
+                    "Automatic capture and automatic Paste are off. Use Share → UniSync, the Quick Settings tile, or Grab current clipboard now."
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> coverage.explanation
+                layers.imeDefault && !serviceRunning ->
+                    "Start Background sync to capture copies while the UniSync keyboard is selected. You can also use Share → UniSync in Gallery."
+                layers.imeDefault ->
+                    "With the UniSync keyboard selected and background sync running, UniSync can capture copies in other apps. If a photo is missing, use Share → UniSync in Gallery."
+                else ->
+                    "Android blocks background clipboard reads unless UniSync is your selected keyboard. In Gallery, use Share → UniSync or tap the Sync Clipboard tile after copying."
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -222,7 +233,7 @@ fun CaptureScreen(
                 description = "A fast secondary clipboard-switcher panel (no letter keys). Keep your usual typing keyboard, switch to UniSync from the keyboard globe to paste history or grab a clip, then tap ⌨ to return in one tap.",
                 statusText = when {
                     !ime.imeEnabled -> "Not enabled"
-                    ime.imeDefault -> "Open now"
+                    ime.imeDefault -> "Selected"
                     else -> "Ready in switcher"
                 },
                 statusStyle = if (ime.imeEnabled) PillStyle.SUCCESS else PillStyle.NEUTRAL,

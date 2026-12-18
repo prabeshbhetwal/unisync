@@ -140,12 +140,13 @@ class MainActivity : ComponentActivity() {
         UniSyncForegroundService.reportMainClipboardFocus(resumed && hasWindowFocus() && profileReady)
     }
 
+    private fun captureEnabled() = canAutoCaptureOnFocus(
+        automaticSync = UniSyncPrefs.automaticClipboardSync(this),
+        autoCaptureOnOpen = UniSyncPrefs.autoCaptureOnOpen(this)
+    )
+
     private fun canAutoCapture(): Boolean =
-        resumed && hasWindowFocus() && profileReady &&
-            canAutoCaptureOnFocus(
-                automaticSync = UniSyncPrefs.automaticClipboardSync(this),
-                autoCaptureOnOpen = UniSyncPrefs.autoCaptureOnOpen(this)
-            )
+        resumed && hasWindowFocus() && profileReady && captureEnabled()
 
     private fun captureWhileFocused() {
         if (!canAutoCapture()) return
@@ -156,14 +157,14 @@ class MainActivity : ComponentActivity() {
             emptyReadRetry = lifecycleScope.launch {
                 val (retry, _) = ClipboardCapture.retryEmptyRead(this@MainActivity, initial, ::canAutoCapture)
                 if (retry != null && canAutoCapture()) {
-                    ClipboardCapture.capture(this@MainActivity, retry, "Android clipboard")
+                    ClipboardCapture.capture(this@MainActivity, retry, "Android clipboard", ::captureEnabled)
                 }
             }
         } else {
             emptyReadRetry?.cancel()
             if (clip != null) lifecycleScope.launch {
                 if (!canAutoCapture()) return@launch
-                ClipboardCapture.capture(this@MainActivity, clip, "Android clipboard")
+                ClipboardCapture.capture(this@MainActivity, clip, "Android clipboard", ::captureEnabled)
             }
         }
     }

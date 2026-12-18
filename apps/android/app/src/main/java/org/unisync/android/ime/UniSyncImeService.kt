@@ -34,6 +34,7 @@ import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.canAutoCaptureFromDefaultIme
+import org.unisync.android.clipboard.canAutoCaptureInService
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.nativebridge.DeliveryReceiptState
@@ -82,7 +83,10 @@ class UniSyncImeService : InputMethodService() {
     private var e2eeLabel: TextView? = null
     private var showPinned = false
     private var refreshJob: Job? = null
-    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureCurrentClipboard() }
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        // Only one observer reads a change. Keep the IME as the fallback when sync isn't running.
+        if (!UniSyncForegroundService.observingClipboard) captureCurrentClipboard()
+    }
 
     private fun systemDark(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -307,7 +311,7 @@ class UniSyncImeService : InputMethodService() {
     }
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
-        if (!canAutoCaptureFromDefaultIme(UniSyncPrefs.automaticClipboardSync(this), explicit = announce)) return
+        if (!announce && !canAutoCaptureInService(this)) return
         if (!isUniSyncKeyboardDefault(this)) {
             if (announce) {
                 Toast.makeText(
@@ -334,7 +338,10 @@ class UniSyncImeService : InputMethodService() {
                 clip == null -> readResult
                 !UniSyncForegroundService.startFromDefaultKeyboard(this@UniSyncImeService, explicit = announce) ->
                     CaptureResult.UNAVAILABLE
-                else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard")
+                else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard") {
+                    announce || (canAutoCaptureInService(this@UniSyncImeService) &&
+                        isUniSyncKeyboardDefault(this@UniSyncImeService))
+                }
             }
             if (announce) Toast.makeText(this@UniSyncImeService, result.message, Toast.LENGTH_SHORT).show()
         }

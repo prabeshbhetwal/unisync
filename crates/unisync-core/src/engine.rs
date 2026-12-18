@@ -2036,6 +2036,7 @@ impl UniSyncEngine {
             .map_err(|e| EngineError::State(e.to_string()))??;
         let thumbnail_bytes = thumbnail_bytes.filter(|b| b.len() <= MAX_INLINE_THUMBNAIL_BYTES);
         let hlc = self.clock.tick();
+        let ext = clipboard_download::image_extension(&mime_type);
 
         let rec = PasteRecord {
             id: Uuid::now_v7(),
@@ -2051,7 +2052,7 @@ impl UniSyncEngine {
                 blob_ref: Some(BlobRef {
                     blob_hash,
                     total_size_bytes: size,
-                    file_name: Some(format!("image-{}.png", hlc.physical_ms)),
+                    file_name: Some(format!("image-{}.{ext}", hlc.physical_ms)),
                     image_width: width,
                     image_height: height,
                     thumbnail_bytes,

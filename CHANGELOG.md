@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-18
+
+### Fixed
+- Android can capture Gallery copies while the UniSync keyboard is selected, even when the keyboard is off screen. With another keyboard, choose **Share → UniSync** in Gallery or tap **Capture** in the UniSync notification after copying.
+- UniSync recognises supported photos from Gallery providers that report an incorrect file type or offer an unavailable image stream. Captured JPEGs keep a `.jpg` filename.
+- Mac offers a PNG alongside common JPEG and TIFF photos for apps that prefer PNG. If the first transfer fails, a download that finishes within 15 seconds can complete the live copy while the clipboard and sync settings remain unchanged.
+- Reopening the desktop window refreshes history so photos received while it was hidden appear even if the window missed the sync notification.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added
