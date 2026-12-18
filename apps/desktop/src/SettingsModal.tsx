@@ -208,6 +208,9 @@ export function peerPresenceSummary(peer: PeerDto, now = Date.now()) {
     const latency = peer.latency_ms != null ? ` · ${peer.latency_ms.toFixed(1)} ms` : "";
     return { statusLabel: tier, detail: `${peer.platform} · ${tier}${latency}`, online: true };
   }
+  if (peer.last_error?.includes("update the peer to reconcile")) {
+    return { statusLabel: "Update needed", detail: `${peer.platform} · Update and reopen UniSync on this device`, online: false };
+  }
   if (peer.seen_on_lan) {
     return { statusLabel: "Nearby", detail: `${peer.platform} · Seen on LAN`, online: false };
   }
@@ -1276,11 +1279,10 @@ export function SettingsModal({
                                 key={r}
                                 type="button"
                                 className={role === r ? (r === "work" ? "on-work" : r === "personal" ? "on-em" : "on") : ""}
-                                onClick={async () => {
+                                onClick={() => void run(async () => {
                                   const next = await api.setDeviceSpaceRole(peer.device_id, r);
                                   onSpacesStateChange(next);
-                                  notify(`${peer.device_name} set to ${r}`);
-                                }}
+                                }, `${peer.device_name} set to ${r}`)}
                               >
                                 {r === "personal" ? "Personal" : r === "work" ? "Work" : "Dual"}
                               </button>

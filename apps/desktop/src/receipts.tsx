@@ -162,15 +162,15 @@ export function computeDeliveryReceipt(
   for (const peer of sortedRemotes) {
     const isOrigin = peer.device_id === item.origin_device_id;
     const acked = ackedSet.has(peer.device_id);
-    const tier = transportShortLabel(peer.transport_tier);
+    const tier = peer.connected ? transportShortLabel(peer.transport_tier) : "Offline";
     let statusLabel: string;
     let tone: PeerDeliveryTone;
     let glyph: PeerReceiptRow["glyph"];
 
     if (isOrigin) {
-      statusLabel = peer.connected ? `Origin · ${tier}` : "Origin · Offline";
+      statusLabel = `Origin · ${acked ? "Confirmed" : peer.connected ? tier : "Offline"}`;
       tone = state === "all" ? "all" : "online";
-      glyph = "check";
+      glyph = acked ? "check" : "dot";
     } else if (acked) {
       statusLabel = isOverLimit
         ? `${tier} · Metadata`
@@ -180,7 +180,7 @@ export function computeDeliveryReceipt(
       tone = isOverLimit ? "limit" : state === "all" ? "all" : "online";
       glyph = isOverLimit ? "down" : "double";
     } else if (!peer.connected) {
-      statusLabel = "Queued · Offline";
+      statusLabel = "Offline · Unconfirmed";
       tone = "limit";
       glyph = "clock";
     } else if (isOverLimit) {
@@ -188,7 +188,7 @@ export function computeDeliveryReceipt(
       tone = "limit";
       glyph = "down";
     } else {
-      statusLabel = "Syncing…";
+      statusLabel = "Online · Unconfirmed";
       tone = "local";
       glyph = "dot";
     }
@@ -200,14 +200,14 @@ export function computeDeliveryReceipt(
       isSelf: false,
       isOrigin,
       connected: peer.connected,
-      acked: acked || isOrigin,
+      acked,
       statusLabel,
       tone,
       glyph,
     });
   }
 
-  const queuedCount = Math.max(0, remotePeerCount - ackedRemoteCount);
+  const unconfirmedCount = Math.max(0, remotePeerCount - ackedRemoteCount);
   const countLabel = `${deliveredCount}/${totalCircleCount}`;
 
   let summaryText: string;
@@ -235,11 +235,11 @@ export function computeDeliveryReceipt(
     footerHint = "Signal Emerald ✓✓ = 100% Circle verified";
   } else if (state === "online") {
     summaryText =
-      queuedCount > 0
-        ? `${deliveredCount}/${totalCircleCount} verified · ${queuedCount} queued`
+      unconfirmedCount > 0
+        ? `${deliveredCount}/${totalCircleCount} verified · ${unconfirmedCount} unconfirmed`
         : `${deliveredCount}/${totalCircleCount} online verified`;
-    tooltip = `Delivered to ${ackedRemoteCount} of ${remotePeerCount} paired ${remotePeerCount === 1 ? "device" : "devices"} · ${queuedCount} queued`;
-    footerHint = "Online peers verified · Offline queued";
+    tooltip = `Delivered to ${ackedRemoteCount} of ${remotePeerCount} paired ${remotePeerCount === 1 ? "device" : "devices"} · ${unconfirmedCount} unconfirmed`;
+    footerHint = "Acknowledgements track this clip revision";
   } else {
     summaryText = remotePeerCount > 0 ? `Local only (1/${totalCircleCount})` : "Local only";
     tooltip =
@@ -438,7 +438,7 @@ export function ReceiptPopover({
           <div className="rp-row rp-more">
             <span className="rp-l">+ {hiddenRows.length} Circle peers</span>
             <span className="rp-r">
-              {hiddenAcked} ok · {hiddenRows.length - hiddenAcked} queued
+              {hiddenAcked} ok · {hiddenRows.length - hiddenAcked} unconfirmed
             </span>
           </div>
         )}

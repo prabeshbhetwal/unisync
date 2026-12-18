@@ -48,6 +48,7 @@ import { smartLensGlyphs } from "./components/ClipView";
 import { InlineClipRow } from "./components/InlineClipRow";
 import { Inspector } from "./components/Inspector";
 import { RelayPanel } from "./components/RelayPanel";
+import { UpdateNotice } from "./components/UpdateNotice";
 import { Downloads } from "./components/Downloads";
 
 type Filter = SmartLens | "all" | "pinned";
@@ -1645,6 +1646,7 @@ export default function App() {
       )}
 
       <div className="toasts">
+        <UpdateNotice />
         {removed[0] && (
           <UndoToast key={removed[0].id} item={removed[0]} onUndo={undo} />
         )}

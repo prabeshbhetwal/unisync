@@ -67,6 +67,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published var autoAcceptTransfers = true
     @Published var updateInfo: NativeUpdateCheck?
     @Published var checkingUpdates = false
+    private var lastUpdateCheck = Date.distantPast
     @Published private(set) var nativeState: NativeStoreState = .local
     @Published private(set) var clipboardPolicyState: ClipboardDownloadPolicyState = .iosDefault
     @Published private(set) var policyLoaded = false
@@ -2363,7 +2364,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Updates
 
-    func checkForUpdates() {
+    func checkForUpdates(automatic: Bool = false) {
+        guard nativeReady, !checkingUpdates else { return }
+        if automatic && Date().timeIntervalSince(lastUpdateCheck) < 86_400 { return }
+        lastUpdateCheck = Date()
         checkingUpdates = true
         Task { [weak self] in
             let response = await Task.detached { UniSyncIOSBridge.shared.checkForUpdates() }.value
@@ -2372,12 +2376,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             do {
                 let info: NativeUpdateCheck = try Self.decode(response)
                 self.updateInfo = info
+                guard !automatic else { return }
                 if info.update_available {
                     self.showToast("Update available: v\(info.latest_version)", symbol: "arrow.down.circle.fill", kind: .info)
                 } else {
                     self.showToast("Up to date (v\(info.current_version))", symbol: "checkmark.circle.fill", kind: .success)
                 }
             } catch {
+                guard !automatic else { return }
                 self.message = "Update check: \(error.localizedDescription)"
             }
         }

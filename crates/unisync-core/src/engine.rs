@@ -194,6 +194,7 @@ pub enum EngineEvent {
     LocalPasteCaptured(PasteRecord),
     RemotePasteReceived(PasteRecord),
     RemoteHistoryUpdated(PasteRecord),
+    ClipboardDeliveryChanged(Uuid),
     ItemMutated(PasteMutation),
     PeerConnected {
         device_id: DeviceId,
@@ -316,6 +317,7 @@ struct ActivePeerLink {
     device_id: DeviceId,
     tier: TransportTier,
     remote_boot_id: Option<Uuid>,
+    supports_spaces: bool,
     established_at: Instant,
     quic: Option<quinn::Connection>,
     #[cfg(feature = "iroh-transport")]
@@ -2415,9 +2417,11 @@ impl UniSyncEngine {
         let peers = self
             .live_replica_recipients_for_space(scope, resolved_space, None)
             .await;
-        let browser_relay_key = self.browser_relay_key(scope, &rec);
+        let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
+            .then(|| self.browser_relay_key(scope, &rec))
+            .flatten();
         let dedup_window_secs = self.otp_config().dedup_window_secs;
-        let outcome = self.storage.insert_paste_with_offers_and_otp_window(
+        let outcome = self.storage.insert_paste_inner(
             &rec,
             local_refs,
             extra,
@@ -2426,6 +2430,7 @@ impl UniSyncEngine {
             &peers,
             browser_relay_key.as_deref(),
             dedup_window_secs,
+            Some((resolved_space, false)),
         )?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
@@ -2436,19 +2441,6 @@ impl UniSyncEngine {
                 return Ok(None);
             }
         };
-
-        if resolved_space != unisync_protocol::SpaceId::Personal {
-            self.storage
-                .set_item_space(saved.id, resolved_space, false)?;
-            let set_space_mut = PasteMutation::SetSpace {
-                item_id: saved.id,
-                space_id: resolved_space,
-                hlc: saved.updated_hlc,
-            };
-            let _ = self
-                .storage
-                .apply_mutation_inner(&set_space_mut, false, false)?;
-        }
 
         self.materialized_clipboard
             .lock()
@@ -2744,8 +2736,10 @@ impl UniSyncEngine {
         let peers = self
             .live_replica_recipients_for_space(scope, resolved_space, None)
             .await;
-        let browser_relay_key = self.browser_relay_key(scope, &rec);
-        let outcome = self.storage.insert_paste_with_offers_and_otp_window(
+        let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
+            .then(|| self.browser_relay_key(scope, &rec))
+            .flatten();
+        let outcome = self.storage.insert_paste_inner(
             &rec,
             &[],
             &crate::storage::PasteSideIndex::default(),
@@ -2754,24 +2748,12 @@ impl UniSyncEngine {
             &peers,
             browser_relay_key.as_deref(),
             cfg.dedup_window_secs,
+            Some((resolved_space, false)),
         )?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             _ => return Ok(None),
         };
-
-        if resolved_space != unisync_protocol::SpaceId::Personal {
-            self.storage
-                .set_item_space(saved.id, resolved_space, false)?;
-            let set_space_mut = PasteMutation::SetSpace {
-                item_id: saved.id,
-                space_id: resolved_space,
-                hlc: saved.updated_hlc,
-            };
-            let _ = self
-                .storage
-                .apply_mutation_inner(&set_space_mut, false, false)?;
-        }
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
         self.publish_live_replica(saved.id, &peers).await;
@@ -4401,6 +4383,7 @@ impl UniSyncEngine {
             session: Uuid::new_v4(),
             tier: connectivity::route_tier(addr.ip()),
             remote_boot_id: None,
+            supports_spaces: false,
             established_at: Instant::now(),
             quic: Some(conn),
             #[cfg(feature = "iroh-transport")]
@@ -4442,6 +4425,7 @@ impl UniSyncEngine {
                 session: Uuid::nil(),
                 tier: connectivity::route_tier(conn.remote_address().ip()),
                 remote_boot_id: None,
+                supports_spaces: false,
                 established_at: Instant::now(),
                 quic: Some(conn),
                 #[cfg(feature = "iroh-transport")]
@@ -4677,6 +4661,7 @@ impl UniSyncEngine {
             session: Uuid::new_v4(),
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
+            supports_spaces: false,
             established_at: Instant::now(),
             quic: None,
             iroh: Some(conn),
@@ -4706,6 +4691,7 @@ impl UniSyncEngine {
             session: Uuid::nil(),
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
+            supports_spaces: false,
             established_at: Instant::now(),
             quic: None,
             iroh: Some(conn),
@@ -4879,8 +4865,15 @@ impl UniSyncEngine {
                 length,
                 ..
             } => {
+                let supports_spaces = self
+                    .peer_links
+                    .read()
+                    .await
+                    .get(&from_peer)
+                    .is_some_and(|link| link.supports_spaces);
                 let allowed = self.replica_peer(from_peer).is_some_and(|(circle, peer)| {
-                    self.can_replicate_item_to_peer(item_id, &peer).0
+                    self.can_replicate_item_to_peer(item_id, &peer, supports_spaces)
+                        .0
                         && self
                             .storage
                             .may_serve_replica_blob(
@@ -5553,6 +5546,10 @@ impl UniSyncEngine {
         link: &ActivePeerLink,
         msg: &WireMessage,
     ) -> Result<(), NetworkError> {
+        // Both on-connect and profile-edit identity sync use this path.
+        if !link.supports_spaces && matches!(msg, WireMessage::PersonalUserIdentitySync { .. }) {
+            return Ok(());
+        }
         if let Some(conn) = &link.quic {
             return self.send_quic_message(conn, msg).await;
         }

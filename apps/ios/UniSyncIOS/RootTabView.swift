@@ -6,6 +6,8 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("onboarding.complete") private var onboardingComplete = false
+    @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
     @State private var incomingPairing: NativeNearbyPairing?
     @State private var alertMessage: String?
@@ -31,6 +33,24 @@ struct RootTabView: View {
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .tint(appearance.accent.fg(for: effectiveScheme))
+        .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active, initial: true) { _, ready in
+            if ready { store.checkForUpdates(automatic: true) }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if tab != 3, let update = store.updateInfo, update.update_available,
+               update.latest_version != dismissedVersion {
+                HStack {
+                    Text("UniSync v\(update.latest_version) available")
+                        .font(.subheadline)
+                    Spacer()
+                    Button("Review") { tab = 3 }
+                    Button("Not now") { dismissedVersion = update.latest_version }
+                }
+                .padding(.horizontal)
+                .frame(minHeight: 44)
+                .background(.thinMaterial)
+            }
+        }
         .onChange(of: store.requestedTab) { _, target in
             guard let target else { return }
             tab = target

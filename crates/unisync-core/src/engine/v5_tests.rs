@@ -1335,3 +1335,160 @@ async fn shelf_tabs_deterministic_colors_ranking_prefs_archived_and_unread_team_
     eng_b.shutdown();
     eng_c.shutdown();
 }
+
+#[tokio::test]
+async fn mixed_version_android_reconnect_preserves_personal_and_gates_spaces() {
+    // The receiver supports new features so an accidental identity/Work send is observable.
+    // It announces the 0.7.1 Android profile until its in-place upgrade below.
+    let desktop_dir = tempdir().unwrap();
+    let phone_dir = tempdir().unwrap();
+    let desktop = UniSyncEngine::start(loopback_config(desktop_dir.path(), "Desktop"))
+        .await
+        .unwrap();
+    let mut cfg = loopback_config(phone_dir.path(), "Android");
+    cfg.platform = PlatformKind::Android;
+    cfg.app_version = "0.7.1".into();
+    let phone = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let id = phone.device_id();
+    let original = phone.user_identity().display_name;
+    desktop
+        .set_user_display_name("Before pairing".into())
+        .await
+        .unwrap();
+    pair_personal_engines(&desktop, &phone).await;
+    assert!(!desktop.peer_links.read().await[&id].supports_spaces);
+    desktop
+        .set_user_display_name("After pairing".into())
+        .await
+        .unwrap();
+
+    desktop.set_spaces_enabled(true).unwrap();
+    desktop
+        .upsert_space_routing_rule(SpaceRoutingRule {
+            rule_id: "work".into(),
+            match_kind: SpaceRuleMatchKind::AppId,
+            pattern: "work.exe".into(),
+            target_space: SpaceId::Work,
+            priority: 100,
+            enabled: true,
+        })
+        .unwrap();
+    let work = desktop
+        .capture_manual_text(
+            "private".into(),
+            None,
+            None,
+            &test_probe(Some("work.exe"), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(desktop.sync_clip_to_peer(work.id, id).await.is_err());
+    let before = desktop.circle_snapshot().unwrap().latest_epoch;
+    let error = desktop
+        .set_device_space_role(desktop.device_id(), DeviceSpaceRole::Personal)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Update Android"));
+    assert_eq!(
+        desktop.local_allowed_spaces(),
+        unisync_protocol::SPACE_MASK_DUAL
+    );
+    assert_eq!(desktop.circle_snapshot().unwrap().latest_epoch, before);
+    let personal = desktop
+        .capture_manual_text("shared".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        desktop
+            .clipboard_delivery_acks(personal.id)
+            .unwrap()
+            .contains(&id)
+    })
+    .await;
+    assert_eq!(phone.user_identity().display_name, original);
+    assert!(phone.storage.get_item(work.id).unwrap().is_none());
+    assert!(phone.storage.get_item(personal.id).unwrap().is_some());
+    assert!(desktop.sync_clip_to_peer(personal.id, id).await.unwrap());
+
+    // A Personal revision with a SetSpace mutation must still get a matching legacy ACK.
+    desktop
+        .set_clip_space(personal.id, SpaceId::Personal)
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        desktop
+            .clipboard_delivery_acks(personal.id)
+            .unwrap()
+            .contains(&id)
+    })
+    .await;
+    let (circle, _) = desktop.circle_id_and_epoch().unwrap();
+    assert!(phone
+        .storage
+        .replica_for_delivery(circle, personal.id)
+        .unwrap()
+        .unwrap()
+        .mutations
+        .is_empty());
+    phone.shutdown();
+    drop(phone);
+    wait_for_condition(Duration::from_secs(5), || async {
+        desktop.connected_peers().await.is_empty()
+    })
+    .await;
+    let pending = desktop
+        .capture_manual_text("offline".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!desktop.sync_clip_to_peer(pending.id, id).await.unwrap());
+    assert!(desktop
+        .clipboard_delivery_acks(pending.id)
+        .unwrap()
+        .is_empty());
+    let page = desktop
+        .storage
+        .pending_mailbox_replicas(circle, id, PlatformKind::Android, "test", false, 1)
+        .unwrap();
+    assert_eq!(page[0].base.id, pending.id);
+
+    cfg.app_version = "0.8.0".into();
+    let upgraded = UniSyncEngine::start(cfg).await.unwrap();
+    assert_eq!(upgraded.device_id(), id);
+    upgraded
+        .connect_peer_quic(desktop.device_id(), desktop.local_quic_addr())
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(6), || async {
+        desktop
+            .clipboard_delivery_acks(pending.id)
+            .unwrap()
+            .contains(&id)
+            && desktop
+                .clipboard_delivery_acks(work.id)
+                .unwrap()
+                .contains(&id)
+    })
+    .await;
+    assert_eq!(desktop.member_profile(id).unwrap().app_version, "0.7.1");
+    assert_eq!(
+        upgraded.storage.get_item_space(work.id).unwrap(),
+        Some((SpaceId::Work, false))
+    );
+    desktop
+        .set_user_display_name("Updated desktop".into())
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        upgraded.user_identity().display_name == "Updated desktop"
+    })
+    .await;
+    desktop
+        .set_device_space_role(desktop.device_id(), DeviceSpaceRole::Personal)
+        .await
+        .unwrap();
+    upgraded.shutdown();
+    desktop.shutdown();
+}

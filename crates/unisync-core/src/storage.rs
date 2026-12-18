@@ -1448,7 +1448,7 @@ impl Storage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_paste_inner(
+    pub(crate) fn insert_paste_inner(
         &self,
         record: &PasteRecord,
         local_ref_paths: &[(usize, PathBuf)],
@@ -1842,7 +1842,16 @@ impl Storage {
             replication::save_state(&tx, &ReplicaState {
                 scope,
                 base: record.clone(),
-                mutations: Vec::new(),
+                // No sender may observe a Work capture as an unclassified Personal revision.
+                mutations: if target_space_i == SpaceId::Work.as_u8() as i64 {
+                    vec![PasteMutation::SetSpace {
+                        item_id: record.id,
+                        space_id: SpaceId::Work,
+                        hlc: record.updated_hlc,
+                    }]
+                } else {
+                    Vec::new()
+                },
             })?;
             if scope != SharingScope::Local {
                 replication::replace_live_offers(&tx, record.id, record.id, live_peers, browser_relay_key)?;
@@ -4161,11 +4170,11 @@ mod tests {
         assert_eq!(apple.iter().map(|(_, s)| s.base.id).collect::<Vec<_>>(), vec![public.id]);
         let android = storage.pending_replicas(circle, peer, PlatformKind::Android, "", 20).unwrap();
         assert_eq!(android.len(), 2);
-        let offline = storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", 8).unwrap();
+        let offline = storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", true, 8).unwrap();
         assert_eq!(offline.len(), 1);
         assert_eq!(offline[0].base.id, public.id);
         storage.mark_mailbox_uploaded("route", &offline[0]).unwrap();
-        assert!(storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", 8).unwrap().is_empty());
+        assert!(storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", true, 8).unwrap().is_empty());
         storage.apply_mutation(&PasteMutation::Delete {
             item_id: public.id,
             hlc: HlcTimestamp::new(505, 0, origin),

@@ -78,7 +78,7 @@ impl Storage {
                  JOIN paste_items p ON p.id = o.item_id
                  WHERE s.circle_id = ?1 AND o.relay_key = ?2
                    AND (p.origin_device_id = ?3 OR p.updated_node_id = ?3)
-                   AND s.scope = 2 AND p.is_deleted = 0 AND p.local_only_deleted = 0
+                   AND s.scope = 2 AND p.space_id = 0 AND p.is_deleted = 0 AND p.local_only_deleted = 0
                    AND o.next_attempt_ms <= ?4
                  ORDER BY o.capture_id LIMIT ?5",
             )?;
