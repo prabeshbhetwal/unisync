@@ -121,14 +121,14 @@ internal class ClipboardMonitor(
         // Classification can cause a second change event, including for a pre-existing clip.
         private var lastTimestamp = now()
         private var lastClock = lastTimestamp
-        // Some One UI builds omit timestamps. A delayed text classification may
-        // replay a pre-existing clip. A photo URI, on the other hand, can be reused
-        // with entirely new bytes. Only compare those after a change notification.
+        // Some One UI builds omit timestamps. Android can classify a photo's
+        // caption as well as plain text. Keep only a fingerprint for matching
+        // delayed notifications, never open the existing image on registration.
         private var previous = manager.primaryClipDescription?.takeIf {
-            it.timestamp == 0L && !it.isBlocked() && !it.hasMimeType("image/*")
+            it.timestamp == 0L && !it.isBlocked() &&
+                (!it.hasMimeType("image/*") || it.classificationStatus == ClipDescription.CLASSIFICATION_NOT_COMPLETE)
         }?.let {
-            manager.primaryClip?.let(::selectClip)?.takeIf { item -> item.image == null }
-                ?.let { item -> computeClipHash(item.clip) }
+            manager.primaryClip?.let(::selectClip)?.let { item -> computeClipHash(item.clip) }
         }
         private var lockedEvent = false
         @Volatile private var revision = 0L
@@ -170,11 +170,13 @@ internal class ClipboardMonitor(
                     if (lockedEvent) {
                         lockedEvent = false
                         previous = fingerprint
-                    }
-                    if (previous == fingerprint) {
-                        if (selection.image != null) previous = null
                         return
                     }
+                    // A new photo can reuse the same URI. When the only event is
+                    // completion of classification, prefer skipping a possible replay.
+                    if (previous == fingerprint && (selection.image == null ||
+                            source.description.classificationStatus == ClipDescription.CLASSIFICATION_COMPLETE)
+                    ) return
                 }
                 previous = null
                 lockedEvent = false

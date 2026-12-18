@@ -1,6 +1,7 @@
 package org.unisync.android.shizuku.bridge
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -135,6 +136,37 @@ class ClipboardBridgeTest {
         assertTrue(callback.deliveries.isEmpty())
         copy(ClipData.newPlainText(null, "new"))
         assertEquals("new", callback.deliveries.single().getItemAt(0).text)
+    }
+
+    @Test
+    fun completingAnOldPhotoCaptionDoesNotOpenItButANewCopyAtTheSameUriDoes() {
+        fun captionedPhoto() = ClipData(null, arrayOf("image/jpeg"), ClipData.Item("photo.jpg", null, photo))
+        fun setDescription(status: Int) {
+            val description = clipboard.primaryClipDescription
+            ReflectionHelpers.callInstanceMethod<Void>(
+                description, "setTimestamp", ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, 0L)
+            )
+            ReflectionHelpers.callInstanceMethod<Void>(
+                description, "setClassificationStatus", ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, status)
+            )
+        }
+        copy(captionedPhoto())
+        setDescription(ClipDescription.CLASSIFICATION_NOT_COMPLETE)
+        assertTrue(monitor.start(callback))
+        val listener = ReflectionHelpers.getStaticField<Collection<ClipboardManager.OnPrimaryClipChangedListener>>(
+            ShadowClipboardManager::class.java, "listeners"
+        ).single()
+        setDescription(ClipDescription.CLASSIFICATION_COMPLETE)
+        listener.onPrimaryClipChanged()
+        assertEquals(0, opened)
+        assertTrue(callback.deliveries.isEmpty())
+        clipboard.removePrimaryClipChangedListener(listener)
+        copy(captionedPhoto())
+        setDescription(ClipDescription.CLASSIFICATION_NOT_COMPLETE)
+        clipboard.addPrimaryClipChangedListener(listener)
+        listener.onPrimaryClipChanged()
+        assertEquals(1, opened)
+        assertEquals(1, callback.deliveries.size)
     }
 
     @Test
