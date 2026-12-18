@@ -18,7 +18,8 @@ function browserHidden() {
 export function useContentPrivacy() {
   const [hidden, setHidden] = useState<boolean | null>(() => isTauri() ? null : browserHidden());
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<"read" | "hide" | "show" | null>(null);
+  const [readAttempt, setReadAttempt] = useState(0);
 
   useEffect(() => {
     if (!isTauri()) {
@@ -35,23 +36,24 @@ export function useContentPrivacy() {
     const subscription = listen<boolean>(EVENT, ({ payload }) => {
       if (disposed) return;
       receivedEvent = true;
+      setFailed(null);
       setHidden(payload);
     });
     void subscription.then(() => invoke<boolean>("get_content_hidden")).then(value => {
       if (!disposed && !receivedEvent) setHidden(value);
     }).catch(() => {
-      if (!disposed) setFailed(true);
+      if (!disposed && !receivedEvent) setFailed("read");
     });
     return () => {
       disposed = true;
       void subscription.then(stop => stop(), () => {});
     };
-  }, []);
+  }, [readAttempt]);
 
   async function change(next: boolean) {
     if (saving) return;
     setSaving(true);
-    setFailed(false);
+    setFailed(null);
     if (next) setHidden(true);
     try {
       if (isTauri()) {
@@ -61,12 +63,22 @@ export function useContentPrivacy() {
       }
       setHidden(next);
     } catch {
-      setFailed(true);
+      setFailed(next ? "hide" : "show");
     } finally {
       setSaving(false);
     }
   }
 
+  function retry() {
+    if (saving || !failed) return;
+    if (failed === "read") {
+      setFailed(null);
+      setReadAttempt(n => n + 1);
+    } else {
+      void change(failed === "hide");
+    }
+  }
+
   // Cold WebViews must not paint even a single frame before the initial read.
-  return { hidden: hidden !== false, loading: hidden === null && !failed, saving, failed, change };
+  return { hidden: hidden !== false, loading: hidden === null && !failed, saving, failed, retry, change };
 }

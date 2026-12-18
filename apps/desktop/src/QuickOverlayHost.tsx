@@ -104,6 +104,9 @@ export function QuickOverlayHost() {
 
   useSyncedAppearance();
   const privacyVeil = hidden || payloadHidden;
+  useEffect(() => {
+    if (!hidden) setPayloadHidden(false);
+  }, [hidden]);
 
   useEffect(() => {
     document.documentElement.dataset.window = "quick-overlay";

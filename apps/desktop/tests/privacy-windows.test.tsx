@@ -129,8 +129,11 @@ test("the shortcut only hides, and a failed reveal leaves every view hidden", as
   expect(calls.filter(cmd => cmd === "set_content_hidden")).toHaveLength(1);
   rejectReveal = true;
   await act(async () => document.querySelector<HTMLButtonElement>('footer [aria-label="Show content"]')!.click());
-  expect(document.querySelector('[role="alert"]')).not.toBeNull();
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t show content");
   expect(document.body.textContent).not.toContain("private");
+  rejectReveal = false;
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+  expect(document.querySelector('[aria-label="Hide content"]')).not.toBeNull();
 });
 
 for (const mode of ["stack", "shelf"]) {

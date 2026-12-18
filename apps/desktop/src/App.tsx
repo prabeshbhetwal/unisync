@@ -898,6 +898,13 @@ export default function App() {
       setTeamPopoverOpen(false);
       setMoreFiltersOpen(false);
       setHistoryDragActive(false);
+      setSettingsOpen(false);
+      setPairModalOpen(false);
+      setTeamCircleModal(prev => prev.open ? { ...prev, open: false } : prev);
+      setClipCtxMenu(null);
+      setOpenImageId(null);
+      setOcrLensOpen(false);
+      setOcrLiveText(null);
       setProofModalOpen(false);
       setDispatchStudioOpen(false);
       setConfirm(null);
@@ -1453,6 +1460,12 @@ export default function App() {
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || privacyVeilRef.current || event.isComposing) return;
+    if (isPrivacyShortcut(event, IS_MAC)) {
+      event.preventDefault();
+      hideContent();
+      return;
+    }
+
     if (clipCtxMenu) return;
     if (hasBlockingModal || document.querySelector("[data-image-viewer]")) {
       return;
@@ -1462,12 +1475,6 @@ export default function App() {
     const inSearch = target === searchRef.current;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
-
-    if (isPrivacyShortcut(event, IS_MAC)) {
-      event.preventDefault();
-      hideContent();
-      return;
-    }
 
     // ⌘K / Ctrl+K or / focuses Search
     if ((mod && (key === "k" || key === "f")) || (!inInput && key === "/")) {
@@ -2263,8 +2270,10 @@ export default function App() {
               <h1 ref={hiddenHeading} tabIndex={-1} style={{ fontSize: 16, fontWeight: 630 }}>Content hidden</h1>
               {privacy.failed ? (
                 <div role="alert">
-                  Couldn’t confirm privacy in other windows.
-                  <button type="button" className="btn sm" onClick={hideContent}>Retry</button>
+                  {privacy.failed === "show" ? "Couldn’t show content. Your clips are still hidden."
+                    : privacy.failed === "read" ? "Couldn’t check privacy settings. Content is hidden here."
+                    : "Couldn’t confirm privacy in other windows."}
+                  <button type="button" className="btn sm" disabled={privacy.saving} onClick={privacy.retry}>Retry</button>
                 </div>
               ) : (
                 <p role="status" style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>
@@ -2274,11 +2283,11 @@ export default function App() {
               {veiledTeamOffers.length > 0 && (
                 <span>{veiledTeamOffers.length} Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting</span>
               )}
-              <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving} onToggle={showContent} className="btn pri" />
+              <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving || privacy.failed === "read"} onToggle={showContent} className="btn pri" />
             </div>
           </main>
           <footer className="bottom-bar" style={{ justifyContent: "flex-end" }}>
-            <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving} onToggle={showContent} />
+            <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving || privacy.failed === "read"} onToggle={showContent} />
           </footer>
         </div>
       </div>
