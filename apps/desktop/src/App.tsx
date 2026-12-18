@@ -8,6 +8,22 @@ import {
 } from "./api";
 import { defaults, useAppearance } from "./appearance";
 import { Brand } from "./brand";
+import { ClipContextMenu } from "./ClipContextMenu";
+import {
+  anchorFromElementRect,
+  anchorFromPointer,
+  buildClipContextMenuSections,
+  getSafeContextMenuHeader,
+  isContextMenuKeyboardShortcut,
+  isEditableContextTarget,
+  isMacCtrlContextClick,
+  isMultiSelectModifier,
+  resolveContextMenuTarget,
+  type ClipContextActionId,
+  type ClipContextMenuAnchor,
+  type ContextMenuEntry,
+  type ContextMenuTrigger,
+} from "./clip-context-menu";
 import {
   CodePreview,
   colorContrast,
@@ -114,6 +130,7 @@ import type {
   HotkeyPrefsDto,
   OtpConfigDto,
   PasteItemDto,
+  PasteStackStateDto,
   PluginDto,
   SpaceId,
   SpaceScope,
@@ -144,6 +161,14 @@ interface Confirmation {
   description: string;
   action?: string;
   confirm: () => void;
+}
+interface MainClipContextMenuState {
+  mode: "single" | "multi";
+  targetIds: string[];
+  primaryId: string;
+  anchor: ClipContextMenuAnchor;
+  trigger: ContextMenuTrigger;
+  restoreFocusEl: HTMLElement | null;
 }
 type ContentFilterId = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text" | "pinned";
 
@@ -718,6 +743,8 @@ export default function App() {
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [proofModalOpen, setProofModalOpen] = useState(false);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
+  const [pasteStack, setPasteStack] = useState<PasteStackStateDto | null>(null);
+  const [clipCtxMenu, setClipCtxMenu] = useState<MainClipContextMenuState | null>(null);
 
   // Team Circle, Inbox & Split-Route Dispatch Studio
   const [circles, setCircles] = useState<TeamCircleDto[]>([]);
@@ -747,6 +774,7 @@ export default function App() {
 
   // Detail Stage Interactive State
   const [ocrLensOpen, setOcrLensOpen] = useState(false);
+  const [openImageId, setOpenImageId] = useState<string | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrLiveText, setOcrLiveText] = useState<string | null>(null);
   const [jwtDecodedView, setJwtDecodedView] = useState(false);
@@ -922,6 +950,7 @@ export default function App() {
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
     void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
+    void api.getPasteStackState().then(setPasteStack, () => {});
     void refreshCircles();
     void refreshTeamInbox();
   }, [refreshCircles, refreshTeamInbox]);
@@ -1053,6 +1082,9 @@ export default function App() {
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
       }),
+      api.onPasteStackChanged(nextStack => {
+        setPasteStack(nextStack);
+      }),
       api.onTeamOfferArrival(offer => {
         if (privacyVeilRef.current) {
           setVeiledTeamOffers(prev => [offer, ...prev.filter(o => o.dispatch_id !== offer.dispatch_id)]);
@@ -1180,7 +1212,7 @@ export default function App() {
     setOcrLiveText(null);
     setJwtDecodedView(false);
     setRichPlainView(false);
-    setEditDraft(null);
+    setEditDraft(prev => (prev && prev.itemId === selectedItem?.id ? prev : null));
     setOtpMaskOverride(null);
   }, [selectedItem?.id]);
 
@@ -1284,12 +1316,20 @@ export default function App() {
   }
 
   // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
+  // The keyed preview owns the download. Consume the menu request in this
+  // render cycle so revisiting the same item cannot reopen its viewer.
+  useEffect(() => {
+    if (openImageId) setOpenImageId(null);
+  }, [openImageId]);
+
   const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
   const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
+  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing?.incoming);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || event.isComposing) return;
-    if (upgradeGuide || modalOpen || document.querySelector("[data-image-viewer]")) {
+    if (clipCtxMenu) return;
+    if (hasBlockingModal || document.querySelector("[data-image-viewer]")) {
       return;
     }
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -1377,6 +1417,36 @@ export default function App() {
 
     if (splitScope !== "clips") return;
 
+    // Keyboard context menu invocation (Shift+F10 / ContextMenu)
+    if (!privacyVeil && !isEditableContextTarget(event.target) && isContextMenuKeyboardShortcut(event)) {
+      event.preventDefault();
+      const ctxTarget = resolveContextMenuTarget({
+        activeId: selectedItem?.id ?? null,
+        selectedIds: history.multi,
+        visibleItems: history.items,
+        trigger: "keyboard",
+      });
+      if (!ctxTarget) return;
+      const rowEl = document.getElementById(`clip-${ctxTarget.primaryItem.id}`);
+      const anchor = rowEl
+        ? anchorFromElementRect(rowEl.getBoundingClientRect())
+        : masterListRef.current
+          ? anchorFromElementRect(masterListRef.current.getBoundingClientRect())
+          : anchorFromPointer(160, 140);
+      setDevicesOpen(false);
+      setTeamPopoverOpen(false);
+      setMoreFiltersOpen(false);
+      setClipCtxMenu({
+        mode: ctxTarget.mode,
+        targetIds: ctxTarget.items.map(it => it.id),
+        primaryId: ctxTarget.primaryItem.id,
+        anchor,
+        trigger: "keyboard",
+        restoreFocusEl: rowEl,
+      });
+      return;
+    }
+
     // Arrow Up/Down navigation (+ Shift range selection)
     if ((!inInput || inSearch) && (key === "arrowup" || key === "arrowdown")) {
       event.preventDefault();
@@ -1384,6 +1454,11 @@ export default function App() {
       const next = history.items[Math.min(Math.max(idx + (key === "arrowup" ? -1 : 1), 0), history.items.length - 1)];
       if (next) {
         history.select(next.id, event.shiftKey ? "range" : undefined);
+        if (!inSearch && masterListRef.current?.contains(document.activeElement)) {
+          window.requestAnimationFrame(() => {
+            document.getElementById(`clip-${next.id}`)?.focus({ preventScroll: false });
+          });
+        }
       }
       return;
     }
@@ -1534,8 +1609,20 @@ export default function App() {
     [selectedItem],
   );
   const selectedJwt = useMemo(() => {
-    const ent = selectedItem?.detected_entities?.find(e => e.kind === "jwt");
-    return ent ? parseJwtEntity(ent) : null;
+    if (!selectedItem || selectedItem.otp_info) return null;
+    const ent = selectedItem.detected_entities?.find(e => e.kind === "jwt");
+    if (ent) return parseJwtEntity(ent);
+    const trimmed = selectedItem.preview_text.trim();
+    if (/^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/.test(trimmed)) {
+      return parseJwtEntity({
+        kind: "jwt",
+        value: trimmed,
+        label: "JWT",
+        action_url: null,
+        metadata: null,
+      });
+    }
+    return null;
   }, [selectedItem]);
   const selectedJson = useMemo(
     () => (selectedItem && !selectedItem.otp_info ? inspectJsonText(selectedItem.preview_text) : null),
@@ -1562,6 +1649,417 @@ export default function App() {
     () => circles.find(c => c.team_circle_id === activeCircleId) ?? circles[0] ?? null,
     [circles, activeCircleId],
   );
+
+  // Main Split Clip Context Menu resolution, auto-close, declarative builder & action dispatch
+  const resolvedCtxTarget = useMemo(() => {
+    if (!clipCtxMenu) return null;
+    const byId = new Map(history.items.map(item => [item.id, item]));
+    const liveItems = clipCtxMenu.targetIds
+      .map(id => byId.get(id))
+      .filter((item): item is PasteItemDto => Boolean(item));
+    if (liveItems.length !== clipCtxMenu.targetIds.length || liveItems.length === 0) {
+      return null;
+    }
+    if (clipCtxMenu.mode === "multi" && liveItems.length < 2) {
+      return null;
+    }
+    const primaryItem = byId.get(clipCtxMenu.primaryId) ?? liveItems[0];
+    if (!primaryItem) return null;
+    return {
+      mode: clipCtxMenu.mode,
+      items: liveItems,
+      primaryItem,
+    };
+  }, [clipCtxMenu, history.items]);
+
+  useEffect(() => {
+    if (!clipCtxMenu) return;
+    if (privacyVeil || hasBlockingModal || splitScope !== "clips" || !resolvedCtxTarget) {
+      setClipCtxMenu(null);
+    }
+  }, [clipCtxMenu, privacyVeil, hasBlockingModal, splitScope, resolvedCtxTarget]);
+
+  const ctxMenuHeader = useMemo(
+    () => (resolvedCtxTarget ? getSafeContextMenuHeader(resolvedCtxTarget.items) : null),
+    [resolvedCtxTarget],
+  );
+
+  const ctxMenuSections = useMemo(() => {
+    if (!resolvedCtxTarget) return [];
+    const primary = resolvedCtxTarget.primaryItem;
+    const isPrimarySelected = selectedItem?.id === primary.id;
+    return buildClipContextMenuSections({
+      mode: resolvedCtxTarget.mode,
+      items: resolvedCtxTarget.items,
+      primaryItem: primary,
+      surface: "main",
+      capabilities: {
+        nativeClipboard: Boolean(status?.native_clipboard),
+        canAutoPaste: Boolean(status?.native_clipboard),
+        canToggleOtpMask: true,
+        otpMasked: isPrimarySelected
+          ? (otpMaskOverride ?? otpConfig.mask_by_default)
+          : otpConfig.mask_by_default,
+        canImageViewer: true,
+        canOcr: true,
+        canKeepOffline: true,
+        canOpenFile: true,
+        canDownloadFile: true,
+        canToggleJwtDecode: true,
+        jwtDecoded: Boolean(isPrimarySelected && jwtDecodedView),
+        canTogglePlainDiff: true,
+        richPlainView: Boolean(isPrimarySelected && richPlainView),
+        canEdit: true,
+        canPasteStack: true,
+        inPasteStack: Boolean(pasteStack?.items.some(i => i.item_id === primary.id)),
+        canSequentialPaste: Boolean(status?.native_clipboard),
+        spacesEnabled: spacesState.enabled,
+        workSafe: spacesState.work_safe,
+        canQuickLook: false,
+        canOpenInMain: false,
+        canDeliveryProof: true,
+        canSelectToggle: true,
+        isSelected: history.multi.includes(primary.id),
+        canTeamDispatch: true,
+        canClearSelection: history.multi.length > 0,
+        canOpenActionUrl: true,
+        isMac: IS_MAC,
+      },
+    });
+  }, [
+    resolvedCtxTarget,
+    selectedItem?.id,
+    status?.native_clipboard,
+    otpMaskOverride,
+    otpConfig.mask_by_default,
+    jwtDecodedView,
+    richPlainView,
+    pasteStack,
+    spacesState.enabled,
+    spacesState.work_safe,
+    history.multi,
+  ]);
+
+  const closeClipCtxMenu = useCallback(() => {
+    setClipCtxMenu(null);
+  }, []);
+
+  const handleMainContextMenuSelect = useCallback((entry: ContextMenuEntry<ClipContextActionId>) => {
+    if (!resolvedCtxTarget) return;
+    const item = resolvedCtxTarget.primaryItem;
+    const targetItems = resolvedCtxTarget.items;
+
+    switch (entry.id) {
+      // Single OTP
+      case "paste-otp":
+        history.actions.pasteOtp?.(item);
+        break;
+      case "copy-otp":
+        history.actions.copyOtp?.(item);
+        break;
+      case "toggle-otp-mask":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setOtpMaskOverride(prev => !(prev ?? otpConfig.mask_by_default));
+        break;
+      case "burn-otp":
+        history.actions.burnOtp?.(item);
+        break;
+      case "dismiss-otp":
+        history.actions.dismissOtp?.(item, false);
+        break;
+      case "dismiss-otp-suppress":
+        history.actions.dismissOtp?.(item, true);
+        break;
+
+      // Single non-OTP Copy / Paste
+      case "copy":
+        history.actions.copy(item, false, false);
+        break;
+      case "auto-paste":
+        history.actions.copy(item, false, true);
+        break;
+      case "copy-plain":
+        history.actions.copy(item, true, false);
+        break;
+      case "paste-plain":
+        history.actions.copy(item, true, true);
+        break;
+
+      // Single type-specific smart actions
+      case "open-link":
+        void api.openLink(item.id).catch(err =>
+          notify("Couldn't open link", String(err), { tone: "error" }),
+        );
+        break;
+      case "copy-clean-url": {
+        const clean = entry.meta?.copyValue ?? stripTrackingParams(item.preview_text).cleanUrl;
+        copyValue(clean, (t, d) => notify(t, d), "Clean link copied");
+        break;
+      }
+      case "copy-markdown-link":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Markdown link copied");
+        }
+        break;
+      case "view-image":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setOpenImageId(item.id);
+        break;
+      case "run-ocr":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        if (ocrBusy) break;
+        void (async () => {
+          setOcrBusy(true);
+          try {
+            const text = await api.runOcr(item.id, false);
+            setOcrLiveText(text || "No text detected.");
+            setOcrLensOpen(true);
+            notify(text ? "Text extracted (OCR)" : "No text detected");
+            refresh();
+          } catch (err) {
+            notify("OCR failed", String(err), { tone: "error" });
+          } finally {
+            setOcrBusy(false);
+          }
+        })();
+        break;
+      case "copy-ocr": {
+        const ocrText = (selectedItem?.id === item.id ? ocrLiveText : null) ?? item.ocr_text;
+        if (ocrText) {
+          copyValue(ocrText, (t, d) => notify(t, d), "Extracted text copied");
+        }
+        break;
+      }
+      case "keep-offline":
+        void run(async () => {
+          const updated = await api.keepClipboardItemOffline(item.id);
+          if (updated) history.actions.patchItem?.(updated);
+        }, "Kept offline");
+        break;
+      case "open-file":
+        void run(() => api.fileItemAction(item.id, "open"));
+        break;
+      case "download-file":
+        void (async () => {
+          try {
+            const savedPath = await api.fileItemAction(item.id, "download");
+            notify(
+              "Saved to Downloads",
+              savedPath || undefined,
+              savedPath
+                ? {
+                    actionLabel: IS_MAC ? "Reveal in Finder" : "Show file",
+                    onAction: () => {
+                      void api.revealPath(savedPath).catch(err =>
+                        notify("Couldn't reveal file", String(err), { tone: "error" }),
+                      );
+                    },
+                  }
+                : undefined,
+            );
+            refresh();
+          } catch (err) {
+            notify("Couldn't download file", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "copy-color-hex":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied HEX");
+        }
+        break;
+      case "copy-color-rgb":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied RGB");
+        }
+        break;
+      case "copy-color-oklch":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied OKLCH");
+        }
+        break;
+      case "copy-json-pretty":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Formatted JSON copied");
+        }
+        break;
+      case "copy-json-minify":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Minified JSON copied");
+        }
+        break;
+      case "toggle-jwt-decode":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setJwtDecodedView(v => !v);
+        break;
+      case "copy-jwt-claims":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "JWT claims copied");
+        }
+        break;
+      case "copy-code-fence":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Markdown fence copied");
+        }
+        break;
+      case "open-entity-action":
+        if (entry.meta?.actionUrl) {
+          history.actions.openActionUrl?.(entry.meta.actionUrl);
+        }
+        break;
+      case "toggle-plain-diff":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setRichPlainView(v => !v);
+        break;
+      case "edit-text":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setEditDraft({
+          itemId: item.id,
+          text: item.preview_text,
+          html: item.html_content ?? "",
+        });
+        break;
+
+      // Single organize & workflow
+      case "toggle-pin":
+        history.actions.pin(item);
+        break;
+      case "toggle-paste-stack":
+        void (async () => {
+          try {
+            const currentStack = pasteStack ?? (await api.getPasteStackState().catch(() => null));
+            const inStack = Boolean(currentStack?.items.some(i => i.item_id === item.id));
+            const next = inStack
+              ? await api.dequeuePasteStack(item.id)
+              : await api.enqueuePasteStack(item.id, {
+                  preview_text: item.preview_text,
+                  primary_type: item.primary_type,
+                  origin_device_name: item.origin_device_name,
+                  is_otp: Boolean(item.otp_info),
+                  expires_at_ms: item.expires_at_ms ?? null,
+                });
+            setPasteStack(next);
+            notify(inStack ? "Removed from Paste Stack" : "Added to Paste Stack");
+          } catch (err) {
+            notify("Couldn't update Paste Stack", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "move-space-work":
+        void moveClipSpace(item, "work");
+        break;
+      case "move-space-personal":
+        if (!spacesState.work_safe) {
+          void moveClipSpace(item, "personal");
+        }
+        break;
+      case "bridge-space-once":
+        if (!spacesState.work_safe) {
+          void bridgeClipOnce(item);
+        }
+        break;
+      case "quick-look":
+      case "open-in-main":
+        break;
+      case "delivery-proof":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setProofModalOpen(true);
+        break;
+      case "toggle-select":
+        history.toggle(item.id);
+        break;
+      case "team-dispatch":
+        openDispatchWithIds([item.id]);
+        break;
+
+      // Single destructive
+      case "remove":
+        history.actions.remove([item]);
+        break;
+
+      // Multi-selection batch actions
+      case "load-paste-stack":
+        void history.loadSelectedToStack(targetItems.map(it => it.id));
+        break;
+      case "paste-sequential":
+        void (async () => {
+          try {
+            await api.pasteSequential(targetItems.map(it => it.id), false);
+            notify(`Pasting ${targetItems.length} clips sequentially`);
+          } catch (err) {
+            notify("Couldn't paste sequentially", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "batch-pin":
+        void history.setPinnedBatch(targetItems, true);
+        break;
+      case "batch-unpin":
+        void history.setPinnedBatch(targetItems, false);
+        break;
+      case "batch-move-work":
+        void (async () => {
+          try {
+            const toMove = targetItems.filter(it => (it.space_id ?? resolveClipSpace(it)) !== "work");
+            for (const it of toMove) {
+              await api.setClipSpace(it.id, "work");
+              history.actions.patchItem?.({ ...it, space_id: "work" });
+            }
+            notify(`Moved ${toMove.length || targetItems.length} clips to Work Space`, undefined, { tone: "info" });
+            history.clearSelection();
+            refresh();
+          } catch (err) {
+            notify("Couldn't move clips to Work Space", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "batch-move-personal":
+        if (spacesState.work_safe) break;
+        void (async () => {
+          try {
+            const toMove = targetItems.filter(it => (it.space_id ?? resolveClipSpace(it)) !== "personal");
+            for (const it of toMove) {
+              await api.setClipSpace(it.id, "personal");
+              history.actions.patchItem?.({ ...it, space_id: "personal" });
+            }
+            notify(`Moved ${toMove.length || targetItems.length} clips to Personal Space`, undefined, { tone: "em" });
+            history.clearSelection();
+            refresh();
+          } catch (err) {
+            notify("Couldn't move clips to Personal Space", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "batch-team-dispatch":
+        openDispatchWithIds(targetItems.map(it => it.id));
+        break;
+      case "clear-selection":
+        history.clearSelection();
+        break;
+      case "batch-remove":
+        history.actions.remove(targetItems);
+        break;
+      default: {
+        const _exhaustive: never = entry.id;
+        void _exhaustive;
+      }
+    }
+  }, [
+    resolvedCtxTarget,
+    history,
+    selectedItem?.id,
+    otpConfig.mask_by_default,
+    notify,
+    ocrBusy,
+    ocrLiveText,
+    refresh,
+    run,
+    pasteStack,
+    moveClipSpace,
+    spacesState.work_safe,
+    bridgeClipOnce,
+    openDispatchWithIds,
+  ]);
 
   // Startup / Failure Splash
   if (!status) {
@@ -1860,6 +2358,7 @@ export default function App() {
             bundles={teamInbox}
             spacesEnabled={spacesState.enabled}
             defaultPromoteSpace={effectiveSpaceScope === "work" ? "work" : "personal"}
+            privacyVeil={privacyVeil}
             onRefreshInbox={refreshTeamInbox}
             onRefreshHistory={refresh}
             onBackToMyClips={() => setSplitScope("clips")}
@@ -1963,6 +2462,11 @@ export default function App() {
                 ref={masterListRef}
                 className={`master-pane ${history.multi.length > 0 ? "has-selection" : ""}`}
                 aria-label="Clipboard history list"
+                onContextMenu={e => {
+                  if (!isEditableContextTarget(e.target)) {
+                    e.preventDefault();
+                  }
+                }}
               >
                 {historyDragActive && (
                   <div
@@ -2044,19 +2548,23 @@ export default function App() {
                           const receipt = status
                             ? computeDeliveryReceipt(item, status.peers, status.clipboard_download_policy)
                             : null;
+                          const isCtxTarget = clipCtxMenu?.primaryId === item.id;
                           return (
                             <div
                               key={item.id}
                               id={`clip-${item.id}`}
+                              tabIndex={isActive ? 0 : -1}
                               className={[
                                 "list-row",
                                 isActive ? (isWork ? "on work-on" : "on") : "",
                                 isChecked ? "checked" : "",
+                                isCtxTarget ? "ctx-target" : "",
                               ]
                                 .filter(Boolean)
                                 .join(" ")}
                               onClick={e => {
-                                if (e.metaKey || e.ctrlKey) {
+                                if (isMacCtrlContextClick(e)) return;
+                                if (isMultiSelectModifier(e)) {
                                   history.select(item.id, "toggle");
                                 } else if (e.shiftKey) {
                                   history.select(item.id, "range");
@@ -2064,13 +2572,44 @@ export default function App() {
                                   history.select(item.id);
                                 }
                               }}
-                              onDoubleClick={() => history.actions.copy(item, false, false)}
+                              onDoubleClick={e => {
+                                if (isMacCtrlContextClick(e)) return;
+                                history.actions.copy(item, false, false);
+                              }}
+                              onContextMenu={e => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (privacyVeil) return;
+                                const target = resolveContextMenuTarget({
+                                  clickedId: item.id,
+                                  activeId: selectedItem?.id ?? null,
+                                  selectedIds: history.multi,
+                                  visibleItems: history.items,
+                                  trigger: "pointer",
+                                });
+                                if (!target) return;
+                                setDevicesOpen(false);
+                                setTeamPopoverOpen(false);
+                                setMoreFiltersOpen(false);
+                                if (!target.preserveSelection) {
+                                  history.select(item.id);
+                                }
+                                setClipCtxMenu({
+                                  mode: target.mode,
+                                  targetIds: target.items.map(it => it.id),
+                                  primaryId: target.primaryItem.id,
+                                  anchor: anchorFromPointer(e.clientX, e.clientY),
+                                  trigger: "pointer",
+                                  restoreFocusEl: e.currentTarget,
+                                });
+                              }}
                             >
                               <button
                                 type="button"
                                 className={`row-chk ${isChecked ? "on" : ""}`}
                                 aria-label={`Select ${clipDisplayTitle(item)}`}
                                 onClick={e => {
+                                  if (isMacCtrlContextClick(e)) return;
                                   e.stopPropagation();
                                   history.toggle(item.id);
                                 }}
@@ -2227,6 +2766,7 @@ export default function App() {
                         />
                       ) : kindOf(selectedItem) === "Image" ? (
                         <InlineImagePreview
+                          openRequested={openImageId === selectedItem.id}
                           onNotify={(title, detail, tone) =>
                             notify(title, detail, tone === "error" ? { tone: "error" } : undefined)
                           }
@@ -2819,7 +3359,8 @@ export default function App() {
                     className="btn sm"
                     onClick={() => {
                       const chosen = history.items.filter(i => history.multi.includes(i.id));
-                      for (const it of chosen) history.actions.pin(it);
+                      const allPinned = chosen.length > 0 && chosen.every(i => i.is_pinned);
+                      void history.setPinnedBatch(chosen, !allPinned);
                     }}
                   >
                     <PinIcon size={12} /> Pin
@@ -3249,6 +3790,25 @@ export default function App() {
             }}
           />
         )}
+
+        <ClipContextMenu<ClipContextActionId>
+          open={Boolean(
+            clipCtxMenu &&
+              resolvedCtxTarget &&
+              !privacyVeil &&
+              splitScope === "clips" &&
+              !hasBlockingModal,
+          )}
+          anchor={clipCtxMenu?.anchor ?? null}
+          sections={ctxMenuSections}
+          header={ctxMenuHeader}
+          privacyVeil={privacyVeil}
+          restoreFocusEl={clipCtxMenu?.restoreFocusEl ?? null}
+          skipRestoreFocus={Boolean(editDraft || hasBlockingModal)}
+          initialFocus={clipCtxMenu?.trigger === "keyboard" ? "first" : "menu"}
+          onSelect={handleMainContextMenuSelect}
+          onClose={closeClipCtxMenu}
+        />
 
         {/* TOAST HOST */}
         {toasts.length > 0 && (

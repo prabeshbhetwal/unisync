@@ -94,6 +94,7 @@ function CachedImage({ item }: { item: PasteItemDto }) {
 
 interface PreviewProps {
   item: PasteItemDto;
+  openRequested?: boolean;
   onKeepOffline: () => void;
   onNotify?: ComponentProps<typeof ImageViewer>["onNotify"];
   children?: ReactNode;
@@ -107,10 +108,15 @@ export function InlineImagePreview(props: PreviewProps) {
 
 type ViewerState = "idle" | "loading" | "failed" | { image: string; open: boolean };
 
-function SelectedImage({ item, onKeepOffline, onNotify, children }: PreviewProps) {
+function SelectedImage({ item, openRequested, onKeepOffline, onNotify, children }: PreviewProps) {
   const [viewer, setViewer] = useState<ViewerState>("idle");
 
+  useEffect(() => {
+    if (openRequested) void openViewer();
+  }, [openRequested]);
+
   async function openViewer() {
+    if (viewer === "loading") return;
     if (typeof viewer === "object") {
       setViewer({ ...viewer, open: true });
       return;

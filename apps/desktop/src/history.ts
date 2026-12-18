@@ -587,6 +587,32 @@ export function useHistory({
     );
   }, [notify, refresh]);
 
+  const setPinnedBatch = useCallback(async (targets: readonly PasteItemDto[], nextPinned: boolean) => {
+    const toChange = targets.filter(item => item.is_pinned !== nextPinned);
+    if (toChange.length === 0) return;
+    let changedCount = 0;
+    let failure: unknown = null;
+    for (const item of toChange) {
+      try {
+        if (await api.setPinned(item.id, nextPinned)) {
+          changedCount += 1;
+        }
+      } catch (error) {
+        failure = error;
+      }
+    }
+    refresh();
+    if (failure) {
+      notify(nextPinned ? "Couldn't pin some clips" : "Couldn't unpin some clips", String(failure));
+    } else if (changedCount > 0) {
+      notify(
+        nextPinned
+          ? `Pinned ${targets.length} ${targets.length === 1 ? "clip" : "clips"}`
+          : `Unpinned ${targets.length} ${targets.length === 1 ? "clip" : "clips"}`,
+      );
+    }
+  }, [notify, refresh]);
+
   const pasteOtp = useCallback((item: PasteItemDto) => {
     void api.pasteOtpItem(item.id).then(
       () => { refresh(); },
@@ -680,6 +706,7 @@ export function useHistory({
     clearUnpinned,
     pasteOrder,
     loadSelectedToStack,
+    setPinnedBatch,
     pasting,
     actions,
     setActive,
