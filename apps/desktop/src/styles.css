@@ -1824,6 +1824,13 @@ kbd {
 .retention-card form {
   align-items: end;
 }
+.attachment-limit-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.attachment-limit-form .btn,
 .retention-card .btn {
   height: 30px;
   border-radius: 8px;

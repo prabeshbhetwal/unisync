@@ -1593,7 +1593,7 @@ export function SettingsModal({
                       </label>
                       {limited ? (
                         <form
-                          style={{ display: "flex", gap: 6, alignItems: "center" }}
+                          className="attachment-limit-form"
                           onSubmit={e => {
                             e.preventDefault();
                             void saveClipboardPolicy(false);
@@ -1613,15 +1613,15 @@ export function SettingsModal({
                             aria-label="Custom limit in MB"
                           />
                           <span style={{ fontSize: 11, color: "var(--ink-3)" }}>MB per clipboard item</span>
-                          <button type="submit" className="btn xs" disabled={!draftPolicy.policy || policySaving !== null}>Apply</button>
+                          <button type="submit" className="btn" disabled={!draftPolicy.policy || policySaving !== null}>Apply</button>
                         </form>
                       ) : (
                         <small>Unlimited by size. Large attachments can use more data and storage.</small>
                       )}
                     </div>
                   )}
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <button type="button" className="btn sm" disabled={!draftPolicy.policy || policySaving !== null} onClick={() => void saveClipboardPolicy(true)}>
+                  <div className="attachment-limit-form">
+                    <button type="button" className="btn" disabled={!draftPolicy.policy || policySaving !== null} onClick={() => void saveClipboardPolicy(true)}>
                       {policySaving === "circle" ? "Applying to Circle…" : "Apply to all paired devices"}
                     </button>
                     {(policyError || draftPolicy.error) && <small role="alert" style={{ color: "var(--sig-rose)" }}>{policyError || draftPolicy.error}</small>}
