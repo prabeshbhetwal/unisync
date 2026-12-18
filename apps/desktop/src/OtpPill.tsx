@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import { defaults, useAppearance } from "./appearance";
+import { useSyncedAppearance } from "./appearance";
 import {
   BoltIcon,
   CheckIcon,
@@ -20,7 +20,7 @@ import {
   formatOtpDisplay,
   otpChannelLabel,
 } from "./smart";
-import type { Appearance, OtpConfigDto, PasteItemDto } from "./types";
+import type { OtpConfigDto, PasteItemDto } from "./types";
 
 export interface OtpPillCardProps {
   item: PasteItemDto;
@@ -247,7 +247,6 @@ interface PillEntry {
 
 /** Root route rendered when `window.location.search` includes `window=otp-pill`. */
 export function OtpPillWindow() {
-  const [appearance, setAppearance] = useState<Appearance>(defaults);
   const [config, setConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [entries, setEntries] = useState<PillEntry[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -257,7 +256,7 @@ export function OtpPillWindow() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const copyTimer = useRef(0);
 
-  useAppearance(appearance);
+  useSyncedAppearance();
 
   useEffect(() => {
     document.documentElement.dataset.window = "otp-pill";
@@ -291,7 +290,6 @@ export function OtpPillWindow() {
   }, []);
 
   useEffect(() => {
-    void api.getAppearance().then(setAppearance, () => {});
     void api.getOtpConfig().then(setConfig, () => {});
     void refreshActive();
   }, [refreshActive]);

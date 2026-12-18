@@ -1881,4 +1881,7 @@ export const api = {
 
   onSpacesChanged: (handler: (state: SpacesStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<SpacesStateDto>("unisync://spaces-changed", handler),
+
+  onAppearanceChanged: (handler: (appearance: Appearance) => void): Promise<UnlistenFn> =>
+    listenWithFallback<Appearance>("unisync://appearance-changed", handler),
 };

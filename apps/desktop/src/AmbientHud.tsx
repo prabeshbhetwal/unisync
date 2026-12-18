@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import { defaults, useAppearance } from "./appearance";
+import { useSyncedAppearance } from "./appearance";
 import {
   CheckDoubleIcon,
   CheckIcon,
@@ -16,7 +16,6 @@ import { OtpPillCard } from "./OtpPill";
 import { DEFAULT_OTP_CONFIG } from "./smart";
 import type {
   AmbientHudStateDto,
-  Appearance,
   OtpConfigDto,
   PasteItemDto,
   PasteStackStateDto,
@@ -87,7 +86,7 @@ export function PasteStackHudPill({
       role="status"
       aria-label="Sequential Paste Stack HUD"
     >
-      <span className="dot" aria-hidden="true" />
+      <span className="dot accent" aria-hidden="true" />
       {justCompleted && stack.items.length === 0 ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
           <CheckDoubleIcon active size={13} color="var(--sig-em)" />
@@ -99,7 +98,7 @@ export function PasteStackHudPill({
         <>
           <button
             type="button"
-            className="btn xs em mono"
+            className="btn xs accent mono"
             style={{ height: 22, padding: "0 6px", fontSize: 9.5 }}
             title="Switch between FIFO and LIFO order"
             onClick={onToggleMode}
@@ -461,7 +460,6 @@ const EMPTY_STACK: PasteStackStateDto = {
 };
 
 export function AmbientHudWindow() {
-  const [appearance, setAppearance] = useState<Appearance>(defaults);
   const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [activeOtps, setActiveOtps] = useState<PasteItemDto[]>([]);
   const [otpIndex, setOtpIndex] = useState(0);
@@ -476,7 +474,7 @@ export function AmbientHudWindow() {
   const copyTimer = useRef(0);
   const doneTimer = useRef(0);
 
-  useAppearance(appearance);
+  useSyncedAppearance();
 
   useEffect(() => {
     document.documentElement.dataset.window = "ambient-hud";
@@ -507,7 +505,6 @@ export function AmbientHudWindow() {
   }, []);
 
   useEffect(() => {
-    void api.getAppearance().then(setAppearance, () => {});
     void api.getOtpConfig().then(setOtpConfig, () => {});
     void refreshState();
   }, [refreshState]);

@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
-import { defaults, useAppearance } from "./appearance";
+import { useSyncedAppearance } from "./appearance";
 import { CopiedStack } from "./CopiedStack";
 import { QuickShelf } from "./QuickShelf";
 import type {
-  Appearance,
   HotkeyPrefsDto,
   OverlayMode,
   OverlayOpenPayload,
@@ -33,7 +32,6 @@ const EMPTY_PASTE_STACK: PasteStackStateDto = {
  * the warm 50+ item cache, active search query, device filter, and Space scope.
  */
 export function QuickOverlayHost() {
-  const [appearance, setAppearance] = useState<Appearance>(defaults);
   const [mode, setMode] = useState<OverlayMode>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get("mode") === "shelf" ? "shelf" : "stack";
@@ -67,7 +65,7 @@ export function QuickOverlayHost() {
   });
   const [sessionNonce, setSessionNonce] = useState(0);
 
-  useAppearance(appearance);
+  useSyncedAppearance();
 
   useEffect(() => {
     document.documentElement.dataset.window = "quick-overlay";
@@ -112,7 +110,6 @@ export function QuickOverlayHost() {
   }, []);
 
   useEffect(() => {
-    void api.getAppearance().then(setAppearance, () => {});
     void refreshWarmCache();
   }, [refreshWarmCache]);
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, getDeviceTint } from "./api";
-import { defaults, useAppearance } from "./appearance";
+import { useSyncedAppearance } from "./appearance";
 import {
   ArchiveIcon,
   CheckIcon,
@@ -16,7 +16,6 @@ import {
 } from "./icons";
 import { computeOtpCountdown, formatOtpDisplay } from "./smart";
 import type {
-  Appearance,
   ColorInfoDto,
   DeviceTabDto,
   PasteItemDto,
@@ -160,7 +159,6 @@ export function DeviceOverflowPicker({
         className={`dev-row${isActive ? " is-active" : ""}`}
         style={{
           cursor: "pointer",
-          borderColor: isActive ? "var(--rim-hi)" : undefined,
         }}
         role="option"
         aria-selected={isActive}
@@ -191,7 +189,7 @@ export function DeviceOverflowPicker({
           {!d.is_revoked && (
             <button
               type="button"
-              className={`btn xs icon-only${d.is_pinned_tab ? " em" : ""}`}
+              className={`btn xs icon-only${d.is_pinned_tab ? " accent" : ""}`}
               title={d.is_pinned_tab ? "Unpin device tab from Zone B" : "Pin device tab to Zone B"}
               aria-label={d.is_pinned_tab ? `Unpin ${d.display_name}` : `Pin ${d.display_name}`}
               onClick={(e) => {
@@ -757,7 +755,6 @@ export function QuickLookMagnifier({
 // =============================================================================
 
 export function ShelfPopoverWindow() {
-  const [appearance, setAppearance] = useState<Appearance>(defaults);
   const [mode, setMode] = useState<ShelfPopoverMode | null>(() => {
     const params = new URLSearchParams(window.location.search);
     const kind = params.get("mode");
@@ -771,7 +768,7 @@ export function ShelfPopoverWindow() {
   const [qlItem, setQlItem] = useState<PasteItemDto | null>(null);
   const [search, setSearch] = useState("");
 
-  useAppearance(appearance);
+  useSyncedAppearance();
 
   useEffect(() => {
     document.documentElement.dataset.window = "shelf-popover";
@@ -806,7 +803,6 @@ export function ShelfPopoverWindow() {
   }, []);
 
   useEffect(() => {
-    void api.getAppearance().then(setAppearance, () => {});
     void loadForMode(mode);
   }, [loadForMode, mode]);
 

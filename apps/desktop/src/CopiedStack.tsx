@@ -997,7 +997,7 @@ export function CopiedStack({
 
           <button
             type="button"
-            className={`btn xs icon-only${showQueueBar ? " em" : ""}`}
+            className={`btn xs icon-only${showQueueBar ? " accent" : ""}`}
             title={`Arm / Disarm Paste Stack (${modSymbol}⇧E)`}
             aria-label="Toggle Paste Stack queue"
             onClick={toggleArmStack}
@@ -1046,7 +1046,7 @@ export function CopiedStack({
             <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
               <button
                 type="button"
-                className="btn xs em mono"
+                className="btn xs accent mono"
                 title={`Flip FIFO / LIFO (${modSymbol}S)`}
                 onClick={flipQueueMode}
               >
@@ -1173,7 +1173,7 @@ export function CopiedStack({
                       {(showQueueBar || isFocused) && (
                         <button
                           type="button"
-                          className={`btn xs${inQueue ? " em" : ""}`}
+                          className={`btn xs${inQueue ? " accent" : ""}`}
                           style={{ height: 19, padding: "0 5px", fontSize: 9 }}
                           title={inQueue ? `Dequeue (${modSymbol}E)` : `Enqueue to Paste Stack (${modSymbol}E)`}
                           onClick={(e) => {
@@ -1230,7 +1230,7 @@ export function CopiedStack({
             <button
               type="button"
               className="mono"
-              style={{ fontSize: 9.5, color: "var(--sig-em)" }}
+              style={{ fontSize: 9.5, color: "var(--us-accent-fg)" }}
               onClick={onSwitchToShelf}
               title="Swap to Quick Shelf (<4ms)"
             >
