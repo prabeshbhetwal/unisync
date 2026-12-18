@@ -16,16 +16,26 @@
 
 ## Devices and Teams
 
-**Circle** pairs your own devices for clipboard sync and direct file transfers. On Android, open **Transfers**, check one or more recipients, then choose the files. Each device gets its own progress and cancellation controls. If an offer fails, the affected paired devices stay selected. Pick the files again to retry.
+**Circle** pairs your own devices for clipboard sync and direct file transfers. On Android and iOS, open **Transfers**, select one or more recipients, then choose the files. Each device gets its own progress and cancellation controls. Check individual results before retrying.
 
 | Feature | Desktop (Mac, Windows, Linux) | Android | iPhone and iPad |
 | --- | --- | --- | --- |
 | Personal Circle, clipboard history and download rules | Yes | Yes | Yes |
-| Direct file transfer recipients | One or more | One or more | One at a time |
-| LAN Teams, Team Inbox and Split & Route | Yes | Unavailable | Unavailable |
-| Personal and Work Spaces, Quick Shelf and Copied Stack | Yes | Unavailable | Unavailable |
+| Direct file transfer recipients | One or more | One or more | One or more |
+| LAN Teams, Team Inbox and Split & Route | Yes | Yes | Yes |
+| Personal and Work Spaces, Quick Shelf and Copied Stack | Yes | Yes | Yes |
+| Encrypted history backup and restore | Yes | Up to 64 MiB | Up to 64 MiB |
+| Opt-in IMAP verification codes | Yes | While the engine runs | While the engine runs |
 
 On desktop, select **+ Team** beside **Devices** to create or join a team. Once you join, the button shows the team name or team count. **Team Inbox** appears when you belong to a team or have an inbox item. Pairing a personal device does not automatically share its clipboard with teammates.
+
+On mobile, open **Teams → Teams & members** to create or join a room. Review offers in **Team Inbox**. Accepted items stay separate from personal history until you choose to save them there. Open **Send to Team** for a batch or use **Split & Route** to choose recipients for individual clips. Room discovery requires local network access. If discovery is unavailable, use a direct invitation.
+
+The same tab contains **Spaces**, **Quick Shelf** and **Copied Stack**. Work Safe hides Personal clips. App-based routing works only when the capture source supplies an app identifier. To paste several items, copy the next item from the stack and paste it in the destination app. Long-press the Android launcher icon or use iOS Shortcuts to open the shelf, inbox or stack directly.
+
+In **Settings**, manage retention, email codes and encrypted backups. Restoring a history backup merges clips into the current profile. Archives omit Space assignments, so new records enter Personal. The backup does not replace device credentials or Team membership.
+
+Desktop integrations that run external programs, host a local MCP server, register browser native messaging, intercept system-wide keys or simulate paste into other apps remain desktop features. Mobile clients use the system share sheet and shortcuts. Opening a tool or revealing hidden content does not change capture and sync preferences.
 
 ## Background clipboard and downloads
 
