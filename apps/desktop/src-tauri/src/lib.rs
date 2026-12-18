@@ -368,6 +368,7 @@ pub(crate) struct PasteItemDto {
     blob_cached_locally: bool,
     kept_offline: bool,
     acked_peer_ids: Vec<String>,
+    gated_peer_ids: Vec<String>,
     otp_info: Option<OtpInfo>,
     expires_at_ms: Option<u64>,
     smart_lens: String,
@@ -960,6 +961,11 @@ impl AppState {
                 .map(|r| r.mime_type.clone()),
             blob_cached_locally,
             kept_offline: self.engine.clipboard_item_kept_offline(rec.id),
+            gated_peer_ids: self
+                .engine
+                .clipboard_delivery_audience(rec.id)
+                .map(|(_, ids)| ids.into_iter().map(|id| id.to_hex()).collect())
+                .unwrap_or_default(),
             acked_peer_ids: self
                 .engine
                 .clipboard_delivery_acks(rec.id)

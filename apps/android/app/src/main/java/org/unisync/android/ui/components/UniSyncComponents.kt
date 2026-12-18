@@ -387,9 +387,9 @@ fun <T> SegmentedControl(
 /** Accessibility & summary copy for [DeliveryReceiptState]. */
 fun deliveryReceiptSummary(state: DeliveryReceiptState): String = when (state) {
     is DeliveryReceiptState.Local -> "Saved locally on this device"
-    is DeliveryReceiptState.Online -> "Delivered to ${state.acked} of ${state.total} devices"
+    is DeliveryReceiptState.Online -> "Confirmed on ${state.acked} of ${state.total} eligible devices"
     is DeliveryReceiptState.SizeLimit -> "Attachment available on demand"
-    is DeliveryReceiptState.AllDevices -> "Delivered to all ${state.total} devices"
+    is DeliveryReceiptState.AllDevices -> "Confirmed on all ${state.total} eligible devices"
 }
 
 /** Compact pill label for [DeliveryReceiptState]. */
@@ -824,9 +824,10 @@ fun DeliveryReceiptSheet(
                         }
                         val statusStyle = when (entry.status) {
                             PeerDeliveryStatus.ORIGIN -> PillStyle.ACCENT
-                            PeerDeliveryStatus.CACHED -> PillStyle.SUCCESS
+                            PeerDeliveryStatus.CACHED, PeerDeliveryStatus.CONFIRMED, PeerDeliveryStatus.METADATA -> PillStyle.SUCCESS
                             PeerDeliveryStatus.ON_DEMAND -> PillStyle.WARNING
-                            PeerDeliveryStatus.SLEEPING_QUEUED -> PillStyle.NEUTRAL
+                            PeerDeliveryStatus.GATED, PeerDeliveryStatus.ONLINE_UNCONFIRMED,
+                            PeerDeliveryStatus.OFFLINE_UNCONFIRMED -> PillStyle.NEUTRAL
                         }
                         UniSyncPill(
                             text = entry.status.label,

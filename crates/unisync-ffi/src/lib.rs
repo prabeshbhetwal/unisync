@@ -399,6 +399,9 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "code_language": rec.code_language,
         "is_pinned": rec.is_pinned,
         "kept_offline": engine.clipboard_item_kept_offline(rec.id),
+        "gated_peer_ids": engine.clipboard_delivery_audience(rec.id)
+            .map(|(_, ids)| ids.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>())
+            .unwrap_or_default(),
         "acked_peer_ids": engine
             .clipboard_delivery_acks(rec.id)
             .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>())
@@ -974,9 +977,15 @@ pub mod core_bridge {
         let Some(engine) = engine else {
             return err_str("engine not started");
         };
+        let (eligible, gated) = match engine.clipboard_delivery_audience(id) {
+            Ok(audience) => audience,
+            Err(error) => return err_str(error.to_string()),
+        };
         match engine.clipboard_delivery_acks(id) {
             Ok(peers) => ok_str(serde_json::json!({
-                "acknowledged_device_ids": peers.iter().map(|peer| peer.to_hex()).collect::<Vec<_>>()
+                "eligible_peer_ids": eligible.iter().map(|peer| peer.to_hex()).collect::<Vec<_>>(),
+                "gated_peer_ids": gated.iter().map(|peer| peer.to_hex()).collect::<Vec<_>>(),
+                "acknowledged_device_ids": peers.iter().filter(|peer| eligible.contains(peer)).map(|peer| peer.to_hex()).collect::<Vec<_>>()
             })),
             Err(error) => err_str(error.to_string()),
         }

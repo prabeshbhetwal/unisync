@@ -541,6 +541,7 @@ pub struct PeerDiagnostics {
 #[derive(Default)]
 struct PeerState {
     diagnostics: PeerDiagnostics,
+    spaces_support: Option<(CircleId, bool)>,
     failures: u8,
     last_upgrade_attempt_ms: Option<u64>,
     dial: Arc<AsyncMutex<()>>,
@@ -582,6 +583,78 @@ fn supports_spaces(version: &str) -> bool {
         == 3
         && parts.next().is_none();
     valid && !crate::updater::is_newer_version("0.8.0", version)
+}
+
+impl Connectivity {
+    // Called under the Circle write lock too. Never acquire the Circle or async
+    // links lock here. A pairing profile can predate the last authenticated Hello.
+    pub(super) fn supports_spaces_in(
+        &self,
+        storage: &Storage,
+        circle: CircleId,
+        peer: &DeviceProfile,
+    ) -> bool {
+        let mut peers = self.peers.lock().expect("peer lock");
+        let entry = peers.entry(peer.device_id).or_default();
+        if let Some((id, supported)) = entry.spaces_support {
+            if id == circle {
+                return supported;
+            }
+        }
+        let supported = match storage.peer_contact(circle, peer.device_id) {
+            Ok(raw) => raw
+                .and_then(|s| serde_json::from_str::<Contact>(&s).ok())
+                .and_then(|c| c.supports_spaces)
+                .unwrap_or_else(|| supports_spaces(&peer.app_version)),
+            Err(_) => return false,
+        };
+        entry.spaces_support = Some((circle, supported));
+        supported
+    }
+
+    // Check before signing, including replayed admissions and renames. Once a
+    // restricted profile has been signed, even reverting to Dual leaves that
+    // epoch in the chain that an older joining decoder must verify.
+    pub(super) fn validate_profile(
+        &self,
+        storage: &Storage,
+        circle: &CircleManager,
+        local: DeviceId,
+        proposed: &DeviceProfile,
+    ) -> Result<(), String> {
+        let restricted = proposed.allowed_spaces != unisync_protocol::SPACE_MASK_DUAL;
+        if proposed.device_id != local
+            && !supports_spaces(&proposed.app_version)
+            && (restricted || has_restricted_history(circle))
+        {
+            return Err(format!(
+                "Update {} to UniSync 0.8.0 or later before pairing with this Circle",
+                proposed.device_name
+            ));
+        }
+        if restricted {
+            for peer in circle
+                .active_members()
+                .iter()
+                .filter(|p| p.device_id != local)
+            {
+                if !self.supports_spaces_in(storage, circle.circle_id(), peer) {
+                    return Err(format!("Update {} to UniSync 0.8.0 or later and reconnect before changing Space roles", peer.device_name));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_restricted_history(circle: &CircleManager) -> bool {
+    circle.snapshot().epoch_chain.iter().any(|epoch| {
+        epoch
+            .body
+            .members
+            .iter()
+            .any(|member| member.allowed_spaces != unisync_protocol::SPACE_MASK_DUAL)
+    })
 }
 
 pub(super) fn route_tier(ip: IpAddr) -> TransportTier {
@@ -808,9 +881,10 @@ impl UniSyncEngine {
     // Prefer the last authenticated Hello for offline delivery. A signed pairing
     // profile is the fallback for contacts saved before capability tracking.
     pub(super) fn last_known_spaces_support(&self, peer: &DeviceProfile) -> bool {
-        self.saved_contact(peer.device_id)
-            .supports_spaces
-            .unwrap_or_else(|| supports_spaces(&peer.app_version))
+        self.circle_id_and_epoch().is_ok_and(|(id, _)| {
+            self.connectivity
+                .supports_spaces_in(&self.storage, id, peer)
+        })
     }
 
     pub(super) fn record_connect_error(&self, id: DeviceId, error: &EngineError) {
@@ -1032,15 +1106,7 @@ impl UniSyncEngine {
                         .read()
                         .expect("circle lock")
                         .as_ref()
-                        .is_some_and(|c| {
-                            c.snapshot().epoch_chain.iter().any(|epoch| {
-                                epoch
-                                    .body
-                                    .members
-                                    .iter()
-                                    .any(|m| m.allowed_spaces != unisync_protocol::SPACE_MASK_DUAL)
-                            })
-                        })
+                        .is_some_and(has_restricted_history)
                 {
                     return Err(EngineError::State(
                         "signed Circle history contains Space roles; update the peer to reconcile"
@@ -1216,7 +1282,13 @@ impl UniSyncEngine {
                     "circle or engine changed during handshake".into(),
                 ));
             }
-            let verified_member = self.member_profile(id)?;
+            // Publish the capability and membership atomically with respect to signers.
+            let membership = self.circle.read().expect("circle lock");
+            let verified_member = membership
+                .as_ref()
+                .filter(|c| c.circle_id() == circle)
+                .and_then(|c| c.find_member(&id))
+                .ok_or(NetworkError::UntrustedPeer(id))?;
             if let Some(current) = links.get(&id) {
                 if selection.retain(current, &link) {
                     link.close(b"duplicate connection");
@@ -1224,19 +1296,26 @@ impl UniSyncEngine {
                 }
                 current.close(b"superseded connection");
             }
+            // Clear the prior generation before serving any streams. A legacy
+            // SyncSummary can arrive while Circle reconciliation is still running.
+            self.legacy_replica_peers
+                .lock()
+                .expect("legacy replicas")
+                .remove(&id);
             link.supports_spaces = supports_spaces(&profile.app_version);
             link.established_at = Instant::now();
             links.insert(id, link.clone());
             info!(peer = %id, route = ?link.tier, session = %link.session, "sync session ready");
             let mut peers = self.connectivity.peers.lock().expect("peer lock");
             let state = peers.entry(id).or_default();
+            state.spaces_support = Some((circle, link.supports_spaces));
             state.failures = 0;
             state.diagnostics.last_connected_ms = Some(now);
             state.diagnostics.last_error = None;
             state.diagnostics.next_retry_ms = None;
             let _ = self.events.send(EngineEvent::PeerConnected {
                 device_id: id,
-                device_name: verified_member.device_name,
+                device_name: verified_member.device_name.clone(),
                 tier: link.tier,
             });
         }

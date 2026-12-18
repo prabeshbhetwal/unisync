@@ -398,13 +398,13 @@ fun computeDeliveryReceiptState(
     }
     val remotePeers = peers
         .distinctBy { it.deviceId }
-        .filter { !it.isSelf && (thisDeviceId == null || it.deviceId != thisDeviceId) }
+        .filter { !it.isSelf && it.deviceId != thisDeviceId && it.deviceId !in item.gatedPeerIds }
     if (remotePeers.isEmpty()) {
         return DeliveryReceiptState.Local
     }
     val ackSet = item.ackedPeerIds.toSet()
     val confirmedRemote = remotePeers.count { peer ->
-        peer.deviceId == item.originDeviceId || peer.deviceId in ackSet
+        peer.deviceId in ackSet
     }
     val totalCircle = remotePeers.size + 1
     return when {
@@ -455,16 +455,17 @@ fun buildPeerDeliveryBreakdown(
     return ordered.map { peer ->
         val isSelfPeer = peer.isSelf || (thisDeviceId != null && peer.deviceId == thisDeviceId)
         val status = when {
-            peer.deviceId == item.originDeviceId -> PeerDeliveryStatus.ORIGIN
+            isSelfPeer && peer.deviceId == item.originDeviceId -> PeerDeliveryStatus.ORIGIN
             isSelfPeer -> if (item.isAttachment && !blobCachedLocally) {
                 PeerDeliveryStatus.ON_DEMAND
             } else {
                 PeerDeliveryStatus.CACHED
             }
-            peer.deviceId in ackSet -> PeerDeliveryStatus.CACHED
-            !peer.connected -> PeerDeliveryStatus.SLEEPING_QUEUED
-            item.isAttachment -> PeerDeliveryStatus.ON_DEMAND
-            else -> PeerDeliveryStatus.SLEEPING_QUEUED
+            peer.deviceId in item.gatedPeerIds -> PeerDeliveryStatus.GATED
+            peer.deviceId in ackSet && item.isAttachment -> PeerDeliveryStatus.METADATA
+            peer.deviceId in ackSet -> PeerDeliveryStatus.CONFIRMED
+            peer.connected -> PeerDeliveryStatus.ONLINE_UNCONFIRMED
+            else -> PeerDeliveryStatus.OFFLINE_UNCONFIRMED
         }
         PeerDeliveryEntry(
             deviceId = peer.deviceId,

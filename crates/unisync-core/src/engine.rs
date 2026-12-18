@@ -641,6 +641,7 @@ impl UniSyncEngine {
 
         // Load existing circle from SQLCipher (reconciling local device_name / allowed_spaces if needed)
         // or found a fresh circle (epoch 0).
+        let connectivity = Connectivity::default();
         let circle_mgr = match existing_circle {
             Some(mut mgr) => {
                 let needs_profile_sync = mgr.find_member(&device_id).is_some_and(|m| {
@@ -660,7 +661,10 @@ impl UniSyncEngine {
                         mgr = fresh;
                     } else if mgr.is_active_member(&device_id) {
                         let mut next = mgr.clone();
-                        if next.update_profile(&identity, prof).is_ok()
+                        if connectivity
+                            .validate_profile(&storage, &mgr, device_id, &prof)
+                            .is_ok()
+                            && next.update_profile(&identity, prof).is_ok()
                             && storage.save_circle_snapshot(next.snapshot()).is_ok()
                         {
                             mgr = next;
@@ -731,7 +735,7 @@ impl UniSyncEngine {
             nearby_pairing: NearbyPairing::default(),
             reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: Arc::new(AsyncRwLock::new(HashMap::new())),
-            connectivity: Connectivity::default(),
+            connectivity,
             replica_pages: Mutex::new(HashMap::new()),
             replica_hello_cache: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
@@ -986,7 +990,6 @@ impl UniSyncEngine {
         }
 
         self.config.write().expect("cfg lock").device_name = clean.clone();
-        let prof = self.local_profile();
         struct LocalRenameOutcome {
             epoch: Option<CircleEpoch>,
             circle_id: CircleId,
@@ -994,8 +997,9 @@ impl UniSyncEngine {
             member_count: usize,
         }
 
-        let update_result: Result<Option<LocalRenameOutcome>, EngineError> = {
+        let update_result: Result<Option<LocalRenameOutcome>, EngineError> = (|| {
             let mut guard = self.circle.write().expect("circle lock");
+            let prof = self.local_profile();
             match guard.as_mut() {
                 Some(c) if c.current_epoch() == 0 && c.active_members().len() == 1 => {
                     let fresh = CircleManager::create(&self.identity, prof)?;
@@ -1011,6 +1015,9 @@ impl UniSyncEngine {
                 }
                 Some(c) if c.is_active_member(&self_id) => {
                     let mut next = c.clone();
+                    self.connectivity
+                        .validate_profile(&self.storage, c, self_id, &prof)
+                        .map_err(EngineError::State)?;
                     let ep = next.update_profile(&self.identity, prof)?;
                     self.storage.save_circle_snapshot(next.snapshot())?;
                     let info = LocalRenameOutcome {
@@ -1024,11 +1031,12 @@ impl UniSyncEngine {
                 }
                 Some(_) | None => Ok(None),
             }
-        };
+        })();
 
         let update_event = match update_result {
             Ok(ev) => ev,
             Err(err) => {
+                let _ = self.storage.write_config(LOCAL_DEVICE_NAME_KEY, &prev_name);
                 self.config.write().expect("cfg lock").device_name = prev_name;
                 return Err(err);
             }
@@ -4606,6 +4614,9 @@ impl UniSyncEngine {
                     ));
                 }
                 let mut next = current.clone();
+                self.connectivity
+                    .validate_profile(&self.storage, current, self.device_id(), profile)
+                    .map_err(PairingError::Spake2)?;
                 next.add_member(identity, profile.clone())?;
                 self.storage
                     .save_circle_snapshot(next.snapshot())
@@ -4759,8 +4770,8 @@ impl UniSyncEngine {
                     WireMessage::ClipboardDownloadPolicyExchange { circle_id, update }
                 })
             }
-            WireMessage::ReplicaPush { state, live } => {
-                match self.receive_replica(from_peer, *state, live) {
+            WireMessage::ReplicaPush { state, live, bridge_source } => {
+                match self.receive_replica(from_peer, *state, live, bridge_source) {
                     Ok(reply) => reply,
                     Err(error) => {
                         warn!("rejected replica from {from_peer}: {error}");
@@ -5299,10 +5310,32 @@ impl UniSyncEngine {
                                 }
                             }
                             ReplayOp::Add(member) => {
+                                if let Err(reason) = self.connectivity.validate_profile(
+                                    &self.storage,
+                                    &next,
+                                    self_id,
+                                    &member,
+                                ) {
+                                    warn!(
+                                        "skipping incompatible orphaned Circle operation: {reason}"
+                                    );
+                                    continue;
+                                }
                                 let ep = next.add_member(&self.identity, member)?;
                                 replayed.push((ep, false));
                             }
                             ReplayOp::UpdateProfile(profile) => {
+                                if let Err(reason) = self.connectivity.validate_profile(
+                                    &self.storage,
+                                    &next,
+                                    self_id,
+                                    &profile,
+                                ) {
+                                    warn!(
+                                        "skipping incompatible orphaned Circle operation: {reason}"
+                                    );
+                                    continue;
+                                }
                                 let ep = next.update_profile(&self.identity, profile)?;
                                 replayed.push((ep, false));
                             }

@@ -9,9 +9,60 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 use unisync_protocol::{
     CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteRepresentation, PasteType,
-    PlatformKind, ReplicaState, SharingScope,
+    PlatformKind, ReplicaState, SharingScope, SpaceId,
 };
 use uuid::Uuid;
+
+/// Restrict the candidate set before LIMIT. Grants are a snapshot for
+/// pagination only. Every send still rechecks the live grant and role.
+pub(crate) struct ReplicaAudience {
+    pub mask: u8,
+    pub grants: Vec<Uuid>,
+}
+
+impl ReplicaAudience {
+    #[cfg(test)]
+    pub(crate) fn all() -> Self {
+        Self {
+            mask: unisync_protocol::SPACE_MASK_DUAL,
+            grants: vec![],
+        }
+    }
+
+    fn grant_ids(&self) -> String {
+        serde_json::to_string(&self.grants).expect("UUID list")
+    }
+}
+
+// 0.8.0 bridges predate explicit source metadata. They stamp the target
+// Personal mutation at exactly the base HLC and always add an expiry.
+// Ordinary moves tick the clock and native Personal captures omit SetSpace.
+fn legacy_work_bridge(state: &ReplicaState) -> bool {
+    state.base.expires_at_ms.is_some()
+        && state.mutations.iter().any(|m| {
+            matches!(m,
+                PasteMutation::SetSpace { space_id: SpaceId::Personal, hlc, .. }
+                    if *hlc == state.base.updated_hlc
+            )
+        })
+}
+
+pub(super) fn backfill_received_bridges(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT p.id, s.state_cbor FROM paste_items p JOIN replica_state s ON s.item_id = p.id
+         WHERE p.space_id = 0 AND p.expires_at_ms IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if legacy_work_bridge(&decode(&row.get::<_, Vec<u8>>(1)?)?) {
+            tx.execute(
+                "UPDATE paste_items SET received_bridge = 1, is_bridged = 1 WHERE id = ?1",
+                [row.get::<_, String>(0)?],
+            )?;
+        }
+    }
+    Ok(())
+}
 
 /// Also bounds the JSON encoding of an encrypted mailbox envelope.
 pub(crate) const MAX_REPLICA_BYTES: usize = 256 * 1024;
@@ -553,11 +604,22 @@ impl Storage {
         Ok(Some(promoted))
     }
 
+    #[cfg(test)]
     pub(crate) fn accept_replica(
         &self,
         incoming: &ReplicaState,
         live_from: Option<DeviceId>,
     ) -> Result<AcceptedReplica, StorageError> {
+        self.accept_replica_with_bridge(incoming, live_from, false)
+    }
+
+    pub(crate) fn accept_replica_with_bridge(
+        &self,
+        incoming: &ReplicaState,
+        live_from: Option<DeviceId>,
+        bridged: bool,
+    ) -> Result<AcceptedReplica, StorageError> {
+        let bridged = bridged || legacy_work_bridge(incoming);
         incoming
             .base
             .validate_file_paths()
@@ -651,7 +713,7 @@ impl Storage {
                 .find(|m| matches!(m, PasteMutation::SetSpace { .. }))
             {
                 tx.execute(
-                    "UPDATE paste_items SET space_id = ?1, is_bridged = 0 WHERE id = ?2",
+                    "UPDATE paste_items SET space_id = ?1 WHERE id = ?2",
                     params![space_id.as_u8() as i64, &item],
                 )?;
             }
@@ -673,6 +735,12 @@ impl Storage {
                 update_cursor(&tx, rec.updated_hlc.node_id, rec.updated_hlc)?;
             }
         }
+        if bridged {
+            tx.execute(
+                "UPDATE paste_items SET received_bridge = 1, is_bridged = 1 WHERE id = ?1",
+                [&item],
+            )?;
+        }
         let applied_live = !local_only_deleted
             && live_from == Some(state.base.updated_hlc.node_id)
             && !rec.is_deleted
@@ -690,6 +758,7 @@ impl Storage {
         circle: CircleId,
         peer: DeviceId,
         platform: PlatformKind,
+        audience: &ReplicaAudience,
         after: &str,
         limit: u32,
     ) -> Result<Vec<(String, ReplicaState)>, StorageError> {
@@ -701,11 +770,21 @@ impl Storage {
              WHERE s.item_id > ?2 AND s.scope >= ?3 AND s.circle_id = ?4
                AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
+               AND p.received_bridge = 0
+               AND ((?6 & (1 << p.space_id)) != 0 OR s.item_id IN (SELECT value FROM json_each(?7)))
              ORDER BY s.item_id LIMIT ?5",
         )?;
         let minimum_scope = if platform.is_apple() { 2 } else { 1 };
         let rows = stmt.query_map(
-            params![peer.to_hex(), after, minimum_scope, circle.to_hex(), limit],
+            params![
+                peer.to_hex(),
+                after,
+                minimum_scope,
+                circle.to_hex(),
+                limit,
+                audience.mask,
+                audience.grant_ids()
+            ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )?;
         rows.map(|row| {
@@ -757,7 +836,7 @@ impl Storage {
         peer: DeviceId,
         platform: PlatformKind,
         route: &str,
-        supports_spaces: bool,
+        audience: &ReplicaAudience,
         limit: u32,
     ) -> Result<Vec<ReplicaState>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
@@ -769,7 +848,8 @@ impl Storage {
              WHERE s.scope >= ?3 AND s.circle_id = ?4
                AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
-               AND (?7 OR (p.space_id = 0 AND p.is_bridged = 0))
+               AND p.received_bridge = 0
+               AND ((?7 & (1 << p.space_id)) != 0 OR s.item_id IN (SELECT value FROM json_each(?8)))
                AND (u.digest IS NULL OR u.digest != s.digest OR u.sent_at <= ?5)
              ORDER BY COALESCE(u.sent_at, 0), s.item_id LIMIT ?6",
         )?;
@@ -783,7 +863,8 @@ impl Storage {
                 circle.to_hex(),
                 retry_before,
                 limit,
-                supports_spaces
+                audience.mask,
+                audience.grant_ids()
             ],
             |row| row.get::<_, Vec<u8>>(0),
         )?;

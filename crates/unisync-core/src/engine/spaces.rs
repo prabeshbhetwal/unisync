@@ -341,7 +341,7 @@ impl SpacesRuntime {
         }
 
         let now = now_unix_ms();
-        let mut bridged_grants: HashMap<Uuid, BridgedItemEnvelope> = storage
+        let bridged_grants: HashMap<Uuid, BridgedItemEnvelope> = storage
             .read_config(BRIDGED_GRANTS_KV_KEY)?
             .and_then(|raw| serde_json::from_str::<Vec<BridgedItemEnvelope>>(&raw).ok())
             .unwrap_or_default()
@@ -349,7 +349,7 @@ impl SpacesRuntime {
             .filter(|env| env.expires_at_ms.is_none_or(|exp| exp > now))
             .map(|env| (env.record.id, env))
             .collect();
-        bridged_grants.retain(|_, env| env.expires_at_ms.is_none_or(|exp| exp > now));
+        storage.restore_bridge_flags(&bridged_grants.keys().copied().collect::<Vec<_>>())?;
 
         Ok(Self {
             state: RwLock::new(state),
@@ -494,75 +494,58 @@ impl UniSyncEngine {
         device_id: DeviceId,
         role: DeviceSpaceRole,
     ) -> Result<SpacesState, EngineError> {
-        // A non-default mask is part of the signed epoch. Pre-0.8 decoders
-        // drop it before signature verification, stranding them on the previous
-        // head. Never edit an existing chain or persist a role before this check.
-        if device_id == self.device_id() && role != DeviceSpaceRole::Dual {
-            let links = self.peer_links.read().await;
-            for peer in self
-                .active_members()
-                .iter()
-                .filter(|p| p.device_id != device_id)
-            {
-                let supported = links
-                    .get(&peer.device_id)
-                    .filter(|link| !link.is_closed())
-                    .map(|link| link.supports_spaces)
-                    .unwrap_or_else(|| self.last_known_spaces_support(peer));
-                if !supported {
-                    return Err(EngineError::State(format!(
-                        "Update {} to UniSync 0.8.0 or later and reconnect before changing this device’s Space role",
-                        peer.device_name
-                    )));
-                }
+        // Serialize admission, validation, signing and publication. A concurrent
+        // pairing must observe either the old role or the entire committed change.
+        let (next, update) = {
+            let mut guard = self.circle.write().expect("circle lock");
+            let local = self.device_id();
+            let mut update = None;
+            let mut replacement = None;
+            if device_id == local {
+                let current = guard
+                    .as_ref()
+                    .ok_or_else(|| EngineError::State("missing Circle".into()))?;
+                let profile = self.local_profile().with_allowed_spaces(role.to_mask());
+                self.connectivity
+                    .validate_profile(&self.storage, current, local, &profile)
+                    .map_err(EngineError::State)?;
+                replacement = Some(
+                    if current.current_epoch() == 0 && current.active_members().len() == 1 {
+                        CircleManager::create(&self.identity, profile)?
+                    } else {
+                        let mut circle = current.clone();
+                        update = Some(circle.update_profile(&self.identity, profile)?);
+                        circle
+                    },
+                );
             }
-        }
-        let next = {
-            let mut st = self.spaces_runtime.state.write().expect("spaces lock");
-            st.device_roles.insert(device_id.to_hex(), role);
-            SpacesRuntime::persist_state(&self.storage, &st)?;
-            st.clone()
+            let mut state = self.spaces_runtime.state.write().expect("spaces lock");
+            let mut next = state.clone();
+            next.device_roles.insert(device_id.to_hex(), role);
+            if let Some(circle) = replacement {
+                let json = serde_json::to_string(&PersistedSpacesConfig::from(&next))
+                    .map_err(|e| EngineError::State(e.to_string()))?;
+                self.storage.save_circle_and_config(
+                    circle.snapshot(),
+                    Some((SPACES_STATE_KV_KEY, &json)),
+                )?;
+                *guard = Some(circle);
+            } else {
+                SpacesRuntime::persist_state(&self.storage, &next)?;
+            }
+            *state = next.clone();
+            (next, update)
         };
-
-        // If updating local device's role, advertise `allowed_spaces` in our signed Device Circle epoch!
-        if device_id == self.device_id() {
-            let prof = self.local_profile();
-            let updated_epoch: Option<(CircleEpoch, CircleId, u64, usize)> = {
-                let mut guard = self.circle.write().expect("circle lock");
-                match guard.as_mut() {
-                    Some(c) if c.current_epoch() == 0 && c.active_members().len() == 1 => {
-                        let fresh = CircleManager::create(&self.identity, prof)?;
-                        self.storage.save_circle_snapshot(fresh.snapshot())?;
-                        *c = fresh;
-                        None
-                    }
-                    Some(c) if c.is_active_member(&device_id) => {
-                        let mut next_circle = c.clone();
-                        let ep = next_circle.update_profile(&self.identity, prof)?;
-                        self.storage.save_circle_snapshot(next_circle.snapshot())?;
-                        let info = (
-                            ep,
-                            next_circle.circle_id(),
-                            next_circle.current_epoch(),
-                            next_circle.active_members().len(),
-                        );
-                        *c = next_circle;
-                        Some(info)
-                    }
-                    _ => None,
-                }
-            };
-            if let Some((ep, circle_id, epoch, member_count)) = updated_epoch {
-                let _ = self.events.send(EngineEvent::CircleUpdated {
-                    circle_id,
-                    epoch,
-                    member_count,
-                });
-                self.broadcast_wire_message(&WireMessage::CircleUpdate(ep), false)
-                    .await;
-            }
+        if let Some(ep) = update {
+            let _ = self.events.send(EngineEvent::CircleUpdated {
+                circle_id: ep.body.circle_id,
+                epoch: ep.body.epoch,
+                member_count: ep.body.members.len(),
+            });
+            self.broadcast_wire_message(&WireMessage::CircleUpdate(ep), false)
+                .await;
         }
-
+        self.mailbox_wake.notify_one();
         self.replica_wake.notify_one();
         let _ = self.events.send(EngineEvent::SpacesChanged(next.clone()));
         Ok(next)
@@ -646,10 +629,9 @@ impl UniSyncEngine {
             .storage
             .get_item(item_id)?
             .ok_or_else(|| EngineError::State(format!("clip {item_id} not found")))?;
-        let (source_space, _) = self
-            .storage
-            .get_item_space(item_id)?
-            .unwrap_or((SpaceId::Personal, false));
+        let source_space = self.storage.outbound_space(item_id)?.ok_or_else(|| {
+            EngineError::State("Received bridge copies cannot be forwarded".into())
+        })?;
         let now = now_unix_ms();
         let ttl_ms = if ttl_secs == 0 {
             DEFAULT_BRIDGE_TTL_MS
@@ -670,6 +652,7 @@ impl UniSyncEngine {
             SpacesRuntime::persist_bridges(&self.storage, &grants)?;
         }
 
+        self.mailbox_wake.notify_one();
         // Wake replication and push live to peers that only allow `target_space`.
         self.replica_wake.notify_one();
         let peers = self
@@ -781,11 +764,9 @@ impl UniSyncEngine {
     /// intersects the peer's signed `DeviceProfile.allowed_spaces` with any local role override
     /// so we NEVER widen beyond what the peer's hardware profile permits.
     pub(super) fn effective_peer_allowed_spaces(&self, peer: &DeviceProfile) -> u8 {
-        let profile_mask = if peer.allowed_spaces == 0 {
-            SPACE_MASK_DUAL
-        } else {
-            peer.allowed_spaces & SPACE_MASK_DUAL
-        };
+        // Omitted masks already default to Dual at deserialization. An
+        // explicit zero (or disjoint override) grants neither Space.
+        let profile_mask = peer.allowed_spaces & SPACE_MASK_DUAL;
         let key = peer.device_id.to_hex();
         if let Some(&override_role) = self
             .spaces_runtime
@@ -795,11 +776,7 @@ impl UniSyncEngine {
             .device_roles
             .get(&key)
         {
-            let intersected = profile_mask & override_role.to_mask();
-            if intersected != 0 {
-                return intersected;
-            }
-            return profile_mask;
+            return profile_mask & override_role.to_mask();
         }
         profile_mask
     }
@@ -815,6 +792,37 @@ impl UniSyncEngine {
             .cloned()
     }
 
+    pub(super) fn replica_audience(
+        &self,
+        peer: &DeviceProfile,
+        supports_spaces: bool,
+    ) -> crate::storage::ReplicaAudience {
+        let mask = self.effective_peer_allowed_spaces(peer)
+            & if supports_spaces {
+                SPACE_MASK_DUAL
+            } else {
+                SPACE_MASK_PERSONAL
+            };
+        let mut grants = Vec::new();
+        if supports_spaces && mask != SPACE_MASK_DUAL {
+            let now = now_unix_ms();
+            for (id, grant) in self
+                .spaces_runtime
+                .bridged_grants
+                .read()
+                .expect("bridge lock")
+                .iter()
+            {
+                if grant.expires_at_ms.is_none_or(|exp| exp > now)
+                    && can_sync_space_to_peer(grant.target_space, mask)
+                {
+                    grants.push(*id);
+                }
+            }
+        }
+        crate::storage::ReplicaAudience { mask, grants }
+    }
+
     /// Checks whether a local item in `item_space` may be synced to `peer` (either natively or via
     /// an active one-time bridge grant).
     pub(super) fn can_replicate_item_to_peer(
@@ -823,11 +831,21 @@ impl UniSyncEngine {
         peer: &DeviceProfile,
         supports_spaces: bool,
     ) -> (bool, Option<BridgedItemEnvelope>) {
-        let now = now_unix_ms();
-        let Ok(Some((item_space, bridged))) = self.storage.get_item_space(item_id) else {
+        let Ok(Some(item_space)) = self.storage.outbound_space(item_id) else {
             return (false, None);
         };
-        if !supports_spaces && (item_space != SpaceId::Personal || bridged) {
+        self.replication_permission(item_id, item_space, peer, supports_spaces)
+    }
+
+    pub(super) fn replication_permission(
+        &self,
+        item_id: Uuid,
+        item_space: SpaceId,
+        peer: &DeviceProfile,
+        supports_spaces: bool,
+    ) -> (bool, Option<BridgedItemEnvelope>) {
+        let now = now_unix_ms();
+        if !supports_spaces && item_space != SpaceId::Personal {
             return (false, None);
         }
         let peer_mask = self.effective_peer_allowed_spaces(peer);

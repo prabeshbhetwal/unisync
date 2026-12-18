@@ -121,6 +121,10 @@ pub enum WireMessage {
     ReplicaPush {
         state: Box<ReplicaState>,
         live: bool,
+        /// Temporary cross-Space copies terminate at the recipient. Outside
+        /// ReplicaState so v1 revision digests and ordinary frames stay stable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bridge_source: Option<crate::SpaceId>,
     },
     ReplicaAck {
         item_id: Uuid,
