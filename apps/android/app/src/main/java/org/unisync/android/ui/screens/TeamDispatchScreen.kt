@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -282,7 +283,8 @@ internal data class DispatchClip(
     val availability: ClipAvailability,
     val ocrStatus: ClipOcrStatus,
     val isPinned: Boolean,
-    val sourceAppName: String?
+    val sourceAppName: String?,
+    val reviewVersion: String? = null
 ) {
     val readyForDispatch: Boolean
         get() = blobCached && availability == ClipAvailability.LOCAL_CACHED
@@ -446,7 +448,8 @@ internal data class DispatchValidationResult(
     val effectiveTtlSecs: Long = DispatchTtlPreset.SESSION_4H.secs,
     val targetMemberCount: Int = 0,
     val targetDeviceCount: Int = 0,
-    val routes: List<SplitRouteEntry> = emptyList()
+    val routes: List<SplitRouteEntry> = emptyList(),
+    val reviewVersions: Map<String, String> = emptyMap()
 )
 
 // =============================================================================
@@ -491,6 +494,7 @@ internal class TeamDispatchRepository(
     suspend fun send(
         teamCircleId: String,
         itemIds: List<String>,
+        reviewVersions: Map<String, String>,
         recipientUserIds: List<String> = emptyList(),
         recipientDeviceIds: List<String> = emptyList(),
         onlineOnly: Boolean = false,
@@ -505,6 +509,7 @@ internal class TeamDispatchRepository(
             TeamDispatchWireCodec.buildSendRequest(
                 teamCircleId = teamCircleId,
                 itemIds = itemIds,
+                reviewVersions = reviewVersions,
                 recipientUserIds = recipientUserIds,
                 recipientDeviceIds = recipientDeviceIds,
                 onlineOnly = onlineOnly,
@@ -520,6 +525,7 @@ internal class TeamDispatchRepository(
     suspend fun splitRoute(
         teamCircleId: String,
         routes: List<SplitRouteEntry>,
+        reviewVersions: Map<String, String>,
         ttlSecs: Long = DispatchTtlPreset.SESSION_4H.secs,
         shieldPolicy: DispatchShieldPolicy = DispatchShieldPolicy.ALLOW_OVERRIDE,
         targetSpace: DispatchTargetSpace = DispatchTargetSpace.WORK,
@@ -530,6 +536,7 @@ internal class TeamDispatchRepository(
             TeamDispatchWireCodec.buildSplitRouteRequest(
                 teamCircleId = teamCircleId,
                 routes = routes,
+                reviewVersions = reviewVersions,
                 ttlSecs = ttlSecs,
                 shieldPolicy = shieldPolicy,
                 targetSpace = targetSpace,
@@ -614,9 +621,19 @@ internal object TeamDispatchWireCodec {
         put("target_space", targetSpace.wireValue)
     }
 
+    private fun encodeReviewVersions(itemIds: List<String>, versions: Map<String, String>) =
+        JSONObject().apply {
+            for (id in itemIds.distinct()) {
+                val version = versions[id]
+                require(!version.isNullOrBlank()) { "Refresh and review the selected clips before sending." }
+                put(id, version)
+            }
+        }
+
     fun buildSendRequest(
         teamCircleId: String,
         itemIds: List<String>,
+        reviewVersions: Map<String, String>,
         recipientUserIds: List<String> = emptyList(),
         recipientDeviceIds: List<String> = emptyList(),
         onlineOnly: Boolean = false,
@@ -628,6 +645,7 @@ internal object TeamDispatchWireCodec {
     ): JSONObject = JSONObject().apply {
         put("team_circle_id", teamCircleId.trim())
         put("item_ids", JSONArray(itemIds.distinct()))
+        put("review_versions", encodeReviewVersions(itemIds, reviewVersions))
         require(recipientDeviceIds.isNotEmpty() && recipientDeviceIds.none { it.isBlank() }) {
             "Review the recipient devices before sending."
         }
@@ -647,12 +665,14 @@ internal object TeamDispatchWireCodec {
     fun buildSplitRouteRequest(
         teamCircleId: String,
         routes: List<SplitRouteEntry>,
+        reviewVersions: Map<String, String>,
         ttlSecs: Long = DispatchTtlPreset.SESSION_4H.secs,
         shieldPolicy: DispatchShieldPolicy = DispatchShieldPolicy.ALLOW_OVERRIDE,
         targetSpace: DispatchTargetSpace = DispatchTargetSpace.WORK,
         overriddenSecretItemIds: List<String> = emptyList()
     ): JSONObject = JSONObject().apply {
         put("team_circle_id", teamCircleId.trim())
+        put("review_versions", encodeReviewVersions(routes.flatMap { it.itemIds }, reviewVersions))
         put("ttl_secs", ttlSecs)
         put("shield_policy", shieldPolicy.wireValue)
         put("target_space", targetSpace.wireValue)
@@ -774,7 +794,8 @@ internal object TeamDispatchWireCodec {
                         availability = ClipAvailability.fromWire(o.optCleanString("availability")),
                         ocrStatus = ClipOcrStatus.fromWire(o.optCleanString("ocr_status")),
                         isPinned = o.optBoolean("is_pinned", false),
-                        sourceAppName = o.optCleanString("source_app_name")
+                        sourceAppName = o.optCleanString("source_app_name"),
+                        reviewVersion = (o.opt("review_version") as? String)?.takeIf { it.isNotBlank() }
                     )
                 )
             }
@@ -1148,6 +1169,11 @@ internal object TeamDispatchLogic {
         }
     }
 
+    // Only the versions attached to the displayed previews can authorize these IDs.
+    private fun reviewedVersions(ids: Collection<String>, clips: Map<String, DispatchClip>): Map<String, String>? {
+        return ids.associateWith { id -> clips[id]?.reviewVersion?.takeIf { it.isNotBlank() } ?: return null }
+    }
+
     fun validateTeamSend(
         team: TeamRoster?,
         localUserId: String?,
@@ -1273,6 +1299,8 @@ internal object TeamDispatchLogic {
         return DispatchValidationResult(
             isValid = true,
             effectiveItemIds = effectiveItems,
+            reviewVersions = reviewedVersions(effectiveItems, clipsById)
+                ?: return DispatchValidationResult(false, "Refresh and review the selected clips before sending."),
             effectiveOverriddenIds = effOverrides,
             effectiveTtlSecs = effTtl,
             targetMemberCount = targetMembers,
@@ -1409,6 +1437,8 @@ internal object TeamDispatchLogic {
         return DispatchValidationResult(
             isValid = true,
             effectiveItemIds = allRoutedItems.toList(),
+            reviewVersions = reviewedVersions(allRoutedItems, lookup)
+                ?: return DispatchValidationResult(false, "Refresh and review the routed clips before sending."),
             effectiveOverriddenIds = allOverrides,
             effectiveTtlSecs = effTtl,
             targetMemberCount = activeMembers.size,
@@ -1592,6 +1622,37 @@ internal data class TeamDispatchUiState(
 
     val activeDispatchCount: Int
         get() = batches.sumOf { it.activeDevices }
+
+    fun validateTeamSend() = TeamDispatchLogic.validateTeamSend(
+        team = activeTeam,
+        localUserId = localUserId,
+        selectedClipIds = selectedSendClipIds,
+        clipsById = clipsById,
+        verdicts = verdicts,
+        overriddenIds = overriddenClipIds,
+        shieldPolicy = shieldPolicy,
+        scope = sendScope,
+        selectedMemberIds = sendSelectedMemberIds,
+        selectedDevicesByMember = selectedDevicesByMember,
+        onlineOnly = sendOnlineOnly,
+        requestedTtlSecs = ttlSecs,
+        recommendedOverrideTtlSecs = recommendedOverrideTtlSecs
+    )
+
+    fun validateSplitRoute() = TeamDispatchLogic.validateSplitRoute(
+        team = activeTeam,
+        localUserId = localUserId,
+        clips = clips,
+        routesByClip = splitRoutesByClip,
+        deviceOnlyRoutes = splitDeviceOnlyRoutes,
+        selectedDevicesByMember = selectedDevicesByMember,
+        notesByMember = splitNotesByMember,
+        verdicts = verdicts,
+        overriddenIds = overriddenClipIds,
+        shieldPolicy = shieldPolicy,
+        requestedTtlSecs = ttlSecs,
+        recommendedOverrideTtlSecs = recommendedOverrideTtlSecs
+    )
 }
 
 internal class TeamDispatchController(
@@ -1601,6 +1662,9 @@ internal class TeamDispatchController(
         private set
 
     private var hasLoaded = false
+    private var initialClipIds = emptyList<String>()
+    private var loadedVersions = emptyMap<String, String?>()
+    private var refreshPending = false
     private var loadRevision = 0L
     private var screenRevision = 0L
     private var receiptsRevision = 0L
@@ -1619,8 +1683,11 @@ internal class TeamDispatchController(
         state = transform(state)
     }
 
+    private fun mutationInFlight() = state.dispatching ||
+        state.retryingDispatchIds.isNotEmpty() || state.cancellingDispatchIds.isNotEmpty()
+
     suspend fun loadInitial(initialIds: List<String>) {
-        if (state.dispatching || state.retryingDispatchIds.isNotEmpty() || state.cancellingDispatchIds.isNotEmpty()) return
+        initialClipIds = initialIds.toList()
         val revision = ++loadRevision
         invalidateRequests()
         state = state.copy(
@@ -1629,12 +1696,19 @@ internal class TeamDispatchController(
             confirmOverrideClipId = null, overriddenClipIds = emptySet(),
             batches = emptyList(), history = emptyList()
         )
+        // Invalidate previews and approvals immediately. Coalesce changes while the engine
+        // is mutating dispatches, then read the latest workspace when the last one finishes.
+        refreshPending = mutationInFlight()
+        if (refreshPending) return
         try {
             val teams = repository.listTeams()
+            if (revision != loadRevision) return
             val pool = repository.loadClips(limit = 100)
+            if (revision != loadRevision) return
             val cleanInitial = initialIds.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.distinct()
             val poolIds = pool.clips.map { it.id }.toSet()
-            val missingFromPool = cleanInitial.filter { it !in poolIds }
+            val previous = state.selectedSendClipIds + state.splitRoutesByClip.keys + state.splitCheckedClipIds
+            val missingFromPool = (cleanInitial + previous).distinct().filter { it !in poolIds }
             val initialFetch = if (missingFromPool.isNotEmpty()) {
                 repository.loadClips(ids = missingFromPool, limit = missingFromPool.size.coerceAtLeast(1))
             } else {
@@ -1654,7 +1728,9 @@ internal class TeamDispatchController(
             val activeTeam = teams.firstOrNull { it.id == selectedTeam }
             val recipients = TeamDispatchLogic.nonSelfMembers(activeTeam, pool.localUserId)
             val ready = merged.clips.filter { it.readyForDispatch }.map { it.id }.toSet()
-            val previous = state.selectedSendClipIds + state.splitRoutesByClip.keys + state.splitCheckedClipIds
+            val versions = merged.clips.associate { it.id to it.reviewVersion }
+            val edited = previous.any { versions[it] != loadedVersions[it] }
+            loadedVersions = versions
             val lostTeam = state.selectedTeamId != null && selectedTeam == null
             val changedRoster = !isFirstLoad && (state.activeTeam.deviceRoster() != activeTeam.deviceRoster() ||
                 state.localUserId != pool.localUserId || state.localDeviceId != pool.localDeviceId)
@@ -1665,6 +1741,15 @@ internal class TeamDispatchController(
                     else -> "A clip is no longer available. Draft cleared. Review your selection."
                 }
                 state = TeamDispatchUiState(circleSwitchNotice = notice, mode = state.mode)
+            } else if (edited) {
+                // An ID may now refer to different contents, even in the same Space. Never
+                // silently keep an assignment (including one hidden by a pool filter).
+                state = state.copy(
+                    selectedSendClipIds = emptySet(), splitCheckedClipIds = emptySet(),
+                    splitRoutesByClip = emptyMap(), splitDeviceOnlyRoutes = emptyMap(),
+                    peekMemberId = null, openOverlapClipId = null,
+                    circleSwitchNotice = "A clip changed. Review and select your clips again."
+                )
             }
             val devicesByMember = TeamDispatchLogic.defaultDevicesByMember(recipients, state.selectedDevicesByMember)
             val initialPreselect = if (isFirstLoad) {
@@ -1707,8 +1792,8 @@ internal class TeamDispatchController(
             } else {
                 state = state.copy(screenResult = null, screenError = null)
             }
-            refreshReceipts()
-            refreshHistory()
+            if (revision == loadRevision) refreshReceipts()
+            if (revision == loadRevision) refreshHistory()
         } catch (e: Exception) {
             if (revision != loadRevision) return
             invalidateRequests()
@@ -1721,6 +1806,7 @@ internal class TeamDispatchController(
 
     suspend fun runScreen(itemIds: List<String> = defaultScreenTargetIds()) {
         val revision = ++screenRevision
+        state = state.copy(confirmOverrideClipId = null, overriddenClipIds = emptySet())
         val uniqueIds = itemIds.distinct()
         if (uniqueIds.isEmpty()) {
             state = state.copy(screening = false, screenError = null, screenResult = null)
@@ -1749,8 +1835,7 @@ internal class TeamDispatchController(
         state.clips.filter { it.readyForDispatch }.map { it.id }
 
     fun switchTeam(teamId: String) {
-        if (teamId == state.activeTeam?.id || state.loading || state.dispatching ||
-            state.cancellingDispatchIds.isNotEmpty() || state.retryingDispatchIds.isNotEmpty()) return
+        if (teamId == state.activeTeam?.id || state.loading || mutationInFlight()) return
         val nextTeam = state.teams.firstOrNull { it.id == teamId } ?: return
         val nextRecipients = TeamDispatchLogic.nonSelfMembers(nextTeam, state.localUserId)
         ++receiptsRevision
@@ -1957,25 +2042,13 @@ internal class TeamDispatchController(
         )
     }
 
-    suspend fun submitTeamSend(): Result<BatchDispatchReceipt> {
+    suspend fun submitTeamSend(
+        visibleVersions: Map<String, String> = state.validateTeamSend().reviewVersions
+    ): Result<BatchDispatchReceipt> {
         if (state.loading || state.screening || state.dispatching) {
             return Result.failure(IllegalStateException("Wait for Dispatch to finish."))
         }
-        val validation = TeamDispatchLogic.validateTeamSend(
-            team = state.activeTeam,
-            localUserId = state.localUserId,
-            selectedClipIds = state.selectedSendClipIds,
-            clipsById = state.clipsById,
-            verdicts = state.verdicts,
-            overriddenIds = state.overriddenClipIds,
-            shieldPolicy = state.shieldPolicy,
-            scope = state.sendScope,
-            selectedMemberIds = state.sendSelectedMemberIds,
-            selectedDevicesByMember = state.selectedDevicesByMember,
-            onlineOnly = state.sendOnlineOnly,
-            requestedTtlSecs = state.ttlSecs,
-            recommendedOverrideTtlSecs = state.recommendedOverrideTtlSecs
-        )
+        val validation = state.validateTeamSend()
         if (!validation.isValid) {
             val msg = validation.errorMessage ?: "Dispatch configuration is incomplete."
             state = state.copy(dispatchError = msg)
@@ -1992,11 +2065,11 @@ internal class TeamDispatchController(
         }.distinct()
         if (recipientDeviceIds.isEmpty()) return Result.failure(IllegalArgumentException("Select recipient devices."))
 
-        state = state.copy(dispatching = true, dispatchError = null)
-        return try {
-            val batch = repository.send(
+        return dispatch("Team dispatch failed.", visibleVersions, validation.reviewVersions) {
+            repository.send(
                 teamCircleId = team.id,
                 itemIds = validation.effectiveItemIds,
+                reviewVersions = validation.reviewVersions,
                 recipientUserIds = emptyList(),
                 recipientDeviceIds = recipientDeviceIds,
                 onlineOnly = state.sendOnlineOnly,
@@ -2006,59 +2079,49 @@ internal class TeamDispatchController(
                 targetSpace = state.targetSpace,
                 overriddenSecretItemIds = validation.effectiveOverriddenIds
             )
-            ++receiptsRevision
-            val updatedBatches = listOf(batch) + state.batches.filterNot { it.batchId == batch.batchId }
-            state = state.copy(
-                receiptsLoading = false,
-                dispatching = false,
-                dispatchError = null,
-                batches = updatedBatches,
-                focusedBatchId = batch.batchId,
-                section = DispatchSection.RECEIPTS
-            )
-            refreshHistory()
-            Result.success(batch)
-        } catch (e: Exception) {
-            val msg = e.message?.takeIf { it.isNotBlank() } ?: "Team dispatch failed."
-            state = state.copy(dispatching = false, dispatchError = msg)
-            Result.failure(e)
         }
     }
 
-    suspend fun submitSplitRoute(): Result<BatchDispatchReceipt> {
+    suspend fun submitSplitRoute(
+        visibleVersions: Map<String, String> = state.validateSplitRoute().reviewVersions
+    ): Result<BatchDispatchReceipt> {
         if (state.loading || state.screening || state.dispatching) {
             return Result.failure(IllegalStateException("Wait for Dispatch to finish."))
         }
-        val validation = TeamDispatchLogic.validateSplitRoute(
-            team = state.activeTeam,
-            localUserId = state.localUserId,
-            clips = state.clips,
-            routesByClip = state.splitRoutesByClip,
-            deviceOnlyRoutes = state.splitDeviceOnlyRoutes,
-            selectedDevicesByMember = state.selectedDevicesByMember,
-            notesByMember = state.splitNotesByMember,
-            verdicts = state.verdicts,
-            overriddenIds = state.overriddenClipIds,
-            shieldPolicy = state.shieldPolicy,
-            requestedTtlSecs = state.ttlSecs,
-            recommendedOverrideTtlSecs = state.recommendedOverrideTtlSecs
-        )
+        val validation = state.validateSplitRoute()
         if (!validation.isValid) {
             val msg = validation.errorMessage ?: "Split & Route plan is incomplete."
             state = state.copy(dispatchError = msg)
             return Result.failure(IllegalArgumentException(msg))
         }
         val team = requireNotNull(state.activeTeam)
-        state = state.copy(dispatching = true, dispatchError = null)
-        return try {
-            val batch = repository.splitRoute(
+        return dispatch("Split & Route dispatch failed.", visibleVersions, validation.reviewVersions) {
+            repository.splitRoute(
                 teamCircleId = team.id,
                 routes = validation.routes,
+                reviewVersions = validation.reviewVersions,
                 ttlSecs = validation.effectiveTtlSecs,
                 shieldPolicy = state.shieldPolicy,
                 targetSpace = state.targetSpace,
                 overriddenSecretItemIds = validation.effectiveOverriddenIds
             )
+        }
+    }
+
+    private suspend fun dispatch(
+        failureMessage: String,
+        visibleVersions: Map<String, String>,
+        currentVersions: Map<String, String>,
+        submit: suspend () -> BatchDispatchReceipt
+    ): Result<BatchDispatchReceipt> {
+        // A tap can be queued just before a refresh or selection change. The exact set
+        // of reviewed IDs and their versions must still match the rendered action.
+        if (visibleVersions != currentVersions) {
+            return Result.failure(IllegalStateException("Clips changed. Review the selection before sending."))
+        }
+        state = state.copy(dispatching = true, dispatchError = null)
+        return try {
+            val batch = submit()
             ++receiptsRevision
             val updatedBatches = listOf(batch) + state.batches.filterNot { it.batchId == batch.batchId }
             state = state.copy(
@@ -2069,13 +2132,24 @@ internal class TeamDispatchController(
                 focusedBatchId = batch.batchId,
                 section = DispatchSection.RECEIPTS
             )
-            refreshHistory()
+            refreshAfterMutation(includeReceipts = false)
             Result.success(batch)
         } catch (e: Exception) {
-            val msg = e.message?.takeIf { it.isNotBlank() } ?: "Split & Route dispatch failed."
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: failureMessage
             state = state.copy(dispatching = false, dispatchError = msg)
+            // The engine can reject a stale version before the change event reaches us.
+            loadInitial(initialClipIds)
             Result.failure(e)
         }
+    }
+
+    private suspend fun refreshAfterMutation(includeReceipts: Boolean) {
+        if (refreshPending) {
+            if (!mutationInFlight()) loadInitial(initialClipIds)
+            return
+        }
+        if (includeReceipts) refreshReceipts()
+        refreshHistory()
     }
 
     suspend fun refreshReceipts() {
@@ -2154,11 +2228,11 @@ internal class TeamDispatchController(
                 history = TeamDispatchLogic.applyCancelResultToHistory(state.history, result)
             )
             // Re-sync live receipts and SQLCipher history so displayed state stays strictly authoritative.
-            refreshReceipts()
-            refreshHistory()
+            refreshAfterMutation(includeReceipts = true)
             Result.success(result)
         } catch (e: Exception) {
             state = state.copy(cancellingDispatchIds = state.cancellingDispatchIds - dispatchId)
+            if (refreshPending && !mutationInFlight()) loadInitial(initialClipIds)
             Result.failure(e)
         }
     }
@@ -2177,11 +2251,11 @@ internal class TeamDispatchController(
                 focusedBatchId = result.batch.batchId,
                 section = DispatchSection.RECEIPTS
             )
-            refreshReceipts()
-            refreshHistory()
+            refreshAfterMutation(includeReceipts = true)
             Result.success(result)
         } catch (e: Exception) {
             state = state.copy(retryingDispatchIds = state.retryingDispatchIds - dispatchId)
+            if (refreshPending && !mutationInFlight()) loadInitial(initialClipIds)
             Result.failure(e)
         }
     }
@@ -2204,7 +2278,8 @@ fun TeamDispatchScreen(
     val c = UniSyncTheme.colors
 
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    LaunchedEffect(controller, lifecycle) {
+    val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    LaunchedEffect(controller, lifecycle, stateVersion) {
         if (lifecycle == Lifecycle.State.RESUMED) {
             scope.launch { controller.loadInitial(initialIds) }
         }
@@ -2287,21 +2362,7 @@ fun TeamDispatchScreen(
         state.ttlSecs,
         state.recommendedOverrideTtlSecs
     ) {
-        TeamDispatchLogic.validateTeamSend(
-            team = state.activeTeam,
-            localUserId = state.localUserId,
-            selectedClipIds = state.selectedSendClipIds,
-            clipsById = state.clipsById,
-            verdicts = state.verdicts,
-            overriddenIds = state.overriddenClipIds,
-            shieldPolicy = state.shieldPolicy,
-            scope = state.sendScope,
-            selectedMemberIds = state.sendSelectedMemberIds,
-            selectedDevicesByMember = state.selectedDevicesByMember,
-            onlineOnly = state.sendOnlineOnly,
-            requestedTtlSecs = state.ttlSecs,
-            recommendedOverrideTtlSecs = state.recommendedOverrideTtlSecs
-        )
+        state.validateTeamSend()
     }
 
     val splitValidation = remember(
@@ -2318,20 +2379,7 @@ fun TeamDispatchScreen(
         state.ttlSecs,
         state.recommendedOverrideTtlSecs
     ) {
-        TeamDispatchLogic.validateSplitRoute(
-            team = state.activeTeam,
-            localUserId = state.localUserId,
-            clips = state.clips,
-            routesByClip = state.splitRoutesByClip,
-            deviceOnlyRoutes = state.splitDeviceOnlyRoutes,
-            selectedDevicesByMember = state.selectedDevicesByMember,
-            notesByMember = state.splitNotesByMember,
-            verdicts = state.verdicts,
-            overriddenIds = state.overriddenClipIds,
-            shieldPolicy = state.shieldPolicy,
-            requestedTtlSecs = state.ttlSecs,
-            recommendedOverrideTtlSecs = state.recommendedOverrideTtlSecs
-        )
+        state.validateSplitRoute()
     }
 
     LazyColumn(
@@ -2664,7 +2712,7 @@ fun TeamDispatchScreen(
                                 onNoteChange = { note -> controller.updateState { it.copy(sendNote = note) } },
                                 onSend = {
                                     scope.launch {
-                                        val result = controller.submitTeamSend()
+                                        val result = controller.submitTeamSend(sendValidation.reviewVersions)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
                                             val batch = result.getOrThrow()
@@ -2773,7 +2821,7 @@ fun TeamDispatchScreen(
                                 onClearRoutes = { controller.clearRoutes() },
                                 onBeamAll = {
                                     scope.launch {
-                                        val result = controller.submitSplitRoute()
+                                        val result = controller.submitSplitRoute(splitValidation.reviewVersions)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
                                             val batch = result.getOrThrow()

@@ -1,6 +1,11 @@
 package org.unisync.android.ui
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -131,6 +136,7 @@ class TeamDispatchLogicTest {
         fileName: String? = null
     ): JSONObject = JSONObject().apply {
         put("id", id)
+        put("review_version", id.takeLast(1).repeat(64))
         put("primary_type", primaryType)
         put("preview_text", preview)
         put("file_name", fileName ?: JSONObject.NULL)
@@ -426,6 +432,9 @@ class TeamDispatchLogicTest {
         assertEquals("work", sendArgs.getString("target_space"))
         assertEquals(1, sendArgs.getJSONArray("item_ids").length())
         assertEquals(clipCleanId, sendArgs.getJSONArray("item_ids").getString(0))
+        val versions = sendArgs.getJSONObject("review_versions")
+        assertEquals(1, versions.length())
+        assertEquals("1".repeat(64), versions.getString(clipCleanId))
         assertFalse(sendArgs.has("overridden_secret_item_ids"))
     }
 
@@ -467,7 +476,8 @@ class TeamDispatchLogicTest {
         }
         // Default selectedDevicesByMember has Maya Laptop (online) and Arjun Workstation (offline).
         // With onlineOnly=true, only Maya Laptop is sent!
-        assertTrue(controller.submitTeamSend().isSuccess)
+        val reviewed = mapOf(clipCleanId to "1".repeat(64))
+        assertTrue(controller.submitTeamSend(reviewed).isSuccess)
         val sendReq = captured.last { it.first == "dispatch.send" }.second
         assertEquals(teamAId, sendReq.getString("team_circle_id"))
         assertEquals(true, sendReq.getBoolean("online_only"))
@@ -495,9 +505,16 @@ class TeamDispatchLogicTest {
         assertEquals(1, controller.assignCheckedToMember(mayaUserId, pinDeviceId = mayaPhoneId))
         controller.toggleRouteClipForMember(clipCleanId, arjunUserId)
 
-        assertTrue(controller.submitSplitRoute().isSuccess)
+        // A tap queued before adding the second clip cannot expand to the new set.
+        assertTrue(controller.submitSplitRoute(reviewed).isFailure)
+        assertTrue(captured.none { it.first == "dispatch.split_route" })
+        assertTrue(controller.submitSplitRoute(reviewed + (clipPersonalId to "3".repeat(64))).isSuccess)
         val splitReq = captured.last { it.first == "dispatch.split_route" }.second
         assertEquals(teamAId, splitReq.getString("team_circle_id"))
+        val versions = splitReq.getJSONObject("review_versions")
+        assertEquals(2, versions.length())
+        assertEquals("1".repeat(64), versions.getString(clipCleanId))
+        assertEquals("3".repeat(64), versions.getString(clipPersonalId))
         val routes = splitReq.getJSONArray("routes")
         // Route 0: Maya (Laptop + Phone) -> clipCleanId
         // Route 1: Maya (Phone pinned) -> clipPersonalId
@@ -522,6 +539,140 @@ class TeamDispatchLogicTest {
         assertTrue(controller.state.selectedSendClipIds.isEmpty())
         assertTrue(controller.state.batches.isEmpty())
         assertNotNull(controller.state.circleSwitchNotice)
+    }
+
+    private fun reviewController(
+        clip: () -> JSONObject?,
+        mutation: (String, JSONObject) -> JSONObject
+    ): TeamDispatchController {
+        val transport = WorkspaceTransport { op, args ->
+            when (op) {
+                "teams.list" -> syntheticTeamsJson()
+                "dispatch.clips" -> JSONObject()
+                    .put("local_user_id", selfUserId)
+                    .put("local_device_id", selfDeviceId)
+                    .put("clips", JSONArray().apply { clip()?.let { put(it) } })
+                "dispatch.screen" -> syntheticScreenJson()
+                "dispatch.receipts" -> JSONObject().put("batches", JSONArray())
+                "dispatch.history" -> JSONObject().put("dispatches", JSONArray())
+                else -> mutation(op, args)
+            }
+        }
+        return TeamDispatchController(TeamDispatchRepository(transport))
+    }
+
+    @Test
+    fun unversionedClipsStillPreviewButCannotBeSentOrRouted() = runBlocking {
+        for (badVersion in listOf(null, JSONObject.NULL, "  ", 123)) {
+            var submitted = false
+            val controller = reviewController(
+                clip = { clipJson(clipCleanId).put("review_version", badVersion) }
+            ) { _, _ ->
+                submitted = true
+                syntheticBatchReceiptJson()
+            }
+            controller.loadInitial(listOf(clipCleanId))
+            val preview = controller.state.clips.single()
+            assertEquals("Synthetic release note", preview.previewText)
+            assertNull(preview.reviewVersion)
+            assertTrue(controller.submitTeamSend().isFailure)
+            assertEquals(1, controller.assignCheckedToMember(mayaUserId))
+            assertTrue(controller.submitSplitRoute().isFailure)
+            assertFalse(submitted)
+        }
+    }
+
+    @Test
+    fun rejectedSendAndSplitReloadSameSpaceEditAndRequireFreshApproval() = runBlocking {
+        for (operation in listOf("dispatch.send", "dispatch.split_route")) {
+            var edited = false
+            var submissions = 0
+            val controller = reviewController(clip = {
+                if (edited) clipJson(clipSecretId, preview = "Edited").put("review_version", "a".repeat(64))
+                else clipJson(clipSecretId, preview = "Original")
+            }) { op, args ->
+                assertEquals(operation, op)
+                assertEquals("2".repeat(64), args.getJSONObject("review_versions").getString(clipSecretId))
+                submissions++
+                edited = true
+                error("Clip changed")
+            }
+            controller.loadInitial(listOf(clipSecretId))
+            val original = mapOf(clipSecretId to requireNotNull(controller.state.clips.single().reviewVersion))
+            assertFalse(controller.tapShieldOverride(clipSecretId))
+            assertTrue(controller.tapShieldOverride(clipSecretId))
+            assertEquals(1, controller.assignCheckedToMember(mayaUserId))
+            val result = if (operation == "dispatch.send") controller.submitTeamSend(original)
+                else controller.submitSplitRoute(original)
+            assertTrue(result.isFailure)
+            assertEquals(1, submissions)
+            val refreshed = controller.state
+            assertEquals("Edited", refreshed.clips.single().previewText)
+            assertEquals("a".repeat(64), refreshed.clips.single().reviewVersion)
+            assertTrue(refreshed.selectedSendClipIds.isEmpty())
+            assertTrue(refreshed.splitRoutesByClip.isEmpty())
+            assertTrue(refreshed.overriddenClipIds.isEmpty())
+            assertNull(refreshed.confirmOverrideClipId)
+            assertEquals("Clip changed", refreshed.dispatchError)
+
+            // Even after fresh approval, a delayed callback from the old composition must fail.
+            controller.toggleSendClip(clipSecretId)
+            controller.toggleSplitCheckClip(clipSecretId)
+            assertEquals(1, controller.assignCheckedToMember(mayaUserId))
+            assertFalse(controller.tapShieldOverride(clipSecretId))
+            assertTrue(controller.tapShieldOverride(clipSecretId))
+            assertTrue(controller.submitTeamSend(original).isFailure)
+            assertTrue(controller.submitSplitRoute(original).isFailure)
+            assertEquals(1, submissions)
+        }
+    }
+
+    @Test
+    fun updatesDuringSendOrRetryHideStaleReviewsThenReloadDeletedClip() = runBlocking {
+        for (operation in listOf("dispatch.send", "dispatch.retry")) {
+            val started = CompletableDeferred<Unit>()
+            val resume = CountDownLatch(1)
+            var deleted = false
+            var reads = 0
+            val controller = reviewController(clip = {
+                reads++
+                if (deleted) null else clipJson(clipSecretId)
+            }) { op, _ ->
+                assertEquals(operation, op)
+                started.complete(Unit)
+                check(resume.await(5, TimeUnit.SECONDS))
+                deleted = true
+                if (op == "dispatch.retry") error("Retry rejected")
+                syntheticBatchReceiptJson()
+            }
+            val ids = listOf(clipSecretId)
+            controller.loadInitial(ids)
+            assertFalse(controller.tapShieldOverride(clipSecretId))
+            if (operation == "dispatch.send") assertTrue(controller.tapShieldOverride(clipSecretId))
+            val action = async {
+                if (operation == "dispatch.send") controller.submitTeamSend().isSuccess
+                else controller.retryDispatch(dispatchMayaId).isSuccess
+            }
+            try {
+                withTimeout(5_000) { started.await() }
+                repeat(2) { controller.loadInitial(ids) }
+                assertEquals(1, reads)
+                assertTrue(controller.state.loading)
+                assertTrue(controller.state.clips.isEmpty())
+                assertNull(controller.state.screenResult)
+                assertNull(controller.state.confirmOverrideClipId)
+                assertTrue(controller.state.overriddenClipIds.isEmpty())
+            } finally {
+                resume.countDown()
+            }
+            assertEquals(operation == "dispatch.send", action.await())
+            assertEquals(3, reads) // Initial pool, one refreshed pool and one explicit missing-ID lookup.
+            assertFalse(controller.state.loading)
+            assertTrue(controller.state.selectedSendClipIds.isEmpty())
+            assertTrue(controller.state.clips.isEmpty())
+            assertEquals(ids, controller.state.missingInitialIds)
+            assertTrue(controller.submitTeamSend().isFailure)
+        }
     }
 
     @Test
