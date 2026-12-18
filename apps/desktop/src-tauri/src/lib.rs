@@ -1,5 +1,3 @@
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -18,7 +16,7 @@ use tauri::{
 use tracing::{info, warn};
 use unisync_core::{
     apply_verified_update, check_sparkle_appcast, classify_smart_lens, detect_entities,
-    download_and_verify_update, pinned_sparkle_public_key, test_imap_connection, BlobStore,
+    download_and_verify_update, pinned_sparkle_public_key, test_imap_connection,
     ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe, DiscoveredPeer,
     EngineConfig, EngineEvent, ImapTestResult, ItemSpaceInfo, OtpCaptureInput, OtpConfig,
     PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder, TransferDirection,
@@ -38,6 +36,7 @@ use uuid::Uuid;
 
 mod file_actions;
 mod hotkeys;
+mod image_preview;
 mod manual_capture;
 mod native_security;
 mod otp_bridge;
@@ -873,10 +872,7 @@ impl AppState {
 
         let (file_name, file_entries, thumbnail_data_url, blob_cached_locally) = match blob_ref {
             Some(b) => {
-                let thumb = b
-                    .thumbnail_bytes
-                    .as_ref()
-                    .map(|bytes| format!("data:image/png;base64,{}", B64.encode(bytes)));
+                let thumb = b.thumbnail_bytes.as_deref().and_then(image_preview::thumbnail);
                 let cached = self.engine.bundle_available(b);
                 let entries = b
                     .file_manifest
@@ -2516,48 +2512,6 @@ async fn get_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<Pa
         .map_err(|e| e.to_string())?
 }
 
-fn read_cached_image_bytes(
-    engine: &UniSyncEngine,
-    blob: &unisync_protocol::BlobRef,
-    max_bytes: u64,
-) -> Result<Vec<u8>, String> {
-    if blob.total_size_bytes > max_bytes {
-        return Err("This image exceeds the full-size preview limit".into());
-    }
-    if let Ok(bytes) = engine.blob_store().get_bytes(&blob.blob_hash) {
-        if bytes.len() as u64 == blob.total_size_bytes {
-            return Ok(bytes);
-        }
-    }
-    let refs = engine
-        .storage()
-        .local_ref_paths(&blob.blob_hash)
-        .map_err(|e| e.to_string())?;
-    for path in refs {
-        if !path.is_file() {
-            continue;
-        }
-        let Ok((hash, size)) = BlobStore::hash_local_file(&path) else {
-            continue;
-        };
-        if hash != blob.blob_hash || size != blob.total_size_bytes {
-            continue;
-        }
-        if let Ok(file) = std::fs::File::open(&path) {
-            let mut bytes = Vec::new();
-            if file
-                .take(blob.total_size_bytes.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .is_ok()
-                && bytes.len() as u64 == blob.total_size_bytes
-            {
-                return Ok(bytes);
-            }
-        }
-    }
-    Err("Image is not downloaded on this device yet".into())
-}
-
 #[tauri::command]
 async fn get_image(
     app: AppHandle,
@@ -2566,55 +2520,10 @@ async fn get_image(
     cached_only: Option<bool>,
 ) -> Result<String, String> {
     let record = state.record(&item_id)?;
-    let image = record
-        .representations
-        .iter()
-        .find(|rep| rep.rep_type == PasteType::Image)
-        .ok_or("No image is available")?;
-    let mime = match image.mime_type.as_str() {
-        mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
-        | "image/tiff") => mime,
-        _ => return Err("This image format cannot be previewed".into()),
-    };
-    let preview_only = cached_only.unwrap_or(false);
-    let max_bytes = (if preview_only { 4u64 } else { 32u64 }) * 1024 * 1024;
-    let Some(blob) = image.blob_ref.as_ref() else {
-        let inline = image
-            .inline_data
-            .as_ref()
-            .ok_or("No image data is available")?;
-        if inline.len() as u64 > max_bytes {
-            return Err("This image exceeds the full-size preview limit".into());
-        }
-        return Ok(format!("data:{mime};base64,{}", B64.encode(inline)));
-    };
-    if blob.total_size_bytes > max_bytes {
-        return Err("This image exceeds the full-size preview limit".into());
-    }
-    let bytes = if preview_only {
-        let engine = state.engine.clone();
-        let blob_clone = blob.clone();
-        tokio::task::spawn_blocking(move || read_cached_image_bytes(&engine, &blob_clone, max_bytes))
-            .await
-            .map_err(|e| e.to_string())??
-    } else {
-        let pulled = state
-            .engine
-            .pull_remote_blob(
-                record.id,
-                blob.blob_hash,
-                blob.total_size_bytes,
-                Some(record.origin_device_id),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+    image_preview::load(&state.engine, record, cached_only.unwrap_or(false), || {
         let _ = app.emit("unisync://changed", ());
-        pulled
-    };
-    let mime_owned = mime.to_string();
-    tokio::task::spawn_blocking(move || format!("data:{mime_owned};base64,{}", B64.encode(bytes)))
-        .await
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -5767,7 +5676,6 @@ pub fn run() {
 mod tests {
     use super::*;
     use unisync_core::ClipboardDownloadMode;
-    use unisync_protocol::BlobRef;
 
     #[test]
     fn toggle_only_hides_when_visible_unminimized_and_focused() {
@@ -5859,7 +5767,10 @@ mod tests {
         assert_eq!(reopened.excluded_apps, ["Private app"]);
     }
 
-    async fn test_engine(name: &str, platform: PlatformKind) -> (tempfile::TempDir, Arc<UniSyncEngine>) {
+    pub(super) async fn test_engine(
+        name: &str,
+        platform: PlatformKind,
+    ) -> (tempfile::TempDir, Arc<UniSyncEngine>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut cfg = EngineConfig::default_for(dir.path().to_path_buf(), name.into(), platform);
         cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -5933,42 +5844,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_cached_image_bytes_reads_only_local_blobs_and_refs_without_network_pull() {
+    async fn cached_image_reads_only_verified_local_blobs_and_refs_without_network_pull() {
         let (_dir, engine) = test_engine("Desktop-Image-Cache-QA", PlatformKind::Windows).await;
 
-        let missing = BlobRef {
-            blob_hash: [0xAB; 32],
-            total_size_bytes: 16,
-            file_name: None,
-            file_manifest: Vec::new(),
-            thumbnail_bytes: None,
-            image_width: Some(1),
-            image_height: Some(1),
-        };
-        assert!(read_cached_image_bytes(&engine, &missing, 4 * 1024 * 1024).is_err());
-
-        let sample = b"\x89PNG\r\n\x1a\ncached-image-bytes".to_vec();
-        let hash = engine.blob_store().put_bytes(&sample).expect("put blob");
-        let cached = BlobRef {
-            blob_hash: hash,
-            total_size_bytes: sample.len() as u64,
-            file_name: None,
-            file_manifest: Vec::new(),
-            thumbnail_bytes: None,
-            image_width: Some(1),
-            image_height: Some(1),
-        };
-        assert_eq!(
-            read_cached_image_bytes(&engine, &cached, 4 * 1024 * 1024).expect("cached read"),
-            sample
-        );
-        // Oversized preview is rejected even when cached.
-        assert!(read_cached_image_bytes(&engine, &cached, 4).is_err());
-
-        // Local ref fallback works without touching the network (and Keep offline persists it).
         let ref_dir = tempfile::tempdir().expect("ref dir");
         let ref_path = ref_dir.path().join("local-ref.png");
-        let ref_bytes = b"\x89PNG\r\n\x1a\nlocal-ref-image-bytes".to_vec();
+        let ref_bytes = include_bytes!("../icons/32x32.png").to_vec();
         std::fs::write(&ref_path, &ref_bytes).expect("write ref file");
         let probe = ClipboardProbe {
             source_app_name: Some("QA".into()),
@@ -5978,8 +5859,8 @@ mod tests {
             .capture_local_image(
                 ref_bytes.clone(),
                 "image/png".into(),
-                Some(1),
-                Some(1),
+                Some(32),
+                Some(32),
                 None,
                 &probe,
             )
@@ -5992,19 +5873,40 @@ mod tests {
             .find(|r| r.rep_type == PasteType::Image)
             .and_then(|r| r.blob_ref.clone())
             .expect("image blob ref");
-        // Remove encrypted cache copy so read_cached_image_bytes must resolve via local ref path.
+        let preview = |record| image_preview::load(&engine, record, true, || panic!("network pull"));
+        let cached = preview(captured.clone()).await.unwrap();
+        assert!(cached.starts_with("data:image/png;base64,"));
+        assert!(engine
+            .read_local_blob(ref_blob.blob_hash, 4)
+            .unwrap()
+            .is_none());
+        let mut oversized = captured.clone();
+        oversized.representations[0]
+            .blob_ref
+            .as_mut()
+            .unwrap()
+            .total_size_bytes = u64::MAX;
+        assert!(preview(oversized).await.unwrap_err().contains("limit"));
+
+        // Remove the cache copy so the preview must resolve via a verified local reference.
         engine
             .blob_store()
             .delete_blob(&ref_blob.blob_hash)
             .expect("delete blob cache copy");
+        assert!(preview(captured.clone()).await.is_err());
         engine
             .storage()
-            .remember_components(captured.id, &[(ref_blob.blob_hash, ref_path)])
+            .remember_components(captured.id, &[(ref_blob.blob_hash, ref_path.clone())])
             .expect("remember ref");
-        assert_eq!(
-            read_cached_image_bytes(&engine, &ref_blob, 4 * 1024 * 1024).expect("local ref read"),
-            ref_bytes
-        );
+        assert_eq!(preview(captured.clone()).await.unwrap(), cached);
+        let mut changed = ref_bytes.clone();
+        changed[0] ^= 1;
+        std::fs::write(&ref_path, changed).unwrap();
+        assert!(engine
+            .read_local_blob(ref_blob.blob_hash, ref_blob.total_size_bytes)
+            .unwrap()
+            .is_none());
+        std::fs::write(&ref_path, ref_bytes).unwrap();
         assert!(!engine.clipboard_item_kept_offline(captured.id));
         engine
             .keep_clipboard_item_offline(captured.id)
