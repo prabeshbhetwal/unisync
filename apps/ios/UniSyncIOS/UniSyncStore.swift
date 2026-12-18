@@ -249,13 +249,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func refreshDeliveryStatus(for itemID: UUID) {
         guard nativeMode, nativeReady else { return }
         Task { [weak self] in
-            let acked = await Task.detached(priority: .utility) {
-                UniSyncIOSBridge.shared.decodedDeliveryAckPeerIDs(for: itemID)
+            let status = await Task.detached(priority: .utility) {
+                UniSyncIOSBridge.parseDeliveryStatus(from: UniSyncIOSBridge.shared.clipboardDeliveryStatus(itemID))
             }.value
-            guard let self, let acked else { return }
-            if let index = self.items.firstIndex(where: { $0.id == itemID }),
-               self.items[index].ackedPeerIds != acked {
-                self.items[index].ackedPeerIds = acked
+            guard let self, let status,
+                  let index = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+            var item = self.items[index]
+            let gated = status.gated_peer_ids ?? item.gatedPeerIds
+            if item.ackedPeerIds != status.acknowledged_device_ids || item.gatedPeerIds != gated {
+                item.ackedPeerIds = status.acknowledged_device_ids
+                item.gatedPeerIds = gated
+                self.items[index] = item
             }
         }
     }

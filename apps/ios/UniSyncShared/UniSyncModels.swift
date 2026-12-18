@@ -439,6 +439,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var cached = true
     public var keptOffline = false
     public var ackedPeerIds: [String] = []
+    public var gatedPeerIds: [String] = []
     public var byteSize: Int? = nil
     public var data: Data? = nil
     public var fileName: String? = nil
@@ -456,7 +457,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, type, text, pinned, tags, originDeviceId, updatedDeviceId
-        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline, ackedPeerIds
+        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline, ackedPeerIds, gatedPeerIds
         case byteSize, data, fileName, mimeType, codeLanguage, ocrText
         case imageWidth, imageHeight, clipboardHTML, clipboardRTF
         case otpInfo, expiresAtMs, smartLens, detectedEntities
@@ -477,6 +478,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         cached: Bool = true,
         keptOffline: Bool = false,
         ackedPeerIds: [String] = [],
+        gatedPeerIds: [String] = [],
         byteSize: Int? = nil,
         data: Data? = nil,
         fileName: String? = nil,
@@ -506,6 +508,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.cached = cached
         self.keptOffline = keptOffline
         self.ackedPeerIds = ackedPeerIds
+        self.gatedPeerIds = gatedPeerIds
         self.byteSize = byteSize
         self.data = data
         self.fileName = fileName
@@ -538,6 +541,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? created
         self.cached = try c.decodeIfPresent(Bool.self, forKey: .cached) ?? true
         self.keptOffline = try c.decodeIfPresent(Bool.self, forKey: .keptOffline) ?? false
+        self.gatedPeerIds = try c.decodeIfPresent([String].self, forKey: .gatedPeerIds) ?? []
         self.ackedPeerIds = try c.decodeIfPresent([String].self, forKey: .ackedPeerIds) ?? []
         self.byteSize = try c.decodeIfPresent(Int.self, forKey: .byteSize)
         self.data = try c.decodeIfPresent(Data.self, forKey: .data)
@@ -970,6 +974,7 @@ public extension PasteItem {
         }
 
         let remotePeers = peers.filter { peer in
+            if gatedPeerIds.contains(peer.deviceId) { return false }
             guard let localDeviceId else { return true }
             return peer.deviceId != localDeviceId
         }
@@ -1033,6 +1038,7 @@ public extension PasteItem {
 
         let ackedSet = Set(ackedPeerIds)
         let remotePeers = peers.filter { peer in
+            if gatedPeerIds.contains(peer.deviceId) { return false }
             guard let localDeviceId else { return true }
             return peer.deviceId != localDeviceId
         }

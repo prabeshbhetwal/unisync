@@ -736,7 +736,12 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(onlineBreakdown.first(where: { $0.id == "pc-2" })?.status, .cached)
         XCTAssertEqual(onlineBreakdown.first(where: { $0.id == "win-3" })?.status, .sleepingQueued)
 
-        // 3. `.allDevices(total:)` when 100% of paired Circle devices acknowledge receipt.
+        var restrictedItem = onlineItem
+        restrictedItem.gatedPeerIds = ["win-3"]
+        XCTAssertEqual(restrictedItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self"), .allDevices(total: 2))
+        XCTAssertFalse(restrictedItem.peerReceiptBreakdown(peers: peers, localDeviceId: "ios-self").contains { $0.id == "win-3" })
+
+        // 3. All eligible peers have acknowledged the clip.
         var allAckedItem = localItem
         allAckedItem.ackedPeerIds = ["mac-1", "pc-2", "win-3"]
         XCTAssertEqual(
