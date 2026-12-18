@@ -1119,13 +1119,13 @@ export function CopiedStack({
         {privacyVeil ? (
           <div style={{ padding: "22px 16px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
             <LockIcon active size={20} color="var(--sig-amber)" />
-            <div style={{ fontSize: 12, fontWeight: 620 }}>Privacy Veil Active</div>
+            <div style={{ fontSize: 12, fontWeight: 620 }}>Content hidden</div>
             <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
-              Clipboard history is optically shielded.
+              Showing content turns on clipboard capture and clip notifications.
             </div>
             {onUnveil && (
               <button type="button" className="btn sm pri" onClick={onUnveil}>
-                Resume Live Sync
+                Show content
               </button>
             )}
           </div>

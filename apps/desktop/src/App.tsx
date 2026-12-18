@@ -79,6 +79,7 @@ import {
   UploadIcon,
 } from "./icons";
 import { VerificationMotif } from "./motif";
+import { isPrivacyShortcut, PrivacyToggle } from "./PrivacyToggle";
 import { computeBlake3DisplayHash, computeDeliveryReceipt } from "./receipts";
 import {
   ConfirmModal,
@@ -1248,6 +1249,14 @@ export default function App() {
     setActiveSpace(prev => (prev === "personal" ? "work" : prev === "work" ? "both" : "personal"));
   }, [spacesState.enabled, spacesState.work_safe, notify]);
 
+  function togglePrivacy() {
+    setPrivacyVeil(!privacyVeil);
+    if (privacyVeil && veiledTeamOffers.length > 0) {
+      setVeiledTeamOffers([]);
+      void refreshTeamInbox();
+    }
+  }
+
   // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
@@ -1260,6 +1269,12 @@ export default function App() {
     const inSearch = target === searchRef.current;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
+
+    if (isPrivacyShortcut(event, IS_MAC)) {
+      event.preventDefault();
+      togglePrivacy();
+      return;
+    }
 
     // ⌘K / Ctrl+K or / focuses Search
     if ((mod && (key === "k" || key === "f")) || (!inInput && key === "/")) {
@@ -1778,10 +1793,10 @@ export default function App() {
           <div className="veil-stage">
             <div className="veil-card" id="privacyVeilCard">
               <ShieldCheckIcon size={24} active color="var(--sig-amber)" />
-              <span className="caps" style={{ color: "var(--sig-amber)" }}>Privacy Veil Engaged</span>
-              <div style={{ fontSize: 16, fontWeight: 630 }}>Clipboard &amp; Arrivals Optically Shielded</div>
+              <span className="caps" style={{ color: "var(--sig-amber)" }}>Privacy</span>
+              <div style={{ fontSize: 16, fontWeight: 630 }}>Content hidden</div>
               <p style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>
-                Safe for screen sharing and presentations. Clip history, thumbnails, filenames, and rich Team Arrival Blades are hard-suppressed while Veil is ON.
+                Clipboard history and Team previews are hidden in this window. Your capture and sync settings haven’t changed.
               </p>
               {veiledTeamOffers.length > 0 && (
                 <div
@@ -1802,24 +1817,11 @@ export default function App() {
                 >
                   <TeamDiamondMark size={9} />
                   <span>
-                    {veiledTeamOffers.length} shielded Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting · Unveil to review
+                    {veiledTeamOffers.length} Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting · Show content to review
                   </span>
                 </div>
               )}
-              <button
-                type="button"
-                className="btn pri"
-                style={{ marginTop: 4 }}
-                onClick={() => {
-                  setPrivacyVeil(false);
-                  if (veiledTeamOffers.length > 0) {
-                    setVeiledTeamOffers([]);
-                    void refreshTeamInbox();
-                  }
-                }}
-              >
-                Unveil &amp; Resume Live View
-              </button>
+              <PrivacyToggle hidden={privacyVeil} isMac={IS_MAC} onToggle={togglePrivacy} className="btn pri" />
             </div>
           </div>
         ) : splitScope === "team-inbox" ? (
@@ -3086,15 +3088,7 @@ export default function App() {
                 </span>
               </button>
             )}
-            <button
-              type="button"
-              className={`rocker ${privacyVeil ? "veiled" : ""}`}
-              title="Privacy Veil optically shields clipboard & hard-suppresses rich Team Arrival Blades (CD-15)"
-              onClick={() => setPrivacyVeil(v => !v)}
-            >
-              <span className="rocker-knob" />
-              <span>{privacyVeil ? "Veil" : "Live"}</span>
-            </button>
+            <PrivacyToggle hidden={privacyVeil} isMac={IS_MAC} onToggle={togglePrivacy} />
           </div>
         </footer>
 

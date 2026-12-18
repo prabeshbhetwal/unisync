@@ -1423,30 +1423,6 @@ kbd {
   font-size: 10.5px;
   flex-shrink: 0;
 }
-.rocker {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 2px 8px 2px 3px;
-  border-radius: 9999px;
-  background: var(--surface-well);
-  border: 1px solid var(--rim);
-  font-size: 9.5px;
-  font-weight: 650;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-1);
-}
-.rocker-knob {
-  width: 16px;
-  height: 16px;
-  border-radius: 99px;
-  background: var(--sig-em);
-  box-shadow: 0 0 8px var(--sig-em-sub);
-}
-.rocker.veiled { border-color: var(--sig-amber-bdr); color: var(--sig-amber); }
-.rocker.veiled .rocker-knob { background: var(--sig-amber); }
 
 /* PRIVACY VEIL CARD & TOASTS */
 .veil-stage {

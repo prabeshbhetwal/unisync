@@ -1718,14 +1718,14 @@ export function QuickShelf({
             <div className="qs-veil-rail" style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 14 }}>
               <LockIcon active size={20} color="var(--sig-amber)" />
               <div>
-                <div style={{ fontSize: 12.5, fontWeight: 620 }}>Privacy Veil Engaged</div>
+                <div style={{ fontSize: 12.5, fontWeight: 620 }}>Content hidden</div>
                 <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
-                  Clipboard optically shielded for screen sharing.
+                  Showing content turns on clipboard capture and clip notifications.
                 </div>
               </div>
               {onUnveil && (
                 <button type="button" className="btn sm pri" onClick={onUnveil}>
-                  Resume Live Sync
+                  Show content
                 </button>
               )}
             </div>
