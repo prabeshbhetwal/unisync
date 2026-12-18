@@ -467,6 +467,8 @@ mod platform {
             return Ok(None);
         }
 
+        let file_image = UniSyncEngine::large_image_file(record);
+        let record = file_image.as_ref().unwrap_or(record);
         if !plain_text_only && record.primary_type == PasteType::File {
             let _blob_ref = record
                 .representations

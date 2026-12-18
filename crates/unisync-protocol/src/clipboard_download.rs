@@ -39,7 +39,9 @@ impl ClipboardDownloadPolicy {
 
     pub fn is_valid(self) -> bool {
         match self.mode {
-            ClipboardDownloadMode::SizeLimit => (1..=i64::MAX as u64).contains(&self.limit_bytes),
+            ClipboardDownloadMode::SizeLimit => {
+                (1..=Self::UNLIMITED.limit_bytes).contains(&self.limit_bytes)
+            }
             _ => self.limit_bytes == 0,
         }
     }
@@ -77,7 +79,7 @@ mod tests {
             assert!(policy.allows_attachment(bytes));
             assert!(!policy.allows_attachment(bytes + 1));
         }
-        for bytes in [0, u64::MAX] {
+        for bytes in [0, 1 << 53, i64::MAX as u64, u64::MAX] {
             policy.limit_bytes = bytes;
             assert!(!policy.allows_attachment(0));
             assert!(!policy.allows_text());
@@ -94,6 +96,7 @@ mod tests {
             );
         }
         let unlimited = ClipboardDownloadPolicy::UNLIMITED;
+        assert!(unlimited.is_valid());
         assert!(unlimited.allows_attachment(unlimited.limit_bytes + 1));
         assert!(!unlimited.allows_attachment(u64::MAX));
         assert!(unlimited.allows_text());

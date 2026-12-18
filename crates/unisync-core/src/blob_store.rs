@@ -10,6 +10,8 @@ use thiserror::Error;
 use unisync_protocol::{DEFAULT_LOCAL_REF_THRESHOLD_BYTES, FILE_CHUNK_SIZE};
 use zeroize::Zeroizing;
 
+mod chunked;
+
 pub(crate) const MAX_MEMORY_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VERIFIED_REFS: usize = 512;
 const MAX_READ_CACHE_ENTRIES: usize = 4;
@@ -187,15 +189,14 @@ impl BlobStore {
     pub fn put_bytes(&self, plaintext: &[u8]) -> Result<[u8; 32], BlobError> {
         let hash = *blake3::hash(plaintext).as_bytes();
         let path = self.blob_path(&hash);
-        if path.exists() {
+        let chunked = plaintext.len() as u64 > self.ref_threshold.min(DEFAULT_LOCAL_REF_THRESHOLD_BYTES);
+        if path.exists() && (!chunked || chunked::Reader::open(&path)?.is_some()) {
             return Ok(hash);
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let key = self.derive_blob_key(&hash)?;
-        let (nonce, ct) = xchacha_seal(&key, &hash, plaintext)?;
-
         let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -204,17 +205,22 @@ impl BlobStore {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let write_res = (|| -> std::io::Result<()> {
+        let write_res = (|| -> Result<(), BlobError> {
             let mut f = opts.open(&tmp)?;
-            // Format: 24-byte nonce || ciphertext
-            f.write_all(&nonce)?;
-            f.write_all(&ct)?;
+            if chunked {
+                chunked::write(&mut f, &key, plaintext)?;
+            } else {
+                // Legacy format: 24-byte nonce || ciphertext
+                let (nonce, ct) = xchacha_seal(&key, &hash, plaintext)?;
+                f.write_all(&nonce)?;
+                f.write_all(&ct)?;
+            }
             f.sync_all()?;
             Ok(())
         })();
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);
-            return Err(BlobError::Io(e));
+            return Err(e);
         }
         if let Err(e) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
@@ -240,6 +246,20 @@ impl BlobStore {
         let path = self.blob_path(hash);
         if !path.exists() {
             return Err(BlobError::NotFound(hex::encode(hash)));
+        }
+        if let Some(mut reader) = chunked::Reader::open(&path)? {
+            if reader.size > max_plain {
+                return Err(BlobError::OutOfRange);
+            }
+            let key = self.derive_blob_key(hash)?;
+            let mut out = Vec::new();
+            while (out.len() as u64) < reader.size {
+                out.extend(reader.read(&key, out.len() as u64, FILE_CHUNK_SIZE)?);
+            }
+            if blake3::hash(&out).as_bytes() != hash {
+                return Err(BlobError::Crypto(CryptoError::DecryptFailed));
+            }
+            return Ok(out);
         }
         let mut raw = Vec::new();
         let limit = max_plain.saturating_add(40);
@@ -399,6 +419,12 @@ impl BlobStore {
             }
         }
 
+        if let Some(mut reader) = chunked::Reader::open(&self.blob_path(hash))? {
+            let key = self.derive_blob_key(hash)?;
+            let bytes = reader.read(&key, offset, req_len)?;
+            let eof = offset + bytes.len() as u64 == reader.size;
+            return Ok((bytes, reader.size, eof));
+        }
         let cached = self.read_cache.lock().expect("blob read cache").get(hash);
         let plain = match cached {
             Some(bytes) => bytes,
@@ -446,6 +472,20 @@ impl BlobStore {
         size: Option<u64>,
         dest: &Path,
     ) -> Result<PathBuf, BlobError> {
+        if let Some(mut reader) = chunked::Reader::open(&self.blob_path(hash))? {
+            if size.is_some_and(|expected| reader.size != expected) {
+                return Err(BlobError::OutOfRange);
+            }
+            let key = self.derive_blob_key(hash)?;
+            let mut output = FileChunkAssembler::new(*hash, reader.size, dest)?;
+            let mut offset = 0;
+            while offset < reader.size {
+                let chunk = reader.read(&key, offset, FILE_CHUNK_SIZE)?;
+                output.push_chunk(offset, &chunk)?;
+                offset += chunk.len() as u64;
+            }
+            return output.finalize_and_verify();
+        }
         let plain = self.get_bytes_bounded(hash, size.unwrap_or(u64::MAX))?;
         if size.is_some_and(|n| n != plain.len() as u64) {
             return Err(BlobError::OutOfRange);
@@ -536,7 +576,14 @@ impl FileChunkAssembler {
             fs::create_dir_all(parent)?;
         }
         let tmp_path = dest.with_file_name(format!(".{}.unisync_part", uuid::Uuid::new_v4()));
-        let file = File::create(&tmp_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&tmp_path)?;
         Ok(Self {
             expected_hash,
             expected_size,

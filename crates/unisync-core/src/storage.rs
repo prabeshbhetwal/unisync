@@ -2679,6 +2679,42 @@ impl Storage {
         )?)
     }
 
+    pub(crate) fn fits_download_budget(&self, bytes: u64, budget: u64) -> Result<bool, StorageError> {
+        let Some(remaining) = budget.checked_sub(bytes) else { return Ok(false) };
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT cached_bytes FROM clipboard_downloads WHERE kept_offline = 0 AND cached_bytes > 0",
+        )?;
+        let mut available = remaining;
+        for row in stmt.query_map([], |row| row.get::<_, i64>(0))? {
+            let Some(left) = available.checked_sub(row? as u64) else { return Ok(false) };
+            available = left;
+        }
+        Ok(true)
+    }
+
+    // Forget only paths created by the automatic worker. Copies saved by the
+    // user elsewhere, including paths with a similar prefix, remain untouched.
+    pub(crate) fn detach_evicted_cache(&self, item: Uuid, dir: &Path) -> Result<bool, StorageError> {
+        let id = item.to_string();
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let evicted = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clipboard_downloads
+             WHERE item_id = ?1 AND kept_offline = 0 AND cached_bytes = 0 AND next_attempt_ms IS NULL)",
+            [&id], |row| row.get::<_, bool>(0),
+        )?;
+        if evicted {
+            let prefix = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
+            tx.execute(
+                "DELETE FROM component_sources WHERE item_id = ?1 AND substr(path, 1, length(?2)) = ?2",
+                params![id, prefix],
+            )?;
+        }
+        tx.commit()?;
+        Ok(evicted)
+    }
+
     pub(crate) fn has_cached_clipboard_download(&self, item: Uuid) -> Result<bool, StorageError> {
         Ok(self.conn.lock().expect("db lock").query_row(
             "SELECT EXISTS(SELECT 1 FROM clipboard_downloads WHERE item_id = ?1 AND cached_bytes > 0)",
@@ -2924,74 +2960,75 @@ impl Storage {
             params![media_cutoff, now_ms as i64],
         )?;
 
-        // Size-cap eviction for remaining untagged/unpinned items
-        // A large file represented only by a source path or a remote reference does not occupy
-        // its advertised size in the receiving device's clipboard cache.
-        let retention_cost = "SELECT p.id, p.updated_phys_ms, p.updated_logical,
-                 MAX(COALESCE(d.cached_bytes, 0), CASE WHEN p.primary_type = ?2 AND p.total_size_bytes > ?1
-                     THEN 0 ELSE p.total_size_bytes END) AS retained_bytes
-             FROM paste_items p LEFT JOIN clipboard_downloads d ON d.item_id = p.id
-             WHERE p.is_deleted = 0 AND p.is_pinned = 0 AND p.local_only_deleted = 0
-               AND COALESCE(d.kept_offline, 0) = 0
-               AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)";
-        let threshold = unisync_protocol::DEFAULT_LOCAL_REF_THRESHOLD_BYTES as i64;
-        let file_type = PasteType::File.as_u8();
-        let total_untagged: i64 = tx.query_row(
-            &format!("SELECT COALESCE(SUM(retained_bytes), 0) FROM ({retention_cost})"),
-            params![threshold, file_type],
-            |r| r.get(0),
-        )?;
-
-        if (total_untagged as u64) > max_storage_bytes {
-            let mut to_free = (total_untagged as u64) - (max_storage_bytes * 80 / 100);
-            let mut victims = Vec::new();
-            {
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT id, retained_bytes FROM ({retention_cost}) WHERE retained_bytes > 0
-                     ORDER BY updated_phys_ms ASC, updated_logical ASC",
-                ))?;
-                let rows = stmt.query_map(params![threshold, file_type], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-                for row in rows {
-                    let (id, sz) = row?;
-                    victims.push(id);
-                    let sz_u64 = sz.max(1) as u64;
-                    if sz_u64 >= to_free {
-                        break;
-                    }
-                    to_free -= sz_u64;
+        // Download rows represent remote metadata. Charge bytes only after they
+        // are cached. Reclaim replaceable payloads before considering any history.
+        let costs = {
+            let mut stmt = tx.prepare(
+                "SELECT p.id, d.item_id IS NOT NULL,
+                        CASE WHEN d.item_id IS NOT NULL THEN d.cached_bytes
+                             WHEN p.primary_type = ?1 AND p.total_size_bytes > ?2 THEN 0
+                             ELSE p.total_size_bytes END AS cost
+                 FROM paste_items p LEFT JOIN clipboard_downloads d ON d.item_id = p.id
+                 WHERE p.is_deleted = 0 AND p.is_pinned = 0 AND p.local_only_deleted = 0
+                   AND COALESCE(d.kept_offline, 0) = 0
+                   AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
+                 ORDER BY d.item_id IS NULL, p.updated_phys_ms, p.updated_logical",
+            )?;
+            let rows = stmt.query_map(
+                params![PasteType::File.as_u8(), unisync_protocol::DEFAULT_LOCAL_REF_THRESHOLD_BYTES as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut total: u128 = costs.iter().map(|(_, _, size)| (*size).max(0) as u128).sum();
+        let budget = max_storage_bytes as u128;
+        let mut trimming_history = false;
+        let mut cache_victims = HashSet::new();
+        for (id, automatic, size) in costs {
+            if total <= if trimming_history { budget * 4 / 5 } else { budget } {
+                break;
+            }
+            if size <= 0 {
+                continue;
+            }
+            total -= size as u128;
+            let mut stmt = tx.prepare(
+                "SELECT blob_hash FROM item_blob_hashes WHERE item_id = ?1 AND blob_hash IS NOT NULL",
+            )?;
+            for row in stmt.query_map([&id], |r| r.get::<_, Vec<u8>>(0))? {
+                if let Ok(hash) = row?.try_into() {
+                    candidate_hashes.push(hash);
                 }
             }
-            for id in victims {
-                {
-                    let mut stmt = tx.prepare(
-                        "SELECT blob_hash FROM item_blob_hashes WHERE item_id = ?1 AND blob_hash IS NOT NULL",
-                    )?;
-                    let rows = stmt.query_map(params![&id], |r| r.get::<_, Vec<u8>>(0))?;
-                    for row in rows {
-                        let b = row?;
-                        if b.len() == 32 {
-                            let mut arr = [0u8; 32];
-                            arr.copy_from_slice(&b);
-                            candidate_hashes.push(arr);
-                        }
-                    }
-                }
-                tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![&id])?;
-                tx.execute("DELETE FROM paste_items WHERE id = ?1", params![&id])?;
+            if automatic {
+                cache_victims.insert(id.clone());
+                tx.execute(
+                    "UPDATE clipboard_downloads SET cached_bytes = 0, next_attempt_ms = NULL
+                     WHERE item_id = ?1 AND kept_offline = 0",
+                    [&id],
+                )?;
+            } else {
+                trimming_history = true;
+                tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", [&id])?;
+                tx.execute("DELETE FROM paste_items WHERE id = ?1", [&id])?;
             }
         }
 
         replication::prune_evicted_replicas(&tx)?;
 
-        // Only return hashes that have ZERO remaining references in `paste_representations`
+        // Only the specific items demoted above give up their references.
+        // A second local capture, offline copy or undoable row still owns the bytes.
         let mut orphaned = Vec::new();
         for hash in candidate_hashes {
-            let still_used: i64 = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM item_blob_hashes WHERE blob_hash = ?1)",
-                params![hash.as_slice()],
-                |r| r.get(0),
-            )?;
-            if still_used == 0 && !orphaned.contains(&hash) {
+            let mut stmt = tx.prepare("SELECT item_id FROM item_blob_hashes WHERE blob_hash = ?1")?;
+            let mut still_used = false;
+            for owner in stmt.query_map([hash.as_slice()], |r| r.get::<_, String>(0))? {
+                if !cache_victims.contains(&owner?) {
+                    still_used = true;
+                    break;
+                }
+            }
+            if !still_used && !orphaned.contains(&hash) {
                 orphaned.push(hash);
             }
         }
@@ -3793,9 +3830,23 @@ mod tests {
         let budget = 2 * 1024 * 1024 * 1024;
         storage.run_gc(now, 10_000, budget).unwrap();
         assert!(storage.get_item(record.id).unwrap().is_some());
+        let older = make_text_record(origin, "preserve this history", now - 1, 0);
+        storage.insert_or_merge_paste(&older, &[], true).unwrap();
+        assert!(!storage.fits_download_budget(size, budget).unwrap());
         storage.finish_clipboard_download(record.id, false, size).unwrap();
         storage.run_gc(now, 10_000, budget).unwrap();
-        assert!(storage.get_item(record.id).unwrap().is_none());
+        assert!(storage.get_item(record.id).unwrap().is_some());
+        assert!(storage.get_item(older.id).unwrap().is_some());
+        assert!(!storage.has_cached_clipboard_download(record.id).unwrap());
+        assert!(storage.fits_download_budget(budget, budget).unwrap());
+        storage.finish_clipboard_download(record.id, false, budget - 1).unwrap();
+        assert!(storage.fits_download_budget(1, budget).unwrap());
+        assert!(!storage.fits_download_budget(2, budget).unwrap());
+        storage.finish_clipboard_download(record.id, true, size).unwrap();
+        storage.run_gc(now, 10_000, budget).unwrap();
+        assert!(storage.is_clipboard_download_kept(record.id).unwrap());
+        assert!(storage.has_cached_clipboard_download(record.id).unwrap());
+        assert!(storage.get_item(older.id).unwrap().is_some());
     }
 
     #[test]
