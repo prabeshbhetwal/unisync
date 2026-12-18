@@ -4,32 +4,120 @@
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use unisync_core::{test_imap_connection, ImapError, ImapOtpConfig, ImapTestResult, UniSyncEngine};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const INVALID: &str = "Check the IMAP server, port, username, app password and mailbox.";
 
-fn config(args: Value, device: &str, start: bool) -> Result<ImapOtpConfig, String> {
-    if args["device_id"].as_str() != Some(device) {
+// Extract before deserializing. Even a malformed request or a policy rejection
+// now drops the password through Zeroizing, without duplicating the string.
+struct MailRequest {
+    fields: Value,
+    password: Zeroizing<String>,
+}
+
+impl From<Value> for MailRequest {
+    fn from(mut fields: Value) -> Self {
+        let password = match fields.get_mut("password") {
+            Some(Value::String(value)) => std::mem::take(value),
+            _ => String::new(),
+        };
+        Self {
+            fields,
+            password: Zeroizing::new(password),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CheckedAccount(ImapOtpConfig);
+
+impl Drop for CheckedAccount {
+    fn drop(&mut self) {
+        self.0.password.zeroize();
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    // Support explicit TLS endpoints on private networks and local proxies.
+    // Never accept a URL, an empty DNS label, or a link-local IPv4 target.
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return !ip.is_link_local()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_broadcast();
+    }
+    host.len() <= 253
+        && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn config(
+    args: impl Into<MailRequest>,
+    device: &str,
+    start: bool,
+) -> Result<CheckedAccount, String> {
+    let MailRequest {
+        fields,
+        mut password,
+    } = args.into();
+    if fields["device_id"].as_str() != Some(device) {
         return Err("The saved account belongs to a different device profile.".into());
     }
-    // serde's deserialization errors can contain the offending input.
-    let mut cfg: ImapOtpConfig = serde_json::from_value(args).map_err(|_| INVALID)?;
+    let mut checked = CheckedAccount(serde_json::from_value(fields).map_err(|_| INVALID)?);
+    let cfg = &mut checked.0;
+    cfg.password = std::mem::take(&mut *password);
     if !cfg.use_tls
         || (start && !cfg.enabled)
-        || cfg.host.len() > 253
-        || !cfg
-            .host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        || !valid_host(&cfg.host)
         || [&cfg.username, &cfg.password, &cfg.mailbox]
             .iter()
             .any(|s| s.len() > 1024 || s.chars().any(char::is_control))
         || cfg.validate().is_err()
     {
-        cfg.password.zeroize();
         return Err(INVALID.into());
     }
-    Ok(cfg)
+    Ok(checked)
+}
+
+struct MailScope {
+    work_safe: bool,
+    work_only: bool,
+}
+
+impl MailScope {
+    fn current(engine: &UniSyncEngine) -> Self {
+        let spaces = engine.get_spaces_state();
+        Self {
+            work_safe: spaces.enabled && spaces.work_safe,
+            work_only: engine.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0,
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.work_safe || self.work_only
+    }
+}
+
+fn state(engine: &UniSyncEngine) -> Value {
+    let scope = MailScope::current(engine);
+    let enabled = engine.otp_config().enabled;
+    if scope.paused() || !enabled {
+        engine.stop_imap_watcher();
+    }
+    json!({
+        "device_id": engine.device_id().to_hex(),
+        "otp_enabled": enabled,
+        "running": engine.imap_watcher_running(),
+        "work_safe": scope.work_safe,
+        "work_only": scope.work_only,
+    })
 }
 
 fn diagnostic(result: Result<ImapTestResult, ImapError>) -> Value {
@@ -65,46 +153,46 @@ pub(crate) async fn handle(
     op: &str,
     args: Value,
 ) -> Result<Value, String> {
+    let args = MailRequest::from(args);
     let device = engine.device_id().to_hex();
     match op {
         "state" => {}
         "test" => {
-            let mut cfg = match config(args, &device, false) {
+            let paused = || json!({"verified": false, "issue": "Email codes require access to Personal Space."});
+            if MailScope::current(&engine).paused() {
+                engine.stop_imap_watcher();
+                return Ok(paused());
+            }
+            let cfg = match config(args, &device, false) {
                 Ok(cfg) => cfg,
                 Err(issue) => return Ok(json!({"verified": false, "issue": issue})),
             };
-            // Bound the entire operation, in addition to per-command timeouts.
-            let result = tokio::time::timeout(Duration::from_secs(30), test_imap_connection(&cfg))
-                .await
-                .unwrap_or(Err(ImapError::Timeout));
-            cfg.password.zeroize();
+            let result =
+                tokio::time::timeout(Duration::from_secs(30), test_imap_connection(&cfg.0))
+                    .await
+                    .unwrap_or(Err(ImapError::Timeout));
+            if MailScope::current(&engine).paused() {
+                engine.stop_imap_watcher();
+                return Ok(paused());
+            }
             return Ok(diagnostic(result));
         }
         "start" | "resume" => {
-            if !engine.otp_config().enabled {
-                engine.stop_imap_watcher();
-            } else {
-                // Preserve the watcher's seen-UID cache on foreground transitions.
-                let mut cfg = config(args, &device, true)?;
+            if engine.otp_config().enabled && !MailScope::current(&engine).paused() {
+                let mut account = config(args, &device, true)?;
+                // Keep the seen-UID cache when the same watcher is already active.
                 if op == "start" || !engine.imap_watcher_running() {
-                    engine.start_imap_watcher(cfg).map_err(|_| INVALID)?;
-                } else {
-                    cfg.password.zeroize();
-                }
-                // A concurrent change to the global OTP switch takes precedence.
-                if !engine.otp_config().enabled {
-                    engine.stop_imap_watcher();
+                    engine
+                        .start_imap_watcher(std::mem::take(&mut account.0))
+                        .map_err(|_| INVALID)?;
                 }
             }
         }
         "stop" => engine.stop_imap_watcher(),
         _ => return Err("Unknown mail operation.".into()),
     }
-    Ok(json!({
-        "device_id": device,
-        "otp_enabled": engine.otp_config().enabled,
-        "running": engine.imap_watcher_running(),
-    }))
+    // Recheck after starting, as scope and the master OTP switch may change.
+    Ok(state(&engine))
 }
 
 #[cfg(test)]
@@ -119,8 +207,8 @@ mod tests {
     #[test]
     fn watch_requires_opt_in_matching_profile_and_tls_even_on_loopback() {
         let cfg = config(sample(), "demo", true).unwrap();
-        assert!(cfg.use_tls && cfg.use_idle);
-        assert_eq!((cfg.port, cfg.mailbox.as_str()), (993, "INBOX"));
+        assert!(cfg.0.use_tls && cfg.0.use_idle);
+        assert_eq!((cfg.0.port, cfg.0.mailbox.as_str()), (993, "INBOX"));
         assert!(config(sample(), "other", true).is_err());
         let mut request = sample();
         request["enabled"] = json!(false);
@@ -129,6 +217,34 @@ mod tests {
         request["host"] = json!("127.0.0.1");
         request["use_tls"] = json!(false);
         assert!(config(request, "demo", false).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_labels_and_link_local_addresses() {
+        for host in [
+            "",
+            ".imap.test",
+            "imap..test",
+            "imap.test.",
+            "-bad.test",
+            "bad-.test",
+            "169.254.169.254",
+            "999.1.2.3",
+            "0.0.0.0",
+        ] {
+            assert!(!valid_host(host));
+        }
+        assert!(!valid_host(&format!("{}.test", "a".repeat(64))));
+        assert!(valid_host("imap-1.example.invalid"));
+        assert!(valid_host("192.168.1.20"));
+    }
+
+    #[test]
+    fn credential_moves_out_before_profile_or_input_validation() {
+        let request = MailRequest::from(sample());
+        assert_eq!(request.fields["password"], "");
+        assert!(!request.password.is_empty());
+        assert!(config(request, "unrelated", true).is_err());
     }
 
     #[test]
@@ -206,7 +322,24 @@ mod tests {
         master.enabled = true;
         engine.set_otp_config(master).unwrap();
         assert_eq!(request("resume").await.unwrap()["running"], true);
+        engine.set_work_safe(true).unwrap();
+        for op in ["state", "start", "resume"] {
+            let paused = request(op).await.unwrap();
+            assert_eq!(paused["work_safe"], true);
+            assert_eq!(paused["running"], false);
+        }
+        assert_eq!(request("test").await.unwrap()["verified"], false);
+        engine.set_work_safe(false).unwrap();
+        assert_eq!(request("resume").await.unwrap()["running"], true);
         assert_eq!(request("stop").await.unwrap()["running"], false);
+        engine
+            .set_device_space_role(engine.device_id(), unisync_core::DeviceSpaceRole::Work)
+            .await
+            .unwrap();
+        let blocked = request("resume").await.unwrap();
+        assert_eq!(blocked["work_only"], true);
+        assert_eq!(blocked["running"], false);
+        assert_eq!(request("test").await.unwrap()["verified"], false);
         engine.shutdown();
     }
 }
