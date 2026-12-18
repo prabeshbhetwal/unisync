@@ -108,3 +108,28 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
 }
+
+// Robolectric's own Maven downloader runs inside each test worker, outside the
+// Gradle cache restored by CI. Resolve the test SDKs once before starting JUnit.
+if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
+    // Match Robolectric 4.14.1's DefaultSdkProvider and the @Config SDKs in src/test.
+    val testSdks = listOf(
+        "9-robolectric-4913185-2-i7", // API 28
+        "11-robolectric-6757853-i7", // API 30
+        "14-robolectric-10818077-i7", // API 34
+        "15-robolectric-12650502-i7" // API 35
+    ).map { version ->
+        // Resolve separately so Gradle doesn't select only the newest Android version.
+        val sdk = dependencies.create("org.robolectric:android-all-instrumented:$version")
+        configurations.detachedConfiguration(sdk).apply { isTransitive = false }
+    }
+    val sdkDir = layout.buildDirectory.dir("robolectric-sdks")
+    val prepareRobolectricSdks by tasks.registering(Sync::class) {
+        from(testSdks)
+        into(sdkDir)
+    }
+    tasks.withType<Test>().configureEach {
+        dependsOn(prepareRobolectricSdks)
+        systemProperty("robolectric.dependency.dir", sdkDir.get().asFile.absolutePath)
+    }
+}
