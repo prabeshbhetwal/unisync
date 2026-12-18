@@ -1248,10 +1248,11 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        refreshed["batches"][0]["device_receipts"][0]["state"],
-        "Expired"
-    );
+    // The native clients represent expiry as a failed receipt with an explicit reason.
+    let receipt = &refreshed["batches"][0]["device_receipts"][0];
+    assert_eq!(receipt["state"], "Failed");
+    assert_eq!(receipt["error"], "expired");
+    assert_eq!(receipt["cancellable"], false);
 
     sender.delete_item(clip.id, true).await.unwrap();
     let retry = dispatch::handle(sender.clone(), "retry", json!({"dispatch_id":dispatch_id})).await;

@@ -2681,15 +2681,11 @@ impl UniSyncEngine {
         let decision = match timeout(TEAM_CONSENT_WAIT_TIMEOUT, consent_rx).await {
             Ok(Ok(d)) => d,
             Ok(Err(_)) => {
-                let status = if cancel_flag.load(Ordering::Acquire) {
-                    TeamDispatchStatus::Cancelled
-                } else {
-                    TeamDispatchStatus::Failed
-                };
-                let _ = self
-                    .storage
-                    .update_team_dispatch_status(dispatch_id, status, None, now_unix_ms());
-                self.update_batch_receipt_device(dispatch_id, |r| r.status = status);
+                // Cancellation owns the terminal state. Dropping its sender also
+                // wakes this waiter and must not erase a newer status or reason.
+                if !cancel_flag.load(Ordering::Acquire) {
+                    self.fail_outgoing_dispatch(dispatch_id, "Consent channel closed");
+                }
                 return;
             }
             Err(_) => {
