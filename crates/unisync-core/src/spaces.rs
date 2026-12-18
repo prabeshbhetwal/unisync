@@ -463,7 +463,7 @@ fn normalize_domain_host(raw: &str) -> &str {
         }
     }
     s = s.trim_end_matches('.');
-    if s.len() > 4 && s[..4].eq_ignore_ascii_case("www.") {
+    if s.len() > 4 && s.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("www.")) {
         s = &s[4..];
     }
     s

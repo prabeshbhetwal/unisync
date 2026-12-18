@@ -40,6 +40,7 @@ char *unisync_ffi_start_ios_with_options(const char *data_dir, const char *devic
                                          bool low_memory);
 char *unisync_ffi_stop_engine(void);
 char *unisync_ffi_get_status(void);
+char *unisync_ffi_workspace(const char *operation, const char *args_json);
 char *unisync_ios_get_clipboard_download_policy(void);
 char *unisync_ios_set_clipboard_download_policy(const char *mode, uint64_t limit_bytes,
                                                 bool apply_to_circle);

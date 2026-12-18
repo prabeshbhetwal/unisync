@@ -30,6 +30,10 @@ struct RootTabView: View {
             CirclePairingView()
                 .tabItem { Label("Circle", systemImage: "laptopcomputer.and.iphone") }
                 .tag(2)
+            WorkspaceHome()
+                .tabItem { Label("Teams", systemImage: "person.3") }
+                .badge(store.workspaceSummary?.pending ?? 0)
+                .tag(4)
             SettingsView()
                 .tabItem { Label("Settings", systemImage: "gearshape") }
                 .tag(3)

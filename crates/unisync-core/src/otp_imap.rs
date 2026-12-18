@@ -779,8 +779,8 @@ where
             .await
             {
                 Ok(()) => {}
-                Err(err) => {
-                    warn!("IMAP OTP watcher cycle error (will retry): {err}");
+                Err(_) => {
+                    warn!("IMAP OTP watcher cycle failed, retrying");
                 }
             }
 

@@ -120,6 +120,20 @@ struct PasteDetailSheet: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
+                if !hasUnsavedChanges && operation == nil && store.nativeReady {
+                    ClipSpaceControls(itemID: item.id) { dismiss() }
+                    Section("Workspace") {
+                        SyncClipMenu(itemID: item.id)
+                        NavigationLink("Send to Team") {
+                            TeamDispatchView(initialIDs: [item.id.uuidString]).navigationTitle("Send to Team")
+                        }
+                        NavigationLink("Copied Stack") {
+                            CopiedStackView(initialIDs: [item.id.uuidString]).navigationTitle("Copied Stack")
+                        }
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
                 if attachment {
                     Section("Actions") {
                         if !available {

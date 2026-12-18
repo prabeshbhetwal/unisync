@@ -263,6 +263,7 @@ class UniSyncForegroundService : Service() {
             UniSyncBridge.remotePastes.collect { item ->
                 val now = System.currentTimeMillis()
                 if (item.isOtp && !item.isExpired(now)) {
+                    if (!withContext(Dispatchers.IO) { UniSyncBridge.visibleInWorkspace(item.id) }) return@collect
                     OtpNotificationManager.postIncomingOtp(this@UniSyncForegroundService, item, now)
                     val otpCode = item.otpInfo?.normalizedCode
                     if (!otpCode.isNullOrBlank() &&
@@ -301,7 +302,8 @@ class UniSyncForegroundService : Service() {
                     allowsTextPaste = {
                         withContext(Dispatchers.IO) {
                             val allowed = runCatching {
-                                UniSyncBridge.clipboardDownloadPolicy().effective.allowsTextPaste
+                                UniSyncBridge.clipboardDownloadPolicy().effective.allowsTextPaste &&
+                                    UniSyncBridge.visibleInWorkspace(pending.item.id)
                             }.getOrDefault(false)
                             if (allowed) {
                                 val previewBytes = pending.item.previewText.encodeToByteArray().size.toLong()
@@ -459,6 +461,7 @@ class UniSyncForegroundService : Service() {
                     }.getOrDefault(false)
                     if (started) {
                         applyPersistedEngineSettings()
+                        org.unisync.android.ui.screens.MailCodes.resume(applicationContext)
                     }
                     started
                 }

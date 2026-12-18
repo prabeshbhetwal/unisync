@@ -2694,6 +2694,9 @@ impl UniSyncEngine {
         let data_dir = self.config.read().expect("cfg lock").data_dir.clone();
         save_otp_config_file(&data_dir, &sanitized)?;
         *self.otp_config.write().expect("otp cfg lock") = sanitized.clone();
+        if !sanitized.enabled {
+            self.stop_imap_watcher();
+        }
         Ok(sanitized)
     }
 
@@ -2871,6 +2874,10 @@ impl UniSyncEngine {
         })?;
         *self.imap_watcher.lock().expect("imap watcher lock") = Some(handle);
         Ok(())
+    }
+
+    pub fn imap_watcher_running(&self) -> bool {
+        self.imap_watcher.lock().expect("imap watcher lock").is_some()
     }
 
     /// Stops the local IMAP OTP watcher if running.

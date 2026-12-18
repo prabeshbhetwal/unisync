@@ -67,6 +67,8 @@ import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.WorkspacePage
+import org.unisync.android.ui.SyncClipMenu
 import org.unisync.android.ui.state.ClipFilter
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.buildPeerDeliveryBreakdown
@@ -109,6 +111,8 @@ fun ClipboardScreen(
     modifier: Modifier = Modifier,
     otpConfig: OtpConfig = OtpConfig(),
     activeOtpCount: Int = 0,
+    activeSpace: String? = null,
+    onWorkspace: (WorkspacePage, String?) -> Unit = { _, _ -> },
     listState: LazyListState = rememberLazyListState()
 ) {
     val c = UniSyncTheme.colors
@@ -143,6 +147,11 @@ fun ClipboardScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
+            if (activeSpace != null) {
+                TextButton(onClick = { onWorkspace(WorkspacePage.SPACES, null) }) {
+                    Text(activeSpace)
+                }
+            }
             UniSyncSearchField(
                 value = query,
                 onValueChange = onQueryChange,
@@ -342,6 +351,17 @@ fun ClipboardScreen(
         ClipDetailSheet(
             item = detailItem,
             thisDeviceId = thisDeviceId,
+            workspaceActions = {
+                SyncClipMenu(detailItem.id, peers, actions)
+                TextButton(onClick = {
+                    detailId = null
+                    onWorkspace(WorkspacePage.DISPATCH, detailItem.id)
+                }) { Text("Send to Team") }
+                TextButton(onClick = {
+                    detailId = null
+                    onWorkspace(WorkspacePage.STACK, detailItem.id)
+                }) { Text("Copied Stack") }
+            },
             onDismiss = { detailId = null },
             onCopy = {
                 if (detailItem.isOtp) {

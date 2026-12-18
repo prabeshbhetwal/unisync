@@ -79,6 +79,14 @@ struct SettingsView: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
+                Section("Workspace") {
+                    NavigationLink("Spaces") { SpacesView().navigationTitle("Spaces") }
+                    NavigationLink("Email codes") { MailCodesView().navigationTitle("Email codes") }
+                    NavigationLink("Storage & transfers") { StorageControlsView().navigationTitle("Storage & transfers") }
+                    NavigationLink("Encrypted backup") { VaultBackupView().navigationTitle("Encrypted backup") }
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
                 Section("Advanced") {
                     DisclosureGroup("Custom Relay Server") {
                         Text("Connect a self-hosted relay for offline syncing. The relay only sees encrypted data.")

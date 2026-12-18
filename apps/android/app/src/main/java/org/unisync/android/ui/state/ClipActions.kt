@@ -55,7 +55,11 @@ class ClipActions internal constructor(
         }
     }
 
-    private suspend fun hydrateText(item: PasteItem): Pair<String, String?> {
+    private suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
+        if (!withContext(Dispatchers.IO) { UniSyncBridge.visibleInWorkspace(item.id) }) {
+            message("This clip is no longer available in the current Space")
+            return null
+        }
         val previewBytes = item.previewText.encodeToByteArray().size.toLong()
         if (item.totalSizeBytes <= previewBytes && item.clipboardHtml == null) {
             return item.previewText to item.clipboardHtml
@@ -82,7 +86,7 @@ class ClipActions internal constructor(
             withAttachments(item) { performFileAction(it, FileAction.COPY, sourceItem = item) }
         } else {
             scope.launch {
-                val (fullText, fullHtml) = hydrateText(item)
+                val (fullText, fullHtml) = hydrateText(item) ?: return@launch
                 val ok = runCatching { context.writeTextClip("UniSync", fullText, fullHtml) }.isSuccess
                 if (ok) {
                     hapticConfirm()
@@ -97,7 +101,7 @@ class ClipActions internal constructor(
 
     fun copyAsPlainText(item: PasteItem) {
         scope.launch {
-            val (fullText, _) = hydrateText(item)
+            val (fullText, _) = hydrateText(item) ?: return@launch
             val ok = runCatching { context.writeTextClip("UniSync", fullText, html = null) }.isSuccess
             if (ok) {
                 hapticConfirm()
@@ -249,7 +253,7 @@ class ClipActions internal constructor(
             withAttachments(item) { performFileAction(it, FileAction.SHARE) }
         } else {
             scope.launch {
-                val (fullText, _) = hydrateText(item)
+                val (fullText, _) = hydrateText(item) ?: return@launch
                 if (runCatching { shareText(context, fullText) }.isFailure) {
                     hapticReject()
                     message("Couldn't share this clip")

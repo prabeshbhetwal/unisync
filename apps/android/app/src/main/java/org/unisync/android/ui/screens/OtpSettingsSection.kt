@@ -118,6 +118,7 @@ fun OtpSettingsSection(
             result.onSuccess { saved ->
                 OtpCaptureCoordinator.syncConfigPrefs(context, saved)
                 onOtpConfigUpdated(saved)
+                MailCodes.resume(context.applicationContext)
                 if (successToast != null) {
                     actions.confirmFeedback()
                     actions.message(successToast)

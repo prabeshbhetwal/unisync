@@ -220,6 +220,7 @@ object UniSyncBridge {
     private external fun nativeGetStatus(): String
     private external fun nativeRefreshConnectivity(): String
     private external fun nativeSearchItems(query: String, pinnedOnly: Boolean, limit: Int): String
+    private external fun nativeWorkspace(operation: String, args: String): String
     private external fun nativeCaptureText(
         text: String,
         html: String,
@@ -406,6 +407,20 @@ object UniSyncBridge {
         bumpStateVersion()
         return res
     }
+
+    /** Blocking, like the other engine calls. Arguments may contain credentials. */
+    fun workspace(operation: String, args: JSONObject = JSONObject()): JSONObject {
+        ensureLoaded()
+        val data = resultData(nativeWorkspace(operation, args.toString()))
+        if ((operation.startsWith("spaces.") && operation !in setOf("spaces.state", "spaces.item")) ||
+            operation == "backup.restore" || operation == "inbox.promote" || operation == "workspace.sync"
+        ) bumpStateVersion()
+        return data
+    }
+
+    internal fun visibleInWorkspace(id: String): Boolean = runCatching {
+        workspace("workspace.visible", JSONObject().put("item_id", id)).getBoolean("visible")
+    }.getOrDefault(false)
 
     fun searchItems(query: String = "", pinnedOnly: Boolean = false, limit: Int = 60): List<PasteItem> {
         if (!libraryLoaded) return emptyList()

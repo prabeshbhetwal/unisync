@@ -1269,6 +1269,17 @@ impl UniSyncEngine {
         Ok(out)
     }
 
+    /// Both sides need to recover the verification prompt after the app resumes.
+    pub fn pending_team_nearby_joins(&self) -> Vec<TeamNearbyJoinPrompt> {
+        self.team_runtime
+            .pending_nearby_joins
+            .lock()
+            .expect("pending nearby joins lock")
+            .values()
+            .map(|pending| pending.prompt.clone())
+            .collect()
+    }
+
     /// Lists all active, non-expired Team Circles with live member presence, roles, room codes,
     /// and pending Nearby Host Approval join requests.
     pub fn list_team_circles(&self) -> Result<Vec<TeamCircleView>, EngineError> {

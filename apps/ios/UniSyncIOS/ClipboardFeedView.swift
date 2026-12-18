@@ -39,6 +39,7 @@ struct ClipboardFeedView: View {
     @State private var detail: PasteItem?
     @State private var shareItem: PasteItem?
     @State private var selecting = false
+    @State private var workspaceSelection: WorkspaceSelection?
     @State private var importing = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
@@ -82,7 +83,16 @@ struct ClipboardFeedView: View {
                     smartViewsBar
                 }
             }
-            .navigationTitle("Clipboard")
+            .navigationTitle(store.workspaceSummary?.spaceTitle ?? "Clipboard")
+            .sheet(item: $workspaceSelection) { selection in
+                NavigationStack {
+                    selection.destination.toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { workspaceSelection = nil }
+                        }
+                    }
+                }
+            }
             .searchable(text: $store.query, prompt: "Search \(store.filter.title.lowercased())")
             .onChange(of: store.filter) { _, _ in
                 store.selected = []
@@ -94,6 +104,12 @@ struct ClipboardFeedView: View {
                 e2eeToolbarItem(placement: .topBarLeading, status: store.circle)
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if selecting {
+                        Menu {
+                            workspaceActions(store.selected)
+                        } label: {
+                            Label("Workspace", systemImage: "ellipsis.circle")
+                        }
+                        .disabled(store.selected.isEmpty)
                         if selectedHasOfflineCandidate {
                             Button("Keep Offline") {
                                 store.keepSelectedOffline()
@@ -654,7 +670,18 @@ struct ClipboardFeedView: View {
     // MARK: - Helpers & Context Menus
 
     @ViewBuilder
+    private func workspaceActions(_ ids: [UUID]) -> some View {
+        Button("Send to Team", systemImage: "paperplane") {
+            workspaceSelection = WorkspaceSelection(stack: false, items: ids)
+        }
+        Button("Copied Stack", systemImage: "square.stack") {
+            workspaceSelection = WorkspaceSelection(stack: true, items: ids)
+        }
+    }
+
+    @ViewBuilder
     private func itemContextMenu(for item: PasteItem) -> some View {
+        workspaceActions([item.id])
         if item.isOtp {
             Button("Auto-Fill & Burn", systemImage: "bolt.fill") { store.copyAndBurnOtp(item) }
             Button("Copy Code", systemImage: "doc.on.doc") { store.copyOtp(item) }

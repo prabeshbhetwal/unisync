@@ -27,6 +27,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     @Published var items: [PasteItem] = []
+    @Published private(set) var workspaceSummary: WorkspaceSummary?
     @Published var circle = CircleStatus()
     @Published private(set) var nearbyDevices: [NativeNearbyDevice] = []
     @Published private(set) var nearbyPairing: NativeNearbyPairing?
@@ -576,6 +577,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 self.refresh()
                 self.startPresencePoll()
                 self.drainSharedQueue()
+                await MailCodes.resume()
             case .failure(let error):
                 if error is CancellationError { return }
                 self.nativeState = .failed
@@ -614,6 +616,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 startNativeEngine(isInitialLaunch: false)
             } else {
                 noteForeground()
+                if nativeReady { Task { await MailCodes.resume() } }
             }
             publishRuntimeSnapshot(active: true)
         } else {
@@ -810,9 +813,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         bridge.clipboardDownloadPolicy(),
                         bridge.listActiveOtps(),
                         bridge.getOtpConfig(),
-                        bridge.smartLensCounts()
+                        bridge.smartLensCounts(),
+                        bridge.workspace("workspace.summary", "{}")
                     )
                 }.value
+
+                if let summary: WorkspaceSummary = try? Self.decode(responses.7), summary != self.workspaceSummary {
+                    self.workspaceSummary = summary
+                }
 
                 if let policyState: ClipboardDownloadPolicyState = try? Self.decode(responses.3) {
                     if policyState != self.clipboardPolicyState {
@@ -841,7 +849,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 do {
                     let records: [NativeRecord] = try Self.decode(responses.0)
                     let items = records.map(\.item)
-                    if items != self.items { self.items = items }
+                    if items != self.items {
+                        self.items = items
+                        let visible = Set(items.map(\.id))
+                        self.selected.removeAll { !visible.contains($0) }
+                        if let shown = self.arrival, !visible.contains(shown.item.id) {
+                            self.dismissArrival()
+                        }
+                    }
                     if self.appActive, let arrival, self.pendingArrival == arrival,
                        let item = items.first(where: { $0.id == arrival.id }) {
                         self.presentArrival(item)
@@ -855,6 +870,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         }
                     }
                 } catch {
+                    self.items = []
+                    self.activeOtps = []
+                    self.selected = []
+                    self.smartLensCounts = .empty
+                    self.dismissArrival()
                     self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
                 }
 
@@ -1284,6 +1304,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             do {
                 let saved: OtpConfig = try Self.decode(response)
                 self.otpConfig = saved
+                await MailCodes.resume()
             } catch {
                 self.message = "Could not save OTP settings: \(error.localizedDescription)"
             }
@@ -1846,6 +1867,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         plainText: Bool,
         canWriteText: () -> Bool = { true }
     ) async throws {
+        if nativeMode {
+            _ = try await MobileWorkspace.request("workspace.visible", ["item_id": item.id.uuidString])
+        }
         let pasteboard = UIPasteboard.general
         switch item.type {
         case .file:

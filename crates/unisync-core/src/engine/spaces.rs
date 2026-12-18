@@ -785,6 +785,26 @@ impl UniSyncEngine {
         profile_mask
     }
 
+    /// A bridge may be valid for replication while Work Safe still hides its source.
+    pub fn item_in_active_space(&self, item_id: Uuid) -> Result<bool, EngineError> {
+        let state = self.get_spaces_state();
+        if !state.enabled {
+            return Ok(true);
+        }
+        let target = if state.work_safe {
+            SpaceId::Work
+        } else if let Some(space) = state.active_scope.to_space_id() {
+            space
+        } else {
+            return Ok(true);
+        };
+        let Some((source, _)) = self.storage.get_item_space(item_id)? else {
+            return Ok(false);
+        };
+        Ok(source == target || (!state.work_safe && self.active_bridge_grant(item_id, now_unix_ms())
+            .is_some_and(|grant| grant.source_space == source && grant.target_space == target)))
+    }
+
     /// Returns an active, unexpired `BridgedItemEnvelope` for `item_id` if one exists.
     pub(super) fn active_bridge_grant(&self, item_id: Uuid, now_ms: u64) -> Option<BridgedItemEnvelope> {
         self.spaces_runtime

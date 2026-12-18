@@ -376,7 +376,8 @@ fun ClipDetailSheet(
     receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
     onOpenReceipts: (() -> Unit)? = null,
     onCopyCleanUrl: (() -> Unit)? = null,
-    onRaiseDownloadLimit: (() -> Unit)? = null
+    onRaiseDownloadLimit: (() -> Unit)? = null,
+    workspaceActions: @Composable () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val kind = item.kind()
@@ -455,6 +456,11 @@ fun ClipDetailSheet(
                 onDraftChange = { draft = it },
                 onCopyValue = onCopyValue
             )
+
+            if (!editing) {
+                org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
+                FlowRow { workspaceActions() }
+            }
 
             item.detectedEntities
                 .filter { it.kind == DetectedEntityKind.JWT }
