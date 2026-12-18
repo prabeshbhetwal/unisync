@@ -23,7 +23,7 @@ env:
 
 jobs:
   lint:
-    name: Desktop typecheck and unit tests
+    name: Frontend builds and unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -32,13 +32,21 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock') }}
+          key: bun-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock', 'apps/web/bun.lock') }}
       - name: Verify desktop frontend
         working-directory: apps/desktop
         run: |
           bun install --frozen-lockfile
           bun run build
           bun test
+      - name: Verify web companion
+        working-directory: apps/web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          bun test
+      - name: Verify extension
+        run: node --test apps/extension/tests/*.test.mjs
       - run: node apps/android/tools/static-audit.mjs
 
   rust-test:
@@ -136,7 +144,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock') }}
+          key: bun-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock', 'apps/web/bun.lock') }}
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
         run: |
