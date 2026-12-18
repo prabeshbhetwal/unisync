@@ -1161,13 +1161,11 @@ export function SettingsModal({
                   <AppearanceControls value={appearance} change={changeAppearance} />
                 </div>
 
-                <div className="settings-card">
+                <div className="settings-card retention-card">
                   <div className="ws-section-head">
                     <strong>Vault Retention &amp; Storage</strong>
                   </div>
                   <form
-                    className="ws-field-grid"
-                    style={{ alignItems: "end" }}
                     onSubmit={e => {
                       e.preventDefault();
                       const days = Math.max(1, Math.min(365, Math.round(Number(ttlDays) || 7)));
@@ -1185,7 +1183,7 @@ export function SettingsModal({
                       <span>Storage limit (MB)</span>
                       <input type="number" min={128} max={102400} value={maxMb} onChange={e => setMaxMb(e.target.value)} />
                     </label>
-                    <button type="submit" className="btn sm">Save Policy</button>
+                    <button type="submit" className="btn">Save Policy</button>
                   </form>
                   <div className="ws-settings-divider" />
                   <div className="setting-row">
@@ -1193,7 +1191,7 @@ export function SettingsModal({
                       <span>Clear unpinned clipboard history</span>
                       <small>Includes 60-second undo grace window.</small>
                     </span>
-                    <button type="button" className="btn sm rose" onClick={removeUnpinned}>
+                    <button type="button" className="btn rose" onClick={removeUnpinned}>
                       <TrashIcon size={12} /> Clear Unpinned…
                     </button>
                   </div>
