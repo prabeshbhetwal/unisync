@@ -329,7 +329,130 @@ pub(super) fn apply_pending(
     Ok(rec)
 }
 
+// Use the stored Space, never the shelf's temporary cross-Space grants. Incoming
+// bridge copies are temporary as well. Keep the preview and write predicates identical.
+const LOCAL_CLEAR_FILTER: &str = "space_id = ?1 AND received_bridge = 0
+    AND is_deleted = 0 AND local_only_deleted = 0 AND is_pinned = 0
+    AND is_otp = 0 AND otp_normalized_code IS NULL
+    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)";
+
+fn stale_clear() -> StorageError {
+    StorageError::Replication("Space or clipboard history changed. Review again.".into())
+}
+
+fn local_clear_snapshot(
+    tx: &Transaction<'_>,
+    state: &crate::SpacesState,
+    now: i64,
+) -> Result<(SpaceId, Vec<Uuid>, String), StorageError> {
+    let space = Storage::local_clear_space(state).ok_or_else(stale_clear)?;
+    // Another process sharing the vault may have changed the persisted scope.
+    let persisted: Option<String> = tx
+        .query_row(
+            "SELECT value FROM kv_config WHERE key = 'spaces_state_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = persisted {
+        let saved: serde_json::Value = serde_json::from_str(&raw).map_err(|_| stale_clear())?;
+        if saved["enabled"] != state.enabled
+            || saved["work_safe"] != false
+            || saved["active_scope"] != state.active_scope.as_str()
+        {
+            return Err(stale_clear());
+        }
+    } else if state.enabled || state.active_scope != crate::SpaceScope::Both {
+        return Err(stale_clear());
+    }
+
+    // Hash one record at a time, including version, edits and metadata. Only the
+    // count, scope and opaque digest leave storage during preview.
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"unisync-local-clear-v1");
+    digest.update(&[state.enabled as u8, space.as_u8()]);
+    digest.update(state.active_scope.as_str().as_bytes());
+    let mut stmt = tx.prepare(&format!(
+        "SELECT id, record_cbor FROM paste_items WHERE {LOCAL_CLEAR_FILTER} ORDER BY id"
+    ))?;
+    let mut rows = stmt.query(params![space.as_u8(), now])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|_| stale_clear())?;
+        let value = row.get_ref(1)?;
+        let record = value.as_blob().map_err(|_| stale_clear())?;
+        digest.update(id.as_bytes());
+        digest.update(&(record.len() as u64).to_le_bytes());
+        digest.update(record);
+        ids.push(id);
+    }
+    Ok((space, ids, digest.finalize().to_hex().to_string()))
+}
+
 impl Storage {
+    /// Clearing requires one concrete Space. With Spaces off, only Personal is eligible.
+    pub fn local_clear_space(state: &crate::SpacesState) -> Option<SpaceId> {
+        if state.work_safe {
+            None
+        } else if state.enabled {
+            state.active_scope.to_space_id()
+        } else {
+            Some(SpaceId::Personal)
+        }
+    }
+
+    pub fn preview_clear_unpinned_local(
+        &self,
+        state: &crate::SpacesState,
+    ) -> Result<(SpaceId, usize, String), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let (space, ids, token) = local_clear_snapshot(&tx, state, super::now_unix_ms() as i64)?;
+        tx.commit()?;
+        Ok((space, ids.len(), token))
+    }
+
+    /// The engine holds the Spaces read guard through commit. No replica state
+    /// or outbox mutation is created, just as with a single local-only delete.
+    pub(crate) fn clear_unpinned_local(
+        &self,
+        state: &crate::SpacesState,
+        token: &str,
+        hlc: HlcTimestamp,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = super::now_unix_ms() as i64;
+        let (space, ids, current) = local_clear_snapshot(&tx, state, now)?;
+        if ids.is_empty() || current != token {
+            return Err(stale_clear());
+        }
+        // FTS item_id is unindexed. Delete the batch with one scan.
+        tx.execute(
+            &format!(
+                "DELETE FROM paste_fts WHERE item_id IN
+                (SELECT id FROM paste_items WHERE {LOCAL_CLEAR_FILTER})"
+            ),
+            params![space.as_u8(), now],
+        )?;
+        let changed = tx.execute(
+            &format!(
+                "UPDATE paste_items SET local_only_deleted = 1,
+                deleted_at_ms = COALESCE(deleted_at_ms, ?2) WHERE {LOCAL_CLEAR_FILTER}"
+            ),
+            params![space.as_u8(), now],
+        )?;
+        if changed != ids.len() {
+            return Err(stale_clear());
+        }
+        for &id in &ids {
+            live::clear_live_offers(&tx, id)?;
+        }
+        update_cursor(&tx, hlc.node_id, hlc)?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
     pub fn restored_clock(&self, node: DeviceId) -> Result<crate::clock::HlcClock, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let max: Option<(i64, i64)> = conn
@@ -924,5 +1047,119 @@ impl Storage {
             params![route, sequence],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod local_clear_tests {
+    use super::*;
+    use crate::SpacesState;
+
+    #[test]
+    fn local_clear_rolls_back_indexes_and_offers_and_never_changes_circle_replicas() {
+        let db = Storage::open_in_memory(&[7; 32]).unwrap();
+        let author = DeviceId([1; 16]);
+        let peer = DeviceId([2; 16]);
+        let hlc = HlcTimestamp::new(100, 0, author);
+        for text in ["synthetic alpha", "synthetic beta"] {
+            let record = PasteRecord {
+                id: Uuid::new_v4(),
+                origin_device_id: author,
+                created_hlc: hlc,
+                updated_hlc: hlc,
+                primary_type: PasteType::Text,
+                content_hash: *blake3::hash(text.as_bytes()).as_bytes(),
+                representations: vec![PasteRepresentation {
+                    rep_type: PasteType::Text,
+                    mime_type: "text/plain".into(),
+                    inline_data: Some(text.as_bytes().to_vec()),
+                    blob_ref: None,
+                    size_bytes: text.len() as u64,
+                }],
+                source_app_id: None,
+                source_app_name: None,
+                is_code_snippet: false,
+                code_language: None,
+                color_info: None,
+                is_pinned: false,
+                is_deleted: false,
+                tags: vec![],
+                ocr_text: None,
+                url_title: None,
+                total_size_bytes: text.len() as u64,
+                expires_at_ms: None,
+                relay_seen: vec![],
+                otp_info: None,
+            };
+            db.insert_paste_with_offers(
+                &record,
+                &[],
+                true,
+                SharingScope::Circle,
+                &[peer],
+                Some("synthetic"),
+            )
+            .unwrap();
+        }
+        let counts = || -> (i64, i64, i64, i64) {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT count(*) FROM paste_fts),
+                        (SELECT count(*) FROM replica_live_offer),
+                        (SELECT count(*) FROM browser_relay_offer),
+                        (SELECT count(*) FROM paste_items WHERE local_only_deleted = 1
+                            AND is_deleted = 0 AND deleted_at_ms IS NOT NULL)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap()
+        };
+        let state = SpacesState::default();
+        let (_, count, token) = db.preview_clear_unpinned_local(&state).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(counts(), (2, 2, 2, 0));
+        let next = HlcTimestamp::new(200, 0, author);
+        // Simulate another process enabling Work Safe behind a stale engine.
+        db.write_config(
+            "spaces_state_v1",
+            r#"{"enabled":true,"active_scope":"work","work_safe":true}"#,
+        )
+        .unwrap();
+        assert!(db.preview_clear_unpinned_local(&state).is_err());
+        assert!(db.clear_unpinned_local(&state, &token, next).is_err());
+        db.write_config(
+            "spaces_state_v1",
+            r#"{"enabled":false,"active_scope":"both","work_safe":false}"#,
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt_clear BEFORE INSERT ON peer_cursors
+             BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+            )
+            .unwrap();
+        assert!(db.clear_unpinned_local(&state, &token, next).is_err());
+        assert_eq!(counts(), (2, 2, 2, 0));
+        assert_eq!(db.get_sync_cursors().unwrap(), vec![(author, hlc)]);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER interrupt_clear")
+            .unwrap();
+        let cleared = db.clear_unpinned_local(&state, &token, next).unwrap();
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(counts(), (0, 0, 0, 2));
+        assert_eq!(db.get_sync_cursors().unwrap(), vec![(author, next)]);
+        assert!(db.clear_unpinned_local(&state, &token, next).is_err());
+        let mut conn = db.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        for id in cleared {
+            let replica = replica_state(&tx, id).unwrap().unwrap();
+            assert!(!replica.base.is_deleted && replica.mutations.is_empty());
+        }
     }
 }

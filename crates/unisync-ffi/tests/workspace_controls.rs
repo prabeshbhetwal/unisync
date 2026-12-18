@@ -6,9 +6,10 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 use tempfile::tempdir;
 use unisync_core::{
-    now_unix_ms, ClipboardProbe, EngineConfig, TransferStatus, UniSyncEngine, MAX_PAIRING_FAILURES,
+    now_unix_ms, ClipboardProbe, EngineConfig, SpaceScope, TransferStatus, UniSyncEngine,
+    MAX_PAIRING_FAILURES,
 };
-use unisync_protocol::{PairingMode, PlatformKind};
+use unisync_protocol::{OtpChannel, OtpInfo, PairingMode, PlatformKind, SpaceId};
 use uuid::Uuid;
 
 fn config(dir: &Path) -> EngineConfig {
@@ -28,6 +29,97 @@ fn config(dir: &Path) -> EngineConfig {
 
 async fn call(engine: &Arc<UniSyncEngine>, op: &str, args: Value) -> Result<Value, String> {
     controls::handle(Arc::clone(engine), op, args).await
+}
+
+#[tokio::test]
+async fn local_clear_requires_current_confirmed_preview_and_never_crosses_spaces() {
+    const PREVIEW: &str = "preview_clear_unpinned_local";
+    const CLEAR: &str = "clear_unpinned_local";
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(config(dir.path())).await.unwrap();
+    async fn capture(engine: &Arc<UniSyncEngine>, text: &str) -> Uuid {
+        engine
+            .capture_manual_text(text.into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    }
+    let personal = capture(&engine, "synthetic personal").await;
+    let work = capture(&engine, "synthetic other space").await;
+    engine
+        .storage()
+        .set_item_space(work, SpaceId::Work, true)
+        .unwrap();
+    let mut otp = engine.storage().get_item(personal).unwrap().unwrap();
+    otp.id = Uuid::new_v4();
+    otp.otp_info = Some(OtpInfo {
+        code: "000000".into(),
+        normalized_code: "000000".into(),
+        service_name: None,
+        domain_hint: None,
+        channel: OtpChannel::Clipboard,
+        sender_label: None,
+        confidence: 100,
+        consumed_at_ms: None,
+    });
+    engine
+        .storage()
+        .insert_or_merge_paste(&otp, &[], false)
+        .unwrap();
+    let preview = call(&engine, PREVIEW, json!({})).await.unwrap();
+    assert_eq!(preview["space"], "Personal");
+    assert_eq!(preview["count"], 1);
+    assert!(call(&engine, CLEAR, json!({"token":preview["token"]}))
+        .await
+        .is_err());
+    assert!(call(&engine, CLEAR, json!({"confirm":true})).await.is_err());
+    let old = json!({"confirm":true,"token":preview["token"]});
+    engine.set_spaces_enabled(true).unwrap();
+    assert!(call(&engine, PREVIEW, json!({})).await.is_err());
+    engine.set_active_space_scope(SpaceScope::Personal).unwrap();
+    assert!(call(&engine, CLEAR, old).await.is_err());
+    async fn review(engine: &Arc<UniSyncEngine>) -> Value {
+        let p = call(engine, PREVIEW, json!({})).await.unwrap();
+        json!({"confirm":true,"token":p["token"]})
+    }
+    let before_change = review(&engine).await;
+    engine.set_active_space_scope(SpaceScope::Work).unwrap();
+    assert!(call(&engine, CLEAR, before_change).await.is_err());
+    let before_lock = review(&engine).await;
+    engine.set_work_safe(true).unwrap();
+    assert!(call(&engine, PREVIEW, json!({})).await.is_err());
+    assert!(call(&engine, CLEAR, before_lock).await.is_err());
+    engine.set_work_safe(false).unwrap();
+    engine.set_active_space_scope(SpaceScope::Personal).unwrap();
+
+    let before_insert = review(&engine).await;
+    let added = capture(&engine, "synthetic addition").await;
+    assert!(call(&engine, CLEAR, before_insert).await.is_err());
+    let before_edit = review(&engine).await;
+    assert!(engine
+        .edit_text(personal, "synthetic revision".into(), None)
+        .await
+        .unwrap());
+    assert!(call(&engine, CLEAR, before_edit).await.is_err());
+    let before_pin = review(&engine).await;
+    assert!(engine.set_pinned(added, true).await.unwrap());
+    assert!(call(&engine, CLEAR, before_pin).await.is_err());
+    for id in [personal, work, otp.id, added] {
+        assert!(engine.storage().is_clipboard_item_visible(id).unwrap());
+    }
+    let confirmed = review(&engine).await;
+    let result = call(&engine, CLEAR, confirmed.clone()).await.unwrap();
+    assert_eq!(result["cleared_count"], 1);
+    assert!(!engine
+        .storage()
+        .is_clipboard_item_visible(personal)
+        .unwrap());
+    assert!(call(&engine, CLEAR, confirmed).await.is_err());
+    for id in [work, otp.id, added] {
+        assert!(engine.storage().is_clipboard_item_visible(id).unwrap());
+    }
+    engine.shutdown();
 }
 
 #[test]

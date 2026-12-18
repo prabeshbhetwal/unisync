@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use unisync_core::{
-    now_unix_ms, EngineConfig, TransferStatus, UniSyncEngine, MAX_PAIRING_FAILURES,
+    now_unix_ms, EngineConfig, Storage, TransferStatus, UniSyncEngine, MAX_PAIRING_FAILURES,
 };
 use unisync_protocol::PlatformKind;
 use uuid::Uuid;
@@ -19,6 +19,7 @@ const MIB: u64 = 1_048_576;
 const INVALID_POLICY: &str = "Use 1–365 days and 128–102400 MiB.";
 const UNAVAILABLE: &str = "Saved storage settings are unreadable or unsupported.";
 const LOCKED: &str = "Turn off Work Safe to manage retention across all Spaces.";
+const REVIEW_AGAIN: &str = "Check your active Space and review the unpinned history again.";
 // Serialize the disk commit and live update, including across view recreation.
 static MAINTENANCE: Mutex<()> = Mutex::new(());
 
@@ -111,7 +112,8 @@ fn disk_bytes(path: &Path) -> Option<u64> {
 fn status(engine: &UniSyncEngine) -> Value {
     let (dir, downloads) = engine.storage_directories();
     let policy = Policy::load(&dir);
-    let work_safe = engine.get_spaces_state().work_safe;
+    let spaces = engine.get_spaces_state();
+    let work_safe = spaces.work_safe;
     let storage = if work_safe {
         Value::Null
     } else {
@@ -155,6 +157,7 @@ fn status(engine: &UniSyncEngine) -> Value {
         .count();
     json!({
         "work_safe": work_safe,
+        "clear_space": Storage::local_clear_space(&spaces).map(|s| s.display_label()),
         "policy": settings,
         "storage": storage,
         "transfers": {
@@ -170,10 +173,27 @@ fn apply(engine: &UniSyncEngine, op: &str, args: &Value) -> Result<Value, &'stat
     if op == "status" {
         return Ok(status(engine));
     }
+    if op == "preview_clear_unpinned_local" {
+        let (space, count, token) = engine
+            .storage()
+            .preview_clear_unpinned_local(&engine.get_spaces_state())
+            .map_err(|_| REVIEW_AGAIN)?;
+        return Ok(json!({"space": space.display_label(), "count": count, "token": token}));
+    }
     if args["confirm"] != true {
         return Err("Confirm this action first.");
     }
     let mut result = match op {
+        "clear_unpinned_local" => {
+            let token = args["token"]
+                .as_str()
+                .filter(|s| s.len() == 64)
+                .ok_or(REVIEW_AGAIN)?;
+            let cleared = engine
+                .clear_unpinned_local(token)
+                .map_err(|_| REVIEW_AGAIN)?;
+            json!({"cleared_count": cleared})
+        }
         "set_policy" | "run_gc" => {
             if engine.get_spaces_state().work_safe {
                 return Err(LOCKED);

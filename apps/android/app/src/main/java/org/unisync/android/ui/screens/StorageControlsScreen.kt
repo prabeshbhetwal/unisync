@@ -65,6 +65,7 @@ internal data class RetentionPolicy(val days: Int, val limitMiB: Int) {
 
 internal data class StorageSnapshot(
     val workSafe: Boolean,
+    val clearSpace: String?,
     val policy: RetentionPolicy?,
     val database: Long?,
     val attachments: Long?,
@@ -83,6 +84,7 @@ internal data class StorageSnapshot(
             val transfers = data.getJSONObject("transfers")
             return StorageSnapshot(
                 workSafe,
+                data.optString("clear_space").takeIf { !workSafe && (it == "Personal" || it == "Work") },
                 data.optJSONObject("policy")?.let {
                     RetentionPolicy.parse(it.optString("media_ttl_days"), it.optString("max_storage_mb"))
                 },
@@ -91,6 +93,23 @@ internal data class StorageSnapshot(
                 transfers.getInt("finished_count"), transfers.getInt("failed_count"),
                 data.getInt("max_pairing_failures")
             )
+        }
+    }
+}
+
+internal data class LocalClearPreview(val space: String, val count: Int, private val token: String) {
+    val title: String
+        get() = "Clear $count unpinned ${if (count == 1) "clip" else "clips"} from $space?"
+
+    fun confirmation() = JSONObject().put("confirm", true).put("token", token)
+
+    companion object {
+        fun parse(data: JSONObject, expectedSpace: String): LocalClearPreview {
+            val space = data.getString("space")
+            val count = data.getInt("count")
+            val token = data.getString("token")
+            require(space == expectedSpace && count >= 0 && token.length == 64)
+            return LocalClearPreview(space, count, token)
         }
     }
 }
@@ -138,6 +157,7 @@ fun StorageControlsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val ready = engineState == UniSyncForegroundService.EngineState.READY
     var current by remember { mutableStateOf<StorageSnapshot?>(null) }
     var pending by remember { mutableStateOf<StorageAction?>(null) }
+    var clearPreview by remember(ready) { mutableStateOf<LocalClearPreview?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var daysDraft by rememberSaveable { mutableStateOf<String?>(null) }
@@ -179,12 +199,62 @@ fun StorageControlsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         }
     }
 
+    fun clearHistory(confirmed: LocalClearPreview? = null) {
+        val space = current?.clearSpace ?: return
+        if (!ready || busy) return
+        focus.clearFocus()
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                if (confirmed == null) {
+                    val preview = withContext(Dispatchers.IO) {
+                        LocalClearPreview.parse(UniSyncBridge.workspace("controls.preview_clear_unpinned_local"), space)
+                    }
+                    if (preview.count == 0) actions.message("No eligible clips in $space.")
+                    else clearPreview = preview
+                } else {
+                    val result = withContext(Dispatchers.IO) {
+                        UniSyncBridge.workspace("controls.clear_unpinned_local", confirmed.confirmation())
+                    }
+                    current = StorageSnapshot.parse(result.getJSONObject("status"))
+                    actions.message("Cleared unpinned history from $space on this device.")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                actions.rejectFeedback()
+                actions.message("Couldn’t clear history. Refresh and review the current Space again.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     // Avoid recursively measuring files for every transfer progress callback.
     LaunchedEffect(ready) {
         if (ready) request() else {
             current = null
             pending = null
         }
+    }
+
+    clearPreview?.let { preview ->
+        AlertDialog(
+            onDismissRequest = { clearPreview = null },
+            containerColor = colors.surface.floating,
+            title = { Text(preview.title) },
+            text = {
+                Text("This removes history only on this device, including tagged clips and offline copies. Pinned clips, one-time codes and other devices are unaffected. This can’t be undone.")
+            },
+            dismissButton = { TextButton(onClick = { clearPreview = null }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton(
+                    enabled = ready && !busy && current?.clearSpace == preview.space,
+                    onClick = { clearPreview = null; clearHistory(preview) }
+                ) { Text("Clear on this device", color = colors.status.danger.fg) }
+            }
+        )
     }
 
     pending?.let { action ->
@@ -252,6 +322,18 @@ fun StorageControlsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         }
                         Text(RETENTION_WARNING, style = MaterialTheme.typography.bodySmall, color = colors.text.secondary)
                         MaintenanceButton(StorageAction.CLEAN, !busy && !dirty) { pending = it }
+                    }
+                }
+            }
+        }
+        SettingsGroup("Clipboard history", UniSyncIcons.LocalOnly) {
+            when {
+                state.workSafe -> SettingRow("Turn off Work Safe to clear history.")
+                state.clearSpace == null -> SettingRow("Select Personal or Work in Spaces to clear history.")
+                else -> {
+                    SettingRow("${state.clearSpace} on this device", subtitle = "Pinned clips and one-time codes are kept.")
+                    OutlinedButton(onClick = { clearHistory() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                        Text("Clear unpinned history…")
                     }
                 }
             }
