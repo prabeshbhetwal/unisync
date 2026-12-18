@@ -629,7 +629,6 @@ fn resolve_item_dto(
     clip_id: Uuid,
     enqueued_at_ms: u64,
     position: usize,
-    is_next: bool,
     now_ms: u64,
 ) -> Result<StackItemDto, String> {
     let rec = match classify_clip(engine, clip_id)? {
@@ -641,7 +640,7 @@ fn resolve_item_dto(
                 entry_id: entry_id.to_string(),
                 clip_id: String::new(),
                 position,
-                is_next,
+                is_next: false,
                 enqueued_at_ms,
                 available: false,
                 stale: !hidden,
@@ -679,7 +678,7 @@ fn resolve_item_dto(
         entry_id: entry_id.to_string(),
         clip_id: clip_id.to_string(),
         position,
-        is_next,
+        is_next: false,
         enqueued_at_ms,
         available: true,
         stale: false,
@@ -749,7 +748,6 @@ fn hydrate_state(
             entry.clip_id,
             entry.enqueued_at_ms,
             idx + 1,
-            false,
             now_ms,
         )?;
         if dto.stale {
@@ -790,7 +788,6 @@ fn hydrate_state(
                     staged.clip_id,
                     staged.enqueued_at_ms,
                     0,
-                    false,
                     now_ms,
                 )?;
                 (Some(dto), Some(staged.staged_at_ms))

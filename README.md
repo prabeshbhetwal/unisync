@@ -33,14 +33,14 @@ On mobile, open **Teams → Teams & members** to create or join a room. Review o
 
 The same tab contains **Spaces**, **Quick Shelf** and **Copied Stack**. Work Safe hides Personal clips. App-based routing works only when the capture source supplies an app identifier. To paste several items, copy the next item from the stack and paste it in the destination app. Long-press the Android launcher icon or use iOS Shortcuts to open the shelf, inbox or stack directly.
 
-In **Settings**, manage retention, email codes and encrypted backups. Restoring a history backup merges clips into the current profile. Archives omit Space assignments, so new records enter Personal. The backup does not replace device credentials or Team membership.
+In **Settings**, manage retention, email codes and encrypted backups. Email codes go to Personal even when the foreground filter is Work. Work Safe and Work-only devices pause mail capture. Restoring a history backup merges clips into the current profile. Archives omit Space assignments, so new records enter Personal. The backup does not replace device credentials or Team membership.
 
 Desktop integrations that run external programs, host a local MCP server, register browser native messaging, intercept system-wide keys or simulate paste into other apps remain desktop features. Mobile clients use the system share sheet and shortcuts. Opening a tool or revealing hidden content does not change capture and sync preferences.
 
 ## Background clipboard and downloads
 
 - On macOS, Windows, and Linux, closing the UniSync window leaves sync running in the menu bar or system tray. Choose **Quit UniSync** to stop it. **Start at login** is available in Settings.
-- On Android 10 and later, background sync keeps paired devices connected. [Android limits clipboard reads](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data) to the focused app or the selected keyboard. To send a photo with your usual keyboard, choose **Gallery → Share → UniSync**. If you already copied it, tap **Sync Clipboard** in Quick Settings or open UniSync and choose **Capture → Grab current clipboard now**.
+- On Android 10 and later, background sync keeps paired devices connected. [Android limits clipboard reads](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data) to the focused app or the selected keyboard. To send a photo with your usual keyboard, choose **Gallery → Share → UniSync**. If you already copied it, tap **Sync Clipboard** in Quick Settings or tap the lightning button on UniSync’s Clipboard tab.
 - On iPhone and iPad, use **Share → UniSync** (even when closed via the App Group Share Extension) or tap **Paste** inside UniSync.
 - In **Clipboard & Sync**, choose **Off (history only)**, **Text and links only**, or **Text + attachments**. New desktop and mobile rules allow automatic downloads up to **100 MB** per copied selection. Existing saved rules stay in effect.
 - Under **Text + attachments**, use **Set a custom limit** to change the combined size in MB. Switch it off for unlimited automatic downloads by size. Choose **Apply to all paired devices** to share the rule across your Circle. Older versions can show unlimited as a very large numeric limit.

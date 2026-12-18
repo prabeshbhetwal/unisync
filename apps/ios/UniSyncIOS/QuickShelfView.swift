@@ -29,6 +29,36 @@ struct QuickShelfView: View {
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
+    // Only observe metadata. Avoid retaining a second copy of the clipboard
+    // payloads, and ignore routine status polls with no relevant changes.
+    private struct ShelfRevision: Equatable {
+        struct Clip: Equatable {
+            let id: UUID
+            let updated: Date
+            let pinned: Bool
+        }
+        struct Peer: Equatable {
+            let id: String
+            let name: String
+            let online: Bool
+        }
+        let ready: Bool
+        let clips: [Clip]
+        let peers: [Peer]
+        let codes: [UUID]
+        let summary: WorkspaceSummary?
+    }
+
+    private var revision: ShelfRevision {
+        ShelfRevision(
+            ready: store.nativeReady,
+            clips: store.items.map { .init(id: $0.id, updated: $0.updatedAt, pinned: $0.pinned) },
+            peers: store.circle.peers.map { .init(id: $0.deviceId, name: $0.name, online: $0.online) },
+            codes: store.activeOtps.map(\.id),
+            summary: store.workspaceSummary
+        )
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
@@ -66,7 +96,10 @@ struct QuickShelfView: View {
         .refreshable {
             await controller.refreshAll(applyDefaultTab: false)
         }
-        .task {
+        .task(id: revision) {
+            if hasLoadedContent {
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            }
             await controller.refreshAll(applyDefaultTab: true)
         }
         .onChange(of: scenePhase) { _, phase in

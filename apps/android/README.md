@@ -3,6 +3,12 @@
 Kotlin · Jetpack Compose · Material 3. Spec: [`DESIGN.md`](../../DESIGN.md) §10, tokens: [`design/tokens.json`](../../design/tokens.json).
 Material You dynamic color is intentionally **off** so the 6 accents look identical on every device.
 
+## Teams and personal devices
+
+Open **Teams → Teams & members** to create a team or join one. **Team Inbox** keeps incoming items separate from clipboard history. Use **Send to Team** for a shared batch or **Split & Route** to choose a different destination for each clip. For files going to your own paired devices, open **Transfers** and select the recipients.
+
+You’ll also find **Spaces**, **Quick Shelf** and **Copied Stack** on the Teams tab. Long-press the launcher icon to open Team Inbox, Quick Shelf or Copied Stack directly.
+
 ## Sync a Gallery image
 
 In Gallery, select the image and choose **Share → UniSync**. If you already copied it,
@@ -28,7 +34,7 @@ information without marking it sensitive.
 
 1. Install and start [Shizuku](https://shizuku.rikka.app/guide/setup/) using wireless
    debugging or USB debugging. Use the ADB option even on a rooted phone.
-2. Enable **Automatic clipboard sync** in UniSync settings. In **Capture**, start
+2. Enable **Automatic clipboard sync** in UniSync settings. In **Settings → Capture methods**, start
    **Background sync**, enable **Shizuku capture** and approve the access request.
    If permission was denied, allow UniSync under **Authorized applications** in Shizuku.
 3. Wait for **Active**, then copy new text or a photo in Gallery while unlocked.

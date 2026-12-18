@@ -3316,7 +3316,8 @@ mod tests {
         )
         .await
         .expect_err("must reject scope switch under work_safe");
-        assert!(switch_err.to_ascii_lowercase().contains("work-safe"));
+        assert_eq!(switch_err, "Turn off Work Safe before changing Space settings");
+        assert!(engine.get_spaces_state().work_safe);
 
         // Trying to copy personal clip or move work clip to personal under work_safe must error.
         assert!(handle(
