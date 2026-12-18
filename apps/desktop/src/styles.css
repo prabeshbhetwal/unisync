@@ -1888,6 +1888,7 @@ kbd {
   align-items: center;
   gap: 8px;
 }
+.routing-controls-form .btn,
 .attachment-limit-form .btn,
 .retention-card .btn {
   height: 30px;
@@ -1902,6 +1903,41 @@ kbd {
   }
   .retention-card .setting-row .setting-label {
     grid-column: span 2;
+  }
+}
+
+.routing-controls-wrap { container-type: inline-size; }
+.routing-controls-form {
+  display: grid;
+  grid-template-columns: 125px minmax(0, 1fr) 146px auto;
+  gap: 8px;
+  align-items: center;
+}
+.routing-controls-form input,
+.routing-controls-form select {
+  min-width: 0;
+  width: 100%;
+}
+.routing-select-wrap { position: relative; }
+.settings-content .routing-select-wrap select {
+  appearance: none;
+  padding-right: 26px;
+}
+.routing-select-wrap svg {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+@container (max-width: 520px) {
+  .routing-controls-form {
+    grid-template-columns: 146px minmax(0, 1fr);
+  }
+}
+@container (max-width: 320px) {
+  .routing-controls-form {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

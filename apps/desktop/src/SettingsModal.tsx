@@ -8,6 +8,7 @@ import { copyValue, formatSize, presenceDetail, timeAgo, Transport } from "./cli
 import {
   ArrowRightIcon,
   CheckIcon,
+  ChevronDownIcon,
   ClipboardIcon,
   CloseIcon,
   CopyIcon,
@@ -811,6 +812,10 @@ function formatRecordedShortcut(event: KeyboardEvent): string | null {
   return parts.join("+");
 }
 
+export function canSubmitSpaceRoutingRule(pattern: string, adding = false): boolean {
+  return !adding && pattern.trim().length > 0;
+}
+
 export function SettingsModal({
   open: isOpen,
   initialTab = "general",
@@ -853,6 +858,7 @@ export function SettingsModal({
   const [ruleKind, setRuleKind] = useState<SpaceRoutingMatchKind>("app_id");
   const [rulePattern, setRulePattern] = useState("");
   const [ruleTarget, setRuleTarget] = useState<SpaceId>("work");
+  const [addingRule, setAddingRule] = useState(false);
 
   // Clipboard download policy
   const policyState: ClipboardDownloadPolicyState = status.clipboard_download_policy ?? {
@@ -983,20 +989,29 @@ export function SettingsModal({
     notify(`Applied "${p.name}" preset`);
   }
 
+  const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
+
   async function handleAddSpaceRule() {
-    if (!rulePattern.trim()) return;
-    const rule: SpaceRoutingRuleDto = {
-      rule_id: `rule-${Date.now().toString(36)}`,
-      match_kind: ruleKind,
-      pattern: rulePattern.trim(),
-      target_space: ruleTarget,
-      priority: spacesState.routing_rules.length * 10 + 10,
-      enabled: true,
-    };
-    const next = await api.upsertSpaceRoutingRule(rule);
-    onSpacesStateChange(next);
-    setRulePattern("");
-    notify("Space routing rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
+    if (!canAddRule) return;
+    setAddingRule(true);
+    try {
+      const rule: SpaceRoutingRuleDto = {
+        rule_id: `rule-${Date.now().toString(36)}`,
+        match_kind: ruleKind,
+        pattern: rulePattern.trim(),
+        target_space: ruleTarget,
+        priority: spacesState.routing_rules.length * 10 + 10,
+        enabled: true,
+      };
+      const next = await api.upsertSpaceRoutingRule(rule);
+      onSpacesStateChange(next);
+      setRulePattern("");
+      notify("Space routing rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
+    } catch (err) {
+      notify("Couldn't add routing rule", String(err));
+    } finally {
+      setAddingRule(false);
+    }
   }
 
   async function handlePickTransferFiles(directory: boolean) {
@@ -1329,35 +1344,61 @@ export function SettingsModal({
                       </div>
                     ))}
                   </div>
-                  <form
-                    style={{ display: "flex", gap: 6, flexWrap: "wrap" }}
-                    onSubmit={e => {
-                      e.preventDefault();
-                      void handleAddSpaceRule();
-                    }}
-                  >
-                    <select value={ruleKind} onChange={e => setRuleKind(e.target.value as SpaceRoutingMatchKind)}>
-                      <option value="app_id">App</option>
-                      <option value="domain">Domain</option>
-                      <option value="browser_profile">Browser Profile</option>
-                      <option value="wifi_ssid">Wi-Fi SSID</option>
-                      <option value="os_focus">OS Focus</option>
-                      <option value="schedule">Work Hours</option>
-                    </select>
-                    <input
-                      style={{ flex: 1, minWidth: 140 }}
-                      value={rulePattern}
-                      onChange={e => setRulePattern(e.target.value)}
-                      placeholder="Pattern (e.g. Figma, linear.app, Office-WiFi)"
-                    />
-                    <select value={ruleTarget} onChange={e => setRuleTarget(e.target.value as SpaceId)}>
-                      <option value="work">→ Work Space</option>
-                      <option value="personal">→ Personal Space</option>
-                    </select>
-                    <button type="submit" className="btn sm" disabled={!rulePattern.trim()}>
-                      <PlusIcon size={12} /> Add
-                    </button>
-                  </form>
+                  <div className="routing-controls-wrap">
+                    <form
+                      className="routing-controls-form"
+                      aria-label="Add auto-routing rule"
+                      onSubmit={e => {
+                        e.preventDefault();
+                        void handleAddSpaceRule();
+                      }}
+                    >
+                      <div className="routing-select-wrap">
+                        <select
+                          aria-label="Routing match type"
+                          disabled={addingRule}
+                          value={ruleKind}
+                          onChange={e => setRuleKind(e.target.value as SpaceRoutingMatchKind)}
+                        >
+                          <option value="app_id">App</option>
+                          <option value="domain">Domain</option>
+                          <option value="browser_profile">Browser Profile</option>
+                          <option value="wifi_ssid">Wi-Fi SSID</option>
+                          <option value="os_focus">OS Focus</option>
+                          <option value="schedule">Work Hours</option>
+                        </select>
+                        <ChevronDownIcon size={12} aria-hidden="true" />
+                      </div>
+
+                      <input
+                        type="text"
+                        aria-label="Routing match pattern"
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={addingRule}
+                        value={rulePattern}
+                        onChange={e => setRulePattern(e.target.value)}
+                        placeholder="Pattern (e.g. Figma, linear.app, Office-WiFi)"
+                      />
+
+                      <div className="routing-select-wrap">
+                        <select
+                          aria-label="Target space"
+                          disabled={addingRule}
+                          value={ruleTarget}
+                          onChange={e => setRuleTarget(e.target.value as SpaceId)}
+                        >
+                          <option value="work">→ Work Space</option>
+                          <option value="personal">→ Personal Space</option>
+                        </select>
+                        <ChevronDownIcon size={12} aria-hidden="true" />
+                      </div>
+
+                      <button type="submit" className="btn" disabled={!canAddRule}>
+                        <PlusIcon size={12} aria-hidden="true" /> {addingRule ? "Adding…" : "Add"}
+                      </button>
+                    </form>
+                  </div>
                 </div>
               </>
             )}
