@@ -371,9 +371,10 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
     expect(received.countLabel).toBe("3/3");
     expect(received.onlineRemoteCount).toBe(1);
     const work = computeDeliveryReceipt({
-      ...item, gated_peer_ids: ["phone"], acked_peer_ids: ["desktop", "phone"],
+      ...item, origin_device_id: "phone", gated_peer_ids: ["phone"], acked_peer_ids: ["desktop", "phone"],
     }, [self, desktop, phone]);
     expect(work.countLabel).toBe("2/2");
+    expect(work.rows.map(row => row.deviceId)).toEqual(["self", "desktop", "phone"]);
     expect(work.rows.find(row => row.deviceId === "phone")).toMatchObject({
       gated: true, acked: false, statusLabel: "Not eligible",
     });

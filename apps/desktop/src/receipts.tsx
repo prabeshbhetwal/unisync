@@ -139,6 +139,7 @@ export function computeDeliveryReceipt(
 
   const sortedRemotes = [...paired].sort(
     (a, b) =>
+      Number(gatedSet.has(a.device_id)) - Number(gatedSet.has(b.device_id)) ||
       Number(b.device_id === item.origin_device_id) - Number(a.device_id === item.origin_device_id) ||
       Number(ackedSet.has(b.device_id)) - Number(ackedSet.has(a.device_id)) ||
       Number(b.connected) - Number(a.connected) ||

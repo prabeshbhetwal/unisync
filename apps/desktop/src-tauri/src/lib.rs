@@ -2189,6 +2189,7 @@ fn record_to_dto_for_engine(
     rec: &PasteRecord,
     space_info: ItemSpaceInfo,
 ) -> PasteItemDto {
+    let (confirmed, gated) = engine.clipboard_delivery_receipts(rec.id).unwrap_or_default();
     let html_content = rec
         .representations
         .iter()
@@ -2273,14 +2274,8 @@ fn record_to_dto_for_engine(
             .map(|r| r.mime_type.clone()),
         blob_cached_locally,
         kept_offline: engine.clipboard_item_kept_offline(rec.id),
-        gated_peer_ids: engine
-            .clipboard_delivery_audience(rec.id)
-            .map(|(_, ids)| ids.into_iter().map(|id| id.to_hex()).collect())
-            .unwrap_or_default(),
-        acked_peer_ids: engine
-            .clipboard_delivery_acks(rec.id)
-            .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect())
-            .unwrap_or_default(),
+        gated_peer_ids: gated.into_iter().map(|id| id.to_hex()).collect(),
+        acked_peer_ids: confirmed.into_iter().map(|id| id.to_hex()).collect(),
         otp_info: rec.otp_info.clone(),
         expires_at_ms: rec.expires_at_ms,
         smart_lens: classify_smart_lens(rec).as_str().to_string(),

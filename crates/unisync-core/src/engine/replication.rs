@@ -86,6 +86,18 @@ impl UniSyncEngine {
         Ok((eligible, gated))
     }
 
+    /// A stored ACK is historical evidence, even after a peer loses access.
+    /// Limit the displayed confirmations to this revision's current audience.
+    pub fn clipboard_delivery_receipts(
+        &self,
+        item: Uuid,
+    ) -> Result<(Vec<DeviceId>, Vec<DeviceId>), EngineError> {
+        let (eligible, gated) = self.clipboard_delivery_audience(item)?;
+        let mut confirmed = self.clipboard_delivery_acks(item)?;
+        confirmed.retain(|peer| eligible.contains(peer));
+        Ok((confirmed, gated))
+    }
+
     /// Expedite an existing Circle revision without rewriting the OS clipboard, promoting
     /// the item for every peer, or granting access. Unacknowledged revisions are already
     /// durable in replica_state and will be retried on reconnect.

@@ -373,6 +373,7 @@ fn engine_info_json(engine: &UniSyncEngine, already_running: bool) -> serde_json
 }
 
 fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Value {
+    let (confirmed, gated) = engine.clipboard_delivery_receipts(rec.id).unwrap_or_default();
     let origin_name = engine
         .active_members()
         .into_iter()
@@ -399,13 +400,8 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "code_language": rec.code_language,
         "is_pinned": rec.is_pinned,
         "kept_offline": engine.clipboard_item_kept_offline(rec.id),
-        "gated_peer_ids": engine.clipboard_delivery_audience(rec.id)
-            .map(|(_, ids)| ids.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>())
-            .unwrap_or_default(),
-        "acked_peer_ids": engine
-            .clipboard_delivery_acks(rec.id)
-            .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>())
-            .unwrap_or_default(),
+        "gated_peer_ids": gated.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+        "acked_peer_ids": confirmed.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
         "tags": rec.tags,
         "ocr_text": rec.ocr_text,
         "url_title": rec.url_title,
