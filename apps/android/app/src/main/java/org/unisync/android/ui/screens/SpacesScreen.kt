@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -23,6 +25,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,13 +34,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -62,7 +68,8 @@ private enum class MatchKind(val key: String, val title: String, val hint: Strin
     SCHEDULE("schedule", "Schedule (UTC)", "Use mon-fri 09:00-17:30 or 22:00-06:00. Times are UTC."),
     PROFILE("browser_profile", "Browser profile", "Android captures don’t include a browser profile. This rule will stay inactive here."),
     WIFI("wifi_ssid", "Wi-Fi name", "Android captures don’t include the network name. This rule will stay inactive here."),
-    FOCUS("os_focus", "Focus mode", "Android captures don’t include a focus mode. This rule will stay inactive here.")
+    FOCUS("os_focus", "Focus mode", "Android captures do not include a focus mode. This rule will stay inactive here."),
+    UNKNOWN("", "Unsupported rule", "Update UniSync to edit this rule.")
 }
 
 private fun String.spaceLabel() = replaceFirstChar { it.uppercase() }
@@ -112,7 +119,14 @@ private data class SpacesState(
     val autoDetect: Boolean,
     val devices: List<SpaceDevice>,
     val rules: List<RoutingRule>
-)
+) {
+    val captureHint: String
+        get() = when (devices.firstOrNull { it.local }?.role) {
+            "work" -> "The device role sends all new captures to Work."
+            "personal" -> "The device role sends all new captures to Personal."
+            else -> if (scope == "work") "Unmatched captures go to Work." else "Unmatched captures go to Personal."
+        }
+}
 
 private fun JSONObject.spaceRows(key: String): List<JSONObject> =
     getJSONArray(key).let { rows -> List(rows.length()) { rows.getJSONObject(it) } }
@@ -130,7 +144,8 @@ private suspend fun requestSpaces(op: String, args: JSONObject): SpacesState = w
         },
         result.spaceRows("routing_rules").map { row ->
             RoutingRule(
-                row.getString("rule_id"), MatchKind.entries.first { it.key == row.getString("match_kind") },
+                row.getString("rule_id"),
+                MatchKind.entries.firstOrNull { it.key == row.optString("match_kind") } ?: MatchKind.UNKNOWN,
                 row.getString("pattern"), row.getString("target_space"), row.getInt("priority"), row.getBoolean("enabled")
             )
         }
@@ -155,140 +170,168 @@ private fun SpaceSwitch(title: String, hint: String, checked: Boolean, enabled: 
     ) { UniSyncSwitch(checked, null, enabled = enabled) }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     var snapshot by remember { mutableStateOf<SpacesState?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf<String?>(null) }
+    val busy = loading != null
+    var refreshPending by remember { mutableStateOf(false) }
+    val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    val status by UniSyncBridge.status.collectAsStateWithLifecycle()
     var problem by remember { mutableStateOf<String?>(null) }
     var editor by remember { mutableStateOf<RoutingRule?>(null) }
     var deleting by remember { mutableStateOf<RoutingRule?>(null) }
 
     fun request(op: String, args: JSONObject = JSONObject()) {
-        if (busy) return
-        busy = true
-        problem = null
+        if (loading != null) {
+            if (op == "state") refreshPending = true
+            return
+        }
+        loading = op
+        if (op != "state" || editor == null) problem = null
         scope.launch {
             try {
-                snapshot = requestSpaces(op, args)
+                val updated = requestSpaces(op, args)
+                snapshot = updated
                 if (op != "state") actions.confirmFeedback()
-                editor = null
+                if (op != "state" || updated.workSafe) {
+                    editor = null
+                    deleting = null
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                problem = e.message ?: "Couldn’t update Spaces. Try again."
+                if (op == "state" || op == "work_safe") {
+                    snapshot = null
+                    editor = null
+                    deleting = null
+                }
+                problem = e.message ?: "Could not update Spaces. Try again."
                 actions.rejectFeedback()
                 if (editor == null && snapshot != null) actions.message(problem.orEmpty())
             } finally {
-                busy = false
+                loading = null
+                if (refreshPending) {
+                    refreshPending = false
+                    request("state")
+                }
             }
         }
     }
 
     fun toggle(op: String, value: Boolean) = request(op, JSONObject().put("enabled", value))
-    LaunchedEffect(Unit) { request("state") }
+    LaunchedEffect(version, status?.deviceId, status?.circleId, status?.circleEpoch) { request("state") }
     val state = snapshot
-    LazyColumn(
-        modifier = modifier.fillMaxSize().imePadding(),
-        contentPadding = PaddingValues(horizontal = UniSyncSpacing.screen, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
+    PullToRefreshBox(
+        isRefreshing = loading == "state" && state != null,
+        onRefresh = { request("state") },
+        modifier = modifier.fillMaxSize()
     ) {
-        if (busy && state == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        if (problem != null && editor == null) item {
-            SpaceNote(problem.orEmpty(), error = true)
-            TextButton(onClick = { request("state") }, enabled = !busy) { Text("Reload Spaces") }
-        }
-        if (state == null) return@LazyColumn
-        item {
-            SettingsGroup("Personal & Work", UniSyncIcons.ShieldIdle) {
-                SpaceSwitch(
-                    "Use Spaces", "Separate your clipboard history into Personal and Work.",
-                    state.enabled, !busy && !state.workSafe
-                ) { toggle("enabled", it) }
-                if (state.enabled) {
-                    SettingsDivider()
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().imePadding(),
+            contentPadding = PaddingValues(horizontal = UniSyncSpacing.screen, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
+        ) {
+            if (busy && state == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            if (problem != null && editor == null) item {
+                SpaceNote(problem.orEmpty(), error = true)
+                TextButton(onClick = { request("state") }, enabled = !busy) { Text("Reload Spaces") }
+            }
+            if (state == null) return@LazyColumn
+            item {
+                SettingsGroup("Personal & Work", UniSyncIcons.ShieldIdle) {
                     SpaceSwitch(
-                        "Work Safe", "Hide Personal clips while sharing your screen and send new captures to Work.",
-                        state.workSafe, !busy
-                    ) { toggle("work_safe", it) }
-                    SettingsDivider()
-                    if (state.workSafe) {
-                        SettingRow("Work only", subtitle = "Turn off Work Safe to switch spaces.") {
-                            UniSyncPill("Locked", style = PillStyle.INFO, icon = UniSyncIcons.LocalOnly)
+                        "Use Spaces", "Separate your clipboard history into Personal and Work.",
+                        state.enabled, !busy && !state.workSafe
+                    ) { toggle("enabled", it) }
+                    if (state.enabled) {
+                        SettingsDivider()
+                        SpaceSwitch(
+                            "Work Safe", "Hide Personal clips while sharing your screen and send new captures to Work.",
+                            state.workSafe, !busy
+                        ) { toggle("work_safe", it) }
+                        SettingsDivider()
+                        if (state.workSafe) {
+                            SettingRow("Work only", subtitle = "Turn off Work Safe to switch spaces or see device roles and routing rules.") {
+                                UniSyncPill("Locked", style = PillStyle.INFO, icon = UniSyncIcons.LocalOnly)
+                            }
+                        } else {
+                            SettingRow("Show in history", subtitle = state.captureHint)
+                            SegmentedControl(
+                                options = listOf("personal", "work", "both"), selected = state.scope,
+                                label = { it.spaceLabel() }, modifier = Modifier.fillMaxWidth().alpha(if (busy) 0.5f else 1f),
+                                onSelect = { if (!busy && it != state.scope) request("scope", JSONObject().put("scope", it)) }
+                            )
+                            SpaceNote("Open a clip’s details to move it or bridge it to the other space for up to 15 minutes.")
                         }
-                    } else {
-                        SettingRow("Show in history", subtitle = "Unmatched captures go to " +
-                            (if (state.scope == "work") "Work." else "Personal."))
+                    }
+                }
+            }
+            if (state.workSafe || loading == "work_safe") return@LazyColumn
+            item {
+                SettingsGroup("Device roles", UniSyncIcons.Circle) {
+                    SpaceNote("A single space on this device takes priority over rules. Other devices can only receive spaces they also allow.")
+                    state.devices.forEach { device ->
+                        SettingsDivider()
+                        SettingRow(device.name, subtitle = device.description)
                         SegmentedControl(
-                            options = listOf("personal", "work", "both"), selected = state.scope,
-                            label = { it.spaceLabel() }, modifier = Modifier.fillMaxWidth(),
-                            onSelect = { if (it != state.scope) request("scope", JSONObject().put("scope", it)) }
+                            listOf("personal", "work", "dual"), device.role, { it.spaceLabel() },
+                            onSelect = { role ->
+                                if (!busy && role != device.role) request("role", JSONObject().put("device_id", device.id).put("role", role))
+                            },
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).alpha(if (busy) 0.5f else 1f)
                         )
-                        SpaceNote("Open a clip’s details to move it or bridge it to the other space for up to 15 minutes.")
                     }
+                    if (!state.enabled) SpaceNote("Device roles still apply when Spaces is off.")
                 }
             }
-        }
-        item {
-            SettingsGroup("Device roles", UniSyncIcons.Circle) {
-                SpaceNote("A single space on this device takes priority over rules. Other devices can only receive spaces they also allow.")
-                state.devices.forEach { device ->
+            item {
+                SettingsGroup("Automatic routing", UniSyncIcons.Rules) {
+                    SpaceSwitch(
+                        "Detect apps and domains", "Use available source names and domains for rules and built-in suggestions.",
+                        state.autoDetect, !busy
+                    ) { toggle("auto_detect", it) }
                     SettingsDivider()
-                    SettingRow(device.name, subtitle = device.description)
-                    SegmentedControl(
-                        listOf("personal", "work", "dual"), device.role, { it.spaceLabel() },
-                        onSelect = { role ->
-                            if (role != device.role) request("role", JSONObject().put("device_id", device.id).put("role", role))
-                        },
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                    )
-                }
-                if (!state.enabled) SpaceNote("Device roles still apply when Spaces is off.")
-            }
-        }
-        item {
-            SettingsGroup("Automatic routing", UniSyncIcons.Rules) {
-                SpaceSwitch(
-                    "Detect apps and domains", "Use available source names and domains for rules and built-in suggestions.",
-                    state.autoDetect, !busy
-                ) { toggle("auto_detect", it) }
-                SettingsDivider()
-                SpaceNote(when {
-                    !state.enabled -> "Enable Spaces to use your rules."
-                    state.workSafe -> "Work Safe overrides all rules."
-                    state.devices.any { it.local && it.role != "dual" } -> "Set this device to Dual to use your rules."
-                    !state.autoDetect -> "App and domain matches are off. Schedules still run."
-                    else -> "Lower priority numbers run first. A matching rule takes priority over automatic detection."
-                })
-                state.rules.forEach { rule ->
-                    SettingsDivider()
-                    SettingRow(
-                        title = rule.pattern,
-                        subtitle = "${rule.kind.title} → ${rule.target.spaceLabel()} · Priority ${rule.priority}",
-                        onClick = if (busy) null else ({ problem = null; editor = rule })
+                    SpaceNote(when {
+                        !state.enabled -> "Enable Spaces to use your rules."
+                        state.devices.any { it.local && it.role != "dual" } -> "Set this device to Dual to use your rules."
+                        !state.autoDetect -> "App and domain matches are off. Schedules still run."
+                        else -> "Lower priority numbers run first. A matching rule takes priority over automatic detection."
+                    })
+                    state.rules.forEach { rule ->
+                        SettingsDivider()
+                        SettingRow(
+                            title = rule.pattern,
+                            subtitle = "${rule.kind.title} → ${rule.target.spaceLabel()} · Priority ${rule.priority}",
+                            onClick = if (busy || rule.kind == MatchKind.UNKNOWN) null else ({ problem = null; editor = rule })
+                        ) {
+                            UniSyncSwitch(
+                                rule.enabled, { request("save_rule", rule.copy(enabled = it).args()) },
+                                modifier = Modifier.semantics { contentDescription = "Enable rule for ${rule.pattern}" },
+                                enabled = !busy && rule.kind != MatchKind.UNKNOWN
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            problem = null
+                            val highest = state.rules.maxOfOrNull { it.priority } ?: 0
+                            editor = RoutingRule(priority = highest.coerceAtMost(Int.MAX_VALUE - 10) + 10)
+                        }
                     ) {
-                        UniSyncSwitch(
-                            rule.enabled, { request("save_rule", rule.copy(enabled = it).args()) },
-                            modifier = Modifier.semantics { contentDescription = "Enable rule for ${rule.pattern}" },
-                            enabled = !busy
-                        )
+                        Icon(UniSyncIcons.Add, contentDescription = null)
+                        Text("Add routing rule")
                     }
+                    if (state.rules.isNotEmpty()) SpaceNote("Tap a rule to edit its priority, destination or pattern.")
                 }
-                OutlinedButton(
-                    enabled = !busy, modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        problem = null
-                        editor = RoutingRule(priority = (state.rules.size + 1) * 10)
-                    }
-                ) {
-                    Icon(UniSyncIcons.Add, contentDescription = null)
-                    Text("Add routing rule")
-                }
-                if (state.rules.isNotEmpty()) SpaceNote("Tap a rule to edit its priority, destination or pattern.")
             }
         }
     }
 
+    if (state == null || state.workSafe || loading == "work_safe") return
     editor?.let { rule ->
         SpaceRuleEditor(
             rule, busy, problem,
@@ -341,7 +384,7 @@ private fun SpaceRuleEditor(
                         Icon(UniSyncIcons.Expand, contentDescription = "Match type")
                     }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                        MatchKind.entries.forEach { choice ->
+                        MatchKind.entries.filterNot { it == MatchKind.UNKNOWN }.forEach { choice ->
                             DropdownMenuItem(text = { Text(choice.title) }, onClick = { kind = choice; expanded = false })
                         }
                     }
@@ -354,12 +397,15 @@ private fun SpaceRuleEditor(
                 Text("Route to", color = UniSyncTheme.colors.text.secondary)
                 SegmentedControl(
                     listOf("personal", "work"), target, { it.spaceLabel() },
-                    onSelect = { if (!busy) target = it }, modifier = Modifier.fillMaxWidth()
+                    onSelect = { if (!busy) target = it },
+                    modifier = Modifier.fillMaxWidth().alpha(if (busy) 0.5f else 1f)
                 )
                 OutlinedTextField(
                     priority, { priority = it }, label = { Text("Priority") }, singleLine = true,
-                    supportingText = { Text("Lower numbers run first.") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    supportingText = {
+                        Text(if (priority.toIntOrNull() == null) "Enter a whole number." else "Lower numbers run first.")
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                     isError = priority.toIntOrNull() == null,
                     enabled = !busy, colors = uniSyncFieldColors(), modifier = Modifier.fillMaxWidth()
                 )
@@ -389,6 +435,8 @@ private fun SpaceRuleEditor(
 @Composable
 fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     var data by remember(itemId) { mutableStateOf<JSONObject?>(null) }
     var pending by remember(itemId) { mutableStateOf<String?>(null) }
     var busy by remember(itemId) { mutableStateOf(false) }
@@ -400,51 +448,67 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
         error = null
         scope.launch {
             try {
-                data = withContext(Dispatchers.IO) {
+                val updated = withContext(Dispatchers.IO) {
                     val args = JSONObject().put("item_id", itemId).put("target_space", target)
                     UniSyncBridge.workspace("spaces.$operation", args)
                 }
-                if (operation == "move") onDismiss()
+                data = updated
+                if (operation == "move") {
+                    val destination = updated.getString("space_id").spaceLabel()
+                    Toast.makeText(context, "Moved to $destination", Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = e.message ?: "Couldn’t update the clip’s space."
+                if (operation == "item") data = null
+                error = e.message ?: "Could not update the clip's space."
             } finally {
                 busy = false
             }
         }
     }
 
-    LaunchedEffect(itemId) { submit("item") }
+    LaunchedEffect(itemId, version) {
+        pending = null
+        submit("item")
+    }
     if (error != null) {
         SpaceNote(error.orEmpty(), error = true)
         TextButton(onClick = { submit("item") }, enabled = !busy) { Text("Reload clip space") }
-        return
     }
     val state = data ?: return
     if (!state.optBoolean("enabled")) return
     val source = state.getString("space_id")
     val target = if (source == "work") "personal" else "work"
     val until = state.optLong("bridged_expires_at_ms", 0L)
-    val received = state.optBoolean("is_bridged") && until == 0L
+    val received = state.getBoolean("is_received_bridge")
+    var live by remember(itemId, until) { mutableStateOf(until > System.currentTimeMillis()) }
+    LaunchedEffect(itemId, until) {
+        if (live) {
+            delay((until - System.currentTimeMillis()).coerceAtLeast(0L))
+            live = false
+        }
+    }
     val locked = state.optBoolean("work_safe")
     SettingsGroup("Space", UniSyncIcons.Transfers) {
         SettingRow(source.spaceLabel(), subtitle = when {
             locked -> "Work Safe is on. You can’t move or bridge this clip."
             received -> "Temporary copies can’t be forwarded."
-            until > 0 -> "Bridged to ${target.spaceLabel()} until ${absoluteTime(until)}"
+            live -> "Bridged to " + target.spaceLabel() + " until " + absoluteTime(until)
             else -> null
         })
-        if (!locked && !received) {
+        if (!locked && !received && error == null) {
             SettingsDivider()
             TextButton(onClick = { pending = "move" }, enabled = !busy) { Text("Move to ${target.spaceLabel()}") }
-            if (until <= System.currentTimeMillis()) {
+            if (!live) {
                 TextButton(onClick = { pending = "bridge" }, enabled = !busy) {
                     Text("Bridge once to ${target.spaceLabel()}")
                 }
             }
         }
     }
+    if (locked || received || error != null) return
     pending?.let { op ->
         val bridge = op == "bridge"
         AlertDialog(

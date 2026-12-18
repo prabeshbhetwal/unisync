@@ -16,6 +16,16 @@ fn field<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
 
 fn snapshot(engine: &UniSyncEngine) -> Result<Value, String> {
     let state = engine.get_spaces_state();
+    // Keep locked snapshots free of configuration, including the role map
+    // and rules targeting Work whose patterns may name private sources.
+    if state.work_safe {
+        return Ok(json!({
+            "enabled": state.enabled, "active_scope": "work", "work_safe": true,
+            "auto_detect_app_space": state.auto_detect_app_space,
+            "require_biometric_personal_unlock": state.require_biometric_personal_unlock,
+            "device_roles": {}, "routing_rules": [], "devices": []
+        }));
+    }
     let local = engine.device_id();
     // Shelf tabs omit devices outside the active scope, including some that
     // the user may need to reassign. Use the full active Personal Circle.
@@ -51,15 +61,25 @@ fn snapshot(engine: &UniSyncEngine) -> Result<Value, String> {
     Ok(result)
 }
 
-// Validate against the actual router at the start of the interval. This
-// accepts its weekday lists, aliases and overnight ranges without duplicating
-// its grammar or saving a schedule that can never fire.
+fn matches_probe(rule: &SpaceRoutingRule, ctx: CaptureContext) -> bool {
+    resolve_capture_space(&ctx, std::slice::from_ref(rule))
+        .matched_rule_id
+        .is_some()
+}
+
+// The router accepts a weekday list if any token matches. Probe each token
+// separately so a typo cannot silently drop part of a schedule.
 fn valid_schedule(rule: &SpaceRoutingRule) -> bool {
-    let Some(start) = rule
-        .pattern
-        .split_whitespace()
-        .next_back()
-        .and_then(|times| times.split_once('-'))
+    let mut parts = rule.pattern.split_whitespace();
+    let Some(times) = parts.next_back() else {
+        return false;
+    };
+    let days = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let Some(start) = times
+        .split_once('-')
         .and_then(|(start, _)| start.split_once(':'))
         .and_then(|(h, m)| {
             h.parse::<u16>()
@@ -72,35 +92,104 @@ fn valid_schedule(rule: &SpaceRoutingRule) -> bool {
     };
     let mut probe = rule.clone();
     probe.enabled = true;
-    (0..7).any(|day| {
-        let ctx = CaptureContext {
-            local_weekday: Some(day),
-            local_minute_of_day: Some(start),
+    let fires = |r: &SpaceRoutingRule| {
+        (0..7).any(|day| {
+            matches_probe(
+                r,
+                CaptureContext {
+                    local_weekday: Some(day),
+                    local_minute_of_day: Some(start),
+                    ..Default::default()
+                },
+            )
+        })
+    };
+    if !fires(&probe) {
+        return false;
+    }
+    if let Some(list) = days.filter(|d| d.contains(',')) {
+        for token in list.split(',') {
+            // Named groups such as "weekdays" are only valid as a whole spec.
+            if token.is_empty()
+                || matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "weekdays" | "weekends" | "weekend" | "daily" | "*"
+                )
+            {
+                return false;
+            }
+            probe.pattern = format!("{token} {times}");
+            if !fires(&probe) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn valid_domain(rule: &SpaceRoutingRule) -> bool {
+    let pattern = rule.pattern.as_str();
+    let domain = pattern
+        .strip_prefix("*.")
+        .or_else(|| pattern.strip_prefix('@'))
+        .unwrap_or(pattern);
+    let host = domain.strip_suffix('.').unwrap_or(domain);
+    if host.len() > 253
+        || domain.eq_ignore_ascii_case("www.")
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.chars().all(|c| c == '-' || c.is_alphanumeric())
+        })
+    {
+        return false;
+    }
+    let mut probe = rule.clone();
+    probe.enabled = true;
+    // A leading wildcard may require a subdomain. Never probe the literal '*' as a host.
+    let active_domain = if pattern.starts_with("*.") {
+        format!("mail.{host}")
+    } else {
+        host.to_owned()
+    };
+    matches_probe(
+        &probe,
+        CaptureContext {
+            active_domain: Some(active_domain),
             ..Default::default()
-        };
-        resolve_capture_space(&ctx, std::slice::from_ref(&probe))
-            .matched_rule_id
-            .is_some()
-    })
+        },
+    )
+}
+
+fn validate_rule_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() || id.contains(char::is_control) {
+        return Err("Invalid routing rule ID.".into());
+    }
+    Ok(())
 }
 
 fn parse_rule(mut args: Value) -> Result<SpaceRoutingRule, String> {
-    if args.is_object() && args.get("rule_id").is_none() {
+    if args.is_object() && args.get("rule_id").is_none_or(Value::is_null) {
         args["rule_id"] = json!(Uuid::new_v4());
     }
     let mut rule: SpaceRoutingRule = serde_json::from_value(args)
         .map_err(|_| "Choose a rule type, destination and numeric priority.")?;
+    validate_rule_id(&rule.rule_id)?;
     rule.pattern = rule.pattern.trim().to_string();
-    if rule.rule_id.trim().is_empty()
-        || rule.pattern.is_empty()
-        || rule.pattern.contains(char::is_control)
-    {
+    if rule.pattern.is_empty() || rule.pattern.contains(char::is_control) {
         return Err("Enter a pattern on one line.".into());
     }
-    if rule.match_kind == SpaceRuleMatchKind::Schedule && !valid_schedule(&rule) {
-        return Err("Use a UTC range such as mon-fri 09:00-17:30 or 22:00-06:00.".into());
+    match rule.match_kind {
+        SpaceRuleMatchKind::Schedule if !valid_schedule(&rule) => {
+            Err("Use a UTC range such as mon-fri 09:00-17:30 or 22:00-06:00.".into())
+        }
+        SpaceRuleMatchKind::Domain if !valid_domain(&rule) => {
+            Err("Enter a domain such as example.org or *.example.org without a URL path.".into())
+        }
+        _ => Ok(rule),
     }
-    Ok(rule)
 }
 
 async fn item_action(engine: &Arc<UniSyncEngine>, op: &str, args: &Value) -> Result<Value, String> {
@@ -118,9 +207,8 @@ async fn item_action(engine: &Arc<UniSyncEngine>, op: &str, args: &Value) -> Res
         if info.space_id == target {
             return Err("This clip is already in that space.".into());
         }
-        // A received bridge has no local grant. It may not be forwarded or
-        // converted to a permanent copy via a move.
-        if info.is_bridged && info.bridged_expires_at_ms.is_none() {
+        // The persisted outbound bridge flag can outlive the grant until the next sweep.
+        if info.is_received_bridge {
             return Err("This temporary copy cannot be moved or bridged.".into());
         }
         if op == "move" {
@@ -141,18 +229,13 @@ async fn item_action(engine: &Arc<UniSyncEngine>, op: &str, args: &Value) -> Res
             .get_item_space_info(id)
             .map_err(|_| "Could not refresh the clip's space.")?;
     }
-    // The detail read needs no device names, rule patterns or clipboard data.
-    let mut result = if op == "item" {
-        let state = engine.get_spaces_state();
-        json!({"enabled": state.enabled, "work_safe": state.work_safe})
-    } else {
-        snapshot(engine)?
-    };
-    result["item_id"] = json!(id);
-    result["space_id"] = json!(info.space_id);
-    result["is_bridged"] = json!(info.is_bridged);
-    result["bridged_expires_at_ms"] = json!(info.bridged_expires_at_ms);
-    Ok(result)
+    let state = engine.get_spaces_state();
+    Ok(json!({
+        "enabled": state.enabled, "work_safe": state.work_safe, "item_id": id,
+        "space_id": info.space_id, "is_bridged": info.is_bridged,
+        "is_received_bridge": info.is_received_bridge,
+        "bridged_expires_at_ms": info.bridged_expires_at_ms
+    }))
 }
 
 pub(crate) async fn handle(
@@ -162,11 +245,31 @@ pub(crate) async fn handle(
 ) -> Result<Value, String> {
     match op {
         "state" => return snapshot(&engine),
-        "enabled" => engine.set_spaces_enabled(field(&args, "enabled")?),
+        "item" | "move" | "bridge" => return item_action(&engine, op, &args).await,
+        _ => {}
+    }
+    let state = engine.get_spaces_state();
+    if state.work_safe && matches!(op, "role" | "auto_detect" | "save_rule" | "delete_rule") {
+        return Err("Turn off Work Safe to change device roles or routing.".into());
+    }
+    match op {
+        "enabled" => {
+            let enabled: bool = field(&args, "enabled")?;
+            if state.work_safe && !enabled {
+                return Err("Turn off Work Safe before disabling Spaces.".into());
+            }
+            if state.enabled == enabled {
+                return snapshot(&engine);
+            }
+            engine.set_spaces_enabled(enabled)
+        }
         "scope" => {
             let scope: SpaceScope = field(&args, "scope")?;
-            if engine.get_spaces_state().work_safe && scope != SpaceScope::Work {
+            if state.work_safe && scope != SpaceScope::Work {
                 return Err("Turn off Work Safe to show Personal clips.".into());
+            }
+            if scope == state.active_scope {
+                return snapshot(&engine);
             }
             engine.set_active_space_scope(scope)
         }
@@ -180,13 +283,18 @@ pub(crate) async fn handle(
             {
                 return Err("This device is no longer in your Circle.".into());
             }
-            engine
-                .set_device_space_role(id, field(&args, "role")?)
-                .await
+            let role: DeviceSpaceRole = field(&args, "role")?;
+            if engine.device_space_role(id) == role {
+                return snapshot(&engine);
+            }
+            engine.set_device_space_role(id, role).await
         }
         "save_rule" => engine.upsert_space_routing_rule(parse_rule(args)?),
-        "delete_rule" => engine.delete_space_routing_rule(&field::<String>(&args, "rule_id")?),
-        "item" | "move" | "bridge" => return item_action(&engine, op, &args).await,
+        "delete_rule" => {
+            let id: String = field(&args, "rule_id")?;
+            validate_rule_id(&id)?;
+            engine.delete_space_routing_rule(&id)
+        }
         _ => return Err("Unknown Spaces action.".into()),
     }
     .map_err(|err| err.to_string())?;
@@ -220,10 +328,25 @@ mod tests {
             assert_eq!(r.match_kind.as_str(), kind);
             assert!(Uuid::parse_str(&r.rule_id).is_ok());
         }
-        for pattern in ["mon-fri 09:00-17:30", "22:00-06:00", "sat,sun 00:00-24:00"] {
+        for pattern in [
+            "mon-fri 09:00-17:30",
+            "22:00-06:00",
+            "sat,sun 00:00-24:00",
+            "weekends 08:30-10:30",
+            "tues,thu-fri 09:00-13:00",
+        ] {
             assert!(parse_rule(rule("schedule", pattern)).is_ok());
         }
-        for pattern in ["", "09:00", "day 09:00-18:00", "08:00-08:00", "25:00-30:00"] {
+        for pattern in [
+            "",
+            "09:00",
+            "day 09:00-18:00",
+            "08:00-08:00",
+            "25:00-30:00",
+            "mon,bogus 09:00-17:30",
+            "mon, 09:00-17:30",
+            "mon,tue-invalid 09:00-17:30",
+        ] {
             assert!(parse_rule(rule("schedule", pattern)).is_err());
         }
         assert!(parse_rule(rule("app_id", "   ")).is_err());
@@ -233,16 +356,112 @@ mod tests {
         assert!(parse_rule(invalid).is_err());
     }
 
-    #[tokio::test]
-    async fn mobile_rules_scope_and_item_overrides_use_the_engine() {
-        let dir = tempfile::tempdir().unwrap();
+    #[test]
+    fn domain_patterns_must_target_a_hostname() {
+        for pattern in [
+            "example.test",
+            "*.example.test",
+            "mail.example.test",
+            "test-1.example.test",
+        ] {
+            let mut input = rule("domain", pattern);
+            input["rule_id"] = Value::Null;
+            input["enabled"] = json!(false);
+            let parsed = parse_rule(input).unwrap();
+            assert!(!parsed.enabled);
+            assert!(Uuid::parse_str(&parsed.rule_id).is_ok());
+        }
+        for pattern in [
+            "https://",
+            "*",
+            "*.",
+            "@",
+            "www.",
+            "...",
+            "*company.test",
+            "*.corp*.test",
+            "foo bar.test",
+            "two..dots",
+            ".example.test",
+            "example.test/private",
+            "host:443",
+            "-host.test",
+        ] {
+            assert!(parse_rule(rule("domain", pattern)).is_err(), "{pattern}");
+        }
+        let mut input = rule("domain", "example.test");
+        input["rule_id"] = json!(" ");
+        assert_eq!(parse_rule(input).unwrap_err(), "Invalid routing rule ID.");
+    }
+
+    fn fixture(path: &std::path::Path) -> EngineConfig {
         let mut cfg =
-            EngineConfig::default_for(dir.path().into(), "Fixture".into(), PlatformKind::Android);
+            EngineConfig::default_for(path.into(), "Fixture".into(), PlatformKind::Android);
         cfg.bind_addr = ([127, 0, 0, 1], 0).into();
         cfg.enable_mdns = false;
         cfg.enable_iroh = false;
         cfg.enable_clipboard_download_worker = false;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn work_safe_hides_configuration_and_preserves_it_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fixture(dir.path());
+        let engine = UniSyncEngine::start(cfg.clone()).await.unwrap();
+        let device = engine.device_id().to_hex();
+        let mut personal = rule("domain", "personal.example.test");
+        personal["target_space"] = json!("personal");
+        let saved = handle(engine.clone(), "save_rule", personal.clone())
+            .await
+            .unwrap();
+        let rule_id = &saved["routing_rules"][0]["rule_id"];
+        let role = json!({"device_id":device,"role":"personal"});
+        handle(engine.clone(), "role", role.clone()).await.unwrap();
+        let before = engine.circle_snapshot().unwrap().latest_epoch;
+        handle(engine.clone(), "role", role.clone()).await.unwrap();
+        assert!(before == engine.circle_snapshot().unwrap().latest_epoch);
+        let locked = handle(engine.clone(), "work_safe", json!({"enabled":true}))
+            .await
+            .unwrap();
+        assert_eq!(locked["devices"], json!([]));
+        assert_eq!(locked["device_roles"], json!({}));
+        assert_eq!(locked["routing_rules"], json!([]));
+        engine.shutdown();
+        drop(engine);
+
         let engine = UniSyncEngine::start(cfg).await.unwrap();
+        assert_eq!(
+            handle(engine.clone(), "state", json!({})).await.unwrap(),
+            locked
+        );
+        for (op, args) in [
+            ("enabled", json!({"enabled":false})),
+            ("scope", json!({"scope":"personal"})),
+            ("auto_detect", json!({"enabled":false})),
+            ("role", role),
+            ("role", json!({"device_id":device,"role":"dual"})),
+            ("save_rule", personal),
+            ("delete_rule", json!({"rule_id":rule_id})),
+        ] {
+            assert!(handle(engine.clone(), op, args).await.is_err(), "{op}");
+        }
+        assert_eq!(
+            handle(engine.clone(), "state", json!({})).await.unwrap(),
+            locked
+        );
+        let unlocked = handle(engine.clone(), "work_safe", json!({"enabled":false}))
+            .await
+            .unwrap();
+        assert_eq!(unlocked["device_roles"][&device], "personal");
+        assert_eq!(unlocked["routing_rules"], saved["routing_rules"]);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mobile_rules_scope_and_item_overrides_use_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(fixture(dir.path())).await.unwrap();
         let call = |op: &'static str, args: Value| handle(engine.clone(), op, args);
         let initial = call("state", json!({})).await.unwrap();
         assert_eq!(initial["active_scope"], "both");
@@ -280,15 +499,23 @@ mod tests {
         let to_personal = json!({"item_id":clip.id,"target_space":"personal"});
         let to_work = json!({"item_id":clip.id,"target_space":"work"});
         assert!(call("bridge", to_work.clone()).await.is_err());
-        assert_eq!(
-            call("move", to_personal.clone()).await.unwrap()["space_id"],
-            "personal"
-        );
+        // Simulate a stale local marker awaiting the outbound grant sweep.
+        engine
+            .storage()
+            .set_item_space(clip.id, SpaceId::Work, true)
+            .unwrap();
+        let metadata = call("item", item.clone()).await.unwrap();
+        assert_eq!(metadata["is_received_bridge"], false);
+        assert_eq!(metadata["is_bridged"], false);
+        let moved = call("move", to_personal.clone()).await.unwrap();
+        assert_eq!(moved["space_id"], "personal");
+        assert!(moved.get("devices").is_none() && moved.get("routing_rules").is_none());
         let grant = call("bridge", to_work.clone()).await.unwrap();
         assert_eq!(grant["is_bridged"], true);
         assert_eq!(grant["space_id"], "personal");
         assert!(grant["bridged_expires_at_ms"].is_u64());
-
+        assert_eq!(grant["is_received_bridge"], false);
+        assert!(grant.get("devices").is_none() && grant.get("routing_rules").is_none());
         let locked = call("work_safe", json!({"enabled":true})).await.unwrap();
         assert_eq!(locked["active_scope"], "work");
         assert!(call("scope", json!({"scope":"both"})).await.is_err());
@@ -302,7 +529,8 @@ mod tests {
         assert!(call("move", to_personal).await.is_err());
         engine.delete_item(clip.id, true).await.unwrap();
         assert!(call("item", item).await.is_err());
-
+        assert!(call("enabled", json!({"enabled":false})).await.is_err());
+        call("work_safe", json!({"enabled":false})).await.unwrap();
         edit["enabled"] = json!(false);
         let updated = call("save_rule", edit.clone()).await.unwrap();
         assert_eq!(updated["routing_rules"].as_array().unwrap().len(), 1);
