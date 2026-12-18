@@ -1252,7 +1252,15 @@ export default function App() {
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || event.isComposing) return;
-    if (settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || confirm) {
+    if (
+      settingsOpen ||
+      pairModalOpen ||
+      teamCircleModal.open ||
+      dispatchStudioOpen ||
+      proofModalOpen ||
+      imageViewerOpen ||
+      confirm
+    ) {
       return;
     }
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -2286,7 +2294,15 @@ export default function App() {
                             </div>
                           </div>
                           {imageViewerOpen && fullImageSrc && (
-                            <ImageViewer image={fullImageSrc} onClose={() => setImageViewerOpen(false)} />
+                            <ImageViewer
+                              image={fullImageSrc}
+                              onClose={() => setImageViewerOpen(false)}
+                              itemId={selectedItem.id}
+                              title={selectedItem.file_name || undefined}
+                              onNotify={(title, detail, tone) =>
+                                notify(title, detail, tone === "error" ? { tone: "error" } : undefined)
+                              }
+                            />
                           )}
                         </div>
                       ) : kindOf(selectedItem) === "Color" && selectedColorBundle && selectedColorVals ? (

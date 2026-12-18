@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 mod file_actions;
 mod hotkeys;
+mod image_viewer_tools;
 mod manual_capture;
 mod native_security;
 mod otp_bridge;
@@ -69,7 +70,6 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 #[cfg(windows)]
 use unisync_platform_windows::{
     clear_clipboard_if_matches, get_foreground_hwnd, notification_access_status,
-    recognize_text_from_image_bytes,
     request_notification_access as win_request_notification_access, restore_foreground_hwnd,
     set_autostart as platform_set_autostart, simulate_paste_ctrl_v, write_otp_to_clipboard,
     NotificationStatusReport, WindowsClipboardService, WindowsNotificationWatcher,
@@ -80,7 +80,6 @@ use unisync_platform_macos::{
     check_messages_access, check_native_sparkle_updates,
     clear_pasteboard_if_matches as mac_clear_pasteboard_if_matches,
     deactivate_and_restore_previous_app, is_accessibility_trusted, is_native_sparkle_available,
-    recognize_text_from_image_bytes as mac_vision_ocr, recognize_text_thoroughly,
     remember_frontmost_app, set_autostart as mac_set_autostart, simulate_paste_cmd_v,
     start_native_sparkle, write_otp_to_pasteboard as mac_write_otp_to_pasteboard,
     write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
@@ -91,9 +90,8 @@ use unisync_platform_macos::{
 #[cfg(target_os = "linux")]
 use unisync_platform_linux::{
     is_wayland_exclusion_limited, open_path_in_os as linux_open_path,
-    open_url_in_os as linux_open_url, recognize_text_from_image_bytes as linux_tesseract_ocr,
-    set_autostart as linux_set_autostart, simulate_paste_ctrl_v as linux_simulate_paste_ctrl_v,
-    LinuxClipboardService,
+    open_url_in_os as linux_open_url, set_autostart as linux_set_autostart,
+    simulate_paste_ctrl_v as linux_simulate_paste_ctrl_v, LinuxClipboardService,
 };
 
 fn default_true() -> bool {
@@ -998,6 +996,11 @@ impl AppState {
             svc.write_record_and_wait(rec, plain_text_only)
                 .await
                 .map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (rec, plain_text_only);
+            Err("Clipboard writes are not supported on this desktop platform".into())
         }
     }
 }
@@ -3191,6 +3194,26 @@ async fn copy_value(
     Ok(None)
 }
 
+#[tauri::command]
+async fn copy_image_bytes(
+    state: State<'_, Arc<AppState>>,
+    image_base64: String,
+    mime_type: Option<String>,
+) -> Result<(), String> {
+    let payload = tokio::task::spawn_blocking(move || {
+        image_viewer_tools::decode_and_validate_image_payload(&image_base64, mime_type.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to decode image payload: {e}"))??;
+
+    let _paste = state.paste_lock.lock().await;
+    let device = state.engine.device_id();
+    // Write strictly to the local OS clipboard with UniSync's origin marker + self-write
+    // suppression; never store a blob, mutate history DB, or upload/sync.
+    let record = image_viewer_tools::build_local_image_clipboard_record(device, payload);
+    state.write_to_os_clipboard(record, false).await
+}
+
 /// Retired legacy `920ms` sleep loop (`CD-07`): loads selected items into `PasteStackState`
 /// (FIFO, armed) and triggers the first item cleanly with zero blocking sleep loops.
 #[tauri::command]
@@ -3303,7 +3326,6 @@ async fn edit_text(
 }
 
 #[tauri::command]
-#[cfg(any(windows, target_os = "macos"))]
 async fn run_ocr(
     state: State<'_, Arc<AppState>>,
     item_id: String,
@@ -3332,119 +3354,31 @@ async fn run_ocr(
         .await
         .map_err(|e| e.to_string())?;
 
-    #[cfg(windows)]
-    let text = tokio::task::spawn_blocking(move || recognize_text_from_image_bytes(&bytes))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    #[cfg(target_os = "macos")]
-    let text = tokio::task::spawn_blocking(move || {
-        if thorough {
-            recognize_text_thoroughly(&bytes)
-        } else {
-            mac_vision_ocr(&bytes)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    let text = image_viewer_tools::run_local_ocr_on_bytes(bytes, thorough).await?;
     if !text.is_empty() {
         let _ = state.engine.set_ocr_text(id, text.clone()).await;
     }
     Ok(text)
 }
 
+#[tauri::command]
+async fn run_ocr_image_bytes(
+    image_base64: String,
+    thorough: Option<bool>,
+) -> Result<String, String> {
+    let payload = tokio::task::spawn_blocking(move || {
+        image_viewer_tools::decode_and_validate_image_payload(&image_base64, None)
+    })
+    .await
+    .map_err(|e| format!("Failed to decode image payload: {e}"))??;
+
+    // Runs strictly local platform OCR without mutating history records or touching the network.
+    image_viewer_tools::run_local_ocr_on_bytes(payload.bytes, thorough.unwrap_or_default()).await
+}
+
 // -----------------------------------------------------------------------------
 // Tauri Commands — Pairing & Device Circle
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-#[cfg(target_os = "linux")]
-async fn run_ocr(
-    state: State<'_, Arc<AppState>>,
-    item_id: String,
-    thorough: Option<bool>,
-) -> Result<String, String> {
-    let rec = state.record(&item_id)?;
-    let thorough = thorough.unwrap_or_default();
-    if let Some(text) = rec.ocr_text.as_ref().filter(|_| !thorough) {
-        return Ok(text.clone());
-    }
-    let blob = rec
-        .representations
-        .iter()
-        .find(|rep| rep.rep_type == PasteType::Image)
-        .and_then(|rep| rep.blob_ref.as_ref())
-        .ok_or("No image is available")?;
-    let bytes = state
-        .engine
-        .pull_remote_blob(
-            rec.id,
-            blob.blob_hash,
-            blob.total_size_bytes,
-            Some(rec.origin_device_id),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let text = tokio::task::spawn_blocking(move || linux_tesseract_ocr(&bytes))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    if !text.is_empty() {
-        let _ = state.engine.set_ocr_text(rec.id, text.clone()).await;
-    }
-    Ok(text)
-}
-
-#[tauri::command]
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<String, String> {
-    use tokio::io::AsyncWriteExt;
-    let rec = state.record(&item_id)?;
-    let blob = rec
-        .representations
-        .iter()
-        .find(|rep| rep.rep_type == PasteType::Image)
-        .and_then(|rep| rep.blob_ref.as_ref())
-        .ok_or("No image is available")?;
-    let mut child = tokio::process::Command::new("tesseract")
-        .args(["stdin", "stdout"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Install Tesseract to extract text on this desktop".to_string())?;
-    let bytes = state
-        .engine
-        .pull_remote_blob(
-            rec.id,
-            blob.blob_hash,
-            blob.total_size_bytes,
-            Some(rec.origin_device_id),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut input = child.stdin.take().ok_or("OCR input is unavailable")?;
-    let (write, output) = tokio::join!(
-        async move { input.write_all(&bytes).await },
-        child.wait_with_output()
-    );
-    write.map_err(|e| e.to_string())?;
-    let output = output.map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Tesseract could not read this image".into());
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if !text.is_empty() {
-        state
-            .engine
-            .set_ocr_text(rec.id, text.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(text)
-}
 
 #[tauri::command]
 fn start_pairing_acceptor(
@@ -5647,6 +5581,7 @@ pub fn run() {
             hide_otp_pill,
             paste_item,
             copy_value,
+            copy_image_bytes,
             paste_sequential,
             capture_dropped_files,
             delete_item,
@@ -5655,6 +5590,7 @@ pub fn run() {
             set_tags,
             edit_text,
             run_ocr,
+            run_ocr_image_bytes,
             start_pairing_acceptor,
             cancel_pairing_acceptor,
             reset_pairing_lockout,
