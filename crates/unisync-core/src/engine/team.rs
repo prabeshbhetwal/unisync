@@ -1110,6 +1110,9 @@ impl UniSyncEngine {
                     codes.remove(tid);
                 }
                 drop(codes);
+                for &tid in &expired_ids {
+                    self.discard_team_dispatches(tid);
+                }
                 let team_runtime = self.team_runtime.clone();
                 self.runtime.spawn(async move {
                     let mut links = team_runtime.team_links.write().await;
@@ -2061,6 +2064,8 @@ impl UniSyncEngine {
                 let _ = self
                     .storage
                     .wipe_team_circle_credentials(team_circle_id, status, now);
+                drop(reg);
+                self.discard_team_dispatches(team_circle_id);
                 return Ok(());
             };
             let peers: Vec<DeviceId> = mgr
@@ -2093,17 +2098,12 @@ impl UniSyncEngine {
         // Wipe local team secret key, active member roster, outbox & unpromoted Team Inbox items.
         self.storage
             .wipe_team_circle_credentials(team_circle_id, new_status, now)?;
-        self.prune_finished_outgoing();
+        self.discard_team_dispatches(team_circle_id);
         self.team_runtime
             .active_room_codes
             .lock()
             .expect("room codes lock")
             .remove(&team_circle_id);
-        self.team_runtime
-            .pending_incoming_offers
-            .lock()
-            .expect("pending offers lock")
-            .retain(|_, o| o.snapshot.team_circle_id != team_circle_id);
 
         // Close all QUIC team links for this circle ONLY (other Team Circles stay intact!).
         {
@@ -2512,6 +2512,32 @@ impl UniSyncEngine {
         }
 
         Ok(batch_receipt)
+    }
+
+    // A local leave or remote revocation invalidates both directions, even
+    // when an offline send has no worker that can observe the cancellation.
+    fn discard_team_dispatches(&self, team: TeamCircleId) {
+        self.team_runtime
+            .outgoing_dispatches
+            .lock()
+            .expect("outgoing dispatches lock")
+            .retain(|_, state| {
+                if state.team_circle_id == team {
+                    state.cancel_flag.store(true, Ordering::Release);
+                    return false;
+                }
+                true
+            });
+        self.team_runtime
+            .pending_incoming_offers
+            .lock()
+            .expect("pending offers lock")
+            .retain(|_, offer| offer.snapshot.team_circle_id != team);
+        self.team_runtime
+            .incoming_collectors
+            .lock()
+            .expect("incoming collectors lock")
+            .retain(|_, collector| collector.team_circle_id != team);
     }
 
     // Queued offers retain the reviewed records for reconnect. A terminal
@@ -4836,6 +4862,7 @@ impl UniSyncEngine {
         };
 
         if self_removed_status.is_some() {
+            self.discard_team_dispatches(team_circle_id);
             let mut links = self.team_runtime.team_links.write().await;
             links.retain(|(_, tid), link| {
                 if *tid == team_circle_id {
