@@ -149,11 +149,11 @@ enum SharedNativeCapture {
     }
 
     /// Resolves all staged attachment file URLs for a `.directTransfer` queue entry.
-    static func resolveDirectTransferFiles(for entry: SharedQueueEntry) throws -> [URL] {
+    static func resolveDirectTransferFiles(for entry: SharedQueueEntry, overrideRoot: URL? = nil) throws -> [URL] {
         var urls: [URL] = []
         for item in entry.items {
             if let rel = item.relativePath,
-               let url = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: rel),
+               let url = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: rel, overrideRoot: overrideRoot),
                FileManager.default.fileExists(atPath: url.path) {
                 urls.append(url)
             }

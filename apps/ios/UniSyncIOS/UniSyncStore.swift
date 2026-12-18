@@ -10,6 +10,7 @@ enum NativeStoreState: Equatable, Sendable { case local, starting, ready, suspen
 struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     let id: String
     let direction: String
+    let peerDeviceId: String
     let peerName: String
     let totalFiles: Int
     let completedFiles: Int
@@ -17,6 +18,33 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     let totalBytes: Int64
     let interruptedAt: Date
     let reason: String
+    let batchID: UUID?
+
+    init(
+        id: String,
+        direction: String,
+        peerDeviceId: String = "",
+        peerName: String,
+        totalFiles: Int,
+        completedFiles: Int,
+        transferredBytes: Int64,
+        totalBytes: Int64,
+        interruptedAt: Date,
+        reason: String,
+        batchID: UUID? = nil
+    ) {
+        self.id = id
+        self.direction = direction
+        self.peerDeviceId = peerDeviceId
+        self.peerName = peerName
+        self.totalFiles = totalFiles
+        self.completedFiles = completedFiles
+        self.transferredBytes = transferredBytes
+        self.totalBytes = totalBytes
+        self.interruptedAt = interruptedAt
+        self.reason = reason
+        self.batchID = batchID
+    }
 }
 
 @MainActor final class UniSyncStore: ObservableObject {
@@ -63,12 +91,18 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published var transfers: [NativeFileTransfer] = [] {
         didSet { updateCircleSyncingFlag() }
     }
+    @Published private(set) var sendBatches: [SendBatchState] = [] {
+        didSet { updateCircleSyncingFlag() }
+    }
+    @Published private(set) var retryingBatchRecipients: Set<String> = []
     @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = []
     @Published var autoAcceptTransfers = true
     @Published var updateInfo: NativeUpdateCheck?
     @Published var checkingUpdates = false
     private var lastUpdateCheck = Date.distantPast
-    @Published private(set) var nativeState: NativeStoreState = .local
+    @Published private(set) var nativeState: NativeStoreState = .local {
+        didSet { updateCircleSyncingFlag() }
+    }
     @Published private(set) var clipboardPolicyState: ClipboardDownloadPolicyState = .iosDefault
     @Published private(set) var policyLoaded = false
     @Published private(set) var savingPolicy = false
@@ -123,8 +157,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var materializationTasks: [UUID: Task<[URL], Error>] = [:] {
         didSet { updateCircleSyncingFlag() }
     }
-    private var transferStages: [String: URL] = [:]
     private var ownerLock: DataDirOwnerLock?
+    private var batchQueueEntryIDs: [UUID: UUID] = [:]
     private var queueObserver: ShareQueueDarwinObserver?
     #if canImport(UIKit)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -156,7 +190,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     var hasActiveTransfers: Bool {
-        transfers.contains { $0.status == "offered" || $0.status == "transferring" }
+        switch nativeState {
+        case .suspending, .suspended, .failed:
+            return false
+        case .local, .starting, .ready:
+            return transfers.contains { $0.isActive }
+                || sendBatches.contains { $0.activeCount > 0 }
+        }
+    }
+
+    var trackedBatchTransferIDs: Set<String> {
+        sendBatches.reduce(into: Set<String>()) { result, batch in
+            result.formUnion(batch.trackedTransferIds)
+        }
+    }
+
+    func isRetryingRecipient(batchID: UUID, peerID: String) -> Bool {
+        retryingBatchRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
     }
 
     init() {
@@ -481,7 +531,6 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         let activeDeviceName = deviceName
         let savedRelayURL = relayURL
-        let transferRoot = cacheDirectory.appending(path: "transfer-staging", directoryHint: .isDirectory)
 
         startEngineTask?.cancel()
         startEngineTask = Task { [weak self] in
@@ -543,10 +592,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         UniSyncSharedContainer.hardenProfileDirectory(directory)
                         if startResult.already_running != true {
                             bridge.cleanupClipboardImports()
-                            if isInitialLaunch {
-                                // The outgoing transfer worker and its local source map are process-local.
-                                try? FileManager.default.removeItem(at: transferRoot)
-                            }
+                            // Do not wipe transfer staging on launch: Rust's TransferJournal retains
+                            // pending/resumable outgoing offers (`needs_sources`) across restarts.
+                            // SendStageManager sweeps orphaned directories only after a confirmed idle snapshot.
                         }
                         return .success((lock, startResult))
                     } catch {
@@ -654,9 +702,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let deadline = Date().addingTimeInterval(20)
                 while Date() < deadline && !Task.isCancelled && !self.appActive {
                     if self.nativeReady {
-                        let listResponse = await Task.detached { UniSyncIOSBridge.shared.listTransfers() }.value
-                        if let list: [NativeFileTransfer] = try? Self.decode(listResponse) {
-                            self.applyTransfers(list)
+                        let refreshed = await Task.detached {
+                            let bridge = UniSyncIOSBridge.shared
+                            let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
+                            let list = SendStageManager.shared.refreshTransfers(
+                                listTransfers: { bridge.listTransfers() },
+                                fetchPairedPeerIds: { pairedIDs }
+                            )
+                            return (list, pairedIDs)
+                        }.value
+                        if let list = refreshed.0 {
+                            self.applyTransfers(list, pairedPeerIDs: refreshed.1)
                         }
                     }
                     if !self.hasActiveTransfers && self.materializationTasks.isEmpty && !self.capturing {
@@ -724,20 +780,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     private func recordInterruptedTransfers(reason: String) {
-        let active = transfers.filter { $0.status == "offered" || $0.status == "transferring" }
+        let active = transfers.filter { $0.isActive }
         guard !active.isEmpty else { return }
         let now = Date()
         for transfer in active {
+            let matchedBatchID = sendBatches.first(where: { $0.trackedTransferIds.contains(transfer.id) })?.id
             let record = InterruptedTransferRecord(
                 id: transfer.id,
                 direction: transfer.direction,
+                peerDeviceId: transfer.peer_device_id,
                 peerName: transfer.peer_device_name,
                 totalFiles: transfer.total_files,
                 completedFiles: transfer.completed_files,
                 transferredBytes: transfer.transferred_bytes,
                 totalBytes: transfer.total_bytes,
                 interruptedAt: now,
-                reason: reason
+                reason: reason,
+                batchID: matchedBatchID
             )
             if let idx = interruptedTransfers.firstIndex(where: { $0.id == record.id }) {
                 interruptedTransfers[idx] = record
@@ -746,7 +805,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }
         }
         // Clear stale active entries from the in-memory list so UI never displays a frozen "Transferring" row.
-        transfers.removeAll { $0.status == "offered" || $0.status == "transferring" }
+        // Staged files and live send batches remain preserved so accepted offers can auto-resume or be retried.
+        transfers.removeAll { $0.isActive }
     }
 
     func dismissInterruptedTransfer(_ id: String) {
@@ -803,14 +863,22 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let statusGen = self.statusGeneration
                 let responses = await Task.detached {
                     let bridge = UniSyncIOSBridge.shared
+                    let searchResp = bridge.search(limit: 200)
+                    let statusResp = bridge.status()
+                    let pairedPeerIDs = Self.fetchPairedPeerIDs(fromStatusJSON: statusResp)
+                    let refreshedTransfers = SendStageManager.shared.refreshTransfers(
+                        listTransfers: { bridge.listTransfers() },
+                        fetchPairedPeerIds: { pairedPeerIDs }
+                    )
                     return (
-                        bridge.search(limit: 200),
-                        bridge.status(),
-                        bridge.listTransfers(),
+                        searchResp,
+                        statusResp,
+                        refreshedTransfers,
                         bridge.clipboardDownloadPolicy(),
                         bridge.listActiveOtps(),
                         bridge.getOtpConfig(),
-                        bridge.smartLensCounts()
+                        bridge.smartLensCounts(),
+                        pairedPeerIDs
                     )
                 }.value
 
@@ -858,8 +926,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
                 }
 
-                if let list: [NativeFileTransfer] = try? Self.decode(responses.2) {
-                    self.applyTransfers(list)
+                if let list = responses.2 {
+                    self.applyTransfers(list, pairedPeerIDs: responses.7)
                 }
             }
             self?.refreshTask = nil
@@ -1219,14 +1287,41 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
                 case .directTransfer:
                     do {
-                        guard let peerID = entry.targetPeerId, !peerID.isEmpty else {
+                        let targetRecipients = entry.resolvedTargetRecipients
+                        let targetPeerIDs = entry.resolvedTargetPeerIds
+                        guard !targetPeerIDs.isEmpty else {
                             throw NativeError(message: "The queued transfer has no recipient device.")
                         }
                         let urls = try await Task.detached(priority: .userInitiated) {
                             try SharedNativeCapture.resolveDirectTransferFiles(for: entry)
                         }.value
-                        try await self.startFileTransfer(toPeerId: peerID, urls: urls, note: entry.note)
-                        await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
+                        let offer = try await self.startFileTransferBatchOffer(
+                            toPeerIds: targetPeerIDs,
+                            urls: urls,
+                            note: entry.note,
+                            retainBatchPin: true,
+                            recordBatchOnAllFailed: false
+                        )
+                        let failedIDs = Set(offer.failedPeerIds)
+                        let remainingRecipients = targetRecipients.filter { failedIDs.contains($0.deviceId) }
+                        if remainingRecipients.isEmpty {
+                            await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
+                        } else {
+                            if self.sendBatches.contains(where: { $0.id == offer.batch.id }) {
+                                self.batchQueueEntryIDs[offer.batch.id] = entry.id
+                            }
+                            let failureDetail = offer.feedbackMessage.isEmpty
+                                ? "Could not send to \(remainingRecipients.count) remaining \(remainingRecipients.count == 1 ? "device" : "devices")."
+                                : offer.feedbackMessage
+                            await Task.detached {
+                                SharedImportQueue.updatePendingRecipients(
+                                    id: entry.id,
+                                    remainingRecipients: remainingRecipients,
+                                    status: .failed,
+                                    errorMessage: failureDetail
+                                )
+                            }.value
+                        }
                     } catch is CancellationError {
                         await Task.detached { SharedImportQueue.requeueInterrupted(id: entry.id) }.value
                         break
@@ -2304,6 +2399,15 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Direct File Transfers
 
+    private nonisolated static func retryKey(batchID: UUID, peerID: String) -> String {
+        "\(batchID.uuidString):\(peerID)"
+    }
+
+    private nonisolated static func fetchPairedPeerIDs(fromStatusJSON statusJSON: String) -> Set<String>? {
+        guard let status: NativeStatus = try? Self.decode(statusJSON) else { return nil }
+        return Set(status.peers.filter { !$0.is_self }.map(\.device_id))
+    }
+
     func sendFiles(toPeerId peerId: String, urls: [URL], note: String? = nil) {
         Task { [weak self] in
             guard let self else { return }
@@ -2313,37 +2417,358 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func startFileTransfer(toPeerId peerId: String, urls: [URL], note: String? = nil) async throws {
+        let offer = try await startFileTransferBatchOffer(
+            toPeerIds: [peerId],
+            urls: urls,
+            note: note,
+            retainBatchPin: true,
+            recordBatchOnAllFailed: false
+        )
+        if offer.startedCount == 0 && offer.unconfirmedCount == 0 {
+            let detail = offer.batch.recipients.first?.errorMessage
+                ?? (offer.feedbackMessage.isEmpty ? "Could not start file transfer." : offer.feedbackMessage)
+            throw NativeError(message: detail)
+        }
+    }
+
+    @discardableResult
+    func startFileTransferBatch(
+        toPeerIds peerIds: [String],
+        urls: [URL],
+        note: String? = nil
+    ) async throws -> SendBatchState {
+        let offer = try await startFileTransferBatchOffer(
+            toPeerIds: peerIds,
+            urls: urls,
+            note: note,
+            retainBatchPin: true,
+            recordBatchOnAllFailed: true
+        )
+        if offer.startedCount == 0 && offer.unconfirmedCount == 0 && offer.batch.retryablePeerIds.isEmpty {
+            let detail = offer.feedbackMessage.isEmpty ? "Could not start file transfer." : offer.feedbackMessage
+            throw NativeError(message: detail)
+        }
+        return sendBatches.first(where: { $0.id == offer.batch.id }) ?? offer.batch
+    }
+
+    private func startFileTransferBatchOffer(
+        toPeerIds peerIds: [String],
+        urls: [URL],
+        note: String?,
+        retainBatchPin: Bool,
+        recordBatchOnAllFailed: Bool
+    ) async throws -> SendBatchOfferResult {
         guard nativeReady else { throw NativeError(message: "Sending files requires the native engine.") }
         guard !urls.isEmpty else { throw NativeError(message: "Choose files or folders to send.") }
-        let staging = cacheDirectory.appending(path: "transfer-staging/\(UUID().uuidString)", directoryHint: .isDirectory)
-        let transfer: NativeFileTransfer = try await Task.detached {
-            do {
-                let paths = try urls.map { try ClipboardFiles.stage($0, in: staging).path }
-                return try Self.decode(UniSyncIOSBridge.shared.sendFiles(toPeerId: peerId, filePaths: paths, note: note))
-            } catch {
-                try? FileManager.default.removeItem(at: staging)
-                throw error
+        var seenPeerIDs = Set<String>()
+        let uniquePeerIDs = peerIds.filter { !$0.isEmpty && seenPeerIDs.insert($0).inserted }
+        guard !uniquePeerIDs.isEmpty else { throw NativeError(message: "Choose at least one recipient device.") }
+
+        let cleanNote: String? = {
+            guard let note else { return nil }
+            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+
+        let outcome: (offer: SendBatchOfferResult, refreshedTransfers: [NativeFileTransfer]?, pairedPeerIDs: Set<String>) =
+            try await Task.detached(priority: .userInitiated) {
+                let stage = try SendStageManager.shared.stage(urls: urls)
+                guard !stage.stagedPaths.isEmpty else {
+                    throw NativeError(message: "Couldn't read the selected files. Try picking them again.")
+                }
+
+                let bridge = UniSyncIOSBridge.shared
+                let statusJSON = bridge.status()
+                guard let status: NativeStatus = try? Self.decode(statusJSON) else {
+                    SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
+                    throw NativeError(message: "Couldn't check paired devices. Try again when sync is running.")
+                }
+
+                let pairedPeers = status.peers.filter { !$0.is_self }.map(\.peer)
+                let pairedPeerIDs = Set(pairedPeers.map(\.deviceId))
+
+                let offer = await SendBatchCoordinator.offerToRecipients(
+                    stage: stage,
+                    requestedPeerIds: uniquePeerIDs,
+                    peers: pairedPeers,
+                    note: cleanNote,
+                    stageManager: SendStageManager.shared,
+                    retainBatchPin: retainBatchPin
+                ) { peerID, paths, offerNote in
+                    bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
+                }
+
+                let refreshed = SendStageManager.shared.refreshTransfers(
+                    listTransfers: { bridge.listTransfers() },
+                    fetchPairedPeerIds: { pairedPeerIDs }
+                )
+                return (offer, refreshed, pairedPeerIDs)
+            }.value
+
+        let offer = outcome.offer
+        let shouldRecordBatch = offer.startedCount > 0
+            || offer.unconfirmedCount > 0
+            || (recordBatchOnAllFailed && !offer.batch.retryablePeerIds.isEmpty)
+
+        if shouldRecordBatch {
+            sendBatches.insert(offer.batch, at: 0)
+        } else if let token = offer.batch.retainToken, let stageDir = offer.batch.stageDir {
+            Task.detached(priority: .utility) {
+                SendStageManager.shared.releaseRetainToken(token, for: stageDir)
             }
+        }
+
+        if let refreshed = outcome.refreshedTransfers {
+            applyTransfers(refreshed, pairedPeerIDs: outcome.pairedPeerIDs)
+        }
+
+        if offer.startedCount > 0 && offer.failedPeerIds.isEmpty && offer.unconfirmedCount == 0 {
+            hapticSuccessCount += 1
+            let toastText = offer.feedbackMessage.isEmpty ? "File transfer started" : offer.feedbackMessage
+            showToast(toastText, symbol: "paperplane.fill", kind: .success)
+        } else if shouldRecordBatch {
+            hapticWarningCount += 1
+            let toastText = offer.feedbackMessage.isEmpty ? "Some transfers could not start" : offer.feedbackMessage
+            showToast(toastText, symbol: "exclamationmark.triangle.fill", kind: .warning)
+        }
+
+        refresh()
+        return offer
+    }
+
+    func queueFileTransferOffline(
+        toPeers peers: [CirclePeer],
+        urls: [URL],
+        note: String? = nil
+    ) async throws {
+        guard UniSyncSharedContainer.isAvailable else {
+            throw NativeError(message: "Offline file queue is unavailable right now.")
+        }
+        guard !urls.isEmpty else {
+            throw NativeError(message: "Choose files or folders to queue.")
+        }
+        var seen = Set<String>()
+        let recipients = peers.compactMap { peer -> SharedTransferRecipient? in
+            guard !peer.deviceId.isEmpty, seen.insert(peer.deviceId).inserted else { return nil }
+            return SharedTransferRecipient(deviceId: peer.deviceId, name: peer.name)
+        }
+        guard !recipients.isEmpty else {
+            throw NativeError(message: "Choose at least one recipient device.")
+        }
+
+        let cleanNote: String? = {
+            guard let note else { return nil }
+            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+
+        let entry = try await Task.detached(priority: .userInitiated) {
+            try SharedImportQueue.enqueueDirectTransfer(
+                urls: urls,
+                recipients: recipients,
+                note: cleanNote
+            )
         }.value
-        transferStages[transfer.id] = staging
-        if transfers.contains(where: { $0.id == transfer.id }) { applyTransfers(transfers) }
+
+        refreshSharedQueueSnapshot()
         hapticSuccessCount += 1
-        showToast("File transfer started", symbol: "paperplane.fill", kind: .success)
+        let targetSummary = entry.recipientSummaryLabel
+            ?? (recipients.count == 1 ? recipients[0].name : "\(recipients.count) devices")
+        showToast("Queued for \(targetSummary)", symbol: "clock.badge.checkmark", kind: .success)
+    }
+
+    func retryBatchRecipient(batchID: UUID, peerID: String) async {
+        await retryBatchRecipients(batchID: batchID, peerIDs: [peerID])
+    }
+
+    func retryFailedRecipients(in batchID: UUID) async {
+        guard let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
+        await retryBatchRecipients(batchID: batchID, peerIDs: batch.retryablePeerIds)
+    }
+
+    private func retryBatchRecipients(batchID: UUID, peerIDs requestedPeerIDs: [String]) async {
+        guard nativeReady else {
+            hapticWarningCount += 1
+            showToast("Wait for UniSync to reconnect before retrying.", symbol: "exclamationmark.triangle.fill", kind: .warning)
+            return
+        }
+        guard let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
+        let targetPeerIDs = requestedPeerIDs.filter { peerID in
+            batch.canRetry(peerId: peerID)
+                && !retryingBatchRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
+        }
+        guard !targetPeerIDs.isEmpty else { return }
+
+        let keys = targetPeerIDs.map { Self.retryKey(batchID: batchID, peerID: $0) }
+        for key in keys { retryingBatchRecipients.insert(key) }
+        defer {
+            for key in keys { retryingBatchRecipients.remove(key) }
+        }
+
+        let fallbackPeers = circle.peers
+        let outcome: (updated: SendBatchState, refreshed: [NativeFileTransfer]?, pairedPeerIDs: Set<String>?) =
+            await Task.detached(priority: .userInitiated) {
+                let bridge = UniSyncIOSBridge.shared
+                let statusJSON = bridge.status()
+                let decodedStatus: NativeStatus? = try? Self.decode(statusJSON)
+                let peers = decodedStatus?.peers.filter { !$0.is_self }.map(\.peer) ?? fallbackPeers
+                let pairedIDs = decodedStatus.map { Set($0.peers.filter { !$0.is_self }.map(\.device_id)) }
+
+                let updated = await SendBatchCoordinator.retryRecipients(
+                    batch: batch,
+                    peerIds: targetPeerIDs,
+                    peers: peers,
+                    stageManager: SendStageManager.shared
+                ) { peerID, paths, offerNote in
+                    bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
+                }
+
+                let refreshed = SendStageManager.shared.refreshTransfers(
+                    listTransfers: { bridge.listTransfers() },
+                    fetchPairedPeerIds: { pairedIDs }
+                )
+                return (updated, refreshed, pairedIDs)
+            }.value
+
+        var startedCount = 0
+        var unconfirmedCount = 0
+        if let idx = sendBatches.firstIndex(where: { $0.id == batchID }) {
+            var current = sendBatches[idx]
+            for peerID in targetPeerIDs {
+                if let updatedRecipient = outcome.updated.recipients.first(where: { $0.peerId == peerID }),
+                   let recipientIndex = current.recipients.firstIndex(where: { $0.peerId == peerID }) {
+                    current.recipients[recipientIndex] = updatedRecipient
+                    if updatedRecipient.phase.isActive || updatedRecipient.phase.isCompleted {
+                        startedCount += 1
+                        interruptedTransfers.removeAll { $0.batchID == batchID && $0.peerDeviceId == peerID }
+                    } else if updatedRecipient.phase.isUnconfirmed {
+                        unconfirmedCount += 1
+                    }
+                }
+            }
+            if outcome.updated.stageDir == nil {
+                current.stageDir = nil
+            }
+            if outcome.updated.retainToken == nil {
+                current.retainToken = nil
+            }
+            sendBatches[idx] = current
+            if (startedCount > 0 || unconfirmedCount > 0), let queueEntryID = batchQueueEntryIDs[batchID] {
+                let remaining = current.recipients
+                    .filter(\.isRetryEligible)
+                    .map { SharedTransferRecipient(deviceId: $0.peerId, name: $0.peerName) }
+                if remaining.isEmpty {
+                    batchQueueEntryIDs.removeValue(forKey: batchID)
+                }
+                await Task.detached(priority: .utility) {
+                    SharedImportQueue.updatePendingRecipients(
+                        id: queueEntryID,
+                        remainingRecipients: remaining,
+                        status: .failed,
+                        errorMessage: remaining.isEmpty ? nil : "Some recipients still need retry."
+                    )
+                }.value
+                refreshSharedQueueSnapshot()
+            }
+        }
+
+        if let refreshed = outcome.refreshed {
+            applyTransfers(refreshed, pairedPeerIDs: outcome.pairedPeerIDs)
+        }
+
+        if startedCount == targetPeerIDs.count {
+            hapticSuccessCount += 1
+            if targetPeerIDs.count == 1,
+               let name = batch.recipients.first(where: { $0.peerId == targetPeerIDs[0] })?.peerName {
+                showToast("Retrying transfer to \(name)", symbol: "arrow.clockwise", kind: .success)
+            } else {
+                showToast("Retrying \(startedCount) \(startedCount == 1 ? "device" : "devices")", symbol: "arrow.clockwise", kind: .success)
+            }
+        } else if startedCount > 0 {
+            hapticWarningCount += 1
+            showToast("Retried \(startedCount) of \(targetPeerIDs.count) devices", symbol: "exclamationmark.triangle.fill", kind: .warning)
+        } else if unconfirmedCount > 0 {
+            hapticWarningCount += 1
+            showToast("Check active transfers before retrying", symbol: "exclamationmark.triangle.fill", kind: .warning)
+        } else {
+            hapticWarningCount += 1
+            showToast("Retry could not start. Check device connection.", symbol: "exclamationmark.triangle.fill", kind: .warning)
+        }
+
         refresh()
     }
 
-    private func applyTransfers(_ list: [NativeFileTransfer]) {
+    func cancelBatch(_ batchID: UUID) {
+        guard nativeReady, let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
+        let transferIDs = batch.cancellableTransferIds
+        guard !transferIDs.isEmpty else { return }
+        Task { [weak self] in
+            await Task.detached(priority: .userInitiated) {
+                let bridge = UniSyncIOSBridge.shared
+                for id in transferIDs {
+                    _ = bridge.cancelTransfer(id: id, reason: "Cancelled")
+                }
+            }.value
+            self?.refresh()
+        }
+    }
+
+    func dismissBatch(_ batchID: UUID) {
+        guard let idx = sendBatches.firstIndex(where: { $0.id == batchID }) else { return }
+        let batch = sendBatches.remove(at: idx)
+        batchQueueEntryIDs.removeValue(forKey: batchID)
+        if let token = batch.retainToken, let stageDir = batch.stageDir {
+            let nativeAvailable = nativeReady
+            Task.detached(priority: .utility) {
+                SendStageManager.shared.releaseRetainToken(token, for: stageDir)
+                if nativeAvailable {
+                    let bridge = UniSyncIOSBridge.shared
+                    let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
+                    _ = SendStageManager.shared.refreshTransfers(
+                        listTransfers: { bridge.listTransfers() },
+                        fetchPairedPeerIds: { pairedIDs }
+                    )
+                }
+            }
+        }
+    }
+
+    private func applyTransfers(_ list: [NativeFileTransfer], pairedPeerIDs: Set<String>? = nil) {
         transfers = list
-        let finished = Set(["completed", "declined", "cancelled", "failed"])
-        let completedIDs = Set(list.filter { $0.status == "completed" }.map(\.id))
-        if !completedIDs.isEmpty {
-            interruptedTransfers.removeAll { completedIDs.contains($0.id) }
+        let resolvedIDs = Set(
+            list.filter { $0.isActive || $0.status == "completed" || $0.status == "cancelled" }
+                .map(\.id)
+        )
+        if !resolvedIDs.isEmpty {
+            interruptedTransfers.removeAll { resolvedIDs.contains($0.id) }
         }
-        let released = list.compactMap { transfer in
-            finished.contains(transfer.status) ? transferStages.removeValue(forKey: transfer.id) : nil
+
+        var tokensToRelease: [(UUID, URL)] = []
+        for idx in sendBatches.indices {
+            sendBatches[idx].reconcile(with: list, pairedPeerIds: pairedPeerIDs)
+            if sendBatches[idx].isAllCompleted,
+               let token = sendBatches[idx].retainToken,
+               let stageDir = sendBatches[idx].stageDir {
+                sendBatches[idx].retainToken = nil
+                tokensToRelease.append((token, stageDir))
+            }
         }
-        if !released.isEmpty {
-            Task.detached { for url in released { try? FileManager.default.removeItem(at: url) } }
+
+        if !tokensToRelease.isEmpty {
+            let nativeAvailable = nativeReady
+            Task.detached(priority: .utility) {
+                for (token, stageDir) in tokensToRelease {
+                    SendStageManager.shared.releaseRetainToken(token, for: stageDir)
+                }
+                if nativeAvailable {
+                    let bridge = UniSyncIOSBridge.shared
+                    let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
+                    _ = SendStageManager.shared.refreshTransfers(
+                        listTransfers: { bridge.listTransfers() },
+                        fetchPairedPeerIds: { pairedIDs }
+                    )
+                }
+            }
         }
     }
 

@@ -172,10 +172,18 @@ public enum UniSyncSharedContainer {
         public let entries: URL
         public let queueLock: URL
         public let runtimeSnapshot: URL
+
+        public init(root: URL, queueRoot: URL, entries: URL, queueLock: URL, runtimeSnapshot: URL) {
+            self.root = root
+            self.queueRoot = queueRoot
+            self.entries = entries
+            self.queueLock = queueLock
+            self.runtimeSnapshot = runtimeSnapshot
+        }
     }
 
-    public static func ensureSharedPaths() throws -> SharedPaths {
-        guard let root = sharedRootURL() else {
+    public static func ensureSharedPaths(overrideRoot: URL? = nil) throws -> SharedPaths {
+        guard let root = overrideRoot ?? sharedRootURL() else {
             throw SharedContainerError.appGroupUnavailable
         }
         let manager = FileManager.default

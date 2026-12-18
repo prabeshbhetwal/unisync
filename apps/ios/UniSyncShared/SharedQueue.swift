@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 
 #if canImport(Darwin)
 import Darwin
@@ -94,12 +97,25 @@ public struct SharedAttachmentItem: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SharedTransferRecipient: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var deviceId: String
+    public var name: String
+
+    public var id: String { deviceId }
+
+    public init(deviceId: String, name: String) {
+        self.deviceId = deviceId
+        self.name = name
+    }
+}
+
 public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var createdAt: Date
     public var destination: SharedDestination
     public var targetPeerId: String?
     public var targetPeerName: String?
+    public var targetRecipients: [SharedTransferRecipient]
     public var note: String?
     public var tags: [String]
     public var items: [SharedAttachmentItem]
@@ -108,12 +124,29 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
     public var lastAttemptAt: Date?
     public var errorMessage: String?
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case createdAt
+        case destination
+        case targetPeerId
+        case targetPeerName
+        case targetRecipients
+        case note
+        case tags
+        case items
+        case status
+        case attempts
+        case lastAttemptAt
+        case errorMessage
+    }
+
     public init(
         id: UUID = UUID(),
         createdAt: Date = Date(),
         destination: SharedDestination = .clipboard,
         targetPeerId: String? = nil,
         targetPeerName: String? = nil,
+        targetRecipients: [SharedTransferRecipient] = [],
         note: String? = nil,
         tags: [String] = [],
         items: [SharedAttachmentItem],
@@ -125,8 +158,18 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
         self.id = id
         self.createdAt = createdAt
         self.destination = destination
-        self.targetPeerId = targetPeerId
-        self.targetPeerName = targetPeerName
+        let normalized = Self.normalizeRecipients(
+            explicit: targetRecipients,
+            legacyPeerId: targetPeerId,
+            legacyPeerName: targetPeerName
+        )
+        self.targetRecipients = normalized
+        self.targetPeerId = normalized.first?.deviceId
+        if !normalized.isEmpty {
+            self.targetPeerName = SendRecipientSelection.formatRecipientSummary(names: normalized.map(\.name))
+        } else {
+            self.targetPeerName = targetPeerName
+        }
         self.note = note
         self.tags = tags
         self.items = items
@@ -134,6 +177,53 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
         self.attempts = attempts
         self.lastAttemptAt = lastAttemptAt
         self.errorMessage = errorMessage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.destination = try container.decode(SharedDestination.self, forKey: .destination)
+        let decodedPeerId = try container.decodeIfPresent(String.self, forKey: .targetPeerId)
+        let decodedPeerName = try container.decodeIfPresent(String.self, forKey: .targetPeerName)
+        let decodedRecipients = try container.decodeIfPresent([SharedTransferRecipient].self, forKey: .targetRecipients) ?? []
+        let normalized = Self.normalizeRecipients(
+            explicit: decodedRecipients,
+            legacyPeerId: decodedPeerId,
+            legacyPeerName: decodedPeerName
+        )
+        self.targetRecipients = normalized
+        self.targetPeerId = normalized.first?.deviceId
+        if !normalized.isEmpty {
+            self.targetPeerName = SendRecipientSelection.formatRecipientSummary(names: normalized.map(\.name))
+        } else {
+            self.targetPeerName = decodedPeerName
+        }
+        self.note = try container.decodeIfPresent(String.self, forKey: .note)
+        self.tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        self.items = try container.decode([SharedAttachmentItem].self, forKey: .items)
+        self.status = try container.decode(SharedQueueEntryStatus.self, forKey: .status)
+        self.attempts = try container.decodeIfPresent(Int.self, forKey: .attempts) ?? 0
+        self.lastAttemptAt = try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+        self.errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
+    }
+
+    public var resolvedTargetRecipients: [SharedTransferRecipient] {
+        Self.normalizeRecipients(
+            explicit: targetRecipients,
+            legacyPeerId: targetPeerId,
+            legacyPeerName: targetPeerName
+        )
+    }
+
+    public var resolvedTargetPeerIds: [String] {
+        resolvedTargetRecipients.map(\.deviceId)
+    }
+
+    public var recipientSummaryLabel: String? {
+        let recipients = resolvedTargetRecipients
+        guard !recipients.isEmpty else { return nil }
+        return SendRecipientSelection.formatRecipientSummary(names: recipients.map(\.name))
     }
 
     public var totalBytes: Int64 {
@@ -145,6 +235,36 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
             return first.displayTitle
         }
         return "\(items.count) shared items"
+    }
+
+    private static func normalizeRecipients(
+        explicit: [SharedTransferRecipient],
+        legacyPeerId: String?,
+        legacyPeerName: String?
+    ) -> [SharedTransferRecipient] {
+        var result: [SharedTransferRecipient] = []
+        var seen: Set<String> = []
+        for recipient in explicit {
+            let trimmedId = recipient.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedId.isEmpty, seen.insert(trimmedId).inserted else { continue }
+            let trimmedName = recipient.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(SharedTransferRecipient(
+                deviceId: trimmedId,
+                name: trimmedName.isEmpty ? trimmedId : trimmedName
+            ))
+        }
+        if !result.isEmpty {
+            return result
+        }
+        if let legacyPeerId {
+            let trimmedId = legacyPeerId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedId.isEmpty {
+                let trimmedName = legacyPeerName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName = (trimmedName?.isEmpty == false) ? trimmedName! : trimmedId
+                return [SharedTransferRecipient(deviceId: trimmedId, name: resolvedName)]
+            }
+        }
+        return []
     }
 }
 
@@ -210,8 +330,8 @@ public enum SharedImportQueue {
         return dec
     }
 
-    public static func createStagingDirectory(for entryID: UUID) throws -> URL {
-        let paths = try UniSyncSharedContainer.ensureSharedPaths()
+    public static func createStagingDirectory(for entryID: UUID, overrideRoot: URL? = nil) throws -> URL {
+        let paths = try UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot)
         let filesDir = paths.entries
             .appending(path: entryID.uuidString, directoryHint: .isDirectory)
             .appending(path: filesDirectoryName, directoryHint: .isDirectory)
@@ -219,32 +339,96 @@ public enum SharedImportQueue {
         return filesDir
     }
 
-    public static func discardStagingDirectory(for entryID: UUID) {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return }
+    public static func discardStagingDirectory(for entryID: UUID, overrideRoot: URL? = nil) {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
         let entryDir = paths.entries.appending(path: entryID.uuidString, directoryHint: .isDirectory)
         try? FileManager.default.removeItem(at: entryDir)
     }
 
-    public static func enqueue(_ entry: SharedQueueEntry) throws {
-        let paths = try UniSyncSharedContainer.ensureSharedPaths()
+    public static func enqueue(_ entry: SharedQueueEntry, overrideRoot: URL? = nil) throws {
+        let paths = try UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot)
         try withQueueLock(paths.queueLock) {
             let entryDir = paths.entries.appending(path: entry.id.uuidString, directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: entryDir, withIntermediateDirectories: true)
             try writeManifestAtomically(entry, to: entryDir.appending(path: manifestFileName))
         }
-        UniSyncSharedContainer.postQueueChangedNotification()
+        if overrideRoot == nil {
+            UniSyncSharedContainer.postQueueChangedNotification()
+        }
     }
 
-    public static func listEntries() -> [SharedQueueEntry] {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return [] }
+    /// Safely stages local file/folder URLs into the App Group queue for offline direct-transfer
+    /// handoff across one or more recipients (using security-scoped access, `NSFileCoordinator`,
+    /// symlink rejection, and collision-safe deduplicated filenames).
+    @discardableResult
+    public static func enqueueDirectTransfer(
+        urls: [URL],
+        recipients: [SharedTransferRecipient],
+        note: String? = nil,
+        overrideRoot: URL? = nil
+    ) throws -> SharedQueueEntry {
+        guard !urls.isEmpty else {
+            throw SendStageError.emptySelection
+        }
+        let cleanedRecipients = SharedQueueEntry(
+            destination: .directTransfer,
+            targetRecipients: recipients,
+            items: []
+        ).resolvedTargetRecipients
+        guard !cleanedRecipients.isEmpty else {
+            throw SharedBridgeError(message: "Choose at least one recipient device.")
+        }
+
+        let entryID = UUID()
+        let filesDir = try createStagingDirectory(for: entryID, overrideRoot: overrideRoot)
+        var stagedItems: [SharedAttachmentItem] = []
+
+        do {
+            for url in urls {
+                let staged = try SendStageManager.stageItem(from: url, into: filesDir)
+                let (kind, mimeType) = classifyStagedFile(at: staged.url)
+                stagedItems.append(SharedAttachmentItem(
+                    kind: kind,
+                    relativePath: "\(filesDirectoryName)/\(staged.url.lastPathComponent)",
+                    fileName: staged.url.lastPathComponent,
+                    mimeType: mimeType,
+                    byteSize: staged.byteSize
+                ))
+            }
+
+            guard !stagedItems.isEmpty else {
+                throw SendStageError.noReadableFiles
+            }
+
+            let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entry = SharedQueueEntry(
+                id: entryID,
+                createdAt: Date(),
+                destination: .directTransfer,
+                targetRecipients: cleanedRecipients,
+                note: (trimmedNote?.isEmpty == false) ? trimmedNote : nil,
+                tags: [],
+                items: stagedItems,
+                status: .queued
+            )
+            try enqueue(entry, overrideRoot: overrideRoot)
+            return entry
+        } catch {
+            discardStagingDirectory(for: entryID, overrideRoot: overrideRoot)
+            throw error
+        }
+    }
+
+    public static func listEntries(overrideRoot: URL? = nil) -> [SharedQueueEntry] {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return [] }
         return (try? withQueueLock(paths.queueLock) {
             readAllEntriesUnlocked(entriesRoot: paths.entries)
         }) ?? []
     }
 
     /// Recovers entries left in `.importing` when iOS suspended or terminated the main app mid-import.
-    public static func recoverInterruptedImports(staleAfter seconds: TimeInterval = 30) {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return }
+    public static func recoverInterruptedImports(staleAfter seconds: TimeInterval = 30, overrideRoot: URL? = nil) {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
         let now = Date()
         _ = try? withQueueLock(paths.queueLock) {
             for var entry in readAllEntriesUnlocked(entriesRoot: paths.entries) where entry.status == .importing {
@@ -267,8 +451,8 @@ public enum SharedImportQueue {
     }
 
     /// Atomically transitions the oldest `.queued` entry to `.importing` so concurrent drain triggers never double-import.
-    public static func claimNextQueuedEntry() -> SharedQueueEntry? {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return nil }
+    public static func claimNextQueuedEntry(overrideRoot: URL? = nil) -> SharedQueueEntry? {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return nil }
         return try? withQueueLock(paths.queueLock) {
             let entries = readAllEntriesUnlocked(entriesRoot: paths.entries)
             guard var next = entries.first(where: { $0.status == .queued }) else { return nil }
@@ -289,8 +473,8 @@ public enum SharedImportQueue {
     }
 
     /// Atomically transitions a specific `.queued` entry to `.importing` (used when the Share Extension attempts immediate delivery).
-    public static func claimEntry(id: UUID) -> SharedQueueEntry? {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return nil }
+    public static func claimEntry(id: UUID, overrideRoot: URL? = nil) -> SharedQueueEntry? {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return nil }
         return try? withQueueLock(paths.queueLock) {
             let entryDir = paths.entries.appending(path: id.uuidString, directoryHint: .isDirectory)
             let manifestURL = entryDir.appending(path: manifestFileName)
@@ -312,16 +496,51 @@ public enum SharedImportQueue {
         }
     }
 
-    public static func markCompleted(id: UUID) {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return }
+    /// Narrows a multi-recipient entry on disk to ONLY remaining undelivered recipients, or removes
+    /// the entry completely when `remainingRecipients` is empty.
+    public static func updatePendingRecipients(
+        id: UUID,
+        remainingRecipients: [SharedTransferRecipient],
+        status: SharedQueueEntryStatus,
+        errorMessage: String? = nil,
+        overrideRoot: URL? = nil
+    ) {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
+        _ = try? withQueueLock(paths.queueLock) {
+            let entryDir = paths.entries.appending(path: id.uuidString, directoryHint: .isDirectory)
+            let normalized = SharedQueueEntry(
+                destination: .directTransfer,
+                targetRecipients: remainingRecipients,
+                items: []
+            ).resolvedTargetRecipients
+
+            if normalized.isEmpty {
+                try? FileManager.default.removeItem(at: entryDir)
+                return
+            }
+
+            let manifestURL = entryDir.appending(path: manifestFileName)
+            guard let data = try? Data(contentsOf: manifestURL),
+                  var entry = try? decoder.decode(SharedQueueEntry.self, from: data) else { return }
+            entry.targetRecipients = normalized
+            entry.targetPeerId = normalized.first?.deviceId
+            entry.targetPeerName = SendRecipientSelection.formatRecipientSummary(names: normalized.map(\.name))
+            entry.status = status
+            entry.errorMessage = errorMessage
+            try? writeManifestAtomically(entry, to: manifestURL)
+        }
+    }
+
+    public static func markCompleted(id: UUID, overrideRoot: URL? = nil) {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
         _ = try? withQueueLock(paths.queueLock) {
             let entryDir = paths.entries.appending(path: id.uuidString, directoryHint: .isDirectory)
             try? FileManager.default.removeItem(at: entryDir)
         }
     }
 
-    public static func markFailed(id: UUID, message: String) {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return }
+    public static func markFailed(id: UUID, message: String, overrideRoot: URL? = nil) {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
         _ = try? withQueueLock(paths.queueLock) {
             let entryDir = paths.entries.appending(path: id.uuidString, directoryHint: .isDirectory)
             let manifestURL = entryDir.appending(path: manifestFileName)
@@ -333,8 +552,8 @@ public enum SharedImportQueue {
         }
     }
 
-    public static func requeueInterrupted(id: UUID) {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return }
+    public static func requeueInterrupted(id: UUID, overrideRoot: URL? = nil) {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
         _ = try? withQueueLock(paths.queueLock) {
             let entryDir = paths.entries.appending(path: id.uuidString, directoryHint: .isDirectory)
             let manifestURL = entryDir.appending(path: manifestFileName)
@@ -346,8 +565,8 @@ public enum SharedImportQueue {
         }
     }
 
-    public static func retry(id: UUID) {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return }
+    public static func retry(id: UUID, overrideRoot: URL? = nil) {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
         _ = try? withQueueLock(paths.queueLock) {
             let entryDir = paths.entries.appending(path: id.uuidString, directoryHint: .isDirectory)
             let manifestURL = entryDir.appending(path: manifestFileName)
@@ -360,12 +579,12 @@ public enum SharedImportQueue {
         }
     }
 
-    public static func remove(id: UUID) {
-        markCompleted(id: id)
+    public static func remove(id: UUID, overrideRoot: URL? = nil) {
+        markCompleted(id: id, overrideRoot: overrideRoot)
     }
 
-    public static func resolveFileURL(entryID: UUID, relativePath: String) -> URL? {
-        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths() else { return nil }
+    public static func resolveFileURL(entryID: UUID, relativePath: String, overrideRoot: URL? = nil) -> URL? {
+        guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return nil }
         let entryRoot = paths.entries
             .appending(path: entryID.uuidString, directoryHint: .isDirectory)
             .standardizedFileURL
@@ -373,6 +592,26 @@ public enum SharedImportQueue {
         let prefix = entryRoot.path.hasSuffix("/") ? entryRoot.path : entryRoot.path + "/"
         guard candidate.path.hasPrefix(prefix) else { return nil }
         return candidate
+    }
+
+    private static func classifyStagedFile(at url: URL) -> (SharedAttachmentKind, String) {
+        #if canImport(UniformTypeIdentifiers)
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentTypeKey])
+        if values?.isDirectory == true {
+            return (.file, "application/octet-stream")
+        }
+        let contentType = values?.contentType ?? UTType(filenameExtension: url.pathExtension)
+        let mime = contentType?.preferredMIMEType ?? "application/octet-stream"
+        if let contentType, contentType.conforms(to: .image) {
+            return (.image, mime)
+        }
+        if let contentType, contentType.conforms(to: .movie) || contentType.conforms(to: .video) {
+            return (.video, mime)
+        }
+        return (.file, mime)
+        #else
+        return (.file, "application/octet-stream")
+        #endif
     }
 
     public static func saveRuntimeSnapshot(_ snapshot: SharedRuntimeSnapshot) {

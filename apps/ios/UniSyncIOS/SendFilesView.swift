@@ -6,7 +6,9 @@ struct SendFilesView: View {
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var selectedPeerID: String?
+    @State private var selectedPeerIDs: [String] = []
+    @State private var hasExplicitSelection = false
+    @State private var selectionFeedbackCount = 0
     @State private var files: [TransferDraftFile] = []
     @State private var note = ""
     @State private var pickingFiles = false
@@ -17,7 +19,26 @@ struct SendFilesView: View {
     @State private var errorMessage: String?
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
-    private var recipient: CirclePeer? { store.circle.peers.first { $0.id == selectedPeerID } }
+    private var peers: [CirclePeer] { store.circle.peers }
+    private var selectedPeers: [CirclePeer] {
+        selectedPeerIDs.compactMap { id in peers.first { $0.id == id } }
+    }
+    private var singleRecipient: CirclePeer? {
+        selectedPeers.count == 1 ? selectedPeers.first : nil
+    }
+    private var allPeersSelected: Bool {
+        !peers.isEmpty && selectedPeers.count == peers.count
+    }
+    private var hasOfflineSelectedPeer: Bool {
+        selectedPeers.contains { !$0.online }
+    }
+    private var canQueueOffline: Bool {
+        !store.nativeReady && UniSyncSharedContainer.isAvailable
+    }
+    private var standaloneTransfers: [NativeFileTransfer] {
+        let tracked = store.trackedBatchTransferIDs
+        return store.transfers.filter { !($0.direction == "outgoing" && tracked.contains($0.id)) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -32,7 +53,7 @@ struct SendFilesView: View {
                 }
 
                 Section {
-                    if store.circle.peers.isEmpty {
+                    if peers.isEmpty {
                         HStack(spacing: 12) {
                             Image(systemName: "laptopcomputer.and.iphone")
                                 .font(.title3)
@@ -52,7 +73,7 @@ struct SendFilesView: View {
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 14) {
-                                ForEach(store.circle.peers) { peer in
+                                ForEach(peers) { peer in
                                     recipientAvatarButton(peer)
                                 }
                             }
@@ -60,27 +81,37 @@ struct SendFilesView: View {
                             .padding(.horizontal, 2)
                         }
 
-                        if let recipient {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(
-                                        recipient.online
-                                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
-                                            : UniSyncTokens.color("status.warning.solid", effectiveScheme)
-                                    )
-                                    .frame(width: 6, height: 6)
-                                Text(
-                                    recipient.online
-                                        ? "Ready to beam to \(recipient.name) via \(recipient.badgeTier.title)"
-                                        : "\(recipient.name) is offline · UniSync will reconnect before sending"
+                        recipientSelectionSummaryRow
+                    }
+                } header: {
+                    if peers.isEmpty {
+                        Text("Beam Target")
+                    } else {
+                        HStack {
+                            Text("Recipients · \(selectedPeers.count) selected")
+                                .accessibilityIdentifier("send.recipientCount")
+                            Spacer()
+                            if peers.count > 1 {
+                                Button(allPeersSelected ? "Clear all" : "Select all") {
+                                    hasExplicitSelection = true
+                                    selectionFeedbackCount += 1
+                                    withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
+                                        selectedPeerIDs = allPeersSelected
+                                            ? []
+                                            : SendRecipientSelection.selectAll(peers)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption.weight(.semibold))
+                                .textCase(nil)
+                                .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
+                                .disabled(sending)
+                                .accessibilityIdentifier(
+                                    allPeersSelected ? "send.clearAllRecipients" : "send.selectAllRecipients"
                                 )
-                                .font(.caption)
-                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             }
                         }
                     }
-                } header: {
-                    Text("Beam Target")
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(sending)
@@ -167,24 +198,41 @@ struct SendFilesView: View {
                     Section {
                         TextField("Optional note", text: $note, axis: .vertical).disabled(sending)
                         Button {
-                            guard let recipient, !sending else { return }
+                            guard !selectedPeers.isEmpty, !sending else { return }
                             sending = true
-                            Task { await send(to: recipient) }
+                            let targets = selectedPeers
+                            if store.nativeReady {
+                                Task { await send(to: targets) }
+                            } else if canQueueOffline {
+                                Task { await queueOffline(to: targets) }
+                            } else {
+                                sending = false
+                            }
                         } label: {
                             if sending {
                                 HStack(spacing: 8) {
                                     ProgressView()
                                         .tint(UniSyncTokens.color("text.secondary", effectiveScheme))
-                                    Text("Starting transfer…")
+                                    Text(sendingStatusLabel)
                                 }
                                 .frame(maxWidth: .infinity)
                             } else {
-                                Label(sendLabel, systemImage: "paperplane.fill")
-                                    .frame(maxWidth: .infinity)
+                                Label(
+                                    primaryActionLabel,
+                                    systemImage: store.nativeReady ? "paperplane.fill" : "clock.arrow.circlepath"
+                                )
+                                .frame(maxWidth: .infinity)
                             }
                         }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                        .disabled(recipient == nil || !store.nativeReady || sending)
+                        .disabled(selectedPeers.isEmpty || sending || (!store.nativeReady && !canQueueOffline))
+                        .accessibilityIdentifier("send.submit")
+
+                        if !store.nativeReady && canQueueOffline {
+                            Text("Sync engine is reconnecting. Queued transfers will send automatically once UniSync is ready.")
+                                .font(.caption)
+                                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                        }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
@@ -197,6 +245,27 @@ struct SendFilesView: View {
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
+                if !store.sendBatches.isEmpty {
+                    Section {
+                        ForEach(store.sendBatches) { batch in
+                            SendBatchCardRow(batch: batch)
+                        }
+                    } header: {
+                        HStack {
+                            Text("Send Batches")
+                            Spacer()
+                            Text("\(store.sendBatches.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                        }
+                    } footer: {
+                        if store.hasActiveTransfers && store.sendBatches.contains(where: { $0.activeCount > 0 }) {
+                            Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
+                        }
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
                 if !store.interruptedTransfers.isEmpty {
                     Section {
                         ForEach(store.interruptedTransfers) { interrupted in
@@ -205,31 +274,34 @@ struct SendFilesView: View {
                     } header: {
                         Text("Interrupted by iOS")
                     } footer: {
-                        Text("iOS suspends peer-to-peer sockets when UniSync leaves the foreground. Re-send any unfinished files while keeping UniSync open.")
+                        Text("iOS suspends peer-to-peer sockets when UniSync leaves the foreground. Accepted transfers resume automatically on reconnect, or retry any unfinished recipient.")
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
-                Section {
-                    if store.transfers.isEmpty {
-                        Text("No transfers yet. Send files above, or incoming transfers from your Circle will appear here.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.transfers) { TransferRow(transfer: $0) }
+                if !standaloneTransfers.isEmpty || store.sendBatches.isEmpty {
+                    Section {
+                        if standaloneTransfers.isEmpty {
+                            Text("No transfers yet. Send files above, or incoming transfers from your Circle will appear here.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(standaloneTransfers) { TransferRow(transfer: $0) }
+                        }
+                    } header: {
+                        Text("Active & Recent Transfers")
+                    } footer: {
+                        if standaloneTransfers.contains(where: { $0.isActive }) {
+                            Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
+                        }
                     }
-                } header: {
-                    Text("Active & Recent Transfers")
-                } footer: {
-                    if store.hasActiveTransfers {
-                        Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
-                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             }
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("File Transfers")
+            .sensoryFeedback(.selection, trigger: selectionFeedbackCount)
             .toolbar {
                 e2eeToolbarItem(placement: .topBarLeading, status: store.circle, accessibilityID: nil)
                 ToolbarItem(placement: .topBarTrailing) {
@@ -241,9 +313,15 @@ struct SendFilesView: View {
                     }
                 }
             }
-            .onChange(of: store.circle.peers.map(\.id), initial: true) { _, _ in
-                if selectedPeerID == nil {
-                    selectedPeerID = store.circle.peers.first(where: \.online)?.id ?? store.circle.peers.first?.id
+            .onChange(of: store.circle.peers.map(\.id), initial: true) { _, peerIDs in
+                if !hasExplicitSelection && selectedPeerIDs.isEmpty {
+                    let initial = SendRecipientSelection.defaultInitialSelection(from: store.circle.peers)
+                    selectedPeerIDs = initial
+                    if !initial.isEmpty {
+                        hasExplicitSelection = true
+                    }
+                } else {
+                    selectedPeerIDs = SendRecipientSelection.reconcile(selectedPeerIDs, validPeerIds: peerIDs)
                 }
             }
             .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
@@ -284,19 +362,94 @@ struct SendFilesView: View {
     }
 
     private var sendLabel: String {
-        guard let recipient else { return "Choose a recipient" }
-        return recipient.online ? "Beam to \(recipient.name)" : "Reconnect and send to \(recipient.name)"
+        if let recipient = singleRecipient {
+            return recipient.online ? "Beam to \(recipient.name)" : "Reconnect and send to \(recipient.name)"
+        }
+        guard !selectedPeers.isEmpty else { return "Choose a recipient" }
+        return hasOfflineSelectedPeer
+            ? "Send to \(selectedPeers.count) devices"
+            : "Beam to \(selectedPeers.count) devices"
+    }
+
+    private var primaryActionLabel: String {
+        if store.nativeReady { return sendLabel }
+        if let recipient = singleRecipient {
+            return "Queue for \(recipient.name)"
+        }
+        guard !selectedPeers.isEmpty else { return "Choose a recipient" }
+        return "Queue for \(selectedPeers.count) devices"
+    }
+
+    private var sendingStatusLabel: String {
+        if !store.nativeReady {
+            return "Queueing transfer…"
+        }
+        return selectedPeers.count > 1 ? "Starting transfers…" : "Starting transfer…"
+    }
+
+    @ViewBuilder
+    private var recipientSelectionSummaryRow: some View {
+        if selectedPeers.isEmpty {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(UniSyncTokens.color("text.disabled", effectiveScheme))
+                    .frame(width: 6, height: 6)
+                Text("Select one or more devices to beam files.")
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+            }
+        } else if let recipient = singleRecipient {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(
+                        recipient.online
+                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                            : UniSyncTokens.color("status.warning.solid", effectiveScheme)
+                    )
+                    .frame(width: 6, height: 6)
+                Text(
+                    recipient.online
+                        ? "Ready to beam to \(recipient.name) via \(recipient.badgeTier.title)"
+                        : "\(recipient.name) is offline · UniSync will reconnect before sending"
+                )
+                .font(.caption)
+                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+            }
+        } else {
+            let onlineCount = selectedPeers.filter(\.online).count
+            let summary = SendRecipientSelection.formatRecipientSummary(names: selectedPeers.map(\.name))
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(
+                        onlineCount == selectedPeers.count
+                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                            : UniSyncTokens.color("status.warning.solid", effectiveScheme)
+                    )
+                    .frame(width: 6, height: 6)
+                Text(
+                    onlineCount == selectedPeers.count
+                        ? "Ready to beam to \(selectedPeers.count) devices · \(summary)"
+                        : onlineCount > 0
+                            ? "\(onlineCount) of \(selectedPeers.count) online · UniSync will try to reconnect to offline devices"
+                            : "Selected devices are offline · UniSync will try to reconnect before sending"
+                )
+                .font(.caption)
+                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+            }
+        }
     }
 
     // MARK: - Blip-Style Circular Peer Target Selector
 
     private func recipientAvatarButton(_ peer: CirclePeer) -> some View {
-        let selected = peer.id == selectedPeerID
+        let selected = selectedPeerIDs.contains(peer.id)
         let spread: CGFloat = selected && !reduceMotion ? 1.04 : 1.0
 
         return Button {
+            hasExplicitSelection = true
+            selectionFeedbackCount += 1
             withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
-                selectedPeerID = peer.id
+                selectedPeerIDs = SendRecipientSelection.toggle(selectedPeerIDs, peerId: peer.id)
             }
         } label: {
             VStack(spacing: 6) {
@@ -370,7 +523,7 @@ struct SendFilesView: View {
                     .lineLimit(1)
                     .frame(maxWidth: 82)
 
-                Text(peer.online ? peer.badgeTier.title : "Sleep")
+                Text(peer.online ? peer.badgeTier.title : (peer.seenOnLan ? "Nearby" : "Sleep"))
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(
                         peer.online
@@ -383,8 +536,9 @@ struct SendFilesView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: selectedPeerID)
-        .accessibilityLabel("\(peer.name), \(peer.badgeTier.title)")
+        .accessibilityIdentifier("send.peer.\(peer.id)")
+        .accessibilityLabel("\(peer.name), \(peer.online ? peer.badgeTier.title : "Offline")")
+        .accessibilityHint(selected ? "Selected. Double-tap to deselect." : "Double-tap to select as recipient.")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -446,14 +600,365 @@ struct SendFilesView: View {
         }
     }
 
-    @MainActor private func send(to peer: CirclePeer) async {
+    @MainActor
+    private func send(to targets: [CirclePeer]) async {
         defer { sending = false }
         do {
-            try await store.startFileTransfer(toPeerId: peer.id, urls: files.map(\.url), note: note.isEmpty ? nil : note)
+            _ = try await store.startFileTransferBatch(
+                toPeerIds: targets.map(\.id),
+                urls: files.map(\.url),
+                note: note.isEmpty ? nil : note
+            )
             files.removeAll()
             note = ""
             errorMessage = nil
-        } catch { errorMessage = error.localizedDescription }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func queueOffline(to targets: [CirclePeer]) async {
+        defer { sending = false }
+        do {
+            try await store.queueFileTransferOffline(
+                toPeers: targets,
+                urls: files.map(\.url),
+                note: note.isEmpty ? nil : note
+            )
+            files.removeAll()
+            note = ""
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Multi-Recipient Batch Card & Per-Recipient Rows
+
+private struct SendBatchCardRow: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
+    let batch: SendBatchState
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+
+    private var badgeText: String {
+        if batch.totalTargets == 1, let only = batch.recipients.first, only.needsSources && !only.phase.isActive {
+            return "Auto-resume"
+        }
+        return batch.targetSummaryBadge
+    }
+
+    private var badgeVariant: UniSyncPill.Variant {
+        if batch.isAllCompleted { return .status("online") }
+        if batch.activeCount > 0 { return .status("syncing") }
+        if batch.needsAnySources || batch.failedCount > 0 || batch.unconfirmedCount > 0 { return .status("attention") }
+        return .neutral
+    }
+
+    private var badgeSymbol: String {
+        if batch.isAllCompleted { return "checkmark.circle.fill" }
+        if batch.activeCount > 0 { return "arrow.up.circle.fill" }
+        if batch.needsAnySources { return "arrow.triangle.2.circlepath" }
+        if batch.failedCount > 0 || batch.unconfirmedCount > 0 { return "exclamationmark.triangle.fill" }
+        return "paperplane.fill"
+    }
+
+    private var canDismiss: Bool {
+        batch.activeCount == 0 && !batch.needsAnySources && !isRetryingAny
+    }
+
+    private var isRetryingAny: Bool {
+        batch.recipients.contains { store.isRetryingRecipient(batchID: batch.id, peerID: $0.peerId) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(batch.fileSummaryLabel)
+                        .font(.headline)
+                        .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                        .lineLimit(2)
+                    if let note = batch.note, !note.isEmpty {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 6)
+                UniSyncPill(text: badgeText, symbol: badgeSymbol, variant: badgeVariant)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(aggregateSummaryLine)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+
+                ProgressView(value: min(max(batch.aggregateProgress, 0), 1))
+                    .tint(
+                        batch.isAllCompleted
+                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                            : appearance.accent.solid(for: effectiveScheme)
+                    )
+            }
+
+            VStack(spacing: 8) {
+                ForEach(batch.recipients) { recipient in
+                    SendBatchRecipientRow(batch: batch, recipient: recipient)
+                }
+            }
+
+            if !batch.retryablePeerIds.isEmpty || !batch.cancellableTransferIds.isEmpty || canDismiss {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { batchActionButtons }
+                    VStack(alignment: .leading, spacing: 8) { batchActionButtons }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("send.batch.\(batch.id.uuidString)")
+    }
+
+    @ViewBuilder
+    private var batchActionButtons: some View {
+        if !batch.retryablePeerIds.isEmpty {
+            Button {
+                Task { await store.retryFailedRecipients(in: batch.id) }
+            } label: {
+                Label(
+                    batch.retryablePeerIds.count == 1
+                        ? "Retry"
+                        : "Retry Failed (\(batch.retryablePeerIds.count))",
+                    systemImage: "arrow.clockwise"
+                )
+            }
+            .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+            .disabled(!store.nativeReady || isRetryingAny)
+            .accessibilityIdentifier("send.batch.retryFailed")
+        }
+
+        if !batch.cancellableTransferIds.isEmpty {
+            Button(
+                batch.cancellableTransferIds.count > 1 ? "Cancel All" : "Cancel",
+                role: .destructive
+            ) {
+                store.cancelBatch(batch.id)
+            }
+            .buttonStyle(.bordered)
+            .frame(minHeight: 44)
+            .disabled(!store.nativeReady)
+            .accessibilityIdentifier("send.batch.cancelAll")
+        }
+
+        if canDismiss {
+            Button("Dismiss") {
+                store.dismissBatch(batch.id)
+            }
+            .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+            .accessibilityIdentifier("send.batch.dismiss")
+        }
+    }
+
+    private var aggregateSummaryLine: String {
+        let transferred = ByteCountFormatter.string(fromByteCount: batch.aggregateTransferredBytes, countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: batch.aggregateTotalBytes, countStyle: .file)
+        var parts = ["\(transferred) of \(total)"]
+        if batch.aggregateBytesPerSec > 0 {
+            let rate = ByteCountFormatter.string(fromByteCount: batch.aggregateBytesPerSec, countStyle: .file)
+            parts.append("\(rate)/s")
+        }
+        if batch.skippedUnreadableCount > 0 {
+            let count = batch.skippedUnreadableCount
+            parts.append("\(count) unreadable skipped")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct SendBatchRecipientRow: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @EnvironmentObject private var store: UniSyncStore
+    @Environment(\.colorScheme) private var scheme
+    let batch: SendBatchState
+    let recipient: SendRecipientState
+
+    private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+    private var isRetrying: Bool {
+        store.isRetryingRecipient(batchID: batch.id, peerID: recipient.peerId)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: transferPlatformSymbol(for: recipient.platform))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                    .frame(width: 24, height: 24)
+                    .background(UniSyncTokens.color("surface.raised", effectiveScheme), in: Circle())
+                    .accessibilityHidden(true)
+
+                Text(recipient.peerName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                if isRetrying || recipient.phase == .preparing || recipient.phase == .offered {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                Text(statusDisplayLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(statusForegroundColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(statusBackgroundColor, in: Capsule())
+            }
+
+            Text(recipientProgressSummary)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+
+            if recipient.phase == .transferring, let currentFile = recipient.currentFile, !currentFile.isEmpty {
+                Label(currentFile, systemImage: "doc")
+                    .font(.caption2)
+                    .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                    .lineLimit(1)
+            }
+
+            if recipient.phase == .transferring || recipient.phase == .completed {
+                ProgressView(value: min(max(recipient.progressFraction, 0), 1))
+                    .tint(
+                        recipient.phase == .completed
+                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                            : appearance.accent.solid(for: effectiveScheme)
+                    )
+            }
+
+            if recipient.needsSources {
+                Text("Waiting for \(recipient.peerName) to reconnect to auto-resume.")
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
+            } else if recipient.phase.isUnconfirmed {
+                Text("Check Active & Recent Transfers before retrying.")
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
+            } else if let error = recipient.errorMessage, !error.isEmpty, !recipient.phase.isCompleted {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+            }
+
+            if recipient.canCancel, let transferID = recipient.transferId {
+                Button("Cancel", role: .destructive) {
+                    store.cancelTransfer(transferID)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .frame(minHeight: 44)
+                .disabled(!store.nativeReady)
+                .accessibilityIdentifier("send.recipient.\(recipient.peerId).cancel")
+            } else if batch.canRetry(peerId: recipient.peerId) {
+                if isRetrying {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Retrying…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                    }
+                    .frame(minHeight: 36)
+                } else {
+                    Button {
+                        Task { await store.retryBatchRecipient(batchID: batch.id, peerID: recipient.peerId) }
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+                    .disabled(!store.nativeReady)
+                    .accessibilityIdentifier("send.recipient.\(recipient.peerId).retry")
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            UniSyncTokens.color("surface.overlay", effectiveScheme),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
+        )
+    }
+
+    private var statusDisplayLabel: String {
+        if isRetrying { return "Retrying" }
+        if recipient.needsSources && !recipient.phase.isActive { return "Auto-resume" }
+        return recipient.phase.statusLabel
+    }
+
+    private var statusForegroundColor: Color {
+        if isRetrying { return UniSyncTokens.color("e2ee.syncing.fg", effectiveScheme) }
+        if recipient.needsSources && !recipient.phase.isActive {
+            return UniSyncTokens.color("status.warning.fg", effectiveScheme)
+        }
+        switch recipient.phase {
+        case .completed:
+            return UniSyncTokens.color("status.success.fg", effectiveScheme)
+        case .preparing, .offered, .transferring:
+            return UniSyncTokens.color("e2ee.syncing.fg", effectiveScheme)
+        case .unconfirmed, .queuedOffline:
+            return UniSyncTokens.color("status.warning.fg", effectiveScheme)
+        case .failed, .declined, .cancelled:
+            return UniSyncTokens.color("status.danger.fg", effectiveScheme)
+        }
+    }
+
+    private var statusBackgroundColor: Color {
+        if isRetrying { return UniSyncTokens.color("e2ee.syncing.bg", effectiveScheme) }
+        if recipient.needsSources && !recipient.phase.isActive {
+            return UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)
+        }
+        switch recipient.phase {
+        case .completed:
+            return UniSyncTokens.color("e2ee.online.bg", effectiveScheme)
+        case .preparing, .offered, .transferring:
+            return UniSyncTokens.color("e2ee.syncing.bg", effectiveScheme)
+        case .unconfirmed, .queuedOffline:
+            return UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)
+        case .failed, .declined, .cancelled:
+            return UniSyncTokens.color("signal.roseSub", effectiveScheme)
+        }
+    }
+
+    private var recipientProgressSummary: String {
+        let totalFiles = max(recipient.totalFiles, batch.fileCount)
+        let completedFiles = recipient.phase.isCompleted ? totalFiles : recipient.completedFiles
+        let totalBytes = max(recipient.totalBytes, batch.totalBytesPerRecipient)
+        let transferredBytes = recipient.phase.isCompleted ? totalBytes : recipient.transferredBytes
+        let transferred = ByteCountFormatter.string(fromByteCount: transferredBytes, countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        var parts = [
+            "\(completedFiles) of \(totalFiles) \(totalFiles == 1 ? "file" : "files")",
+            "\(transferred) of \(total)"
+        ]
+        if recipient.phase == .transferring && recipient.bytesPerSec > 0 {
+            let speed = ByteCountFormatter.string(fromByteCount: recipient.bytesPerSec, countStyle: .file)
+            parts.append("\(speed)/s")
+        }
+        if recipient.phase == .transferring, let eta = recipient.etaSecs, eta > 0 {
+            parts.append(formatTransferETA(eta))
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -464,6 +969,16 @@ private struct InterruptedTransferRow: View {
     let record: InterruptedTransferRecord
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+
+    private var retryableBatch: SendBatchState? {
+        guard let batchID = record.batchID,
+              !record.peerDeviceId.isEmpty,
+              let batch = store.sendBatches.first(where: { $0.id == batchID }),
+              batch.canRetry(peerId: record.peerDeviceId) else {
+            return nil
+        }
+        return batch
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -481,10 +996,22 @@ private struct InterruptedTransferRow: View {
             Text(record.reason)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Button("Dismiss") {
-                store.dismissInterruptedTransfer(record.id)
+            HStack(spacing: 10) {
+                if let batch = retryableBatch {
+                    let isRetrying = store.isRetryingRecipient(batchID: batch.id, peerID: record.peerDeviceId)
+                    Button {
+                        Task { await store.retryBatchRecipient(batchID: batch.id, peerID: record.peerDeviceId) }
+                    } label: {
+                        Label(isRetrying ? "Retrying…" : "Retry", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
+                    .disabled(!store.nativeReady || isRetrying)
+                }
+                Button("Dismiss") {
+                    store.dismissInterruptedTransfer(record.id)
+                }
+                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
             }
-            .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
         }
         .padding(.vertical, 4)
     }
@@ -500,21 +1027,49 @@ private struct TransferRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("\(transfer.direction == "outgoing" ? "To" : "From") \(transfer.peer_device_name)")
-                .font(.headline)
-            Text("\(transfer.status.capitalized) · \(transfer.total_files) \(transfer.total_files == 1 ? "file" : "files")")
-            Text("\(ByteCountFormatter.string(fromByteCount: transfer.transferred_bytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: transfer.total_bytes, countStyle: .file))")
+            HStack {
+                Text("\(transfer.direction == "outgoing" ? "To" : "From") \(transfer.peer_device_name)")
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                UniSyncPill(
+                    text: transfer.needsSources && transfer.status == "failed"
+                        ? "Auto-resume"
+                        : transfer.status.capitalized,
+                    variant: pillVariant
+                )
+            }
+
+            Text(summaryLine)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-            if transfer.status == "transferring" || transfer.status == "completed" {
-                let ratio = transfer.total_bytes > 0 ? Double(transfer.transferred_bytes) / Double(transfer.total_bytes) : (transfer.status == "completed" ? 1.0 : 0.0)
-                ProgressView(value: min(max(ratio, 0), 1))
+
+            if let currentFile = transfer.current_file, !currentFile.isEmpty, transfer.status == "transferring" {
+                Label(currentFile, systemImage: "doc")
+                    .font(.caption2)
+                    .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+                    .lineLimit(1)
             }
-            if let error = transfer.error, !error.isEmpty {
+
+            if transfer.status == "transferring" || transfer.status == "completed" {
+                ProgressView(value: min(max(transfer.progressFraction, 0), 1))
+                    .tint(
+                        transfer.status == "completed"
+                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                            : appearance.accent.solid(for: effectiveScheme)
+                    )
+            }
+
+            if transfer.direction == "outgoing" && transfer.needsSources && transfer.status == "failed" {
+                Text("Waiting for \(transfer.peer_device_name) to reconnect to auto-resume.")
+                    .font(.footnote)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
+            } else if let error = transfer.error, !error.isEmpty {
                 Text(error)
                     .font(.footnote)
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
             }
+
             if transfer.direction == "incoming" && transfer.status == "offered" {
                 HStack(spacing: 10) {
                     Button("Accept") { store.acceptTransfer(transfer.id) }
@@ -523,14 +1078,65 @@ private struct TransferRow: View {
                         .buttonStyle(.bordered)
                         .frame(minHeight: 44)
                 }
-            } else if transfer.status == "transferring" || (transfer.direction == "outgoing" && transfer.status == "offered") {
+            } else if transfer.status == "transferring"
+                || (transfer.direction == "outgoing" && (transfer.status == "offered" || transfer.needsSources)) {
                 Button("Cancel transfer", role: .destructive) { store.cancelTransfer(transfer.id) }
                     .buttonStyle(.bordered)
                     .frame(minHeight: 44)
+                    .disabled(!store.nativeReady)
             }
         }
         .padding(.vertical, 4)
     }
+
+    private var pillVariant: UniSyncPill.Variant {
+        switch transfer.status {
+        case "completed": return .status("online")
+        case "transferring", "offered": return .status("syncing")
+        case "failed", "declined", "cancelled": return .status("attention")
+        default: return .neutral
+        }
+    }
+
+    private var summaryLine: String {
+        let transferred = ByteCountFormatter.string(fromByteCount: transfer.transferred_bytes, countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: transfer.total_bytes, countStyle: .file)
+        var parts = [
+            "\(transfer.total_files) \(transfer.total_files == 1 ? "file" : "files")",
+            "\(transferred) of \(total)"
+        ]
+        if transfer.status == "transferring" && transfer.bytes_per_sec > 0 {
+            let rate = ByteCountFormatter.string(fromByteCount: transfer.bytes_per_sec, countStyle: .file)
+            parts.append("\(rate)/s")
+        }
+        if transfer.status == "transferring", let eta = transfer.eta_secs, eta > 0 {
+            parts.append(formatTransferETA(eta))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private func transferPlatformSymbol(for platform: String) -> String {
+    let lower = platform.lowercased()
+    if lower.contains("mac") || lower.contains("darwin") { return "laptopcomputer" }
+    if lower.contains("ipad") { return "ipad" }
+    if lower.contains("ios") || lower.contains("iphone") { return "iphone" }
+    if lower.contains("android") { return "iphone.gen3" }
+    if lower.contains("win") { return "desktopcomputer" }
+    if lower.contains("linux") { return "display" }
+    return "laptopcomputer"
+}
+
+private func formatTransferETA(_ seconds: Int64) -> String {
+    if seconds < 60 { return "\(seconds)s left" }
+    let minutes = seconds / 60
+    let remSeconds = seconds % 60
+    if minutes < 60 {
+        return remSeconds > 0 ? "\(minutes)m \(remSeconds)s left" : "\(minutes)m left"
+    }
+    let hours = minutes / 60
+    let remMinutes = minutes % 60
+    return remMinutes > 0 ? "\(hours)h \(remMinutes)m left" : "\(hours)h left"
 }
 
 // A received Transferable file only exists during the import callback.
