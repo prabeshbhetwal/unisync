@@ -1,6 +1,8 @@
 import AVFoundation
+import Combine
 import CoreImage.CIFilterBuiltins
 import SwiftUI
+import UIKit
 
 private struct TeamsSnapshot: Decodable {
     struct Device: Decodable, Identifiable {
@@ -16,7 +18,7 @@ private struct TeamsSnapshot: Decodable {
         let id, name, role, monogram, joinPolicy, policy: String
         let epoch, online: Int
         let expiresAt: Int64?
-        let mesh, stealth, canInvite: Bool
+        let mesh, stealth, canInvite: Bool, canLeaveDevice
         let members: [Person]
 
         var target: [String: Any] { ["id": id, "epoch": epoch] }
@@ -34,7 +36,7 @@ private struct TeamsSnapshot: Decodable {
     }
     struct Request: Decodable, Identifiable {
         struct Tile: Decodable {
-            let background, glyph: String
+            let background, glyph, description: String
             let lightInk: Bool
         }
         let id, teamId, name, device, platform, code: String
@@ -48,7 +50,7 @@ private struct TeamsSnapshot: Decodable {
 
     let teams: [Team]
     let rooms: [Room]
-    let requests: [Request]
+    var requests: [Request]
     let profile: String
 }
 
@@ -89,31 +91,42 @@ struct TeamsView: View {
     @State private var credential = ""
     @State private var roomID = ""
     @State private var scanning = false
+    @State private var actionTask: Task<Void, Never>?
+    @State private var cameraTask: Task<Void, Never>?
+    @State private var refreshSequence = 0
+    @State private var captured = UIScreen.main.isCaptured
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var raised: Color { UniSyncTokens.color("surface.raised", effectiveScheme) }
-    private var ready: Bool { store.nativeReady && phase == .active }
+    private var ready: Bool { store.nativeReady && phase == .active && !captured }
     private var primary: UniSyncProminentButtonStyle {
         .init(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true)
     }
 
     var body: some View {
         List {
-            if !store.nativeReady {
+            if captured {
+                Label("Stop screen sharing or recording to use Teams.", systemImage: "eye.slash")
+            } else if phase != .active {
+                Label("Teams hidden", systemImage: "lock")
+            } else if !store.nativeReady {
                 Label("Teams will be available when UniSync is running.", systemImage: "network.slash")
             } else {
                 if busy || (snapshot == nil && !loadFailed) { ProgressView("Updating teams…") }
                 if loadFailed { Button("Couldn’t refresh teams. Retry") { revision += 1 } }
                 if let snapshot {
                     content(snapshot)
-                        .disabled(busy || loadFailed)
                 }
             }
         }
         .scrollContentBackground(.hidden)
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .scrollDismissesKeyboard(.interactively)
-        .refreshable { revision += 1 }
+        .refreshable { await refresh() }
+        .onAppear { captured = UIScreen.main.isCaptured }
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
+            captured = UIScreen.main.isCaptured
+        }
         .task(id: "\(ready)-\(revision)") {
             guard ready, !busy else { return }
             while !Task.isCancelled {
@@ -124,16 +137,27 @@ struct TeamsView: View {
         }
         .onChange(of: ready) { _, active in
             if !active {
-                invite = nil
-                credential = ""
-                confirmation = nil
+                revision += 1
+                clearPrivateContent()
             }
         }
+        .onChange(of: phase) { _, phase in
+            if phase == .background { cancelCamera() }
+        }
+        .onDisappear {
+            actionTask?.cancel()
+            actionTask = nil
+            busy = false
+            revision += 1
+            cancelCamera()
+            clearPrivateContent()
+        }
         .sheet(item: $invite) { data in
-            TeamInviteSheet(invite: data)
+            TeamInviteSheet(invite: data, captured: $captured)
         }
         .sheet(isPresented: $scanning) {
             QRScannerSheetView { value in
+                guard scanning, ready, form == .join else { return }
                 scanning = false
                 let link = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard link.hasPrefix("unisync://team/v1/"), link.utf8.count <= 8192 else {
@@ -159,28 +183,33 @@ struct TeamsView: View {
         Section {
             HStack {
                 Button(form == .create ? "Cancel" : "Create team") { toggle(.create) }
+                    .disabled(busy || (form != .create && (pendingTeamID != nil || loadFailed)))
                 Button(form == .join ? "Cancel" : "Join team") { toggle(.join) }
+                    .disabled(busy || (form != .join && (pendingTeamID != nil || loadFailed)))
             }
             .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
-            .disabled(pendingTeamID != nil)
         } footer: {
             Text("Only what you send is shared. Arrivals stay in Team Inbox until you move them to your personal clipboard.")
         }
         .listRowBackground(raised)
 
-        if phase == .active {
+        if ready && !loadFailed {
             ForEach(data.requests) { request in
                 let title = data.teams.first { $0.id == request.teamId }?.name
                     ?? data.rooms.first { $0.id == request.teamId }?.name ?? "Nearby team"
                 verification(request, title: title)
+                    .disabled(busy)
             }
         }
         if form == .create {
             createForm
+                .disabled(busy || loadFailed || pendingTeamID != nil)
         } else if form == .join {
             joinForm(data)
+                .disabled(busy || loadFailed || pendingTeamID != nil)
         } else if let team = data.teams.first(where: { $0.id == teamID }) ?? data.teams.first {
             details(team, teams: data.teams)
+                .disabled(busy || loadFailed)
         } else if pendingTeamID == nil {
             ContentUnavailableView("No teams yet", systemImage: "person.3",
                 description: Text("Create a team to invite people, or join one with a code, a QR link or nearby approval."))
@@ -188,7 +217,22 @@ struct TeamsView: View {
         }
     }
 
+    private func clearPrivateContent() {
+        invite = nil
+        scanning = false
+        credential = ""
+        confirmation = nil
+        snapshot?.requests = []
+    }
+
+    private func cancelCamera() {
+        cameraTask?.cancel()
+        cameraTask = nil
+        scanning = false
+    }
+
     private func toggle(_ mode: FormMode) {
+        cancelCamera()
         form = form == mode ? nil : mode
         credential = ""
         roomID = ""
@@ -222,6 +266,9 @@ struct TeamsView: View {
                 Text("Code or QR only").tag("code_or_qr_only")
                 Text("Locked").tag("locked")
             }
+            .onChange(of: access) { _, next in
+                if next == "locked" { stealth = false }
+            }
             if access != "locked" {
                 Toggle("Hide team and host names on the network", isOn: $stealth)
             }
@@ -247,21 +294,33 @@ struct TeamsView: View {
     private func joinForm(_ data: TeamsSnapshot) -> some View {
         let input = credential.trimmingCharacters(in: .whitespacesAndNewlines)
         let link = input.hasPrefix("unisync://team/v1/")
+        let selectedRoom = roomID.isEmpty
+            ? (data.rooms.count == 1 ? data.rooms.first : nil)
+            : data.rooms.first { $0.id == roomID }
         Section {
             Text("You’ll share your name (\(data.profile)) and device with the team. Use invites only from hosts you trust.")
                 .font(.footnote).foregroundStyle(.secondary)
-            SecureField("6-digit code or team QR link", text: $credential)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onChange(of: credential) { _, raw in
-                    if raw.utf8.count > 8192 { credential = "" }
+            SecureField("6-digit code or team QR link", text: Binding(
+                get: { credential },
+                set: { raw in
+                    guard raw.utf8.count <= 8192 else {
+                        credential = ""
+                        store.showToast("Invite too long. Enter a code or scan the QR again.", kind: .warning)
+                        return
+                    }
+                    credential = raw
                 }
+            ))
+            .textContentType(.oneTimeCode)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .privacySensitive()
             if link { Label("Team QR link ready", systemImage: "qrcode").font(.footnote) }
             Button { requestCamera() } label: { Label("Scan team QR", systemImage: "qrcode.viewfinder") }
                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
             if !link && (!data.rooms.isEmpty || !roomID.isEmpty) {
                 Picker("Room for this code", selection: $roomID) {
-                    Text(data.rooms.count == 1 ? "Detected room" : "Choose a room").tag("")
+                    Text(data.rooms.count == 1 ? (data.rooms.first?.name ?? "Choose a room") : "Choose a room").tag("")
                     ForEach(data.rooms) { room in
                         Text("\(room.name) · \(String(room.id.prefix(8)))").tag(room.id)
                     }
@@ -272,11 +331,14 @@ struct TeamsView: View {
             }
             Button("Join team") {
                 var args: [String: Any] = ["credential": input]
-                if !link && !roomID.isEmpty { args["id"] = roomID }
+                if !link {
+                    guard let selectedRoom else { return }
+                    args["id"] = selectedRoom.id
+                }
                 perform("join", args, "Joined team")
             }
             .buttonStyle(primary)
-            .disabled(input.isEmpty || pendingTeamID != nil)
+            .disabled(input.isEmpty || pendingTeamID != nil || (!link && selectedRoom == nil))
         } header: {
             Text("Join a team")
         }
@@ -310,8 +372,13 @@ struct TeamsView: View {
     }
 
     private func requestCamera() {
-        Task { @MainActor in
-            if await AVCaptureDevice.requestAccess(for: .video) {
+        guard ready, cameraTask == nil else { return }
+        cameraTask = Task { @MainActor in
+            let allowed = await AVCaptureDevice.requestAccess(for: .video)
+            guard !Task.isCancelled else { return }
+            cameraTask = nil
+            guard ready, form == .join, !busy, !loadFailed, pendingTeamID == nil else { return }
+            if allowed {
                 scanning = true
             } else {
                 store.showToast("Allow camera access in Settings or use the invite code.", kind: .warning)
@@ -334,7 +401,8 @@ struct TeamsView: View {
                     }
                 }
                 .frame(width: 51)
-                .accessibilityHidden(true)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(request.tiles.map(\.description).joined(separator: ", "))
                 Text(request.code).font(.largeTitle.monospacedDigit())
             }
             .privacySensitive()
@@ -409,24 +477,35 @@ struct TeamsView: View {
         .id(team.id)
         .listRowBackground(raised)
 
-        let host = team.role == "Host"
-        let label = host ? "Dissolve team" : "Leave team"
         Section {
-            Button(label, role: .destructive) {
-                let impact = host ? "End \(team.name) for everyone?" : "Leave \(team.name) on this device?"
-                confirm(label, "\(impact) Unpromoted Team Inbox items on this device will be deleted. Personal copies stay.", destructive: true) {
-                    var args = team.target
-                    args["dissolve"] = host
-                    perform("leave", args, host ? "Team dissolved" : "Left team")
-                }
+            if team.canLeaveDevice {
+                Button("Leave on this device", role: .destructive) { leave(team, dissolve: false) }
+            }
+            if team.role == "Host" {
+                Button("Dissolve team", role: .destructive) { leave(team, dissolve: true) }
             }
         }
         .listRowBackground(raised)
     }
 
+    private func leave(_ team: TeamsSnapshot.Team, dissolve: Bool) {
+        let label = dissolve ? "Dissolve team" : "Leave on this device"
+        let impact = dissolve ? "End \(team.name) for everyone on all devices?"
+            : "Leave \(team.name) on this device? Other devices stay in the team."
+        confirm(label, "\(impact) Unpromoted Team Inbox items here will be deleted. Personal copies stay.", destructive: true) {
+            var args = team.target
+            args["dissolve"] = dissolve
+            perform("leave", args, dissolve ? "Team dissolved" : "Left team on this device")
+        }
+    }
+
     private func updatePolicy(_ team: TeamsSnapshot.Team, value: String) {
         guard value != team.policy else { return }
-        let apply = { perform("policy", ["id": team.id, "policy": value], "Inbox setting saved") }
+        let apply = {
+            var args = team.target
+            args["policy"] = value
+            perform("policy", args, "Inbox setting saved")
+        }
         if value == "ask_every_time" {
             apply()
         } else {
@@ -456,7 +535,10 @@ struct TeamsView: View {
                     get: { person.trusted },
                     set: { value in
                         let apply = {
-                            perform("sender", ["id": team.id, "userId": person.id, "trusted": value], "Sender setting saved")
+                            var args = team.target
+                            args["userId"] = person.id
+                            args["trusted"] = value
+                            perform("sender", args, "Sender setting saved")
                         }
                         if value {
                             confirm("Trust sender", "Automatically receive transfers of any size from \(person.name) in \(team.name). Flagged sensitive items still require approval.", action: apply)
@@ -505,16 +587,29 @@ struct TeamsView: View {
         guard ready, !busy, !loadFailed else { return }
         busy = true
         revision += 1
-        Task { @MainActor in
+        let current = revision
+        actionTask = Task { @MainActor in
             defer {
-                busy = false
-                revision += 1
+                if !Task.isCancelled {
+                    actionTask = nil
+                    busy = false
+                    revision += 1
+                }
             }
             do {
                 let reply = try await MobileWorkspace.request("teams.\(operation)", args)
+                guard !Task.isCancelled, current == revision, ready else { return }
                 switch operation {
                 case "create", "join", "nearby":
-                    if operation == "nearby" { pendingTeamID = args["id"] as? String }
+                    if operation == "nearby" {
+                        pendingTeamID = args["id"] as? String
+                        if let raw = reply["request"] as? [String: Any],
+                           let request = try? JSONDecoder().decode(TeamsSnapshot.Request.self, from: JSONSerialization.data(withJSONObject: raw)),
+                           !request.incoming, request.teamId == pendingTeamID {
+                            snapshot?.requests.removeAll { !$0.incoming }
+                            snapshot?.requests.insert(request, at: 0)
+                        }
+                    }
                     if let id = reply["id"] as? String { teamID = id }
                     form = nil
                     roomID = ""
@@ -528,22 +623,28 @@ struct TeamsView: View {
                 }
                 if !message.isEmpty { store.showToast(message, kind: .success) }
             } catch {
+                guard !Task.isCancelled, current == revision, ready else { return }
                 store.showToast(error.localizedDescription, kind: .warning)
             }
         }
     }
 
     private func refresh() async {
+        guard !Task.isCancelled, ready, !busy else { return }
+        refreshSequence += 1
+        let sequence = refreshSequence
         let current = revision
         do {
             let reply = try await MobileWorkspace.request("teams.state")
-            guard !Task.isCancelled, current == revision, ready, !busy else { return }
+            guard !Task.isCancelled, current == revision, sequence == refreshSequence, ready, !busy else { return }
             let next = try JSONDecoder().decode(TeamsSnapshot.self, from: JSONSerialization.data(withJSONObject: reply))
             let waiting = next.requests.first { !$0.incoming }?.teamId
             if let previous = pendingTeamID, waiting == nil {
                 if next.teams.contains(where: { $0.id == previous }) {
                     teamID = previous
                     form = nil
+                    credential = ""
+                    roomID = ""
                     store.showToast("Joined team", kind: .success)
                 } else {
                     store.showToast("Request ended without joining. Check with the host.", kind: .warning)
@@ -556,7 +657,9 @@ struct TeamsView: View {
             snapshot = next
             loadFailed = false
         } catch {
-            guard !Task.isCancelled, current == revision else { return }
+            guard !Task.isCancelled, current == revision, sequence == refreshSequence, ready, !busy else { return }
+            confirmation = nil
+            snapshot?.requests = []
             invite = nil
             loadFailed = true
         }
@@ -565,6 +668,8 @@ struct TeamsView: View {
 
 private struct TeamInviteSheet: View {
     let invite: TeamsSnapshot.Invite
+    @Binding var captured: Bool
+    @EnvironmentObject private var store: UniSyncStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var image: UIImage?
@@ -572,7 +677,7 @@ private struct TeamInviteSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                if phase == .active {
+                if phase == .active && !captured {
                     VStack(spacing: 18) {
                         Text(invite.name).font(.title2.bold())
                         Text("\(String(invite.code.prefix(3))) \(String(invite.code.suffix(3)))")
@@ -611,7 +716,10 @@ private struct TeamInviteSheet: View {
             }
             let remaining = Double(invite.expiresAt) / 1_000 - Date().timeIntervalSince1970
             try? await Task.sleep(for: .seconds(max(0, remaining)))
-            if !Task.isCancelled { dismiss() }
+            if !Task.isCancelled {
+                dismiss()
+                store.showToast("Invite expired. Show invite for a fresh code.", kind: .warning)
+            }
         }
     }
 }

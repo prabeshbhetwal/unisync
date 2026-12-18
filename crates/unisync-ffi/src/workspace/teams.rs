@@ -1,5 +1,6 @@
 //! Mobile Teams. Keep the shared recipient directory independent of host credentials.
 use serde_json::{json, Value};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use unisync_core::{
@@ -8,10 +9,11 @@ use unisync_core::{
     UniSyncEngine,
 };
 use unisync_protocol::{
-    validate_team_monogram, validate_team_name, DeviceId, TeamAutoAcceptPolicy, TeamCircleId,
-    TeamJoinPolicy, TeamRole, TeamTtlMode, UserId, TEAM_QR_URI_PREFIX,
+    validate_team_monogram, validate_team_name, DeviceId, EndpointAddr, TeamAutoAcceptPolicy,
+    TeamCircleId, TeamJoinPolicy, TeamRole, TeamTtlMode, UserId, TEAM_QR_URI_PREFIX,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const STALE: &str = "Team membership changed. Refresh and try again.";
 const DENIED: &str = "Your role does not allow this action.";
@@ -24,6 +26,15 @@ const MISSING_ROOM: &str =
 // Engine errors can contain untrusted wire strings, addresses or storage paths.
 fn failure(e: EngineError) -> String {
     match e {
+        EngineError::Network(_) | EngineError::Io(_) =>
+            "Couldn’t complete the Teams action. Check your connection and local storage, then refresh.",
+        EngineError::Storage(_) => "Couldn’t access local team data. Check available storage.",
+        _ => "Couldn’t complete the Teams action. Refresh and try again.",
+    }.into()
+}
+
+fn join_failure(e: EngineError) -> String {
+    match e {
         EngineError::TeamJoin(TeamJoinError::RateLimited) => {
             "Too many attempts. Wait a minute before trying again."
         }
@@ -33,9 +44,11 @@ fn failure(e: EngineError) -> String {
         EngineError::TeamJoin(TeamJoinError::JoinPolicyRejected) => {
             "This team does not allow that join method."
         }
-        EngineError::TeamJoin(_) | EngineError::Network(_) | EngineError::Io(_) => JOIN_FAILED,
-        EngineError::Storage(_) => "Couldn’t access local team data. Check available storage.",
-        _ => "Couldn’t complete the Teams action. Refresh and try again.",
+        EngineError::TeamJoin(_)
+        | EngineError::State(_)
+        | EngineError::Network(_)
+        | EngineError::Io(_) => JOIN_FAILED,
+        other => return failure(other),
     }
     .into()
 }
@@ -76,7 +89,7 @@ fn create_params(args: &Value) -> Result<CreateTeamCircleParams, String> {
         join_policy,
         lan_only: !allow_mesh_vpn,
         allow_mesh_vpn,
-        stealth_mdns: flag(args, "stealth")?,
+        stealth_mdns: flag(args, "stealth")? && join_policy != TeamJoinPolicy::Locked,
     })
 }
 
@@ -95,6 +108,25 @@ fn can_manage(local: TeamRole, member: &TeamMemberUserView) -> bool {
 fn can_invite(t: &TeamCircleView) -> bool {
     matches!(t.local_role, TeamRole::Host | TeamRole::CoHost)
         && t.join_policy != TeamJoinPolicy::Locked
+}
+
+// The final Host device may only leave by explicitly dissolving the team.
+// Another member's device never counts as a remaining Host device.
+fn can_leave_device(t: &TeamCircleView) -> bool {
+    t.members.iter().any(|m| {
+        m.is_self
+            && m.devices.iter().any(|d| d.is_self)
+            && (t.local_role != TeamRole::Host || m.devices.iter().any(|d| !d.is_self))
+    })
+}
+
+fn leave_mode(t: &TeamCircleView, args: &Value) -> Result<bool, String> {
+    check_epoch(t, args)?;
+    let dissolve = flag(args, "dissolve")?;
+    if (dissolve && t.local_role != TeamRole::Host) || (!dissolve && !can_leave_device(t)) {
+        return Err(DENIED.into());
+    }
+    Ok(dissolve)
 }
 
 // The narrow teams.list shape is shared with dispatch and the inbox. Extra
@@ -139,7 +171,7 @@ fn directory(t: &TeamCircleView, detailed: bool) -> Value {
         "expiresAt":t.expires_at_ms, "online":t.online_member_count,
         "joinPolicy":t.join_policy.as_str(), "mesh":t.allow_mesh_vpn,
         "stealth":t.stealth_mdns, "policy":t.auto_accept_policy.as_str(),
-        "canInvite":can_invite(t)
+        "canInvite":can_invite(t), "canLeaveDevice":can_leave_device(t)
     })
 }
 
@@ -164,13 +196,18 @@ fn prompt(p: &TeamNearbyJoinPrompt) -> Value {
                 tone = (tone + 1) % 8;
             }
             used[tone] = true;
-            let glyph = ["", "●", "○", "╱"][(tile.shape as usize + i) % 4];
+            let shape = (tile.shape as usize + i) % 4;
+            let glyph = ["", "●", "○", "╱"][shape];
+            let color = ["green","cyan","gold","periwinkle","pink","purple","orange","blue"][tone];
+            let mark = ["solid","dot","ring","slash"][shape];
+            let depth = if tile.translucent { "dark" } else { "bright" };
+            let description = format!("Tile {}: {depth} {color}, {mark}", i + 1);
             let background = if tile.translucent {
                 DEEP[tone]
             } else {
                 BRIGHT[tone]
             };
-            json!({"background":background,"lightInk":tile.translucent,"glyph":glyph})
+            json!({"background":background,"lightInk":tile.translucent,"glyph":glyph,"description":description})
         })
         .collect();
     json!({
@@ -270,44 +307,51 @@ fn decision(t: &TeamCircleView, args: &Value) -> Result<(Uuid, bool), String> {
     Ok((id, approve))
 }
 
-// Only dial addresses returned by the engine for the chosen room. Never take a
-// socket address from a text field or fall through to a different selected room.
-async fn join_room(
-    engine: &Arc<UniSyncEngine>,
-    room: &DiscoveredTeamRoom,
-    code: &str,
-) -> Result<TeamCircleView, String> {
-    let mut last = None;
-    for ep in &room.endpoints {
+// Room advertisements are untrusted. Recompute the address family and range
+// from the IP itself, ignoring the advertised interface and transport tier.
+fn room_addresses(local: SocketAddr, endpoints: &[EndpointAddr]) -> Vec<SocketAddr> {
+    let mut candidates = Vec::new();
+    for ep in endpoints {
         let Ok(ip) = ep.ip.parse::<IpAddr>() else {
             continue;
         };
         let ip = ip.to_canonical();
-        if ep.port == 0
-            || ip.is_unspecified()
-            || ip.is_loopback()
-            || ip.is_multicast()
-            || (ip.is_ipv6() && engine.local_quic_addr().is_ipv4())
-        {
-            continue;
-        }
+        let allowed = match ip {
+            // Private LANs and the 100.64.0.0/10 mesh VPN range.
+            IpAddr::V4(v4) => v4.is_private() || matches!(v4.octets(), [100, 64..=127, _, _]),
+            // Only unique-local v6 addresses on a v6-capable socket.
+            IpAddr::V6(v6) => local.is_ipv6() && (v6.octets()[0] & 0xfe) == 0xfc,
+        };
         let addr = SocketAddr::new(ip, ep.port);
-        match engine
-            .join_team_circle_room_code(room.team_circle_id, addr, code)
-            .await
-        {
-            Ok(t) => return Ok(t),
-            Err(e @ (EngineError::Network(_) | EngineError::Io(_))) => last = Some(failure(e)),
-            Err(e) => return Err(failure(e)),
+        if allowed && ep.port != 0 && !candidates.contains(&addr) {
+            candidates.push(addr);
         }
     }
-    Err(last.unwrap_or_else(|| MISSING_ROOM.into()))
+    candidates
+}
+
+// Retry only failed transports within the chosen room. Authentication failures,
+// rate limits and explicit refusals must terminate the attempt immediately.
+async fn try_room<T, F, Fut>(addresses: Vec<SocketAddr>, mut connect: F) -> Result<T, String>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, EngineError>>,
+{
+    let mut error = MISSING_ROOM.to_owned();
+    for addr in addresses {
+        match connect(addr).await {
+            Ok(result) => return Ok(result),
+            Err(e @ (EngineError::Network(_) | EngineError::Io(_))) => error = join_failure(e),
+            Err(e) => return Err(join_failure(e)),
+        }
+    }
+    Err(error)
 }
 
 pub(crate) async fn handle(
     engine: Arc<UniSyncEngine>,
     op: &str,
-    args: Value,
+    mut args: Value,
 ) -> Result<Value, String> {
     if op == "create" {
         let params = create_params(&args)?;
@@ -340,10 +384,12 @@ pub(crate) async fn handle(
 
     if matches!(op, "state" | "join" | "nearby") {
         let joined = |id| teams.iter().any(|t| t.team_circle_id == id);
+        let local = engine.local_quic_addr();
         let rooms: Vec<_> = engine
             .list_discovered_team_rooms()
             .into_iter()
             .filter(|r| r.join_policy != TeamJoinPolicy::Locked && !joined(r.team_circle_id))
+            .filter(|r| !room_addresses(local, &r.endpoints).is_empty())
             .collect();
         if op == "state" {
             return Ok(json!({
@@ -376,16 +422,20 @@ pub(crate) async fn handle(
             if selected.is_none() || r.join_policy != TeamJoinPolicy::CodeAndNearby {
                 return Err("This room needs an invite code or QR link.".into());
             }
-            let p = engine
-                .request_team_nearby_join(r.team_circle_id, None)
-                .await
-                .map_err(failure)?;
+            let p = try_room(room_addresses(local, &r.endpoints), |addr| {
+                engine.request_team_nearby_join(r.team_circle_id, Some(addr))
+            })
+            .await?;
             return Ok(json!({"request":prompt(&p)}));
         }
-        let input = string(&args, "credential")?;
-        if input.len() > 8192 {
+        let Some(Value::String(raw)) = args.get_mut("credential") else {
             return Err(INVALID.into());
+        };
+        let credential = Zeroizing::new(std::mem::take(raw));
+        if credential.len() > 8192 {
+            return Err("Invite too long. Use a team code or scan the QR again.".into());
         }
+        let input = credential.trim();
         let t = if input.starts_with(TEAM_QR_URI_PREFIX) {
             let qr = parse_team_qr_invite_at(input, now_unix_ms())
                 .map_err(|_| "Invalid or expired team QR link.")?;
@@ -395,10 +445,18 @@ pub(crate) async fn handle(
             if selected.is_some_and(|id| id != qr.team_circle_id) {
                 return Err("This QR link belongs to another room.".into());
             }
-            engine.join_team_circle_qr(input).await.map_err(failure)?
+            // Core verifies the signed invite and filters QR and discovered endpoints.
+            engine
+                .join_team_circle_qr(input)
+                .await
+                .map_err(join_failure)?
         } else {
-            let digits = code_digits(input)?;
-            join_room(&engine, room()?, &digits).await?
+            let digits = Zeroizing::new(code_digits(input)?);
+            let r = room()?;
+            try_room(room_addresses(local, &r.endpoints), |addr| {
+                engine.join_team_circle_room_code(r.team_circle_id, addr, digits.as_str())
+            })
+            .await?
         };
         return Ok(json!({"id":t.team_circle_id.to_hex()}));
     }
@@ -411,9 +469,14 @@ pub(crate) async fn handle(
             if !can_invite(t) {
                 return Err(DENIED.into());
             }
-            engine
-                .rotate_team_join_credentials(id, 4 * 3600)
-                .map_err(failure)?;
+            tokio::task::spawn_blocking(move || {
+                engine
+                    .rotate_team_join_credentials(id, 4 * 3600)
+                    .map(|_| ())
+            })
+            .await
+            .map_err(|_| "Couldn’t rotate the invite.")?
+            .map_err(failure)?;
         }
         "respond" => {
             let (rid, approve) = decision(t, &args)?;
@@ -422,21 +485,30 @@ pub(crate) async fn handle(
                 .map_err(|_| "This join request has ended.")?;
         }
         "policy" => {
+            check_epoch(t, &args)?;
             let policy =
                 TeamAutoAcceptPolicy::from_str_loose(string(&args, "policy")?).ok_or(INVALID)?;
-            engine
-                .set_team_auto_accept_policy(id, policy)
+            tokio::task::spawn_blocking(move || engine.set_team_auto_accept_policy(id, policy))
+                .await
+                .map_err(|_| "Couldn’t update the inbox setting.")?
                 .map_err(failure)?;
         }
         "sender" => {
+            check_epoch(t, &args)?;
             let m = member(t, &args)?;
             if m.is_self {
                 return Err(INVALID.into());
             }
-            let changed = engine
-                .storage()
-                .set_team_sender_auto_accept(id, m.user_id, flag(&args, "trusted")?)
-                .map_err(|_| "Couldn’t update sender settings.")?;
+            let uid = m.user_id;
+            let trusted = flag(&args, "trusted")?;
+            let changed = tokio::task::spawn_blocking(move || {
+                engine
+                    .storage()
+                    .set_team_sender_auto_accept(id, uid, trusted)
+            })
+            .await
+            .map_err(|_| "Couldn’t update sender settings.")?
+            .map_err(|_| "Couldn’t update sender settings.")?;
             if changed == 0 {
                 return Err(STALE.into());
             }
@@ -449,11 +521,7 @@ pub(crate) async fn handle(
                 .map_err(failure)?;
         }
         "leave" => {
-            check_epoch(t, &args)?;
-            let dissolve = flag(&args, "dissolve")?;
-            if dissolve != (t.local_role == TeamRole::Host) {
-                return Err(DENIED.into());
-            }
+            let dissolve = leave_mode(t, &args)?;
             engine
                 .leave_team_circle(id, dissolve)
                 .await
@@ -482,6 +550,113 @@ mod tests {
         ] {
             assert!(code_digits(bad).is_err());
         }
+    }
+
+    #[test]
+    fn room_endpoints_are_private_deduplicated_and_dialable() {
+        let endpoint = |ip: &str, port| EndpointAddr {
+            ip: ip.into(),
+            port,
+            prefix_len: 24,
+            tier: unisync_protocol::TransportTier::Lan,
+            interface_name: None,
+            last_seen_ms: 0,
+        };
+        let candidates = [
+            endpoint("127.0.0.1", 1),
+            endpoint("::ffff:127.0.0.1", 1),
+            endpoint("0.0.0.0", 1),
+            endpoint("10.1.2.3", 0),
+            endpoint("224.0.0.3", 2),
+            endpoint("169.254.1.1", 1),
+            endpoint("203.0.113.1", 1),
+            endpoint("100.128.0.2", 1),
+            endpoint("invalid", 2),
+            endpoint("::1", 1),
+            endpoint("fe80::1", 1),
+            endpoint("2001:db8::4", 1),
+            endpoint("ff02::1", 1),
+            endpoint("192.168.1.7", 3),
+            endpoint("::ffff:192.168.1.7", 3),
+            endpoint("100.64.0.2", 4),
+            endpoint("fd12::45", 5),
+        ];
+        let ipv4 = room_addresses("0.0.0.0:8".parse().unwrap(), &candidates);
+        assert_eq!(
+            ipv4,
+            vec![
+                SocketAddr::from(([192, 168, 1, 7], 3)),
+                SocketAddr::from(([100, 64, 0, 2], 4))
+            ]
+        );
+        let dual = room_addresses("[::]:8".parse().unwrap(), &candidates);
+        assert_eq!(dual.len(), 3);
+        assert_eq!(dual[2], "[fd12::45]:5".parse::<SocketAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn join_retries_only_transport_failures_and_never_reports_raw_errors() {
+        let first = SocketAddr::from(([10, 1, 2, 3], 1));
+        let second = SocketAddr::from(([10, 1, 2, 4], 2));
+        let transport_error = || EngineError::Io(std::io::ErrorKind::ConnectionRefused.into());
+        let mut attempts = Vec::new();
+        let result = try_room(vec![first, second], |addr| {
+            attempts.push(addr);
+            std::future::ready(if addr == first {
+                Err(transport_error())
+            } else {
+                Ok(addr)
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, second);
+        assert_eq!(attempts, [first, second]);
+        attempts.clear();
+        let error = try_room(vec![first, second], |addr| {
+            attempts.push(addr);
+            std::future::ready(Err::<(), _>(EngineError::State("untrusted reason".into())))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, [first]);
+        assert_eq!(error, JOIN_FAILED);
+        assert_ne!(failure(transport_error()), JOIN_FAILED);
+        assert!(join_failure(EngineError::TeamJoin(TeamJoinError::Expired)).contains("expired"));
+        let empty = try_room(Vec::new(), |_| std::future::ready(Ok(()))).await;
+        assert_eq!(empty.unwrap_err(), MISSING_ROOM);
+    }
+
+    #[tokio::test]
+    async fn host_can_leave_only_with_another_host_device_and_matching_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = fixture(tmp.path().join("multihost"), "Host fixture").await;
+        let mut team = host
+            .create_team_circle(CreateTeamCircleParams::default())
+            .unwrap();
+        let mut args =
+            json!({"id":team.team_circle_id.to_hex(),"epoch": team.epoch,"dissolve":false});
+        assert!(!can_leave_device(&team));
+        assert!(handle(host.clone(), "leave", args.clone()).await.is_err());
+        assert_eq!(host.list_team_circles().unwrap().len(), 1);
+        let me = team.members.iter_mut().find(|m| m.is_self).unwrap();
+        let mut other = me.devices[0].clone();
+        other.is_self = false;
+        other.device_id = DeviceId([8; 16]);
+        me.devices.push(other);
+        assert_eq!(directory(&team, true)["canLeaveDevice"], true);
+        assert_eq!(leave_mode(&team, &args), Ok(false));
+        args["dissolve"] = json!(true);
+        assert_eq!(leave_mode(&team, &args), Ok(true));
+        args["epoch"] = json!(team.epoch + 1);
+        assert!(leave_mode(&team, &args).is_err());
+        for op in ["policy", "sender"] {
+            assert_eq!(
+                handle(host.clone(), op, args.clone()).await.unwrap_err(),
+                STALE
+            );
+        }
+        host.shutdown();
     }
 
     #[test]
@@ -620,6 +795,26 @@ mod tests {
             .await
             .is_err());
         let mut t = host.list_team_circles().unwrap().remove(0);
+        // An unrelated person's device must not unlock the last Host device.
+        assert!(!can_leave_device(&t));
+        let teammate = t.members.iter().find(|m| !m.is_self).unwrap();
+        assert!(can_manage(TeamRole::CoHost, teammate));
+        assert!(!can_manage(
+            TeamRole::CoHost,
+            t.members.iter().find(|m| m.is_self).unwrap()
+        ));
+        handle(
+            host.clone(),
+            "sender",
+            json!({"id":created["id"], "epoch":t.epoch,
+            "userId":teammate.user_id.to_hex(), "trusted":true}),
+        )
+        .await
+        .unwrap();
+        assert!(host.list_team_circles().unwrap()[0]
+            .members
+            .iter()
+            .any(|m| !m.is_self && m.auto_accept_sender));
         let mut args = json!({"id":created["id"],"epoch":t.epoch,"dissolve":true});
         assert!(handle(peer.clone(), "leave", args.clone()).await.is_err());
         args["policy"] = json!("auto_accept_under_10mb");
@@ -670,6 +865,11 @@ mod tests {
         assert_eq!(tiles[1]["glyph"], "●");
         assert_eq!(tiles[2]["background"], "#FB9A65");
         assert_eq!(tiles[3]["glyph"], "╱");
+        assert_eq!(tiles[0]["description"], "Tile 1: bright green, solid");
+        t.join_policy = TeamJoinPolicy::CodeOrQrOnly;
+        assert!(decision(&t, &approval).is_err());
+        t.join_policy = TeamJoinPolicy::Locked;
+        assert!(invite(&t).is_err());
 
         handle(host.clone(), "revoke", args.clone()).await.unwrap();
         assert!(handle(host.clone(), "leave", args.clone()).await.is_err());
