@@ -1021,6 +1021,7 @@ public enum OtpCapturePipeline {
         messageText: String,
         sender: String? = nil,
         channel: OtpChannel = .shortcut,
+        defaultDeviceName: String? = nil,
         bridge: UniSyncIOSBridge = .shared,
         overrideQueueRoot: URL? = nil
     ) -> OtpCaptureOutcome {
@@ -1044,7 +1045,9 @@ public enum OtpCapturePipeline {
                 return .noCodeFound
             case .engineUnavailable:
                 // Main app engine is suspended; try transient lock-owned engine or fall back to App Group queue.
-                if let transient = tryTransientEngineCapture(input: input, bridge: bridge) {
+                if let transient = tryTransientEngineCapture(
+                    input: input, bridge: bridge, defaultDeviceName: defaultDeviceName
+                ) {
                     return transient
                 }
             case .failed(let err):
@@ -1100,21 +1103,35 @@ public enum OtpCapturePipeline {
 
     private static func tryTransientEngineCapture(
         input: OtpCaptureInput,
-        bridge: UniSyncIOSBridge
+        bridge: UniSyncIOSBridge,
+        defaultDeviceName: String?
     ) -> OtpCaptureOutcome? {
-        guard UniSyncSharedContainer.isAvailable else { return nil }
-        let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
-        guard let lock = try? DataDirOwnerLock.tryAcquire(in: resolution.directory, role: "ios-shortcut-intent") else {
+        guard let directory = UniSyncSharedContainer.extensionProfileDirectoryIfInitialized(),
+              let lock = try? DataDirOwnerLock.tryAcquire(in: directory, role: "ios-shortcut-intent") else {
             return nil
         }
-        defer {
-            _ = bridge.stop()
-            lock.release()
-        }
+        defer { lock.release() }
+
+        // Starting with a different name publishes a Circle profile update.
+        let savedName = UniSyncSharedContainer.sharedDefaults().string(forKey: "unisync.deviceName")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let name = savedName?.isEmpty == false ? savedName : defaultDeviceName,
+              !name.isEmpty else { return nil }
+
+        UniSyncSharedContainer.hardenProfileDirectory(directory)
         _ = bridge.registerSharedKeychainVault()
-        let startResp = bridge.start(dataDir: resolution.directory.path, deviceName: "iOS Shortcuts", lowMemory: true)
-        guard startResp.contains(#""ok":true"#) else {
-            return nil
+        if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory), !receipt.referencesRebased {
+            let response = bridge.rebaseClipboardPaths(
+                oldDir: receipt.legacyProfilePath,
+                sharedDir: receipt.sharedProfilePath
+            )
+            guard let _: NativeRebasePathsResult = try? SharedNativeCapture.decode(response) else { return nil }
+            UniSyncSharedContainer.markMigrationReferencesRebased(in: directory)
+        }
+        let response = bridge.start(dataDir: directory.path, deviceName: name, lowMemory: true)
+        guard let start: NativeStart = try? SharedNativeCapture.decode(response) else { return nil }
+        defer {
+            if start.already_running != true { _ = bridge.stop() }
         }
         let captureResp = bridge.captureOtp(input)
         switch decodeCaptureResponse(captureResp) {

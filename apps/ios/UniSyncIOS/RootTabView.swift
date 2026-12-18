@@ -67,7 +67,7 @@ struct RootTabView: View {
             workspacePath = [tool]
             shortcuts.request = nil
         }
-        .onChange(of: store.requestedTab) { _, target in
+        .onChange(of: store.requestedTab, initial: true) { _, target in
             guard let target else { return }
             tab = target
             store.requestedTab = nil
