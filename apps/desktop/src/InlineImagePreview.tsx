@@ -1,12 +1,16 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
 import { imageDetails, ImageViewer } from "./clips";
 import { HardDriveIcon, MaximizeIcon } from "./icons";
 import type { PasteItemDto } from "./types";
 
 // Only accept embedded raster data from the desktop command or sync metadata.
-function imageSource(value: string | null) {
-  return value && /^data:image\/(?:png|jpeg|webp|gif|bmp|tiff);base64,./i.test(value) ? value : null;
+export function imageSource(value: string | null) {
+  if (!value) return null;
+  const comma = value.indexOf(",");
+  const payloadLen = value.length - comma - 1;
+  if (comma < 0 || payloadLen === 0 || payloadLen % 4 !== 0) return null;
+  return /^data:image\/(?:png|jpeg|webp|gif|bmp|tiff);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value) ? value : null;
 }
 
 // Tauri invokes cannot be aborted. Allow a new selection to overtake a slow read,
@@ -108,12 +112,21 @@ type ViewerState = "idle" | "loading" | "failed" | { image: string; open: boolea
 
 function SelectedImage({ item, onKeepOffline, children }: PreviewProps) {
   const [viewer, setViewer] = useState<ViewerState>("idle");
+  const viewerLoading = useRef(false);
+
+  useEffect(() => {
+    if (item.blob_cached_locally) {
+      setViewer((current) => (current === "failed" ? "idle" : current));
+    }
+  }, [item.blob_cached_locally]);
 
   async function openViewer() {
     if (typeof viewer === "object") {
       setViewer({ ...viewer, open: true });
       return;
     }
+    if (viewerLoading.current) return;
+    viewerLoading.current = true;
     setViewer("loading");
     try {
       // The inline read can be downscaled. Ask for the original only on demand.
@@ -121,6 +134,8 @@ function SelectedImage({ item, onKeepOffline, children }: PreviewProps) {
       setViewer(image ? { image, open: true } : "failed");
     } catch {
       setViewer("failed");
+    } finally {
+      viewerLoading.current = false;
     }
   }
 

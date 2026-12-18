@@ -14,6 +14,7 @@ import {
   PlatformIcon,
   SearchIcon,
 } from "./icons";
+import { imageSource } from "./InlineImagePreview";
 import { computeOtpCountdown, formatOtpDisplay } from "./smart";
 import type {
   Appearance,
@@ -359,7 +360,11 @@ export interface QuickLookMagnifierProps {
   standalone?: boolean;
 }
 
-export function QuickLookMagnifier({
+export function QuickLookMagnifier(props: QuickLookMagnifierProps) {
+  return <QuickLookMagnifierBody key={props.item.id} {...props} />;
+}
+
+function QuickLookMagnifierBody({
   item,
   onPaste,
   onInspectInMain,
@@ -367,25 +372,49 @@ export function QuickLookMagnifier({
   onClose,
   standalone = false,
 }: QuickLookMagnifierProps) {
-  const [fullImage, setFullImage] = useState<string | null>(item.thumbnail_data_url);
+  const validThumbnail = imageSource(item.thumbnail_data_url);
+  const [brokenThumbnail, setBrokenThumbnail] = useState<string | null>(null);
+  const [fetchedImage, setFetchedImage] = useState<string | null | undefined>(undefined);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const copyTimer = useRef(0);
+  const hasLoadedImageRef = useRef(false);
+
+  const fallbackThumbnail =
+    validThumbnail !== null && validThumbnail !== brokenThumbnail ? validThumbnail : null;
+  const previewSrc = fetchedImage ?? fallbackThumbnail;
+  const loadingImage = item.primary_type === "Image" && !previewSrc && fetchedImage === undefined;
 
   useEffect(() => {
-    setFullImage(item.thumbnail_data_url);
     if (item.primary_type !== "Image") return;
+    if (hasLoadedImageRef.current) return;
     let active = true;
+    setFetchedImage((prev) => (prev ? prev : undefined));
     void api
       .getImage(item.id, false)
       .then((src) => {
-        if (active && src) setFullImage(src);
+        if (!active) return;
+        const valid = imageSource(src);
+        hasLoadedImageRef.current = valid !== null;
+        setFetchedImage(valid);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!active) return;
+        setFetchedImage((prev) => (prev ? prev : null));
+      });
     return () => {
       active = false;
     };
-  }, [item.id, item.primary_type, item.thumbnail_data_url]);
+  }, [item.id, item.primary_type, item.blob_cached_locally]);
+
+  const handleImageError = () => {
+    if (fetchedImage) {
+      hasLoadedImageRef.current = false;
+      setFetchedImage(null);
+    } else if (fallbackThumbnail) {
+      setBrokenThumbnail(fallbackThumbnail);
+    }
+  };
 
   useEffect(() => {
     if (!item.otp_info) return;
@@ -457,15 +486,16 @@ export function QuickLookMagnifier({
               position: "relative",
             }}
           >
-            {fullImage ? (
+            {previewSrc ? (
               <img
-                src={fullImage}
+                src={previewSrc}
                 alt={item.file_name || "Clipboard image"}
                 style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", display: "block" }}
+                onError={handleImageError}
               />
             ) : (
               <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
-                Image preview unavailable
+                {loadingImage ? "Loading preview…" : "Image preview unavailable"}
               </span>
             )}
             {item.ocr_text && (
@@ -769,7 +799,11 @@ export function ShelfPopoverWindow() {
   });
   const [tabState, setTabState] = useState<ShelfTabStateDto | null>(null);
   const [qlItem, setQlItem] = useState<PasteItemDto | null>(null);
+  const [openNonce, setOpenNonce] = useState(0);
   const [search, setSearch] = useState("");
+  const loadSeq = useRef(0);
+  const modeRef = useRef<ShelfPopoverMode | null>(mode);
+  modeRef.current = mode;
 
   useAppearance(appearance);
 
@@ -782,50 +816,59 @@ export function ShelfPopoverWindow() {
     };
   }, []);
 
-  const loadForMode = useCallback(async (nextMode: ShelfPopoverMode | null) => {
+  const loadForMode = useCallback(async (nextMode: ShelfPopoverMode | null, preferFresh = false) => {
+    const seq = ++loadSeq.current;
     if (!nextMode) return;
     if (nextMode.kind === "devices") {
       try {
         const state = await api.getShelfTabState(nextMode.space_scope ?? null);
-        setTabState(state);
+        if (loadSeq.current === seq) setTabState(state);
       } catch {
         // Non-fatal fallback
       }
     } else if (nextMode.kind === "quick-look") {
-      if (nextMode.item) {
+      if (nextMode.item && !preferFresh) {
         setQlItem(nextMode.item);
       } else if (nextMode.item_id) {
+        setQlItem((prev) => (prev && prev.id === nextMode.item_id ? prev : null));
         try {
           const item = await api.getItem(nextMode.item_id);
-          setQlItem(item);
+          if (loadSeq.current === seq) setQlItem(item);
         } catch {
-          setQlItem(null);
+          if (loadSeq.current === seq) setQlItem(null);
         }
+      } else {
+        setQlItem(null);
       }
     }
   }, []);
 
+  const activeQlItem =
+    mode?.kind === "quick-look" && qlItem && (!mode.item_id || qlItem.id === mode.item_id)
+      ? qlItem
+      : null;
+
   useEffect(() => {
     void api.getAppearance().then(setAppearance, () => {});
     void loadForMode(mode);
-  }, [loadForMode, mode]);
+  }, [loadForMode, mode, openNonce]);
 
   useEffect(() => {
     const stops = [
       api.onShelfPopoverOpen((next) => {
         setSearch("");
         setMode(next);
-        void loadForMode(next);
+        setOpenNonce((n) => n + 1);
       }),
       api.onEngineChanged(() => {
-        void loadForMode(mode);
+        void loadForMode(modeRef.current, true);
       }),
     ];
     for (const s of stops) void s.catch(() => {});
     return () => {
       for (const s of stops) void s.then((u) => u(), () => {});
     };
-  }, [loadForMode, mode]);
+  }, [loadForMode]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -834,21 +877,21 @@ export function ShelfPopoverWindow() {
         void api.hideShelfPopover();
         return;
       }
-      if (mode?.kind === "quick-look" && qlItem) {
+      if (mode?.kind === "quick-look" && activeQlItem) {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
           e.preventDefault();
-          void api.focusMainItem(qlItem.id);
+          void api.focusMainItem(activeQlItem.id);
           void api.hideShelfPopover();
         } else if (e.key === "Enter") {
           e.preventDefault();
-          void api.pasteItem(qlItem.id, e.shiftKey, true, true);
+          void api.pasteItem(activeQlItem.id, e.shiftKey, true, true);
           void api.hideShelfPopover();
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mode, qlItem]);
+  }, [mode, activeQlItem]);
 
   if (!mode) return null;
 
@@ -881,10 +924,11 @@ export function ShelfPopoverWindow() {
           }}
           onClose={() => void api.hideShelfPopover()}
         />
-      ) : qlItem ? (
+      ) : activeQlItem ? (
         <QuickLookMagnifier
+          key={`${activeQlItem.id}:${openNonce}`}
           standalone
-          item={qlItem}
+          item={activeQlItem}
           onPaste={(it) => {
             void api.pasteItem(it.id, false, true, true);
             void api.hideShelfPopover();

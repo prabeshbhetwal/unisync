@@ -1294,6 +1294,7 @@ export function QuickShelf({
       {/* CD-08 Read-Only Space Quick Look Magnifier */}
       {quickLookItem && (
         <QuickLookMagnifier
+          key={quickLookItem.id}
           item={quickLookItem}
           onPaste={(it) => {
             setQuickLookId(null);
