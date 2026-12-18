@@ -17,11 +17,11 @@ use tracing::{info, warn};
 use unisync_core::{
     apply_verified_update, check_sparkle_appcast, classify_smart_lens, detect_entities,
     download_and_verify_update, pinned_sparkle_public_key, test_imap_connection,
-    ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe, DiscoveredPeer,
-    EngineConfig, EngineEvent, ImapTestResult, ItemSpaceInfo, OtpCaptureInput, OtpConfig,
-    PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder, TransferDirection,
-    TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget, DEFAULT_PIN_PAIRING_TTL_SECS,
-    DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
+    ClipKindFilter, ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe,
+    DiscoveredPeer, EngineConfig, EngineEvent, HistoryCursor, ImapTestResult, ItemSpaceInfo,
+    OtpCaptureInput, OtpConfig, PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder,
+    TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget,
+    DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_mcp::{load_or_create_mcp_token, spawn_http_mcp_server, McpHandler, RunningMcpHttp};
 use unisync_plugins::{PluginAction, PluginError, PluginHost, PluginInput};
@@ -377,6 +377,14 @@ pub(crate) struct PasteItemDto {
     is_bridged: bool,
     bridged_expires_at_ms: Option<u64>,
     ocr_status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HistoryPageDto {
+    items: Vec<PasteItemDto>,
+    next_cursor: Option<String>,
+    has_more: bool,
+    total_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -877,109 +885,7 @@ impl AppState {
         rec: &PasteRecord,
         space_info: ItemSpaceInfo,
     ) -> PasteItemDto {
-        let html_content = rec
-            .representations
-            .iter()
-            .find(|r| r.rep_type == PasteType::Html)
-            .and_then(|r| r.inline_data.as_ref())
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(|s| s.to_string());
-
-        let blob_ref = rec
-            .representations
-            .iter()
-            .filter(|rep| rep.rep_type == rec.primary_type)
-            .find_map(|rep| rep.blob_ref.as_ref())
-            .or_else(|| rec.representations.iter().find_map(|rep| rep.blob_ref.as_ref()));
-        let rich_source = html_content.clone().or_else(|| {
-            rec.representations
-                .iter()
-                .find(|r| r.rep_type == PasteType::Rtf)
-                .and_then(|r| r.inline_data.as_ref())
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        });
-
-        let (file_name, file_entries, thumbnail_data_url, blob_cached_locally) = match blob_ref {
-            Some(b) => {
-                let thumb = b.thumbnail_bytes.as_deref().and_then(image_preview::thumbnail);
-                let cached = self.engine.bundle_available(b);
-                let entries = b
-                    .file_manifest
-                    .iter()
-                    .map(|e| FileEntryDto {
-                        relative_path: e.relative_path.clone(),
-                        size_bytes: e.size_bytes,
-                        is_dir: e.is_dir,
-                    })
-                    .collect();
-                (b.file_name.clone(), entries, thumb, cached)
-            }
-            None => (None, Vec::new(), None, true),
-        };
-
-        let ocr_status = if rec.primary_type != PasteType::Image {
-            "none"
-        } else if rec
-            .ocr_text
-            .as_deref()
-            .is_some_and(|text| !text.trim().is_empty())
-        {
-            "ready"
-        } else {
-            "pending"
-        };
-
-        PasteItemDto {
-            id: rec.id.to_string(),
-            origin_device_id: rec.origin_device_id.to_hex(),
-            origin_device_name: self.peer_name_for(rec.origin_device_id),
-            created_ms: rec.created_hlc.physical_ms,
-            updated_ms: rec.updated_hlc.physical_ms,
-            primary_type: format!("{:?}", rec.primary_type),
-            preview_text: rec.plain_text_preview().unwrap_or_default(),
-            html_content,
-            rich_source,
-            source_app_id: rec.source_app_id.clone(),
-            source_app_name: rec.source_app_name.clone(),
-            is_code_snippet: rec.is_code_snippet,
-            code_language: rec.code_language.clone(),
-            color_info: rec.color_info.clone(),
-            is_pinned: rec.is_pinned,
-            tags: rec.tags.clone(),
-            ocr_text: rec.ocr_text.clone(),
-            url_title: rec.url_title.clone(),
-            total_size_bytes: rec.total_size_bytes,
-            file_name,
-            file_entries,
-            thumbnail_data_url,
-            image_width: blob_ref.and_then(|blob| blob.image_width),
-            image_height: blob_ref.and_then(|blob| blob.image_height),
-            mime_type: rec
-                .representations
-                .iter()
-                .find(|r| r.rep_type == rec.primary_type)
-                .map(|r| r.mime_type.clone()),
-            blob_cached_locally,
-            kept_offline: self.engine.clipboard_item_kept_offline(rec.id),
-            gated_peer_ids: self
-                .engine
-                .clipboard_delivery_audience(rec.id)
-                .map(|(_, ids)| ids.into_iter().map(|id| id.to_hex()).collect())
-                .unwrap_or_default(),
-            acked_peer_ids: self
-                .engine
-                .clipboard_delivery_acks(rec.id)
-                .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect())
-                .unwrap_or_default(),
-            otp_info: rec.otp_info.clone(),
-            expires_at_ms: rec.expires_at_ms,
-            smart_lens: classify_smart_lens(rec).as_str().to_string(),
-            detected_entities: detect_entities(rec),
-            space_id: SpaceIdDto::from(space_info.space_id),
-            is_bridged: space_info.is_bridged,
-            bridged_expires_at_ms: space_info.bridged_expires_at_ms,
-            ocr_status,
-        }
+        record_to_dto_for_engine(&self.engine, rec, space_info)
     }
 
     pub(crate) async fn write_to_os_clipboard(
@@ -2271,23 +2177,143 @@ async fn capture_now(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
 }
 
 fn batch_records_to_dtos(state: &AppState, records: &[PasteRecord]) -> Vec<PasteItemDto> {
+    batch_records_to_dtos_for_engine(&state.engine, records)
+}
+
+fn peer_name_for_engine(engine: &UniSyncEngine, id: DeviceId) -> String {
+    engine
+        .active_members()
+        .into_iter()
+        .find(|m| m.device_id == id)
+        .map(|m| m.device_name)
+        .unwrap_or_else(|| id.to_hex()[..8].to_string())
+}
+
+fn record_to_dto_for_engine(
+    engine: &UniSyncEngine,
+    rec: &PasteRecord,
+    space_info: ItemSpaceInfo,
+) -> PasteItemDto {
+    let html_content = rec
+        .representations
+        .iter()
+        .find(|r| r.rep_type == PasteType::Html)
+        .and_then(|r| r.inline_data.as_ref())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(|s| s.to_string());
+
+    let blob_ref = rec
+        .representations
+        .iter()
+        .filter(|rep| rep.rep_type == rec.primary_type)
+        .find_map(|rep| rep.blob_ref.as_ref())
+        .or_else(|| rec.representations.iter().find_map(|rep| rep.blob_ref.as_ref()));
+    let rich_source = html_content.clone().or_else(|| {
+        rec.representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::Rtf)
+            .and_then(|r| r.inline_data.as_ref())
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    });
+
+    let (file_name, file_entries, thumbnail_data_url, blob_cached_locally) = match blob_ref {
+        Some(b) => {
+            let thumb = b.thumbnail_bytes.as_deref().and_then(image_preview::thumbnail);
+            let cached = engine.bundle_available(b);
+            let entries = b
+                .file_manifest
+                .iter()
+                .map(|e| FileEntryDto {
+                    relative_path: e.relative_path.clone(),
+                    size_bytes: e.size_bytes,
+                    is_dir: e.is_dir,
+                })
+                .collect();
+            (b.file_name.clone(), entries, thumb, cached)
+        }
+        None => (None, Vec::new(), None, true),
+    };
+
+    let ocr_status = if rec.primary_type != PasteType::Image {
+        "none"
+    } else if rec
+        .ocr_text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        "ready"
+    } else {
+        "pending"
+    };
+
+    PasteItemDto {
+        id: rec.id.to_string(),
+        origin_device_id: rec.origin_device_id.to_hex(),
+        origin_device_name: peer_name_for_engine(engine, rec.origin_device_id),
+        created_ms: rec.created_hlc.physical_ms,
+        updated_ms: rec.updated_hlc.physical_ms,
+        primary_type: format!("{:?}", rec.primary_type),
+        preview_text: rec.plain_text_preview().unwrap_or_default(),
+        html_content,
+        rich_source,
+        source_app_id: rec.source_app_id.clone(),
+        source_app_name: rec.source_app_name.clone(),
+        is_code_snippet: rec.is_code_snippet,
+        code_language: rec.code_language.clone(),
+        color_info: rec.color_info.clone(),
+        is_pinned: rec.is_pinned,
+        tags: rec.tags.clone(),
+        ocr_text: rec.ocr_text.clone(),
+        url_title: rec.url_title.clone(),
+        total_size_bytes: rec.total_size_bytes,
+        file_name,
+        file_entries,
+        thumbnail_data_url,
+        image_width: blob_ref.and_then(|blob| blob.image_width),
+        image_height: blob_ref.and_then(|blob| blob.image_height),
+        mime_type: rec
+            .representations
+            .iter()
+            .find(|r| r.rep_type == rec.primary_type)
+            .map(|r| r.mime_type.clone()),
+        blob_cached_locally,
+        kept_offline: engine.clipboard_item_kept_offline(rec.id),
+        gated_peer_ids: engine
+            .clipboard_delivery_audience(rec.id)
+            .map(|(_, ids)| ids.into_iter().map(|id| id.to_hex()).collect())
+            .unwrap_or_default(),
+        acked_peer_ids: engine
+            .clipboard_delivery_acks(rec.id)
+            .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect())
+            .unwrap_or_default(),
+        otp_info: rec.otp_info.clone(),
+        expires_at_ms: rec.expires_at_ms,
+        smart_lens: classify_smart_lens(rec).as_str().to_string(),
+        detected_entities: detect_entities(rec),
+        space_id: SpaceIdDto::from(space_info.space_id),
+        is_bridged: space_info.is_bridged,
+        bridged_expires_at_ms: space_info.bridged_expires_at_ms,
+        ocr_status,
+    }
+}
+
+fn batch_records_to_dtos_for_engine(
+    engine: &UniSyncEngine,
+    records: &[PasteRecord],
+) -> Vec<PasteItemDto> {
     let ids: Vec<Uuid> = records.iter().map(|r| r.id).collect();
-    let space_map = state
-        .engine
-        .get_items_space_info(&ids)
-        .unwrap_or_default();
+    let space_map = engine.get_items_space_info(&ids).unwrap_or_default();
     records
         .iter()
         .map(|record| {
             let info = space_map.get(&record.id).copied().unwrap_or_default();
-            state.record_to_dto_with_space(record, info)
+            record_to_dto_for_engine(engine, record, info)
         })
         .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_search_items(
-    state: Arc<AppState>,
+fn build_shelf_search_filter(
     query: Option<String>,
     tag: Option<String>,
     paste_type: Option<String>,
@@ -2299,7 +2325,7 @@ async fn run_search_items(
     sort_order: Option<String>,
     limit: u32,
     offset: u32,
-) -> Result<Vec<PasteItemDto>, String> {
+) -> Result<ShelfSearchFilter, String> {
     let pt = paste_type.as_deref().and_then(|s| match s {
         "Text" => Some(PasteType::Text),
         "Url" => Some(PasteType::Url),
@@ -2314,6 +2340,16 @@ async fn run_search_items(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .and_then(SmartLens::from_str_loose);
+    let trimmed_kind = kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (effective_paste_type, effective_clip_kind) =
+        if parsed_lens.is_none() && trimmed_kind.is_some() {
+            (None, trimmed_kind.and_then(ClipKindFilter::from_str_loose))
+        } else {
+            (pt, None)
+        };
     let parsed_origin = match origin_device_id
         .as_deref()
         .map(str::trim)
@@ -2340,10 +2376,15 @@ async fn run_search_items(
         Some("chronological") | Some("chronological_only") => SortOrder::ChronologicalOnly,
         _ => SortOrder::PinnedFirst,
     };
-    let mut filter = ShelfSearchFilter {
+    let normalized_tag = tag
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(ShelfSearchFilter {
         query,
-        tag,
-        paste_type: pt,
+        tag: normalized_tag,
+        paste_type: effective_paste_type,
+        clip_kind: effective_clip_kind,
         smart_lens: parsed_lens,
         active_otp_only: false,
         pinned_only,
@@ -2352,57 +2393,129 @@ async fn run_search_items(
         origin_device_id: parsed_origin,
         space_id: parsed_space,
         sort_order: parsed_sort,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_search_items_page(
+    engine: &UniSyncEngine,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: bool,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+    include_total: Option<bool>,
+) -> Result<HistoryPageDto, String> {
+    let effective_limit = limit.unwrap_or(60).clamp(1, 500);
+    let filter = build_shelf_search_filter(
+        query,
+        tag,
+        paste_type,
+        kind,
+        smart_lens,
+        pinned_only,
+        origin_device_id,
+        space_id,
+        sort_order,
+        effective_limit,
+        0,
+    )?;
+    let parsed_cursor = match cursor {
+        Some(raw) => Some(HistoryCursor::decode(&raw).map_err(|e| e.to_string())?),
+        None => None,
     };
+    let should_include_total = include_total
+        .unwrap_or_else(|| parsed_cursor.is_none() || !filter.uses_post_filter_lens());
+    let page = engine
+        .search_page(&filter, parsed_cursor.as_ref(), should_include_total)
+        .map_err(|e| e.to_string())?;
+    Ok(HistoryPageDto {
+        items: batch_records_to_dtos_for_engine(engine, &page.items),
+        next_cursor: page.next_cursor.map(|c| c.encode()),
+        has_more: page.has_more,
+        total_count: page.total_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_search_items(
+    state: Arc<AppState>,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: bool,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<PasteItemDto>, String> {
+    let filter = build_shelf_search_filter(
+        query,
+        tag,
+        paste_type,
+        kind,
+        smart_lens,
+        pinned_only,
+        origin_device_id,
+        space_id,
+        sort_order,
+        limit,
+        offset,
+    )?;
     tokio::task::spawn_blocking(move || {
-        if parsed_lens.is_some() || kind.is_none() {
-            let records = state
-                .engine
-                .search_extended(&filter)
-                .map_err(|e| e.to_string())?;
-            return Ok(batch_records_to_dtos(&state, &records));
-        }
-        let kind = kind.expect("checked is_some above");
-        filter.paste_type = match kind.as_str() {
-            "Text" | "Code" => Some(PasteType::Text),
-            "Url" => Some(PasteType::Url),
-            "Image" => Some(PasteType::Image),
-            "File" => Some(PasteType::File),
-            "Color" => Some(PasteType::Color),
-            _ => None,
-        };
-        if !matches!(kind.as_str(), "Text" | "Code" | "Rich") {
-            let records = state
-                .engine
-                .search_extended(&filter)
-                .map_err(|e| e.to_string())?;
-            return Ok(batch_records_to_dtos(&state, &records));
-        }
-        let mut skip = offset as usize;
-        let take = if limit == 0 { 50 } else { limit.min(500) } as usize;
-        let mut matched: Vec<PasteRecord> = Vec::with_capacity(take);
-        filter.limit = 100;
-        filter.offset = 0;
-        loop {
-            let batch = state
-                .engine
-                .search_extended(&filter)
-                .map_err(|e| e.to_string())?;
-            let finished = batch.len() < filter.limit as usize;
-            for record in batch.into_iter().filter(|record| clip_kind(record) == kind) {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    matched.push(record);
-                    if matched.len() == take {
-                        return Ok(batch_records_to_dtos(&state, &matched));
-                    }
-                }
-            }
-            if finished {
-                return Ok(batch_records_to_dtos(&state, &matched));
-            }
-            filter.offset += filter.limit;
-        }
+        let records = state
+            .engine
+            .search_extended(&filter)
+            .map_err(|e| e.to_string())?;
+        Ok(batch_records_to_dtos(&state, &records))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn search_items_page(
+    state: State<'_, Arc<AppState>>,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: Option<bool>,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+    include_total: Option<bool>,
+) -> Result<HistoryPageDto, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        execute_search_items_page(
+            &engine,
+            query,
+            tag,
+            paste_type,
+            kind,
+            smart_lens,
+            pinned_only.unwrap_or(false),
+            origin_device_id,
+            space_id,
+            sort_order,
+            limit,
+            cursor,
+            include_total,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -5527,6 +5640,7 @@ pub fn run() {
             capture_now,
             history_summary,
             search_items,
+            search_items_page,
             list_items,
             get_item,
             sync_clip_to_peer,
@@ -6242,5 +6356,305 @@ mod tests {
         assert!(serde_json::from_str::<Accent>("null").is_err());
         assert!(serde_json::from_str::<Theme>("\"obsidian\"").is_err());
         assert!(serde_json::from_str::<Density>("\"spacious\"").is_err());
+    }
+
+    #[tokio::test]
+    async fn search_items_page_helper_and_dto_contract_cover_paging_filters_and_errors() {
+        let (_dir, engine) = test_engine("Desktop-Paging-QA", PlatformKind::Windows).await;
+
+        let probe = ClipboardProbe::default();
+        let text1 = engine
+            .capture_manual_text("plain paragraph alpha".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let code1 = engine
+            .capture_manual_text(
+                "fn solve(x: usize) -> usize {\n    return x + 1;\n}".into(),
+                None,
+                None,
+                &probe,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let email1 = engine
+            .capture_manual_text("Contact ops@unisync.dev for help".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let email2 = engine
+            .capture_manual_text("Contact dev@unisync.dev for docs".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let rich1 = engine
+            .capture_manual_text(
+                "styled heading".into(),
+                Some("<h1>styled heading</h1>".into()),
+                None,
+                &probe,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Default page (limit None -> 60) + exact JSON DTO shape matching `types.ts`
+        let full = execute_search_items_page(
+            &engine, None, None, None, None, None, false, None, None, None, None, None, None,
+        )
+        .expect("full page");
+        assert_eq!(full.items.len(), 5);
+        assert!(!full.has_more);
+        assert!(full.next_cursor.is_none());
+        assert_eq!(full.total_count, Some(5));
+
+        let json = serde_json::to_value(&full).expect("serialize HistoryPageDto");
+        assert!(json["items"].is_array());
+        assert!(json["next_cursor"].is_null());
+        assert_eq!(json["has_more"], false);
+        assert_eq!(json["total_count"], 5);
+
+        // 2. Multi-page cursor paging with limit = 2 (SQL-native includes fresh total_count on all pages)
+        let p0 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(2),
+            None,
+            None,
+        )
+        .expect("page 0");
+        assert_eq!(p0.items.len(), 2);
+        assert!(p0.has_more);
+        assert_eq!(p0.total_count, Some(5));
+        let c0 = p0.next_cursor.clone().expect("cursor 0");
+
+        let p1 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(2),
+            Some(c0.clone()),
+            None,
+        )
+        .expect("page 1");
+        assert_eq!(p1.items.len(), 2);
+        assert!(p1.has_more);
+        assert_eq!(p1.total_count, Some(5));
+        let c1 = p1.next_cursor.clone().expect("cursor 1");
+
+        let p2 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(2),
+            Some(c1),
+            None,
+        )
+        .expect("page 2");
+        assert_eq!(p2.items.len(), 1);
+        assert!(!p2.has_more);
+        assert!(p2.next_cursor.is_none());
+        assert_eq!(p2.total_count, Some(5));
+
+        let all_ids: Vec<String> = p0
+            .items
+            .iter()
+            .chain(p1.items.iter())
+            .chain(p2.items.iter())
+            .map(|dto| dto.id.clone())
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                rich1.id.to_string(),
+                email2.id.to_string(),
+                email1.id.to_string(),
+                code1.id.to_string(),
+                text1.id.to_string(),
+            ]
+        );
+
+        // 3. Limit clamping: limit = Some(0) clamps to 1
+        let clamped = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(0),
+            None,
+            None,
+        )
+        .expect("clamped page");
+        assert_eq!(clamped.items.len(), 1);
+        assert!(clamped.has_more);
+
+        // 4. SQL-native `kind` filters ("Code", "Rich", "Text")
+        let code_page = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            Some("Code".into()),
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        )
+        .expect("code page");
+        assert_eq!(code_page.total_count, Some(1));
+        assert_eq!(code_page.items[0].id, code1.id.to_string());
+
+        let rich_page = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            Some("Rich".into()),
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        )
+        .expect("rich page");
+        assert_eq!(rich_page.total_count, Some(1));
+        assert_eq!(rich_page.items[0].id, rich1.id.to_string());
+
+        // 5. Regex SmartLens (`web_contacts`): include_total defaults to true on page 0, false on page 1
+        let lens0 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            Some("web_contacts".into()),
+            false,
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        )
+        .expect("lens page 0");
+        assert_eq!(lens0.total_count, Some(2));
+        assert!(lens0.has_more);
+        assert_eq!(lens0.items[0].id, email2.id.to_string());
+
+        let lens1 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            Some("web_contacts".into()),
+            false,
+            None,
+            None,
+            None,
+            Some(1),
+            lens0.next_cursor.clone(),
+            None,
+        )
+        .expect("lens page 1");
+        assert_eq!(lens1.total_count, None);
+        assert!(!lens1.has_more);
+        assert_eq!(lens1.items[0].id, email1.id.to_string());
+
+        // Explicit `include_total = Some(true)` overrides default on cursor page
+        let lens1_with_total = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            Some("web_contacts".into()),
+            false,
+            None,
+            None,
+            None,
+            Some(1),
+            lens0.next_cursor,
+            Some(true),
+        )
+        .expect("lens page 1 explicit total");
+        assert_eq!(lens1_with_total.total_count, Some(2));
+
+        // 6. Malformed & sort_order-mismatched cursors return clean Err
+        assert!(execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(10),
+            Some("not-a-valid-cursor".into()),
+            None,
+        )
+        .is_err());
+
+        assert!(execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some("chronological".into()),
+            Some(10),
+            Some(c0), // PinnedFirst cursor passed to ChronologicalOnly query!
+            None,
+        )
+        .is_err());
+
+        engine.shutdown();
     }
 }

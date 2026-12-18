@@ -52,6 +52,21 @@ import {
   type PendingRemoval,
 } from "./history";
 import {
+  AUTO_LOAD_THRESHOLD_PX,
+  buildAnnotatedHistoryGroups,
+  captureScrollAnchors,
+  computeRestoredScrollTop,
+  formatSelectToggleLabel,
+  getHistoryFooterView,
+  isNearBottom,
+  needsShortListFill,
+  SCROLL_ANCHOR_TOP_EPSILON_PX,
+  shouldPrefetchForKeyboard,
+  type HistoryFooterView,
+  type ScrollAnchor,
+  type VisibleRowRect,
+} from "./history-paging";
+import {
   AlertTriangleIcon,
   ArrowRightIcon,
   BoltIcon,
@@ -239,6 +254,63 @@ function RemovalChip({ batch, onUndo }: { batch: PendingRemoval; onUndo: () => v
       <ClockIcon size={11} aria-hidden="true" />
       <span>Undo ({batch.ids.length}) · {formatSecCountdown(seconds)}</span>
     </button>
+  );
+}
+
+export function HistoryStreamFooter({
+  view,
+  onRetryLoadMore,
+  onLoadMoreManual,
+}: {
+  view: HistoryFooterView;
+  onRetryLoadMore: () => void;
+  onLoadMoreManual: () => void;
+}) {
+  if (view.kind === "hidden") return null;
+  if (view.kind === "loading") {
+    return (
+      <div className="history-stream-footer" role="status" aria-live="polite" data-paging-state="loading">
+        <span className="history-load-dot" aria-hidden="true" />
+        <span>{view.text}</span>
+        {view.countText && <span className="mono history-stream-count">{view.countText}</span>}
+      </div>
+    );
+  }
+  if (view.kind === "error") {
+    return (
+      <div className="history-stream-footer is-error" role="alert" data-paging-state="error">
+        <span className="history-stream-err-copy" title={view.detail}>
+          <AlertTriangleIcon size={12} color="var(--sig-rose)" aria-hidden="true" />
+          <span className="trunc">{view.text}</span>
+        </span>
+        <button type="button" className="btn xs rose" onClick={onRetryLoadMore}>
+          <RefreshIcon size={11} aria-hidden="true" />
+          <span>{view.actionLabel}</span>
+        </button>
+      </div>
+    );
+  }
+  if (view.kind === "manual-fallback") {
+    return (
+      <div className="history-stream-footer" data-paging-state="manual-fallback">
+        <span className="mono history-stream-count">{view.text}</span>
+        <button type="button" className="btn xs" onClick={onLoadMoreManual}>
+          {view.actionLabel}
+        </button>
+      </div>
+    );
+  }
+  if (view.kind === "more-available") {
+    return (
+      <div className="history-stream-footer is-subtle" data-paging-state="more-available">
+        <span className="mono history-stream-count">{view.text}</span>
+      </div>
+    );
+  }
+  return (
+    <div className="history-stream-footer is-end" data-paging-state="end">
+      <span className="mono history-stream-count">{view.text}</span>
+    </div>
   );
 }
 
@@ -817,7 +889,10 @@ export default function App() {
   const [historyDragActive, setHistoryDragActive] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
-  const masterListRef = useRef<HTMLDivElement>(null);
+  const masterScrollRef = useRef<HTMLDivElement>(null);
+  const historySentinelRef = useRef<HTMLDivElement>(null);
+  const pendingScrollAnchorsRef = useRef<ScrollAnchor[]>([]);
+  const historyLoadMoreAutoRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
   const startup = useRef(true);
   const updateCheckedOnBoot = useRef(false);
   const setupCompletedRef = useRef(false);
@@ -961,6 +1036,35 @@ export default function App() {
 
   const refresh = useCallback(() => setVersion(c => c + 1), []);
 
+  const captureLiveScrollAnchor = useCallback(() => {
+    const scrollEl = masterScrollRef.current;
+    if (!scrollEl || scrollEl.scrollTop <= SCROLL_ANCHOR_TOP_EPSILON_PX) {
+      pendingScrollAnchorsRef.current = [];
+      return;
+    }
+    const containerTop = scrollEl.getBoundingClientRect().top;
+    const rowEls = scrollEl.querySelectorAll<HTMLElement>("[data-clip-id]");
+    const rows: VisibleRowRect[] = [];
+    for (const el of rowEls) {
+      const itemId = el.dataset.clipId;
+      if (!itemId) continue;
+      const rect = el.getBoundingClientRect();
+      rows.push({ itemId, top: rect.top, bottom: rect.bottom });
+    }
+    pendingScrollAnchorsRef.current = captureScrollAnchors(
+      scrollEl.scrollTop,
+      containerTop,
+      rows,
+    );
+  }, []);
+
+  const resetMasterScroll = useCallback(() => {
+    pendingScrollAnchorsRef.current = [];
+    if (masterScrollRef.current) {
+      masterScrollRef.current.scrollTop = 0;
+    }
+  }, []);
+
   const effectiveSpaceScope: SpaceScope = spacesState.work_safe ? "work" : activeSpace;
 
   const history = useHistory({
@@ -974,7 +1078,130 @@ export default function App() {
     refresh,
     notify: (title, detail) => notify(title, detail),
     confirm: setConfirm,
+    onBeforeLiveUpdate: captureLiveScrollAnchor,
+    onScopeReset: resetMasterScroll,
   });
+
+  historyLoadMoreAutoRef.current = history.loadMoreAuto;
+
+  // WebKit/WebView-safe scroll position restoration on live arrivals/edits while scrolled down
+  useLayoutEffect(() => {
+    const anchors = pendingScrollAnchorsRef.current;
+    if (anchors.length === 0) return;
+    pendingScrollAnchorsRef.current = [];
+    const scrollEl = masterScrollRef.current;
+    if (!scrollEl) return;
+    const containerTop = scrollEl.getBoundingClientRect().top;
+    const restored = computeRestoredScrollTop({
+      anchors,
+      currentScrollTop: scrollEl.scrollTop,
+      containerTop,
+      resolveRowTop: itemId => {
+        const el = document.getElementById(`clip-${itemId}`);
+        return el && scrollEl.contains(el) ? el.getBoundingClientRect().top : null;
+      },
+    });
+    if (restored !== null) {
+      scrollEl.scrollTop = restored;
+    }
+  }, [history.items]);
+
+  // Automatic paging on scroll near bottom, fast scroll, and viewport resize (.master-scroll)
+  useEffect(() => {
+    if (!status?.setup_completed || privacyVeil || splitScope !== "clips") return;
+    const scrollEl = masterScrollRef.current;
+    const sentinelEl = historySentinelRef.current;
+    if (!scrollEl) return;
+
+    const checkBottom = () => {
+      const metrics = {
+        scrollTop: scrollEl.scrollTop,
+        clientHeight: scrollEl.clientHeight,
+        scrollHeight: scrollEl.scrollHeight,
+      };
+      if (isNearBottom(metrics, AUTO_LOAD_THRESHOLD_PX)) {
+        void historyLoadMoreAutoRef.current();
+      }
+    };
+
+    scrollEl.addEventListener("scroll", checkBottom, { passive: true });
+
+    let io: IntersectionObserver | null = null;
+    if (sentinelEl && typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver(
+        entries => {
+          if (entries.some(entry => entry.isIntersecting)) {
+            void historyLoadMoreAutoRef.current();
+          }
+        },
+        {
+          root: scrollEl,
+          rootMargin: `0px 0px ${AUTO_LOAD_THRESHOLD_PX}px 0px`,
+          threshold: 0,
+        },
+      );
+      io.observe(sentinelEl);
+    }
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        checkBottom();
+      });
+      ro.observe(scrollEl);
+    }
+
+    return () => {
+      scrollEl.removeEventListener("scroll", checkBottom);
+      io?.disconnect();
+      ro?.disconnect();
+    };
+  }, [status?.setup_completed, privacyVeil, splitScope]);
+
+  // Post-settle short-list auto-fill & fast-scroll continuation check
+  useEffect(() => {
+    if (
+      !status?.setup_completed ||
+      privacyVeil ||
+      splitScope !== "clips" ||
+      history.loading ||
+      history.loadingMore ||
+      history.refreshing ||
+      !history.hasMore ||
+      Boolean(history.loadMoreError) ||
+      history.autoFillPaused
+    ) {
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const scrollEl = masterScrollRef.current;
+      if (!scrollEl) return;
+      const metrics = {
+        scrollTop: scrollEl.scrollTop,
+        clientHeight: scrollEl.clientHeight,
+        scrollHeight: scrollEl.scrollHeight,
+      };
+      if (
+        needsShortListFill(metrics, AUTO_LOAD_THRESHOLD_PX) ||
+        isNearBottom(metrics, AUTO_LOAD_THRESHOLD_PX)
+      ) {
+        void historyLoadMoreAutoRef.current();
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    status?.setup_completed,
+    privacyVeil,
+    splitScope,
+    history.scopeKey,
+    history.items.length,
+    history.hasMore,
+    history.loading,
+    history.loadingMore,
+    history.refreshing,
+    history.loadMoreError,
+    history.autoFillPaused,
+  ]);
 
   // Load status, transfers, plugins, spaces, team circles, team inbox, hotkeys
   const loadStatus = useCallback(async () => {
@@ -1579,17 +1806,30 @@ export default function App() {
       return;
     }
 
-    // Arrow Up/Down navigation (+ Shift range selection)
+    // Arrow Up/Down navigation (+ Shift range selection, scroll-into-view, near-end prefetch)
     if ((!inInput || inSearch) && (key === "arrowup" || key === "arrowdown")) {
       event.preventDefault();
+      if (history.items.length === 0) return;
       const idx = history.items.findIndex(i => i.id === selectedItem?.id);
-      const next = history.items[Math.min(Math.max(idx + (key === "arrowup" ? -1 : 1), 0), history.items.length - 1)];
+      const baseIdx = idx >= 0 ? idx : 0;
+      const nextIdx = Math.min(Math.max(baseIdx + (key === "arrowup" ? -1 : 1), 0), history.items.length - 1);
+      const next = history.items[nextIdx];
       if (next) {
         history.select(next.id, event.shiftKey ? "range" : undefined);
         if (!inSearch && masterListRef.current?.contains(document.activeElement)) {
           window.requestAnimationFrame(() => {
             document.getElementById(`clip-${next.id}`)?.focus({ preventScroll: false });
           });
+        } else {
+          window.requestAnimationFrame(() => {
+            document.getElementById(`clip-${next.id}`)?.scrollIntoView({ block: "nearest" });
+          });
+        }
+        if (
+          key === "arrowdown" &&
+          shouldPrefetchForKeyboard(nextIdx, history.items.length, history.hasMore)
+        ) {
+          void history.loadMoreAuto();
         }
       }
       return;
@@ -1679,20 +1919,35 @@ export default function App() {
     };
   }, [windowWidth, activeOtpCount]);
 
-  // Group clips chronologically for Master Stream
-  const groupedItems = useMemo(() => {
-    const order = ["Pinned", "Today", "Yesterday", "Earlier"] as const;
-    const buckets = new Map<string, PasteItemDto[]>();
-    for (const item of history.items) {
-      const label = historySectionFor(item, history.now);
-      const arr = buckets.get(label) ?? [];
-      arr.push(item);
-      buckets.set(label, arr);
-    }
-    return order
-      .map(label => ({ label, items: buckets.get(label) ?? [] }))
-      .filter(g => g.items.length > 0);
-  }, [history.items, history.now]);
+  // Group clips chronologically for Master Stream with truthful truncated-tail counts
+  const groupedItems = useMemo(
+    () => buildAnnotatedHistoryGroups(history.items, history.now, history.hasMore, historySectionFor),
+    [history.items, history.now, history.hasMore],
+  );
+
+  const selectedIdSet = useMemo(() => new Set(history.multi), [history.multi]);
+
+  const historyFooterView = useMemo(
+    () =>
+      getHistoryFooterView({
+        visibleCount: history.items.length,
+        totalCount: history.totalCount,
+        hasMore: history.hasMore,
+        loadingInitial: history.loading,
+        loadingMore: history.loadingMore,
+        loadMoreError: history.loadMoreError || null,
+        autoFillPaused: history.autoFillPaused,
+      }),
+    [
+      history.items.length,
+      history.totalCount,
+      history.hasMore,
+      history.loading,
+      history.loadingMore,
+      history.loadMoreError,
+      history.autoFillPaused,
+    ],
+  );
 
   // Device fleet for Blip-style Devices ▾ popover
   const sortedPeers = useMemo(() => sortCirclePeers(status?.peers ?? []), [status?.peers]);
@@ -2594,7 +2849,6 @@ export default function App() {
             <div className="split-layout">
               {/* LEFT: MASTER STREAM (274–332px) */}
               <aside
-                ref={masterListRef}
                 className={`master-pane ${history.multi.length > 0 ? "has-selection" : ""}`}
                 aria-label="Clipboard history list"
                 onContextMenu={e => {
@@ -2623,16 +2877,23 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="master-scroll">
+                <div ref={masterScrollRef} className="master-scroll">
                   {history.loading ? (
                     <div style={{ padding: "28px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
                       Loading encrypted clips…
                     </div>
                   ) : history.listError ? (
-                    <div style={{ padding: "20px 12px", textAlign: "center", color: "var(--sig-rose)", fontSize: 11.5 }}>
-                      {history.listError}
+                    <div className="history-initial-error" role="alert" data-paging-state="initial-error">
+                      <AlertTriangleIcon size={16} color="var(--sig-rose)" aria-hidden="true" />
+                      <span>Couldn&apos;t load clipboard history</span>
+                      <small className="mono" style={{ color: "var(--ink-3)", wordBreak: "break-word" }}>
+                        {history.listError}
+                      </small>
+                      <button type="button" className="btn xs rose" onClick={history.retry}>
+                        <RefreshIcon size={11} aria-hidden="true" /> Retry
+                      </button>
                     </div>
-                  ) : history.items.length === 0 ? (
+                  ) : history.items.length === 0 && !history.hasMore && !history.loadMoreError ? (
                     <div style={{ padding: "32px 14px", textAlign: "center", color: "var(--ink-3)", fontSize: 12, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
                       <span>
                         {history.query
@@ -2657,8 +2918,8 @@ export default function App() {
                     groupedItems.map((group, gIdx) => (
                       <div key={group.label}>
                         <div className="group-lbl">
-                          <span>
-                            {group.label} · <span className="mono">{group.items.length}</span>
+                          <span title={group.mayHaveMore ? "More older clips load automatically as you scroll" : undefined}>
+                            {group.label} · <span className="mono">{group.countLabel}</span>
                           </span>
                           {gIdx === 0 && history.items.length > 0 && (
                             <button
@@ -2666,15 +2927,18 @@ export default function App() {
                               className="btn xs accent"
                               onClick={() => history.selectAllVisible(history.items)}
                             >
-                              {history.multi.length === history.items.length
-                                ? `Clear ${history.items.length}`
-                                : `Select ${history.items.length}`}
+                              {formatSelectToggleLabel({
+                                visibleCount: history.items.length,
+                                allVisibleSelected: history.allVisibleSelected,
+                                hasMore: history.hasMore,
+                                variant: "header",
+                              })}
                             </button>
                           )}
                         </div>
                         {group.items.map(item => {
                           const isActive = selectedItem?.id === item.id;
-                          const isChecked = history.multi.includes(item.id);
+                          const isChecked = selectedIdSet.has(item.id);
                           const itemSpace: SpaceId = item.space_id ?? resolveClipSpace(item);
                           const isWork = spacesState.enabled && itemSpace === "work";
                           const isSensitive =
@@ -2689,6 +2953,7 @@ export default function App() {
                               key={item.id}
                               id={`clip-${item.id}`}
                               tabIndex={isActive ? 0 : -1}
+                              data-clip-id={item.id}
                               className={[
                                 "list-row",
                                 isActive ? (isWork ? "on work-on" : "on") : "",
@@ -2790,16 +3055,14 @@ export default function App() {
                     ))
                   )}
 
-                  {history.hasMore && (
-                    <button
-                      type="button"
-                      className="btn xs"
-                      style={{ alignSelf: "center", marginTop: 8 }}
-                      onClick={history.loadMore}
-                    >
-                      Load more clips
-                    </button>
+                  {!history.loading && !history.listError && (
+                    <HistoryStreamFooter
+                      view={historyFooterView}
+                      onRetryLoadMore={() => { void history.retryLoadMore(); }}
+                      onLoadMoreManual={() => { void history.loadMore(); }}
+                    />
                   )}
+                  <div ref={historySentinelRef} className="history-load-sentinel" aria-hidden="true" />
                 </div>
               </aside>
 
@@ -3453,13 +3716,19 @@ export default function App() {
                   <span className="dot accent" />
                   <span className="mono" style={{ fontSize: 11, fontWeight: 660, color: "var(--ink-1)" }}>
                     {history.multi.length} selected
+                    {history.hasMore && history.allVisibleSelected ? " (loaded)" : ""}
                   </span>
                   <button
                     type="button"
                     className="btn xs"
                     onClick={() => history.selectAllVisible(history.items)}
                   >
-                    {history.multi.length === history.items.length ? "None" : "Select All"}
+                    {formatSelectToggleLabel({
+                      visibleCount: history.items.length,
+                      allVisibleSelected: history.allVisibleSelected,
+                      hasMore: history.hasMore,
+                      variant: "dock",
+                    })}
                   </button>
                   <button type="button" className="btn xs" onClick={history.clearSelection}>
                     Clear

@@ -579,6 +579,13 @@ export interface HistorySummary {
   tags: [string, number][];
   pinned: number;
 }
+
+export interface HistoryPageDto {
+  items: PasteItemDto[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total_count: number | null;
+}
 export interface Arrival {
   item_id: string;
   origin_device_name: string;

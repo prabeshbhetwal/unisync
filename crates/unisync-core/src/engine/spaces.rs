@@ -6,7 +6,11 @@ use crate::spaces::{
     should_sync_record_to_peer, CaptureContext, SpaceRoutingDecision, SpaceRoutingRule,
     DEFAULT_BRIDGE_TTL_MS,
 };
-use crate::storage::{DeviceActivityRow, DeviceDirectoryEntry, DeviceTabPref, ShelfSearchFilter};
+use crate::storage::{
+    compare_paste_records, filter_allows_cd14_otp_promotion, finalize_history_page,
+    fts_prefix_query, DeviceActivityRow, DeviceDirectoryEntry, DeviceTabPref, HistoryCursor,
+    HistoryPage, ShelfSearchFilter, SortOrder,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use unisync_protocol::{
@@ -944,6 +948,101 @@ impl UniSyncEngine {
         resolve_capture_space(&ctx, &st.routing_rules)
     }
 
+    fn collect_matching_bridged_records(
+        &self,
+        target_space: SpaceId,
+        effective: &ShelfSearchFilter,
+        now_ms: u64,
+    ) -> Result<Vec<PasteRecord>, EngineError> {
+        let bridged_candidates: Vec<BridgedItemEnvelope> = self
+            .spaces_runtime
+            .bridged_grants
+            .read()
+            .expect("bridge lock")
+            .values()
+            .filter(|env| {
+                env.target_space == target_space
+                    && env.source_space != target_space
+                    && env.expires_at_ms.is_none_or(|exp| exp > now_ms)
+            })
+            .cloned()
+            .collect();
+        if bridged_candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fts_query = effective
+            .query
+            .as_deref()
+            .map(fts_prefix_query)
+            .filter(|q| !q.is_empty());
+        let tag_filter = effective
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut seen: HashSet<Uuid> = HashSet::with_capacity(bridged_candidates.len());
+        let mut matched = Vec::new();
+        for env in bridged_candidates {
+            if !seen.insert(env.record.id) {
+                continue;
+            }
+            let Some((live_rec, stored_space)) =
+                self.storage.get_visible_item_with_space(env.record.id, now_ms)?
+            else {
+                continue;
+            };
+            // If the item is already persisted in `target_space`, SQLite already includes & counts it.
+            if stored_space == target_space {
+                continue;
+            }
+            if effective
+                .origin_device_id
+                .is_some_and(|d| live_rec.origin_device_id != d)
+            {
+                continue;
+            }
+            if effective.pinned_only && !live_rec.is_pinned {
+                continue;
+            }
+            if (effective.active_otp_only || effective.smart_lens == Some(unisync_protocol::SmartLens::Codes))
+                && live_rec.otp_info.is_none()
+            {
+                continue;
+            }
+            if effective
+                .clip_kind
+                .is_some_and(|kind| !kind.matches_record(&live_rec))
+            {
+                continue;
+            }
+            if effective
+                .paste_type
+                .is_some_and(|pt| live_rec.primary_type != pt)
+            {
+                continue;
+            }
+            if let Some(tag) = tag_filter {
+                if !live_rec.tags.iter().any(|t| t == tag) {
+                    continue;
+                }
+            }
+            if let Some(lens) = effective.smart_lens {
+                if crate::smart::classify_smart_lens(&live_rec) != lens {
+                    continue;
+                }
+            }
+            if let Some(ref fts_q) = fts_query {
+                if !self.storage.item_matches_fts(live_rec.id, fts_q)? {
+                    continue;
+                }
+            }
+            matched.push(live_rec);
+        }
+        Ok(matched)
+    }
+
     /// Extended search supporting Device Tab scoping (`origin_device_id`), UniSync Spaces (`space_id`),
     /// `SortOrder`, automatic `WorkSafe` clamping, and active single-item bridged clips.
     pub fn search_extended(
@@ -959,102 +1058,33 @@ impl UniSyncEngine {
         let mut items = self.storage.search_items_extended(&effective)?;
 
         // If querying a specific target Space (e.g. Work), also surface active unexpired
-        // single-item bridged clips targeting that Space (matching origin/pin/type/tag filters).
+        // single-item bridged clips targeting that Space (matching origin/pin/type/kind/tag/FTS filters).
         if let Some(target_space) = effective.space_id {
             if effective.offset == 0 {
                 let now = now_unix_ms();
-                let bridged_candidates: Vec<BridgedItemEnvelope> = self
-                    .spaces_runtime
-                    .bridged_grants
-                    .read()
-                    .expect("bridge lock")
-                    .values()
-                    .filter(|env| {
-                        env.target_space == target_space
-                            && env.source_space != target_space
-                            && env.expires_at_ms.is_none_or(|exp| exp > now)
-                    })
-                    .cloned()
-                    .collect();
-
+                let bridged = self.collect_matching_bridged_records(target_space, &effective, now)?;
                 let mut seen: HashSet<Uuid> = items.iter().map(|r| r.id).collect();
-                let q_lower = effective
-                    .query
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase);
-
                 let mut merged_any = false;
-                for env in bridged_candidates {
-                    if seen.contains(&env.record.id) {
-                        continue;
+                for live_rec in bridged {
+                    if seen.insert(live_rec.id) {
+                        items.push(live_rec);
+                        merged_any = true;
                     }
-                    let Ok(Some(live_rec)) = self.storage.get_item(env.record.id) else {
-                        continue;
-                    };
-                    if live_rec.is_deleted
-                        || live_rec.expires_at_ms.is_some_and(|exp| exp <= now)
-                    {
-                        continue;
-                    }
-                    if effective
-                        .origin_device_id
-                        .is_some_and(|d| live_rec.origin_device_id != d)
-                    {
-                        continue;
-                    }
-                    if effective.pinned_only && !live_rec.is_pinned {
-                        continue;
-                    }
-                    if effective.active_otp_only && live_rec.otp_info.is_none() {
-                        continue;
-                    }
-                    if effective
-                        .paste_type
-                        .is_some_and(|pt| live_rec.primary_type != pt)
-                    {
-                        continue;
-                    }
-                    if let Some(ref tag) = effective.tag {
-                        if !live_rec.tags.iter().any(|t| t == tag) {
-                            continue;
-                        }
-                    }
-                    if let Some(lens) = effective.smart_lens {
-                        if crate::smart::classify_smart_lens(&live_rec) != lens {
-                            continue;
-                        }
-                    }
-                    if let Some(ref q) = q_lower {
-                        let hay = live_rec
-                            .plain_text_preview()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        if !hay.contains(q.as_str()) {
-                            continue;
-                        }
-                    }
-                    seen.insert(live_rec.id);
-                    items.push(live_rec);
-                    merged_any = true;
                 }
 
                 if merged_any {
                     let limit = if effective.limit == 0 {
-                        80
+                        50
                     } else {
                         effective.limit.min(500) as usize
                     };
                     match effective.sort_order {
-                        crate::storage::SortOrder::PinnedFirst => {
+                        SortOrder::PinnedFirst => {
                             items.sort_by(|a, b| {
-                                b.is_pinned
-                                    .cmp(&a.is_pinned)
-                                    .then_with(|| b.updated_hlc.cmp(&a.updated_hlc))
+                                compare_paste_records(a, b, SortOrder::PinnedFirst)
                             });
                         }
-                        crate::storage::SortOrder::ChronologicalOnly => {
+                        SortOrder::ChronologicalOnly => {
                             let is_active_otp = |r: &PasteRecord| {
                                 r.otp_info.is_some()
                                     && r.expires_at_ms.is_none_or(|exp| exp > now)
@@ -1062,7 +1092,9 @@ impl UniSyncEngine {
                             items.sort_by(|a, b| {
                                 is_active_otp(b)
                                     .cmp(&is_active_otp(a))
-                                    .then_with(|| b.updated_hlc.cmp(&a.updated_hlc))
+                                    .then_with(|| {
+                                        compare_paste_records(a, b, SortOrder::ChronologicalOnly)
+                                    })
                             });
                         }
                     }
@@ -1074,6 +1106,130 @@ impl UniSyncEngine {
         }
 
         Ok(items)
+    }
+
+    /// Keyset-paginated clipboard history query with automatic `WorkSafe` clamping, multi-page
+    /// bridged-grant merging in canonical total order, CD-14 OTP Slot-1 parity, and exact totals.
+    pub fn search_page(
+        &self,
+        filter: &ShelfSearchFilter,
+        cursor: Option<&HistoryCursor>,
+        include_total: bool,
+    ) -> Result<HistoryPage, EngineError> {
+        if let Some(c) = cursor {
+            c.validate_for_sort_order(filter.sort_order)?;
+        }
+
+        let mut effective = filter.clone();
+        let spaces = self.spaces_runtime.state.read().expect("spaces lock").clone();
+        if spaces.enabled && spaces.work_safe {
+            effective.space_id = Some(SpaceId::Work);
+        }
+
+        let limit = if effective.limit == 0 {
+            60
+        } else {
+            effective.limit.min(500)
+        } as usize;
+        let now = now_unix_ms();
+
+        let bridged_all = match effective.space_id {
+            Some(target_space) => {
+                self.collect_matching_bridged_records(target_space, &effective, now)?
+            }
+            None => Vec::new(),
+        };
+
+        if bridged_all.is_empty() {
+            let (raw, extra_otp) = self.storage.search_items_page_raw_at(
+                &effective,
+                cursor,
+                limit,
+                include_total,
+                now,
+                true,
+            )?;
+            return Ok(finalize_history_page(
+                raw.items,
+                limit,
+                effective.sort_order,
+                cursor,
+                raw.skipped_promoted_otp,
+                extra_otp,
+                now,
+                raw.total_count,
+            ));
+        }
+
+        let bridged_total = bridged_all.len();
+        let (raw, _) = self.storage.search_items_page_raw_at(
+            &effective,
+            cursor,
+            limit,
+            include_total,
+            now,
+            false,
+        )?;
+
+        let mut merged = Vec::with_capacity(raw.items.len() + bridged_all.len());
+        let mut seen: HashSet<Uuid> = HashSet::with_capacity(raw.items.len() + bridged_all.len());
+        for rec in raw.items {
+            if seen.insert(rec.id) {
+                merged.push(rec);
+            }
+        }
+        for rec in &bridged_all {
+            if cursor.is_none_or(|c| c.allows_record(rec)) && seen.insert(rec.id) {
+                merged.push(rec.clone());
+            }
+        }
+        merged.sort_by(|a, b| compare_paste_records(a, b, effective.sort_order));
+
+        let extra_otp = if effective.sort_order == SortOrder::ChronologicalOnly
+            && cursor.is_none()
+            && !merged.is_empty()
+            && filter_allows_cd14_otp_promotion(&effective, raw.has_fts)
+        {
+            let is_active_otp = |r: &PasteRecord| {
+                r.otp_info.is_some() && r.expires_at_ms.is_none_or(|exp| exp > now)
+            };
+            if merged.iter().take(limit).any(is_active_otp) {
+                None
+            } else {
+                let mut best = self.storage.top_active_otp_at(
+                    now,
+                    effective.space_id,
+                    effective.origin_device_id,
+                )?;
+                for candidate in bridged_all.iter().filter(|r| is_active_otp(r)) {
+                    let replace = match &best {
+                        None => true,
+                        Some(current) => {
+                            compare_paste_records(candidate, current, SortOrder::ChronologicalOnly)
+                                == std::cmp::Ordering::Less
+                        }
+                    };
+                    if replace {
+                        best = Some(candidate.clone());
+                    }
+                }
+                best
+            }
+        } else {
+            None
+        };
+
+        let total_count = raw.total_count.map(|sql_total| sql_total + bridged_total);
+        Ok(finalize_history_page(
+            merged,
+            limit,
+            effective.sort_order,
+            cursor,
+            false,
+            extra_otp,
+            now,
+            total_count,
+        ))
     }
 
     /// Computes deterministic 8-slot hardware color assignments for all known devices.
