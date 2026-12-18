@@ -535,10 +535,10 @@ for (const f of xmlFiles) {
 // ───────────────────────── Resource + manifest references ─────────────────────────
 const resNames = new Map(); // type -> Set(name)
 function addRes(type, name) { if (!resNames.has(type)) resNames.set(type, new Set()); resNames.get(type).add(name); }
-for (const f of walk(resDir, ".xml")) {
+for (const f of [...xmlFiles.filter(f => f.startsWith(resDir + sep)), ...walk(resDir, ".png")]) {
   const rel = relative(resDir, f).split(sep);
   const folder = rel[0].replace(/-.*$/, "");
-  const base = rel[rel.length - 1].replace(/\.xml$/, "");
+  const base = rel[rel.length - 1].replace(/\.(xml|png)$/, "");
   if (["drawable", "mipmap", "xml", "layout"].includes(folder)) addRes(folder, base);
   if (folder === "values") {
     const s = readFileSync(f, "utf8");

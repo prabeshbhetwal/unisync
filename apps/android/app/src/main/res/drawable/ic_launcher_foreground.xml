@@ -1,21 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-    UniSync "Linked Clipboards" emblem (assets/icon.svg, 512 grid) for the adaptive icon.
-    The 512-unit artwork is scaled by 0.2 and centered in the 108 dp canvas: the emblem
-    (256 x 300 units -> ~51 x 60 dp) stays inside the 66 dp safe zone.
-    The interlock gaps are real cut-outs: each card outline is an open path that stops
-    12 units short of the other card's stroke, so no masks are needed.
--->
+<!-- Map the 512-unit artwork to the central 72 dp of Android's 108 dp adaptive canvas.
+     The outer 18 dp on each side are reserved for launcher masking and motion. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <group
-        android:scaleX="0.2"
-        android:scaleY="0.2"
-        android:translateX="2.8"
-        android:translateY="2.8">
+    android:viewportWidth="768"
+    android:viewportHeight="768">
+    <group android:translateX="128" android:translateY="128">
         <!-- Card A (upper-left), cut where card B passes over it -->
         <path
             android:pathData="M176,330 H172 A44,44 0 0 1 128,286 V166 A44,44 0 0 1 172,122 H260 A44,44 0 0 1 304,166 V286 A44,44 0 0 1 260,330 H240"

@@ -17,17 +17,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -35,7 +33,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,9 +44,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -57,7 +51,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.SendStageManager
+import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.clipboard.receivedFilesDirectory
+import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -96,35 +92,26 @@ fun SendFilesScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val recipients = remember(status) {
-        status?.peers?.filter { !it.isSelf }.orEmpty()
+        status?.peers.orEmpty().filterNot { it.isSelf }.distinctBy { it.deviceId }
     }
-    var chosenPeerId by rememberSaveable { mutableStateOf<String?>(null) }
-    val selectedPeerId = recipients.firstOrNull { it.deviceId == chosenPeerId }?.deviceId
-        ?: recipients.firstOrNull { it.connected }?.deviceId
-        ?: recipients.firstOrNull()?.deviceId
-    var pickerPeerId by rememberSaveable { mutableStateOf<String?>(null) }
+    val recipientIds = recipients.map { it.deviceId }
+    var chosenIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    val selectedIds = chosenIds.filter { it in recipientIds }
+    LaunchedEffect(status != null, recipientIds) {
+        if (status != null) chosenIds = selectedIds
+    }
+    var pickerIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
-    val stateVersion by UniSyncBridge.stateVersion.collectAsState()
     var note by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
 
     val downloadDir = remember(context) { receivedFilesDirectory(context).absolutePath }
 
-    LaunchedEffect(stateVersion) {
-        transfers = withContext(Dispatchers.IO) {
-            val list = runCatching { UniSyncBridge.listTransfers() }.getOrDefault(emptyList())
-            SendStageManager.cleanupCompletedTransfers(context, list)
-            list
-        }
-    }
-
-    LaunchedEffect(Unit) {
+    LaunchedEffect(sending) {
         while (true) {
-            transfers = withContext(Dispatchers.IO) {
-                val list = runCatching { UniSyncBridge.listTransfers() }.getOrDefault(emptyList())
-                SendStageManager.cleanupCompletedTransfers(context, list)
-                list
-            }
+            withContext(Dispatchers.IO) {
+                SendStageManager.refreshTransfers(context)
+            }?.let { transfers = it }
             val active = transfers.any { it.status == "transferring" || it.status == "offered" }
             delay(if (active) 400L else 1_800L)
         }
@@ -133,49 +120,43 @@ fun SendFilesScreen(
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        val peerId = pickerPeerId
-        pickerPeerId = null
-        if (uris.isEmpty() || peerId == null) return@rememberLauncherForActivityResult
+        // The selection belongs to this picker launch, even if Circle changes while it is open.
+        val targets = pickerIds
+        pickerIds = emptyList()
+        if (uris.isEmpty() || targets.isEmpty()) return@rememberLauncherForActivityResult
+        val message = note
         sending = true
-        scope.launch(Dispatchers.IO) {
-            val stage = runCatching { SendStageManager.stageUris(context, uris) }.getOrNull()
-            if (stage == null || stage.stagedPaths.isEmpty()) {
-                withContext(Dispatchers.Main) {
-                    sending = false
-                    actions.rejectFeedback()
-                    actions.message("Couldn't read the selected file(s). Try picking them again.")
+        scope.launch {
+            val (stage, result) = withContext(Dispatchers.IO) {
+                val staged = runCatching { SendStageManager.stageUris(context, uris) }.getOrNull()
+                val batch = staged?.takeIf { it.stagedPaths.isNotEmpty() }?.let {
+                    val paired = runCatching { UniSyncBridge.getStatus() }.getOrNull()?.peers.orEmpty()
+                    it.offerToRecipients(targets, paired, message)
                 }
+                staged to batch
+            }
+            sending = false
+            if (stage == null || result == null) {
+                actions.rejectFeedback()
+                actions.message("Couldn't read the selected files. Try picking them again.")
                 return@launch
             }
-            val resp = runCatching {
-                UniSyncBridge.sendFiles(peerId, stage.stagedPaths, note.trim().ifBlank { null })
-            }.getOrNull()
-            val ok = resp?.optBoolean("ok", false) == true
-            val transferId = if (ok) {
-                resp?.optJSONObject("data")?.optString("transfer_id")?.takeIf { it.isNotBlank() && it != "null" }
-            } else {
-                null
+
+            // A retry should never send duplicates to devices that already received an offer.
+            chosenIds = result.failed.filter { it in recipientIds }
+            if (chosenIds.isEmpty()) note = ""
+            val failures = result.failed.map { id ->
+                recipients.firstOrNull { it.deviceId == id }?.deviceName ?: "Unpaired device"
             }
-            SendStageManager.bindOrDiscard(stage.stageDir, if (ok) (transferId ?: "pending-${stage.stageDir.name}") else null)
-            withContext(Dispatchers.Main) {
-                sending = false
-                if (ok) {
-                    note = ""
-                    actions.confirmFeedback()
-                    actions.message(
-                        if (stage.failedCount > 0) {
-                            "Streaming ${stage.stagedPaths.size} file(s) (${stage.failedCount} couldn't be read)"
-                        } else {
-                            "Streaming ${stage.stagedPaths.size} file(s)…"
-                        }
-                    )
-                } else {
-                    actions.rejectFeedback()
-                    actions.message(
-                        resp?.optString("error")?.takeIf { it.isNotBlank() && it != "null" } ?: "Send failed"
-                    )
+            if (result.started > 0) actions.confirmFeedback() else actions.rejectFeedback()
+            actions.message(buildList {
+                if (result.started > 0) {
+                    add(if (result.started == 1) "Started sending to 1 device" else "Started sending to ${result.started} devices")
                 }
-            }
+                if (failures.isNotEmpty()) add("Couldn't send to ${failures.joinToString()}")
+                if (result.unconfirmed > 0) add("Check recent transfers before retrying")
+                if (stage.failedCount > 0) add("Skipped ${stage.failedCount} unreadable file(s)")
+            }.joinToString(". "))
         }
     }
 
@@ -210,104 +191,83 @@ fun SendFilesScreen(
                             color = c.text.tertiary
                         )
                     } else {
-                        val selectedPeer = recipients.firstOrNull { it.deviceId == selectedPeerId }
-                        Text("Recipient", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
-                        LazyRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .selectableGroup(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            items(recipients, key = { it.deviceId }) { peer ->
-                                val selected = peer.deviceId == selectedPeerId
-                                val state = when {
-                                    peer.connected -> "Online"
-                                    peer.seenOnLan -> "Nearby"
-                                    else -> "Offline"
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .widthIn(min = 68.dp, max = 88.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(if (selected) c.surface.recess else c.surface.raised)
-                                        .border(
-                                            1.dp,
-                                            if (selected) c.accent.border else c.border.subtle,
-                                            RoundedCornerShape(14.dp)
-                                        )
-                                        .selectable(selected = selected, role = Role.RadioButton) {
-                                            chosenPeerId = peer.deviceId
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 10.dp)
-                                        .semantics {
-                                            contentDescription = "${peer.deviceName}, $state" + if (selected) ", selected" else ""
-                                        },
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    PeerAvatarCircle(
-                                        icon = peerPlatformIcon(peer.platform),
-                                        selected = selected,
-                                        online = peer.connected,
-                                        nearby = peer.seenOnLan,
-                                        showDot = true,
-                                        avatarSize = 48.dp,
-                                        dotSize = 7.dp,
-                                        cutoutColor = if (selected) c.surface.recess else c.surface.raised
-                                    )
-                                    Text(
-                                        text = peer.deviceName,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (selected) c.accent.fg else c.text.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center
-                                    )
-                                    Text(
-                                        text = state,
-                                        style = UniSyncCaption,
-                                        color = if (peer.connected) c.status.success.fg else c.text.tertiary,
-                                        maxLines = 1
-                                    )
-                                }
+                            Text(
+                                "Recipients · ${selectedIds.size} selected",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.text.primary
+                            )
+                            if (recipients.size > 1) {
+                                val allSelected = selectedIds.size == recipients.size
+                                TextButton(
+                                    enabled = !sending,
+                                    onClick = { chosenIds = if (allSelected) emptyList() else recipientIds }
+                                ) { Text(if (allSelected) "Clear all" else "Select all") }
                             }
                         }
-                        selectedPeer?.let { peer ->
+                        recipients.forEach { peer ->
+                            val selected = peer.deviceId in selectedIds
+                            val state = when {
+                                peer.connected -> "Online"
+                                peer.seenOnLan -> "Nearby"
+                                else -> "Offline"
+                            }
+                            val shape = RoundedCornerShape(12.dp)
+                            val surface = if (selected) c.surface.recess else c.surface.raised
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(c.surface.recess)
-                                    .border(1.dp, c.border.subtle, RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    .clip(shape)
+                                    .background(surface)
+                                    .border(1.dp, if (selected) c.accent.border else c.border.subtle, shape)
+                                    .toggleable(value = selected, enabled = !sending, role = Role.Checkbox) {
+                                        chosenIds = chosenIds.toggleRecipient(peer.deviceId)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                PeerAvatarCircle(
+                                    icon = peerPlatformIcon(peer.platform),
+                                    selected = selected,
+                                    online = peer.connected,
+                                    nearby = peer.seenOnLan,
+                                    showDot = true,
+                                    avatarSize = 36.dp,
+                                    dotSize = 7.dp,
+                                    cutoutColor = surface
+                                )
                                 Column(Modifier.weight(1f)) {
                                     Text(
                                         text = peer.deviceName,
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = c.text.primary,
-                                        maxLines = 1,
+                                        color = if (selected) c.accent.fg else c.text.primary,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = platformLabel(peer.platform),
+                                        text = "${platformLabel(peer.platform)} · $state",
                                         style = UniSyncCaption,
                                         color = c.text.tertiary
                                     )
                                 }
-                                TransportBadge(peer.tier())
+                                if (peer.connected) TransportBadge(peer.tier())
+                                Checkbox(checked = selected, onCheckedChange = null, enabled = !sending)
                             }
                         }
-                        if (recipients.any { !it.connected }) {
+                        if (recipients.any { it.deviceId in selectedIds && !it.connected }) {
                             Text(
-                                "Sending to an offline device reconnects automatically when it’s reachable.",
+                                "UniSync will try to reconnect to the offline devices you selected.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = c.text.tertiary
                             )
                         }
                         OutlinedTextField(
+                            enabled = !sending,
                             value = note,
                             onValueChange = { note = it },
                             label = { Text("Optional note") },
@@ -318,10 +278,10 @@ fun SendFilesScreen(
                         )
                         Button(
                             onClick = {
-                                pickerPeerId = selectedPeerId
+                                pickerIds = selectedIds
                                 filePicker.launch(arrayOf("*/*"))
                             },
-                            enabled = !sending && selectedPeerId != null,
+                            enabled = !sending && selectedIds.isNotEmpty() && pickerIds.isEmpty(),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = c.accent.solid,
                                 contentColor = c.accent.onSolid
@@ -332,10 +292,10 @@ fun SendFilesScreen(
                         ) {
                             Text(
                                 when {
-                                    sending -> "Preparing stream…"
-                                    recipients.any { it.deviceId == selectedPeerId && !it.connected } ->
-                                        "Reconnect and send"
-                                    else -> "Choose files to send (any size)"
+                                    sending -> "Preparing transfers…"
+                                    selectedIds.isEmpty() -> "Select a device to send files"
+                                    selectedIds.size == 1 -> "Choose files for 1 device"
+                                    else -> "Choose files for ${selectedIds.size} devices"
                                 }
                             )
                         }

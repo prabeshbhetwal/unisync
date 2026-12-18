@@ -110,7 +110,8 @@ data class FileTransfer(
     val currentFile: String?,
     val note: String?,
     val error: String?,
-    val savedPaths: List<String>
+    val savedPaths: List<String>,
+    val needsSources: Boolean = false
 )
 
 data class UpdateCheckInfo(
@@ -516,10 +517,11 @@ object UniSyncBridge {
     }
 
     fun listTransfers(): List<FileTransfer> {
-        if (!libraryLoaded) return emptyList()
+        // Cleanup must distinguish an unavailable engine from a successful empty snapshot.
+        check(libraryLoaded) { "Transfer engine unavailable" }
         val resp = JSONObject(nativeListTransfers())
-        if (!resp.optBoolean("ok", false)) return emptyList()
-        val arr = resp.optJSONArray("data") ?: return emptyList()
+        check(resp.optBoolean("ok")) { "Transfer list unavailable" }
+        val arr = resp.getJSONArray("data")
         return (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             val paths = o.optJSONArray("saved_paths") ?: JSONArray()
@@ -537,7 +539,8 @@ object UniSyncBridge {
                 currentFile = o.optString("current_file").takeIf { it.isNotEmpty() && it != "null" },
                 note = o.optString("note").takeIf { it.isNotEmpty() && it != "null" },
                 error = o.optString("error").takeIf { it.isNotEmpty() && it != "null" },
-                savedPaths = (0 until paths.length()).map { paths.getString(it) }
+                savedPaths = (0 until paths.length()).map { paths.getString(it) },
+                needsSources = o.optBoolean("needs_sources", false)
             )
         }
     }

@@ -2,49 +2,10 @@ import SwiftUI
 
 struct UniSyncLogoMark: View {
     var body: some View {
-        GeometryReader { geometry in
-            let s = min(geometry.size.width, geometry.size.height)
-            ZStack {
-                RoundedRectangle(cornerRadius: s * 0.24, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(hex: "#14B8A6"), Color(hex: "#1C8FB8"), Color(hex: "#4F46E5")],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                Canvas { context, size in
-                    let scale = min(size.width, size.height) / 512.0
-                    context.scaleBy(x: scale, y: scale)
-                    let emblemColor = Color(hex: "#FFFFFF")
-                    let cardSize = CGSize(width: 176, height: 208)
-                    let clipSize = CGSize(width: 88, height: 52)
-                    let keyholeSize = CGSize(width: 32, height: 32)
-                    let cardA = Path(roundedRect: CGRect(origin: CGPoint(x: 128, y: 122), size: cardSize), cornerRadius: 44)
-                    let cardB = Path(roundedRect: CGRect(origin: CGPoint(x: 208, y: 186), size: cardSize), cornerRadius: 44)
-                    context.stroke(cardA, with: .color(emblemColor), lineWidth: 40)
-                    context.stroke(cardB, with: .color(emblemColor), lineWidth: 40)
-                    context.fill(
-                        Path(roundedRect: CGRect(origin: CGPoint(x: 172, y: 94), size: clipSize), cornerRadius: 26),
-                        with: .color(emblemColor)
-                    )
-                    context.fill(
-                        Path(ellipseIn: CGRect(origin: CGPoint(x: 240, y: 232), size: keyholeSize)),
-                        with: .color(emblemColor)
-                    )
-                    var stem = Path()
-                    stem.move(to: CGPoint(x: 250, y: 254))
-                    stem.addLine(to: CGPoint(x: 246, y: 284))
-                    stem.addLine(to: CGPoint(x: 266, y: 284))
-                    stem.addLine(to: CGPoint(x: 262, y: 254))
-                    stem.closeSubpath()
-                    context.fill(stem, with: .color(emblemColor))
-                }
-            }
-            .frame(width: s, height: s)
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .accessibilityLabel("UniSync")
+        Image("UniSyncMark")
+            .resizable()
+            .scaledToFit()
+            .accessibilityLabel("UniSync")
     }
 }
 
@@ -406,13 +367,13 @@ struct OtpSmartCard: View {
     }
 }
 
-// MARK: - 12pt Translucent Whisper-Glass Circular Delivery Receipt (DESIGN.md §3.2b)
+// MARK: - 12pt Translucent Whisper-Glass Circular Delivery Receipt (DESIGN.md $3.2b)
 
 /// Pure `12×12pt` vector visual mark for a clipboard item's delivery receipt state:
 /// - `.local`: hollow whisper ring + single checkmark
 /// - `.online`: hairline neutral ring + double checkmark
 /// - `.sizeLimit`: translucent dashed amber ring + downward arrow
-/// - `.allDevices`: translucent tinted Cobalt glass (18% dark / 12% light) + subtle rim + double checkmark
+/// - `.allDevices`: success tint, subtle rim and double checkmark
 struct DeliveryReceiptMark: View {
     let state: DeliveryReceiptState
     let scheme: ColorScheme

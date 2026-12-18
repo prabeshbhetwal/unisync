@@ -110,14 +110,10 @@ internal object ClipboardFiles {
     ) = withContext(Dispatchers.IO) {
         lock.withLock {
             materialized.evictAll()
-            val activeTransfers = skipActiveTransfers && (
-                SendStageManager.hasActiveStaging() ||
-                    runCatching {
-                        UniSyncBridge.listTransfers().any { it.status == "offered" || it.status == "transferring" }
-                    }.getOrDefault(false)
-                )
+            // Let the stage manager sweep under the same lock used to register new sends.
+            if (skipActiveTransfers) SendStageManager.refreshTransfers(context)
             context.cacheDir.listFiles()?.forEach { entry ->
-                val skip = (entry.name == "send-stage" && activeTransfers) ||
+                val skip = (entry == SendStageManager.rootDir(context) && skipActiveTransfers) ||
                     (entry.name == "updates" && skipPendingUpdates && entry.hasRecentApk())
                 if (!skip) {
                     runCatching { entry.deleteRecursively() }

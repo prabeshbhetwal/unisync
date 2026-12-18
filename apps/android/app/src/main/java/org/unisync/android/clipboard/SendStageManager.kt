@@ -4,9 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import org.unisync.android.nativebridge.FileTransfer
+import org.unisync.android.nativebridge.UniSyncBridge
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 internal data class StagedSendResult(
     val stageDir: File,
@@ -22,13 +22,13 @@ internal object SendStageManager {
     private const val ROOT_DIR = "send-stage"
     private val TERMINAL_STATUSES = setOf("completed", "failed", "cancelled", "declined")
 
-    private val activeStagingDirs = ConcurrentHashMap.newKeySet<String>()
-    private val transferStageDirs = ConcurrentHashMap<String, File>()
+    // A null entry protects the directory while copying or offering files to more peers.
+    private val pending = mutableMapOf<File, MutableSet<String>?>()
 
     fun rootDir(context: Context): File = File(context.cacheDir, ROOT_DIR)
 
-    fun hasActiveStaging(): Boolean =
-        activeStagingDirs.isNotEmpty() || transferStageDirs.isNotEmpty()
+    @Synchronized
+    fun hasActiveStaging(): Boolean = pending.isNotEmpty()
 
     fun sanitizeFileName(raw: String?, fallbackPrefix: String = "unisync"): String {
         val cleaned = raw
@@ -69,9 +69,11 @@ internal object SendStageManager {
      * collision-safe deduplicated filenames. Tracks any unreadable URIs in [StagedSendResult.failedCount].
      */
     fun stageUris(context: Context, uris: List<Uri>): StagedSendResult {
-        val stageDir = File(rootDir(context), UUID.randomUUID().toString()).apply { mkdirs() }
-        val key = stageDir.absolutePath
-        activeStagingDirs.add(key)
+        val stageDir = File(rootDir(context), UUID.randomUUID().toString())
+        synchronized(this) {
+            check(stageDir.mkdirs()) { "Couldn't create transfer directory" }
+            pending[stageDir] = null
+        }
         val staged = mutableListOf<String>()
         var failed = 0
         try {
@@ -94,62 +96,55 @@ internal object SendStageManager {
                 }.getOrDefault(false)
                 if (!ok) failed++
             }
-            if (staged.isEmpty()) {
-                stageDir.deleteRecursively()
-                activeStagingDirs.remove(key)
-            }
+            if (staged.isEmpty()) bindOrDiscard(stageDir, emptySet())
             return StagedSendResult(stageDir, staged, failed)
         } catch (t: Throwable) {
-            stageDir.deleteRecursively()
-            activeStagingDirs.remove(key)
+            bindOrDiscard(stageDir, emptySet())
             throw t
         }
     }
 
-    /** Binds a staged directory to a started transfer (or deletes it immediately if send failed). */
-    fun bindOrDiscard(stageDir: File, transferId: String?) {
-        activeStagingDirs.remove(stageDir.absolutePath)
-        if (transferId.isNullOrBlank()) {
-            stageDir.deleteRecursively()
-        } else {
-            transferStageDirs[transferId] = stageDir
-        }
-    }
-
-    /** Removes stage directories for transfers that finished, failed, cancelled, or disappeared. */
-    fun cleanupCompletedTransfers(context: Context, transfers: List<FileTransfer>) {
-        val byId = transfers.associateBy { it.transferId }
-        val toRemove = mutableListOf<String>()
-        for ((id, dir) in transferStageDirs) {
-            val t = byId[id]
-            if (t == null || t.status in TERMINAL_STATUSES) {
-                dir.deleteRecursively()
-                toRemove.add(id)
+    /** Publish all owners atomically. A single failed offer cannot discard another peer's files. */
+    @Synchronized
+    fun bindOrDiscard(stageDir: File, transferIds: Set<String>, unconfirmed: Boolean = false) {
+        when {
+            // No usable ID from the bridge. Only a fresh idle snapshot can release the files.
+            unconfirmed -> pending.remove(stageDir)
+            transferIds.isNotEmpty() -> pending[stageDir] = transferIds.toMutableSet()
+            else -> {
+                pending.remove(stageDir)
+                stageDir.deleteRecursively()
             }
         }
-        toRemove.forEach { transferStageDirs.remove(it) }
-
-        val anyActiveOutgoing = transfers.any {
-            it.direction == "outgoing" && (it.status == "offered" || it.status == "transferring")
-        }
-        if (!anyActiveOutgoing) {
-            sweepOrphans(context)
-        }
     }
 
-    /** Sweeps stale directories under `send-stage` left from previous app runs on service startup. */
-    fun cleanupOrphanedOnStartup(context: Context) {
-        transferStageDirs.clear()
-        sweepOrphans(context)
+    /** Serialize reads with binding so a stale idle snapshot cannot sweep a newer send. */
+    @Synchronized
+    fun refreshTransfers(context: Context): List<FileTransfer>? {
+        val transfers = runCatching { UniSyncBridge.listTransfers() }.getOrNull() ?: return null
+        cleanupCompletedTransfers(context, transfers)
+        return transfers
     }
 
-    private fun sweepOrphans(context: Context) {
-        val root = rootDir(context)
-        if (!root.isDirectory) return
-        val protectedPaths = activeStagingDirs.toSet() + transferStageDirs.values.map { it.absolutePath }.toSet()
-        root.listFiles()?.forEach { child ->
-            if (child.absolutePath !in protectedPaths) {
-                runCatching { child.deleteRecursively() }
+    @Synchronized
+    internal fun cleanupCompletedTransfers(context: Context, transfers: List<FileTransfer>) {
+        val finished = transfers.filter { it.status in TERMINAL_STATUSES && !it.needsSources }
+            .mapTo(mutableSetOf()) { it.transferId }
+        val entries = pending.iterator()
+        while (entries.hasNext()) {
+            val (dir, owners) = entries.next()
+            if (owners == null) continue
+            owners.removeAll(finished)
+            if (owners.isEmpty()) {
+                entries.remove()
+                dir.deleteRecursively()
+            }
+        }
+
+        // A service restart may resume an outgoing transfer from a previous process.
+        if (transfers.none { it.direction == "outgoing" && (it.status !in TERMINAL_STATUSES || it.needsSources) }) {
+            rootDir(context).listFiles()?.forEach { dir ->
+                if (dir !in pending) dir.deleteRecursively()
             }
         }
     }

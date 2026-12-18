@@ -33,6 +33,12 @@ pub(crate) fn checked_destination(root: &Path, relative: &str) -> Result<PathBuf
 }
 
 impl TransferRecord {
+    fn needs_outgoing_sources(&self) -> bool {
+        self.snapshot.direction == TransferDirection::Outgoing
+            && (!self.snapshot.is_terminal()
+                || (self.snapshot.status == TransferStatus::Failed && self.sender_accepted))
+    }
+
     fn part_path(&self, index: u32) -> Option<PathBuf> {
         let entry = self
             .snapshot
@@ -99,9 +105,7 @@ impl FileTransferStore {
                 }
             }
             let mut state = TransferEntryState::from_record(record);
-            state.restart_worker = state.snapshot.direction == TransferDirection::Outgoing
-                && (!state.snapshot.is_terminal()
-                    || (state.snapshot.status == TransferStatus::Failed && state.sender_accepted));
+            state.restart_worker = state.needs_outgoing_sources();
             store
                 .transfers
                 .get_mut()
@@ -169,6 +173,14 @@ impl FileTransferStore {
             }
             false
         });
+    }
+
+    pub(crate) fn needs_outgoing_sources(&self, id: Uuid) -> bool {
+        self.transfers
+            .read()
+            .expect("transfers")
+            .get(&id)
+            .is_some_and(|state| state.needs_outgoing_sources() && self.authorized(state))
     }
 
     pub(crate) fn recovered_workers(&self, peer: DeviceId) -> Vec<RecoveredTransferWorker> {

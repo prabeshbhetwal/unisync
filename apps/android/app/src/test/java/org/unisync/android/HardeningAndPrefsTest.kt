@@ -321,7 +321,7 @@ class HardeningAndPrefsTest {
         assertEquals(listOf("report.pdf", "report (2).pdf"), result.stagedPaths.map { File(it).name })
         assertTrue(result.stageDir.parentFile?.name == "send-stage")
 
-        SendStageManager.bindOrDiscard(result.stageDir, "tx-1")
+        SendStageManager.bindOrDiscard(result.stageDir, setOf("tx-1"))
         assertTrue(SendStageManager.hasActiveStaging())
 
         // Create a recent APK in updates/ and a disposable clipboard cache file.

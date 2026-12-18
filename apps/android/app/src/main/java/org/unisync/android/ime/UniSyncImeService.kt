@@ -30,6 +30,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unisync.android.R
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
@@ -172,7 +173,8 @@ class UniSyncImeService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(4), dp(8), dp(4))
         }
-        header.addView(MarkView(this, c.brand.from.argb(), c.brand.via.argb(), c.brand.to.argb()).apply {
+        header.addView(ImageView(this).apply {
+            setImageResource(R.drawable.unisync_mark)
             layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
         })
         val titleCol = LinearLayout(this).apply {

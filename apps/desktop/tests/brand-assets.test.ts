@@ -113,6 +113,21 @@ test("native icons match the Linked Clipboards artwork at every macOS and Window
   }
 }, 60_000);
 
+test("the iOS light, dark and accent colors match the shared design tokens", () => {
+  execFileSync(process.execPath, [join(root, "apps/ios/tools/generate-palette.mjs"), "--check"]);
+});
+
+test("desktop, Android and iOS display the same in-app artwork", () => {
+  const expected = readFileSync(join(icons, "128x128@2x.png"));
+  for (const path of [
+    "apps/desktop/src/assets/app-icon.png",
+    "apps/android/app/src/main/res/drawable-nodpi/unisync_mark.png",
+    "apps/ios/UniSyncIOS/Assets.xcassets/UniSyncMark.imageset/UniSyncMark.png",
+  ]) {
+    expectPixels(path, readFileSync(join(root, path)), expected);
+  }
+});
+
 test("the macOS tray uses its separate monochrome template", () => {
   expect(brand.trayTemplate).toBe("assets/icon-tray.svg");
   const output = mkdtempSync(join(tmpdir(), "unisync-tray-"));
