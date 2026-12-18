@@ -224,6 +224,17 @@ struct SettingsView: View {
             .tint(appearance.accent.solid(for: effectiveScheme))
             .accessibilityIdentifier("settings.automaticClipboardSync")
 
+            Toggle(isOn: $store.localOnlyDeletes) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Local-only deletes")
+                    Text("Remove clips from this device and keep them on your other devices.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(appearance.accent.solid(for: effectiveScheme))
+            .accessibilityIdentifier("settings.localOnlyDeletes")
+
             if store.activeClipboardPolicy == nil {
                 if let error = store.policyError {
                     Text(error).foregroundStyle(.secondary)
@@ -429,6 +440,8 @@ struct SettingsView: View {
             }
             .tint(appearance.accent.fg(for: effectiveScheme))
             .accessibilityIdentifier("settings.otp.ttl")
+
+            OtpRuleSettings()
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {

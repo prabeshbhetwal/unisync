@@ -695,10 +695,10 @@ struct DeliveryReceiptPopoverView: View {
 struct DetectedEntityActionsBar: View {
     let entities: [DetectedEntity]
     let onCopy: (String, String) -> Void
+    let onOpenURL: (URL) -> Void
 
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.openURL) private var openURL
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
@@ -731,8 +731,8 @@ struct DetectedEntityActionsBar: View {
         case .email:
             Button {
                 let target = entity.actionUrl ?? "mailto:\(entity.value)"
-                if let url = URL(string: target) {
-                    openURL(url)
+                if let url = URL(string: target), url.scheme?.lowercased() == "mailto" {
+                    onOpenURL(url)
                 }
             } label: {
                 UniSyncPill(text: entity.label, symbol: "envelope.fill", variant: .accent)
@@ -744,8 +744,8 @@ struct DetectedEntityActionsBar: View {
             Button {
                 let digits = entity.value.filter { $0.isNumber || $0 == "+" }
                 let target = entity.actionUrl ?? "tel:\(digits)"
-                if let url = URL(string: target) {
-                    openURL(url)
+                if let url = URL(string: target), url.scheme?.lowercased() == "tel" {
+                    onOpenURL(url)
                 }
             } label: {
                 UniSyncPill(text: entity.label, symbol: "phone.fill", variant: .accent)

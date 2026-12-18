@@ -66,9 +66,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var capturing = false {
         didSet { updateCircleSyncingFlag() }
     }
-    @Published var query = ""
-    @Published var filter: FeedFilter = .all
-    @Published var selectedPeerFilterID: String? = nil
+    @Published var query = "" {
+        didSet { if oldValue != query { resetHistory(debounce: true) } }
+    }
+    @Published var filter: FeedFilter = .all {
+        didSet { if oldValue != filter { resetHistory() } }
+    }
+    @Published var selectedPeerFilterID: String? {
+        didSet { if oldValue != selectedPeerFilterID { resetHistory() } }
+    }
+    @Published private(set) var loadingHistory = false
+    @Published private(set) var historyError = false
+    @Published private(set) var historyCursor: String?
+    private var historyTask: Task<Void, Never>?
+    private var recentPage: ClipboardHistoryPage?
+    private var historyIDs: Set<UUID>?
+    private var reloadHistoryPending = false
+    private var refreshAfterPage = false
     @Published var selected: [UUID] = []
     @Published private(set) var downloadingItemIDs: Set<UUID> = []
     @Published private(set) var extractingOcrIDs: Set<UUID> = []
@@ -81,6 +95,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var hapticSuccessCount = 0
     @Published private(set) var hapticSelectionCount = 0
     @Published private(set) var hapticWarningCount = 0
+    @Published var localOnlyDeletes: Bool {
+        didSet { sharedDefaults.set(localOnlyDeletes, forKey: Self.localOnlyDeletesKey) }
+    }
     @Published var automaticClipboardSync: Bool {
         didSet {
             guard automaticClipboardSync != oldValue else { return }
@@ -122,6 +139,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var revealedOtpIDs: Set<UUID> = []
     @Published var otpStatusMessage: String?
 
+    private nonisolated static let localOnlyDeletesKey = "unisync.localOnlyDeletes"
     private nonisolated static let deviceNameKey = "unisync.deviceName"
     private nonisolated static let relayURLKey = "unisync.relayURL"
     private nonisolated static let relayTokenVault = SharedKeychainVault(
@@ -129,6 +147,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         account: "offline-relay-token-v1"
     )
 
+    private var deletionWrites: [UUID: Task<Bool, Never>] = [:]
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var arrivalDismissTask: Task<Void, Never>?
     private var statusToastDismissTask: Task<Void, Never>?
@@ -154,6 +173,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var localDeviceID: String?
     private var relayConfigured = false
     private var pinUpdates: Set<UUID> = []
+    private var materializationPurge: Task<Void, Never>?
     private var materializedItems: [UUID: [URL]] = [:]
     private var materializationTasks: [UUID: Task<[URL], Error>] = [:] {
         didSet { updateCircleSyncingFlag() }
@@ -216,6 +236,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         let defaults = UniSyncSharedContainer.sharedDefaults()
         UniSyncSharedContainer.migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(shared: defaults)
         self.sharedDefaults = defaults
+        self.localOnlyDeletes = defaults.bool(forKey: Self.localOnlyDeletesKey)
         self.automaticClipboardSync = defaults.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey) as? Bool ?? true
         #if canImport(UIKit)
         let defaultName = UIDevice.current.name
@@ -249,6 +270,104 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         startNativeEngine(isInitialLaunch: true)
     }
 
+    private var historyQuery: ClipboardHistoryQuery {
+        ClipboardHistoryQuery(
+            text: query.trimmingCharacters(in: .whitespacesAndNewlines),
+            filter: filter,
+            deviceID: selectedPeerFilterID == "local-self" ? localDeviceID : selectedPeerFilterID
+        )
+    }
+
+    private nonisolated static func fetchHistory(
+        _ query: ClipboardHistoryQuery, cursor: String? = nil
+    ) throws -> ClipboardHistoryPage {
+        let args = try query.arguments(cursor: cursor)
+        return try decode(UniSyncIOSBridge.shared.workspace("shelf.query", args))
+    }
+
+    private func matchesWorkspace(_ page: ClipboardHistoryPage) -> Bool {
+        guard let summary = workspaceSummary else { return false }
+        return page.spaces == summary.spaces && page.scope == summary.scope && page.workSafe == summary.work_safe
+    }
+
+    // Keep the unfiltered head available to arrivals, Copied Stack and Quick Shelf.
+    // Only the matching IDs belong in the feed. Both sets use the same mutable rows.
+    private func displayHistory(_ rows: [PasteItem], cursor: String?) {
+        let matches = Set(rows.map(\.id))
+        historyIDs = historyQuery == ClipboardHistoryQuery() ? nil : matches
+        historyCursor = cursor
+        var combined = historyIDs == nil ? rows : recentPage?.appending(to: rows) ?? rows
+        if !deletionWrites.isEmpty { combined.removeAll { deletionWrites[$0.id] != nil } }
+        if items != combined { items = combined }
+        selected.removeAll { !matches.contains($0) }
+    }
+
+    private func resetHistory(debounce: Bool = false) {
+        guard nativeMode else { return }
+        historyTask?.cancel()
+        historyTask = nil
+        refreshAfterPage = false
+        loadingHistory = false
+        historyError = false
+        selected = []
+        if historyQuery == ClipboardHistoryQuery(), let recentPage {
+            displayHistory(recentPage.items, cursor: recentPage.cursor)
+        } else {
+            displayHistory([], cursor: nil)
+            if nativeReady, recentPage != nil { loadHistory(debounce: debounce) }
+        }
+    }
+
+    func loadHistory(debounce: Bool = false, refreshing: Bool = false) {
+        guard nativeReady else { return }
+        if loadingHistory {
+            if refreshing { refreshAfterPage = true }
+            return
+        }
+        let request = historyQuery
+        let start = refreshing ? nil : historyCursor
+        let targetCount = refreshing ? filtered.count : 0
+        loadingHistory = true
+        historyError = false
+        historyTask = Task { [weak self] in
+            do {
+                if debounce && !request.text.isEmpty { try await Task.sleep(for: .milliseconds(250)) }
+                guard let self, !Task.isCancelled else { return }
+                var rows = start == nil ? [] : self.filtered
+                var cursor = start
+                // Rebuild the loaded range after mutations without losing the user's place.
+                repeat {
+                    let page = try await Task.detached(priority: .userInitiated) { [cursor] in
+                        try Self.fetchHistory(request, cursor: cursor)
+                    }.value
+                    guard !Task.isCancelled, self.nativeReady, request == self.historyQuery else { return }
+                    guard self.matchesWorkspace(page) else {
+                        self.resetStaleHistory()
+                        self.refresh()
+                        return
+                    }
+                    rows = page.appending(to: rows)
+                    cursor = page.cursor
+                } while cursor != nil && rows.count < targetCount
+                self.displayHistory(rows, cursor: cursor)
+            } catch {
+                guard !Task.isCancelled else { return }
+                if refreshing { self?.displayHistory([], cursor: nil) }
+                self?.historyError = true
+            }
+            self?.loadingHistory = false
+            if self?.refreshAfterPage == true {
+                self?.refreshAfterPage = false
+                self?.loadHistory(refreshing: true)
+            }
+        }
+    }
+
+    private func resetStaleHistory() {
+        recentPage = nil
+        resetHistory()
+    }
+
     var filtered: [PasteItem] {
         let now = Date()
         let activePeer = selectedPeerFilterID.flatMap { peerID in
@@ -257,6 +376,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         return items.filter { item in
             if item.isOtp && item.isOtpExpired(at: now) {
                 return false
+            }
+            if nativeMode {
+                // FTS may have matched tags, OCR, or words outside the preview.
+                return historyIDs?.contains(item.id) ?? true
             }
             if let peerID = selectedPeerFilterID {
                 if peerID == "local-self" {
@@ -351,6 +474,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let recognised = try await Task.detached(priority: .userInitiated) {
                     try ClipboardImageOCR.recognise(bytes)
                 }.value
+                try await self.requireVisible(item.id)
                 let trimmed = recognised.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     self.showToast("No text found in image", symbol: "text.viewfinder", kind: .info)
@@ -413,10 +537,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func toggleRevealOtp(_ item: PasteItem) {
-        if revealedOtpIDs.contains(item.id) {
-            revealedOtpIDs.remove(item.id)
-        } else {
-            revealedOtpIDs.insert(item.id)
+        if revealedOtpIDs.remove(item.id) == nil {
+            whenVisible(item.id) { self.revealedOtpIDs.insert(item.id) }
         }
         hapticSelectionCount += 1
     }
@@ -755,6 +877,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         presencePoll = nil
         refreshTask?.cancel()
         refreshTask = nil
+        resetStaleHistory()
 
         if nativeState == .ready || nativeState == .starting {
             nativeState = .suspending
@@ -859,19 +982,22 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Refresh, Policy & Events
 
-    func refresh() {
+    func refresh(reloadHistory: Bool = true) {
         guard nativeReady else { return }
         refreshPending = true
+        reloadHistoryPending = reloadHistoryPending || reloadHistory
         guard refreshTask == nil else { return }
         refreshTask = Task { [weak self] in
             while let self, self.refreshPending {
                 self.refreshPending = false
+                let reloadHistory = self.reloadHistoryPending
+                self.reloadHistoryPending = false
                 let arrival = self.pendingArrival
                 self.statusGeneration += 1
                 let statusGen = self.statusGeneration
                 let responses = await Task.detached {
                     let bridge = UniSyncIOSBridge.shared
-                    let searchResp = bridge.search(limit: 200)
+                    let searchResp = Result { try Self.fetchHistory(ClipboardHistoryQuery()) }
                     let statusResp = bridge.status()
                     let pairedPeerIDs = Self.fetchPairedPeerIDs(fromStatusJSON: statusResp)
                     let refreshedTransfers = SendStageManager.shared.refreshTransfers(
@@ -891,7 +1017,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     )
                 }.value
 
-                if let summary: WorkspaceSummary = try? Self.decode(responses.7), summary != self.workspaceSummary {
+                guard !Task.isCancelled, self.nativeReady else { return }
+                let summary: WorkspaceSummary? = try? Self.decode(responses.7)
+                if let summary, summary != self.workspaceSummary {
+                    if summary.work_safe && self.workspaceSummary?.work_safe != true {
+                        self.purgeMaterializedClips()
+                    }
                     if self.workspaceSummary?.mailPaused == true && !summary.mailPaused {
                         Task { await MailCodes.resume() }
                     }
@@ -923,15 +1054,26 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 }
 
                 do {
-                    let records: [NativeRecord] = try Self.decode(responses.0)
-                    let items = records.map(\.item)
-                    if items != self.items {
-                        self.items = items
-                        let visible = Set(items.map(\.id))
-                        self.selected.removeAll { !visible.contains($0) }
-                        if let shown = self.arrival, !visible.contains(shown.item.id) {
-                            self.dismissArrival()
+                    let page = try responses.0.get()
+                    guard summary != nil, self.matchesWorkspace(page) else {
+                        throw NativeError(message: "Space changed. Refresh clipboard history.")
+                    }
+                    let items = page.items
+                    let changed = page != self.recentPage
+                    let scopeChanged = self.recentPage.map { !self.matchesWorkspace($0) } ?? true
+                    self.recentPage = page
+                    if scopeChanged {
+                        self.resetHistory()
+                    } else if changed || reloadHistory {
+                        if self.historyQuery == ClipboardHistoryQuery(), !self.loadingHistory,
+                           self.items.count <= page.items.count {
+                            self.displayHistory(page.items, cursor: page.cursor)
+                        } else {
+                            self.loadHistory(refreshing: true)
                         }
+                    }
+                    if let shown = self.arrival, !items.contains(where: { $0.id == shown.item.id }) {
+                        self.dismissArrival()
                     }
                     if self.appActive, let arrival, self.pendingArrival == arrival,
                        let item = items.first(where: { $0.id == arrival.id }) {
@@ -946,7 +1088,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         }
                     }
                 } catch {
-                    self.items = []
+                    self.resetStaleHistory()
                     self.activeOtps = []
                     self.selected = []
                     self.smartLensCounts = .empty
@@ -1516,9 +1658,32 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func requireVisible(_ id: UUID) async throws {
         if nativeMode {
             guard nativeReady else { throw NativeError(message: "The native engine is not ready.") }
-            _ = try await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
+            let result = try await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
+            guard nativeReady, result["visible"] as? Bool == true, deletionWrites[id] == nil else {
+                throw NativeError(message: "Clip unavailable in this Space.")
+            }
         }
         try Task.checkCancellation()
+    }
+
+    func whenVisible(_ id: UUID, perform: @escaping @MainActor () -> Void) {
+        Task {
+            do {
+                try await requireVisible(id)
+                perform()
+            } catch is CancellationError {
+                return
+            } catch {
+                refresh()
+                showToast("Clip unavailable in this Space", symbol: "lock.fill", kind: .warning)
+            }
+        }
+    }
+
+    func copyDerivedText(_ value: String, from item: PasteItem, toast: String) {
+        whenVisible(item.id) {
+            self.writeLocalText(value, expirationDate: item.expiresAt, toastMessage: toast, promoteItemID: item.id)
+        }
     }
 
     private func copyCode(_ item: PasteItem, burn: Bool) {
@@ -1637,7 +1802,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
-                if self?.appActive == true { self?.refresh() }
+                if self?.appActive == true { self?.refresh(reloadHistory: false) }
             }
         }
     }
@@ -1902,6 +2067,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func writeLocalText(
         _ value: String,
+        html: String? = nil,
         expirationDate: Date? = nil,
         toastMessage: String? = "Copied",
         promoteItemID: UUID? = nil
@@ -1912,10 +2078,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if let expirationDate {
             options[.expirationDate] = expirationDate
         }
-        pasteboard.setItems(
-            [[UTType.utf8PlainText.identifier: value, ClipboardProvider.origin: Data([1])]],
-            options: options
-        )
+        var values: [String: Any] = [UTType.utf8PlainText.identifier: value, ClipboardProvider.origin: Data([1])]
+        if let html, !html.isEmpty { values[UTType.html.identifier] = Data(html.utf8) }
+        pasteboard.setItems([values], options: options)
         ownPasteboardChange = pasteboard.changeCount
         lastObservedPasteboardChangeCount = pasteboard.changeCount
         hapticSuccessCount += 1
@@ -2002,9 +2167,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         canWriteText: () -> Bool = { true },
         beforeWrite: @MainActor () async throws -> Void = {}
     ) async throws {
-        if nativeMode {
-            _ = try await MobileWorkspace.request("workspace.visible", ["item_id": item.id.uuidString])
-        }
+        try await requireVisible(item.id)
         let pasteboard = UIPasteboard.general
         switch item.type {
         case .file:
@@ -2079,6 +2242,26 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         return bytes
     }
 
+    func purgeMaterializedClips(_ ids: Set<UUID>? = nil) {
+        guard ids?.isEmpty != true else { return }
+        materializedItems = materializedItems.filter { !(ids?.contains($0.key) ?? true) }
+        let writers = materializationTasks.filter { ids?.contains($0.key) ?? true }
+        for (id, writer) in writers {
+            writer.cancel()
+            materializationTasks[id] = nil
+        }
+        // A native download can finish after cancellation. Drain it before removal,
+        // and let any new materialization wait for the removal to finish.
+        let previous = materializationPurge
+        let cache = ClipboardMaterializationCache(cacheDirectory: cacheDirectory)
+        materializationPurge = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            for writer in writers.values { _ = await writer.result }
+            do { try cache.purge(ids) }
+            catch { await self?.showToast("Couldn’t clear cached clip files", kind: .warning) }
+        }
+    }
+
     func prepareAttachments(_ item: PasteItem) async throws -> [URL] {
         guard item.type == .file || item.type == .image else {
             throw NativeError(message: "This item has no attachments.")
@@ -2090,16 +2273,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if let task = materializationTasks[item.id] {
             let urls = try await task.value
             try await requireVisible(item.id)
+            guard !task.isCancelled else { throw CancellationError() }
             return urls
         }
         guard !nativeMode || nativeReady else { throw NativeError(message: "The native engine is not ready.") }
         let native = nativeReady
-        let directory = cacheDirectory.appending(path: "clipboard-materialized/\(item.id.uuidString)", directoryHint: .isDirectory)
-        let task = Task.detached { try Self.materialize(item, native: native, at: directory) }
+        let directory = ClipboardMaterializationCache(cacheDirectory: cacheDirectory).directory(for: item.id)
+        let purge = materializationPurge
+        let task = Task.detached {
+            await purge?.value
+            try Task.checkCancellation()
+            return try Self.materialize(item, native: native, at: directory)
+        }
         materializationTasks[item.id] = task
-        defer { materializationTasks[item.id] = nil }
+        defer { if materializationTasks[item.id] == task { materializationTasks[item.id] = nil } }
         let urls = try await task.value
         try await requireVisible(item.id)
+        guard materializationTasks[item.id] == task else { throw CancellationError() }
         materializedItems[item.id] = urls
         itemErrors[item.id] = nil
         if native, let index = items.firstIndex(where: { $0.id == item.id }) { items[index].cached = true }
@@ -2385,8 +2575,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             message = "The native engine is not ready."
             return
         }
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items.remove(at: index)
+        guard deleteTasks[item.id] == nil, deletionWrites[item.id] == nil else { return }
+        // A detail opened from Quick Shelf can refer to a clip outside the loaded feed.
+        let index = items.firstIndex(where: { $0.id == item.id }) ?? items.count
+        guard index < items.count || nativeReady else { return }
+        if index < items.count { items.remove(at: index) }
         selected.removeAll { $0 == item.id }
         let toast = PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60))
         pendingDeletes.append(toast)
@@ -2413,14 +2606,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         if nativeMode {
             let itemID = item.id
-            Task { [weak self] in
+            let localOnly = localOnlyDeletes
+            deletionWrites[itemID] = Task { [weak self] in
                 let response = await Task.detached(priority: .userInitiated) {
-                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: false)
+                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: localOnly)
                 }.value
-                guard let self else { return }
+                guard let self else { return false }
+                self.deletionWrites[itemID] = nil
                 do {
-                    let _: NativeDeleteResult = try Self.decode(response)
+                    let result: NativeDeleteResult = try Self.decode(response)
+                    guard result.deleted else { throw NativeError(message: "Clip was not removed.") }
+                    self.purgeMaterializedClips([itemID])
                     self.refresh()
+                    return true
                 } catch {
                     self.deleteTasks[itemID]?.cancel()
                     self.deleteTasks[itemID] = nil
@@ -2428,10 +2626,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     if self.visibleDeleteToast?.id == toast.id {
                         self.dismissDeleteToast()
                     }
-                    if !self.items.contains(where: { $0.id == itemID }) {
-                        self.items.insert(item, at: min(index, self.items.count))
-                    }
+                    // Never reinsert a snapshot after a Space change.
+                    self.refresh()
                     self.message = "Could not delete item: \(error.localizedDescription)"
+                    return false
                 }
             }
         }
@@ -2444,22 +2642,25 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if visibleDeleteToast?.id == deletion.id {
             dismissDeleteToast()
         }
-        if !items.contains(where: { $0.id == deletion.item.id }) {
-            items.insert(deletion.item, at: min(deletion.index, items.count))
-        }
         guard nativeMode else {
+            if !items.contains(where: { $0.id == deletion.item.id }) {
+                items.insert(deletion.item, at: min(deletion.index, items.count))
+            }
             hapticSuccessCount += 1
             showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
             return
         }
         let itemID = deletion.item.id
+        let write = deletionWrites[itemID]
         Task { [weak self] in
+            if let write, await !write.value { return }
             let response = await Task.detached(priority: .userInitiated) {
                 UniSyncIOSBridge.shared.restoreItem(itemID)
             }.value
             guard let self else { return }
             do {
-                let _: NativeRestoreResult = try Self.decode(response)
+                let result: NativeRestoreResult = try Self.decode(response)
+                guard result.restored else { throw NativeError(message: "Clip was not restored.") }
                 self.hapticSuccessCount += 1
                 self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
                 self.refresh()

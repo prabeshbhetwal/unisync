@@ -165,6 +165,7 @@ struct ClipboardFeedView: View {
             .sheet(item: $shareItem) { ClipboardShareView(item: $0) }
             .onChange(of: store.items.map(\.id)) { _, ids in
                 if let detail, !ids.contains(detail.id) { self.detail = nil }
+                if let shareItem, !ids.contains(shareItem.id) { self.shareItem = nil }
             }
             .sheet(item: $detail) { item in
                 PasteDetailSheet(item: item)
@@ -188,7 +189,7 @@ struct ClipboardFeedView: View {
                 }
             }
             Section {
-                if store.filtered.isEmpty {
+                if store.filtered.isEmpty && !store.loadingHistory && !store.historyError {
                     emptyStateView
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -256,13 +257,13 @@ struct ClipboardFeedView: View {
                             onCopyPrimary: { store.copy(item) },
                             onCopyPlainText: { store.copyPlainText(item) },
                             onCopyValue: { value, toast in
-                                store.writeLocalText(value, toastMessage: toast, promoteItemID: item.id)
+                                store.copyDerivedText(value, from: item, toast: toast)
                             },
                             onDownload: { store.downloadAttachmentInBackground(item) },
                             onKeepOffline: { store.keepItemOfflineInBackground(item) },
                             onRaiseLimit: { store.raiseAutoSyncLimit(to: item.nextSuggestedSizeLimitBytes) },
                             onExtractOCR: { store.extractImageOcrInBackground(item) },
-                            onOpenURL: { url in openURL(url) },
+                            onOpenURL: { url in store.whenVisible(item.id) { openURL(url) } },
                             onTogglePin: { store.togglePin(item) },
                             onShare: { shareItem = item },
                             onOpenDetails: { detail = item },
@@ -284,6 +285,9 @@ struct ClipboardFeedView: View {
                         }
                     }
                 }
+                historyFooter
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
         }
         .listStyle(.plain)
@@ -316,7 +320,7 @@ struct ClipboardFeedView: View {
                     }
                 }
 
-                if store.filtered.isEmpty {
+                if store.filtered.isEmpty && !store.loadingHistory && !store.historyError {
                     emptyStateView
                         .padding(.top, 36)
                 } else {
@@ -348,10 +352,25 @@ struct ClipboardFeedView: View {
                         }
                     }
                 }
+                historyFooter
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
             .padding(.bottom, 20)
+        }
+    }
+
+    @ViewBuilder
+    private var historyFooter: some View {
+        if store.loadingHistory {
+            ProgressView("Loading clips…")
+                .frame(maxWidth: .infinity, minHeight: 44)
+        } else if store.historyError || store.historyCursor != nil {
+            Button(store.historyError ? "Retry Loading Clips" : "Load More Clips") {
+                store.loadHistory()
+            }
+            .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
+            .accessibilityIdentifier("clipboard.loadMore")
         }
     }
 
@@ -696,12 +715,12 @@ struct ClipboardFeedView: View {
             Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
             if item.type == .url, let clean = item.cleanURLString, item.hasCleanableTrackingURL {
                 Button("Copy Clean URL", systemImage: "sparkles") {
-                    store.writeLocalText(clean, toastMessage: "Copied Clean URL", promoteItemID: item.id)
+                    store.copyDerivedText(clean, from: item, toast: "Copied Clean URL")
                 }
             }
             if item.type == .color, let parsed = ParsedColor(item.text) {
                 Button("Copy OKLCH", systemImage: "paintpalette") {
-                    store.writeLocalText(parsed.oklch, toastMessage: "Copied OKLCH", promoteItemID: item.id)
+                    store.copyDerivedText(parsed.oklch, from: item, toast: "Copied OKLCH")
                 }
             }
             if item.type == .image {
@@ -742,19 +761,19 @@ struct ClipboardFeedView: View {
             }
         case .color:
             if let parsed = ParsedColor(item.text) {
-                store.writeLocalText(parsed.oklch, toastMessage: "Copied OKLCH", promoteItemID: item.id)
+                store.copyDerivedText(parsed.oklch, from: item, toast: "Copied OKLCH")
             } else {
                 store.copy(item)
             }
         case .image:
             if let ocr = item.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                store.writeLocalText(ocr, toastMessage: "Copied OCR text", promoteItemID: item.id)
+                store.copyDerivedText(ocr, from: item, toast: "Copied OCR text")
             } else {
                 store.extractImageOcrInBackground(item)
             }
         case .url:
             if let clean = item.cleanURLString, item.hasCleanableTrackingURL {
-                store.writeLocalText(clean, toastMessage: "Copied Clean URL", promoteItemID: item.id)
+                store.copyDerivedText(clean, from: item, toast: "Copied Clean URL")
             } else {
                 store.copy(item)
             }
@@ -764,9 +783,9 @@ struct ClipboardFeedView: View {
             store.copy(item)
         case .plainText:
             if let pretty = item.prettyPrintedJSON() {
-                store.writeLocalText(pretty, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
+                store.copyDerivedText(pretty, from: item, toast: "Copied Pretty JSON")
             } else if let jwt = item.decodedJWT() {
-                store.writeLocalText(jwt.summary, toastMessage: "Copied JWT Claims", promoteItemID: item.id)
+                store.copyDerivedText(jwt.summary, from: item, toast: "Copied JWT Claims")
             } else {
                 store.copy(item)
             }
@@ -1021,7 +1040,8 @@ struct InlineStreamRow: View {
                     if !item.resolvedDetectedEntities.isEmpty {
                         DetectedEntityActionsBar(
                             entities: item.resolvedDetectedEntities,
-                            onCopy: onCopyValue
+                            onCopy: onCopyValue,
+                            onOpenURL: onOpenURL
                         )
                     }
 
@@ -1355,7 +1375,7 @@ struct InlineStreamRow: View {
                     } else {
                         inlineChip("Copy Link", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
                     }
-                    if let url = URL(string: item.cleanURLString ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    if let clean = item.cleanURLString, let url = URL(string: clean) {
                         inlineChip("Open", symbol: "safari") { onOpenURL(url) }
                     }
 

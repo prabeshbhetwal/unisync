@@ -201,7 +201,8 @@ struct PasteDetailSheet: View {
                             entities: item.resolvedDetectedEntities,
                             onCopy: { value, toast in
                                 copyText(value, toastMessage: toast, promoteItemID: item.id)
-                            }
+                            },
+                            onOpenURL: { url in store.whenVisible(item.id) { openURL(url) } }
                         )
                         if let jwt = item.decodedJWT() {
                             VStack(alignment: .leading, spacing: 6) {
@@ -268,9 +269,9 @@ struct PasteDetailSheet: View {
                             }
                             .frame(minHeight: 44)
                         }
-                        if let url = URL(string: item.cleanURLString ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        if let clean = item.cleanURLString, let url = URL(string: clean) {
                             Button("Open in Browser", systemImage: "safari") {
-                                openURL(url)
+                                store.whenVisible(item.id) { openURL(url) }
                             }
                             .frame(minHeight: 44)
                         }
@@ -330,11 +331,9 @@ struct PasteDetailSheet: View {
                             }
                         }
 
-                        if !attachment {
-                            if editing {
-                                ShareLink(item: item.text)
-                            } else if let fullText {
-                                ShareLink(item: fullText)
+                        if !attachment && editing {
+                            Button("Share", systemImage: "square.and.arrow.up") {
+                                store.whenVisible(item.id) { presentActivityController(items: [item.text]) }
                             }
                         }
                         Button((store.nativeMode ? liveItem.pinned : item.pinned) ? "Unpin" : "Pin", systemImage: "pin") {
@@ -586,7 +585,7 @@ struct PasteDetailSheet: View {
         switch action {
         case .readText:
             let text = try await store.fullText(item)
-            try Task.checkCancellation()
+            try await store.requireVisible(item.id)
             fullText = text
             item.text = text
         case .keepOffline:
@@ -600,9 +599,10 @@ struct PasteDetailSheet: View {
                 try Task.checkCancellation()
                 imageBytes = data
             }
+            try await store.requireVisible(item.id)
             if action == .recognise {
                 let text = try await Task.detached(priority: .userInitiated) { try ClipboardImageOCR.recognise(data) }.value
-                try Task.checkCancellation()
+                try await store.requireVisible(item.id)
                 recognition = text
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     store.saveOcrText(for: item.id, text: text)
@@ -619,6 +619,7 @@ struct PasteDetailSheet: View {
                 guard !files.isEmpty else { throw CocoaError(.fileNoSuchFile) }
                 attachments = files
             }
+            try await store.requireVisible(item.id)
             switch action {
             case .open:
                 previewURL = attachments.first
@@ -719,12 +720,12 @@ struct ClipboardShareView: View {
             do {
                 if item.type == .file || item.type == .image {
                     let urls = try await store.prepareAttachments(item)
-                    try Task.checkCancellation()
+                    try await store.requireVisible(item.id)
                     guard !urls.isEmpty else { throw CocoaError(.fileNoSuchFile) }
                     shareItems = urls
                 } else {
                     let text = try await store.fullText(item)
-                    try Task.checkCancellation()
+                    try await store.requireVisible(item.id)
                     shareItems = [text]
                 }
             } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
