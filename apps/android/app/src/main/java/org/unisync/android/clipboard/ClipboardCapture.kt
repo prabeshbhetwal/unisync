@@ -231,22 +231,27 @@ internal object ClipboardCapture {
             UniSyncPrefs.lastCapturedTimestamp(context) == timestamp
     }
 
-    private fun alreadyCapturedPayload(context: Context, payload: CapturePayload): Boolean {
+    internal fun alreadyCapturedPayload(context: Context, payload: CapturePayload, imageHash: String? = null): Boolean {
         if (alreadyCapturedByTimestamp(context, payload.timestamp)) return true
         // Samsung One UI fallback: when timestamp == 0, deduplicate against the last persisted hash.
         if (payload.timestamp <= 0L && payload.contentHash.isNotEmpty()) {
             val savedTs = UniSyncPrefs.lastCapturedTimestamp(context)
             val savedHash = UniSyncPrefs.lastCapturedHash(context)
-            if (savedTs == 0L && savedHash == payload.contentHash) return true
+            if (savedTs == 0L && savedHash == payload.contentHash) {
+                // A foreground read knows only the URI. Two bridge deliveries can
+                // also compare the bytes, since Gallery may reuse that URI.
+                val previous = UniSyncPrefs.lastImageHash(context)
+                return imageHash == null || previous == null || previous == imageHash
+            }
         }
         return false
     }
 
-    internal fun recordCaptured(context: Context, timestamp: Long, contentHash: String) {
+    internal fun recordCaptured(context: Context, timestamp: Long, contentHash: String, imageHash: String? = null) {
         if (timestamp > 0L) {
             capturedRevisions.put(timestamp, Unit)
         }
-        UniSyncPrefs.setLastCaptured(context, timestamp.coerceAtLeast(0L), contentHash)
+        UniSyncPrefs.setLastCaptured(context, timestamp.coerceAtLeast(0L), contentHash, imageHash)
     }
 
     suspend fun cleanupImports() = withContext(Dispatchers.IO) {
@@ -295,7 +300,7 @@ internal object ClipboardCapture {
         payload: CapturePayload,
         source: String,
         canCapture: () -> Boolean = { true }
-    ): CaptureResult = importPayload(context, payload, source, null, canCapture)
+    ): CaptureResult = importPayload(context, payload, source, null, null, canCapture)
 
     // The app does not inherit the shell's transient Gallery URI grant. A prepared
     // image has already been copied into app-private storage and verified by header.
@@ -304,6 +309,7 @@ internal object ClipboardCapture {
         payload: CapturePayload,
         source: String,
         preparedImage: LocalAttachment?,
+        imageHash: String?,
         canCapture: () -> Boolean
     ): CaptureResult =
         withContext(Dispatchers.IO) {
@@ -315,7 +321,10 @@ internal object ClipboardCapture {
                 if (!canCapture()) return@withLock CaptureResult.PAUSED
                 // A Share intent is a fresh user action. Some galleries reuse the
                 // same URI for different images, even on timestamp-less devices.
-                if (!payload.fromShare && alreadyCapturedPayload(context, payload)) {
+                if (!payload.fromShare && alreadyCapturedPayload(context, payload, imageHash)) {
+                    if (imageHash != null && UniSyncPrefs.lastImageHash(context) == null) {
+                        recordCaptured(context, payload.timestamp, payload.contentHash, imageHash)
+                    }
                     return@withLock CaptureResult.ALREADY_CAPTURED
                 }
                 val result = try {
@@ -330,7 +339,7 @@ internal object ClipboardCapture {
                     CaptureResult.FAILED
                 }
                 if (!payload.fromShare && (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED)) {
-                    recordCaptured(context, payload.timestamp, payload.contentHash)
+                    recordCaptured(context, payload.timestamp, payload.contentHash, imageHash)
                 }
                 result
             }

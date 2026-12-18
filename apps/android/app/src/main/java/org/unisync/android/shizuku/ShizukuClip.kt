@@ -15,13 +15,14 @@ import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.LocalAttachment
 import org.unisync.android.clipboard.MAX_IMAGE_BYTES
+import org.unisync.android.clipboard.RecentClipboardWrites
 import org.unisync.android.clipboard.capturePayload
 import org.unisync.android.clipboard.desktopImageMimeForFile
 import org.unisync.android.clipboard.fileProviderAuthority
 import org.unisync.android.shizuku.bridge.isBlocked
 
 /** Only the bridge's sanitized text or one already-open image is accepted. Never resolve its URI here. */
-internal fun bridgePayload(context: Context, clip: ClipData, hasDescriptor: Boolean): CapturePayload? {
+internal fun bridgePayload(context: Context, clip: ClipData, hasDescriptor: Boolean, timestamp: Long = 0L): CapturePayload? {
     if (clip.itemCount != 1 || clip.description.isBlocked()) return null
     val item = clip.getItemAt(0)
     if (item.intent != null) return null
@@ -30,8 +31,10 @@ internal fun bridgePayload(context: Context, clip: ClipData, hasDescriptor: Bool
         if (uri.scheme != "content" || uri.authority.isNullOrBlank() || '@' in uri.authority.orEmpty() ||
             uri.authority == fileProviderAuthority(context)
         ) return null
-    } else if (item.uri != null || item.text.isNullOrBlank()) return null
-    return capturePayload(clip, timestamp = clip.description.timestamp)
+    } else if (item.uri != null || item.text.isNullOrBlank() || RecentClipboardWrites.matches(item.text.toString())) {
+        return null
+    }
+    return capturePayload(clip, timestamp = timestamp)
 }
 
 /** The caller owns the descriptor and closes it even when the queued event is dropped. */
@@ -39,10 +42,11 @@ internal suspend fun captureBridgeClip(
     context: Context,
     clip: ClipData,
     image: ParcelFileDescriptor?,
+    timestamp: Long = 0L,
     allowed: () -> Boolean
 ): CaptureResult {
     if (!allowed()) return CaptureResult.PAUSED
-    val payload = bridgePayload(context, clip, image != null) ?: return CaptureResult.SKIPPED
+    val payload = bridgePayload(context, clip, image != null, timestamp) ?: return CaptureResult.SKIPPED
     if (image == null) return ClipboardCapture.capture(context, payload, "Android", allowed)
     val size = image.statSize
     if (size > MAX_IMAGE_BYTES) return CaptureResult.UNREADABLE
@@ -64,9 +68,9 @@ internal suspend fun captureBridgeClip(
         if (size >= 0L && file.length() != size) return CaptureResult.UNREADABLE
         val mime = desktopImageMimeForFile(file) ?: return CaptureResult.UNREADABLE
         if (!allowed()) return CaptureResult.PAUSED
-        // Samsung can reuse the same URI with timestamp zero for a different photo.
-        val revision = if (payload.timestamp > 0) payload else payload.copy(contentHash = hash)
-        return ClipboardCapture.importPayload(context, revision, "Android", LocalAttachment(file, mime), allowed)
+        return ClipboardCapture.importPayload(
+            context, payload, "Android", LocalAttachment(file, mime), hash.takeIf { payload.timestamp == 0L }, allowed
+        )
     } finally {
         file.delete()
     }

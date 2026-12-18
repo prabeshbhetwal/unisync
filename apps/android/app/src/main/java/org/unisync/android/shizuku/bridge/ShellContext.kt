@@ -52,16 +52,23 @@ internal class ShellContext private constructor(base: Context) : ContextWrapper(
         // getPrimaryClip grants the shell read access. Never rely on shell's storage privileges.
         if (!hasReadGrant(uri)) return null
         return withProvider(uri) { provider ->
-            val open = Class.forName("android.content.IContentProvider").getMethod(
+            val api = Class.forName("android.content.IContentProvider")
+            val offered = runCatching {
+                val types = api.getMethod(
+                    "getStreamTypes", AttributionSource::class.java, Uri::class.java, String::class.java
+                ).invoke(provider, shellSource, uri, "image/*") as? Array<*>
+                types?.firstOrNull { it is String && it in supportedImageTypes } as? String
+            }.getOrNull()
+            val open = api.getMethod(
                 "openTypedAssetFile", AttributionSource::class.java, Uri::class.java,
                 String::class.java, Bundle::class.java, Class.forName("android.os.ICancellationSignal")
             )
-            image.openGrantedImage({ hasReadGrant(uri) }) { type ->
+            image.openGrantedImage({ hasReadGrant(uri) }, offered) { type ->
                 try {
                     open.invoke(provider, shellSource, uri, type, null, null) as AssetFileDescriptor?
                 } catch (e: InvocationTargetException) {
                     when (e.cause) {
-                        is FileNotFoundException, is UnsupportedOperationException -> null
+                        is FileNotFoundException, is UnsupportedOperationException, is IllegalArgumentException -> null
                         else -> throw e
                     }
                 }
@@ -116,13 +123,14 @@ internal class ShellContext private constructor(base: Context) : ContextWrapper(
 
 internal fun ImageCandidate.openGrantedImage(
     hasGrant: () -> Boolean,
+    offered: String? = null,
     openTyped: (String) -> AssetFileDescriptor?
 ): ParcelFileDescriptor? {
-    if (!hasGrant()) return null
-    // Some Gallery providers label an image clip correctly but expose a vendor MIME.
-    val asset = openTyped("image/*")
-        ?: (if (advertised && hasGrant()) openTyped("*/*") else null)
-        ?: return null
+    val representations = listOfNotNull(preferred, offered, "image/*", if (advertised) "*/*" else null)
+    val asset = representations.distinct().firstNotNullOfOrNull { mime ->
+        if (!hasGrant()) return null
+        openTyped(mime)
+    } ?: return null
     var accepted = false
     try {
         if (!hasGrant() || !asset.isWholeReadOnlyFile()) return null

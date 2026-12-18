@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.util.LruCache
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -17,6 +18,7 @@ import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
 import java.util.ArrayList
 import java.util.Locale
@@ -131,11 +133,31 @@ internal object ClipboardFiles {
     }
 }
 
+// Some OEMs strip custom clip extras. Hold only short-lived hashes in memory so
+// an immediate echo of a history item or OTP cannot be imported as a new copy.
+internal object RecentClipboardWrites {
+    private val writes = LruCache<String, Long>(8)
+
+    private fun digest(text: String) = computePayloadHash(emptyList(), listOf(ClipText(text)))
+
+    fun remember(context: Context, clip: ClipData) {
+        if (!UniSyncPrefs.shizukuCapture(context)) return
+        val text = clip.getItemAt(0).text?.toString() ?: return
+        writes.put(digest(text), SystemClock.elapsedRealtime())
+    }
+
+    fun matches(text: String): Boolean {
+        val written = writes.get(digest(text)) ?: return false
+        return SystemClock.elapsedRealtime() - written in 0L..3_000L
+    }
+}
+
 internal fun Context.writeOwnedClip(clip: ClipData, sensitive: Boolean = false) {
     clip.description.extras = PersistableBundle().apply {
         putBoolean(OWN_CLIP_EXTRA, true)
         if (sensitive) putBoolean(SENSITIVE_EXTRA, true)
     }
+    RecentClipboardWrites.remember(this, clip)
     clipboardManager(this).setPrimaryClip(clip)
 }
 
@@ -226,6 +248,7 @@ internal fun Context.applyIncomingClipboard(
         putBoolean(OWN_CLIP_EXTRA, true)
         putLong(REMOTE_CLIP_REVISION, revision)
     }
+    RecentClipboardWrites.remember(this, clip)
     manager.setPrimaryClip(clip)
 }
 

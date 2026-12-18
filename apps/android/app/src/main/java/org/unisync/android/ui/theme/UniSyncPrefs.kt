@@ -88,6 +88,7 @@ object UniSyncPrefs {
     const val KEY_TILE_REQUESTED = "tileRequested"
     const val KEY_LAST_CAPTURED_TS = "lastCapturedTs"
     const val KEY_LAST_CAPTURED_HASH = "lastCapturedHash"
+    private const val KEY_LAST_IMAGE_HASH = "lastImageHash"
     const val KEY_LAST_OBSERVED_ZERO_TS_HASH = "lastObservedZeroTsHash"
     const val KEY_LAST_OBSERVED_ZERO_TS_MS = "lastObservedZeroTsMs"
     const val KEY_OTP_SYNC_ENABLED = "otpSyncEnabled"
@@ -202,10 +203,13 @@ object UniSyncPrefs {
     fun lastCapturedHash(context: Context): String =
         prefs(context).getString(KEY_LAST_CAPTURED_HASH, "").orEmpty()
 
-    fun setLastCaptured(context: Context, timestamp: Long, contentHash: String) {
+    fun lastImageHash(context: Context): String? = prefs(context).getString(KEY_LAST_IMAGE_HASH, null)
+
+    fun setLastCaptured(context: Context, timestamp: Long, contentHash: String, imageHash: String? = null) {
         prefs(context).edit()
             .putLong(KEY_LAST_CAPTURED_TS, timestamp)
             .putString(KEY_LAST_CAPTURED_HASH, contentHash)
+            .putString(KEY_LAST_IMAGE_HASH, imageHash)
             .apply()
     }
 

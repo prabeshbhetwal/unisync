@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
+import android.os.SystemClock
 import java.io.File
 import java.time.Duration
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +39,7 @@ import org.unisync.android.clipboard.MAX_IMAGE_BYTES
 import org.unisync.android.clipboard.OWN_CLIP_EXTRA
 import org.unisync.android.clipboard.SENSITIVE_EXTRA
 import org.unisync.android.clipboard.desktopImageMimeForFile
+import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -134,6 +136,20 @@ class ShizukuCaptureTest {
     }
 
     @Test
+    fun lockingEndsTheSessionAndUnlockStartsANewOne() {
+        manager.result = ShizukuStatus.CONNECTING
+        prefs.updateShizukuCapture(true)
+        monitor.start()
+        val original = manager.connected.single()
+        monitor.pauseForLock()
+        assertEquals(ShizukuStatus.PAUSED, status.value)
+        assertEquals(original, manager.detached.single())
+        monitor.refresh()
+        assertEquals(2, manager.connected.size)
+        assertNotEquals(original, manager.connected.last())
+    }
+
+    @Test
     fun globalSwitchEngineAndTimeoutGateRegistration() {
         manager.result = ShizukuStatus.CONNECTING
         prefs.updateShizukuCapture(true)
@@ -168,6 +184,16 @@ class ShizukuCaptureTest {
     }
 
     @Test
+    fun strippedOwnAndSensitiveMarkersCannotImmediatelyEchoBackFromSamsungClipboard() {
+        prefs.updateShizukuCapture(true)
+        context.writeTextClip("Test", "synthetic code", sensitive = true)
+        val stripped = ClipData.newPlainText(null, "synthetic code")
+        assertNull(bridgePayload(context, stripped, false))
+        SystemClock.sleep(3_100)
+        assertEquals("synthetic code", bridgePayload(context, stripped, false)?.text?.single()?.text)
+    }
+
+    @Test
     fun filtersSensitiveOwnedAndUnexpectedItemsBeforeImport() {
         val text = ClipData.newPlainText("value", "example")
         assertEquals("example", bridgePayload(context, text, false)?.text?.single()?.text)
@@ -191,7 +217,10 @@ class ShizukuCaptureTest {
         val file = File(context.cacheDir, "photo")
         val bytes = byteArrayOf(-1, -40, -1, -32).copyOf(457 * 1024)
         val hash = requireNotNull(stageBridgeImage(bytes.inputStream(), file) { true })
-        ClipboardCapture.recordCaptured(context, 0L, hash)
+        val payload = requireNotNull(bridgePayload(context, clip, true))
+        ClipboardCapture.recordCaptured(context, 0L, payload.contentHash, hash)
+        assertTrue(ClipboardCapture.alreadyCapturedPayload(context, payload))
+        assertFalse(ClipboardCapture.alreadyCapturedPayload(context, payload, "different image"))
         val engine = ReflectionHelpers.getStaticField<MutableStateFlow<UniSyncForegroundService.EngineState>>(
             UniSyncForegroundService::class.java, "mutableEngineState"
         )

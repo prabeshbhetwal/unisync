@@ -2,9 +2,9 @@ package org.unisync.android.shizuku.bridge
 
 import android.content.ClipData
 import android.content.ClipDescription
-import android.content.Intent
 import android.net.Uri
 import android.os.BaseBundle
+import org.unisync.android.BuildConfig
 import org.unisync.android.clipboard.OWN_CLIP_EXTRA
 import org.unisync.android.clipboard.SENSITIVE_EXTRA
 
@@ -13,7 +13,8 @@ private const val MAX_TEXT_CHARS = 24 * 1024
 private const val MAX_URI_CHARS = 4096
 private val providerName = Regex("[a-zA-Z0-9_.-]+")
 
-internal data class ImageCandidate(val uri: Uri, val advertised: Boolean)
+internal data class ImageCandidate(val uri: Uri, val advertised: Boolean, val preferred: String? = null)
+internal val supportedImageTypes = setOf("image/jpeg", "image/png", "image/tiff", "image/bmp")
 internal data class Selection(val clip: ClipData, val image: ImageCandidate? = null)
 
 // A present but ill-typed marker is unsafe too. Typed getters can silently default to false.
@@ -24,33 +25,35 @@ private fun BaseBundle.blocksCapture(): Boolean =
 
 internal fun ClipDescription.isBlocked(): Boolean = extras?.blocksCapture() == true
 
-private fun Intent.isBlocked(): Boolean =
-    extras?.blocksCapture() == true || clipData?.description?.isBlocked() == true
-
 /**
  * Rebuild the single item we will send. Never forward Intents, extras, labels, styled spans,
  * thumbnails or embedded data. Never coerce text or an Intent extra to a provider URI.
  */
 internal fun selectClip(source: ClipData): Selection? {
     val description = source.description
-    if (description.isBlocked()) return null
+    if (description.isBlocked() || source.itemCount !in 1..64) return null
     var image: ImageCandidate? = null
     var text: String? = null
     var html: String? = null
     val advertisesImage = description.hasMimeType("image/*")
+    val requested = (0 until description.mimeTypeCount).firstNotNullOfOrNull {
+        description.getMimeType(it).lowercase().takeIf(supportedImageTypes::contains)
+    }
 
     for (index in 0 until source.itemCount) {
         val item = source.getItemAt(index)
         val intent = item.intent
-        if (intent?.isBlocked() == true) return null
+        // Never deserialize third-party extras or nested clips in the shell process.
+        if (intent?.extras != null || intent?.clipData != null) return null
         val imageIntent = intent?.type?.startsWith("image/", ignoreCase = true) == true
         val uri = item.uri ?: intent?.data?.takeIf { advertisesImage || imageIntent }
         if (uri?.scheme == "content") {
             // In particular, disallow user-qualified authorities such as 10@media.
-            if (uri.toString().length > MAX_URI_CHARS ||
+            if (uri.toString().length > MAX_URI_CHARS || uri.authority == BuildConfig.APPLICATION_ID + ".fileprovider" ||
                 !providerName.matches(uri.encodedAuthority.orEmpty())
             ) return null
-            val candidate = ImageCandidate(uri, advertisesImage || imageIntent)
+            val preferred = intent?.type?.lowercase()?.takeIf(supportedImageTypes::contains) ?: requested
+            val candidate = ImageCandidate(uri, advertisesImage || imageIntent, preferred)
             if (image == null || (!image.advertised && candidate.advertised)) image = candidate
         } else if (uri != null && uri.scheme !in listOf("https", "http", "ftp")) {
             return null
@@ -69,11 +72,6 @@ internal fun selectClip(source: ClipData): Selection? {
         } else {
             ClipData.newPlainText(null, text)
         }
-    }
-    if (description.timestamp > 0L) {
-        // The SDK's ClipDescription copy constructor also copies the untrusted label.
-        ClipDescription::class.java.getMethod("setTimestamp", Long::class.javaPrimitiveType)
-            .invoke(result.description, description.timestamp)
     }
     return Selection(result, image)
 }

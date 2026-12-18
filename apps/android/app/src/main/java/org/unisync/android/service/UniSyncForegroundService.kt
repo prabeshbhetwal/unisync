@@ -183,10 +183,13 @@ class UniSyncForegroundService : Service() {
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
+                    shizuku?.pauseForLock()
                     updateMulticastLock()
                 }
+                Intent.ACTION_USER_PRESENT -> shizuku?.refresh()
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
+                    shizuku?.refresh()
                     refreshWifiState()
                     scheduleConnectivityRefresh()
                 }
@@ -238,6 +241,7 @@ class UniSyncForegroundService : Service() {
                 addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
             }
             ContextCompat.registerReceiver(this, systemStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             receiverRegistered = true

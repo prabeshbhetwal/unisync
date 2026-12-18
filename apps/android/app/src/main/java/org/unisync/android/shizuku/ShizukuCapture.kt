@@ -106,11 +106,21 @@ internal class ShizukuCapture(
     private fun enabled() = engineReady() && UniSyncPrefs.shizukuCapture(context) &&
         UniSyncPrefs.automaticClipboardSync(context) && shizukuSupported(context)
 
+    private fun unlocked(): Boolean {
+        val lock = context.getSystemService(KeyguardManager::class.java)
+        return !lock.isDeviceLocked && !lock.isKeyguardLocked
+    }
+
+    fun pauseForLock() {
+        disconnect()
+        status.value = ShizukuStatus.PAUSED
+    }
+
     fun refresh(requestPermission: Boolean = false) {
         if (closed) return
         val next = when {
             !UniSyncPrefs.shizukuCapture(context) -> ShizukuStatus.OFF
-            !enabled() -> ShizukuStatus.PAUSED
+            !enabled() || !unlocked() -> ShizukuStatus.PAUSED
             else -> runCatching { manager.preflight() }.getOrDefault(ShizukuStatus.ERROR)
         }
         if (next != ShizukuStatus.CONNECTING) {
@@ -159,7 +169,7 @@ internal class ShizukuCapture(
         status.value = if (UniSyncPrefs.shizukuCapture(context)) ShizukuStatus.PAUSED else ShizukuStatus.OFF
     }
 
-    private class Event(val clip: ClipData, val image: ParcelFileDescriptor?) {
+    private class Event(val clip: ClipData, val timestamp: Long, val image: ParcelFileDescriptor?) {
         fun close() { runCatching { image?.close() } }
     }
 
@@ -169,16 +179,12 @@ internal class ShizukuCapture(
         var remote: IClipboardBridge? = null
             private set
 
-        private fun allowed(): Boolean {
-            if (current !== this || !enabled()) return false
-            val lock = context.getSystemService(KeyguardManager::class.java)
-            return !lock.isDeviceLocked && !lock.isKeyguardLocked
-        }
+        private fun allowed() = current === this && enabled() && unlocked()
 
         private val callback = object : IClipboardCallback.Stub() {
-            override fun onClip(clip: ClipData?, image: ParcelFileDescriptor?) {
+            override fun onClip(clip: ClipData?, timestamp: Long, image: ParcelFileDescriptor?) {
                 if (Binder.getCallingUid() == Process.SHELL_UID && clip != null && current === this@Session &&
-                    events.trySend(Event(clip, image)).isSuccess
+                    events.trySend(Event(clip, timestamp, image)).isSuccess
                 ) return
                 runCatching { image?.close() }
             }
@@ -201,7 +207,7 @@ internal class ShizukuCapture(
                 withContext(Dispatchers.IO) {
                     for (event in events) {
                         try {
-                            captureBridgeClip(context, event.clip, event.image, ::allowed)
+                            captureBridgeClip(context, event.clip, event.image, event.timestamp, ::allowed)
                         } catch (cancel: CancellationException) {
                             throw cancel
                         } catch (_: Exception) {

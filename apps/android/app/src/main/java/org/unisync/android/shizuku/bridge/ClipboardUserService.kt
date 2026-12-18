@@ -5,11 +5,17 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.os.Binder
 import android.os.Build
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import androidx.annotation.Keep
 import org.unisync.android.BuildConfig
+import org.unisync.android.clipboard.computeClipHash
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /** Instantiated by Shizuku in its dedicated app_process, never by Android's Service manager. */
@@ -17,6 +23,11 @@ import kotlin.system.exitProcess
 class ClipboardUserService : IClipboardBridge.Stub() {
     private var monitor: ClipboardMonitor? = null
     private var clientUid: Int? = null
+    // A provider can block on open. Keep the clipboard looper responsive and
+    // bound the queue to the newest pending image in this dedicated process.
+    private val imageWorker = ThreadPoolExecutor(
+        0, 1, 10L, TimeUnit.SECONDS, ArrayBlockingQueue(1), ThreadPoolExecutor.DiscardOldestPolicy()
+    )
 
     @Synchronized
     override fun start(callback: IClipboardCallback?): Boolean {
@@ -34,7 +45,8 @@ class ClipboardUserService : IClipboardBridge.Stub() {
             val current = monitor ?: ClipboardMonitor(
                 clipboard = shell::newClipboardManager,
                 unlocked = shell::isUnlocked,
-                openImage = shell::openImage
+                openImage = shell::openImage,
+                imageWorker = imageWorker
             ).also { monitor = it }
             current.start(callback)
         } catch (_: Exception) {
@@ -68,6 +80,7 @@ internal class ClipboardMonitor(
     private val clipboard: () -> ClipboardManager,
     private val unlocked: () -> Boolean,
     private val openImage: (ImageCandidate) -> ParcelFileDescriptor?,
+    private val imageWorker: Executor = Executor { it.run() },
     private val now: () -> Long = System::currentTimeMillis
 ) {
     @Volatile private var current: Registration? = null
@@ -76,6 +89,7 @@ internal class ClipboardMonitor(
     fun start(callback: IClipboardCallback): Boolean {
         if (current?.callback?.asBinder() == callback.asBinder()) return true
         stop()
+        if (!unlocked()) return false
         val registration = Registration(callback, clipboard())
         current = registration
         return try {
@@ -102,6 +116,16 @@ internal class ClipboardMonitor(
     ) : IBinder.DeathRecipient, ClipboardManager.OnPrimaryClipChangedListener {
         // Classification can cause a second change event, including for a pre-existing clip.
         private var lastTimestamp = now()
+        private var lastClock = lastTimestamp
+        // Some One UI builds omit timestamps. Fingerprint only a pre-existing
+        // unmarked zero-timestamp item, never open its URI or send it to the app.
+        private var previous = manager.primaryClipDescription?.takeIf {
+            it.timestamp == 0L && !it.isBlocked()
+        }?.let {
+            manager.primaryClip?.let(::selectClip)?.let { item -> computeClipHash(item.clip) }
+        }
+        private var lockedEvent = false
+        @Volatile private var revision = 0L
 
         override fun binderDied() = synchronized(this@ClipboardMonitor) {
             if (current === this) stop()
@@ -110,18 +134,51 @@ internal class ClipboardMonitor(
         override fun onPrimaryClipChanged() {
             if (current !== this) return
             try {
-                if (!unlocked()) return
+                val clock = now()
+                if (!unlocked()) {
+                    revision++
+                    lastTimestamp = clock
+                    lastClock = clock
+                    lockedEvent = true
+                    return
+                }
+                // Recover if the wall clock was corrected backwards after registration.
+                if (clock < lastClock) lastTimestamp = clock - 1
+                lastClock = clock
                 val description = manager.primaryClipDescription ?: return
-                if (description.isBlocked() || description.isStale()) return
+                if (description.isStale()) return
+                val event = ++revision
+                if (description.isBlocked()) return
                 val source = manager.primaryClip ?: return
                 val stamp = source.description.timestamp
                 if (source.description.isStale() || source.description.isBlocked()) return
                 if (stamp > 0L) lastTimestamp = stamp
 
                 val selection = selectClip(source) ?: return
+                if (stamp == 0L && (lockedEvent || previous != null)) {
+                    val fingerprint = computeClipHash(selection.clip)
+                    if (lockedEvent) {
+                        lockedEvent = false
+                        previous = fingerprint
+                    }
+                    if (previous == fingerprint) return
+                }
+                previous = null
+                lockedEvent = false
                 if (current !== this || !unlocked()) return
-                val image = selection.image?.let { openImage(it) ?: return }
-                image.use { publish(selection.clip, it) }
+                val image = selection.image
+                if (image == null) {
+                    publish(event, selection.clip, stamp, null)
+                } else {
+                    imageWorker.execute {
+                        try {
+                            if (current !== this || revision != event || !unlocked()) return@execute
+                            openImage(image)?.use { publish(event, selection.clip, stamp, it) }
+                        } catch (_: Exception) {
+                            // A revoked grant or an unavailable representation affects this copy only.
+                        }
+                    }
+                }
             } catch (_: Exception) {
                 // Malformed clips, revoked grants and unavailable providers are local to an event.
             }
@@ -131,13 +188,13 @@ internal class ClipboardMonitor(
         private fun ClipDescription.isStale() =
             timestamp != 0L && timestamp <= lastTimestamp
 
-        private fun publish(clip: ClipData, image: ParcelFileDescriptor?) {
+        private fun publish(event: Long, clip: ClipData, timestamp: Long, image: ParcelFileDescriptor?) {
             if (!unlocked()) return
             synchronized(this@ClipboardMonitor) {
-                if (current !== this) return
+                if (current !== this || revision != event) return
                 try {
-                    callback.onClip(clip, image)
-                } catch (_: Exception) {
+                    callback.onClip(clip, timestamp, image)
+                } catch (_: DeadObjectException) {
                     stop()
                 }
             }

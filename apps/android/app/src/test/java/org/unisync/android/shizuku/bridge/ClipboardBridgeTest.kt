@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
 import android.os.Process
+import android.os.TransactionTooLargeException
 import android.os.SystemClock
 import android.text.SpannableString
 import org.junit.After
@@ -26,6 +27,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowClipboardManager
+import org.robolectric.util.ReflectionHelpers
 import org.robolectric.shadows.ShadowProcess
 import org.unisync.android.clipboard.OWN_CLIP_EXTRA
 import org.unisync.android.clipboard.SENSITIVE_EXTRA
@@ -98,7 +101,7 @@ class ClipboardBridgeTest {
         copy(fresh)
         clipboard.setPrimaryClip(fresh)
         val received = callback.deliveries.single()
-        assertEquals(fresh.description.timestamp, received.description.timestamp)
+        assertEquals(fresh.description.timestamp, callback.timestamp)
         assertNull(received.description.label)
         assertEquals("new", received.getItemAt(0).text)
         assertEquals("<b>new</b>", received.getItemAt(0).htmlText)
@@ -107,6 +110,31 @@ class ClipboardBridgeTest {
         assertNull(callback.recipient)
         copy(ClipData.newPlainText(null, "after stop"))
         assertEquals(1, callback.deliveries.size)
+    }
+
+    @Test
+    fun delayedNotificationsCannotReplayALockedCopyOrAZeroTimestampBaseline() {
+        val original = ClipData.newPlainText(null, "from before opt-in")
+        copy(original)
+        ReflectionHelpers.callInstanceMethod<Void>(
+            clipboard.primaryClipDescription,
+            "setTimestamp",
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, 0L)
+        )
+        assertTrue(monitor.start(callback))
+        // Robolectric keeps these listeners on its shadow, not the framework object.
+        val listener = ReflectionHelpers.getStaticField<Collection<ClipboardManager.OnPrimaryClipChangedListener>>(
+            ShadowClipboardManager::class.java, "listeners"
+        ).single()
+        fun repeatNotification() = listener.onPrimaryClipChanged()
+        repeatNotification()
+        unlocked = false
+        copy(ClipData.newPlainText(null, "while locked"))
+        unlocked = true
+        repeatNotification()
+        assertTrue(callback.deliveries.isEmpty())
+        copy(ClipData.newPlainText(null, "new"))
+        assertEquals("new", callback.deliveries.single().getItemAt(0).text)
     }
 
     @Test
@@ -143,6 +171,16 @@ class ClipboardBridgeTest {
     }
 
     @Test
+    fun oneFailedTransactionDoesNotDisableFutureCopies() {
+        assertTrue(monitor.start(callback))
+        callback.tooLarge = true
+        copy(ClipData.newPlainText(null, "rejected"))
+        callback.tooLarge = false
+        copy(ClipData.newPlainText(null, "later"))
+        assertEquals("later", callback.deliveries.single().getItemAt(0).text)
+    }
+
+    @Test
     fun lockedSensitiveAndOwnClipsAreRejectedBeforeImageOpen() {
         assertTrue(monitor.start(callback))
         unlocked = false
@@ -175,16 +213,20 @@ class ClipboardBridgeTest {
             requested += type
             return null
         }
-        assertNull(image.openGrantedImage({ false }, ::miss))
+        assertNull(image.openGrantedImage({ false }, openTyped = ::miss))
         assertTrue(requested.isEmpty())
-        assertNull(image.copy(advertised = false).openGrantedImage({ true }, ::miss))
+        assertNull(image.copy(advertised = false).openGrantedImage({ true }, openTyped = ::miss))
         assertEquals(listOf("image/*"), requested)
         requested.clear()
-        assertNull(image.openGrantedImage({ true }, ::miss))
+        assertNull(image.openGrantedImage({ true }, openTyped = ::miss))
         assertEquals(listOf("image/*", "*/*"), requested)
         requested.clear()
-        assertNull(image.openGrantedImage({ requested.isEmpty() }, ::miss))
+        assertNull(image.openGrantedImage({ requested.isEmpty() }, openTyped = ::miss))
         assertEquals(listOf("image/*"), requested)
+        requested.clear()
+        val gallery = requireNotNull(selectClip(imageClip())?.image)
+        assertNull(gallery.openGrantedImage({ true }, "image/png", ::miss))
+        assertEquals(listOf("image/jpeg", "image/png", "image/*", "*/*"), requested)
 
         val file = File(app.cacheDir, "asset").apply { writeText("fixture") }
         for (revoked in listOf(true, false)) {
@@ -199,6 +241,15 @@ class ClipboardBridgeTest {
             assertNull(result)
             assertFalse(fd.valid())
         }
+    }
+
+    @Test
+    fun slowProviderCannotOverwriteANewerTextCopy() {
+        assertTrue(monitor.start(callback))
+        beforeReturn = { copy(ClipData.newPlainText(null, "newer")) }
+        copy(imageClip())
+        assertEquals(1, opened)
+        assertEquals("newer", callback.deliveries.single().getItemAt(0).text)
     }
 
     @Test
@@ -218,7 +269,6 @@ class ClipboardBridgeTest {
         assertTrue(monitor.start(callback))
         val intent = Intent(Intent.ACTION_SEND).apply {
             setDataAndType(photo, "image/jpeg")
-            putExtra(Intent.EXTRA_TEXT, "private metadata")
         }
         val source = ClipData.newPlainText("label", "filename").apply {
             addItem(ClipData.Item(intent))
@@ -256,7 +306,8 @@ class ClipboardBridgeTest {
     @Test
     fun noFilePathsCrossUserAuthoritiesOrOversizeBinderPayloads() {
         for (value in listOf("file:///secret", "content://10@media/file", "content://10%40media/file",
-            "content:///no-authority", "content://a/" + "x".repeat(4096), "data:image/png;base64,AA")
+            "content:///no-authority", "content://a/" + "x".repeat(4096), "data:image/png;base64,AA",
+            "content://org.unisync.android.fileprovider/own")
         ) {
             assertNull(selectClip(ClipData.newRawUri(null, Uri.parse(value))))
         }
@@ -283,6 +334,7 @@ class ClipboardBridgeTest {
         var descriptor: java.io.FileDescriptor? = null
         var wasOpen = false
         var dead = false
+        var tooLarge = false
 
         override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
             if (dead) throw DeadObjectException()
@@ -295,8 +347,11 @@ class ClipboardBridgeTest {
             return true
         }
 
-        override fun onClip(clip: ClipData, image: ParcelFileDescriptor?) {
+        var timestamp: Long = 0L
+        override fun onClip(clip: ClipData, timestamp: Long, image: ParcelFileDescriptor?) {
             if (dead) throw DeadObjectException()
+            if (tooLarge) throw TransactionTooLargeException()
+            this.timestamp = timestamp
             descriptor = image?.fileDescriptor
             wasOpen = descriptor?.valid() == true
             deliveries += clip
