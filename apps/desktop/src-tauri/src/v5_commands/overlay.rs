@@ -14,9 +14,33 @@ use tauri::{AppHandle, Emitter, State};
 use unisync_protocol::PasteType;
 use uuid::Uuid;
 
-fn effective_privacy_veil(state: &Arc<AppState>) -> bool {
-    let prefs = read_unpoisoned(&state.prefs);
-    !prefs.remote_arrivals && !prefs.capture_enabled
+#[tauri::command]
+pub fn get_content_hidden(state: State<'_, Arc<AppState>>) -> bool {
+    state.overlays.content_hidden()
+}
+
+#[tauri::command]
+pub fn set_content_hidden(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    hidden: bool,
+) -> Result<(), String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Err("Change content visibility in the main window".into());
+    }
+    state.overlays.set_content_hidden(hidden);
+    if hidden {
+        overlay_windows::hide_quick_overlay(&app, &state.overlays);
+        overlay_windows::hide_shelf_popover(&app, &state.overlays);
+        overlay_windows::hide_ambient_hud(&app, &state.overlays);
+    }
+    app.emit("unisync://content-hidden", hidden)
+        .map_err(|err| err.to_string())?;
+    if !hidden {
+        crate::sync_ambient_hud(&app, state.inner());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -25,9 +49,6 @@ pub fn open_quick_overlay(
     state: State<'_, Arc<AppState>>,
     mut payload: OverlayOpenPayload,
 ) -> Result<(), String> {
-    if payload.privacy_veil.is_none() {
-        payload.privacy_veil = Some(effective_privacy_veil(state.inner()));
-    }
     if payload.work_safe.is_none() {
         payload.work_safe = Some(state.engine.get_spaces_state().work_safe);
     }
@@ -48,9 +69,6 @@ pub fn switch_quick_overlay_mode(
     payload: Option<OverlayOpenPartialPayload>,
 ) -> Result<(), String> {
     let mut partial = payload.unwrap_or_default();
-    if partial.privacy_veil.is_none() {
-        partial.privacy_veil = Some(effective_privacy_veil(state.inner()));
-    }
     if partial.work_safe.is_none() {
         partial.work_safe = Some(state.engine.get_spaces_state().work_safe);
     }

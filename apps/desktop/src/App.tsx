@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   api,
@@ -79,6 +79,7 @@ import {
   UploadIcon,
 } from "./icons";
 import { VerificationMotif } from "./motif";
+import { useContentPrivacy } from "./privacy";
 import { isPrivacyShortcut, PrivacyToggle } from "./PrivacyToggle";
 import { computeBlake3DisplayHash, computeDeliveryReceipt } from "./receipts";
 import {
@@ -721,7 +722,11 @@ export default function App() {
   const [veiledTeamOffers, setVeiledTeamOffers] = useState<TeamArrivalOfferDto[]>([]);
 
   // Privacy Veil & Hotkey Prefs
-  const [privacyVeil, setPrivacyVeil] = useState(false);
+  const privacy = useContentPrivacy();
+  const privacyVeil = privacy.hidden;
+  const hiddenHeading = useRef<HTMLHeadingElement>(null);
+  const hideButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const [hotkeyPrefs, setHotkeyPrefs] = useState<HotkeyPrefsDto>({
     preset: "standard",
     copied_stack: "Alt+Shift+V",
@@ -784,6 +789,28 @@ export default function App() {
   remoteArrivalsRef.current = Boolean(status?.remote_arrivals);
   useAppearance(appearance);
 
+  useLayoutEffect(() => {
+    if (privacy.loading || !status?.setup_completed) return;
+    if (privacyVeil) {
+      // Focus the message, never a reveal button that Space or Enter could activate.
+      hiddenHeading.current?.focus();
+      restoreFocus.current = true;
+      for (const timer of toastTimers.current.values()) window.clearTimeout(timer);
+      toastTimers.current.clear();
+      setToasts([]);
+      setDevicesOpen(false);
+      setTeamPopoverOpen(false);
+      setMoreFiltersOpen(false);
+      setHistoryDragActive(false);
+      setProofModalOpen(false);
+      setDispatchStudioOpen(false);
+      setConfirm(null);
+    } else if (restoreFocus.current) {
+      restoreFocus.current = false;
+      hideButton.current?.focus();
+    }
+  }, [privacyVeil, privacy.loading, status?.setup_completed]);
+
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
@@ -807,6 +834,7 @@ export default function App() {
       detail?: string,
       opts?: { arrival?: Arrival; tone?: ToastTone; actionLabel?: string; onAction?: () => void },
     ) => {
+      if (privacyVeilRef.current) return;
       const id = ++toastId.current;
       const tone: ToastTone = opts?.tone ?? "em";
       setToasts(prev => {
@@ -995,6 +1023,7 @@ export default function App() {
         }
       }),
       api.onPickerShown(next => {
+        if (privacyVeilRef.current) return;
         if (next === "settings") {
           setSettingsTab("general");
           setSettingsOpen(true);
@@ -1020,6 +1049,7 @@ export default function App() {
       }),
       api.onUpdateProgress(p => setUpdateProgress(p)),
       api.onShowUpdateTab(() => {
+        if (privacyVeilRef.current) return;
         setSettingsTab("updates");
         setSettingsOpen(true);
         void checkUpdates(true);
@@ -1028,10 +1058,12 @@ export default function App() {
       api.onOtpExpired(() => refresh()),
       api.onOtpConfigChanged(cfg => setOtpConfig(cfg)),
       api.onTeamDispatchOpen(({ itemIds }) => {
+        if (privacyVeilRef.current) return;
         setDispatchStagedIds(itemIds);
         setDispatchStudioOpen(true);
       }),
       api.onFocusMainItem(({ itemId }) => {
+        if (privacyVeilRef.current) return;
         setSplitScope("clips");
         setActiveItem(itemId);
       }),
@@ -1061,6 +1093,7 @@ export default function App() {
     let unlisten: (() => void) | null = null;
     void getCurrentWebview()
       .onDragDropEvent(event => {
+        if (privacyVeilRef.current) return;
         const type = event.payload.type;
         if (type === "enter" || type === "over") {
           setHistoryDragActive(setupCompletedRef.current);
@@ -1161,6 +1194,7 @@ export default function App() {
   // Open Team Dispatch Studio with explicit staged IDs (CD-01, CD-11)
   const openDispatchWithIds = useCallback(
     (ids: string[]) => {
+      if (privacyVeilRef.current) return;
       if (circles.length === 0) {
         setTeamCircleModal({ open: true, tab: "create" });
         notify("Create or join a LAN Team Circle first", "Your selection is preserved once connected", { tone: "cyan" });
@@ -1249,18 +1283,23 @@ export default function App() {
     setActiveSpace(prev => (prev === "personal" ? "work" : prev === "work" ? "both" : "personal"));
   }, [spacesState.enabled, spacesState.work_safe, notify]);
 
-  function togglePrivacy() {
-    setPrivacyVeil(!privacyVeil);
-    if (privacyVeil && veiledTeamOffers.length > 0) {
+  function hideContent() {
+    if (privacy.saving) return;
+    privacyVeilRef.current = true;
+    void privacy.change(true);
+  }
+
+  useEffect(() => {
+    if (!privacyVeil && veiledTeamOffers.length > 0) {
       setVeiledTeamOffers([]);
       void refreshTeamInbox();
     }
-  }
+  }, [privacyVeil, veiledTeamOffers.length, refreshTeamInbox]);
 
   // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
-    if (!status?.setup_completed || event.isComposing) return;
+    if (!status?.setup_completed || privacyVeilRef.current || event.isComposing) return;
     if (settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || confirm) {
       return;
     }
@@ -1272,7 +1311,7 @@ export default function App() {
 
     if (isPrivacyShortcut(event, IS_MAC)) {
       event.preventDefault();
-      togglePrivacy();
+      hideContent();
       return;
     }
 
@@ -1595,6 +1634,44 @@ export default function App() {
     );
   }
 
+  // Replace the entire interactive shell, including popovers, dialogs and toasts.
+  if (privacyVeil) {
+    if (privacy.loading) return null;
+    const showContent = () => void privacy.change(false);
+    return (
+      <div className="aether-app">
+        <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
+          <header className="top-bar">
+            <div className="brand"><BrandPrismMark size={20} /> UniSync</div>
+          </header>
+          <main className="veil-stage">
+            <div className="veil-card" id="privacyVeilCard">
+              <ShieldCheckIcon size={24} active color="var(--sig-amber)" />
+              <h1 ref={hiddenHeading} tabIndex={-1} style={{ fontSize: 16, fontWeight: 630 }}>Content hidden</h1>
+              {privacy.failed ? (
+                <div role="alert">
+                  Couldn’t confirm privacy in other windows.
+                  <button type="button" className="btn sm" onClick={hideContent}>Retry</button>
+                </div>
+              ) : (
+                <p role="status" style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>
+                  Clipboard history, previews and codes are hidden across UniSync. Capture and sync settings stay the same.
+                </p>
+              )}
+              {veiledTeamOffers.length > 0 && (
+                <span>{veiledTeamOffers.length} Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting</span>
+              )}
+              <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving} onToggle={showContent} className="btn pri" />
+            </div>
+          </main>
+          <footer className="bottom-bar" style={{ justifyContent: "flex-end" }}>
+            <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving} onToggle={showContent} />
+          </footer>
+        </div>
+      </div>
+    );
+  }
+
   const pendingIncomingTransfers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
   const overflowFilterActive = overflowChips.some(c => c.id === contentFilter);
   const selectedSpaceId: SpaceId = selectedItem ? selectedItem.space_id ?? resolveClipSpace(selectedItem) : "personal";
@@ -1786,45 +1863,7 @@ export default function App() {
           </div>
         </header>
 
-        {/* =================================================================
-            PRIVACY VEIL STAGE (CD-15 Edge Case B: Hard-Suppresses Previews)
-            ================================================================= */}
-        {privacyVeil ? (
-          <div className="veil-stage">
-            <div className="veil-card" id="privacyVeilCard">
-              <ShieldCheckIcon size={24} active color="var(--sig-amber)" />
-              <span className="caps" style={{ color: "var(--sig-amber)" }}>Privacy</span>
-              <div style={{ fontSize: 16, fontWeight: 630 }}>Content hidden</div>
-              <p style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>
-                Clipboard history and Team previews are hidden in this window. Your capture and sync settings haven’t changed.
-              </p>
-              {veiledTeamOffers.length > 0 && (
-                <div
-                  style={{
-                    width: "100%",
-                    padding: "8px 11px",
-                    borderRadius: 10,
-                    background: "var(--sig-cyan-sub)",
-                    border: "1px solid var(--sig-cyan-bdr)",
-                    color: "var(--sig-cyan)",
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 6,
-                  }}
-                >
-                  <TeamDiamondMark size={9} />
-                  <span>
-                    {veiledTeamOffers.length} Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting · Show content to review
-                  </span>
-                </div>
-              )}
-              <PrivacyToggle hidden={privacyVeil} isMac={IS_MAC} onToggle={togglePrivacy} className="btn pri" />
-            </div>
-          </div>
-        ) : splitScope === "team-inbox" ? (
+        {splitScope === "team-inbox" ? (
           /* ===============================================================
              ISOLATED TEAM INBOX VIEW (CD-14)
              =============================================================== */
@@ -3013,7 +3052,7 @@ export default function App() {
             ================================================================= */}
         <footer className="bottom-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-            <span className={`dot ${privacyVeil ? "amb" : ""}`} />
+            <span className="dot" />
             <span className="mono trunc" style={{ color: "var(--ink-2)" }}>
               {remotePeers.length > 0
                 ? `${onlinePeerCount}/${sortedPeers.length} synced · E2EE`
@@ -3043,7 +3082,7 @@ export default function App() {
               className="mono"
               style={{ fontSize: 10, color: "var(--ink-3)" }}
               title="Open Quick Copied Stack"
-              onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
+              onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })}
             >
               {STACK_KBD} Stack
             </button>
@@ -3053,7 +3092,7 @@ export default function App() {
               className="mono"
               style={{ fontSize: 10, color: "var(--ink-3)" }}
               title="Open Quick Shelf"
-              onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
+              onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })}
             >
               {SHELF_KBD} Shelf
             </button>
@@ -3088,7 +3127,7 @@ export default function App() {
                 </span>
               </button>
             )}
-            <PrivacyToggle hidden={privacyVeil} isMac={IS_MAC} onToggle={togglePrivacy} />
+            <PrivacyToggle hidden={false} isMac={IS_MAC} buttonRef={hideButton} onToggle={hideContent} />
           </div>
         </footer>
 

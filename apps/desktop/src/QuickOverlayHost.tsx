@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { defaults, useAppearance } from "./appearance";
 import { CopiedStack } from "./CopiedStack";
+import { useContentPrivacy } from "./privacy";
 import { QuickShelf } from "./QuickShelf";
 import type {
   Appearance,
@@ -51,7 +52,8 @@ export function QuickOverlayHost() {
   const [query, setQuery] = useState("");
   const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
   const [spaceScope, setSpaceScope] = useState<SpaceScope>("personal");
-  const [privacyVeil, setPrivacyVeil] = useState(false);
+  const { hidden } = useContentPrivacy();
+  const [payloadHidden, setPayloadHidden] = useState(false);
   const [targetMeta, setTargetMeta] = useState<{
     appName: string | null;
     appId: string | null;
@@ -94,10 +96,7 @@ export function QuickOverlayHost() {
       setActiveOtps(otps);
       if (shelfState) setTabState(shelfState);
       setTeamBundles(inbox);
-      if (status) {
-        setPeers(status.peers);
-        setPrivacyVeil(!status.remote_arrivals && !status.capture_enabled);
-      }
+      if (status) setPeers(status.peers);
       if (spaceState) {
         setSpaces(spaceState);
         if (!spaceOverride) {
@@ -124,7 +123,7 @@ export function QuickOverlayHost() {
         if (payload.initial_query !== undefined) setQuery(payload.initial_query);
         if (payload.initial_device_id !== undefined) setActiveDeviceId(payload.initial_device_id);
         if (payload.initial_space !== undefined) setSpaceScope(payload.initial_space);
-        if (payload.privacy_veil !== undefined) setPrivacyVeil(payload.privacy_veil);
+        setPayloadHidden(payload.privacy_veil === true);
         setTargetMeta((prev) => ({
           appName: payload.target_app_name ?? prev.appName,
           appId: payload.target_app_id ?? prev.appId,
@@ -210,12 +209,6 @@ export function QuickOverlayHost() {
     void api.hideQuickOverlay();
   }, []);
 
-  const handleUnveil = useCallback(() => {
-    setPrivacyVeil(false);
-    void api.setRemoteArrivals(true).catch(() => {});
-    void api.setCaptureEnabled(true).catch(() => {});
-  }, []);
-
   const workSafe = Boolean(spaces?.work_safe || tabState?.work_safe);
   const spacesEnabled = Boolean(spaces?.enabled || tabState?.spaces_enabled);
 
@@ -236,8 +229,7 @@ export function QuickOverlayHost() {
             spacesEnabled={spacesEnabled}
             defaultSpaceScope={spaceScope}
             workSafe={workSafe}
-            privacyVeil={privacyVeil}
-            onUnveil={handleUnveil}
+            privacyVeil={hidden || payloadHidden}
             targetAppName={targetMeta.appName}
             targetAppId={targetMeta.appId}
             targetIsElevated={targetMeta.isElevated}
@@ -269,8 +261,7 @@ export function QuickOverlayHost() {
             void api.getShelfTabState(next).then(setTabState, () => {});
           }}
           workSafe={workSafe}
-          privacyVeil={privacyVeil}
-          onUnveil={handleUnveil}
+          privacyVeil={hidden || payloadHidden}
           targetAppName={targetMeta.appName}
           targetIsElevated={targetMeta.isElevated}
           canAutoPaste={targetMeta.canAutoPaste}

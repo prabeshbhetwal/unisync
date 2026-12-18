@@ -1,0 +1,184 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { emit } from "@tauri-apps/api/event";
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { Window } from "happy-dom";
+import { act, type ReactNode } from "react";
+import type { Root } from "react-dom/client";
+import App from "../src/App";
+import { AmbientHudWindow } from "../src/AmbientHud";
+import { OtpPillWindow } from "../src/OtpPill";
+import { QuickOverlayHost } from "../src/QuickOverlayHost";
+import { ShelfPopoverWindow } from "../src/ShelfPopover";
+import { DEFAULT_OTP_CONFIG } from "../src/smart";
+
+const clip = {
+  id: "sample", primary_type: "Text", preview_text: "private clip", source_app_name: "Notes",
+  origin_device_id: "local", created_ms: Date.now(), updated_ms: Date.now(), total_size_bytes: 12,
+  blob_cached_locally: true, smart_lens: "notes", tags: [], file_entries: [], detected_entities: [],
+  acked_peer_ids: [], mime_type: "text/plain",
+};
+const stack = { armed: true, mode: "fifo", items: [{ ...clip, item_id: clip.id, preview_text: "private queue" }] };
+const appearance = { theme: "dark", density: "comfortable", accent: "indigo" };
+const status = {
+  ...appearance, setup_completed: true, device_id: "local", device_name: "Test", platform: "Windows",
+  peers: [], remote_arrivals: true, capture_enabled: true, excluded_apps: [], all_tags: [],
+  clipboard_download_policy: { effective: { mode: "text_only", limit_bytes: 0 } },
+};
+const replies: Record<string, unknown> = {
+  get_status: status, get_appearance: appearance, search_items: [clip], list_items: [clip],
+  get_paste_stack_state: stack, get_shelf_tab_state: null, get_otp_config: DEFAULT_OTP_CONFIG,
+  get_hotkey_prefs: { preset: "standard" }, get_spaces_state: { active_scope: "personal", enabled: false },
+};
+
+let win: Window;
+let root: Root;
+let initialHidden: boolean | Promise<boolean>;
+let rejectReveal: boolean;
+const calls: string[] = [];
+const original = new Map<string, PropertyDescriptor | undefined>();
+
+beforeEach(async () => {
+  win = new Window({ url: "https://unisync.test/" });
+  const globals = {
+    window: win, document: win.document, localStorage: win.localStorage, HTMLElement: win.HTMLElement,
+    isTauri: true, IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    original.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+  }
+  initialHidden = false;
+  rejectReveal = false;
+  calls.length = 0;
+  mockWindows("main");
+  mockIPC(async (cmd, args) => {
+    calls.push(cmd);
+    if (cmd === "get_content_hidden") return initialHidden;
+    if (cmd === "set_content_hidden") {
+      if (rejectReveal && !args?.hidden) throw new Error("Reveal failed");
+      return emit("unisync://content-hidden", args?.hidden);
+    }
+    return cmd in replies ? replies[cmd] : [];
+  }, { shouldMockEvents: true });
+  const { createRoot } = await import("react-dom/client");
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  clearMocks();
+  await win.happyDOM.close();
+  for (const [key, descriptor] of original) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
+});
+
+async function mount(view: ReactNode) {
+  await act(async () => root.render(view));
+  await act(async () => { await Bun.sleep(10); });
+}
+
+async function pressClipKeys() {
+  for (const key of [" ", "Enter", "Delete", "p", "1", "y", "s", "e", "h", "d", "o"]) {
+    await act(async () => {
+      win.dispatchEvent(new win.KeyboardEvent("keydown", {
+        key, ctrlKey: "1ysehdo".includes(key), shiftKey: "seh".includes(key), cancelable: true,
+      }));
+    });
+  }
+}
+
+test("hiding removes stale arrivals and gates actions until an explicit reveal", async () => {
+  await mount(<App />);
+  expect(document.body.textContent).toContain("private clip");
+  await act(() => emit("unisync://item-arrived", { preview: "private arrival", origin_device_name: "sender" }));
+  expect(document.body.textContent).toContain("private arrival");
+  await act(async () => document.querySelector<HTMLButtonElement>('footer [aria-label="Hide content"]')!.click());
+  expect(document.activeElement?.textContent).toBe("Content hidden");
+  expect(document.body.textContent).not.toContain("private");
+  expect(document.querySelector('[role="status"]')?.textContent).toContain("hidden across UniSync");
+  await act(() => emit("unisync://open-team-dispatch", { itemIds: [clip.id] }));
+  await act(() => emit("unisync://team-offer", { dispatch_id: "offer", sender_display_name: "private sender" }));
+  await pressClipKeys();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(document.body.textContent).toContain("1 Team arrival waiting");
+  expect(document.body.textContent).not.toContain("private");
+  await act(async () => document.querySelector<HTMLButtonElement>('#privacyVeilCard button')!.click());
+  expect(document.activeElement?.textContent).toBe("Hide content");
+  expect(document.body.textContent).toContain("private clip");
+  expect(document.body.textContent).not.toContain("private arrival");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(calls.filter(c => /^(set_|paste_|delete_|copy_|load_paste)/.test(c))).toEqual([
+    "set_content_hidden", "set_content_hidden",
+  ]);
+});
+
+test("the shortcut only hides, and a failed reveal leaves every view hidden", async () => {
+  await mount(<><App /><QuickOverlayHost /><AmbientHudWindow /></>);
+  expect(document.body.textContent).toContain("private queue");
+  const mac = /Mac/i.test(navigator.platform || navigator.userAgent);
+  const hide = () => act(async () => {
+    win.dispatchEvent(new win.KeyboardEvent("keydown", {
+      key: "H", ctrlKey: !mac, metaKey: mac, shiftKey: true, cancelable: true,
+    }));
+  });
+  await hide();
+  await hide();
+  expect(document.body.textContent).not.toContain("private");
+  expect(calls.filter(cmd => cmd === "set_content_hidden")).toHaveLength(1);
+  rejectReveal = true;
+  await act(async () => document.querySelector<HTMLButtonElement>('footer [aria-label="Show content"]')!.click());
+  expect(document.querySelector('[role="alert"]')).not.toBeNull();
+  expect(document.body.textContent).not.toContain("private");
+});
+
+for (const mode of ["stack", "shelf"]) {
+  test(`${mode} stays hidden across refreshes, with no dock, peek or keyboard actions`, async () => {
+    await mount(<QuickOverlayHost />);
+    await act(() => emit("unisync://overlay-open", { mode, privacy_veil: true, initial_query: "private query" }));
+    await act(() => emit("unisync://changed"));
+    await pressClipKeys();
+    expect(document.body.textContent).toContain("Content hidden");
+    expect(document.body.textContent).not.toContain("private");
+    expect(document.querySelector("input")).toBeNull();
+    expect(calls.filter(c => /^(set_|paste_|delete_|copy_|load_paste)/.test(c))).toEqual([]);
+    await act(() => emit("unisync://content-hidden", true));
+    await act(() => emit("unisync://overlay-open", { mode, privacy_veil: false }));
+    expect(document.body.textContent).toContain("Content hidden");
+  });
+}
+
+test("a delayed initial read cannot reveal a hidden HUD, OTP or Quick Look window", async () => {
+  const pending = Promise.withResolvers<boolean>();
+  initialHidden = pending.promise;
+  await mount(<><AmbientHudWindow /><OtpPillWindow /><ShelfPopoverWindow /></>);
+  expect(document.body.textContent).toBe("");
+  await act(() => emit("unisync://content-hidden", true));
+  await act(async () => pending.resolve(false));
+  await act(() => emit("unisync://shelf-popover", { kind: "quick-look", item_id: clip.id, item: clip }));
+  await act(() => emit("unisync://ambient-hud", {
+    privacy_veil: false, active_otps: [], paste_stack: stack, pending_team_offers: [],
+  }));
+  await act(() => emit("otp-arrival", {
+    origin_device_name: "Private phone", mask_by_default: false,
+    item: {
+      ...clip, id: "otp", expires_at_ms: Date.now() + 60000,
+      otp_info: { service_name: "Private service", code: "392674", channel: "sms" },
+    },
+  }));
+  await pressClipKeys();
+  expect(document.body.querySelector("main")).toBeNull();
+  expect(calls).not.toContain("paste_item");
+  expect(calls).not.toContain("focus_main_item");
+  await act(() => emit("unisync://content-hidden", false));
+  expect(document.body.textContent).toContain("private queue");
+  expect(document.querySelector(".otp-pill-host")?.textContent).toContain("Private service");
+  await act(() => emit("unisync://shelf-popover", { kind: "quick-look", item_id: clip.id, item: clip }));
+  expect(document.querySelector(".shelf-popover-root")?.textContent).toContain("private clip");
+  await act(() => emit("unisync://content-hidden", true));
+  await pressClipKeys();
+  expect(document.body.textContent).toBe("");
+  expect(calls).not.toContain("paste_item");
+  expect(calls).not.toContain("focus_main_item");
+});

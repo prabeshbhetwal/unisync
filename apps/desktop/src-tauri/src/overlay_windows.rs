@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 use tauri::{
@@ -167,10 +167,11 @@ impl AmbientHudStateDto {
     /// Returns `true` when at least one satellite card should be visible inside `ambient-hud`,
     /// respecting `CD-15` Privacy Veil suppression of OTP and Team Arrival Blade previews.
     pub fn has_visible_content(&self) -> bool {
-        let show_otp = !self.privacy_veil && !self.active_otps.is_empty();
-        let show_stack = self.paste_stack.armed || !self.paste_stack.items.is_empty();
-        let show_team = !self.privacy_veil && !self.pending_team_offers.is_empty();
-        show_otp || show_stack || show_team
+        !self.privacy_veil
+            && (!self.active_otps.is_empty()
+                || self.paste_stack.armed
+                || !self.paste_stack.items.is_empty()
+                || !self.pending_team_offers.is_empty())
     }
 
     /// Estimates the logical height needed by active satellites in the right-edge HUD stack.
@@ -179,7 +180,7 @@ impl AmbientHudStateDto {
         if !self.privacy_veil && !self.active_otps.is_empty() {
             h += 136.0;
         }
-        if self.paste_stack.armed || !self.paste_stack.items.is_empty() {
+        if !self.privacy_veil && (self.paste_stack.armed || !self.paste_stack.items.is_empty()) {
             h += 50.0;
         }
         if !self.privacy_veil && !self.pending_team_offers.is_empty() {
@@ -273,6 +274,8 @@ impl Default for TargetAppContext {
 /// target focus tracking, auto-GC timers, and the in-memory sequential Paste Stack.
 #[derive(Debug)]
 pub struct OverlayRuntimeState {
+    // Shared by all WebViews and global hotkeys for this app session only.
+    content_hidden: AtomicBool,
     active_mode: Mutex<OverlayMode>,
     last_stack_placement: Mutex<Option<StackPlacement>>,
     last_target: Mutex<TargetAppContext>,
@@ -291,6 +294,7 @@ impl Default for OverlayRuntimeState {
 impl OverlayRuntimeState {
     pub fn new() -> Self {
         Self {
+            content_hidden: AtomicBool::new(false),
             active_mode: Mutex::new(OverlayMode::Stack),
             last_stack_placement: Mutex::new(None),
             last_target: Mutex::new(TargetAppContext::default()),
@@ -299,6 +303,21 @@ impl OverlayRuntimeState {
             shelf_popover_gc_gen: Arc::new(AtomicU64::new(0)),
             paste_stack: Mutex::new(PasteStackState::new()),
         }
+    }
+
+    pub fn content_hidden(&self) -> bool {
+        self.content_hidden.load(Ordering::Acquire)
+    }
+
+    pub fn set_content_hidden(&self, hidden: bool) {
+        self.content_hidden.store(hidden, Ordering::Release);
+    }
+
+    pub fn require_visible_content(&self) -> Result<(), String> {
+        if self.content_hidden() {
+            return Err("Show content in UniSync first".into());
+        }
+        Ok(())
     }
 
     pub fn active_mode(&self) -> OverlayMode {
@@ -998,6 +1017,12 @@ pub fn open_quick_overlay(
     runtime: &OverlayRuntimeState,
     mut payload: OverlayOpenPayload,
 ) -> Result<OverlayOpenPayload, String> {
+    // Never show the previous frame of a pre-warmed WebView while hidden.
+    if runtime.content_hidden() {
+        focus_main_window(app, None)?;
+        payload.privacy_veil = Some(true);
+        return Ok(payload);
+    }
     let summon = capture_platform_summon(app);
     if let Some(captured_target) = summon.target {
         runtime.set_last_target(captured_target);
@@ -1065,6 +1090,9 @@ pub fn switch_quick_overlay_mode(
     mode: OverlayMode,
     partial: Option<OverlayOpenPartialPayload>,
 ) -> Result<OverlayOpenPayload, String> {
+    if runtime.content_hidden() {
+        return open_quick_overlay(app, runtime, OverlayOpenPayload::for_mode(mode));
+    }
     let partial = partial.unwrap_or_default();
     let target = runtime.last_target();
     let summon = capture_platform_summon(app);
@@ -1335,6 +1363,10 @@ pub fn update_ambient_hud(
     runtime: &OverlayRuntimeState,
     state: &AmbientHudStateDto,
 ) -> Result<(), String> {
+    // A HUD refresh may already have been queued before the user hid content.
+    if runtime.content_hidden() {
+        return Ok(());
+    }
     if state.has_visible_content() {
         show_ambient_hud(app, runtime, state)
     } else {
@@ -1422,6 +1454,7 @@ pub fn open_shelf_popover(
     mode: &ShelfPopoverMode,
     anchor_rect: Option<ShelfPopoverAnchorRect>,
 ) -> Result<(), String> {
+    runtime.require_visible_content()?;
     cancel_auto_gc_generation(&runtime.shelf_popover_gc_gen);
     let (logical_w, logical_h) = popover_dimensions_for_mode(mode);
 
@@ -1840,22 +1873,22 @@ where
 /// Pops the next valid item from `runtime`'s Paste Stack and returns `(popped_item_id, result_dto)`.
 pub fn pop_next_from_paste_stack(
     runtime: &OverlayRuntimeState,
-) -> (Option<Uuid>, PasteStackPopResultDto) {
+) -> Result<(Option<Uuid>, PasteStackPopResultDto), String> {
     let now = now_unix_ms();
     runtime.with_paste_stack(|stack| {
+        runtime.require_visible_content()?;
         let (outcome, dto) = stack.pop_next_dto(now);
         let popped_id = match outcome {
             crate::paste_stack::PopOutcome::Popped { entry, .. } => Some(entry.item_id),
             crate::paste_stack::PopOutcome::Empty { .. } => None,
         };
-        (popped_id, dto)
+        Ok((popped_id, dto))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
 
     #[test]
@@ -2009,14 +2042,39 @@ mod tests {
         hud.privacy_veil = true;
         assert!(!hud.has_visible_content());
 
-        // Armed Paste Stack still shows its 34px non-sensitive queue status pill.
+        // The queue pill includes the next item's text and a Paste Next action.
         hud.paste_stack.armed = true;
+        assert!(!hud.has_visible_content());
+        hud.privacy_veil = false;
         assert!(hud.has_visible_content());
 
         let json = serde_json::to_string(&hud).expect("serialize AmbientHudStateDto");
         let decoded: AmbientHudStateDto =
             serde_json::from_str(&json).expect("deserialize AmbientHudStateDto");
         assert_eq!(decoded, hud);
+    }
+
+    #[test]
+    fn privacy_blocks_paste_next_without_consuming_the_queue() {
+        let runtime = OverlayRuntimeState::new();
+        let item_id = Uuid::from_u128(1);
+        runtime.with_paste_stack(|stack| {
+            stack.enqueue(
+                PasteStackEntry {
+                    item_id,
+                    preview_label: "private".into(),
+                    is_otp: false,
+                    expires_at_ms: None,
+                    is_concealed: false,
+                },
+                now_unix_ms(),
+            );
+        });
+        runtime.set_content_hidden(true);
+        assert!(pop_next_from_paste_stack(&runtime).is_err());
+        assert_eq!(runtime.paste_stack_state_dto().items.len(), 1);
+        runtime.set_content_hidden(false);
+        assert_eq!(pop_next_from_paste_stack(&runtime).unwrap().0, Some(item_id));
     }
 
     #[test]

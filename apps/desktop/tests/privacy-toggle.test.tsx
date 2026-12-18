@@ -17,9 +17,14 @@ describe("Main window privacy control", () => {
         );
         expect(html).toContain(`>${action}</button>`);
         expect(html).toContain(`aria-label="${action}"`);
-        expect(html).toContain(`aria-description="Clipboard history and Team previews are ${state} in this window."`);
-        expect(html).toContain(`aria-keyshortcuts="${keys}"`);
-        expect(html).toContain(`title="${action} (${label}).`);
+        expect(html).toContain(`aria-description="Clipboard content is ${state} in UniSync windows."`);
+        if (hidden) {
+          expect(html).not.toContain("aria-keyshortcuts");
+          expect(html).toContain('title="Show content.');
+        } else {
+          expect(html).toContain(`aria-keyshortcuts="${keys}"`);
+          expect(html).toContain(`title="Hide content (${label}).`);
+        }
         expect(html).toContain("Capture and sync settings stay the same.");
       }
     });

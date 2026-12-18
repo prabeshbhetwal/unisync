@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { HiddenOverlay } from "./PrivacyToggle";
 import { api, getClipSpaceOverride } from "./api";
 import {
   CheckIcon,
@@ -188,7 +189,6 @@ export interface CopiedStackProps {
   defaultSpaceScope: SpaceScope;
   workSafe: boolean;
   privacyVeil: boolean;
-  onUnveil?: () => void;
   targetAppName?: string | null;
   targetAppId?: string | null;
   targetIsElevated?: boolean;
@@ -203,7 +203,12 @@ export interface CopiedStackProps {
   onDismiss: () => void;
 }
 
-export function CopiedStack({
+export function CopiedStack(props: CopiedStackProps) {
+  if (props.privacyVeil) return <HiddenOverlay onDismiss={props.onDismiss} />;
+  return <VisibleCopiedStack {...props} />;
+}
+
+function VisibleCopiedStack({
   items,
   activeOtps,
   devices,
@@ -216,8 +221,6 @@ export function CopiedStack({
   spacesEnabled,
   defaultSpaceScope,
   workSafe,
-  privacyVeil,
-  onUnveil,
   targetAppName = null,
   targetAppId = null,
   targetIsElevated = false,
@@ -771,7 +774,7 @@ export function CopiedStack({
         : pasteStack.items[pasteStack.items.length - 1]
       : null;
 
-  const peekNode = peekOpen && focusedItem && !privacyVeil && (
+  const peekNode = peekOpen && focusedItem && (
     <aside
       className="mini-peek"
       style={{ position: "relative", width: 260, maxHeight: 340, flexShrink: 0 }}
@@ -1115,93 +1118,77 @@ export function CopiedStack({
           </div>
         )}
 
-        {/* Privacy Veil OR Max 8 42px Heterogeneous Personal Rows */}
-        {privacyVeil ? (
-          <div style={{ padding: "22px 16px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
-            <LockIcon active size={20} color="var(--sig-amber)" />
-            <div style={{ fontSize: 12, fontWeight: 620 }}>Content hidden</div>
-            <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
-              Showing content turns on clipboard capture and clip notifications.
+        <div className="stack-list" role="listbox" aria-label="Recent Personal clips">
+          {visibleRows.length === 0 ? (
+            <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 11 }}>
+              {query.trim()
+                ? `No Personal clips match "${query}"`
+                : "No clips in this Personal scope yet"}
             </div>
-            {onUnveil && (
-              <button type="button" className="btn sm pri" onClick={onUnveil}>
-                Show content
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="stack-list" role="listbox" aria-label="Recent Personal clips">
-            {visibleRows.length === 0 ? (
-              <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 11 }}>
-                {query.trim()
-                  ? `No Personal clips match "${query}"`
-                  : "No clips in this Personal scope yet"}
-              </div>
-            ) : (
-              visibleRows.map((item, idx) => {
-                const qIdx = pasteStack.items.findIndex((q) => q.item_id === item.id);
-                const inQueue = qIdx !== -1;
-                const qPos =
-                  pasteStack.mode === "fifo" ? qIdx + 1 : pasteStack.items.length - qIdx;
-                const isNext = inQueue && qPos === 1;
-                const { title, sub, subColor, otpProgress } = renderRowTitleAndSub(item);
-                const isFocused = idx === safeFocusIdx;
+          ) : (
+            visibleRows.map((item, idx) => {
+              const qIdx = pasteStack.items.findIndex((q) => q.item_id === item.id);
+              const inQueue = qIdx !== -1;
+              const qPos =
+                pasteStack.mode === "fifo" ? qIdx + 1 : pasteStack.items.length - qIdx;
+              const isNext = inQueue && qPos === 1;
+              const { title, sub, subColor, otpProgress } = renderRowTitleAndSub(item);
+              const isFocused = idx === safeFocusIdx;
 
-                return (
-                  <div
-                    key={item.id}
-                    className={`stack-row${isFocused ? (spacesEnabled && effectiveSpace === "work" ? " on work-on" : " on") : ""}`}
-                    role="option"
-                    aria-selected={isFocused}
-                    onMouseEnter={() => setFocusIdx(idx)}
-                    onClick={(e) =>
-                      triggerPaste(item, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey })
-                    }
-                  >
-                    {renderOpticalAnchor(item)}
+              return (
+                <div
+                  key={item.id}
+                  className={`stack-row${isFocused ? (spacesEnabled && effectiveSpace === "work" ? " on work-on" : " on") : ""}`}
+                  role="option"
+                  aria-selected={isFocused}
+                  onMouseEnter={() => setFocusIdx(idx)}
+                  onClick={(e) =>
+                    triggerPaste(item, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey })
+                  }
+                >
+                  {renderOpticalAnchor(item)}
 
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div className="trunc" style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)" }}>
-                        {title}
-                      </div>
-                      <div className="mono trunc" style={{ fontSize: 9.5, color: subColor }}>
-                        {sub}
-                      </div>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="trunc" style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)" }}>
+                      {title}
                     </div>
-
-                    <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
-                      {(showQueueBar || isFocused) && (
-                        <button
-                          type="button"
-                          className={`btn xs${inQueue ? " em" : ""}`}
-                          style={{ height: 19, padding: "0 5px", fontSize: 9 }}
-                          title={inQueue ? `Dequeue (${modSymbol}E)` : `Enqueue to Paste Stack (${modSymbol}E)`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleEnqueue(item);
-                          }}
-                        >
-                          {inQueue ? (isNext ? "NEXT" : `#${qPos}`) : "+E"}
-                        </button>
-                      )}
-                      {!inQueue && (
-                        <span className="kbd" style={{ fontSize: 9 }}>
-                          {isMac ? `⌘${idx + 1}` : `^${idx + 1}`}
-                        </span>
-                      )}
+                    <div className="mono trunc" style={{ fontSize: 9.5, color: subColor }}>
+                      {sub}
                     </div>
+                  </div>
 
-                    {otpProgress !== null && (
-                      <div className="stack-otp-ttl" aria-hidden="true">
-                        <span style={{ width: `${Math.round(otpProgress * 100)}%` }} />
-                      </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                    {(showQueueBar || isFocused) && (
+                      <button
+                        type="button"
+                        className={`btn xs${inQueue ? " em" : ""}`}
+                        style={{ height: 19, padding: "0 5px", fontSize: 9 }}
+                        title={inQueue ? `Dequeue (${modSymbol}E)` : `Enqueue to Paste Stack (${modSymbol}E)`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleEnqueue(item);
+                        }}
+                      >
+                        {inQueue ? (isNext ? "NEXT" : `#${qPos}`) : "+E"}
+                      </button>
+                    )}
+                    {!inQueue && (
+                      <span className="kbd" style={{ fontSize: 9 }}>
+                        {isMac ? `⌘${idx + 1}` : `^${idx + 1}`}
+                      </span>
                     )}
                   </div>
-                );
-              })
-            )}
-          </div>
-        )}
+
+                  {otpProgress !== null && (
+                    <div className="stack-otp-ttl" aria-hidden="true">
+                      <span style={{ width: `${Math.round(otpProgress * 100)}%` }} />
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
 
         {/* 26px Truthful Micro-Footer */}
         <footer className="stack-foot mono">

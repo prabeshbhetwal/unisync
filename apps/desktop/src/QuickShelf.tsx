@@ -7,6 +7,7 @@ import {
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { HiddenOverlay } from "./PrivacyToggle";
 import {
   api,
   DEVICE_TINTS,
@@ -212,7 +213,6 @@ export interface QuickShelfProps {
   onSpaceScopeChange: (space: SpaceScope) => void;
   workSafe: boolean;
   privacyVeil: boolean;
-  onUnveil?: () => void;
   targetAppName?: string | null;
   targetIsElevated?: boolean;
   canAutoPaste?: boolean;
@@ -227,7 +227,12 @@ export interface QuickShelfProps {
   onRefresh?: () => void;
 }
 
-export function QuickShelf({
+export function QuickShelf(props: QuickShelfProps) {
+  if (props.privacyVeil) return <HiddenOverlay onDismiss={props.onDismiss} />;
+  return <VisibleQuickShelf {...props} />;
+}
+
+function VisibleQuickShelf({
   items,
   activeOtps,
   tabState,
@@ -240,8 +245,6 @@ export function QuickShelf({
   spaceScope,
   onSpaceScopeChange,
   workSafe,
-  privacyVeil,
-  onUnveil,
   targetAppName = null,
   targetIsElevated = false,
   canAutoPaste = true,
@@ -1712,24 +1715,9 @@ export function QuickShelf({
           </div>
         </div>
 
-        {/* ROW 2 (188px): Context-Adaptive 216x164px Card Rail (or Privacy Veil / Escape Rail) */}
+        {/* ROW 2 (188px): Context-Adaptive 216x164px Card Rail (or Escape Rail) */}
         <div className="qs-row2">
-          {privacyVeil ? (
-            <div className="qs-veil-rail" style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 14 }}>
-              <LockIcon active size={20} color="var(--sig-amber)" />
-              <div>
-                <div style={{ fontSize: 12.5, fontWeight: 620 }}>Content hidden</div>
-                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
-                  Showing content turns on clipboard capture and clip notifications.
-                </div>
-              </div>
-              {onUnveil && (
-                <button type="button" className="btn sm pri" onClick={onUnveil}>
-                  Show content
-                </button>
-              )}
-            </div>
-          ) : activeTab === "team" ? (
+          {activeTab === "team" ? (
             visibleTeamItems.length === 0 ? (
               <div className="qs-escape-rail">
                 <div>

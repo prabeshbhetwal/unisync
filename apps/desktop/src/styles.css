@@ -2320,8 +2320,7 @@ kbd {
   background: linear-gradient(90deg, var(--sig-cyan-sub), var(--surface-bar) 45%);
 }
 
-.qs-escape-rail,
-.qs-veil-rail {
+.qs-escape-rail {
   flex: 1;
   border-radius: 12px;
   border: 1px dashed var(--rim-hi);
