@@ -20,6 +20,7 @@ private struct StorageSnapshot: Decodable {
     }
 
     let workSafe: Bool
+    let clearSpace: String?
     let policy: Policy?
     let storage: Disk?
     let transfers: Transfers
@@ -33,6 +34,15 @@ private struct StorageSnapshot: Decodable {
 }
 
 struct StorageControlsView: View {
+    private struct ClearPreview {
+        let space: String
+        let count: Int
+        let token: String
+        var title: String {
+            "Clear \(count) unpinned \(count == 1 ? "clip" : "clips") from \(space)?"
+        }
+    }
+
     private enum Field { case days, budget }
     private enum Action: String {
         case save = "controls.set_policy"
@@ -67,6 +77,7 @@ struct StorageControlsView: View {
     @FocusState private var focused: Field?
     @State private var snapshot: StorageSnapshot?
     @State private var pending: Action?
+    @State private var clearPreview: ClearPreview?
     @State private var busy = false
     @State private var errorMessage: String?
     @State private var daysDraft: String?
@@ -114,6 +125,8 @@ struct StorageControlsView: View {
                 if let state = snapshot {
                     retentionSection(state)
                         .listRowBackground(surface)
+                    historySection(state)
+                        .listRowBackground(surface)
                     Section("Transfer history") {
                         LabeledContent("Finished", value: String(state.transfers.finishedCount))
                         LabeledContent("Failed", value: String(state.transfers.failedCount))
@@ -149,6 +162,7 @@ struct StorageControlsView: View {
                 await request()
             } else {
                 pending = nil
+                clearPreview = nil
                 snapshot = nil
             }
         }
@@ -164,6 +178,70 @@ struct StorageControlsView: View {
             Button("Cancel", role: .cancel) {}
         } message: { action in
             Text(action.warning)
+        }
+        .alert(
+            clearPreview?.title ?? "Clear unpinned history?",
+            isPresented: Binding(get: { clearPreview != nil }, set: { if !$0 { clearPreview = nil } }),
+            presenting: clearPreview
+        ) { preview in
+            Button("Cancel", role: .cancel) {}
+            Button("Clear on this device", role: .destructive) {
+                Task { await clearHistory(confirmed: preview) }
+            }
+        } message: { _ in
+            Text("This removes history only on this device, including tagged clips and offline copies. Pinned clips, one-time codes and other devices are unaffected. This can’t be undone.")
+        }
+    }
+
+    private func historySection(_ state: StorageSnapshot) -> some View {
+        Section("Clipboard history") {
+            if state.workSafe {
+                Text("Turn off Work Safe to clear history.")
+            } else if let space = state.clearSpace, space == "Personal" || space == "Work" {
+                Text("\(space) on this device. Pinned clips and one-time codes are kept.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("Clear unpinned history…") {
+                    focused = nil
+                    Task { await clearHistory() }
+                }
+                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: colors, fullWidth: true))
+            } else {
+                Text("Select Personal or Work in Spaces to clear history.")
+            }
+        }
+    }
+
+    private func clearHistory(confirmed: ClearPreview? = nil) async {
+        guard store.nativeReady, !busy, snapshot?.workSafe == false, let space = snapshot?.clearSpace else { return }
+        busy = true
+        errorMessage = nil
+        defer { busy = false }
+        do {
+            if let confirmed {
+                guard confirmed.space == space else { return }
+                let result = try await MobileWorkspace.request("controls.clear_unpinned_local", [
+                    "confirm": true, "token": confirmed.token
+                ])
+                store.refresh()
+                snapshot = try StorageSnapshot.decode(result["status"] as? [String: Any] ?? [:])
+                store.showToast("Cleared unpinned history from \(space) on this device.", kind: .success)
+            } else {
+                let result = try await MobileWorkspace.request("controls.preview_clear_unpinned_local")
+                guard store.nativeReady, result["space"] as? String == space,
+                      let count = result["count"] as? Int, count >= 0,
+                      let token = result["token"] as? String, token.count == 64 else {
+                    store.showToast("Refresh and review the current Space again.", kind: .warning)
+                    return
+                }
+                if count == 0 {
+                    store.showToast("No eligible clips in \(space).")
+                } else {
+                    clearPreview = ClearPreview(space: space, count: count, token: token)
+                }
+            }
+        } catch {
+            store.showToast("Couldn’t clear history. Refresh and review the current Space again.", kind: .warning)
         }
     }
 

@@ -17,6 +17,7 @@ class StorageControlsScreenTest {
         """
         {
           "work_safe": false,
+          "clear_space": "Personal",
           "policy": {"media_ttl_days": 30, "max_storage_mb": 4096},
           "storage": {
             "database_bytes": 2048,
@@ -33,6 +34,7 @@ class StorageControlsScreenTest {
     @Test
     fun keepsFileSizesIndependentFromTheRetentionBudget() {
         val state = StorageSnapshot.parse(snapshot())
+        assertEquals("Personal", state.clearSpace)
         assertEquals(RetentionPolicy(30, 4096), state.policy)
         assertEquals(2048L, state.database ?: -1L)
         assertEquals(4294967296L, state.attachments ?: -1L)
@@ -49,11 +51,24 @@ class StorageControlsScreenTest {
         val data = snapshot().put("work_safe", true).put("policy", JSONObject.NULL)
         val state = StorageSnapshot.parse(data)
         assertTrue(state.workSafe)
+        assertNull(state.clearSpace)
         assertNull(state.policy)
         assertNull(state.database)
         assertNull(state.attachments)
         assertNull(state.cache)
         assertNull(state.received)
+    }
+
+    @Test
+    fun localClearRequiresAValidPreviewOfTheDisplayedSpace() {
+        val data = JSONObject().put("count", 3).put("space", "Personal").put("token", "a".repeat(64))
+        val preview = LocalClearPreview.parse(data, "Personal")
+        assertEquals("Clear 3 unpinned clips from Personal?", preview.title)
+        assertTrue(preview.confirmation().getBoolean("confirm"))
+        assertEquals(data.getString("token"), preview.confirmation().getString("token"))
+        assertTrue(runCatching { LocalClearPreview.parse(data, "Work") }.isFailure)
+        assertTrue(runCatching { LocalClearPreview.parse(data.put("token", ""), "Personal") }.isFailure)
+        assertNull(StorageSnapshot.parse(snapshot().put("clear_space", "Both")).clearSpace)
     }
 
     @Test
