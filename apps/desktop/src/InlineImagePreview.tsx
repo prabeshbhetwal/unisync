@@ -1,12 +1,16 @@
-import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { api } from "./api";
 import { imageDetails, ImageViewer } from "./clips";
 import { HardDriveIcon, MaximizeIcon } from "./icons";
 import type { PasteItemDto } from "./types";
 
 // Only accept embedded raster data from the desktop command or sync metadata.
-function imageSource(value: string | null) {
-  return value && /^data:image\/(?:png|jpeg|webp|gif|bmp|tiff);base64,./i.test(value) ? value : null;
+export function imageSource(value: string | null) {
+  if (!value) return null;
+  const comma = value.indexOf(",");
+  const payloadLen = value.length - comma - 1;
+  if (comma < 0 || payloadLen === 0 || payloadLen % 4 !== 0) return null;
+  return /^data:image\/(?:png|jpeg|webp|gif|bmp|tiff);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value) ? value : null;
 }
 
 // Tauri invokes cannot be aborted. Allow a new selection to overtake a slow read,
@@ -110,6 +114,13 @@ type ViewerState = "idle" | "loading" | "failed" | { image: string; open: boolea
 
 function SelectedImage({ item, openRequested, onKeepOffline, onNotify, children }: PreviewProps) {
   const [viewer, setViewer] = useState<ViewerState>("idle");
+  const viewerLoading = useRef(false);
+
+  useEffect(() => {
+    if (item.blob_cached_locally) {
+      setViewer((current) => (current === "failed" ? "idle" : current));
+    }
+  }, [item.blob_cached_locally]);
 
   useEffect(() => {
     if (openRequested) void openViewer();
@@ -121,6 +132,8 @@ function SelectedImage({ item, openRequested, onKeepOffline, onNotify, children 
       setViewer({ ...viewer, open: true });
       return;
     }
+    if (viewerLoading.current) return;
+    viewerLoading.current = true;
     setViewer("loading");
     try {
       // The inline read can be downscaled. Ask for the original only on demand.
@@ -129,6 +142,8 @@ function SelectedImage({ item, openRequested, onKeepOffline, onNotify, children 
     } catch (error) {
       onNotify?.("Couldn't load full-size image", String(error), "error");
       setViewer("failed");
+    } finally {
+      viewerLoading.current = false;
     }
   }
 
