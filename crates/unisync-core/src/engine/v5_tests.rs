@@ -273,6 +273,58 @@ async fn personal_team_firewall_blocks_cross_domain_and_isolates_inbox() {
     .await
     .expect("Alice must receive TeamOfferArrived");
 
+    // Simulate a lost offer ACK. Retransmitting the original manifest must
+    // acknowledge the same pending decision without creating a second offer.
+    use crate::network::{read_team_wire_message, write_team_wire_message};
+    use unisync_protocol::TeamWireMessage;
+    let id = offer.dispatch_id;
+    let row = bob.storage().get_team_dispatch(id).unwrap().unwrap();
+    let original = TeamWireMessage::TeamDispatchOffer {
+        team_circle_id: row.team_circle_id,
+        dispatch_id: id,
+        sender_user_id: row.sender_user_id,
+        sender_user_name: row.sender_user_name,
+        sender_device_id: row.sender_device_id,
+        sender_device_name: row.sender_device_name,
+        items: bob
+            .storage()
+            .list_dispatch_items(id)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.summary)
+            .collect(),
+        total_bytes: row.total_bytes,
+        note: row.note,
+        expires_at_ms: row.expires_at_ms,
+        created_at_ms: row.created_at_ms,
+    };
+    let conn = bob
+        .ensure_team_connected(alice.device_id(), row.team_circle_id)
+        .await
+        .unwrap();
+    let resend = |message: TeamWireMessage| {
+        let conn = conn.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                write_team_wire_message(&mut send, &message).await.unwrap();
+                send.finish().unwrap();
+                read_team_wire_message(&mut recv).await.unwrap().unwrap()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert!(matches!(resend(original.clone()).await,
+        TeamWireMessage::TeamDispatchOfferAck { dispatch_id, .. } if dispatch_id == id));
+    let mut changed = original.clone();
+    if let TeamWireMessage::TeamDispatchOffer { items, .. } = &mut changed {
+        items[0].content_hash[0] ^= 1;
+    }
+    assert!(matches!(resend(changed).await,
+        TeamWireMessage::TeamDispatchCancel { dispatch_id, .. } if dispatch_id == id));
+    assert_eq!(alice.list_pending_team_offers().len(), 1);
+
     alice
         .respond_team_offer(offer.dispatch_id, TeamOfferAction::AcceptAll, None, false)
         .await
@@ -289,6 +341,9 @@ async fn personal_team_firewall_blocks_cross_domain_and_isolates_inbox() {
     })
     .await;
 
+    assert!(matches!(resend(original).await,
+        TeamWireMessage::TeamDispatchCancel { dispatch_id, .. } if dispatch_id == id));
+    assert!(alice.list_pending_team_offers().is_empty());
     let personal_hits = alice
         .search_extended(&ShelfSearchFilter {
             query: Some("TEAM_QUARANTINE_CANARY_9911".into()),

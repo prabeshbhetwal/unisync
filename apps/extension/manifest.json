@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "UniSync — Private clipboard",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Capture, search, and pin encrypted clipboard history in your browser or sync through UniSync Desktop.",
   "permissions": [
     "activeTab",

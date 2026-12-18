@@ -1234,22 +1234,91 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
     .expect_err("re-cancelling terminal dispatch must error");
     assert!(second_cancel.contains("terminal state"));
 
-    // Expiry is persisted by the retention worker without a streaming callback.
-    // A stale in-memory receipt must not hide a newer terminal state.
+    // Deliver the late offer ACK and progress callbacks deterministically. An
+    // offer can reach the receiver before its ACK returns to the sender.
     let id = unisync_protocol::DispatchId(Uuid::parse_str(&dispatch_id).unwrap());
+    let late = cancel_res["updated_at_ms"].as_u64().unwrap() + 10;
+    for status in [
+        unisync_core::TeamDispatchStatus::AwaitingConsent,
+        unisync_core::TeamDispatchStatus::QueuedOffline,
+        unisync_core::TeamDispatchStatus::Streaming,
+        unisync_core::TeamDispatchStatus::Failed,
+    ] {
+        assert!(!sender
+            .storage()
+            .update_team_dispatch_status(id, status, None, late)
+            .unwrap());
+    }
+    assert!(!sender
+        .storage()
+        .update_team_dispatch_progress(id, 1, 1, late)
+        .unwrap());
+    let item = sender.storage().list_dispatch_items(id).unwrap().remove(0);
+    assert!(!sender
+        .storage()
+        .complete_team_dispatch_verified(
+            id,
+            &[(item.item_index, item.content_hash)],
+            1,
+            &[1; 32],
+            late,
+            None
+        )
+        .unwrap());
+    let after = sender.storage().list_dispatch_items(id).unwrap().remove(0);
+    assert_eq!(item.decision, after.decision);
+    assert!(after.verified_blake3.is_none());
+    let cancelled = sender.storage().get_team_dispatch(id).unwrap().unwrap();
+    assert_eq!(
+        cancelled.status,
+        unisync_core::TeamDispatchStatus::Cancelled
+    );
+    assert_eq!(cancelled.error_reason.as_deref(), Some("cancelled by user"));
+
+    // Expiry acts on a separate, active dispatch. There is no streaming callback
+    // to refresh its stale in-memory receipt when the retention worker runs.
+    let expiring = dispatch::handle(
+        sender.clone(),
+        "send",
+        json!({
+            "review_versions": current_versions(&sender).await,
+            "team_circle_id": tid_hex,
+            "item_ids": [clip.id.to_string()],
+            "recipient_device_ids": [recv.device_id().to_hex()]
+        }),
+    )
+    .await
+    .unwrap();
+    let expired = unisync_protocol::DispatchId(
+        Uuid::parse_str(
+            expiring["device_receipts"][0]["dispatch_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap(),
+    );
     assert!(sender
         .storage()
         .update_team_dispatch_status(
-            id,
+            expired,
             unisync_core::TeamDispatchStatus::Expired,
             None,
-            cancel_res["updated_at_ms"].as_u64().unwrap() + 10,
+            late,
+        )
+        .unwrap());
+    assert!(!sender
+        .storage()
+        .update_team_dispatch_status(
+            expired,
+            unisync_core::TeamDispatchStatus::AwaitingConsent,
+            None,
+            late + 1,
         )
         .unwrap());
     let refreshed = dispatch::handle(
         sender.clone(),
         "receipts",
-        json!({"batch_id":sent["batch_id"]}),
+        json!({"batch_id":expiring["batch_id"]}),
     )
     .await
     .unwrap();
@@ -1328,6 +1397,15 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
         }
     })
     .await;
+
+    for engine in [&sender, &recv] {
+        let rows = engine
+            .storage()
+            .list_dispatch_items(retry_offer.dispatch_id)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verified_blake3, Some(rows[0].content_hash));
+    }
 
     // 4. Retrying an AcceptedVerified dispatch must fail cleanly.
     let retry_verified_err = dispatch::handle(

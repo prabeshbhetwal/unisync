@@ -116,10 +116,19 @@ async fn offline_member_catches_up_after_restart_and_sessions_follow_membership(
     // Restart Linux from disk: persisted epoch 2 + stale key.
     let lin = start(lin_dir.path(), "lin").await;
     assert_eq!(lin.device_id(), lin_id);
-    eventually("automatic fast-forward and rotated key after restart", || async {
-        head(&lin) == head(&mac) && key(&lin) == key(&mac)
-            && lin.circle_key_freshness() == Some(KeyStatus::Current)
-    }).await;
+    // Any active member can supply the new head and key. The explicit retry
+    // below also needs the session with this particular peer to be ready.
+    eventually(
+        "automatic fast-forward, rotated key and Mac session after restart",
+        || async {
+            head(&lin) == head(&mac)
+                && key(&lin) == key(&mac)
+                && lin.circle_key_freshness() == Some(KeyStatus::Current)
+                && connected(&lin, mac.device_id()).await
+                && connected(&mac, lin_id).await
+        },
+    )
+    .await;
     assert!(!is_member(&lin, android.device_id()));
     assert!(is_member(&lin, tablet.device_id()));
     // Retry is idempotent.
