@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -47,9 +48,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.ClipCard
 import org.unisync.android.ui.components.ClipDetailSheet
 import org.unisync.android.ui.components.DeliveryReceiptSheet
@@ -112,6 +118,17 @@ fun ClipboardScreen(
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmPinned by remember { mutableStateOf<PasteItem?>(null) }
+    val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    val policy by produceState<ClipboardDownloadPolicy?>(null, version, status?.deviceId) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { UniSyncBridge.clipboardDownloadPolicy().effective }.getOrNull()
+        }
+    }
+    fun raiseLimitAction(item: PasteItem): (() -> Unit)? =
+        if (policy?.canRaiseLimitFor(item.totalSizeBytes) == true) {
+            { actions.raiseDownloadLimitForItem(item) }
+        } else null
+
     val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
     val peers = status?.peers.orEmpty()
     val effectivePeerId = selectedPeerId?.takeIf { id -> peers.any { it.deviceId == id } }
@@ -287,7 +304,7 @@ fun ClipboardScreen(
                                         },
                                         attachmentRequest = actions.attachmentRequest(item),
                                         onRequestAttachment = { req -> actions.requestAttachment(item, req) },
-                                        onRaiseDownloadLimit = { actions.raiseDownloadLimitForItem(item) },
+                                        onRaiseDownloadLimit = raiseLimitAction(item),
                                         onCopyValue = { value ->
                                             actions.copyValue(
                                                 value,
@@ -374,7 +391,7 @@ fun ClipboardScreen(
                 receiptItemId = detailItem.id
             },
             onCopyCleanUrl = { actions.copyCleanUrl(detailItem) },
-            onRaiseDownloadLimit = { actions.raiseDownloadLimitForItem(detailItem) }
+            onRaiseDownloadLimit = raiseLimitAction(detailItem)
         )
     }
 

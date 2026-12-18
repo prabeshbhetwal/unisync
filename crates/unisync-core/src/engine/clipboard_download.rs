@@ -64,15 +64,10 @@ fn attachment(record: &PasteRecord) -> Option<(&BlobRef, u64)> {
     if record.is_deleted || !matches!(record.primary_type, PasteType::File | PasteType::Image) {
         return None;
     }
-    let blob = record
-        .representations
-        .iter()
-        .find(|rep| {
-            rep.rep_type == record.primary_type
-                && rep.mime_type != super::SPILLED_MANIFEST_MIME
-        })?
-        .blob_ref
-        .as_ref()?;
+    let rep = record.representations.iter().find(|rep| {
+        rep.rep_type == record.primary_type && rep.mime_type != super::SPILLED_MANIFEST_MIME
+    })?;
+    let blob = rep.blob_ref.as_ref()?;
     let bytes = if blob.file_manifest.is_empty() || record.primary_type == PasteType::Image {
         blob.total_size_bytes
     } else {
@@ -81,7 +76,8 @@ fn attachment(record: &PasteRecord) -> Option<(&BlobRef, u64)> {
             .filter(|entry| !entry.is_dir)
             .try_fold(0u64, |total, entry| total.checked_add(entry.size_bytes))?
     };
-    (bytes == blob.total_size_bytes).then_some((blob, bytes))
+    (bytes == blob.total_size_bytes && bytes == rep.size_bytes && bytes == record.total_size_bytes)
+        .then_some((blob, bytes))
 }
 
 impl UniSyncEngine {
@@ -128,6 +124,12 @@ impl UniSyncEngine {
             Some(circle) => self.shared_clipboard_rule(circle)?,
             None => None,
         };
+        // A broken saved rule must not quietly enable the new default.
+        if !local.policy.is_valid() || shared.as_ref().is_some_and(|rule| !rule.policy.is_valid()) {
+            return Err(StorageError::Cbor(
+                "invalid saved clipboard download rule".into(),
+            ));
+        }
         let active = shared
             .as_ref()
             .filter(|rule| local.overrides != Some(rule.revision));

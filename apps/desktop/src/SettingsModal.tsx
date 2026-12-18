@@ -40,6 +40,7 @@ import {
 import { VerificationMotif } from "./motif";
 import { OtpSettingsSection } from "./OtpSettingsSection";
 import { privacyShortcutLabel } from "./PrivacyToggle";
+import { UNLIMITED_ATTACHMENT_BYTES } from "./clipboard-policy";
 import type {
   Appearance,
   ClipboardDownloadMode,
@@ -67,7 +68,6 @@ type Notify = (title: string, detail?: string) => void;
 type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
 
 export const MIB_BYTES = 1024 * 1024;
-export const CLIPBOARD_POLICY_PRESETS_MIB = [5, 10, 25, 50, 100, 250] as const;
 const PIN_ROTATION_DEFAULT_SECS = 30;
 const QR_OFFER_DEFAULT_SECS = 180;
 const TRANSPORT_ORDER = ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null] as const;
@@ -88,14 +88,8 @@ export type SettingsTabId =
 // Preserved Shared Helpers (migrated from legacy workspace.tsx)
 // =============================================================================
 
-export function defaultLimitMibForPlatform(platform: string): number {
-  const normalized = platform.trim().toLowerCase();
-  if (normalized.includes("win")) return 100;
-  if (normalized.includes("mac")) return 50;
-  if (normalized.includes("linux")) return 25;
-  if (normalized.includes("android")) return 10;
-  if (normalized.includes("ios")) return 5;
-  return 50;
+export function defaultLimitMibForPlatform(_platform: string): number {
+  return 100;
 }
 
 export function formatPolicyLimit(bytes: number): string {
@@ -117,14 +111,17 @@ export function describeClipboardPolicy(policy: ClipboardDownloadPolicy): string
     case "text_only":
       return "Text and links only";
     case "size_limit":
+      if (policy.limit_bytes === UNLIMITED_ATTACHMENT_BYTES) return "Text + attachments · Unlimited";
       return `Text + attachments up to ${formatPolicyLimit(policy.limit_bytes)}`;
   }
 }
 
 export function limitBytesToMibInput(bytes: number, platform: string): string {
-  if (Number.isFinite(bytes) && bytes > 0) {
-    const mib = bytes / MIB_BYTES;
-    return Number.isInteger(mib) ? String(mib) : String(Number(mib.toFixed(2)));
+  if (Number.isInteger(bytes) && bytes > 0 && bytes !== UNLIMITED_ATTACHMENT_BYTES) {
+    // One byte is 5^20 / 10^20 MiB. Keep existing byte limits exact, even below 1 KB.
+    const whole = Math.floor(bytes / MIB_BYTES);
+    const fraction = (BigInt(bytes % MIB_BYTES) * 5n ** 20n).toString().padStart(20, "0").replace(/0+$/, "");
+    return String(whole) + (fraction ? "." + fraction : "");
   }
   return String(defaultLimitMibForPlatform(platform));
 }
@@ -132,19 +129,24 @@ export function limitBytesToMibInput(bytes: number, platform: string): string {
 export function buildClipboardPolicy(
   mode: ClipboardDownloadMode,
   limitMibRaw: string,
+  limited = true,
 ): { policy: ClipboardDownloadPolicy | null; error: string | null } {
   if (mode === "off" || mode === "text_only") {
     return { policy: { mode, limit_bytes: 0 }, error: null };
   }
-  const trimmed = limitMibRaw.trim();
-  const parsed = Number(trimmed);
-  if (!trimmed || !Number.isFinite(parsed) || parsed <= 0) {
-    return { policy: null, error: "Enter an attachment size limit greater than 0 MB." };
+  if (mode !== "size_limit") return { policy: null, error: "Unknown clipboard rule." };
+  if (!limited) return { policy: { mode, limit_bytes: UNLIMITED_ATTACHMENT_BYTES }, error: null };
+
+  const value = limitMibRaw.trim().replace(",", ".");
+  if (/^(?:[0-9]{1,10}(?:\.[0-9]{1,20})?|\.[0-9]{1,20})$/.test(value)) {
+    const [whole, fraction = ""] = value.split(".");
+    // Round down to whole bytes without passing through floating point.
+    const bytes = BigInt(whole + fraction) * BigInt(MIB_BYTES) / (10n ** BigInt(fraction.length));
+    if (bytes > 0n && bytes < BigInt(UNLIMITED_ATTACHMENT_BYTES)) {
+      return { policy: { mode, limit_bytes: Number(bytes) }, error: null };
+    }
   }
-  if (parsed > 1_048_576) {
-    return { policy: null, error: "Size limit must be 1,048,576 MB (1 TB) or less." };
-  }
-  return { policy: { mode: "size_limit", limit_bytes: Math.round(parsed * MIB_BYTES) }, error: null };
+  return { policy: null, error: "Enter a positive size in MB, at least 1 byte and below 8 PB." };
 }
 
 export function formatCountdown(seconds: number): string {
@@ -859,10 +861,19 @@ export function SettingsModal({
     effective: { mode: "size_limit", limit_bytes: defaultLimitMibForPlatform(status.platform) * MIB_BYTES },
     uses_shared: false,
   };
-  const [draftPolicyMode, setDraftPolicyMode] = useState<ClipboardDownloadMode>(policyState.effective.mode);
-  const [draftPolicyLimitMib, setDraftPolicyLimitMib] = useState<string>(() =>
-    limitBytesToMibInput(policyState.effective.limit_bytes, status.platform),
+  const { mode: draftPolicyMode, limit_bytes: activeBytes } = policyState.effective;
+  const limited = activeBytes !== UNLIMITED_ATTACHMENT_BYTES;
+  const [draftPolicyLimitMib, setDraftPolicyLimitMib] = useState(() =>
+    limitBytesToMibInput(activeBytes, status.platform),
   );
+  useEffect(() => {
+    setDraftPolicyLimitMib(previous => {
+      if (activeBytes > 0 && limited) return limitBytesToMibInput(activeBytes, status.platform);
+      return buildClipboardPolicy("size_limit", previous).policy ? previous : String(defaultLimitMibForPlatform(status.platform));
+    });
+    setPolicyError("");
+  }, [activeBytes, limited, status.platform, isOpen]);
+  const draftPolicy = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib, limited);
   const [policySaving, setPolicySaving] = useState<"local" | "circle" | null>(null);
   const [policyError, setPolicyError] = useState("");
 
@@ -935,8 +946,8 @@ export function SettingsModal({
 
   if (!isOpen) return null;
 
-  async function saveClipboardPolicy(applyToCircle: boolean, mode = draftPolicyMode, limitRaw = draftPolicyLimitMib) {
-    const built = buildClipboardPolicy(mode, limitRaw);
+  async function saveClipboardPolicy(applyToCircle: boolean, mode = draftPolicyMode, limitEnabled = limited) {
+    const built = buildClipboardPolicy(mode, draftPolicyLimitMib, limitEnabled);
     if (!built.policy) {
       setPolicyError(built.error || "Invalid policy");
       return;
@@ -1539,15 +1550,15 @@ export function SettingsModal({
 
                   <div className="ws-settings-divider" />
                   <div className="setting-row">
-                    <strong style={{ fontSize: 12 }}>Automatic Paste &amp; Download Limit</strong>
+                    <strong style={{ fontSize: 12 }}>Automatic paste &amp; downloads</strong>
                     <span className="kbd">{describeClipboardPolicy(policyState.effective)}</span>
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {(
                       [
                         ["off", "Off (history only)", "Save incoming clips without modifying this device's clipboard."],
-                        ["text_only", "Text and links only", "Auto-apply text/links; images and files stay on demand."],
-                        ["size_limit", "Text + attachments up to limit", "Auto-apply attachments below threshold; larger files stay metadata-first."],
+                        ["text_only", "Text and links only", "Apply text and links automatically. Download attachments manually."],
+                        ["size_limit", "Text + attachments", "Download incoming images and files automatically."],
                       ] as const
                     ).map(([mode, title, desc]) => (
                       <label key={mode} className="dev-row" style={{ cursor: "pointer", borderColor: draftPolicyMode === mode ? "var(--sig-em-bdr)" : undefined }}>
@@ -1557,10 +1568,7 @@ export function SettingsModal({
                             name="clip-dl-policy"
                             checked={draftPolicyMode === mode}
                             disabled={policySaving !== null}
-                            onChange={() => {
-                              setDraftPolicyMode(mode);
-                              void saveClipboardPolicy(false, mode, draftPolicyLimitMib);
-                            }}
+                            onChange={() => void saveClipboardPolicy(false, mode)}
                           />
                           <div>
                             <div style={{ fontSize: 11.5, fontWeight: 590 }}>{title}</div>
@@ -1572,49 +1580,51 @@ export function SettingsModal({
                   </div>
                   {draftPolicyMode === "size_limit" && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                        {CLIPBOARD_POLICY_PRESETS_MIB.map(mb => (
-                          <button
-                            key={mb}
-                            type="button"
-                            className={`btn xs ${Number(draftPolicyLimitMib) === mb ? "em" : ""}`}
-                            onClick={() => {
-                              const next = String(mb);
-                              setDraftPolicyLimitMib(next);
-                              void saveClipboardPolicy(false, "size_limit", next);
-                            }}
-                          >
-                            {mb} MB
-                          </button>
-                        ))}
-                      </div>
-                      <form
-                        style={{ display: "flex", gap: 6, alignItems: "center" }}
-                        onSubmit={e => {
-                          e.preventDefault();
-                          void saveClipboardPolicy(false, "size_limit", draftPolicyLimitMib);
-                        }}
-                      >
+                      <label className="setting-row">
+                        <span className="setting-label"><span>Set a custom limit</span></span>
                         <input
-                          type="number"
-                          min={0.1}
-                          max={1048576}
-                          step="any"
-                          style={{ width: 120 }}
-                          value={draftPolicyLimitMib}
-                          onChange={e => setDraftPolicyLimitMib(e.target.value)}
-                          aria-label="Custom limit in MB"
+                          type="checkbox"
+                          role="switch"
+                          className="switch"
+                          checked={limited}
+                          disabled={policySaving !== null}
+                          onChange={e => void saveClipboardPolicy(false, "size_limit", e.target.checked)}
                         />
-                        <span style={{ fontSize: 11, color: "var(--ink-3)" }}>MB custom limit</span>
-                        <button type="submit" className="btn xs">Apply</button>
-                      </form>
+                      </label>
+                      {limited ? (
+                        <form
+                          style={{ display: "flex", gap: 6, alignItems: "center" }}
+                          onSubmit={e => {
+                            e.preventDefault();
+                            void saveClipboardPolicy(false);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            style={{ width: 120 }}
+                            value={draftPolicyLimitMib}
+                            onChange={e => {
+                              setDraftPolicyLimitMib(e.target.value);
+                              setPolicyError("");
+                            }}
+                            disabled={policySaving !== null}
+                            aria-invalid={!draftPolicy.policy}
+                            aria-label="Custom limit in MB"
+                          />
+                          <span style={{ fontSize: 11, color: "var(--ink-3)" }}>MB per clipboard item</span>
+                          <button type="submit" className="btn xs" disabled={!draftPolicy.policy || policySaving !== null}>Apply</button>
+                        </form>
+                      ) : (
+                        <small>Unlimited by size. Large attachments can use more data and storage.</small>
+                      )}
                     </div>
                   )}
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <button type="button" className="btn sm" disabled={policySaving !== null} onClick={() => void saveClipboardPolicy(true)}>
+                    <button type="button" className="btn sm" disabled={!draftPolicy.policy || policySaving !== null} onClick={() => void saveClipboardPolicy(true)}>
                       {policySaving === "circle" ? "Applying to Circle…" : "Apply to all paired devices"}
                     </button>
-                    {policyError && <small style={{ color: "var(--sig-rose)" }}>{policyError}</small>}
+                    {(policyError || draftPolicy.error) && <small role="alert" style={{ color: "var(--sig-rose)" }}>{policyError || draftPolicy.error}</small>}
                   </div>
                 </div>
 

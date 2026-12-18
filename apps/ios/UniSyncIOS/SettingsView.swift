@@ -5,31 +5,22 @@ struct SettingsView: View {
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
 
-    @State private var draftMode: ClipboardDownloadMode = .sizeLimit
-    @State private var draftLimitMiB: Int = 5
-    @State private var exactNonWholeLimitBytes: UInt64?
-    @State private var initializedDraft = false
+    @State private var draftLimitMiB = ClipboardDownloadPolicy.limitInput(ClipboardDownloadPolicy.defaultIOSLimitBytes)
     @State private var deviceNameDraft = ""
     @State private var relayURLDraft = ""
     @State private var relayTokenDraft = ""
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
-    private var draftPolicy: ClipboardDownloadPolicy {
-        switch draftMode {
-        case .off:
-            return ClipboardDownloadPolicy(mode: .off, limitBytes: 0)
-        case .textOnly:
-            return ClipboardDownloadPolicy(mode: .textOnly, limitBytes: 0)
-        case .sizeLimit:
-            if let exact = exactNonWholeLimitBytes {
-                return ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: exact)
-            }
-            return ClipboardDownloadPolicy(
-                mode: .sizeLimit,
-                limitBytes: UInt64(max(1, draftLimitMiB)) * ClipboardDownloadPolicy.mib
-            )
-        }
+    private var draftPolicy: ClipboardDownloadPolicy? {
+        let current = store.clipboardPolicyState.effective
+        guard current.mode == .sizeLimit, !current.isUnlimited else { return current }
+        guard let bytes = ClipboardDownloadPolicy.parseLimitMiB(draftLimitMiB) else { return nil }
+        return ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: bytes)
+    }
+
+    private var customLimit: UInt64 {
+        ClipboardDownloadPolicy.parseLimitMiB(draftLimitMiB) ?? ClipboardDownloadPolicy.defaultIOSLimitBytes
     }
 
     var body: some View {
@@ -170,7 +161,7 @@ struct SettingsView: View {
                 e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
             }
             .onAppear {
-                syncDraftFromStore(force: !initializedDraft)
+                syncDraftFromStore()
                 if deviceNameDraft.isEmpty { deviceNameDraft = store.deviceName }
                 if relayURLDraft.isEmpty { relayURLDraft = store.relayURL }
                 store.refreshClipboardPolicy()
@@ -183,7 +174,7 @@ struct SettingsView: View {
                 relayURLDraft = newURL
             }
             .onChange(of: store.clipboardPolicyState) { _, _ in
-                syncDraftFromStore(force: true)
+                syncDraftFromStore()
             }
         }
     }
@@ -229,7 +220,16 @@ struct SettingsView: View {
             }
             .padding(.vertical, 4)
 
-            Picker("Clipboard download rule", selection: $draftMode) {
+            Picker("Clipboard download rule", selection: Binding(
+                get: { state.effective.mode },
+                set: { mode in
+                    guard mode != state.effective.mode else { return }
+                    let bytes = mode == .sizeLimit ? customLimit : 0
+                    store.updateClipboardDownloadPolicy(
+                        ClipboardDownloadPolicy(mode: mode, limitBytes: bytes), applyToCircle: false
+                    )
+                }
+            )) {
                 ForEach(ClipboardDownloadMode.allCases) { mode in
                     Text(mode.title).tag(mode)
                 }
@@ -237,94 +237,55 @@ struct SettingsView: View {
             .tint(appearance.accent.fg(for: effectiveScheme))
             .id("policyPicker-\(appearance.accent.rawValue)-\(effectiveScheme)")
             .accessibilityIdentifier("settings.policy.modePicker")
-            .onChange(of: draftMode) { _, newMode in
-                if newMode == .sizeLimit && draftLimitMiB < 1 {
-                    draftLimitMiB = 5
-                }
-                if initializedDraft && draftPolicy.normalized != store.clipboardPolicyState.effective.normalized {
-                    store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: false)
-                }
-            }
+            .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
 
-            Text(draftMode.descriptionText(automaticClipboardSync: store.automaticClipboardSync))
+            Text(state.effective.mode.descriptionText(automaticClipboardSync: store.automaticClipboardSync))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
-            if draftMode == .sizeLimit {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Maximum attachment size")
-                            .font(.subheadline)
-                        Spacer()
-                        Text(ClipboardDownloadPolicy.formatLimit(draftPolicy.limitBytes))
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .accessibilityIdentifier("settings.policy.limitValue")
+            if state.effective.mode == .sizeLimit {
+                Toggle("Set a custom limit", isOn: Binding(
+                    get: { !state.effective.isUnlimited },
+                    set: { enabled in
+                        let bytes = enabled ? customLimit : ClipboardDownloadPolicy.unlimitedBytes
+                        store.updateClipboardDownloadPolicy(
+                            ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: bytes), applyToCircle: false
+                        )
                     }
+                ))
+                .accessibilityIdentifier("settings.policy.customLimit")
+                .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(ClipboardDownloadPolicy.presetMiBValues, id: \.self) { mb in
-                                let selected = exactNonWholeLimitBytes == nil && draftLimitMiB == mb
-                                Button("\(mb) MB") {
-                                    exactNonWholeLimitBytes = nil
-                                    draftLimitMiB = mb
-                                    store.updateClipboardDownloadPolicy(
-                                        ClipboardDownloadPolicy(
-                                            mode: .sizeLimit,
-                                            limitBytes: UInt64(max(1, mb)) * ClipboardDownloadPolicy.mib
-                                        ),
-                                        applyToCircle: false
-                                    )
-                                }
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .foregroundStyle(
-                                    selected
-                                        ? appearance.accent.onSolid(for: effectiveScheme)
-                                        : UniSyncTokens.color("text.primary", effectiveScheme)
-                                )
-                                .background(
-                                    selected
-                                        ? appearance.accent.solid(for: effectiveScheme)
-                                        : UniSyncTokens.color("surface.overlay", effectiveScheme),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(selected ? .isSelected : [])
+                if state.effective.isUnlimited {
+                    Text("Unlimited by size. Large attachments can use more data and storage.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    HStack {
+                        TextField("Limit in MB", text: $draftLimitMiB)
+                            .keyboardType(.decimalPad)
+                            .accessibilityIdentifier("settings.policy.limitValue")
+                        Text("MB per item").foregroundStyle(.secondary)
+                        Button("Save") {
+                            if let draftPolicy {
+                                store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: false)
                             }
                         }
+                        .buttonStyle(.borderless)
+                        .disabled(draftPolicy == nil || draftPolicy == state.effective)
                     }
-
-                    Stepper(
-                        value: Binding(
-                            get: { draftLimitMiB },
-                            set: { newValue in
-                                exactNonWholeLimitBytes = nil
-                                let clamped = max(1, min(1024, newValue))
-                                draftLimitMiB = clamped
-                                store.updateClipboardDownloadPolicy(
-                                    ClipboardDownloadPolicy(
-                                        mode: .sizeLimit,
-                                        limitBytes: UInt64(clamped) * ClipboardDownloadPolicy.mib
-                                    ),
-                                    applyToCircle: false
-                                )
-                            }
-                        ),
-                        in: 1...1024
-                    ) {
-                        Text("Custom limit: \(draftLimitMiB) MB")
-                            .font(.footnote.monospacedDigit())
+                    .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
+                    if draftPolicy == nil {
+                        Text("Enter a positive size in MB, at least 1 byte and below 8 PB.")
+                            .font(.footnote)
+                            .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                     }
-                    .frame(minHeight: 44)
                 }
-                .padding(.vertical, 4)
             }
 
             VStack(alignment: .leading, spacing: 10) {
                 applyCircleButton
-                    .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
+                    .disabled(draftPolicy == nil || store.savingPolicy || (store.nativeMode && !store.nativeReady))
 
                 if store.savingPolicy {
                     ProgressView("Saving clipboard rule…")
@@ -345,7 +306,7 @@ struct SettingsView: View {
         } header: {
             Text("Clipboard & Sync")
         } footer: {
-            Text("Changes apply immediately on this device. Larger attachments stay available on demand.")
+            Text("The limit applies to the combined size of each copied selection. Larger attachments stay available on demand.")
         }
     }
 
@@ -486,7 +447,7 @@ struct SettingsView: View {
 
     private var applyCircleButton: some View {
         Button {
-            store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: true)
+            if let draftPolicy { store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: true) }
         } label: {
             Text("Apply to all paired devices")
                 .multilineTextAlignment(.center)
@@ -496,27 +457,12 @@ struct SettingsView: View {
         .accessibilityIdentifier("settings.policy.applyCircle")
     }
 
-    private func syncDraftFromStore(force: Bool) {
-        guard force else { return }
-        initializedDraft = true
-        let effective = store.clipboardPolicyState.effective
-        draftMode = effective.mode
-        if effective.mode == .sizeLimit && effective.limitBytes > 0 {
-            if effective.limitBytes % ClipboardDownloadPolicy.mib == 0 {
-                exactNonWholeLimitBytes = nil
-                draftLimitMiB = max(1, Int(effective.limitBytes / ClipboardDownloadPolicy.mib))
-            } else {
-                exactNonWholeLimitBytes = effective.limitBytes
-                draftLimitMiB = max(1, Int((effective.limitBytes + ClipboardDownloadPolicy.mib - 1) / ClipboardDownloadPolicy.mib))
-            }
-        } else {
-            exactNonWholeLimitBytes = nil
-            let localBytes = store.clipboardPolicyState.local.limitBytes
-            if localBytes > 0 && localBytes % ClipboardDownloadPolicy.mib == 0 {
-                draftLimitMiB = max(1, Int(localBytes / ClipboardDownloadPolicy.mib))
-            } else {
-                draftLimitMiB = 5
-            }
+    private func syncDraftFromStore() {
+        let state = store.clipboardPolicyState
+        if let finite = [state.effective, state.local].first(where: { $0.mode == .sizeLimit && !$0.isUnlimited }) {
+            draftLimitMiB = ClipboardDownloadPolicy.limitInput(finite.limitBytes)
+        } else if ClipboardDownloadPolicy.parseLimitMiB(draftLimitMiB) == nil {
+            draftLimitMiB = ClipboardDownloadPolicy.limitInput(ClipboardDownloadPolicy.defaultIOSLimitBytes)
         }
     }
 }

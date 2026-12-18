@@ -1099,7 +1099,7 @@ mod tests {
             mac_default,
             ClipboardDownloadPolicy {
                 mode: ClipboardDownloadMode::SizeLimit,
-                limit_bytes: 50 * MIB,
+                limit_bytes: 100 * MIB,
             }
         );
 
@@ -1158,15 +1158,15 @@ mod tests {
         };
 
         let text = make_rec(3000, PasteType::Text, 5);
-        let img_50m = make_rec(3001, PasteType::Image, 50 * MIB);
-        let img_over = make_rec(3002, PasteType::Image, 50 * MIB + 1);
+        let img_100m = make_rec(3001, PasteType::Image, 100 * MIB);
+        let img_over = make_rec(3002, PasteType::Image, 100 * MIB + 1);
         let file_small = make_rec(3003, PasteType::File, 1024);
 
         assert!(!evaluate_remote_clipboard_policy(off, &text).should_apply());
         assert!(evaluate_remote_clipboard_policy(text_only, &text).should_apply());
-        assert!(!evaluate_remote_clipboard_policy(text_only, &img_50m).should_apply());
+        assert!(!evaluate_remote_clipboard_policy(text_only, &img_100m).should_apply());
         assert!(!evaluate_remote_clipboard_policy(text_only, &file_small).should_apply());
-        assert!(evaluate_remote_clipboard_policy(mac_default, &img_50m).should_apply());
+        assert!(evaluate_remote_clipboard_policy(mac_default, &img_100m).should_apply());
         assert!(!evaluate_remote_clipboard_policy(mac_default, &img_over).should_apply());
 
         // >64 KiB spilled Text/HTML/RTF carries a BlobRef + 8 KiB inline preview but is NOT a

@@ -1124,7 +1124,7 @@ export function QuickShelf({
 
     if (item.primary_type === "File") {
       const ext = item.file_name?.split(".").pop()?.toUpperCase().slice(0, 4) || "FILE";
-      const uncachedLarge = !item.blob_cached_locally && item.total_size_bytes > TEN_MB;
+      const uncached = !item.blob_cached_locally;
       return (
         <>
           <div
@@ -1165,13 +1165,13 @@ export function QuickShelf({
             className="mono trunc"
             style={{
               fontSize: 9,
-              color: uncachedLarge ? "var(--sig-amber)" : "var(--sig-em)",
+              color: uncached ? "var(--sig-amber)" : "var(--sig-em)",
             }}
           >
-            {uncachedLarge && originOffline
+            {uncached && originOffline
               ? `Needs ${item.origin_device_name} online · ${formatBytes(item.total_size_bytes)}`
-              : uncachedLarge
-                ? "Metadata-first (>10 MB)"
+              : uncached
+                ? "Available on demand"
                 : "Cached locally"}
           </div>
         </>

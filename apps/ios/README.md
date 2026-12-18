@@ -13,8 +13,8 @@ bash apps/ios/test-simulator.sh apps/ios/UniSync.xcodeproj "$PWD/target/release/
 - **Clipboard & Sync policy** (Settings → Clipboard & Sync) controls receiving-device behavior:
   - **Off (history only)**: syncs clipboard history only; never auto-downloads attachments or updates the system clipboard.
   - **Text and links only**: applies incoming text/links to `UIPasteboard.general` when there is no newer local clipboard revision; attachments remain manual.
-  - **Up to size limit** (iOS default **5 MiB**): auto-downloads eligible attachments within the limit (checked on this receiving device per copied item's total attachment bytes) and applies incoming text when there is no newer local copy.
-  - Choose **Use on this device** (local override) or **Apply to all paired devices** (propagates across the Circle, including devices previously set locally; a later local change overrides until a newer shared rule is applied).
+  - **Text + attachments** defaults to **100 MB** per copied selection. Turn off **Set a custom limit** for automatic downloads of any size, or enter a positive MB amount and tap **Save**. Existing local and shared rules are preserved.
+  - Choose **Save** for a local override or **Apply to all paired devices** (propagates across the Circle, including devices previously set locally; a later local change overrides until a newer shared rule is applied).
 - **Keep Offline**: images and files offer a persistent **Keep Offline** action in item details, context menus, and multi-select mode (`unisync_ios_keep_clipboard_item_offline`) alongside manual **Download**, **Open**, **Save to Files**, and **Share**.
 - **Truthful background transfer status**: when iOS moves UniSync to the background, active file transfers receive a bounded `beginBackgroundTask` grace window before UniSync stops the engine and releases ownership. Any transfer that cannot finish before iOS suspends the app is surfaced truthfully under **Interrupted by iOS** instead of remaining stuck as transferring.
 

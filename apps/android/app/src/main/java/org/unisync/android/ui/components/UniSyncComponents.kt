@@ -388,7 +388,7 @@ fun <T> SegmentedControl(
 fun deliveryReceiptSummary(state: DeliveryReceiptState): String = when (state) {
     is DeliveryReceiptState.Local -> "Saved locally on this device"
     is DeliveryReceiptState.Online -> "Delivered to ${state.acked} of ${state.total} devices"
-    is DeliveryReceiptState.SizeLimit -> "Held above auto-sync limit"
+    is DeliveryReceiptState.SizeLimit -> "Attachment available on demand"
     is DeliveryReceiptState.AllDevices -> "Delivered to all ${state.total} devices"
 }
 
@@ -396,7 +396,7 @@ fun deliveryReceiptSummary(state: DeliveryReceiptState): String = when (state) {
 fun deliveryReceiptPillLabel(state: DeliveryReceiptState): String = when (state) {
     is DeliveryReceiptState.Local -> "Local only"
     is DeliveryReceiptState.Online -> "${state.acked} of ${state.total}"
-    is DeliveryReceiptState.SizeLimit -> "Above limit"
+    is DeliveryReceiptState.SizeLimit -> "On demand"
     is DeliveryReceiptState.AllDevices -> "All ${state.total} devices"
 }
 

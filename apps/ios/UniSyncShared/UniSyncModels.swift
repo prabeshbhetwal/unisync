@@ -953,11 +953,9 @@ public extension PasteItem {
         if let localDeviceId, let originDeviceId, originDeviceId == localDeviceId {
             return false
         }
-        if let downloadPolicy {
-            let size = byteSize.map { UInt64(max(0, $0)) }
-            return !downloadPolicy.allowsAutoDownload(totalAttachmentBytes: size)
-        }
-        return true
+        guard let downloadPolicy, downloadPolicy.mode == .sizeLimit, downloadPolicy.isValid,
+              !downloadPolicy.isUnlimited, let byteSize, byteSize >= 0 else { return false }
+        return UInt64(byteSize) > downloadPolicy.limitBytes
     }
 
     /// Computes the truthful v2.0 `12pt` circular delivery receipt state from real `ackedPeerIds`,
@@ -1208,8 +1206,9 @@ public extension PasteItem {
                 return candidate
             }
         }
-        let mibCount = max(1, (bytes / ClipboardDownloadPolicy.mib) + 1)
-        return min(1024, mibCount) * ClipboardDownloadPolicy.mib
+        let mib = ClipboardDownloadPolicy.mib
+        let rounded = ((bytes + mib - 1) / mib) * mib
+        return min(rounded, ClipboardDownloadPolicy.unlimitedBytes - 1)
     }
 }
 

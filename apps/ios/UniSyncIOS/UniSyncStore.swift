@@ -309,6 +309,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func raiseAutoSyncLimit(to limitBytes: UInt64) {
+        let active = clipboardPolicyState.effective
+        guard active.mode == .sizeLimit, !active.isUnlimited,
+              limitBytes > active.limitBytes, limitBytes < ClipboardDownloadPolicy.unlimitedBytes else { return }
         let clamped = max(ClipboardDownloadPolicy.mib, limitBytes)
         updateClipboardDownloadPolicy(
             ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: clamped),
@@ -872,13 +875,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func updateClipboardDownloadPolicy(_ policy: ClipboardDownloadPolicy, applyToCircle: Bool) {
         let normalized = policy.normalized
+        guard normalized.isValid else {
+            policyError = "Enter a valid attachment size."
+            return
+        }
         policyError = nil
         policyStatusMessage = nil
 
         guard nativeMode else {
             let newShared = applyToCircle ? normalized : clipboardPolicyState.shared
             clipboardPolicyState = ClipboardDownloadPolicyState(
-                local: normalized,
+                local: applyToCircle ? clipboardPolicyState.local : normalized,
                 shared: newShared,
                 effective: normalized,
                 usesShared: applyToCircle
@@ -923,7 +930,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if let localDeviceID, let origin = item.originDeviceId, origin == localDeviceID {
             return true
         }
-        guard let bytes = item.byteSize, bytes >= 0 else { return false }
+        guard !nativeMode || policyLoaded, let bytes = item.byteSize, bytes >= 0 else { return false }
         return clipboardPolicyState.effective.allowsAutoDownload(totalAttachmentBytes: UInt64(bytes))
     }
 
@@ -976,7 +983,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     private func canAutoApplyRemotePaste(generation: Int) -> Bool {
         appActive && automaticClipboardSync && generation == automaticPasteGeneration
-            && clipboardPolicyState.effective.allowsAutoTextPaste
+            && (!nativeMode || policyLoaded) && clipboardPolicyState.effective.allowsAutoTextPaste
     }
 
     func keepItemOffline(_ item: PasteItem) async throws {

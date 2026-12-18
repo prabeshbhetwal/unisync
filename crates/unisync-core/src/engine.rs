@@ -3069,6 +3069,15 @@ impl UniSyncEngine {
                 .await?;
             let entries: Vec<FileEntry> = ciborium::from_reader(manifest_bytes.as_slice())
                 .map_err(|e| EngineError::State(format!("invalid spilled manifest: {e}")))?;
+            // The automatic download decision used the advertised total. Verify it
+            // before requesting any file from a separately fetched manifest.
+            let total = entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .try_fold(0u64, |sum, entry| sum.checked_add(entry.size_bytes));
+            if total != Some(blob.total_size_bytes) {
+                return Err(EngineError::State("spilled manifest size mismatch".into()));
+            }
             for entry in &entries {
                 validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
             }
