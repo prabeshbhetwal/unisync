@@ -1,7 +1,20 @@
 package org.unisync.android.ui.screens
 
+import android.view.WindowManager
+import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.clickable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -9,12 +22,34 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -100,8 +135,21 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     var scanner by remember { mutableStateOf(false) }
     val foreground = lifecycle == Lifecycle.State.RESUMED
     var pending by remember { mutableStateOf<String?>(null) }
+    var requests by remember { mutableStateOf(emptyList<JSONObject>()) }
 
-    LaunchedEffect(foreground) {
+    // The join field and the verification cards live in the Activity window.
+    // Keep it protected through onPause and never undo an existing secure flag.
+    val window = LocalActivity.current?.window
+    val protect = form == "join" || scanner || requests.isNotEmpty() || confirmation?.operation == "respond"
+    DisposableEffect(window, protect) {
+        val secure = WindowManager.LayoutParams.FLAG_SECURE
+        val added = protect && window != null && (window.attributes.flags and secure) == 0
+        if (added) window?.addFlags(secure)
+        onDispose { if (added) window?.clearFlags(secure) }
+    }
+
+    LaunchedEffect(lifecycle) {
+        if (lifecycle < Lifecycle.State.STARTED) scanner = false
         if (!foreground) {
             invite = null
             credential = ""
@@ -115,14 +163,16 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             try {
                 val result = teamsCall("state")
                 if (current != revision || busy) return@LaunchedEffect
-                val requests = result.rows("requests")
-                val waiting = requests.firstOrNull { !it.getBoolean("incoming") }?.getString("teamId")
+                val prompts = result.rows("requests")
+                val waiting = prompts.firstOrNull { !it.getBoolean("incoming") }?.getString("teamId")
                 val teams = result.rows("teams")
                 pending?.let { previous ->
                     if (waiting == null) {
                         if (teams.any { it.teamKey == previous }) {
                             selected = previous
                             form = ""
+                            credential = ""
+                            roomId = ""
                             actions.message("Joined team")
                         } else {
                             actions.message("Request ended without joining. Check with the host.")
@@ -132,6 +182,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 if (invite != null && teams.none { it.teamKey == invite?.teamKey && it.getBoolean("canInvite") }) {
                     invite = null
                 }
+                requests = prompts
                 pending = waiting
                 state = result
                 loadFailed = false
@@ -140,6 +191,8 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             } catch (_: Exception) {
                 if (current == revision) {
                     invite = null
+                    confirmation = null
+                    requests = emptyList()
                     loadFailed = true
                 }
             }
@@ -164,6 +217,9 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     }
                     "nearby" -> {
                         pending = command.args.teamKey
+                        if (lifecycle == Lifecycle.State.RESUMED) {
+                            requests = listOf(result.getJSONObject("request")) + requests.filter { it.getBoolean("incoming") }
+                        }
                         form = ""
                         credential = ""
                         roomId = ""
@@ -172,13 +228,17 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     "invite" -> if (lifecycle == Lifecycle.State.RESUMED) invite = result
                     "leave" -> selected = ""
                 }
-                actions.confirmFeedback()
-                if (command.success.isNotBlank()) actions.message(command.success)
+                if (lifecycle == Lifecycle.State.RESUMED) {
+                    actions.confirmFeedback()
+                    if (command.success.isNotBlank()) actions.message(command.success)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                actions.rejectFeedback()
-                actions.message(e.message ?: "Couldn’t complete this action. Try again.")
+                if (lifecycle == Lifecycle.State.RESUMED) {
+                    actions.rejectFeedback()
+                    actions.message(e.message ?: "Couldn’t complete this action. Try again.")
+                }
             } finally {
                 busy = false
                 revision++
@@ -187,15 +247,16 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     }
 
     val submit: (TeamCommand) -> Unit = { command ->
-        if (!busy) {
+        if (foreground && !busy && !loadFailed) {
             if (command.confirm != null) confirmation = command else run(command)
         }
     }
     if (scanner) {
         QrScannerScreen(
             onScanned = { value ->
+                if (!scanner || lifecycle != Lifecycle.State.RESUMED) return@QrScannerScreen
                 scanner = false
-                if (value.startsWith("unisync://team/v1/") && value.length <= 8192) {
+                if (value.startsWith("unisync://team/v1/") && value.encodeToByteArray().size <= 8192) {
                     credential = value
                     roomId = ""
                 } else actions.message("Scan a UniSync team invite.")
@@ -208,9 +269,8 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
 
     val teams = state?.rows("teams").orEmpty()
     val rooms = state?.rows("rooms").orEmpty()
-    val requests = state?.rows("requests").orEmpty()
     val team = teams.find { it.teamKey == selected } ?: teams.firstOrNull()
-    val enabled = !busy && !loadFailed && state != null
+    val enabled = foreground && !busy && !loadFailed && state != null
     LazyColumn(
         state = scroll,
         modifier = modifier.fillMaxSize().imePadding(),
@@ -249,7 +309,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             }
         }
         when (form) {
-            "create" -> item("create") { TeamCreation(enabled, submit) }
+            "create" -> item("create") { TeamCreation(enabled && pending == null, submit) }
             "join" -> {
                 item("join") {
                     TeamJoinForm(
@@ -301,14 +361,25 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 items(members, key = { "${team.teamKey}-${it.teamKey}" }) { member ->
                     TeamPerson(team, member, enabled, submit)
                 }
+                val host = team.getString("role") == "Host"
+                val canLeave = team.getBoolean("canLeaveDevice")
                 item("leave") {
-                    val host = team.getString("role") == "Host"
-                    val label = if (host) "Dissolve team" else "Leave team"
-                    TextButton(onClick = {
-                        val impact = if (host) "End ${team.titleText} for everyone?" else "Leave ${team.titleText} on this device?"
-                        submit(TeamCommand("leave", team.target().put("dissolve", host), if (host) "Team dissolved" else "Left team",
-                            label, "$impact Unpromoted Team Inbox items on this device will be deleted. Personal copies stay.", true))
-                    }, enabled = enabled) { Text(label, color = MaterialTheme.colorScheme.error) }
+                    Column {
+                        if (canLeave) {
+                            TextButton(onClick = {
+                                submit(TeamCommand("leave", team.target().put("dissolve", false), "Left team on this device",
+                                    "Leave on this device",
+                                    "Leave ${team.titleText} on this device? Other devices stay in the team. Unpromoted Team Inbox items here will be deleted. Personal copies stay.", true))
+                            }, enabled = enabled) { Text("Leave on this device") }
+                        }
+                        if (host) {
+                            TextButton(onClick = {
+                                submit(TeamCommand("leave", team.target().put("dissolve", true), "Team dissolved",
+                                    "Dissolve team",
+                                    "End ${team.titleText} for everyone on all devices? Unpromoted Team Inbox items on this device will be deleted. Personal copies stay.", true))
+                            }, enabled = enabled) { Text("Dissolve team", color = MaterialTheme.colorScheme.error) }
+                        }
+                    }
                 }
             } else if (enabled && pending == null) {
                 item("empty") {
@@ -405,7 +476,10 @@ private fun TeamCreation(enabled: Boolean, submit: (TeamCommand) -> Unit) {
             OutlinedTextField(monogram, { monogram = it.filter { c -> c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' }.take(2).uppercase() },
                 Modifier.fillMaxWidth(), enabled, singleLine = true, label = { Text("Initials (optional)") })
             TeamChoice("Duration", teamDurations, lifetime, enabled) { lifetime = it }
-            TeamChoice("Who can join", teamAccess, access, enabled) { access = it }
+            TeamChoice("Who can join", teamAccess, access, enabled) {
+                access = it
+                if (it == "locked") stealth = false
+            }
             if (access == "locked") {
                 TeamNote("A locked team cannot accept new members or issue invites.")
             } else {
@@ -441,14 +515,20 @@ private fun TeamJoinForm(
             Text("Join a team", style = MaterialTheme.typography.titleLarge)
             TeamNote("You’ll share your name ($profile) and device with the team. Use invites only from hosts you trust.")
             val isLink = credential.trim().startsWith("unisync://team/v1/")
+            val selectedRoom = if (roomId.isEmpty()) rooms.singleOrNull() else rooms.find { it.teamKey == roomId }
+            var tooLong by remember { mutableStateOf(false) }
             OutlinedTextField(
-                credential, { if (it.length <= 8192) edit(it) }, Modifier.fillMaxWidth(), enabled,
-                singleLine = true, label = { Text(if (isLink) "Team QR link ready" else "6-digit code or QR link") },
+                credential, {
+                    tooLong = it.encodeToByteArray().size > 8192
+                    edit(if (tooLong) "" else it)
+                }, Modifier.fillMaxWidth(), enabled,
+                singleLine = true, isError = tooLong, label = { Text(if (isLink) "Team QR link ready" else "6-digit code or QR link") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 visualTransformation = PasswordVisualTransformation(),
                 trailingIcon = { if (credential.isNotEmpty()) IconButton({ edit("") }) { Icon(UniSyncIcons.Close, "Clear invite") } }
             )
-            OutlinedButton(scan, Modifier.fillMaxWidth(), enabled) {
+            if (tooLong) Text("Invite too long. Enter a code or scan the QR again.", color = MaterialTheme.colorScheme.error)
+            OutlinedButton({ tooLong = false; scan() }, Modifier.fillMaxWidth(), enabled) {
                 Icon(UniSyncIcons.QrScanner, null)
                 Text("Scan team QR", Modifier.padding(start = 8.dp))
             }
@@ -460,9 +540,9 @@ private fun TeamJoinForm(
             }
             Button(onClick = {
                 val args = JSONObject().put("credential", credential.trim())
-                if (!isLink && roomId.isNotEmpty()) args.put("id", roomId)
+                if (!isLink) args.put("id", selectedRoom?.teamKey ?: return@Button)
                 submit(TeamCommand("join", args, "Joined team"))
-            }, enabled = enabled && credential.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+            }, enabled = enabled && credential.isNotBlank() && !tooLong && (isLink || selectedRoom != null), modifier = Modifier.fillMaxWidth()) {
                 Text("Join team")
             }
         }
@@ -492,8 +572,11 @@ private fun TeamVerification(p: JSONObject, team: String, enabled: Boolean, subm
         Text(if (incoming) "Join request · $team" else "Waiting for $team", style = MaterialTheme.typography.titleMedium)
         Text(if (incoming) "${p.titleText} · $device" else device)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(Modifier.clearAndSetSemantics {}, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                p.rows("tiles").chunked(2).forEach { pair ->
+            val tiles = p.rows("tiles")
+            Column(Modifier.clearAndSetSemantics {
+                contentDescription = tiles.joinToString(", ") { it.getString("description") }
+            }, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                tiles.chunked(2).forEach { pair ->
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         pair.forEach { tile ->
                             val background = Color(android.graphics.Color.parseColor(tile.getString("background")))
@@ -530,8 +613,8 @@ private fun TeamPerson(team: JSONObject, member: JSONObject, enabled: Boolean, s
     val trusted = member.getBoolean("trusted")
     val name = member.titleText
     fun target() = team.target().put("userId", member.teamKey)
-    UniSyncCard(Modifier.fillMaxWidth(), onClick = { expanded = !expanded }) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    UniSyncCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }, verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(if (self) "$name (you)" else name, style = MaterialTheme.typography.titleMedium)
                 TeamNote("${member.getString("role")} · ${member.getString("fingerprint")}")
