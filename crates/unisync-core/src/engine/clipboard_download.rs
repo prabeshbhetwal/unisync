@@ -21,6 +21,10 @@ pub struct ClipboardDownloadPolicyState {
 struct DeviceRule {
     policy: ClipboardDownloadPolicy,
     overrides: Option<HlcTimestamp>,
+    // An explicit local save can supersede an unreadable future rule without
+    // destroying its signed bytes or enabling downloads on the initial read.
+    #[serde(default)]
+    overrides_invalid: bool,
 }
 
 type ExchangeState = (CircleId, Option<HlcTimestamp>, Instant);
@@ -60,6 +64,32 @@ fn signed_rule_bytes(
     Ok(bytes)
 }
 
+// Manifest metadata is pulled in memory, unlike its streamed files. Bound
+// it independently even for manual downloads and unlimited rules.
+const MAX_MANIFEST_BYTES: u64 = 8 * MIB;
+
+pub(super) fn spilled_manifest(record: &PasteRecord) -> Result<Option<&BlobRef>, &'static str> {
+    let mut reps = record
+        .representations
+        .iter()
+        .filter(|rep| rep.mime_type == super::SPILLED_MANIFEST_MIME);
+    let Some(rep) = reps.next() else {
+        return Ok(None);
+    };
+    let blob = rep.blob_ref.as_ref().ok_or("missing spilled manifest")?;
+    if reps.next().is_some()
+        || record.primary_type != PasteType::File
+        || rep.rep_type != PasteType::File
+        || rep.size_bytes != blob.total_size_bytes
+        || !(1..=MAX_MANIFEST_BYTES).contains(&blob.total_size_bytes)
+        || !blob.file_manifest.is_empty()
+        || rep.inline_data.is_some()
+    {
+        return Err("invalid or oversized spilled manifest");
+    }
+    Ok(Some(blob))
+}
+
 fn attachment(record: &PasteRecord) -> Option<(&BlobRef, u64)> {
     if record.is_deleted || !matches!(record.primary_type, PasteType::File | PasteType::Image) {
         return None;
@@ -76,8 +106,18 @@ fn attachment(record: &PasteRecord) -> Option<(&BlobRef, u64)> {
             .filter(|entry| !entry.is_dir)
             .try_fold(0u64, |total, entry| total.checked_add(entry.size_bytes))?
     };
-    (bytes == blob.total_size_bytes && bytes == rep.size_bytes && bytes == record.total_size_bytes)
-        .then_some((blob, bytes))
+    if bytes != blob.total_size_bytes || bytes != rep.size_bytes || bytes != record.total_size_bytes
+    {
+        return None;
+    }
+    let manifest = spilled_manifest(record).ok()?;
+    if manifest.is_some() && !blob.file_manifest.is_empty() {
+        return None;
+    }
+    Some((
+        blob,
+        bytes.checked_add(manifest.map_or(0, |m| m.total_size_bytes))?,
+    ))
 }
 
 impl UniSyncEngine {
@@ -103,33 +143,85 @@ impl UniSyncEngine {
         &self,
         circle: CircleId,
     ) -> Result<Option<SignedClipboardDownloadPolicy>, StorageError> {
-        self.read_clipboard_rule(&shared_rule_key(circle))
+        // Never broadcast a malformed rule or let it block a valid replacement.
+        match self.saved_shared_rule(circle) {
+            Err(StorageError::Cbor(_)) => Ok(None),
+            result => result,
+        }
+    }
+
+    fn saved_shared_rule(
+        &self,
+        circle: CircleId,
+    ) -> Result<Option<SignedClipboardDownloadPolicy>, StorageError> {
+        let rule =
+            self.read_clipboard_rule::<SignedClipboardDownloadPolicy>(&shared_rule_key(circle))?;
+        if rule
+            .as_ref()
+            .is_some_and(|rule| !rule.policy.is_valid() || rule.signature.len() != 64)
+        {
+            return Err(StorageError::Cbor("invalid shared clipboard rule".into()));
+        }
+        Ok(rule)
     }
 
     fn default_clipboard_rule(&self) -> ClipboardDownloadPolicy {
         ClipboardDownloadPolicy::for_platform(self.config.read().expect("cfg lock").platform)
     }
 
-    fn clipboard_policy_state(
-        &self,
-        circle: Option<CircleId>,
-    ) -> Result<ClipboardDownloadPolicyState, StorageError> {
+    fn saved_local_rule(&self) -> Result<DeviceRule, StorageError> {
         let local = self
             .read_clipboard_rule::<DeviceRule>(LOCAL_RULE)?
             .unwrap_or(DeviceRule {
                 policy: self.default_clipboard_rule(),
                 overrides: None,
+                overrides_invalid: false,
             });
-        let shared = match circle {
-            Some(circle) => self.shared_clipboard_rule(circle)?,
-            None => None,
-        };
-        // A broken saved rule must not quietly enable the new default.
-        if !local.policy.is_valid() || shared.as_ref().is_some_and(|rule| !rule.policy.is_valid()) {
-            return Err(StorageError::Cbor(
-                "invalid saved clipboard download rule".into(),
-            ));
+        if !local.policy.is_valid() {
+            return Err(StorageError::Cbor("invalid local clipboard rule".into()));
         }
+        Ok(local)
+    }
+
+    fn save_shared_rule(
+        &self,
+        circle: CircleId,
+        rule: &SignedClipboardDownloadPolicy,
+    ) -> Result<(), StorageError> {
+        // A damaged local override must fail closed until a valid replacement
+        // actually arrives. Keep its fallback private if this device leaves.
+        let repair = match self.saved_local_rule() {
+            Ok(local) if local.overrides_invalid => Some(local.policy),
+            Ok(_) => None,
+            Err(StorageError::Cbor(_)) => Some(ClipboardDownloadPolicy {
+                mode: ClipboardDownloadMode::Off,
+                limit_bytes: 0,
+            }),
+            Err(error) => return Err(error),
+        };
+        self.write_clipboard_rule(&shared_rule_key(circle), rule)?;
+        if let Some(policy) = repair {
+            self.write_clipboard_rule(
+                LOCAL_RULE,
+                &DeviceRule {
+                    policy,
+                    overrides: None,
+                    overrides_invalid: false,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn clipboard_policy_state(
+        &self,
+        circle: Option<CircleId>,
+    ) -> Result<ClipboardDownloadPolicyState, StorageError> {
+        let local = self.saved_local_rule()?;
+        let shared = match circle.map(|id| self.saved_shared_rule(id)).transpose() {
+            Err(StorageError::Cbor(_)) if local.overrides_invalid => None,
+            result => result?.flatten(),
+        };
         let active = shared
             .as_ref()
             .filter(|rule| local.overrides != Some(rule.revision));
@@ -179,7 +271,10 @@ impl UniSyncEngine {
             .lock()
             .expect("clipboard rule lock");
         let (circle, _) = self.circle_id_and_epoch()?;
-        let current = self.shared_clipboard_rule(circle)?;
+        let (current, overrides_invalid) = match self.saved_shared_rule(circle) {
+            Err(StorageError::Cbor(_)) => (None, true),
+            result => (result?, false),
+        };
         if apply_to_circle {
             if let Some(current) = current {
                 self.clock.observe(current.revision);
@@ -188,8 +283,8 @@ impl UniSyncEngine {
             let signature = self
                 .identity
                 .sign(&signed_rule_bytes(circle, revision, policy)?);
-            self.write_clipboard_rule(
-                &shared_rule_key(circle),
+            self.save_shared_rule(
+                circle,
                 &SignedClipboardDownloadPolicy {
                     revision,
                     policy,
@@ -203,6 +298,7 @@ impl UniSyncEngine {
                 &DeviceRule {
                     policy,
                     overrides: current.map(|rule| rule.revision),
+                    overrides_invalid,
                 },
             )?;
         }
@@ -248,7 +344,7 @@ impl UniSyncEngine {
             &signed_rule_bytes(circle, rule.revision, rule.policy)?,
             &rule.signature,
         )?;
-        self.write_clipboard_rule(&shared_rule_key(circle), &rule)?;
+        self.save_shared_rule(circle, &rule)?;
         self.clock.observe(rule.revision);
         self.clipboard_policy_changed();
         self.replica_wake.notify_one();
@@ -304,12 +400,52 @@ impl UniSyncEngine {
         }
     }
 
+    /// Use the platform's file offer for images too large to safely decode
+    /// into one or more native bitmap formats. The stored/wire record stays
+    /// an image. Derive a safe filename locally, ignoring untrusted paths.
+    pub fn large_image_file(record: &PasteRecord) -> Option<PasteRecord> {
+        if record.primary_type != PasteType::Image {
+            return None;
+        }
+        let image = record
+            .representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::Image)?;
+        let blob = image.blob_ref.as_ref()?;
+        if blob.total_size_bytes <= DEFAULT_LOCAL_REF_THRESHOLD_BYTES {
+            return None;
+        }
+        let ext = match image.mime_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/tiff" => "tiff",
+            "image/bmp" => "bmp",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "bin",
+        };
+        let mut file = record.clone();
+        file.primary_type = PasteType::File;
+        let mut rep = image.clone();
+        rep.rep_type = PasteType::File;
+        rep.inline_data = None;
+        if let Some(blob) = &mut rep.blob_ref {
+            blob.file_manifest.clear();
+            blob.file_name = Some(format!("image-{}.{ext}", record.id));
+        }
+        file.representations = vec![rep];
+        Some(file)
+    }
+
     /// A policy is checked against the complete copied selection, including every file in a group.
     pub fn can_auto_download_clipboard(&self, record: &PasteRecord) -> bool {
         attachment(record).is_some_and(|(_, bytes)| {
-            self.clipboard_download_policy()
-                .effective
-                .allows_attachment(bytes)
+            let budget = self.config.read().expect("cfg lock").max_storage_bytes;
+            bytes <= budget
+                && self
+                    .clipboard_download_policy()
+                    .effective
+                    .allows_attachment(bytes)
         })
     }
 
@@ -431,9 +567,10 @@ impl UniSyncEngine {
             let Ok(item) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
                 continue;
             };
-            if !self
-                .storage
-                .is_clipboard_item_retained_or_undoable(item, undo_cutoff)?
+            if self.storage.detach_evicted_cache(item, &entry.path())?
+                || !self
+                    .storage
+                    .is_clipboard_item_retained_or_undoable(item, undo_cutoff)?
             {
                 std::fs::remove_dir_all(entry.path())?;
                 continue;
@@ -446,7 +583,10 @@ impl UniSyncEngine {
                         rec.representations
                             .first()
                             .and_then(|r| r.blob_ref.as_ref())
-                            .map(|b| !b.file_manifest.is_empty() && b.file_manifest.iter().all(|e| e.is_dir))
+                            .map(|b| {
+                                !b.file_manifest.is_empty()
+                                    && b.file_manifest.iter().all(|e| e.is_dir)
+                            })
                     })
                     .unwrap_or(false);
             if keep_empty_dir_bundle {
@@ -481,7 +621,9 @@ impl UniSyncEngine {
                 self.storage.finish_clipboard_download(item, false, 0)?;
                 continue;
             };
+            let budget = self.config.read().expect("cfg lock").max_storage_bytes;
             if !self.can_auto_download_clipboard(&record)
+                || !self.storage.fits_download_budget(bytes, budget)?
                 || record.origin_device_id == self.device_id()
                 || !self.storage.is_clipboard_item_visible(item)?
             {
@@ -533,5 +675,70 @@ impl UniSyncEngine {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn corrupt_clipboard_rules_fail_closed_but_allow_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(super::super::transfer_recovery_tests::config(
+            dir.path(),
+            "rules",
+        ))
+        .await
+        .unwrap();
+        let circle = engine.circle_id_and_epoch().unwrap().0;
+        let key = shared_rule_key(circle);
+        let unlimited = ClipboardDownloadPolicy::UNLIMITED;
+        let off = ClipboardDownloadMode::Off;
+        assert!(engine
+            .set_clipboard_download_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::SizeLimit,
+                    limit_bytes: 1 << 53
+                },
+                true
+            )
+            .is_err());
+        engine
+            .set_clipboard_download_policy(unlimited, true)
+            .unwrap();
+        let signed = engine.shared_clipboard_rule(circle).unwrap().unwrap();
+        let mut invalid = signed.clone();
+        invalid.policy.limit_bytes = 0;
+        engine.write_clipboard_rule(&key, &invalid).unwrap();
+        assert_eq!(engine.clipboard_download_policy().effective.mode, off);
+        assert!(engine.shared_clipboard_rule(circle).unwrap().is_none());
+        engine.accept_clipboard_rule(circle, signed).unwrap();
+        assert_eq!(engine.clipboard_download_policy().effective, unlimited);
+
+        let future = r#"{"policy":{"mode":"future","limit_bytes":0}}"#;
+        engine.storage.write_config(LOCAL_RULE, future).unwrap();
+        assert_eq!(engine.clipboard_download_policy().effective.mode, off);
+        engine
+            .set_clipboard_download_policy(unlimited, false)
+            .unwrap();
+        engine.storage.write_config(&key, future).unwrap();
+        assert_eq!(engine.clipboard_download_policy().effective.mode, off);
+        assert_eq!(
+            engine
+                .set_clipboard_download_policy(unlimited, false)
+                .unwrap()
+                .effective,
+            unlimited
+        );
+        engine.storage.write_config(LOCAL_RULE, future).unwrap();
+        assert_eq!(engine.clipboard_download_policy().effective.mode, off);
+        let state = engine
+            .set_clipboard_download_policy(unlimited, true)
+            .unwrap();
+        assert!(state.uses_shared);
+        assert_eq!(state.local.mode, off);
+        assert_eq!(state.effective, unlimited);
+        engine.shutdown();
     }
 }

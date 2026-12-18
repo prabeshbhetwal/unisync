@@ -197,6 +197,7 @@ pub async fn stage_items_for_drag(
     for (idx, item_id) in item_ids.iter().enumerate() {
         state.overlays.require_visible_content()?;
         let rec = state.record(item_id)?;
+        let rec = unisync_core::UniSyncEngine::large_image_file(&rec).unwrap_or(rec);
         match rec.primary_type {
             PasteType::File => {
                 state.overlays.require_visible_content()?;

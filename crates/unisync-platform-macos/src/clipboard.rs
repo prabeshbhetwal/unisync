@@ -788,6 +788,8 @@ pub async fn write_record_to_pasteboard_with_staging(
 ) -> Result<i64, PlatformError> {
     let origin_tag = record.id.to_string();
 
+    let file_image = UniSyncEngine::large_image_file(record);
+    let record = file_image.as_ref().unwrap_or(record);
     let change_count = match record.primary_type {
         PasteType::File => {
             Ok(register_lazy_remote_files(engine, record, staging_root)?.change_count)
@@ -1623,8 +1625,10 @@ async fn run_remote_paste_applier(
                             continue;
                         }
 
+                        let file_image = UniSyncEngine::large_image_file(&record);
+                        let native_record = file_image.as_ref().unwrap_or(&record);
                         let Some(prepared) = session
-                            .while_active(prepare_passive_macos_remote_write(&engine, &record))
+                            .while_active(prepare_passive_macos_remote_write(&engine, native_record))
                             .await else { continue };
                         let prepared = match prepared {
                             Ok(prepared) => prepared,
@@ -1665,7 +1669,7 @@ async fn run_remote_paste_applier(
                             let write_res = match prepared {
                                 PreparedMacosRemoteWrite::File => register_lazy_remote_files_inner(
                                     &engine,
-                                    &record,
+                                    native_record,
                                     staging_root.clone(),
                                     true,
                                 )

@@ -1785,6 +1785,8 @@ async fn prepare_clipboard_write_async(
         ));
     }
 
+    let file_image = UniSyncEngine::large_image_file(rec);
+    let rec = file_image.as_ref().unwrap_or(rec);
     // File record: passive remote arrivals keep delayed CF_HDROP so zero bytes transfer until Ctrl+V;
     // explicit user Copy/Auto-paste eagerly stages the verified file bundle so failures report
     // accurately and Auto-paste never races delayed rendering.

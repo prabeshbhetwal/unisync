@@ -234,6 +234,20 @@ async fn eligible_files_cache_and_large_items_keep_history_without_automatic_dow
     payload_blob.file_manifest.clear();
     payload_blob.total_size_bytes = 1;
     assert!(phone.can_auto_download_clipboard(&understated));
+    let mut oversized = understated.clone();
+    let meta = &mut oversized.representations[1];
+    meta.size_bytes = 65_536;
+    meta.blob_ref.as_mut().unwrap().total_size_bytes = 65_536;
+    assert!(!phone.can_auto_download_clipboard(&oversized));
+    let meta = &mut oversized.representations[1];
+    meta.size_bytes = 64 * MIB;
+    meta.blob_ref.as_mut().unwrap().total_size_bytes = 64 * MIB;
+    assert!(phone
+        .stage_file_bundle(&oversized, phone_dir.path())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("oversized spilled manifest"));
     let stage = phone_dir.path().join("understated");
     let error = phone
         .stage_file_bundle(&understated, &stage)
@@ -344,4 +358,117 @@ async fn ios_preserves_legacy_limit_then_streams_in_chunks_when_unlimited() {
     .expect("chunked automatic download to disk");
     ios.shutdown();
     host.shutdown();
+}
+
+#[tokio::test]
+async fn large_image_streams_from_encrypted_capture_and_gc_retains_history() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let mut sender = config(src.path(), PlatformKind::Windows);
+    let mut receiver = config(dst.path(), PlatformKind::Ios);
+    sender.local_ref_threshold_bytes = MIB;
+    receiver.local_ref_threshold_bytes = MIB;
+    let host = UniSyncEngine::start(sender).await.unwrap();
+    let phone = UniSyncEngine::start(receiver).await.unwrap();
+    pair(&host, &phone).await;
+    let len = if std::env::var_os("UNISYNC_QA_LARGE_FILES").is_some() {
+        100 * MIB
+    } else {
+        MIB + 17
+    };
+    let image = host
+        .capture_local_image(
+            vec![17; len as usize],
+            "image/png".into(),
+            None,
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let blob = image.representations[0].blob_ref.as_ref().unwrap();
+    assert!(host.blob_store().has_blob(&blob.blob_hash));
+    assert!(phone.can_auto_download_clipboard(&image));
+    let mut large = image.clone();
+    let rep = &mut large.representations[0];
+    rep.mime_type = "image/tiff".into();
+    let large_blob = rep.blob_ref.as_mut().unwrap();
+    large_blob.total_size_bytes = 70 * MIB;
+    large_blob.file_name = Some("../untrusted.exe".into());
+    let offer = UniSyncEngine::large_image_file(&large).unwrap();
+    assert_eq!(offer.primary_type, unisync_protocol::PasteType::File);
+    assert_eq!(
+        offer.representations[0]
+            .blob_ref
+            .as_ref()
+            .unwrap()
+            .file_name,
+        Some(format!("image-{}.tiff", image.id))
+    );
+    assert_eq!(large.primary_type, unisync_protocol::PasteType::Image);
+    timeout(Duration::from_secs(240), async {
+        while !phone.bundle_available(blob) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("image automatically streamed to disk");
+    let paths = phone.storage().local_ref_paths(&blob.blob_hash).unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(std::fs::metadata(&paths[0]).unwrap().len(), len);
+    if let Some(file) = UniSyncEngine::large_image_file(&image) {
+        let staged = phone
+            .stage_file_bundle(&file, &dst.path().join("paste"))
+            .await
+            .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(std::fs::metadata(&staged[0]).unwrap().len(), len);
+        std::fs::remove_file(&staged[0]).unwrap();
+    }
+    phone.set_retention_policy(86_400_000, len - 1);
+    phone.run_gc().unwrap();
+    assert!(has_history(&phone, &image));
+    assert!(!phone.bundle_available(blob));
+    assert!(!paths[0].exists());
+    assert!(!phone.can_auto_download_clipboard(&image));
+    host.shutdown();
+    phone.shutdown();
+}
+
+#[tokio::test]
+async fn low_memory_process_leaves_pending_download_for_main_app() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let host = UniSyncEngine::start(config(src.path(), PlatformKind::Windows))
+        .await
+        .unwrap();
+    let main = config(dst.path(), PlatformKind::Ios);
+    let mut extension = main.clone();
+    extension.enable_clipboard_download_worker = false;
+    let phone = UniSyncEngine::start(extension).await.unwrap();
+    pair(&host, &phone).await;
+    let image = host
+        .capture_local_image(
+            vec![42; 256],
+            "image/png".into(),
+            None,
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let blob = image.representations[0].blob_ref.as_ref().unwrap();
+    wait_for("metadata in extension", || has_history(&phone, &image)).await;
+    sleep(Duration::from_millis(2300)).await;
+    assert!(!phone.bundle_available(blob));
+    phone.shutdown();
+    drop(phone);
+    let phone = UniSyncEngine::start(main).await.unwrap();
+    wait_for("queued image in main app", || phone.bundle_available(blob)).await;
+    host.shutdown();
+    phone.shutdown();
 }

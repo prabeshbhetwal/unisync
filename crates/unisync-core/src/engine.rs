@@ -119,6 +119,8 @@ pub struct EngineConfig {
     pub os_version: String,
     pub app_version: String,
     pub bind_addr: SocketAddr,
+    /// Short-lived extension processes leave pending downloads for the full app.
+    pub enable_clipboard_download_worker: bool,
     pub enable_mdns: bool,
     pub enable_iroh: bool,
     pub relay_url: Option<String>,
@@ -172,6 +174,7 @@ impl EngineConfig {
             os_version: std::env::consts::OS.to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_QUIC_PORT),
+            enable_clipboard_download_worker: true,
             enable_mdns: true,
             enable_iroh: true,
             relay_url: None,
@@ -752,7 +755,9 @@ impl UniSyncEngine {
 
         engine.start_connectivity();
         engine.start_team_mdns();
-        engine.start_clipboard_download_worker();
+        if config.enable_clipboard_download_worker {
+            engine.start_clipboard_download_worker();
+        }
 
         // Spawn direct QUIC incoming accept loop
         {
@@ -3039,11 +3044,8 @@ impl UniSyncEngine {
             .find(|r| r.rep_type == PasteType::File && r.mime_type != SPILLED_MANIFEST_MIME)
             .and_then(|r| r.blob_ref.as_ref())
             .ok_or_else(|| EngineError::State("missing file representation".into()))?;
-        let spilled_manifest_ref = record
-            .representations
-            .iter()
-            .find(|r| r.rep_type == PasteType::File && r.mime_type == SPILLED_MANIFEST_MIME)
-            .and_then(|r| r.blob_ref.as_ref());
+        let spilled_manifest_ref = clipboard_download::spilled_manifest(record)
+            .map_err(|reason| EngineError::State(reason.into()))?;
 
         // Resolve manifest entries: inline or pulled from spilled CBOR manifest blob.
         let resolved_manifest: Vec<FileEntry> = if !blob.file_manifest.is_empty() {
