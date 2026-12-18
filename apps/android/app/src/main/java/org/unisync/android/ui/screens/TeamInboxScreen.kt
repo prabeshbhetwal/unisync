@@ -25,11 +25,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -95,15 +99,18 @@ private class Delivery(json: JSONObject) {
         else -> status.replace('_', ' ').replaceFirstChar { it.uppercase() }
     }
 
-    fun args(item: InboxItem? = null) = JSONObject().put("dispatchId", id).apply {
-        if (item != null) put("itemId", item.id)
+    fun args(item: InboxItem? = null) = JSONObject().put("dispatchId", id).put("teamId", teamId).apply {
+        if (item != null) put("itemId", item.id) else put("offeredAt", time)
     }
+
+    fun matches(other: Delivery) = id == other.id && teamId == other.teamId && time == other.time
 }
 
 private data class InboxSnapshot(
     val offers: List<Delivery> = emptyList(),
     val bundles: List<Delivery> = emptyList(),
-    val history: List<Delivery> = emptyList()
+    val history: List<Delivery> = emptyList(),
+    val canPromote: Boolean = false
 )
 
 private data class InboxDetail(val delivery: Delivery, val item: InboxItem, val body: JSONObject, val image: ImageBitmap?)
@@ -125,18 +132,81 @@ private fun previewImage(encoded: String): ImageBitmap? {
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
 }
 
-// Only the explicit Copy action stages bytes for FileProvider. A sender name
-// never becomes a local path, and viewing never creates a plaintext file.
-private suspend fun stageInboxImage(context: Context, encoded: String) = withContext(Dispatchers.IO) {
-    val bytes = Base64.decode(encoded, Base64.DEFAULT)
-    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    val mime = checkNotNull(options.outMimeType)
-    check(options.outWidth > 0 && options.outHeight > 0 && mime.startsWith("image/"))
-    val directory = File(context.cacheDir, "clipboard-items/team").apply { mkdirs() }
-    val file = File.createTempFile("image-", "." + mime.substringAfter('/').filter(Char::isLetterOrDigit), directory)
-    file.writeBytes(bytes)
-    ClipData("Team image", arrayOf(mime), ClipData.Item(LocalAttachment(file, mime).uri(context)))
+// A FileProvider URI needs to survive switching to the paste destination. Only a
+// successful clipboard write gets that short lifetime. Everything else is discarded.
+private object InboxImages {
+    private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private data class Published(val file: File, val dispatchId: String, val itemId: String)
+    @Volatile private var published: Published? = null
+    private val staging = mutableSetOf<File>()
+
+    private fun directory(context: Context) = File(context.cacheDir, "clipboard-items/team")
+
+    fun sweep(context: Context, deliveries: List<Delivery>? = null, replace: Boolean = false) {
+        val current = published
+        if (current != null && (replace || deliveries?.none { bundle ->
+                bundle.id == current.dispatchId && bundle.items.any { it.id == current.itemId }
+            } == true)) {
+            published = null
+        }
+        val folder = directory(context)
+        // Never remove a copy still being written, even during a rapid screen change.
+        cleanup.launch {
+            synchronized(staging) {
+                folder.listFiles()?.forEach { file ->
+                    if (file.isFile && file != published?.file && file !in staging) file.delete()
+                }
+            }
+        }
+    }
+
+    suspend fun copy(context: Context, encoded: String, shown: InboxDetail, stillVisible: () -> Boolean): Boolean {
+        var temporary: File? = null
+        var committed = false
+        sweep(context)
+        try {
+            val clip = withContext(Dispatchers.IO) {
+                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                val mime = checkNotNull(options.outMimeType)
+                check(options.outWidth > 0 && options.outHeight > 0 && mime.startsWith("image/"))
+                val extension = mime.substringAfter('/').filter(Char::isLetterOrDigit).ifEmpty { "png" }
+                val folder = directory(context).apply { mkdirs() }
+                val file = synchronized(staging) {
+                    File.createTempFile("image-", ".$extension", folder).also {
+                        staging.add(it)
+                        temporary = it
+                    }
+                }
+                file.writeBytes(bytes)
+                ClipData("Team image", arrayOf(mime), ClipData.Item(LocalAttachment(file, mime).uri(context)))
+            }
+            if (!stillVisible()) return false
+            val recheck = shown.delivery.args(shown.item).put("consent", true)
+                .put("reveal", shown.item.sensitive).put("checkOnly", true)
+            if (!inboxRequest("copy", recheck).getBoolean("allowed")) return false
+            val remaining = shown.delivery.expires?.let { it - System.currentTimeMillis() } ?: 60_000L
+            if (!stillVisible() || remaining <= 0L) return false
+            context.writeOwnedClip(clip, sensitive = shown.item.sensitive)
+            val copy = Published(checkNotNull(temporary), shown.delivery.id, shown.item.id)
+            published = copy
+            committed = true
+            cleanup.launch {
+                delay(minOf(60_000L, remaining))
+                copy.file.delete()
+            }
+            sweep(context)
+            return true
+        } finally {
+            temporary?.let { file ->
+                withContext(NonCancellable + Dispatchers.IO) {
+                    synchronized(staging) { staging.remove(file) }
+                    if (!committed) file.delete()
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -157,13 +227,23 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     var actionError by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
 
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+    val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    var privacyEpoch by remember { mutableIntStateOf(0) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        privacyEpoch++
         prompt = null
         detail = null
         inspected = null
     }
 
-    LaunchedEffect(lifecycle, tab, refresh, busy) {
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { InboxImages.sweep(context) }
+    DisposableEffect(context) {
+        InboxImages.sweep(context)
+        onDispose { InboxImages.sweep(context) }
+    }
+
+    LaunchedEffect(lifecycle, tab, refresh, busy, version) {
         if (busy) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
@@ -172,21 +252,32 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     snapshot = InboxSnapshot(
                         data.rows("offers").map(::Delivery),
                         data.rows("bundles").map(::Delivery),
-                        data.rows("history").map(::Delivery)
+                        data.rows("history").map(::Delivery),
+                        data.optBoolean("canPromote")
                     )
-                    if (snapshot.offers.none { it.id == inspected?.id }) inspected = null
-                    if (snapshot.bundles.none { it.items.any { row -> row.id == detail?.item?.id } }) detail = null
+                    inspected = inspected?.takeIf { shown -> snapshot.offers.any { it.matches(shown) } }
+                    detail = detail?.let { shown ->
+                        val bundle = snapshot.bundles.firstOrNull { it.matches(shown.delivery) } ?: return@let null
+                        bundle.items.firstOrNull { it.id == shown.item.id && it.sensitive == shown.item.sensitive }
+                            ?.let { shown.copy(delivery = bundle, item = it) }
+                    }
+                    if (tab == InboxTab.Inbox) InboxImages.sweep(context, snapshot.bundles)
                     failed = false
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     failed = true
-                    snapshot = InboxSnapshot()
+                    // Keep redacted rows through transient outages, but don't keep a
+                    // revealed item on screen when its membership can't be verified.
                     detail = null
                     inspected = null
+                    prompt = null
                 }
                 loading = false
-                delay(8_000)
+                val expiry = (snapshot.offers + snapshot.bundles).mapNotNull { it.expires }.minOrNull()
+                val untilExpiry = expiry?.minus(System.currentTimeMillis()) ?: 30_000L
+                val interval = if (detail != null || inspected != null) 8_000L else 30_000L
+                delay(if (failed) 8_000L else untilExpiry.coerceIn(1_000L, interval))
             }
         }
     }
@@ -213,15 +304,18 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     }
 
     fun save(delivery: Delivery, selected: List<InboxItem>) {
+        if (!snapshot.canPromote) return
         val label = if (selected.size == 1) "this item" else "these ${selected.size} items"
         prompt = InboxPrompt("Save to Personal?", "Add $label to your personal history. Your paired devices may sync a copy.", "Save") {
             perform {
+                var missing = false
                 for (item in selected) {
-                    inboxRequest("promote", delivery.args(item).put("consent", true).put("reveal", item.sensitive))
+                    val result = inboxRequest("promote", delivery.args(item).put("consent", true).put("reveal", item.sensitive))
+                    if (!result.optBoolean("attachmentAvailable", true)) missing = true
                 }
                 detail = null
                 actions.confirmFeedback()
-                actions.message("Saved to Personal")
+                actions.message(if (missing) "Saved to Personal. Some attachments are unavailable." else "Saved to Personal")
             }
         }
     }
@@ -238,9 +332,12 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
 
     fun view(delivery: Delivery, item: InboxItem) {
         perform {
+            val epoch = privacyEpoch
             val data = inboxRequest("view", delivery.args(item).put("reveal", item.sensitive))
             val image = withContext(Dispatchers.Default) { data.optional("image")?.let(::previewImage) }
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            if (data.has("image")) data.put("image", true) // Release the encoded image after downsampling.
+            if (epoch == privacyEpoch && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                snapshot = snapshot.copy(canPromote = data.optBoolean("canPromote"))
                 detail = InboxDetail(delivery, item, data, image)
             }
         }
@@ -304,8 +401,9 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             OfferCard(revealed ?: offer, revealed != null, busy, onInspect = {
                 if (revealed != null) inspected = null
                 else perform {
+                    val epoch = privacyEpoch
                     val data = inboxRequest("inspectOffer", offer.args().put("reveal", true))
-                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) inspected = Delivery(data)
+                    if (privacyEpoch == epoch && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) inspected = Delivery(data)
                 }
             }, onAccept = { respond(offer, it) }, onDecline = {
                 prompt = InboxPrompt("Decline this offer?", "None of these items will be received.", "Decline") { respond(offer, null) }
@@ -329,17 +427,17 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                             Text(if (item.sensitive) "Inspect" else "View")
                         }
                         if (!item.read) {
-                            UniSyncIconButton(UniSyncIcons.Check, "Mark as read", {
+                            IconButton(enabled = !busy, onClick = {
                                 perform {
                                     inboxRequest("read", delivery.args(item))
                                     actions.message("Marked as read")
                                 }
-                            })
+                            }) { Icon(UniSyncIcons.Check, contentDescription = "Mark as read") }
                         }
                     }
                 }
                 val unsaved = delivery.items.filterNot { it.saved }
-                if (unsaved.size > 1 && unsaved.none { it.sensitive }) {
+                if (snapshot.canPromote && unsaved.size > 1 && unsaved.none { it.sensitive }) {
                     OutlinedButton(onClick = { save(delivery, unsaved) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                         Text("Save all to Personal")
                     }
@@ -369,13 +467,14 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 }
                 Text("${delivery.sender} · ${delivery.team} · ${absoluteTime(delivery.time)}", style = MaterialTheme.typography.bodySmall)
                 if (item.sensitive) UniSyncPill("Sensitive item", style = PillStyle.WARNING, icon = UniSyncIcons.ShieldIdle)
+                shown.body.optional("note")?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                 shown.image?.let { Image(it, "Shared image", Modifier.fillMaxWidth().heightIn(max = 340.dp)) }
                 if (shown.image == null && shown.body.has("image")) Text("This image can’t be previewed on this device.")
                 shown.body.optional("notice")?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 val text = shown.body.optional("text") ?: shown.body.optional("preview") ?: shown.body.optional("ocr")
                 if (text != null) {
-                    Text(text, Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                    Text(text, Modifier.fillMaxWidth(),
                         fontFamily = if (shown.body.optBoolean("code")) FontFamily.Monospace else FontFamily.Default)
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -383,13 +482,21 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     Button(modifier = Modifier.fillMaxWidth(), enabled = !busy, onClick = {
                         perform {
                             val data = inboxRequest("copy", delivery.args(item).put("consent", true).put("reveal", item.sensitive))
-                            val image = data.optional("image")?.let { stageInboxImage(context, it) }
-                            if (detail === shown && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                                if (image != null) context.writeOwnedClip(image, sensitive = item.sensitive)
-                                else context.writeTextClip("UniSync", data.getString("text"), sensitive = item.sensitive)
+                            fun current() = detail === shown && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                                (delivery.expires == null || delivery.expires > System.currentTimeMillis())
+                            if (!current()) return@perform
+                            val image = data.optional("image")
+                            val copied = if (image != null) {
+                                InboxImages.copy(context, image, shown, ::current)
+                            } else {
+                                context.writeTextClip("UniSync", data.getString("text"), sensitive = item.sensitive)
+                                InboxImages.sweep(context, replace = true)
+                                true
+                            }
+                            if (copied) {
                                 detail = null
                                 actions.confirmFeedback()
-                                actions.message("Copied")
+                                actions.message(if (image != null) "Image copied for up to one minute" else "Copied")
                             }
                         }
                     }) {
@@ -400,8 +507,12 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         })
                     }
                 }
-                OutlinedButton(onClick = { save(delivery, listOf(item)) }, enabled = !busy && !item.saved, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (item.saved) "Saved to Personal" else "Save to Personal")
+                if (!item.saved && !snapshot.canPromote) {
+                    Text("Personal is unavailable in this Space or on this device.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    OutlinedButton(onClick = { save(delivery, listOf(item)) }, enabled = !busy && !item.saved, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (item.saved) "Saved" else "Save to Personal")
+                    }
                 }
                 TextButton(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
                     prompt = InboxPrompt("Dismiss from inbox?", "This removes the item from your inbox. Saved copies will stay in Personal.", "Dismiss") {
@@ -441,7 +552,7 @@ private fun OfferCard(
     offer: Delivery, revealed: Boolean, busy: Boolean, onInspect: () -> Unit,
     onAccept: (Set<String>) -> Unit, onDecline: () -> Unit
 ) {
-    var chosen by remember(offer.id, offer.items.map { it.id }) { mutableStateOf(offer.items.map { it.id }.toSet()) }
+    var chosen by remember(offer.id, offer.teamId, offer.time, offer.items.map { it.id }) { mutableStateOf(offer.items.map { it.id }.toSet()) }
     UniSyncCard(Modifier.fillMaxWidth(), borderColor = UniSyncTheme.colors.accent.border) {
         DeliveryHeader(offer)
         if (offer.items.any { it.sensitive }) {

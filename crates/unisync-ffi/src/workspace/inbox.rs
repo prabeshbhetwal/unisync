@@ -1,11 +1,15 @@
 //! Team Inbox stays isolated. No operation takes a caller-supplied path or blob hash.
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use unisync_core::{
-    now_unix_ms, TeamArrivalOfferSnapshot, TeamDispatchDirection, TeamInboxBundle,
-    TeamInboxItemRow, TeamOfferAction, UniSyncEngine, SPILLED_MANIFEST_MIME,
+    now_unix_ms, SpaceScope, TeamArrivalOfferSnapshot, TeamCircleStatus, TeamCircleView,
+    TeamDispatchDirection, TeamDispatchItemDecision, TeamDispatchRow, TeamDispatchStatus,
+    TeamInboxBundle, TeamInboxItemRow, TeamOfferAction, UniSyncEngine, SPILLED_MANIFEST_MIME,
 };
 use unisync_protocol::{
     DispatchId, PasteRepresentation, PasteType, SpaceId, DEFAULT_MAX_INLINE_BYTES,
@@ -13,7 +17,9 @@ use unisync_protocol::{
 use uuid::Uuid;
 
 const GONE: &str = "This item is no longer in your Team Inbox.";
-const OFFER_GONE: &str = "This offer expired or has already been answered.";
+const OFFER_GONE: &str = "This offer is no longer available.";
+const PERSONAL_UNAVAILABLE: &str =
+    "Personal is unavailable. Check your Space and Work Safe settings.";
 const BLOB_ERROR: &str = "The attachment is missing or failed verification.";
 const DATABASE_ERROR: &str = "Couldn’t load your Team Inbox. Try refreshing.";
 
@@ -22,6 +28,104 @@ fn id(args: &Value, key: &str) -> Result<Uuid, String> {
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| "Invalid Team Inbox ID.".into())
+}
+
+fn personal_available(engine: &UniSyncEngine) -> bool {
+    let state = engine.get_spaces_state();
+    !state.work_safe
+        && (!state.enabled || state.active_scope != SpaceScope::Work)
+        && engine.local_allowed_spaces() & SpaceId::Personal.bit_mask() != 0
+}
+
+// A historical dispatch or retained promoted row is not authorization. Check both ends
+// of this exact route against the live team roster, including the owning user of each device.
+fn authorized_route(
+    engine: &UniSyncEngine,
+    teams: &[TeamCircleView],
+    row: &TeamDispatchRow,
+) -> bool {
+    if row.direction != TeamDispatchDirection::Incoming
+        || row.recipient_device_id != engine.device_id()
+        || row.recipient_user_id != engine.user_identity().user_id
+        || row.sender_device_id == row.recipient_device_id
+    {
+        return false;
+    }
+    teams.iter().any(|team| {
+        let member = |user, device| {
+            team.members
+                .iter()
+                .any(|m| m.user_id == user && m.devices.iter().any(|d| d.device_id == device))
+        };
+        team.team_circle_id == row.team_circle_id
+            && team.status == TeamCircleStatus::Active
+            && team.expires_at_ms.is_none_or(|t| t > now_unix_ms())
+            && member(row.recipient_user_id, row.recipient_device_id)
+            && member(row.sender_user_id, row.sender_device_id)
+    })
+}
+
+fn current_dispatch(
+    engine: &UniSyncEngine,
+    teams: &[TeamCircleView],
+    dispatch: DispatchId,
+    status: TeamDispatchStatus,
+) -> Result<Option<TeamDispatchRow>, String> {
+    Ok(engine
+        .storage()
+        .get_team_dispatch(dispatch)
+        .map_err(|_| DATABASE_ERROR)?
+        .filter(|row| {
+            row.status == status
+                && row.expires_at_ms.is_none_or(|t| t > now_unix_ms())
+                && authorized_route(engine, teams, row)
+        }))
+}
+
+fn valid_offer(
+    engine: &UniSyncEngine,
+    teams: &[TeamCircleView],
+    offer: &TeamArrivalOfferSnapshot,
+) -> Result<bool, String> {
+    let Some(row) = current_dispatch(
+        engine,
+        teams,
+        offer.dispatch_id,
+        TeamDispatchStatus::AwaitingConsent,
+    )?
+    else {
+        return Ok(false);
+    };
+    if row.team_circle_id != offer.team_circle_id
+        || row.sender_device_id != offer.sender_device_id
+        || row.sender_user_id != offer.sender_user_id
+        || row.expires_at_ms != offer.expires_at_ms
+        || row.note != offer.note
+        || row.total_items as usize != offer.items.len()
+        || offer.items.is_empty()
+        || offer.has_sensitive_items != offer.items.iter().any(|item| item.marked_sensitive)
+    {
+        return Ok(false);
+    }
+    // The in-memory snapshot can outlive its database entry after revocation or replacement.
+    let saved = engine
+        .storage()
+        .list_dispatch_items(offer.dispatch_id)
+        .map_err(|_| DATABASE_ERROR)?;
+    let by_index: HashMap<_, _> = offer.items.iter().map(|i| (i.item_index, i)).collect();
+    Ok(saved.len() == offer.items.len()
+        && by_index.len() == saved.len()
+        && saved.iter().all(|stored| {
+            stored.decision == TeamDispatchItemDecision::Pending
+                && by_index.get(&stored.item_index).is_some_and(|item| {
+                    item.team_item_id == stored.team_item_id
+                        && item.primary_type == stored.primary_type
+                        && item.marked_sensitive == stored.sender_overridden_secret
+                        && item.total_size_bytes == stored.total_size_bytes
+                        && item.preview_text == stored.title_preview
+                        && item.file_name.as_ref() == stored.summary.file_names.first()
+                })
+        }))
 }
 
 fn summary(id: Uuid, kind: PasteType, size: u64, sensitive: bool, title: &str) -> Value {
@@ -63,7 +167,7 @@ fn primary(row: &TeamInboxItemRow) -> Option<&PasteRepresentation> {
         .find(|r| r.rep_type == row.primary_type && r.mime_type != SPILLED_MANIFEST_MIME)
 }
 
-fn bundle_json(bundle: &TeamInboxBundle) -> Value {
+fn bundle_json(bundle: &TeamInboxBundle, hide_note: bool) -> Value {
     let items = bundle
         .items
         .iter()
@@ -90,7 +194,7 @@ fn bundle_json(bundle: &TeamInboxBundle) -> Value {
         "team": bundle.team_circle_name, "sender": bundle.sender_display_name,
         "device": bundle.sender_device_name, "time": bundle.received_at_ms,
         "expires": bundle.expires_at_ms, "items": items,
-        "note": bundle.note.as_deref().filter(|_| !bundle.has_sensitive_items)
+        "note": bundle.note.as_deref().filter(|_| !hide_note)
     })
 }
 
@@ -99,16 +203,14 @@ fn bundle_json(bundle: &TeamInboxBundle) -> Value {
 fn history(engine: &UniSyncEngine) -> Result<Value, String> {
     let storage = engine.storage();
     let mut recent = Vec::new();
-    for team in storage
-        .list_team_circles(false)
-        .map_err(|_| DATABASE_ERROR)?
-    {
+    let teams = engine.list_team_circles().map_err(|_| DATABASE_ERROR)?;
+    for team in &teams {
         let rows = storage
             .list_recent_team_dispatches(team.team_circle_id, 200)
             .map_err(|_| DATABASE_ERROR)?;
         for row in rows
             .into_iter()
-            .filter(|r| r.direction == TeamDispatchDirection::Incoming)
+            .filter(|r| authorized_route(engine, &teams, r))
         {
             recent.push((row.updated_at_ms, json!({
                 "id": row.dispatch_id.0.to_string(), "teamId": team.team_circle_id.to_hex(),
@@ -154,26 +256,43 @@ fn decision(
     }
 }
 
-fn current_item(engine: &UniSyncEngine, args: &Value) -> Result<TeamInboxItemRow, String> {
-    let dispatch = DispatchId(id(args, "dispatchId")?);
+fn valid_item(row: &TeamInboxItemRow, dispatch: &TeamDispatchRow) -> bool {
+    row.dispatch_id == dispatch.dispatch_id
+        && row.team_circle_id == dispatch.team_circle_id
+        && row.sender_user_id == dispatch.sender_user_id
+        && !row.is_dismissed
+        && row.expires_at_ms.is_none_or(|t| t > now_unix_ms())
+        && row.payload.team_item_id == row.team_item_id
+        && row.primary_type == row.payload.primary_type
+        && row.content_hash == row.payload.content_hash
+        && row.payload.validate_file_paths().is_ok()
+}
+
+fn current_item(
+    engine: &UniSyncEngine,
+    args: &Value,
+) -> Result<(TeamInboxItemRow, TeamDispatchRow), String> {
+    let dispatch_id = DispatchId(id(args, "dispatchId")?);
     let item = id(args, "itemId")?;
-    // Same live, non-dismissed window as list_team_inbox. Never resolve an
-    // arbitrary hash, saved_file_dir, or a Personal item through this API.
+    let teams = engine.list_team_circles().map_err(|_| DATABASE_ERROR)?;
+    let dispatch = current_dispatch(
+        engine,
+        &teams,
+        dispatch_id,
+        TeamDispatchStatus::AcceptedVerified,
+    )?
+    .ok_or(GONE)?;
+    if args["teamId"] != dispatch.team_circle_id.to_hex() {
+        return Err(GONE.into());
+    }
+    // The keyed storage lookup includes dismissed and expired rows. Check both here.
     let row = engine
         .storage()
-        .list_team_inbox_items(None, false, now_unix_ms(), 200, 0)
+        .get_team_inbox_item(item)
         .map_err(|_| DATABASE_ERROR)?
-        .into_iter()
-        .find(|row| row.team_item_id == item && row.dispatch_id == dispatch)
+        .filter(|row| valid_item(row, &dispatch))
         .ok_or(GONE)?;
-    if row.payload.team_item_id != item
-        || row.primary_type != row.payload.primary_type
-        || row.content_hash != row.payload.content_hash
-        || row.payload.validate_file_paths().is_err()
-    {
-        return Err("This delivery could not be verified.".into());
-    }
-    Ok(row)
+    Ok((row, dispatch))
 }
 
 fn bytes(engine: &UniSyncEngine, rep: &PasteRepresentation) -> Result<Vec<u8>, String> {
@@ -270,7 +389,7 @@ fn content(engine: &UniSyncEngine, row: &TeamInboxItemRow, copying: bool) -> Res
 }
 
 fn item_action(engine: &UniSyncEngine, op: &str, args: &Value) -> Result<Value, String> {
-    let row = current_item(engine, args)?;
+    let (row, dispatch) = current_item(engine, args)?;
     let item = row.team_item_id;
     if matches!(op, "promote" | "copy") && args["consent"] != true {
         return Err("Confirm before copying or saving this item.".into());
@@ -286,32 +405,45 @@ fn item_action(engine: &UniSyncEngine, op: &str, args: &Value) -> Result<Value, 
             json!({"changed": engine.dismiss_team_inbox_item(item).map_err(|_| DATABASE_ERROR)?}),
         ),
         "view" => {
-            let result = match content(engine, &row, false) {
+            let mut result = match content(engine, &row, false) {
                 Ok(data) => data,
                 Err(message) => {
                     json!({"notice": message, "canCopy": false, "preview": row.title_preview})
                 }
             };
+            if args["reveal"] == true && row.marked_sensitive {
+                result["note"] = json!(dispatch.note);
+            }
+            result["canPromote"] = json!(personal_available(engine));
             engine
                 .mark_team_inbox_read(item)
                 .map_err(|_| DATABASE_ERROR)?;
             Ok(result)
         }
+        // Image decoding or FileProvider staging can take time. Clients recheck the live
+        // route just before publishing without moving a second full image across the bridge.
+        "copy" if args["checkOnly"] == true => Ok(json!({"allowed": true})),
         "copy" => content(engine, &row, true),
         "promote" => {
+            // Consent is specific to Personal. Never silently reroute a save to Work.
+            if !personal_available(engine) {
+                return Err(PERSONAL_UNAVAILABLE.into());
+            }
             let paste = engine
                 .promote_team_item(item, Some(SpaceId::Personal))
                 .map_err(|_| "Couldn’t save to Personal.")?;
-            if row
+            let available = row
                 .payload
                 .representations
                 .iter()
                 .filter_map(|r| r.blob_ref.as_ref())
-                .any(|blob| !engine.bundle_available(blob))
-            {
-                return Err("Saved the clip, but its attachment is unavailable.".into());
-            }
-            Ok(json!({"pasteId": paste.to_string()}))
+                .all(|blob| engine.bundle_available(blob));
+            // The promotion is already committed. Report attachment loss without inviting
+            // another save or stopping the rest of an explicitly approved batch.
+            Ok(
+                json!({"pasteId": paste.to_string(), "attachmentAvailable": available,
+                "notice": (!available).then_some("Saved the clip, but its attachment is unavailable.")}),
+            )
         }
         _ => Err("Unknown Team Inbox action.".into()),
     }
@@ -324,13 +456,27 @@ pub(crate) async fn handle(
 ) -> Result<Value, String> {
     if matches!(op, "respond" | "inspectOffer") {
         let dispatch = DispatchId(id(&args, "dispatchId")?);
-        let offer = engine
-            .list_pending_team_offers()
-            .into_iter()
-            .find(|o| {
-                o.dispatch_id == dispatch && o.expires_at_ms.is_none_or(|t| t > now_unix_ms())
-            })
-            .ok_or(OFFER_GONE)?;
+        let check = engine.clone();
+        let offer = tokio::task::spawn_blocking(move || {
+            let offer = check
+                .list_pending_team_offers()
+                .into_iter()
+                .find(|o| o.dispatch_id == dispatch)
+                .ok_or(OFFER_GONE)?;
+            let teams = check.list_team_circles().map_err(|_| DATABASE_ERROR)?;
+            if !valid_offer(&check, &teams, &offer)? {
+                return Err(OFFER_GONE.to_string());
+            }
+            Ok(offer)
+        })
+        .await
+        .map_err(|_| DATABASE_ERROR)??;
+        if args["teamId"] != offer.team_circle_id.to_hex()
+            || args["offeredAt"].as_u64() != Some(offer.offered_at_ms)
+            || offer.expires_at_ms.is_some_and(|t| t <= now_unix_ms())
+        {
+            return Err(OFFER_GONE.into());
+        }
         if op == "inspectOffer" {
             return Ok(offer_json(&offer, args["reveal"] == true));
         }
@@ -344,12 +490,30 @@ pub(crate) async fn handle(
     let op = op.to_owned();
     tokio::task::spawn_blocking(move || match op.as_str() {
         "list" => {
-            let now = now_unix_ms();
-            let offers: Vec<_> = engine.list_pending_team_offers().iter()
-                .filter(|o| o.expires_at_ms.is_none_or(|t| t > now))
-                .map(|o| offer_json(o, false)).collect();
-            let bundles = engine.list_team_inbox(None).map_err(|_| DATABASE_ERROR)?;
-            Ok(json!({"offers": offers, "bundles": bundles.iter().map(bundle_json).collect::<Vec<_>>() }))
+            let teams = engine.list_team_circles().map_err(|_| DATABASE_ERROR)?;
+            let mut offers = Vec::new();
+            for offer in engine.list_pending_team_offers() {
+                if valid_offer(&engine, &teams, &offer)? {
+                    offers.push(offer_json(&offer, false));
+                }
+            }
+            let mut bundles = Vec::new();
+            for bundle in engine.list_team_inbox(None).map_err(|_| DATABASE_ERROR)? {
+                let Some(dispatch) = current_dispatch(&engine, &teams, bundle.dispatch_id, TeamDispatchStatus::AcceptedVerified)? else {
+                    continue;
+                };
+                if bundle.items.iter().all(|i| valid_item(&i.row, &dispatch)) {
+                    // A dismissed or skipped sensitive item must not unmask the dispatch note.
+                    let hide_note = bundle.has_sensitive_items || (bundle.note.is_some()
+                        && bundle.items.len() < dispatch.total_items as usize
+                        && engine.storage().list_dispatch_items(dispatch.dispatch_id)
+                            .map(|items| items.len() != dispatch.total_items as usize
+                                || items.iter().any(|i| i.sender_overridden_secret))
+                            .unwrap_or(true));
+                    bundles.push(bundle_json(&bundle, hide_note));
+                }
+            }
+            Ok(json!({"offers": offers, "bundles": bundles, "canPromote": personal_available(&engine)}))
         }
         "history" => history(&engine),
         "read" | "dismiss" | "view" | "copy" | "promote" => item_action(&engine, &op, &args),
@@ -360,10 +524,7 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unisync_core::{
-        CreateTeamCircleParams, EngineConfig, TeamArrivalOfferItem, TeamDispatchRow,
-        TeamDispatchStatus,
-    };
+    use unisync_core::{CreateTeamCircleParams, EngineConfig, TeamArrivalOfferItem};
     use unisync_protocol::{DeviceId, PlatformKind, TeamCircleId, TeamItemPayload, UserId};
 
     #[test]
@@ -478,7 +639,7 @@ mod tests {
             .unwrap();
         let mut events = receiver.subscribe();
         let call = |op: &'static str, args| handle(receiver.clone(), op, args);
-        for action in ["decline", "accept"] {
+        for action in ["decline", "accept", "revoked"] {
             let receipt = sender
                 .dispatch_team_batch(TeamDispatchPlan {
                     team_circle_id: team.team_circle_id,
@@ -509,17 +670,36 @@ mod tests {
             let offered = &pending["offers"][0];
             assert_eq!(offered["items"][0]["kind"], "Image");
             let image_id = &offered["items"][0]["id"];
-            let args = json!({"dispatchId": dispatch.0, "itemId": image_id, "consent": true});
+            let args = json!({"dispatchId": dispatch.0, "teamId": offered["teamId"], "itemId": image_id, "consent": true});
+            let mut response = json!({"dispatchId": dispatch.0, "teamId": offered["teamId"],
+                "offeredAt": offered["time"], "reveal": true, "action": "accept", "itemIds": [image_id]});
+            assert!(call("inspectOffer", response.clone()).await.is_ok());
+            if action == "revoked" {
+                receiver
+                    .storage()
+                    .wipe_team_circle_credentials(
+                        team.team_circle_id,
+                        TeamCircleStatus::Revoked,
+                        now_unix_ms(),
+                    )
+                    .unwrap();
+                let hidden = call("list", json!({})).await.unwrap();
+                assert_eq!(hidden["offers"], json!([]));
+                assert_eq!(hidden["bundles"], json!([]));
+                assert!(call("inspectOffer", response.clone()).await.is_err());
+                assert!(call("respond", response).await.is_err());
+                continue;
+            }
+            response["offeredAt"] = json!(0);
+            assert!(call("respond", response.clone()).await.is_err());
+            response["offeredAt"] = offered["time"].clone();
             assert!(call("copy", args.clone()).await.is_err());
-            assert!(call(
-                "respond",
-                json!({"dispatchId":dispatch.0,"action":"accept","itemIds":[]})
-            )
-            .await
-            .is_err());
-            let answer = json!({"dispatchId": dispatch.0, "action": action, "itemIds":[image_id]});
-            call("respond", answer.clone()).await.unwrap();
-            assert!(call("respond", answer).await.is_err());
+            response["itemIds"] = json!([]);
+            assert!(call("respond", response.clone()).await.is_err());
+            response["action"] = json!(action);
+            response["itemIds"] = json!([image_id]);
+            call("respond", response.clone()).await.unwrap();
+            assert!(call("respond", response).await.is_err());
             if action == "decline" {
                 assert_eq!(
                     call("history", json!({})).await.unwrap()["history"][0]["status"],
@@ -528,11 +708,15 @@ mod tests {
                 assert!(call("view", args).await.is_err());
                 continue;
             }
+            // Responding may refresh badges before delivery is complete.
             tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if matches!(events.recv().await.unwrap(), EngineEvent::TeamInboxChanged) {
-                        break;
-                    }
+                while !receiver
+                    .list_team_inbox(None)
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.dispatch_id == dispatch)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
@@ -549,7 +733,7 @@ mod tests {
             );
             assert!(call(
                 "copy",
-                json!({"dispatchId":dispatch.0,"itemId":offered["items"][1]["id"],"consent":true})
+                json!({"dispatchId":dispatch.0,"teamId":offered["teamId"],"itemId":offered["items"][1]["id"],"consent":true})
             )
             .await
             .is_err());
@@ -573,6 +757,17 @@ mod tests {
         let team = engine
             .create_team_circle(CreateTeamCircleParams::default())
             .unwrap();
+        let sender_dir = tempfile::tempdir().unwrap();
+        let sender = local_engine(&sender_dir, "Member").await;
+        sender
+            .join_team_circle_room_code(
+                team.team_circle_id,
+                engine.local_quic_addr(),
+                team.room_code.as_ref().unwrap(),
+            )
+            .await
+            .unwrap();
+        let sender_user = sender.user_identity().user_id;
         let now = now_unix_ms();
         let dispatch = DispatchId::new();
         let item = Uuid::now_v7();
@@ -585,16 +780,16 @@ mod tests {
                 batch_id: None,
                 team_circle_id: team.team_circle_id,
                 direction: TeamDispatchDirection::Incoming,
-                sender_user_id: UserId([1; 16]),
+                sender_user_id: sender_user,
                 sender_user_name: "Sender".into(),
-                sender_device_id: DeviceId([2; 16]),
+                sender_device_id: sender.device_id(),
                 sender_device_name: "Test".into(),
                 recipient_user_id: engine.user_identity().user_id,
                 recipient_user_name: "Fixture".into(),
                 recipient_device_id: engine.device_id(),
                 recipient_device_name: "Receiver".into(),
                 status: TeamDispatchStatus::AcceptedVerified,
-                note: None,
+                note: Some("synthetic hidden note".into()),
                 total_items: 1,
                 accepted_items: 1,
                 total_bytes: size,
@@ -610,7 +805,7 @@ mod tests {
             team_item_id: item,
             dispatch_id: dispatch,
             team_circle_id: team.team_circle_id,
-            sender_user_id: UserId([1; 16]),
+            sender_user_id: sender_user,
             sender_user_name: "Sender".into(),
             sender_device_name: "Test".into(),
             primary_type: PasteType::Text,
@@ -648,11 +843,13 @@ mod tests {
         let list = call("list", json!({})).await.unwrap();
         assert!(!list.to_string().contains("synthetic"));
         assert_eq!(list["bundles"][0]["items"][0]["read"], false);
-        let mut args = json!({"dispatchId": dispatch.0, "itemId": item});
+        let mut args = json!({"dispatchId": dispatch.0, "teamId":team.team_circle_id.to_hex(), "itemId": item});
         assert!(call("view", args.clone()).await.is_err());
         assert!(call("blob", json!({"hash":"arbitrary"})).await.is_err());
         args["reveal"] = json!(true);
-        assert_eq!(call("view", args.clone()).await.unwrap()["text"], text);
+        let revealed = call("view", args.clone()).await.unwrap();
+        assert_eq!(revealed["text"], text);
+        assert_eq!(revealed["note"], "synthetic hidden note");
         assert_eq!(call("read", args.clone()).await.unwrap()["changed"], false);
         for op in ["copy", "promote"] {
             assert!(call(op, args.clone()).await.is_err());
@@ -663,7 +860,22 @@ mod tests {
             .search_items(&Default::default())
             .unwrap()
             .is_empty());
+        engine.set_work_safe(true).unwrap();
+        assert_eq!(call("list", json!({})).await.unwrap()["canPromote"], false);
+        assert!(call("promote", args.clone()).await.is_err());
+        engine.set_work_safe(false).unwrap();
+        engine.set_active_space_scope(SpaceScope::Work).unwrap();
+        assert!(call("promote", args.clone()).await.is_err());
+        assert!(storage
+            .get_team_inbox_item(item)
+            .unwrap()
+            .unwrap()
+            .promoted_paste_id
+            .is_none());
+        engine.set_active_space_scope(SpaceScope::Personal).unwrap();
+        assert_eq!(call("list", json!({})).await.unwrap()["canPromote"], true);
         let saved = call("promote", args.clone()).await.unwrap();
+        assert_eq!(saved["attachmentAvailable"], true);
         assert_eq!(call("promote", args.clone()).await.unwrap(), saved);
         let paste = id(&saved, "pasteId").unwrap();
         assert_eq!(
@@ -682,7 +894,58 @@ mod tests {
         row.expires_at_ms = Some(now - 1);
         storage.insert_team_inbox_item(&row, &team.name).unwrap();
         args["itemId"] = json!(row.team_item_id);
-        assert!(call("copy", args).await.is_err());
+        assert!(call("copy", args.clone()).await.is_err());
+        row.team_item_id = Uuid::now_v7();
+        row.payload.team_item_id = row.team_item_id;
+        row.expires_at_ms = None;
+        row.content_hash = [5; 32];
+        row.payload.content_hash = row.content_hash;
+        row.payload.representations[0].blob_ref = Some(unisync_protocol::BlobRef {
+            blob_hash: [6; 32],
+            total_size_bytes: size,
+            file_name: None,
+            image_width: None,
+            image_height: None,
+            thumbnail_bytes: None,
+            file_manifest: Vec::new(),
+        });
+        storage.insert_team_inbox_item(&row, &team.name).unwrap();
+        args["itemId"] = json!(row.team_item_id);
+        let mut check_copy = args.clone();
+        check_copy["checkOnly"] = json!(true);
+        assert_eq!(
+            call("copy", check_copy.clone()).await.unwrap(),
+            json!({"allowed": true})
+        );
+        let incomplete = call("promote", args.clone()).await.unwrap();
+        assert_eq!(incomplete["attachmentAvailable"], false);
+        assert!(incomplete["notice"].is_string());
+        assert!(id(&incomplete, "pasteId").is_ok());
+        engine
+            .revoke_team_member(team.team_circle_id, sender_user, None, None)
+            .await
+            .unwrap();
+        assert_eq!(call("list", json!({})).await.unwrap()["bundles"], json!([]));
+        assert_eq!(
+            call("history", json!({})).await.unwrap()["history"],
+            json!([])
+        );
+        assert!(call("copy", check_copy).await.is_err());
+        for op in ["view", "copy", "promote", "read", "dismiss"] {
+            assert!(call(op, args.clone()).await.is_err());
+        }
+        engine
+            .leave_team_circle(team.team_circle_id, true)
+            .await
+            .unwrap();
+        assert!(storage
+            .get_team_inbox_item(row.team_item_id)
+            .unwrap()
+            .unwrap()
+            .promoted_paste_id
+            .is_some());
+        assert!(call("view", args).await.is_err());
+        sender.shutdown();
         engine.shutdown();
     }
 }
