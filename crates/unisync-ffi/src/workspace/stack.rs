@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use unisync_core::UniSyncEngine;
-use unisync_protocol::{DeviceId, PasteRecord, PasteType, SpaceId};
+use unisync_protocol::{DeviceId, PasteRecord, PasteType};
 use uuid::Uuid;
 
 /// Maximum entries allowed in a single in-memory Copied Stack session.
@@ -535,22 +535,12 @@ fn parse_clip_uuid(raw: &str) -> Result<Uuid, String> {
 }
 
 // =============================================================================
-// Live engine resolution (zero stored content, Work Safe & expiry aware)
+// Live engine resolution (zero stored content, require_visible & expiry aware)
 // =============================================================================
 
 fn is_work_safe_active(engine: &UniSyncEngine) -> bool {
     let spaces = engine.get_spaces_state();
     spaces.enabled && spaces.work_safe
-}
-
-fn is_clip_work_safe_hidden(engine: &UniSyncEngine, clip_id: Uuid, work_safe: bool) -> bool {
-    if !work_safe {
-        return false;
-    }
-    match engine.get_item_space_info(clip_id) {
-        Ok(info) => info.space_id == SpaceId::Personal && !info.is_bridged,
-        Err(_) => true,
-    }
 }
 
 fn build_device_name_map(engine: &UniSyncEngine) -> HashMap<DeviceId, String> {
@@ -585,19 +575,75 @@ fn is_record_expired_otp(rec: &PasteRecord, now_ms: u64) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvisibleReason {
+    /// Storage reports the clip exists and is not deleted, tombstoned, or expired, so
+    /// `crate::workspace::require_visible` rejected it due to Spaces scope or Work Safe
+    /// (including Personal bridges excluded under Work Safe).
+    SpaceOrWorkSafeHidden,
+    ExpiredOtp,
+    ExpiredNonOtp,
+    /// Missing, globally deleted (`is_deleted = 1`), or locally tombstoned (`local_only_deleted = 1`).
+    MissingOrDeleted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipCandidateStatus {
     Valid { is_otp: bool },
     MissingOrDeleted,
     ExpiredOtp,
-    WorkSafeHidden,
+    SpaceOrWorkSafeHidden,
 }
 
+/// Classifies why `crate::workspace::require_visible(engine, clip_id)` rejected `clip_id`,
+/// using `engine.storage().is_clipboard_item_visible(clip_id)` to separate deleted/tombstoned/
+/// expired storage states from Spaces-scope / Work-Safe hiding without ever bypassing the gate.
+fn classify_invisible_clip(
+    engine: &UniSyncEngine,
+    clip_id: Uuid,
+    now_ms: u64,
+) -> Result<InvisibleReason, String> {
+    let storage_visible = engine
+        .storage()
+        .is_clipboard_item_visible(clip_id)
+        .map_err(|e| format!("storage_error: {e}"))?;
+    if storage_visible {
+        return Ok(InvisibleReason::SpaceOrWorkSafeHidden);
+    }
+
+    let rec = engine
+        .storage()
+        .get_item(clip_id)
+        .map_err(|e| format!("storage_error: {e}"))?;
+    if let Some(rec) = rec.filter(|r| !r.is_deleted) {
+        if rec.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
+            if rec.otp_info.is_some() {
+                return Ok(InvisibleReason::ExpiredOtp);
+            }
+            return Ok(InvisibleReason::ExpiredNonOtp);
+        }
+    }
+    Ok(InvisibleReason::MissingOrDeleted)
+}
+
+/// Mandatory visibility classification gate for every stack operation.
+/// Always calls `crate::workspace::require_visible(engine, clip_id)` first.
 fn classify_clip(
     engine: &UniSyncEngine,
     clip_id: Uuid,
     now_ms: u64,
-    work_safe: bool,
 ) -> Result<ClipCandidateStatus, String> {
+    if crate::workspace::require_visible(engine, clip_id).is_err() {
+        return match classify_invisible_clip(engine, clip_id, now_ms)? {
+            InvisibleReason::SpaceOrWorkSafeHidden => {
+                Ok(ClipCandidateStatus::SpaceOrWorkSafeHidden)
+            }
+            InvisibleReason::ExpiredOtp => Ok(ClipCandidateStatus::ExpiredOtp),
+            InvisibleReason::ExpiredNonOtp | InvisibleReason::MissingOrDeleted => {
+                Ok(ClipCandidateStatus::MissingOrDeleted)
+            }
+        };
+    }
+
     let rec = engine
         .storage()
         .get_item(clip_id)
@@ -605,9 +651,6 @@ fn classify_clip(
     let Some(rec) = rec.filter(|r| !r.is_deleted) else {
         return Ok(ClipCandidateStatus::MissingOrDeleted);
     };
-    if is_clip_work_safe_hidden(engine, clip_id, work_safe) {
-        return Ok(ClipCandidateStatus::WorkSafeHidden);
-    }
     if is_record_expired_otp(&rec, now_ms) {
         return Ok(ClipCandidateStatus::ExpiredOtp);
     }
@@ -616,6 +659,46 @@ fn classify_clip(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn redacted_item_dto(
+    entry_id: &str,
+    clip_id: Uuid,
+    enqueued_at_ms: u64,
+    position: usize,
+    stale: bool,
+    work_safe_hidden: bool,
+    is_otp: bool,
+    is_expired: bool,
+) -> StackItemDto {
+    StackItemDto {
+        entry_id: entry_id.to_string(),
+        clip_id: clip_id.to_string(),
+        position,
+        is_next: false,
+        enqueued_at_ms,
+        available: false,
+        stale,
+        work_safe_hidden,
+        primary_type: "Unknown".to_string(),
+        preview_text: String::new(),
+        file_name: None,
+        origin_device_name: String::new(),
+        source_app_name: None,
+        is_code_snippet: false,
+        code_language: None,
+        is_pinned: false,
+        is_otp,
+        is_expired,
+        expires_at_ms: None,
+        total_size_bytes: 0,
+    }
+}
+
+/// Hydrates a single [`StackItemDto`] live from `engine`, gated by
+/// `crate::workspace::require_visible`. Any deleted, locally tombstoned, expired, out-of-Space-
+/// scope, or Work-Safe-excluded (including Personal bridge) clip is always returned fully redacted
+/// with `available: false` and empty preview/metadata.
+#[allow(clippy::too_many_arguments)]
 fn resolve_item_dto(
     engine: &UniSyncEngine,
     device_names: &HashMap<DeviceId, String>,
@@ -625,61 +708,68 @@ fn resolve_item_dto(
     position: usize,
     is_next: bool,
     now_ms: u64,
-    work_safe: bool,
 ) -> Result<StackItemDto, String> {
+    if crate::workspace::require_visible(engine, clip_id).is_err() {
+        return match classify_invisible_clip(engine, clip_id, now_ms)? {
+            InvisibleReason::SpaceOrWorkSafeHidden => Ok(redacted_item_dto(
+                entry_id,
+                clip_id,
+                enqueued_at_ms,
+                position,
+                false,
+                true,
+                false,
+                false,
+            )),
+            InvisibleReason::ExpiredOtp => Ok(redacted_item_dto(
+                entry_id,
+                clip_id,
+                enqueued_at_ms,
+                position,
+                false,
+                false,
+                true,
+                true,
+            )),
+            InvisibleReason::ExpiredNonOtp => Ok(redacted_item_dto(
+                entry_id,
+                clip_id,
+                enqueued_at_ms,
+                position,
+                true,
+                false,
+                false,
+                true,
+            )),
+            InvisibleReason::MissingOrDeleted => Ok(redacted_item_dto(
+                entry_id,
+                clip_id,
+                enqueued_at_ms,
+                position,
+                true,
+                false,
+                false,
+                false,
+            )),
+        };
+    }
+
     let rec = engine
         .storage()
         .get_item(clip_id)
         .map_err(|e| format!("storage_error: {e}"))?;
     let Some(rec) = rec.filter(|r| !r.is_deleted) else {
-        return Ok(StackItemDto {
-            entry_id: entry_id.to_string(),
-            clip_id: clip_id.to_string(),
-            position,
-            is_next,
+        return Ok(redacted_item_dto(
+            entry_id,
+            clip_id,
             enqueued_at_ms,
-            available: false,
-            stale: true,
-            work_safe_hidden: false,
-            primary_type: "Unknown".to_string(),
-            preview_text: String::new(),
-            file_name: None,
-            origin_device_name: String::new(),
-            source_app_name: None,
-            is_code_snippet: false,
-            code_language: None,
-            is_pinned: false,
-            is_otp: false,
-            is_expired: false,
-            expires_at_ms: None,
-            total_size_bytes: 0,
-        });
+            position,
+            true,
+            false,
+            false,
+            false,
+        ));
     };
-
-    if is_clip_work_safe_hidden(engine, clip_id, work_safe) {
-        return Ok(StackItemDto {
-            entry_id: entry_id.to_string(),
-            clip_id: clip_id.to_string(),
-            position,
-            is_next: false,
-            enqueued_at_ms,
-            available: true,
-            stale: false,
-            work_safe_hidden: true,
-            primary_type: "Unknown".to_string(),
-            preview_text: String::new(),
-            file_name: None,
-            origin_device_name: String::new(),
-            source_app_name: None,
-            is_code_snippet: false,
-            code_language: None,
-            is_pinned: false,
-            is_otp: false,
-            is_expired: false,
-            expires_at_ms: None,
-            total_size_bytes: 0,
-        });
-    }
 
     let blob_ref = rec.representations.iter().find_map(|r| r.blob_ref.as_ref());
     let file_name = blob_ref.and_then(|b| b.file_name.clone());
@@ -716,7 +806,7 @@ fn resolve_item_dto(
 }
 
 fn is_item_stageable(item: &StackItemDto) -> bool {
-    item.available && !item.stale && !item.work_safe_hidden && !(item.is_otp && item.is_expired)
+    item.available && !item.stale && !item.work_safe_hidden && !item.is_expired
 }
 
 /// Hydrates a [`StackStateDto`] from lightweight [`SessionRefs`] outside the session mutex.
@@ -766,7 +856,6 @@ fn hydrate_state(
             idx + 1,
             false,
             now_ms,
-            work_safe,
         )?;
         if dto.stale {
             stale_count += 1;
@@ -808,7 +897,6 @@ fn hydrate_state(
                     0,
                     false,
                     now_ms,
-                    work_safe,
                 )?;
                 (Some(dto), Some(staged.staged_at_ms))
             }
@@ -877,11 +965,10 @@ async fn handle_state(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
     if !refs.locked && req.prune_stale && !refs.pop_entries.is_empty() {
         let mut stale_ids = HashSet::new();
         for entry in &refs.pop_entries {
-            let rec = engine
-                .storage()
-                .get_item(entry.clip_id)
-                .map_err(|e| format!("storage_error: {e}"))?;
-            if rec.filter(|r| !r.is_deleted).is_none() {
+            if matches!(
+                classify_clip(&engine, entry.clip_id, now_ms)?,
+                ClipCandidateStatus::MissingOrDeleted
+            ) {
                 stale_ids.insert(entry.entry_id.clone());
             }
         }
@@ -920,7 +1007,6 @@ async fn handle_load(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, S
     }
 
     let now_ms = now_unix_ms();
-    let work_safe = is_work_safe_active(&engine);
 
     let mut valid_ids = Vec::with_capacity(parsed_ids.len());
     let mut seen_in_batch = HashSet::new();
@@ -934,11 +1020,11 @@ async fn handle_load(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, S
             skipped_duplicates += 1;
             continue;
         }
-        match classify_clip(&engine, clip_id, now_ms, work_safe)? {
+        match classify_clip(&engine, clip_id, now_ms)? {
             ClipCandidateStatus::Valid { .. } => valid_ids.push(clip_id),
             ClipCandidateStatus::MissingOrDeleted => rejected_missing += 1,
             ClipCandidateStatus::ExpiredOtp => rejected_expired_otps += 1,
-            ClipCandidateStatus::WorkSafeHidden => rejected_work_safe += 1,
+            ClipCandidateStatus::SpaceOrWorkSafeHidden => rejected_work_safe += 1,
         }
     }
 
@@ -1056,29 +1142,24 @@ async fn handle_enqueue(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value
         return Err("stack_locked: Copied Stack is locked".into());
     }
 
-    let work_safe = is_work_safe_active(&engine);
-    let status = classify_clip(&engine, clip_id, now_ms, work_safe)?;
+    let status = classify_clip(&engine, clip_id, now_ms)?;
 
     let (refs, action, entry_id) = with_session(&engine, |s| -> Result<_, String> {
         if s.locked {
             return Err("stack_locked: Copied Stack is locked".into());
         }
-        if let Some(existing) = s.entries.iter().find(|e| e.clip_id == clip_id) {
-            let eid = existing.entry_id.clone();
-            if req.toggle {
-                let mut pop_entries = s.entries_in_pop_order();
-                if let Some(pop_idx) = pop_entries.iter().position(|e| e.clip_id == clip_id) {
-                    s.push_undo("remove");
-                    pop_entries.remove(pop_idx);
-                    s.set_from_pop_order(pop_entries);
-                    s.adjust_cursor_after_remove(pop_idx);
-                    return Ok((s.export_refs(), "dequeued", Some(eid)));
-                }
+        if req.toggle {
+            let mut pop_entries = s.entries_in_pop_order();
+            if let Some(pop_idx) = pop_entries.iter().position(|e| e.clip_id == clip_id) {
+                s.push_undo("remove");
+                let removed = pop_entries.remove(pop_idx);
+                s.set_from_pop_order(pop_entries);
+                s.adjust_cursor_after_remove(pop_idx);
+                return Ok((s.export_refs(), "dequeued", Some(removed.entry_id)));
             }
-            s.armed = true;
-            return Ok((s.export_refs(), "already_queued", Some(eid)));
         }
 
+        // Enforce `require_visible` strictly before returning `already_queued` or inserting.
         match status {
             ClipCandidateStatus::MissingOrDeleted => {
                 return Ok((s.export_refs(), "rejected_missing", None));
@@ -1086,10 +1167,16 @@ async fn handle_enqueue(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value
             ClipCandidateStatus::ExpiredOtp => {
                 return Ok((s.export_refs(), "rejected_expired_otp", None));
             }
-            ClipCandidateStatus::WorkSafeHidden => {
+            ClipCandidateStatus::SpaceOrWorkSafeHidden => {
                 return Ok((s.export_refs(), "rejected_work_safe", None));
             }
             ClipCandidateStatus::Valid { .. } => {}
+        }
+
+        if let Some(existing) = s.entries.iter().find(|e| e.clip_id == clip_id) {
+            let eid = existing.entry_id.clone();
+            s.armed = true;
+            return Ok((s.export_refs(), "already_queued", Some(eid)));
         }
 
         if s.entries.len() >= MAX_QUEUE_ITEMS {
@@ -1346,12 +1433,11 @@ async fn handle_paste_next(engine: Arc<UniSyncEngine>, args: Value) -> Result<Va
     })?;
     let (captured_session_id, candidates) = pre;
 
-    // Step 2: Classify every candidate against live engine storage with NO session lock held.
-    let work_safe = is_work_safe_active(&engine);
+    // Step 2: Classify every candidate via `require_visible` with NO session lock held.
     let mut statuses: HashMap<String, ClipCandidateStatus> =
         HashMap::with_capacity(candidates.len());
     for entry in &candidates {
-        let status = classify_clip(&engine, entry.clip_id, now_ms, work_safe)?;
+        let status = classify_clip(&engine, entry.clip_id, now_ms)?;
         statuses.insert(entry.entry_id.clone(), status);
     }
 
@@ -1412,8 +1498,8 @@ async fn handle_paste_next(engine: Arc<UniSyncEngine>, args: Value) -> Result<Va
                         remove_ids.insert(candidate.entry_id.clone());
                         skipped_expired_otps += 1;
                     }
-                    Some(ClipCandidateStatus::WorkSafeHidden) => {
-                        // Never permanently delete Personal clips when Work Safe is temporarily ON.
+                    Some(ClipCandidateStatus::SpaceOrWorkSafeHidden) => {
+                        // Never permanently delete clips hidden by Spaces scope or Work Safe.
                         skipped_work_safe += 1;
                     }
                     Some(ClipCandidateStatus::Valid { is_otp }) => {
@@ -1506,25 +1592,33 @@ async fn handle_paste_next(engine: Arc<UniSyncEngine>, args: Value) -> Result<Va
         })
     })?;
 
-    // Step 4: Resolve `staged` live BEFORE optional OTP burn so the caller receives the code to
-    // copy to the OS clipboard, then execute async `consume_otp` with NO mutex held.
+    // Step 4: Resolve `staged` live via `require_visible` BEFORE optional OTP burn so the caller
+    // receives the code to copy to the OS clipboard, then execute async `consume_otp` with NO
+    // mutex held.
     let device_names = build_device_name_map(&engine);
     let staged_dto = match &tx.staged_entry {
-        Some((entry, position, _)) => Some(resolve_item_dto(
-            &engine,
-            &device_names,
-            &entry.entry_id,
-            entry.clip_id,
-            entry.enqueued_at_ms,
-            *position,
-            false,
-            now_ms,
-            work_safe,
-        )?),
+        Some((entry, position, _)) => {
+            let dto = resolve_item_dto(
+                &engine,
+                &device_names,
+                &entry.entry_id,
+                entry.clip_id,
+                entry.enqueued_at_ms,
+                *position,
+                false,
+                now_ms,
+            )?;
+            if dto.available {
+                Some(dto)
+            } else {
+                // Clip became invisible between classification and staging — never stage it.
+                None
+            }
+        }
         None => None,
     };
 
-    if req.consume_otp {
+    if req.consume_otp && staged_dto.is_some() {
         if let Some((entry, _, true)) = &tx.staged_entry {
             let burn = engine.otp_config().burn_after_paste;
             let _ = engine.consume_otp(entry.clip_id, burn).await;
@@ -1580,8 +1674,7 @@ async fn handle_join(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, S
         Ok((s.session_id.clone(), s.entries_in_pop_order()))
     })?;
 
-    // Resolve all texts on demand from engine with NO session lock held.
-    let work_safe = is_work_safe_active(&engine);
+    // Resolve all texts on demand from engine (gated by `require_visible`) with NO session lock held.
     let mut parts = Vec::with_capacity(pop_entries.len());
     let mut ordered_clip_ids = Vec::with_capacity(pop_entries.len());
     let mut remove_on_clear: HashSet<String> = HashSet::new();
@@ -1591,6 +1684,25 @@ async fn handle_join(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, S
     let mut skipped_work_safe = 0usize;
 
     for entry in &pop_entries {
+        match classify_clip(&engine, entry.clip_id, now_ms)? {
+            ClipCandidateStatus::MissingOrDeleted => {
+                skipped_stale += 1;
+                remove_on_clear.insert(entry.entry_id.clone());
+                continue;
+            }
+            ClipCandidateStatus::SpaceOrWorkSafeHidden => {
+                // Preserve clips hidden by current Spaces scope or Work Safe intact.
+                skipped_work_safe += 1;
+                continue;
+            }
+            ClipCandidateStatus::ExpiredOtp => {
+                skipped_expired_otps += 1;
+                remove_on_clear.insert(entry.entry_id.clone());
+                continue;
+            }
+            ClipCandidateStatus::Valid { .. } => {}
+        }
+
         let rec = engine
             .storage()
             .get_item(entry.clip_id)
@@ -1600,18 +1712,23 @@ async fn handle_join(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, S
             remove_on_clear.insert(entry.entry_id.clone());
             continue;
         };
-        if is_clip_work_safe_hidden(&engine, entry.clip_id, work_safe) {
-            // Preserve Personal clips intact while Work Safe is temporarily ON.
-            skipped_work_safe += 1;
-            continue;
-        }
-        if is_record_expired_otp(&rec, now_ms) {
-            skipped_expired_otps += 1;
-            remove_on_clear.insert(entry.entry_id.clone());
-            continue;
-        }
         match resolve_joinable_text(&engine, &rec).await? {
             Some(text) => {
+                // Re-verify `require_visible` after async blob load before emitting text or clip_id.
+                if crate::workspace::require_visible(&engine, entry.clip_id).is_err() {
+                    match classify_invisible_clip(&engine, entry.clip_id, now_ms)? {
+                        InvisibleReason::SpaceOrWorkSafeHidden => skipped_work_safe += 1,
+                        InvisibleReason::ExpiredOtp => {
+                            skipped_expired_otps += 1;
+                            remove_on_clear.insert(entry.entry_id.clone());
+                        }
+                        InvisibleReason::ExpiredNonOtp | InvisibleReason::MissingOrDeleted => {
+                            skipped_stale += 1;
+                            remove_on_clear.insert(entry.entry_id.clone());
+                        }
+                    }
+                    continue;
+                }
                 parts.push(text);
                 ordered_clip_ids.push(entry.clip_id.to_string());
                 remove_on_clear.insert(entry.entry_id.clone());
@@ -1792,18 +1909,14 @@ async fn handle_prune(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
     let mut stale_ids = HashSet::new();
     let mut expired_otp_ids = HashSet::new();
     for entry in &entries {
-        let rec = engine
-            .storage()
-            .get_item(entry.clip_id)
-            .map_err(|e| format!("storage_error: {e}"))?;
-        match rec.filter(|r| !r.is_deleted) {
-            None => {
+        match classify_clip(&engine, entry.clip_id, now_ms)? {
+            ClipCandidateStatus::MissingOrDeleted => {
                 stale_ids.insert(entry.entry_id.clone());
             }
-            Some(rec) if is_record_expired_otp(&rec, now_ms) => {
+            ClipCandidateStatus::ExpiredOtp => {
                 expired_otp_ids.insert(entry.entry_id.clone());
             }
-            Some(_) => {}
+            ClipCandidateStatus::SpaceOrWorkSafeHidden | ClipCandidateStatus::Valid { .. } => {}
         }
     }
 
@@ -1882,8 +1995,8 @@ pub(crate) async fn handle(
 mod tests {
     use super::*;
     use std::net::SocketAddr;
-    use unisync_core::{ClipboardProbe, EngineConfig, OtpCaptureInput};
-    use unisync_protocol::{OtpChannel, PlatformKind};
+    use unisync_core::{ClipboardProbe, EngineConfig, OtpCaptureInput, SpaceScope};
+    use unisync_protocol::{OtpChannel, PlatformKind, SpaceId};
 
     struct TestHarness {
         _dir: tempfile::TempDir,
@@ -2354,12 +2467,17 @@ mod tests {
         .await
         .unwrap();
 
-        // Turn on Work Safe: personal clip is redacted and skipped without deleting it.
+        // Turn on Work Safe: personal clip is redacted (`available: false`) and skipped without deleting it.
         h.engine.set_work_safe(true).unwrap();
         let st = h.call("state", json!({})).await.unwrap();
         assert_eq!(st["state"]["work_safe"], true);
+        assert_eq!(st["state"]["items"][0]["available"], false);
+        assert_eq!(st["state"]["items"][0]["stale"], false);
         assert_eq!(st["state"]["items"][0]["work_safe_hidden"], true);
         assert_eq!(st["state"]["items"][0]["preview_text"], "");
+        assert!(st["state"]["items"][0]["file_name"].is_null());
+        assert!(st["state"]["items"][0]["source_app_name"].is_null());
+        assert!(st["state"]["items"][0]["code_language"].is_null());
         assert!(
             !st.to_string().contains("personal-synth-note"),
             "Work Safe must redact Personal clip previews"
@@ -2425,14 +2543,221 @@ mod tests {
         assert_eq!(k2["skipped_work_safe"], 1);
         assert_eq!(k2["wrapped"], true);
 
-        // Disabling Work Safe restores Personal clip visibility.
+        // Disabling Work Safe leaves `active_scope == SpaceScope::Work`, so unbridged Personal clip
+        // remains hidden by current Space scope until switching back to `SpaceScope::Both`.
         h.engine.set_work_safe(false).unwrap();
+        let still_work_scope = h.call("state", json!({})).await.unwrap();
+        assert_eq!(still_work_scope["state"]["work_safe"], false);
+        assert_eq!(still_work_scope["state"]["items"][1]["available"], false);
+        assert_eq!(
+            still_work_scope["state"]["items"][1]["work_safe_hidden"],
+            true
+        );
+        assert_eq!(still_work_scope["state"]["items"][1]["preview_text"], "");
+
+        h.engine.set_active_space_scope(SpaceScope::Both).unwrap();
         let restored = h.call("state", json!({})).await.unwrap();
         assert_eq!(restored["state"]["work_safe"], false);
+        assert_eq!(restored["state"]["items"][1]["available"], true);
+        assert_eq!(restored["state"]["items"][1]["work_safe_hidden"], false);
         assert_eq!(
             restored["state"]["items"][1]["preview_text"],
             "personal-synth-note"
         );
+    }
+
+    #[tokio::test]
+    async fn require_visible_enforces_tombstones_spaces_scope_and_work_safe_personal_bridges() {
+        let h = TestHarness::new("RequireVisiblePhone").await;
+        let global_del = h.add_text("global-deleted-synth").await;
+        let local_tomb = h.add_text("local-tombstone-synth").await;
+        let personal_bridged = h.add_text("personal-bridged-synth").await;
+        let work_clip = h.add_text("work-visible-synth").await;
+        h.engine
+            .set_clip_space(work_clip, SpaceId::Work)
+            .await
+            .unwrap();
+
+        // Stage `local_tomb` once so we also verify `last_staged` redaction after local tombstoning.
+        h.call(
+            "load",
+            json!({
+                "clip_ids": [
+                    local_tomb.to_string(),
+                    global_del.to_string(),
+                    work_clip.to_string()
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        let staged_tomb = h.call("paste_next", json!({})).await.unwrap();
+        assert_eq!(staged_tomb["staged"]["clip_id"], local_tomb.to_string());
+
+        // Re-enqueue `local_tomb`, then locally tombstone it (`local_only = true`) and globally
+        // delete `global_del` (`local_only = false`).
+        h.call("enqueue", json!({ "clip_id": local_tomb.to_string() }))
+            .await
+            .unwrap();
+        h.engine.delete_item(local_tomb, true).await.unwrap();
+        h.engine.delete_item(global_del, false).await.unwrap();
+
+        // Storage visibility returns false for both global delete and local tombstone.
+        assert!(!h
+            .engine
+            .storage()
+            .is_clipboard_item_visible(local_tomb)
+            .unwrap());
+        assert!(!h
+            .engine
+            .storage()
+            .is_clipboard_item_visible(global_del)
+            .unwrap());
+
+        // Hydrated state (including detached/active `last_staged`) must redact both tombstoned
+        // and globally deleted clips with `available: false, stale: true, preview_text: ""`.
+        let st = h.call("state", json!({})).await.unwrap();
+        assert_eq!(st["state"]["stale_count"], 2);
+        assert_eq!(st["state"]["last_staged"]["available"], false);
+        assert_eq!(st["state"]["last_staged"]["stale"], true);
+        assert_eq!(st["state"]["last_staged"]["preview_text"], "");
+        assert!(!st.to_string().contains("local-tombstone-synth"));
+        assert!(!st.to_string().contains("global-deleted-synth"));
+        assert_eq!(st["state"]["next_item"]["clip_id"], work_clip.to_string());
+
+        // Enqueue and load must reject locally tombstoned and globally deleted clips.
+        let rej_tomb = h
+            .call("enqueue", json!({ "clip_id": local_tomb.to_string() }))
+            .await
+            .unwrap();
+        assert_eq!(rej_tomb["action"], "rejected_missing");
+        let rej_del = h
+            .call(
+                "load",
+                json!({
+                    "clip_ids": [local_tomb.to_string(), global_del.to_string()],
+                    "replace": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_del["loaded"], 0);
+        assert_eq!(rej_del["rejected_missing"], 2);
+
+        // Join must skip both without reading/emitting them or their clip IDs.
+        let joined = h
+            .call("join", json!({ "separator": "|", "clear": false }))
+            .await
+            .unwrap();
+        assert_eq!(joined["joined_count"], 1);
+        assert_eq!(joined["joined_text"], "work-visible-synth");
+        assert_eq!(joined["skipped_stale"], 2);
+        assert_eq!(joined["ordered_clip_ids"], json!([work_clip.to_string()]));
+
+        // `state{prune_stale: true}` removes locally tombstoned & globally deleted entries.
+        let pruned_state = h
+            .call("state", json!({ "prune_stale": true }))
+            .await
+            .unwrap();
+        assert_eq!(pruned_state["state"]["count"], 1);
+        assert_eq!(pruned_state["state"]["stale_count"], 0);
+        assert_eq!(
+            pruned_state["state"]["items"][0]["clip_id"],
+            work_clip.to_string()
+        );
+
+        // --- Work Safe MUST exclude Personal clips even when bridged to Work ---
+        h.engine
+            .bridge_clip_once(personal_bridged, SpaceId::Work, 900)
+            .await
+            .unwrap();
+        h.engine.set_spaces_enabled(true).unwrap();
+        h.engine.set_active_space_scope(SpaceScope::Work).unwrap();
+
+        // While Work Safe is OFF, the Personal clip bridged to Work is visible in Work scope.
+        let enq_bridge = h
+            .call(
+                "enqueue",
+                json!({ "clip_id": personal_bridged.to_string() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enq_bridge["action"], "enqueued");
+
+        // Turn ON Work Safe: bridged Personal clip is immediately excluded by `require_visible`.
+        h.engine.set_work_safe(true).unwrap();
+        let ws_state = h.call("state", json!({})).await.unwrap();
+        assert_eq!(ws_state["state"]["work_safe"], true);
+        assert_eq!(ws_state["state"]["items"][1]["available"], false);
+        assert_eq!(ws_state["state"]["items"][1]["stale"], false);
+        assert_eq!(ws_state["state"]["items"][1]["work_safe_hidden"], true);
+        assert_eq!(ws_state["state"]["items"][1]["preview_text"], "");
+        assert!(!ws_state.to_string().contains("personal-bridged-synth"));
+
+        // Re-enqueueing a hidden clip (toggle=false) is refused, while toggle=true can still dequeue it.
+        let re_enq = h
+            .call(
+                "enqueue",
+                json!({ "clip_id": personal_bridged.to_string() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(re_enq["action"], "rejected_work_safe");
+
+        // Stage work_clip, leaving only the Work-Safe-excluded bridged Personal clip in queue.
+        let pop_work = h.call("paste_next", json!({})).await.unwrap();
+        assert_eq!(pop_work["staged"]["clip_id"], work_clip.to_string());
+
+        // Peek, paste_next, and join must refuse/skip the bridged Personal clip and preserve it.
+        let peek_ws = h.call("peek", json!({})).await.unwrap();
+        assert!(peek_ws["next_item"].is_null());
+        let pop_ws = h.call("paste_next", json!({})).await.unwrap();
+        assert!(pop_ws["staged"].is_null());
+        assert_eq!(pop_ws["skipped_work_safe"], 1);
+        assert_eq!(pop_ws["state"]["count"], 1);
+        let join_ws = h
+            .call("join", json!({ "separator": "\n", "clear": true }))
+            .await
+            .unwrap();
+        assert_eq!(join_ws["joined_count"], 0);
+        assert_eq!(join_ws["skipped_work_safe"], 1);
+        assert!(join_ws["ordered_clip_ids"].as_array().unwrap().is_empty());
+        assert_eq!(join_ws["state"]["count"], 1);
+
+        // Turning Work Safe OFF (while staying in Work scope) makes the bridged Personal clip
+        // visible again, while switching to Personal scope hides `last_staged` (`work_clip`).
+        h.engine.set_work_safe(false).unwrap();
+        let after_ws = h.call("state", json!({})).await.unwrap();
+        assert_eq!(after_ws["state"]["items"][0]["available"], true);
+        assert_eq!(
+            after_ws["state"]["items"][0]["preview_text"],
+            "personal-bridged-synth"
+        );
+
+        h.engine
+            .set_active_space_scope(SpaceScope::Personal)
+            .unwrap();
+        let personal_scope = h.call("state", json!({})).await.unwrap();
+        assert_eq!(personal_scope["state"]["last_staged"]["available"], false);
+        assert_eq!(
+            personal_scope["state"]["last_staged"]["work_safe_hidden"],
+            true
+        );
+        assert_eq!(personal_scope["state"]["last_staged"]["preview_text"], "");
+        assert!(!personal_scope.to_string().contains("work-visible-synth"));
+
+        // `enqueue{toggle: true}` can still dequeue an out-of-scope clip cleanly.
+        h.engine.set_active_space_scope(SpaceScope::Work).unwrap();
+        h.engine.set_work_safe(true).unwrap();
+        let deq_hidden = h
+            .call(
+                "enqueue",
+                json!({ "clip_id": personal_bridged.to_string(), "toggle": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deq_hidden["action"], "dequeued");
+        assert_eq!(deq_hidden["state"]["count"], 0);
     }
 
     #[tokio::test]
@@ -2461,6 +2786,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rej["action"], "rejected_expired_otp");
+
+        let rej_load = h
+            .call(
+                "load",
+                json!({ "clip_ids": [expired_otp.id.to_string()], "replace": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_load["loaded"], 0);
+        assert_eq!(rej_load["rejected_expired_otps"], 1);
+
+        // An expired non-OTP clip also fails `require_visible` and is rejected cleanly.
+        let base_id = h.add_text("ephemeral-non-otp-synth").await;
+        let mut expired_non_otp = h
+            .engine
+            .storage()
+            .get_item(base_id)
+            .unwrap()
+            .expect("base record");
+        expired_non_otp.id = Uuid::now_v7();
+        expired_non_otp.content_hash = [0xAB; 32];
+        expired_non_otp.expires_at_ms = Some(1_000);
+        h.engine
+            .storage()
+            .insert_or_merge_paste(&expired_non_otp, &[], true)
+            .unwrap();
+        let rej_expired_clip = h
+            .call(
+                "enqueue",
+                json!({ "clip_id": expired_non_otp.id.to_string() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_expired_clip["action"], "rejected_missing");
 
         // Capture a fresh synthetic OTP and stage it with consume_otp: true.
         let active_otp = h

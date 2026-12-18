@@ -537,9 +537,277 @@ final class CopiedStackTests: XCTestCase {
         )
         XCTAssertEqual(resolvedOtp?.id, otpUUID)
     }
+
+    // MARK: - Visibility (`require_visible`), Space/Work Safe Redaction & Store Sync Refresh
+
+    func testAvailabilityClassificationAndRedactionForSpaceScopeWorkSafeExpiredAndDeleted() {
+        let clipUUID = UUID()
+        let liveItem = PasteItem(
+            id: clipUUID,
+            type: .plainText,
+            text: "Synthetic live text",
+            sourceDevice: "SynthMac"
+        )
+
+        let visibleItem = CopiedStackItem(
+            entryId: "stk_vis:e1",
+            clipId: clipUUID.uuidString.lowercased(),
+            position: 1,
+            isNext: true,
+            enqueuedAtMs: 1_760_000_000_000,
+            available: true,
+            stale: false,
+            workSafeHidden: false,
+            previewText: "Synthetic live text"
+        )
+        XCTAssertTrue(visibleItem.isStageable)
+        XCTAssertEqual(visibleItem.availability(workSafe: false), .available)
+        XCTAssertEqual(
+            CopiedStackCodec.resolveLiveClip(for: visibleItem, in: [liveItem])?.id,
+            clipUUID
+        )
+
+        // Work Safe hidden (with available: false under require_visible)
+        let workSafeItem = CopiedStackItem(
+            entryId: "stk_vis:e2",
+            clipId: clipUUID.uuidString.lowercased(),
+            position: 2,
+            isNext: true,
+            enqueuedAtMs: 1_760_000_000_000,
+            available: false,
+            stale: false,
+            workSafeHidden: true,
+            previewText: "Leaked preview should be stripped",
+            fileName: "secret.txt",
+            sourceAppName: "Notes",
+            codeLanguage: "swift"
+        )
+        XCTAssertFalse(workSafeItem.isStageable)
+        XCTAssertEqual(workSafeItem.availability(workSafe: true), .hiddenByWorkSafe)
+        XCTAssertEqual(workSafeItem.availability(workSafe: false), .hiddenBySpaceScope)
+        XCTAssertNil(CopiedStackCodec.resolveLiveClip(for: workSafeItem, in: [liveItem]))
+
+        // Out-of-current-Space-scope (available: false, stale: false, workSafeHidden: false)
+        let spaceHiddenItem = CopiedStackItem(
+            entryId: "stk_vis:e3",
+            clipId: clipUUID.uuidString.lowercased(),
+            position: 3,
+            isNext: false,
+            enqueuedAtMs: 1_760_000_000_000,
+            available: false,
+            stale: false,
+            workSafeHidden: false,
+            previewText: "Should not remain"
+        )
+        XCTAssertFalse(spaceHiddenItem.isStageable)
+        XCTAssertEqual(spaceHiddenItem.availability(workSafe: false), .hiddenBySpaceScope)
+        XCTAssertEqual(spaceHiddenItem.availability(workSafe: true), .hiddenByWorkSafe)
+        XCTAssertNil(CopiedStackCodec.resolveLiveClip(for: spaceHiddenItem, in: [liveItem]))
+
+        // Expired item
+        let expiredItem = CopiedStackItem(
+            entryId: "stk_vis:e4",
+            clipId: clipUUID.uuidString.lowercased(),
+            position: 4,
+            isNext: false,
+            enqueuedAtMs: 1_760_000_000_000,
+            available: false,
+            stale: false,
+            workSafeHidden: false,
+            previewText: "999888",
+            isOtp: true,
+            isExpired: true
+        )
+        XCTAssertFalse(expiredItem.isStageable)
+        XCTAssertEqual(expiredItem.availability(workSafe: false), .expired)
+        XCTAssertNil(CopiedStackCodec.resolveLiveClip(for: expiredItem, in: [liveItem]))
+
+        // Deleted / locally tombstoned item
+        let deletedItem = CopiedStackItem(
+            entryId: "stk_vis:e5",
+            clipId: clipUUID.uuidString.lowercased(),
+            position: 5,
+            isNext: false,
+            enqueuedAtMs: 1_760_000_000_000,
+            available: false,
+            stale: true,
+            workSafeHidden: false,
+            previewText: "Deleted text"
+        )
+        XCTAssertFalse(deletedItem.isStageable)
+        XCTAssertEqual(deletedItem.availability(workSafe: false), .unavailableOrDeleted)
+        XCTAssertNil(CopiedStackCodec.resolveLiveClip(for: deletedItem, in: [liveItem]))
+
+        // Defense-in-depth state sanitization strips preview metadata on non-stageable items
+        let rawState = CopiedStackState(
+            sessionId: "stk_vis",
+            armed: true,
+            locked: false,
+            lockReason: nil,
+            workSafe: true,
+            mode: .fifo,
+            keepItems: false,
+            count: 2,
+            cursorIndex: 0,
+            stagedCount: 1,
+            staleCount: 1,
+            items: [workSafeItem, deletedItem],
+            nextItem: workSafeItem,
+            lastStaged: deletedItem,
+            lastStagedAtMs: 1_760_000_000_500,
+            canUndo: false,
+            canRedo: false,
+            undoDepth: 0,
+            redoDepth: 0,
+            undoLabel: nil
+        )
+        let sanitized = rawState.sanitizedForVisibility()
+        XCTAssertNil(sanitized.nextItem)
+        XCTAssertEqual(sanitized.items[0].previewText, "")
+        XCTAssertNil(sanitized.items[0].fileName)
+        XCTAssertNil(sanitized.items[0].sourceAppName)
+        XCTAssertNil(sanitized.items[0].codeLanguage)
+        XCTAssertFalse(sanitized.items[0].isNext)
+        XCTAssertEqual(sanitized.items[1].previewText, "")
+        XCTAssertEqual(sanitized.lastStaged?.previewText, "")
+        XCTAssertFalse(sanitized.lastStaged?.isStageable ?? true)
+    }
+
+    @MainActor
+    func testStoreSyncRefreshTransitionsVisibilityWithoutRacingBootstrapOrMutations() async {
+        let clipWork = SyntheticClip.make(text: "Synthetic work clip")
+        let clipPersonal = SyntheticClip.make(text: "Synthetic personal clip")
+        let backend = SyntheticStackBackend(clips: [clipWork, clipPersonal])
+        let controller = CopiedStackController(transport: backend.makeTransport())
+
+        // 1. Store sync refresh before initial bootstrap is ignored (never races initialIDs)
+        let skippedBeforeBootstrap = await controller.refreshForStoreSync()
+        XCTAssertFalse(skippedBeforeBootstrap)
+        XCTAssertTrue(backend.recordedOps.isEmpty)
+
+        // 2. Bootstrap with initialIDs succeeds cleanly
+        await controller.bootstrap(initialIDs: [clipPersonal.id, clipWork.id])
+        XCTAssertEqual(controller.state.count, 2)
+        XCTAssertEqual(controller.state.nextItem?.clipId, clipPersonal.id)
+        XCTAssertEqual(controller.state.items[0].previewText, "Synthetic personal clip")
+
+        // 3. Simulate Spaces / Work Safe toggle hiding personal clip (require_visible -> unavailable)
+        backend.workSafe = true
+        backend.hiddenClipIDs.insert(clipPersonal.id)
+        let didRefresh = await controller.refreshForStoreSync()
+        XCTAssertTrue(didRefresh)
+        XCTAssertTrue(controller.state.workSafe)
+        XCTAssertEqual(controller.state.items[0].available, false)
+        XCTAssertEqual(controller.state.items[0].workSafeHidden, true)
+        XCTAssertEqual(controller.state.items[0].previewText, "")
+        XCTAssertEqual(controller.state.items[0].availability(workSafe: true), .hiddenByWorkSafe)
+        XCTAssertEqual(controller.state.nextItem?.clipId, clipWork.id)
+
+        // 4. Simulate backup.restore deleting clipWork -> stale & redacted on next store sync refresh
+        backend.deletedClipIDs.insert(clipWork.id)
+        let refreshedAfterRestore = await controller.refreshForStoreSync()
+        XCTAssertTrue(refreshedAfterRestore)
+        XCTAssertEqual(controller.state.items[1].stale, true)
+        XCTAssertEqual(controller.state.items[1].available, false)
+        XCTAssertEqual(controller.state.items[1].previewText, "")
+        XCTAssertNil(controller.state.nextItem)
+
+        // 5. Verify storeSyncFingerprint changes when live store items mutate
+        let id1 = UUID()
+        let id2 = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        let item1 = PasteItem(id: id1, type: .plainText, text: "Alpha", createdAt: t0, updatedAt: t0)
+        let item2 = PasteItem(id: id2, type: .plainText, text: "Beta", createdAt: t0, updatedAt: t0)
+        let fpInitial = CopiedStackCodec.storeSyncFingerprint(items: [item1, item2], activeOtps: [])
+        let fpAfterDelete = CopiedStackCodec.storeSyncFingerprint(items: [item1], activeOtps: [])
+        XCTAssertNotEqual(fpInitial, fpAfterDelete)
+
+        // 6. Stale in-flight refreshForStoreSync must never overwrite a concurrent lock
+        let racingBackend = SyntheticStackBackend(clips: [clipWork])
+        let gate = RefreshGate()
+        let racingController = CopiedStackController(transport: { op, args in
+            if op == "stack.state", gate.nextStateCallNumber() == 2 {
+                let snapshot = try await racingBackend.makeTransport()(op, args)
+                gate.signalEntered()
+                await gate.waitForRelease()
+                return snapshot
+            }
+            return try await racingBackend.makeTransport()(op, args)
+        })
+        await racingController.bootstrap(initialIDs: [clipWork.id])
+        XCTAssertFalse(racingController.state.locked)
+        XCTAssertEqual(racingController.state.count, 1)
+
+        let refreshTask = Task { await racingController.refreshForStoreSync() }
+        await gate.waitForEntered()
+        racingController.applyLocalLockRedaction(reason: "Locked mid-refresh")
+        XCTAssertTrue(racingController.state.locked)
+
+        gate.release()
+        let appliedStale = await refreshTask.value
+        XCTAssertFalse(appliedStale)
+        XCTAssertTrue(racingController.state.locked)
+        XCTAssertTrue(racingController.state.items.isEmpty)
+    }
 }
 
 // MARK: - Synthetic In-Memory Stack Backend (No Real Clipboard / No Persistence)
+
+@MainActor
+private final class RefreshGate {
+    private var stateCallCount = 0
+    private var didEnter = false
+    private var isReleased = false
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func nextStateCallNumber() -> Int {
+        stateCallCount += 1
+        return stateCallCount
+    }
+
+    func signalEntered() {
+        didEnter = true
+        if let waiter = enterWaiter {
+            enterWaiter = nil
+            waiter.resume()
+        }
+    }
+
+    func waitForEntered() async {
+        if didEnter { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            MainActor.assumeIsolated {
+                if self.didEnter {
+                    continuation.resume()
+                } else {
+                    self.enterWaiter = continuation
+                }
+            }
+        }
+    }
+
+    func waitForRelease() async {
+        if isReleased { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            MainActor.assumeIsolated {
+                if self.isReleased {
+                    continuation.resume()
+                } else {
+                    self.releaseWaiter = continuation
+                }
+            }
+        }
+    }
+
+    func release() {
+        isReleased = true
+        if let waiter = releaseWaiter {
+            releaseWaiter = nil
+            waiter.resume()
+        }
+    }
+}
 
 private struct SyntheticClip {
     let id: String
@@ -603,6 +871,8 @@ private final class SyntheticStackBackend {
     var locked = false
     var lockReason: String?
     var workSafe = false
+    var hiddenClipIDs: Set<String> = []
+    var deletedClipIDs: Set<String> = []
     private(set) var recordedOps: [String] = []
     private(set) var lastArgs: [String: Any] = [:]
 
@@ -972,20 +1242,23 @@ private final class SyntheticStackBackend {
     }
 
     private func itemDict(_ entry: Entry, position: Int, isNext: Bool) -> [String: Any] {
-        let clip = clipsByID[entry.clipId]
+        let clip = deletedClipIDs.contains(entry.clipId) ? nil : clipsByID[entry.clipId]
+        let isHidden = clip != nil && hiddenClipIDs.contains(entry.clipId)
+        let isStale = clip == nil
+        let isAvailable = clip != nil && !isHidden
         return [
             "entry_id": entry.entryId,
             "clip_id": entry.clipId,
             "position": position,
-            "is_next": isNext,
+            "is_next": isAvailable && isNext,
             "enqueued_at_ms": entry.enqueuedAtMs,
-            "available": clip != nil,
-            "stale": clip == nil,
-            "work_safe_hidden": false,
-            "primary_type": clip?.primaryType ?? "Unknown",
-            "preview_text": clip?.text ?? "",
+            "available": isAvailable,
+            "stale": isStale,
+            "work_safe_hidden": isHidden,
+            "primary_type": isAvailable ? (clip?.primaryType ?? "Unknown") : "Unknown",
+            "preview_text": isAvailable ? (clip?.text ?? "") : "",
             "file_name": NSNull(),
-            "origin_device_name": clip?.deviceName ?? "",
+            "origin_device_name": isAvailable ? (clip?.deviceName ?? "") : "",
             "source_app_name": NSNull(),
             "is_code_snippet": false,
             "code_language": NSNull(),
@@ -993,7 +1266,7 @@ private final class SyntheticStackBackend {
             "is_otp": false,
             "is_expired": false,
             "expires_at_ms": NSNull(),
-            "total_size_bytes": Int64(clip?.text.utf8.count ?? 0),
+            "total_size_bytes": isAvailable ? Int64(clip?.text.utf8.count ?? 0) : Int64(0),
         ]
     }
 
@@ -1025,11 +1298,23 @@ private final class SyntheticStackBackend {
 
         let ordered = activeOrderEntries()
         let activeCursor = ordered.isEmpty ? 0 : (keepItems ? min(cursorIndex, ordered.count - 1) : 0)
+        let firstStageableIdx: Int? = {
+            guard !ordered.isEmpty else { return nil }
+            for offset in 0..<ordered.count {
+                let idx = keepItems ? (activeCursor + offset) % ordered.count : offset
+                let cid = ordered[idx].clipId
+                if clipsByID[cid] != nil && !deletedClipIDs.contains(cid) && !hiddenClipIDs.contains(cid) {
+                    return idx
+                }
+            }
+            return nil
+        }()
         let itemDicts: [[String: Any]] = ordered.enumerated().map { idx, entry in
-            itemDict(entry, position: idx + 1, isNext: idx == activeCursor)
+            itemDict(entry, position: idx + 1, isNext: idx == firstStageableIdx)
         }
-        let nextDict: Any = ordered.isEmpty ? NSNull() : itemDicts[activeCursor]
+        let nextDict: Any = firstStageableIdx.map { itemDicts[$0] } ?? NSNull()
         let stagedDict: Any = lastStaged.map { itemDict($0, position: 0, isNext: false) } ?? NSNull()
+        let staleCount = ordered.filter { deletedClipIDs.contains($0.clipId) || clipsByID[$0.clipId] == nil }.count
 
         return [
             "session_id": sessionId,
@@ -1042,7 +1327,7 @@ private final class SyntheticStackBackend {
             "count": ordered.count,
             "cursor_index": activeCursor,
             "staged_count": stagedCount,
-            "stale_count": 0,
+            "stale_count": staleCount,
             "items": itemDicts,
             "next_item": nextDict,
             "last_staged": stagedDict,

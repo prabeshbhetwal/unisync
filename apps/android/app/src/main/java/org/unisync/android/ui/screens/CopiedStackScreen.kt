@@ -123,6 +123,7 @@ import org.unisync.android.ui.theme.UniSyncMicro
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** Exact `stack.*` workspace operations matching `crates/unisync-ffi/src/workspace/stack.rs`. */
@@ -405,6 +406,10 @@ internal data class StackPruneResult(
 internal fun normalizeClipIds(ids: List<String>): List<String> =
     ids.map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase(Locale.ROOT) }
 
+/** True only when a queued/staged stack entry passes backend `require_visible` and is neither stale, hidden, nor expired. */
+internal fun isStageableItem(ref: StackEntryRef, meta: StackItemMeta?): Boolean =
+    ref.available && !ref.stale && !ref.workSafeHidden && !(meta?.isExpired == true)
+
 internal fun friendlyUndoLabel(label: String?): String = when (label?.trim()?.lowercase(Locale.ROOT)) {
     "enqueue" -> "add"
     "load" -> "load"
@@ -552,32 +557,33 @@ internal object CopiedStackCodec {
         val available = obj.optBoolean("available", true)
         val stale = obj.optBoolean("stale", false)
         val workSafeHidden = obj.optBoolean("work_safe_hidden", false)
+        val isExpired = obj.optBoolean("is_expired", false)
+        val redacted = !available || stale || workSafeHidden || isExpired
         val ref = StackEntryRef(
             entryId = entryId,
             clipId = clipId,
             position = obj.optInt("position", 0),
-            isNext = obj.optBoolean("is_next", false),
+            isNext = if (redacted) false else obj.optBoolean("is_next", false),
             enqueuedAtMs = obj.optLong("enqueued_at_ms", 0L),
             available = available,
             stale = stale,
             workSafeHidden = workSafeHidden,
         )
-        val safePreview = if (stale || workSafeHidden) "" else obj.optString("preview_text", "")
         val meta = StackItemMeta(
             entryId = entryId,
             clipId = clipId,
-            primaryType = obj.optString("primary_type", "Unknown"),
-            previewText = safePreview,
-            fileName = if (stale || workSafeHidden) null else obj.optCleanString("file_name"),
-            originDeviceName = obj.optString("origin_device_name", ""),
-            sourceAppName = obj.optCleanString("source_app_name"),
-            isCodeSnippet = obj.optBoolean("is_code_snippet", false),
-            codeLanguage = obj.optCleanString("code_language"),
-            isPinned = obj.optBoolean("is_pinned", false),
+            primaryType = if (redacted) "Unknown" else obj.optString("primary_type", "Unknown"),
+            previewText = if (redacted) "" else obj.optString("preview_text", ""),
+            fileName = if (redacted) null else obj.optCleanString("file_name"),
+            originDeviceName = if (redacted) "" else obj.optString("origin_device_name", ""),
+            sourceAppName = if (redacted) null else obj.optCleanString("source_app_name"),
+            isCodeSnippet = if (redacted) false else obj.optBoolean("is_code_snippet", false),
+            codeLanguage = if (redacted) null else obj.optCleanString("code_language"),
+            isPinned = if (redacted) false else obj.optBoolean("is_pinned", false),
             isOtp = obj.optBoolean("is_otp", false),
-            isExpired = obj.optBoolean("is_expired", false),
+            isExpired = isExpired,
             expiresAtMs = obj.optNullableLong("expires_at_ms"),
-            totalSizeBytes = obj.optLong("total_size_bytes", 0L),
+            totalSizeBytes = if (redacted) 0L else obj.optLong("total_size_bytes", 0L),
         )
         return ParsedStackItem(ref = ref, meta = meta)
     }
@@ -619,7 +625,9 @@ internal object CopiedStackCodec {
             }
         }
 
-        val nextParsed = stateObj.optNonNullObject("next_item")?.let { parseStackItem(it) }
+        val nextParsed = stateObj.optNonNullObject("next_item")
+            ?.let { parseStackItem(it) }
+            ?.takeIf { isStageableItem(it.ref, it.meta) }
         if (nextParsed != null && nextParsed.ref.entryId.isNotEmpty()) {
             metaMap.putIfAbsent(nextParsed.ref.entryId, nextParsed.meta)
         }
@@ -935,6 +943,9 @@ internal class CopiedStackController(
 
     private val securityEpoch = AtomicLong(0L)
     private val mutationSeq = AtomicLong(0L)
+    private val refreshSeq = AtomicLong(0L)
+    private val initializing = AtomicBoolean(false)
+    private val pendingStateVersionRefresh = AtomicBoolean(false)
     private val seededInitialIds = LinkedHashSet<String>()
     private val pendingInitialSeed = LinkedHashSet<String>()
 
@@ -958,6 +969,8 @@ internal class CopiedStackController(
     fun clearSensitiveInMemoryState() {
         securityEpoch.incrementAndGet()
         mutationSeq.incrementAndGet()
+        refreshSeq.incrementAndGet()
+        pendingStateVersionRefresh.set(false)
         _liveMeta.value = emptyMap()
         _historyClips.value = emptyList()
         _uiState.update {
@@ -980,7 +993,10 @@ internal class CopiedStackController(
         val unseededKeys = unseeded.map { it.lowercase(Locale.ROOT) }
         val epoch = securityEpoch.get()
         val seq = mutationSeq.incrementAndGet()
+        val rSeq = refreshSeq.incrementAndGet()
+        initializing.set(true)
         _uiState.update { it.copy(loading = true, error = null) }
+        var shouldRunDeferredBridgeRefresh = false
         try {
             val stateRaw = transport.call(StackOps.STATE, CopiedStackCodec.encodeStateArgs(pruneStale = false))
             val envelope = CopiedStackCodec.parseStateResponse(stateRaw)
@@ -1008,30 +1024,57 @@ internal class CopiedStackController(
             }
 
             _uiState.update { it.copy(loading = false) }
-            refreshHistoryCache(epoch, query = _uiState.value.pickerQuery)
+            refreshHistoryCache(epoch, rSeq, query = _uiState.value.pickerQuery)
+            shouldRunDeferredBridgeRefresh = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
             _uiState.update { it.copy(loading = false) }
+            shouldRunDeferredBridgeRefresh = true
+        } finally {
+            initializing.set(false)
+        }
+        if (shouldRunDeferredBridgeRefresh && pendingStateVersionRefresh.getAndSet(false)) {
+            onBridgeStateChanged()
         }
     }
 
-    suspend fun refresh(pruneStale: Boolean = false) {
+    /**
+     * Handles `UniSyncBridge.stateVersion` bumps (Spaces/Work Safe switches, `backup.restore`,
+     * inbox mutations). Immediately scrubs cached previews and history clips, refreshes live
+     * `stack.state`, and reloads live history without racing an active `initialize(initialIds)`.
+     */
+    suspend fun onBridgeStateChanged() {
+        if (initializing.get()) {
+            _historyClips.value = emptyList()
+            pendingStateVersionRefresh.set(true)
+            return
+        }
+        refresh(pruneStale = false, forceCacheReload = true)
+    }
+
+    suspend fun refresh(pruneStale: Boolean = false, forceCacheReload: Boolean = false) {
         val epoch = securityEpoch.get()
         val seqSnapshot = mutationSeq.get()
+        val rSeq = refreshSeq.incrementAndGet()
+        if (forceCacheReload) {
+            // Scrub stale/out-of-Space/pre-restore previews & picker items before awaiting IO.
+            _liveMeta.value = emptyMap()
+            _historyClips.value = emptyList()
+        }
         try {
             val raw = transport.call(StackOps.STATE, CopiedStackCodec.encodeStateArgs(pruneStale = pruneStale))
             val envelope = CopiedStackCodec.parseStateResponse(raw)
-            if (!applyReadEnvelopeIfCurrent(epoch, seqSnapshot, envelope)) return
+            if (!applyReadEnvelopeIfCurrent(epoch, seqSnapshot, rSeq, envelope)) return
             _uiState.update { it.copy(loading = false, error = null) }
-            if (!envelope.state.locked && (_uiState.value.pickerOpen || _historyClips.value.isEmpty())) {
-                refreshHistoryCache(epoch, query = _uiState.value.pickerQuery)
+            if (!envelope.state.locked && (forceCacheReload || _uiState.value.pickerOpen || _historyClips.value.isEmpty())) {
+                refreshHistoryCache(epoch, rSeq, query = _uiState.value.pickerQuery)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seqSnapshot) {
+            if (securityEpoch.get() == epoch && mutationSeq.get() == seqSnapshot && refreshSeq.get() == rSeq) {
                 handleError(epoch, seqSnapshot, e)
                 _uiState.update { it.copy(loading = false) }
             }
@@ -1044,16 +1087,18 @@ internal class CopiedStackController(
             return
         }
         val epoch = securityEpoch.get()
+        val rSeq = refreshSeq.get()
         _uiState.update { it.copy(pickerOpen = true, pickerLoading = true) }
-        refreshHistoryCache(epoch, query = _uiState.value.pickerQuery)
+        refreshHistoryCache(epoch, rSeq, query = _uiState.value.pickerQuery)
         _uiState.update { it.copy(pickerLoading = false) }
     }
 
     suspend fun updatePickerQuery(query: String) {
         if (_uiState.value.session.locked) return
         val epoch = securityEpoch.get()
+        val rSeq = refreshSeq.get()
         _uiState.update { it.copy(pickerQuery = query, pickerLoading = true) }
-        refreshHistoryCache(epoch, query = query)
+        refreshHistoryCache(epoch, rSeq, query = query)
         _uiState.update { it.copy(pickerLoading = false) }
     }
 
@@ -1080,18 +1125,23 @@ internal class CopiedStackController(
 
             val staged = result.staged
             if (staged != null && !result.envelope.state.locked) {
-                if (staged.ref.entryId.isNotEmpty()) {
-                    _liveMeta.update { it + (staged.ref.entryId to staged.meta) }
+                if (!isStageableItem(staged.ref, staged.meta)) {
+                    clipboardSink.feedbackReject()
+                    clipboardSink.notify("Clip is unavailable in the current Space or expired")
+                } else {
+                    if (staged.ref.entryId.isNotEmpty()) {
+                        _liveMeta.update { it + (staged.ref.entryId to staged.meta) }
+                    }
+                    val liveItem = resolvePasteItemForStaging(staged.ref, staged.meta)
+                    if (securityEpoch.get() != epoch || _uiState.value.session.locked) return
+                    clipboardSink.stageItem(
+                        item = liveItem,
+                        plainTextOnly = result.plainTextOnly,
+                        isOtp = staged.meta.isOtp,
+                    )
+                    val statusMsg = buildPasteNextMessage(result)
+                    if (statusMsg != null) clipboardSink.notify(statusMsg)
                 }
-                val liveItem = resolvePasteItemForStaging(staged.ref, staged.meta)
-                if (securityEpoch.get() != epoch || _uiState.value.session.locked) return
-                clipboardSink.stageItem(
-                    item = liveItem,
-                    plainTextOnly = result.plainTextOnly,
-                    isOtp = staged.meta.isOtp,
-                )
-                val statusMsg = buildPasteNextMessage(result)
-                if (statusMsg != null) clipboardSink.notify(statusMsg)
             } else {
                 clipboardSink.feedbackReject()
                 clipboardSink.notify(buildEmptyPasteMessage(result))
@@ -1115,7 +1165,7 @@ internal class CopiedStackController(
         }
         val lastRef = state.lastStagedEntry ?: return
         val meta = _liveMeta.value[lastRef.entryId] ?: return
-        if (!lastRef.available || lastRef.stale || lastRef.workSafeHidden || (meta.isOtp && meta.isExpired)) {
+        if (!isStageableItem(lastRef, meta)) {
             clipboardSink.feedbackReject()
             clipboardSink.notify("This staged clip is no longer available")
             return
@@ -1163,7 +1213,13 @@ internal class CopiedStackController(
                 }
                 StackEnqueueAction.REJECTED_WORK_SAFE -> {
                     clipboardSink.feedbackReject()
-                    clipboardSink.notify("Blocked while Work Safe is active")
+                    clipboardSink.notify(
+                        if (_uiState.value.session.workSafe) {
+                            "Blocked by Work Safe or current Space"
+                        } else {
+                            "Clip is outside the current Space"
+                        }
+                    )
                 }
                 StackEnqueueAction.UNKNOWN -> Unit
             }
@@ -1534,7 +1590,7 @@ internal class CopiedStackController(
             if (!applyMutationEnvelopeIfCurrent(epoch, seq, envelope)) return
             clipboardSink.feedbackConfirm()
             if (!envelope.state.locked) {
-                refreshHistoryCache(epoch, query = _uiState.value.pickerQuery)
+                refreshHistoryCache(epoch, refreshSeq.incrementAndGet(), query = _uiState.value.pickerQuery)
             }
         } catch (e: CancellationException) {
             throw e
@@ -1577,27 +1633,31 @@ internal class CopiedStackController(
         if (_uiState.value.session.locked) return null
         val epoch = securityEpoch.get()
         val seqSnapshot = mutationSeq.get()
+        val rSeq = refreshSeq.incrementAndGet()
         return try {
             val raw = transport.call(StackOps.PEEK, CopiedStackCodec.encodePeekArgs())
             val result = CopiedStackCodec.parsePeekResponse(raw)
-            if (applyReadEnvelopeIfCurrent(epoch, seqSnapshot, result.envelope)) result else null
+            if (applyReadEnvelopeIfCurrent(epoch, seqSnapshot, rSeq, result.envelope)) result else null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seqSnapshot) {
+            if (securityEpoch.get() == epoch && mutationSeq.get() == seqSnapshot && refreshSeq.get() == rSeq) {
                 handleError(epoch, seqSnapshot, e)
             }
             null
         }
     }
 
-    private suspend fun refreshHistoryCache(expectedEpoch: Long, query: String) {
+    private suspend fun refreshHistoryCache(expectedEpoch: Long, expectedRefreshSeq: Long, query: String) {
         if (_uiState.value.session.locked) {
             _historyClips.value = emptyList()
             return
         }
         val clips = historySource.searchHistory(query, limit = 120)
-        if (securityEpoch.get() == expectedEpoch && !_uiState.value.session.locked) {
+        if (securityEpoch.get() == expectedEpoch &&
+            refreshSeq.get() == expectedRefreshSeq &&
+            !_uiState.value.session.locked
+        ) {
             _historyClips.value = clips
         }
     }
@@ -1626,9 +1686,15 @@ internal class CopiedStackController(
     private fun applyReadEnvelopeIfCurrent(
         expectedEpoch: Long,
         expectedSeq: Long,
+        expectedRefreshSeq: Long,
         envelope: ParsedStackEnvelope,
     ): Boolean {
-        if (securityEpoch.get() != expectedEpoch || mutationSeq.get() != expectedSeq) return false
+        if (securityEpoch.get() != expectedEpoch ||
+            mutationSeq.get() != expectedSeq ||
+            refreshSeq.get() != expectedRefreshSeq
+        ) {
+            return false
+        }
         applyEnvelope(envelope)
         return true
     }
@@ -1706,9 +1772,13 @@ internal class CopiedStackController(
     }
 
     private fun buildEmptyPasteMessage(res: StackPasteNextResult): String = when {
-        res.skippedWorkSafe > 0 -> "Remaining clips are hidden by Work Safe"
-        res.skippedExpiredOtps > 0 -> "Skipped expired verification code${plural(res.skippedExpiredOtps)}"
-        res.skippedStale > 0 -> "Queued clips were removed from history"
+        res.skippedWorkSafe > 0 -> if (_uiState.value.session.workSafe) {
+            "Remaining clips are hidden by Work Safe or current Space"
+        } else {
+            "Remaining clips are outside the current Space"
+        }
+        res.skippedExpiredOtps > 0 -> "Skipped expired clip${plural(res.skippedExpiredOtps)}"
+        res.skippedStale > 0 -> "Queued clips were removed or tombstoned"
         else -> "Copied Stack is empty"
     }
 
@@ -1770,7 +1840,7 @@ internal fun CopiedStackScreenBody(
     LaunchedEffect(bridgeVersion) {
         if (bridgeVersion != lastObservedVersion) {
             lastObservedVersion = bridgeVersion
-            controller.refresh(pruneStale = false)
+            controller.onBridgeStateChanged()
         }
     }
 
@@ -1781,7 +1851,7 @@ internal fun CopiedStackScreenBody(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (pausedSinceResume) {
             pausedSinceResume = false
-            scope.launch { controller.refresh(pruneStale = false) }
+            scope.launch { controller.onBridgeStateChanged() }
         }
     }
 
@@ -1873,7 +1943,7 @@ internal fun CopiedStackScreenBody(
                     val lastRef = session.lastStagedEntry
                     val lastMeta = lastRef?.let { liveMeta[it.entryId] }
                     val hasExpiredOrStale = session.staleCount > 0 ||
-                        liveMeta.values.any { it.isOtp && it.isExpired }
+                        liveMeta.values.any { it.isExpired }
 
                     UniSyncCard(
                         modifier = Modifier.fillMaxWidth(),
@@ -2026,6 +2096,7 @@ internal fun CopiedStackScreenBody(
                                 ref = nextRef,
                                 meta = nextMeta,
                                 plainTextOnly = ui.plainTextOnly,
+                                workSafeActive = session.workSafe,
                                 nowMs = nowMs,
                             )
                         }
@@ -2149,6 +2220,7 @@ internal fun CopiedStackScreenBody(
                                 ref = lastRef,
                                 meta = lastMeta,
                                 stagedAtMs = session.lastStagedAtMs,
+                                workSafeActive = session.workSafe,
                                 nowMs = nowMs,
                                 busy = ui.busy,
                                 onCopyAgain = { scope.launch { controller.copyLastStagedAgain() } },
@@ -2315,6 +2387,7 @@ internal fun CopiedStackScreenBody(
                             meta = liveMeta[ref.entryId],
                             index = index,
                             totalCount = session.entries.size,
+                            workSafeActive = session.workSafe,
                             nowMs = nowMs,
                             busy = ui.busy,
                             onMoveToNext = {
@@ -2549,10 +2622,14 @@ private fun NextUpPreviewWell(
     ref: StackEntryRef,
     meta: StackItemMeta?,
     plainTextOnly: Boolean,
+    workSafeActive: Boolean,
     nowMs: Long,
 ) {
     val c = UniSyncTheme.colors
     val kind = meta?.clipKind() ?: ClipKind.TEXT
+    val unavailable = !isStageableItem(ref, meta)
+    val isSpaceOrWorkSafeHidden = ref.workSafeHidden || (!ref.available && !ref.stale && meta?.isExpired != true)
+    val isStaleOrExpired = ref.stale || meta?.isExpired == true
     val shape = RoundedCornerShape(10.dp)
     Column(
         modifier = Modifier
@@ -2575,38 +2652,38 @@ private fun NextUpPreviewWell(
             )
             Icon(
                 imageVector = when {
-                    ref.workSafeHidden -> UniSyncIcons.LocalOnly
-                    ref.stale || !ref.available -> UniSyncIcons.Warning
+                    isSpaceOrWorkSafeHidden -> UniSyncIcons.LocalOnly
+                    isStaleOrExpired -> UniSyncIcons.Warning
                     else -> kindIcon(kind)
                 },
                 contentDescription = null,
                 tint = when {
-                    ref.workSafeHidden -> c.status.warning.fg
-                    ref.stale || !ref.available -> c.status.danger.fg
+                    isSpaceOrWorkSafeHidden -> c.status.warning.fg
+                    isStaleOrExpired -> c.status.danger.fg
                     else -> kindTint(kind)
                 },
                 modifier = Modifier.size(14.dp),
             )
             Text(
-                text = buildItemSubline(ref, meta, nowMs),
+                text = buildItemSubline(ref, meta, nowMs, workSafeActive),
                 style = UniSyncCaption,
                 color = c.text.tertiary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (plainTextOnly && kind != ClipKind.IMAGE && kind != ClipKind.FILE) {
+            if (!unavailable && plainTextOnly && kind != ClipKind.IMAGE && kind != ClipKind.FILE) {
                 UniSyncPill(text = "Plain", style = PillStyle.NEUTRAL)
             }
         }
         Text(
-            text = buildItemTitle(ref, meta),
-            style = if (meta?.isCodeSnippet == true || meta?.isOtp == true) {
+            text = buildItemTitle(ref, meta, workSafeActive),
+            style = if (!unavailable && (meta?.isCodeSnippet == true || meta?.isOtp == true)) {
                 UniSyncCode.copy(color = c.text.primary)
             } else {
                 MaterialTheme.typography.bodyMedium
             },
-            color = if (ref.stale || ref.workSafeHidden) c.text.tertiary else c.text.primary,
+            color = if (unavailable) c.text.tertiary else c.text.primary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
@@ -2618,27 +2695,36 @@ private fun CurrentlyStagedBanner(
     ref: StackEntryRef,
     meta: StackItemMeta,
     stagedAtMs: Long?,
+    workSafeActive: Boolean,
     nowMs: Long,
     busy: Boolean,
     onCopyAgain: () -> Unit,
 ) {
     val c = UniSyncTheme.colors
-    val tone = c.e2ee.online
+    val stageable = isStageableItem(ref, meta)
+    val canRecopy = !busy && stageable
+    val bgColor = if (stageable) c.e2ee.online.bg else c.surface.overlay
+    val borderColor = if (stageable) c.e2ee.online.border else c.border.subtle
+    val accentFg = if (stageable) c.e2ee.online.fg else c.text.secondary
     val shape = RoundedCornerShape(10.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(tone.bg)
-            .border(1.dp, tone.border, shape)
+            .background(bgColor)
+            .border(1.dp, borderColor, shape)
             .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(
-            imageVector = UniSyncIcons.CheckCircle,
+            imageVector = when {
+                stageable -> UniSyncIcons.CheckCircle
+                ref.workSafeHidden || (!ref.available && !ref.stale && !meta.isExpired) -> UniSyncIcons.LocalOnly
+                else -> UniSyncIcons.Warning
+            },
             contentDescription = null,
-            tint = tone.fg,
+            tint = accentFg,
             modifier = Modifier.size(18.dp),
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2647,9 +2733,9 @@ private fun CurrentlyStagedBanner(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "STAGED ON CLIPBOARD",
+                    text = if (stageable) "STAGED ON CLIPBOARD" else "LAST STAGED · UNAVAILABLE",
                     style = UniSyncMicro,
-                    color = tone.fg,
+                    color = accentFg,
                 )
                 if (stagedAtMs != null && stagedAtMs > 0L) {
                     Text(
@@ -2660,20 +2746,19 @@ private fun CurrentlyStagedBanner(
                 }
             }
             Text(
-                text = buildItemTitle(ref, meta),
+                text = buildItemTitle(ref, meta, workSafeActive),
                 style = MaterialTheme.typography.bodySmall,
-                color = c.text.primary,
+                color = if (stageable) c.text.primary else c.text.tertiary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        val canRecopy = !busy && ref.available && !ref.stale && !ref.workSafeHidden && !(meta.isOtp && meta.isExpired)
         TextButton(
             enabled = canRecopy,
             onClick = onCopyAgain,
             modifier = Modifier.heightIn(min = 48.dp),
         ) {
-            Text("Copy again", color = if (canRecopy) tone.fg else c.text.disabled)
+            Text("Copy again", color = if (canRecopy) accentFg else c.text.disabled)
         }
     }
 }
@@ -2684,6 +2769,7 @@ private fun StackQueueItemCard(
     meta: StackItemMeta?,
     index: Int,
     totalCount: Int,
+    workSafeActive: Boolean,
     nowMs: Long,
     busy: Boolean,
     onMoveToNext: () -> Unit,
@@ -2693,14 +2779,18 @@ private fun StackQueueItemCard(
 ) {
     val c = UniSyncTheme.colors
     val kind = meta?.clipKind() ?: ClipKind.TEXT
+    val unavailable = !isStageableItem(ref, meta)
+    val isSpaceOrWorkSafeHidden = ref.workSafeHidden || (!ref.available && !ref.stale && meta?.isExpired != true)
+    val isStaleOrExpired = ref.stale || meta?.isExpired == true
     val canMoveUp = index > 0
     val canMoveDown = index < totalCount - 1
 
     UniSyncCard(
         modifier = Modifier.fillMaxWidth(),
-        containerColor = if (ref.isNext) c.surface.recess else c.surface.raised,
+        containerColor = if (ref.isNext && !unavailable) c.surface.recess else c.surface.raised,
         borderColor = when {
-            ref.stale -> c.status.danger.fg.copy(alpha = 0.4f)
+            isStaleOrExpired -> c.status.danger.fg.copy(alpha = 0.4f)
+            isSpaceOrWorkSafeHidden -> c.e2ee.attention.border
             ref.isNext -> c.accent.border
             else -> c.border.subtle
         },
@@ -2714,23 +2804,24 @@ private fun StackQueueItemCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             UniSyncPill(
-                text = if (ref.isNext) "Next" else "#${ref.position}",
+                text = if (ref.isNext && !unavailable) "Next" else "#${ref.position}",
                 style = when {
-                    ref.stale -> PillStyle.DANGER
+                    isStaleOrExpired -> PillStyle.DANGER
+                    isSpaceOrWorkSafeHidden -> PillStyle.WARNING
                     ref.isNext -> PillStyle.ACCENT
                     else -> PillStyle.NEUTRAL
                 },
             )
             Icon(
                 imageVector = when {
-                    ref.workSafeHidden -> UniSyncIcons.LocalOnly
-                    ref.stale || !ref.available -> UniSyncIcons.Warning
+                    isSpaceOrWorkSafeHidden -> UniSyncIcons.LocalOnly
+                    isStaleOrExpired -> UniSyncIcons.Warning
                     else -> kindIcon(kind)
                 },
                 contentDescription = null,
                 tint = when {
-                    ref.workSafeHidden -> c.status.warning.fg
-                    ref.stale || !ref.available -> c.status.danger.fg
+                    isSpaceOrWorkSafeHidden -> c.status.warning.fg
+                    isStaleOrExpired -> c.status.danger.fg
                     else -> kindTint(kind)
                 },
                 modifier = Modifier.size(18.dp),
@@ -2740,22 +2831,22 @@ private fun StackQueueItemCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = buildItemTitle(ref, meta),
-                    style = if (meta?.isCodeSnippet == true || meta?.isOtp == true) {
+                    text = buildItemTitle(ref, meta, workSafeActive),
+                    style = if (!unavailable && (meta?.isCodeSnippet == true || meta?.isOtp == true)) {
                         UniSyncCode.copy(color = c.text.primary)
                     } else {
                         MaterialTheme.typography.bodyMedium
                     },
-                    color = if (ref.stale || ref.workSafeHidden) c.text.tertiary else c.text.primary,
+                    color = if (unavailable) c.text.tertiary else c.text.primary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = buildItemSubline(ref, meta, nowMs),
+                    text = buildItemSubline(ref, meta, nowMs, workSafeActive),
                     style = UniSyncCaption,
                     color = when {
                         ref.stale -> c.status.danger.fg
-                        meta?.isOtp == true && meta.isExpired -> c.status.warning.fg
+                        isSpaceOrWorkSafeHidden || meta?.isExpired == true -> c.status.warning.fg
                         else -> c.text.tertiary
                     },
                     maxLines = 1,
@@ -3055,15 +3146,25 @@ private fun StackActionIconButton(
     }
 }
 
-private fun buildItemTitle(ref: StackEntryRef, meta: StackItemMeta?): String {
-    if (ref.workSafeHidden) return "Hidden while Work Safe is active"
-    if (ref.stale || !ref.available) return "Clip removed from clipboard history"
+internal fun buildItemTitle(
+    ref: StackEntryRef,
+    meta: StackItemMeta?,
+    workSafeActive: Boolean = false,
+): String {
+    if (ref.workSafeHidden) {
+        return if (workSafeActive) "Hidden while Work Safe is active" else "Hidden outside current Space"
+    }
+    if (ref.stale) return "Clip removed or tombstoned"
+    if (meta?.isExpired == true) {
+        return if (meta.isOtp) "Expired verification code" else "Expired clip"
+    }
+    if (!ref.available) {
+        return if (workSafeActive) "Hidden by Work Safe or current Space" else "Hidden outside current Space"
+    }
     if (meta == null) return "Clip ${ref.clipId.take(8)}"
     if (meta.isOtp) {
         val codeText = meta.previewText.trim()
-        return if (meta.isExpired) {
-            "Expired verification code"
-        } else if (codeText.isNotEmpty()) {
+        return if (codeText.isNotEmpty()) {
             formatOtpCode(codeText)
         } else {
             "Verification code"
@@ -3088,15 +3189,26 @@ private fun buildItemTitle(ref: StackEntryRef, meta: StackItemMeta?): String {
     }
 }
 
-private fun buildItemSubline(ref: StackEntryRef, meta: StackItemMeta?, nowMs: Long): String {
-    if (ref.workSafeHidden) return "Personal Space · Work Safe"
-    if (ref.stale || !ref.available) return "Unavailable · Tap Prune to clean up"
+internal fun buildItemSubline(
+    ref: StackEntryRef,
+    meta: StackItemMeta?,
+    nowMs: Long,
+    workSafeActive: Boolean = false,
+): String {
+    if (ref.workSafeHidden) {
+        return if (workSafeActive) "Work Safe · Preserved in queue" else "Other Space · Preserved in queue"
+    }
+    if (ref.stale) return "Removed from history · Tap Prune to clean up"
+    if (meta?.isExpired == true) return "Expired · Tap Prune to clean up"
+    if (!ref.available) {
+        return if (workSafeActive) "Work Safe / Space scope · Preserved in queue" else "Other Space · Preserved in queue"
+    }
     if (meta == null) return "Queued clip"
     val parts = buildList {
         when {
             meta.isOtp -> {
                 add("2FA")
-                add(if (meta.isExpired) "Expired" else formatOtpCountdown(meta.expiresAtMs, nowMs))
+                add(formatOtpCountdown(meta.expiresAtMs, nowMs))
             }
             meta.isCodeSnippet && !meta.codeLanguage.isNullOrBlank() -> add(meta.codeLanguage)
             else -> add(meta.clipKind().label)

@@ -47,6 +47,10 @@ struct CopiedStackView: View {
     private var state: CopiedStackState { controller.state }
     private var controlsBusy: Bool { controller.isLoading || controller.isMutating }
 
+    private var storeSyncFingerprint: UInt64 {
+        CopiedStackCodec.storeSyncFingerprint(items: store.items, activeOtps: store.activeOtps)
+    }
+
     private var availableHistoryClips: [PasteItem] {
         let now = Date()
         var byID: [UUID: PasteItem] = [:]
@@ -116,6 +120,9 @@ struct CopiedStackView: View {
             if ready {
                 Task { await controller.bootstrap(initialIDs: initialIDs) }
             }
+        }
+        .onChange(of: storeSyncFingerprint) { _, _ in
+            Task { await controller.refreshForStoreSync() }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -463,7 +470,7 @@ struct CopiedStackView: View {
                         fullWidth: true
                     )
                 )
-                .disabled(state.nextItem == nil || controlsBusy)
+                .disabled(state.nextItem?.isStageable != true || controlsBusy)
                 .accessibilityIdentifier("copiedStack.copyNext")
                 .accessibilityHint("Advances the stack and copies the next clip to the iOS clipboard.")
 
@@ -612,9 +619,19 @@ struct CopiedStackView: View {
 
     private func activeStagedBanner(_ staged: CopiedStackItem) -> some View {
         let liveClip = resolveLiveClip(for: staged)
-        let canRecopy = staged.available && !staged.stale && !staged.workSafeHidden && !staged.isExpired
+        let availability = staged.availability(workSafe: state.workSafe)
+        let canRecopy = availability == .available
+        let headerText: String = {
+            switch availability {
+            case .available: "Staged on Clipboard · Switch app to Paste"
+            case .hiddenByWorkSafe: "Last Staged · Hidden by Work Safe"
+            case .hiddenBySpaceScope: "Last Staged · Hidden in Current Space"
+            case .expired: "Last Staged · Expired"
+            case .unavailableOrDeleted: "Last Staged · No Longer Available"
+            }
+        }()
         return HStack(spacing: 10) {
-            Image(systemName: canRecopy ? "checkmark.circle.fill" : "clock.arrow.circlepath")
+            Image(systemName: canRecopy ? "checkmark.circle.fill" : availabilitySymbol(availability))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(
                     canRecopy
@@ -624,7 +641,7 @@ struct CopiedStackView: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(canRecopy ? "Staged on Clipboard · Switch app to Paste" : "Last Staged · No Longer Available")
+                Text(headerText)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(
                         canRecopy
@@ -633,7 +650,11 @@ struct CopiedStackView: View {
                     )
                 Text(displayTitle(for: staged, liveClip: liveClip))
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                    .foregroundStyle(
+                        canRecopy
+                            ? UniSyncTokens.color("text.primary", effectiveScheme)
+                            : UniSyncTokens.color("text.secondary", effectiveScheme)
+                    )
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -914,7 +935,7 @@ struct CopiedStackView: View {
                             : .subheadline.weight(.medium)
                     )
                     .foregroundStyle(
-                        item.stale || item.workSafeHidden || item.isExpired
+                        !item.isStageable
                             ? UniSyncTokens.color("text.tertiary", effectiveScheme)
                             : UniSyncTokens.color("text.primary", effectiveScheme)
                     )
@@ -973,7 +994,7 @@ struct CopiedStackView: View {
                             Task { await performReorder(entryID: item.entryId, direction: .bottom) }
                         }
                     }
-                    if !item.stale && !item.workSafeHidden && !item.isExpired {
+                    if item.isStageable {
                         Button("Copy Clip Now", systemImage: "doc.on.doc") {
                             stageClipToPasteboard(item, plainTextOnly: false, allowOtpBurn: false)
                             successHapticCount += 1
@@ -1154,10 +1175,21 @@ struct CopiedStackView: View {
         CopiedStackCodec.resolveLiveClip(for: item, in: store.items, activeOtps: store.activeOtps)
     }
 
+    private func availabilitySymbol(_ availability: CopiedStackItemAvailability) -> String {
+        switch availability {
+        case .available: "checkmark.circle.fill"
+        case .hiddenByWorkSafe: "lock.fill"
+        case .hiddenBySpaceScope: "eye.slash.fill"
+        case .expired: "clock.badge.exclamationmark"
+        case .unavailableOrDeleted: "exclamationmark.triangle"
+        }
+    }
+
     @ViewBuilder
     private func opticalAnchor(for item: CopiedStackItem, liveClip: PasteItem?) -> some View {
-        if item.stale || item.workSafeHidden || item.isExpired {
-            Image(systemName: item.symbolName)
+        let availability = item.availability(workSafe: state.workSafe)
+        if availability != .available {
+            Image(systemName: availabilitySymbol(availability))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                 .frame(width: 30, height: 30)
@@ -1240,9 +1272,18 @@ struct CopiedStackView: View {
     }
 
     private func displayTitle(for item: CopiedStackItem, liveClip: PasteItem?) -> String {
-        if item.workSafeHidden { return "Hidden by Work Safe" }
-        if item.stale { return "Clip no longer available" }
-        if item.isExpired { return "Expired verification code" }
+        switch item.availability(workSafe: state.workSafe) {
+        case .hiddenByWorkSafe:
+            return "Hidden by Work Safe"
+        case .hiddenBySpaceScope:
+            return "Hidden in current Space"
+        case .expired:
+            return item.isOtp ? "Expired verification code" : "Expired clip"
+        case .unavailableOrDeleted:
+            return "Clip no longer available"
+        case .available:
+            break
+        }
         if let liveClip {
             return liveClipDisplayTitle(liveClip)
         }
@@ -1274,9 +1315,18 @@ struct CopiedStackView: View {
     }
 
     private func displaySubtitle(for item: CopiedStackItem, liveClip: PasteItem?) -> String {
-        if item.workSafeHidden { return "Personal Space clip · Switch off Work Safe to use" }
-        if item.stale { return "Deleted or pruned from history" }
-        if item.isExpired { return "Expired 2FA code · Skipped on Copy Next" }
+        switch item.availability(workSafe: state.workSafe) {
+        case .hiddenByWorkSafe:
+            return "Personal Space clip · Disabled while Work Safe is active"
+        case .hiddenBySpaceScope:
+            return "Outside current Space · Switch Spaces to use"
+        case .expired:
+            return "Expired · Skipped automatically on Copy Next"
+        case .unavailableOrDeleted:
+            return "Deleted, tombstoned, or removed from history"
+        case .available:
+            break
+        }
 
         var parts: [String] = []
         let device = item.originDeviceName.isEmpty ? (liveClip?.sourceDevice ?? "This device") : item.originDeviceName
@@ -1366,7 +1416,7 @@ struct CopiedStackView: View {
         plainTextOnly: Bool,
         allowOtpBurn: Bool
     ) {
-        guard !stackItem.stale, !stackItem.workSafeHidden, !stackItem.isExpired else {
+        guard stackItem.isStageable else {
             return
         }
 

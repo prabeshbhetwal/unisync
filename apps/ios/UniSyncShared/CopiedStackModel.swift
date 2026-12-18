@@ -165,10 +165,20 @@ public enum CopiedStackError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Availability classification for a queue item enforced by FFI `require_visible`.
+public enum CopiedStackItemAvailability: Equatable, Hashable, Sendable {
+    case available
+    case hiddenByWorkSafe
+    case hiddenBySpaceScope
+    case expired
+    case unavailableOrDeleted
+}
+
 /// Ephemeral, live-resolved queue item matching `StackItem` in the shared `stack.*` contract.
 ///
 /// The queue itself retains only clip IDs and ephemeral session-scoped entry IDs; display
-/// previews are resolved live on demand by the engine and cleared immediately when locked.
+/// previews are resolved live on demand by the engine and cleared immediately when locked
+/// or hidden by `require_visible`.
 public struct CopiedStackItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let entryId: String
     public let clipId: String
@@ -196,6 +206,51 @@ public struct CopiedStackItem: Identifiable, Codable, Equatable, Hashable, Senda
     public var clipUUID: UUID? { UUID(uuidString: clipId) }
 
     public var normalizedClipId: String { CopiedStackCodec.normalizeClipID(clipId) }
+
+    /// Whether this item passed `require_visible` and may be copied or staged to the clipboard.
+    public var isStageable: Bool {
+        available && !stale && !workSafeHidden && !isExpired
+    }
+
+    /// Classifies why an item is unavailable (deleted/tombstoned, expired, Work Safe, or Space scope).
+    public func availability(workSafe: Bool) -> CopiedStackItemAvailability {
+        if stale { return .unavailableOrDeleted }
+        if isExpired { return .expired }
+        if workSafeHidden {
+            return workSafe ? .hiddenByWorkSafe : .hiddenBySpaceScope
+        }
+        if !available {
+            return workSafe ? .hiddenByWorkSafe : .hiddenBySpaceScope
+        }
+        return .available
+    }
+
+    /// Defense-in-depth redaction for any item failing `require_visible`.
+    public func redactedIfUnavailable() -> CopiedStackItem {
+        guard !isStageable else { return self }
+        return CopiedStackItem(
+            entryId: entryId,
+            clipId: clipId,
+            position: position,
+            isNext: false,
+            enqueuedAtMs: enqueuedAtMs,
+            available: false,
+            stale: stale,
+            workSafeHidden: workSafeHidden,
+            primaryType: stale || workSafeHidden || !available ? "Unknown" : primaryType,
+            previewText: "",
+            fileName: nil,
+            originDeviceName: stale || workSafeHidden || !available ? "" : originDeviceName,
+            sourceAppName: nil,
+            isCodeSnippet: false,
+            codeLanguage: nil,
+            isPinned: false,
+            isOtp: isOtp,
+            isExpired: isExpired,
+            expiresAtMs: nil,
+            totalSizeBytes: 0
+        )
+    }
 
     public var isTextLike: Bool {
         switch primaryType {
@@ -227,7 +282,9 @@ public struct CopiedStackItem: Identifiable, Codable, Equatable, Hashable, Senda
 
     public var symbolName: String {
         if stale { return "exclamationmark.triangle" }
+        if isExpired { return "clock.badge.exclamationmark" }
         if workSafeHidden { return "lock.fill" }
+        if !available { return "eye.slash.fill" }
         if isOtp { return "key.fill" }
         if isCodeSnippet { return "chevron.left.forwardslash.chevron.right" }
         switch primaryType {
@@ -391,6 +448,42 @@ public struct CopiedStackState: Codable, Equatable, Sendable {
         redoDepth: 0,
         undoLabel: nil
     )
+
+    /// Defense-in-depth visibility & lock redaction: wipes all items/counts when locked and
+    /// strips preview metadata from any item that failed FFI `require_visible`.
+    public func sanitizedForVisibility() -> CopiedStackState {
+        if locked {
+            return redactedIfLocked()
+        }
+        let sanitizedItems = items.map { $0.redactedIfUnavailable() }
+        let sanitizedNext = nextItem.flatMap { candidate -> CopiedStackItem? in
+            let cleaned = candidate.redactedIfUnavailable()
+            return cleaned.isStageable ? cleaned : nil
+        }
+        let sanitizedLastStaged = lastStaged?.redactedIfUnavailable()
+        return CopiedStackState(
+            sessionId: sessionId,
+            armed: armed,
+            locked: false,
+            lockReason: nil,
+            workSafe: workSafe,
+            mode: mode,
+            keepItems: keepItems,
+            count: count,
+            cursorIndex: cursorIndex,
+            stagedCount: stagedCount,
+            staleCount: staleCount,
+            items: sanitizedItems,
+            nextItem: sanitizedNext,
+            lastStaged: sanitizedLastStaged,
+            lastStagedAtMs: lastStagedAtMs,
+            canUndo: canUndo,
+            canRedo: canRedo,
+            undoDepth: undoDepth,
+            redoDepth: redoDepth,
+            undoLabel: undoLabel
+        )
+    }
 
     /// Defense-in-depth lock redaction: guarantees zero items, counts, previews, or undo state remain in memory while locked.
     public func redactedIfLocked() -> CopiedStackState {
@@ -755,12 +848,64 @@ public enum CopiedStackCodec {
         return hash
     }
 
-    /// Resolves the live `PasteItem` matching a `CopiedStackItem` without caching content inside stack state.
+    /// Computes a lightweight metadata-only fingerprint over live `UniSyncStore` history so
+    /// `CopiedStackView` can trigger a guarded `stack.state` refresh on Spaces changes,
+    /// `backup.restore`, inbox mutations, or deletions without retaining clip content.
+    public static func storeSyncFingerprint(
+        items: [PasteItem],
+        activeOtps: [PasteItem]
+    ) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+
+        func mix(_ value: UInt64) {
+            var v = value
+            for _ in 0..<8 {
+                hash ^= (v & 0xff)
+                hash = hash &* prime
+                v >>= 8
+            }
+        }
+
+        func mixUUID(_ uuid: UUID) {
+            withUnsafeBytes(of: uuid.uuid) { raw in
+                for byte in raw {
+                    hash ^= UInt64(byte)
+                    hash = hash &* prime
+                }
+            }
+        }
+
+        mix(UInt64(items.count))
+        for item in items {
+            mixUUID(item.id)
+            mix(item.updatedAt.timeIntervalSince1970.bitPattern)
+            mix(UInt64(item.text.utf8.count))
+            mix(UInt64(item.fileName?.utf8.count ?? 0))
+            mix(item.expiresAtMs ?? 0)
+            let flags: UInt64 = (item.pinned ? 1 : 0) | (item.cached ? 2 : 0) | (item.isOtp ? 4 : 0)
+            mix(flags)
+        }
+        mix(0xa5a5_a5a5_a5a5_a5a5)
+        mix(UInt64(activeOtps.count))
+        for otp in activeOtps {
+            mixUUID(otp.id)
+            mix(otp.updatedAt.timeIntervalSince1970.bitPattern)
+            mix(otp.expiresAtMs ?? 0)
+        }
+        return hash
+    }
+
+    /// Resolves the live `PasteItem` matching a visible, stageable `CopiedStackItem`
+    /// without caching content inside stack state. Never resolves hidden/stale/expired items.
     public static func resolveLiveClip(
         for stackItem: CopiedStackItem,
         in items: [PasteItem],
         activeOtps: [PasteItem] = []
     ) -> PasteItem? {
+        guard stackItem.isStageable else {
+            return nil
+        }
         if let targetUUID = stackItem.clipUUID {
             if let match = items.first(where: { $0.id == targetUUID }) {
                 return match
@@ -926,6 +1071,8 @@ public final class CopiedStackController: ObservableObject {
 
     private let transport: CopiedStackTransport
     private var seededInitialSignature: UInt64?
+    private var isBootstrapping = false
+    private var stateEpoch: UInt64 = 0
 
     public init(transport: @escaping CopiedStackTransport) {
         self.transport = transport
@@ -944,6 +1091,9 @@ public final class CopiedStackController: ObservableObject {
     /// Loads current `stack.state` and idempotently seeds any non-empty `initialIDs` once (using `replace: false`).
     @discardableResult
     public func bootstrap(initialIDs: [String] = [], pruneStale: Bool = false) async -> CopiedStackState {
+        isBootstrapping = true
+        defer { isBootstrapping = false }
+
         let sanitized = CopiedStackCodec.sanitizeClipIDs(initialIDs)
         let refreshed = await refresh(pruneStale: pruneStale)
         guard !refreshed.locked, !sanitized.isEmpty else {
@@ -964,6 +1114,7 @@ public final class CopiedStackController: ObservableObject {
 
     @discardableResult
     public func refresh(pruneStale: Bool = false) async -> CopiedStackState {
+        let startEpoch = stateEpoch
         isLoading = true
         defer { isLoading = false }
         do {
@@ -971,13 +1122,52 @@ public final class CopiedStackController: ObservableObject {
                 .state,
                 args: CopiedStackCodec.encodeStateArgs(pruneStale: pruneStale)
             )
+            guard stateEpoch == startEpoch else {
+                return state
+            }
             apply(response.state)
             hasLoadedOnce = true
             lastError = nil
             return state
         } catch {
+            guard stateEpoch == startEpoch else {
+                return state
+            }
             handleError(error)
             return state
+        }
+    }
+
+    /// Lightweight refresh triggered when live `UniSyncStore` history changes (Spaces switch,
+    /// Work Safe toggle, `backup.restore`, inbox mutations, or deletion).
+    ///
+    /// Guarded so it never races initial `bootstrap(initialIDs:)`, never overlaps an active
+    /// mutation, and drops stale responses if `stateEpoch` advances while in flight.
+    @discardableResult
+    public func refreshForStoreSync() async -> Bool {
+        guard hasLoadedOnce, !isBootstrapping, !isLoading, !isMutating else {
+            return false
+        }
+        let startEpoch = stateEpoch
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let response: CopiedStackStateResponse = try await invoke(
+                .state,
+                args: CopiedStackCodec.encodeStateArgs(pruneStale: false)
+            )
+            guard stateEpoch == startEpoch else {
+                return false
+            }
+            apply(response.state)
+            lastError = nil
+            return true
+        } catch {
+            guard stateEpoch == startEpoch else {
+                return false
+            }
+            handleError(error)
+            return false
         }
     }
 
@@ -995,7 +1185,7 @@ public final class CopiedStackController: ObservableObject {
                 args: CopiedStackCodec.encodeLoadArgs(clipIDs: sanitized, mode: mode, replace: replace)
             )
             self.apply(response.state)
-            self.notice = Self.loadSummary(response)
+            self.notice = Self.loadSummary(response, workSafe: self.state.workSafe)
             return response
         }
     }
@@ -1010,7 +1200,7 @@ public final class CopiedStackController: ObservableObject {
                 args: CopiedStackCodec.encodeEnqueueArgs(clipID: normalized, toggle: toggle)
             )
             self.apply(response.state)
-            self.notice = Self.enqueueSummary(response.action)
+            self.notice = Self.enqueueSummary(response.action, workSafe: self.state.workSafe)
             return response
         }
     }
@@ -1138,7 +1328,9 @@ public final class CopiedStackController: ObservableObject {
             self.apply(response.state)
             if response.staged == nil {
                 if response.skippedWorkSafe > 0 {
-                    self.notice = "Remaining items are hidden by Work Safe"
+                    self.notice = self.state.workSafe
+                        ? "Remaining items are hidden by Work Safe"
+                        : "Remaining items are hidden in the current Space"
                 } else if response.skippedExpiredOtps > 0 || response.skippedStale > 0 {
                     self.notice = "Skipped unavailable clips · Queue is now empty"
                 } else {
@@ -1178,7 +1370,9 @@ public final class CopiedStackController: ObservableObject {
             if response.joinedCount > 0 {
                 self.notice = "Joined \(response.joinedCount) clips"
             } else if response.skippedWorkSafe > 0 {
-                self.notice = "No Work-Safe text clips available to join"
+                self.notice = self.state.workSafe
+                    ? "No Work-Safe text clips available to join"
+                    : "No visible text clips in the current Space to join"
             } else {
                 self.notice = "No text clips available to join"
             }
@@ -1265,6 +1459,7 @@ public final class CopiedStackController: ObservableObject {
 
     /// Immediately clears transient UI-side notices/errors and applies a redacted lock snapshot in memory.
     public func applyLocalLockRedaction(reason: String? = nil) {
+        stateEpoch &+= 1
         notice = nil
         lastError = nil
         state = CopiedStackState.lockedSnapshot(
@@ -1299,6 +1494,7 @@ public final class CopiedStackController: ObservableObject {
     }
 
     private func mutate<T>(_ work: @MainActor () async throws -> T) async -> T? {
+        stateEpoch &+= 1
         isMutating = true
         defer { isMutating = false }
         do {
@@ -1313,7 +1509,7 @@ public final class CopiedStackController: ObservableObject {
     }
 
     private func apply(_ next: CopiedStackState) {
-        let sanitized = next.redactedIfLocked()
+        let sanitized = next.sanitizedForVisibility()
         state = sanitized
         if sanitized.locked {
             // Never retain transient content notices across a locked boundary.
@@ -1329,12 +1525,12 @@ public final class CopiedStackController: ObservableObject {
         lastError = typed
     }
 
-    private static func loadSummary(_ response: CopiedStackLoadResponse) -> String? {
+    private static func loadSummary(_ response: CopiedStackLoadResponse, workSafe: Bool) -> String? {
         if response.loaded > 0 {
             return "Queued \(response.loaded) \(response.loaded == 1 ? "clip" : "clips")"
         }
         if response.rejectedWorkSafe > 0 {
-            return "Blocked by Work Safe"
+            return workSafe ? "Blocked by Work Safe" : "Hidden in current Space"
         }
         if response.rejectedExpiredOtps > 0 {
             return "Skipped expired verification codes"
@@ -1348,14 +1544,14 @@ public final class CopiedStackController: ObservableObject {
         return nil
     }
 
-    private static func enqueueSummary(_ action: CopiedStackEnqueueAction) -> String? {
+    private static func enqueueSummary(_ action: CopiedStackEnqueueAction, workSafe: Bool) -> String? {
         switch action {
         case .enqueued: return "Added to Copied Stack"
         case .dequeued: return "Removed from Copied Stack"
         case .alreadyQueued: return "Already in Copied Stack"
         case .rejectedMissing: return "Clip is no longer available"
         case .rejectedExpiredOtp: return "Verification code has expired"
-        case .rejectedWorkSafe: return "Hidden while Work Safe is active"
+        case .rejectedWorkSafe: return workSafe ? "Hidden while Work Safe is active" : "Hidden in current Space"
         }
     }
 }

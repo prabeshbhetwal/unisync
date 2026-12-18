@@ -28,7 +28,10 @@ import org.unisync.android.ui.screens.StackHistorySource
 import org.unisync.android.ui.screens.StackMode
 import org.unisync.android.ui.screens.StackOps
 import org.unisync.android.ui.screens.StackReorderDirection
+import org.unisync.android.ui.screens.buildItemSubline
+import org.unisync.android.ui.screens.buildItemTitle
 import org.unisync.android.ui.screens.friendlyUndoLabel
+import org.unisync.android.ui.screens.isStageableItem
 import org.unisync.android.ui.screens.normalizeClipIds
 import org.unisync.android.ui.state.ClipFilter
 import org.unisync.android.ui.state.ClipKind
@@ -616,6 +619,237 @@ class CopiedStackTest {
         assertEquals(StackEnqueueAction.UNKNOWN, StackEnqueueAction.fromWire("bogus"))
     }
 
+    @Test
+    fun stateVersionRefreshAcrossSpacesAndWorkSafeScrubsAndRedactsCachedPreviews() = runBlocking {
+        val personalClip = syntheticClip("clip-personal", "Personal synthetic secret", fileName = "diary.txt")
+        val workClip = syntheticClip("clip-work", "Work synthetic spec")
+        val backend = FakeStackBackendTransport(clips = listOf(personalClip, workClip))
+        val history = FakeHistorySource(listOf(personalClip, workClip))
+        val sink = FakeClipboardSink()
+        val controller = CopiedStackController(backend, sink, history)
+
+        controller.initialize(listOf("clip-personal", "clip-work"))
+        controller.setKeepItems(true)
+        controller.pasteNext() // Stages clip-personal as lastStaged while in Personal/unrestricted mode.
+        assertEquals("clip-personal", controller.uiState.value.session.lastStagedEntry?.clipId)
+        assertEquals("Personal synthetic secret", controller.liveMeta.value.values.first { it.clipId == "clip-personal" }.previewText)
+        assertEquals(2, controller.historyClips.value.size)
+
+        // Simulate Spaces/Work Safe change bumping UniSyncBridge.stateVersion (Personal bridge excluded).
+        backend.setWorkSafe(enabled = true, hiddenIds = setOf("clip-personal"))
+        history.replaceHistory(listOf(workClip))
+
+        // Verify caches are scrubbed IMMEDIATELY before the state refresh even returns.
+        var metaEmptyDuringIo = false
+        var historyEmptyDuringIo = false
+        backend.onStateCall = {
+            metaEmptyDuringIo = controller.liveMeta.value.isEmpty()
+            historyEmptyDuringIo = controller.historyClips.value.isEmpty()
+        }
+        controller.onBridgeStateChanged()
+        backend.onStateCall = null
+
+        assertTrue(metaEmptyDuringIo)
+        assertTrue(historyEmptyDuringIo)
+        assertTrue(controller.uiState.value.session.workSafe)
+
+        // Personal clip in both queue and lastStaged is redacted (available=false, preview="").
+        val personalEntry = controller.uiState.value.session.entries.first { it.clipId == "clip-personal" }
+        assertFalse(personalEntry.available)
+        assertTrue(personalEntry.workSafeHidden)
+        val personalMeta = requireNotNull(controller.liveMeta.value[personalEntry.entryId])
+        assertEquals("", personalMeta.previewText)
+        assertNull(personalMeta.fileName)
+        assertNull(personalMeta.sourceAppName)
+        assertFalse(isStageableItem(personalEntry, personalMeta))
+        assertEquals("Hidden while Work Safe is active", buildItemTitle(personalEntry, personalMeta, workSafeActive = true))
+        assertEquals("Work Safe · Preserved in queue", buildItemSubline(personalEntry, personalMeta, 1_700_000_000_000L, workSafeActive = true))
+
+        // Picker history cache was completely replaced — zero Personal clip leaked!
+        assertEquals(listOf("clip-work"), controller.historyClips.value.map { it.id })
+
+        // Attempting to re-copy the now-hidden lastStaged Personal clip MUST refuse without staging!
+        val stagedCountBefore = sink.staged.size
+        val rejectsBefore = sink.rejectCount
+        controller.copyLastStagedAgain()
+        assertEquals(stagedCountBefore, sink.staged.size)
+        assertEquals(rejectsBefore + 1, sink.rejectCount)
+
+        // Space-scope hidden (Work Safe OFF, different Space) renders distinct Space-scope copy.
+        val spaceHiddenRef = StackEntryRef("stk_test0001:e9", "clip-other-space", 1, false, 0L, available = false, stale = false, workSafeHidden = false)
+        assertEquals("Hidden outside current Space", buildItemTitle(spaceHiddenRef, null, workSafeActive = false))
+        assertEquals("Other Space · Preserved in queue", buildItemSubline(spaceHiddenRef, null, 1_700_000_000_000L, workSafeActive = false))
+    }
+
+    @Test
+    fun stateVersionRefreshAfterBackupRestoreAndInboxMutationsReplacesAllCachesWithoutRacingInit() = runBlocking {
+        val old1 = syntheticClip("clip-old-1", "Pre-restore clip one")
+        val old2 = syntheticClip("clip-old-2", "Pre-restore clip two")
+        val backend = FakeStackBackendTransport(clips = listOf(old1, old2))
+        val history = FakeHistorySource(listOf(old1, old2))
+        val sink = FakeClipboardSink()
+        val controller = CopiedStackController(backend, sink, history)
+
+        // 1. Simulate stateVersion bumping WHILE initialize(initialIds) is in flight -> must NOT abort initialIds seeding!
+        val initStateStarted = CompletableDeferred<Unit>()
+        val allowInitState = CompletableDeferred<Unit>()
+        backend.onStateCall = {
+            if (!initStateStarted.isCompleted) {
+                initStateStarted.complete(Unit)
+                allowInitState.await()
+            }
+        }
+        val initJob = async { controller.initialize(listOf("clip-old-1", "clip-old-2")) }
+        initStateStarted.await()
+
+        // Fire stateVersion bump concurrently during initialize.
+        controller.onBridgeStateChanged()
+        allowInitState.complete(Unit)
+        initJob.await()
+        backend.onStateCall = null
+
+        // Both initialIds were seeded AND the deferred stateVersion refresh ran cleanly afterward.
+        assertEquals(listOf("clip-old-1", "clip-old-2"), controller.uiState.value.session.entries.map { it.clipId })
+        assertEquals(1, backend.calls.count { it.first == StackOps.LOAD })
+        assertTrue(backend.calls.count { it.first == StackOps.STATE } >= 2)
+
+        // 2. Simulate backup.restore: clip-old-1 removed/tombstoned, clip-old-2 restored with updated text, clip-restored-3 added.
+        val updatedOld2 = syntheticClip("clip-old-2", "Restored snapshot text")
+        val restored3 = syntheticClip("clip-restored-3", "Fresh backup clip")
+        backend.replaceClips(listOf(updatedOld2, restored3))
+        history.replaceHistory(listOf(updatedOld2, restored3))
+
+        controller.onBridgeStateChanged()
+
+        // Stale pre-restore clip-old-1 is redacted; clip-old-2 shows post-restore preview; history cache holds ONLY post-restore clips.
+        val entry1 = controller.uiState.value.session.entries.first { it.clipId == "clip-old-1" }
+        assertTrue(entry1.stale)
+        assertFalse(entry1.available)
+        assertEquals("", controller.liveMeta.value[entry1.entryId]?.previewText)
+        assertEquals("Clip removed or tombstoned", buildItemTitle(entry1, controller.liveMeta.value[entry1.entryId]))
+
+        val entry2 = controller.uiState.value.session.entries.first { it.clipId == "clip-old-2" }
+        assertEquals("Restored snapshot text", controller.liveMeta.value[entry2.entryId]?.previewText)
+        assertEquals(listOf("clip-old-2", "clip-restored-3"), controller.historyClips.value.map { it.id })
+
+        // 3. Simulate Inbox mutation: clip-old-2 edited and then expired.
+        val editedOld2 = syntheticClip("clip-old-2", "Edited inbox text")
+        backend.replaceClips(listOf(editedOld2, restored3))
+        history.replaceHistory(listOf(editedOld2, restored3))
+        controller.onBridgeStateChanged()
+        assertEquals("Edited inbox text", controller.liveMeta.value[entry2.entryId]?.previewText)
+
+        backend.setExpired(setOf("clip-old-2"))
+        history.replaceHistory(listOf(restored3))
+        controller.onBridgeStateChanged()
+        val expiredEntry = controller.uiState.value.session.entries.first { it.clipId == "clip-old-2" }
+        val expiredMeta = requireNotNull(controller.liveMeta.value[expiredEntry.entryId])
+        assertFalse(expiredEntry.available)
+        assertTrue(expiredMeta.isExpired)
+        assertEquals("", expiredMeta.previewText)
+        assertFalse(isStageableItem(expiredEntry, expiredMeta))
+        assertEquals("Expired clip", buildItemTitle(expiredEntry, expiredMeta))
+        assertEquals(listOf("clip-restored-3"), controller.historyClips.value.map { it.id })
+    }
+
+    @Test
+    fun unavailableItemsRedactedByCodecAndRefusedByPasteNext() = runBlocking {
+        // Codec defense-in-depth redacts preview/file/source/language for !available, stale, workSafeHidden, and isExpired.
+        val leakedSpaceHidden = syntheticItemJson(
+            entryId = "stk_1:e1",
+            clipId = "clip-space",
+            position = 1,
+            isNext = false,
+            primaryType = "Text",
+            previewText = "MUST_NOT_LEAK",
+            fileName = "private.pdf",
+            available = false,
+            stale = false,
+            workSafeHidden = false,
+            isCodeSnippet = true,
+            codeLanguage = "rust",
+            isPinned = true,
+        )
+        val parsedHidden = CopiedStackCodec.parseStackItem(leakedSpaceHidden)
+        assertFalse(parsedHidden.ref.available)
+        assertEquals("", parsedHidden.meta.previewText)
+        assertNull(parsedHidden.meta.fileName)
+        assertNull(parsedHidden.meta.sourceAppName)
+        assertNull(parsedHidden.meta.codeLanguage)
+        assertEquals("", parsedHidden.meta.originDeviceName)
+        assertEquals(0L, parsedHidden.meta.totalSizeBytes)
+        assertFalse(isStageableItem(parsedHidden.ref, parsedHidden.meta))
+
+        val leakedExpired = syntheticItemJson(
+            entryId = "stk_1:e2",
+            clipId = "clip-exp",
+            position = 2,
+            isNext = false,
+            primaryType = "Text",
+            previewText = "999111",
+            available = true,
+            isOtp = true,
+            isExpired = true,
+        )
+        val parsedExpired = CopiedStackCodec.parseStackItem(leakedExpired)
+        assertEquals("", parsedExpired.meta.previewText)
+        assertTrue(parsedExpired.meta.isExpired)
+        assertFalse(isStageableItem(parsedExpired.ref, parsedExpired.meta))
+        assertEquals("Expired verification code", buildItemTitle(parsedExpired.ref, parsedExpired.meta))
+
+        // Even if a transport returned an unavailable `staged` item in paste_next, controller MUST NOT copy it.
+        val guardedTransport = object : CopiedStackTransport {
+            override suspend fun call(operation: String, args: JSONObject): JSONObject {
+                val item = syntheticItemJson(
+                    entryId = "stk_guard:e1",
+                    clipId = "clip-blocked",
+                    position = 0,
+                    isNext = false,
+                    primaryType = "Unknown",
+                    previewText = "",
+                    available = false,
+                    workSafeHidden = true,
+                )
+                val state = JSONObject().apply {
+                    put("session_id", "stk_guard")
+                    put("armed", true)
+                    put("locked", false)
+                    put("lock_reason", JSONObject.NULL)
+                    put("work_safe", true)
+                    put("mode", "fifo")
+                    put("keep_items", false)
+                    put("count", 0)
+                    put("cursor_index", 0)
+                    put("staged_count", 0)
+                    put("stale_count", 0)
+                    put("items", JSONArray())
+                    put("next_item", JSONObject.NULL)
+                    put("last_staged", JSONObject.NULL)
+                    put("last_staged_at_ms", JSONObject.NULL)
+                    put("can_undo", false)
+                    put("can_redo", false)
+                    put("undo_depth", 0)
+                    put("redo_depth", 0)
+                    put("undo_label", JSONObject.NULL)
+                }
+                return JSONObject()
+                    .put("state", state)
+                    .put("staged", item)
+                    .put("plain_text_only", false)
+                    .put("skipped_expired_otps", 0)
+                    .put("skipped_stale", 0)
+                    .put("skipped_work_safe", 0)
+                    .put("auto_disarmed", false)
+                    .put("wrapped", false)
+            }
+        }
+        val sink = FakeClipboardSink()
+        val controller = CopiedStackController(guardedTransport, sink, FakeHistorySource(emptyList()))
+        controller.pasteNext()
+        assertTrue(sink.staged.isEmpty())
+        assertTrue(sink.rejectCount > 0)
+    }
+
     // =========================================================================
     // Synthetic test doubles (ZERO real clipboard, ZERO disk, ZERO private data)
     // =========================================================================
@@ -655,9 +889,15 @@ class CopiedStackTest {
     }
 
     private class FakeHistorySource(
-        private val history: List<PasteItem>,
-        private val activeOtps: List<PasteItem> = emptyList(),
+        private var history: List<PasteItem>,
+        private var activeOtps: List<PasteItem> = emptyList(),
     ) : StackHistorySource {
+
+        fun replaceHistory(updated: List<PasteItem>, updatedOtps: List<PasteItem> = activeOtps) {
+            history = updated
+            activeOtps = updatedOtps
+        }
+
         override suspend fun searchHistory(query: String, limit: Int): List<PasteItem> {
             val clean = query.trim().lowercase()
             return history
@@ -694,6 +934,9 @@ class CopiedStackTest {
         private var armed = false
         private var locked = false
         private var lockReason: String? = null
+        private var workSafe = false
+        private val hiddenClipIds = mutableSetOf<String>()
+        private val expiredClipIds = mutableSetOf<String>()
         private var mode = StackMode.FIFO
         private var keepItems = false
         private var cursorIndex = 0
@@ -711,6 +954,22 @@ class CopiedStackTest {
 
         fun deleteClip(clipId: String) {
             clipsById.remove(clipId)
+        }
+
+        fun replaceClips(updated: List<PasteItem>) {
+            clipsById.clear()
+            updated.forEach { clipsById[it.id] = it }
+        }
+
+        fun setWorkSafe(enabled: Boolean, hiddenIds: Set<String>) {
+            workSafe = enabled
+            hiddenClipIds.clear()
+            hiddenClipIds.addAll(hiddenIds)
+        }
+
+        fun setExpired(ids: Set<String>) {
+            expiredClipIds.clear()
+            expiredClipIds.addAll(ids)
         }
 
         fun forceLockedExternal(reason: String) {
@@ -1170,7 +1429,7 @@ class CopiedStackTest {
                     put("armed", false)
                     put("locked", true)
                     put("lock_reason", lockReason ?: JSONObject.NULL)
-                    put("work_safe", false)
+                    put("work_safe", workSafe)
                     put("mode", mode.wireValue)
                     put("keep_items", keepItems)
                     put("count", 0)
@@ -1206,7 +1465,7 @@ class CopiedStackTest {
                 put("armed", armed)
                 put("locked", false)
                 put("lock_reason", JSONObject.NULL)
-                put("work_safe", false)
+                put("work_safe", workSafe)
                 put("mode", mode.wireValue)
                 put("keep_items", keepItems)
                 put("count", ordered.size)
@@ -1227,8 +1486,8 @@ class CopiedStackTest {
 
         private fun itemJson(entry: Entry, position: Int, isNext: Boolean): JSONObject {
             val clip = clipsById[entry.clipId]
-            return if (clip == null) {
-                syntheticItemJson(
+            return when {
+                clip == null -> syntheticItemJson(
                     entryId = entry.entryId,
                     clipId = entry.clipId,
                     position = position,
@@ -1238,8 +1497,31 @@ class CopiedStackTest {
                     available = false,
                     stale = true,
                 )
-            } else {
-                syntheticItemJson(
+                entry.clipId in hiddenClipIds -> syntheticItemJson(
+                    entryId = entry.entryId,
+                    clipId = entry.clipId,
+                    position = position,
+                    isNext = false,
+                    primaryType = "Unknown",
+                    previewText = "",
+                    available = false,
+                    stale = false,
+                    workSafeHidden = true,
+                )
+                entry.clipId in expiredClipIds -> syntheticItemJson(
+                    entryId = entry.entryId,
+                    clipId = entry.clipId,
+                    position = position,
+                    isNext = false,
+                    primaryType = "Unknown",
+                    previewText = "",
+                    available = false,
+                    stale = false,
+                    isOtp = clip.isOtp,
+                    isExpired = true,
+                    expiresAtMs = clip.expiresAtMs,
+                )
+                else -> syntheticItemJson(
                     entryId = entry.entryId,
                     clipId = entry.clipId,
                     position = position,
