@@ -9,6 +9,8 @@ Open **Teams → Teams & members** to create a team or join one. **Team Inbox** 
 
 You’ll also find **Spaces**, **Quick Shelf** and **Copied Stack** on the Teams tab. Long-press the launcher icon to open Team Inbox, Quick Shelf or Copied Stack directly.
 
+Open an image in **Clipboard** and choose **Extract text**. Recognition runs locally using [Tesseract4Android](https://github.com/adaptech-cz/Tesseract4Android/tree/4.9.0) and its bundled [English model](https://github.com/tesseract-ocr/tessdata_fast/blob/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata). The result becomes searchable and follows the image’s existing sync settings. The app does not send images to an OCR service.
+
 ## Sync a Gallery image
 
 In Gallery, select the image and choose **Share → UniSync**. If you already copied it,

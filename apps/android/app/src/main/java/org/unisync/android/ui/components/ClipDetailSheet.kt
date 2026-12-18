@@ -148,6 +148,11 @@ private fun ExtractImageText(item: PasteItem, onExtracted: (String) -> Unit) {
         Text(if (running) "Extracting text…" else "Extract text")
     }
     when (state) {
+        ExtractionState.IDLE -> Text(
+            "English recognition runs on this device. Extracted text syncs with the image.",
+            style = UniSyncCaption,
+            color = c.text.secondary
+        )
         ExtractionState.EMPTY -> Text("No text found.", style = UniSyncCaption, color = c.text.secondary)
         ExtractionState.FAILED -> Text("Couldn’t extract text. Try again.", style = UniSyncCaption, color = c.status.danger.fg)
         else -> Unit

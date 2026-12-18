@@ -26,6 +26,8 @@
 | Personal and Work Spaces, Quick Shelf and Copied Stack | Yes | Yes | Yes |
 | Encrypted history backup and restore | Yes | Up to 64 MiB | Up to 64 MiB |
 | Opt-in IMAP verification codes | Yes | While the engine runs | While the engine runs |
+| Image text recognition | Platform OCR | On-device English | Apple Vision |
+| Search, tags and local-only deletes | Yes | Yes | Yes |
 
 On desktop, select **+ Team** beside **Devices** to create or join a team. Once you join, the button shows the team name or team count. **Team Inbox** appears when you belong to a team or have an inbox item. Pairing a personal device does not automatically share its clipboard with teammates.
 
