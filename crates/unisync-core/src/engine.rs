@@ -2487,17 +2487,15 @@ impl UniSyncEngine {
         }
         let promoted_hlc = self.clock.tick();
         let scope = self.storage.item_replication_scope(item_id)?;
-        let (item_space, _) = self
-            .storage
-            .get_item_space(item_id)?
-            .unwrap_or((unisync_protocol::SpaceId::Personal, false));
-        let active_bridge = self.active_bridge_grant(item_id, now_unix_ms());
-        let (peers, browser_relay_key) = match scope {
-            Some(scope) if scope != SharingScope::Local => (
-                self.live_replica_recipients_for_space(scope, item_space, active_bridge.as_ref())
-                    .await,
-                self.browser_relay_key(scope, &existing),
-            ),
+        let (peers, browser_relay_key) = match (scope, self.storage.outbound_space(item_id)?) {
+            (Some(scope), Some(space)) if scope != SharingScope::Local => {
+                let grant = self.active_bridge_grant(item_id, now_unix_ms());
+                let peers = self.live_replica_recipients_for_space(scope, space, grant.as_ref()).await;
+                let browser = (space == unisync_protocol::SpaceId::Personal)
+                    .then(|| self.browser_relay_key(scope, &existing))
+                    .flatten();
+                (peers, browser)
+            }
             _ => (Vec::new(), None),
         };
         let capture_id = Uuid::now_v7();

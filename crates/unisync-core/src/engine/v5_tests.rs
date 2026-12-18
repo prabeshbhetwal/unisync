@@ -1670,6 +1670,19 @@ async fn mixed_version_bridges_and_manual_retry_do_not_leak_work() {
         other.storage.get_item_space(work.id).unwrap(),
         Some((SpaceId::Personal, true))
     );
+    // A local copy of a received bridge must create neither kind of offer.
+    *other.relay.write().unwrap() = Some(RelayClient::new("http://127.0.0.1:1", None));
+    let promoted = other.promote_item(work.id).await.unwrap().unwrap();
+    *other.relay.write().unwrap() = None;
+    assert!(promoted.updated_hlc > work.updated_hlc);
+    let offers: i64 = other.storage.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM replica_live_offer WHERE item_id = ?1)
+                  + (SELECT COUNT(*) FROM browser_relay_offer WHERE item_id = ?1)",
+            [work.id.to_string()], |row| row.get(0),
+        )?)
+    }).unwrap();
+    assert_eq!(offers, 0);
     assert!(other.sync_clip_to_peer(work.id, id).await.is_err());
     assert!(other
         .clipboard_delivery_audience(work.id)
@@ -1826,4 +1839,69 @@ async fn spaces_search_page_work_safe_and_bridged_clips_multi_page() {
     assert!(!after_del.items.iter().any(|r| r.id == p_bridged_old.id));
 
     engine.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_indirect_upgrade_uses_latest_signed_profile_without_hello() {
+    let dir = tempdir().unwrap();
+    let desktop = UniSyncEngine::start(loopback_config(dir.path(), "Desktop")).await.unwrap();
+    let phone = DeviceIdentity::generate();
+    let id = phone.device_id();
+    let mut profile = build_local_profile(&phone, &loopback_config(dir.path(), "Phone"),
+        "127.0.0.1:1".parse().unwrap(), None, unisync_protocol::SPACE_MASK_DUAL);
+    profile.endpoints.clear();
+    profile.platform = PlatformKind::Android;
+    profile.app_version = "0.7.1".into();
+    let mut signed = desktop.circle.read().unwrap().as_ref().unwrap().clone();
+    let circle = signed.circle_id();
+    let add = signed.add_member(&desktop.identity, profile.clone()).unwrap();
+    desktop.apply_circle_sync(id, circle, false, vec![add], None, CircleSyncMode::Push).await.unwrap();
+    assert!(!desktop.last_known_spaces_support(&profile));
+    let mut upgraded = profile.clone().with_allowed_spaces(unisync_protocol::SPACE_MASK_WORK);
+    upgraded.app_version = "0.8.0".into();
+    // An authenticated replacement must not be vetoed by its own prior profile.
+    assert!(desktop.connectivity.validate_profile(&desktop.storage, &signed, desktop.device_id(), &upgraded).is_ok());
+    let update = signed.update_profile(&phone, upgraded).unwrap();
+    desktop.apply_circle_sync(id, circle, false, vec![update], None, CircleSyncMode::Push).await.unwrap();
+    assert!(desktop.storage.peer_contact(circle, id).unwrap().is_none());
+    let current = desktop.member_profile(id).unwrap();
+    assert!(desktop.last_known_spaces_support(&current));
+    desktop.set_work_safe(true).unwrap();
+    let item = desktop.capture_manual_text("work after upgrade".into(), None, None,
+        &ClipboardProbe::default()).await.unwrap().unwrap();
+    assert_eq!(desktop.clipboard_delivery_audience(item.id).unwrap().0, vec![id]);
+    desktop.set_device_space_role(desktop.device_id(), DeviceSpaceRole::Work).await.unwrap();
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_revocation_forgets_hello_before_same_key_readmission() {
+    let dir = tempdir().unwrap();
+    let cfg = loopback_config(&dir.path().join("desktop"), "Desktop");
+    let desktop = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let phone = UniSyncEngine::start(loopback_config(&dir.path().join("phone"), "Phone")).await.unwrap();
+    pair_personal_engines(&desktop, &phone).await;
+    let id = phone.device_id();
+    let circle = desktop.circle_id_and_epoch().unwrap().0;
+    let mut older = phone.local_profile();
+    older.app_version = "0.7.1".into();
+    older.endpoints.clear();
+    let observed = || {
+        let raw = desktop.storage.peer_contact(circle, id).unwrap().unwrap();
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["supports_spaces"].as_bool()
+    };
+    assert_eq!(observed(), Some(true));
+    phone.shutdown();
+    desktop.revoke_device(id, "fixture").await.unwrap();
+    assert_eq!(observed(), None);
+    let mut signed = desktop.circle.read().unwrap().as_ref().unwrap().clone();
+    let admission = signed.add_member(&desktop.identity, older.clone()).unwrap();
+    desktop.apply_circle_sync(id, circle, false, vec![admission], None, CircleSyncMode::Push).await.unwrap();
+    assert!(!desktop.last_known_spaces_support(&older));
+    assert!(desktop.set_device_space_role(desktop.device_id(), DeviceSpaceRole::Personal).await.is_err());
+    desktop.shutdown();
+    drop(desktop);
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    assert!(!restarted.last_known_spaces_support(&older));
+    restarted.shutdown();
 }

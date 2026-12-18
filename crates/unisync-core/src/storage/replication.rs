@@ -34,15 +34,17 @@ impl ReplicaAudience {
     }
 }
 
-// 0.8.0 bridges predate explicit source metadata. They stamp the target
-// Personal mutation at exactly the base HLC and always add an expiry.
-// Ordinary moves tick the clock and native Personal captures omit SetSpace.
+// 0.8.0 stamps the Personal projection at the base clock and adds an expiry.
+// Re-copying advances only the base, possibly on both sides of the bridge.
+// An intermediate timestamp on an expiring OTP can also be an ordinary move.
 fn legacy_work_bridge(state: &ReplicaState) -> bool {
     state.base.expires_at_ms.is_some()
         && state.mutations.iter().any(|m| {
             matches!(m,
                 PasteMutation::SetSpace { space_id: SpaceId::Personal, hlc, .. }
-                    if *hlc == state.base.updated_hlc
+                    if *hlc == state.base.created_hlc
+                        || *hlc == state.base.updated_hlc
+                        || (state.base.otp_info.is_none() && *hlc < state.base.updated_hlc)
             )
         })
 }
@@ -50,15 +52,17 @@ fn legacy_work_bridge(state: &ReplicaState) -> bool {
 pub(super) fn backfill_received_bridges(tx: &Transaction<'_>) -> Result<(), StorageError> {
     let mut stmt = tx.prepare(
         "SELECT p.id, s.state_cbor FROM paste_items p JOIN replica_state s ON s.item_id = p.id
-         WHERE p.space_id = 0 AND p.expires_at_ms IS NOT NULL",
+         WHERE p.space_id = 0 AND p.received_bridge = 0 AND p.expires_at_ms IS NOT NULL",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        if legacy_work_bridge(&decode(&row.get::<_, Vec<u8>>(1)?)?) {
+        let state: ReplicaState = decode(&row.get::<_, Vec<u8>>(1)?)?;
+        if legacy_work_bridge(&state) {
             tx.execute(
                 "UPDATE paste_items SET received_bridge = 1, is_bridged = 1 WHERE id = ?1",
                 [row.get::<_, String>(0)?],
             )?;
+            live::clear_live_offers(tx, state.base.id)?;
         }
     }
     Ok(())
@@ -666,11 +670,12 @@ impl Storage {
         let mut state = incoming.clone();
         let mut changed = true;
         if let Some(previous) = replica_state(&tx, incoming.base.id)? {
-            let current_circle: bool = tx.query_row(
-                "SELECT circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), '')
-                 FROM replica_state WHERE item_id = ?1",
-                [incoming.base.id.to_string()],
-                |row| row.get(0),
+            let (current_circle, received_bridge): (bool, bool) = tx.query_row(
+                "SELECT s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), ''),
+                        p.received_bridge
+                 FROM replica_state s JOIN paste_items p ON p.id = s.item_id WHERE s.item_id = ?1",
+                [&item],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if !current_circle
                 || previous.scope != incoming.scope
@@ -680,6 +685,12 @@ impl Storage {
                 return Err(StorageError::Replication(
                     "replica provenance differs".into(),
                 ));
+            }
+            // A temporary projection arriving back at a native holder cannot
+            // change its Space, expiry, edits, live clipboard or forwarding rights.
+            // Acknowledge only the validated incoming wire revision.
+            if bridged && !received_bridge {
+                return Ok((None, digest));
             }
             state = previous.clone();
             if wins(

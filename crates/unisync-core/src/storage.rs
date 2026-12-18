@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 use thiserror::Error;
 use unisync_protocol::{
@@ -492,6 +493,7 @@ pub const UNDO_GRACE_MS: u64 = 120_000;
 /// CRDT mutation reconciliation, durable task queue, and automatic retention GC.
 pub struct Storage {
     conn: Mutex<Connection>,
+    membership_revision: AtomicU64,
 }
 
 #[derive(Default)]
@@ -815,6 +817,7 @@ impl Storage {
 
         let storage = Self {
             conn: Mutex::new(conn),
+            membership_revision: AtomicU64::new(0),
         };
         storage.migrate_deleted_at_ms()?;
         storage.migrate_otp_columns()?;
@@ -923,12 +926,24 @@ impl Storage {
                 [],
             )?;
         }
-        if !names.iter().any(|n| n == "received_bridge") {
+        let new_bridge_column = !names.iter().any(|n| n == "received_bridge");
+        if new_bridge_column {
             tx.execute(
                 "ALTER TABLE paste_items ADD COLUMN received_bridge INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        // Earlier builds already added the column but missed promoted bridges.
+        if new_bridge_column || !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key = 'promoted_bridge_backfill_v1')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
             replication::backfill_received_bridges(&tx)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_config(key, value) VALUES ('promoted_bridge_backfill_v1', '1')",
+                [],
+            )?;
         }
         tx.execute_batch(
             r#"
@@ -1131,6 +1146,10 @@ impl Storage {
         self.save_circle_and_config(snapshot, None)
     }
 
+    pub(crate) fn membership_revision(&self) -> u64 {
+        self.membership_revision.load(AtomicOrdering::Acquire)
+    }
+
     pub(crate) fn save_circle_and_config(
         &self,
         snapshot: &CircleSnapshot,
@@ -1142,6 +1161,28 @@ impl Storage {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let circle_id = snapshot.latest_epoch.body.circle_id.to_hex();
+        // A new admission with the same key must negotiate capabilities again.
+        // Keep the last known routes, but discard observations from prior membership.
+        let previous: Option<i64> = tx.query_row(
+            "SELECT epoch FROM circle_state WHERE id = 1 AND circle_id = ?1",
+            [&circle_id],
+            |row| row.get(0),
+        ).optional()?;
+        for epoch in snapshot.epoch_chain.iter().rev()
+            .take_while(|epoch| previous.is_none_or(|n| epoch.body.epoch > n as u64))
+        {
+            let id = match &epoch.body.action {
+                CircleAction::RevokeMember { revoked_device_id, .. } => *revoked_device_id,
+                CircleAction::AddMember { member } => member.device_id,
+                _ => continue,
+            };
+            let key = format!("contact/{}/{id}", snapshot.latest_epoch.body.circle_id);
+            tx.execute(
+                "UPDATE kv_config SET value = json_remove(value, '$.supports_spaces')
+                 WHERE key = ?1 AND json_valid(value)",
+                [key],
+            )?;
+        }
         tx.execute(
             "INSERT INTO circle_state (id, circle_id, epoch, snapshot_cbor)
              VALUES (1, ?1, ?2, ?3)
@@ -1165,6 +1206,7 @@ impl Storage {
             )?;
         }
         tx.commit()?;
+        self.membership_revision.fetch_add(1, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -5111,6 +5153,94 @@ mod tests {
             reopened.outbound_space(native.id).unwrap(),
             Some(SpaceId::Personal)
         );
+    }
+
+    #[test]
+    fn mixed_version_promoted_legacy_bridges_stay_private_on_receive_and_upgrade() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("promoted.db");
+        let old = Storage::open(&path, &[5; 32]).unwrap();
+        let circle = replication_circle(&old);
+        let live = Storage::open_in_memory(&[6; 32]).unwrap();
+        replication_circle(&live);
+        let origin = DeviceId([1; 16]);
+        let copier = DeviceId([2; 16]);
+        let peer = DeviceId([3; 16]);
+        let now = now_unix_ms();
+        let mut ids = vec![];
+        for prior_promotions in [0, 1] {
+            let mut base = make_text_record(origin, "private", now, 0);
+            base.updated_hlc = HlcTimestamp::new(now, prior_promotions, origin);
+            base.expires_at_ms = Some(now + 900_000);
+            let id = base.id;
+            let bridge = ReplicaState {
+                scope: SharingScope::Circle,
+                mutations: vec![PasteMutation::SetSpace {
+                    item_id: id,
+                    space_id: SpaceId::Personal,
+                    hlc: base.updated_hlc,
+                }],
+                base,
+            };
+            old.accept_replica(&bridge, None).unwrap();
+            // 0.8.0 had no inbound marker. A re-copy advances the base only.
+            old.conn.lock().unwrap().execute(
+                "UPDATE paste_items SET received_bridge = 0, is_bridged = 0 WHERE id = ?1",
+                [id.to_string()],
+            ).unwrap();
+            old.promote_item_with_offers(id, HlcTimestamp::new(now, 2, copier),
+                Uuid::now_v7(), &[peer], Some("web")).unwrap();
+            let promoted = old.replica_for_delivery(circle, id).unwrap().unwrap();
+            live.accept_replica(&promoted, Some(copier)).unwrap();
+            ids.push(id);
+        }
+        old.conn.lock().unwrap().execute_batch(
+            "ALTER TABLE paste_items DROP COLUMN received_bridge;"
+        ).unwrap();
+        drop(old);
+        let reopened = Storage::open(&path, &[5; 32]).unwrap();
+        for storage in [&live, &reopened] {
+            for &id in &ids {
+                assert_eq!(storage.outbound_space(id).unwrap(), None);
+            }
+            assert!(storage.pending_replicas(circle, peer, PlatformKind::Android,
+                &ReplicaAudience::all(), "", 8).unwrap().is_empty());
+            assert!(storage.pending_mailbox_replicas(circle, peer, PlatformKind::Android,
+                "test", &ReplicaAudience::all(), 8).unwrap().is_empty());
+            assert!(storage.claim_browser_offers(circle, "web", copier, now_unix_ms() as i64,
+                8).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn mixed_version_returning_bridge_acks_wire_revision_but_preserves_native_item() {
+        let storage = Storage::open_in_memory(&[7; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let sender = DeviceId([2; 16]);
+        let now = now_unix_ms();
+        for (source, target) in [(SpaceId::Work, SpaceId::Personal), (SpaceId::Personal, SpaceId::Work)] {
+            let base = make_text_record(origin, source.as_str(), now, 0);
+            let id = base.id;
+            storage.insert_paste_inner(&base, &[], &PasteSideIndex::default(), true,
+                SharingScope::Circle, &[], None, 0, Some((source, false))).unwrap();
+            let native = storage.replica_for_delivery(circle, id).unwrap().unwrap();
+            let mut projected = native.clone();
+            projected.base.updated_hlc = HlcTimestamp::new(now, 2, sender);
+            projected.base.expires_at_ms = Some(now + 900_000);
+            projected.mutations = vec![
+                PasteMutation::SetPinned { item_id: id, pinned: true, hlc: HlcTimestamp::new(now, 1, sender) },
+                PasteMutation::SetSpace { item_id: id, space_id: target, hlc: projected.base.updated_hlc },
+            ];
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&projected, &mut bytes).unwrap();
+            let (changed, digest) = storage.accept_replica_with_bridge(&projected, Some(sender), true).unwrap();
+            assert_eq!(digest, *blake3::hash(&bytes).as_bytes());
+            assert!(changed.is_none());
+            assert_eq!(storage.get_item(id).unwrap(), Some(base));
+            assert_eq!(storage.outbound_space(id).unwrap(), Some(source));
+            assert_eq!(storage.replica_for_delivery(circle, id).unwrap(), Some(native));
+        }
     }
 
     #[test]

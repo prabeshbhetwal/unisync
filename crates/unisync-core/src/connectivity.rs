@@ -541,7 +541,7 @@ pub struct PeerDiagnostics {
 #[derive(Default)]
 struct PeerState {
     diagnostics: PeerDiagnostics,
-    spaces_support: Option<(CircleId, bool)>,
+    spaces_support: Option<(CircleId, u64, bool)>,
     failures: u8,
     last_upgrade_attempt_ms: Option<u64>,
     dial: Arc<AsyncMutex<()>>,
@@ -596,8 +596,9 @@ impl Connectivity {
     ) -> bool {
         let mut peers = self.peers.lock().expect("peer lock");
         let entry = peers.entry(peer.device_id).or_default();
-        if let Some((id, supported)) = entry.spaces_support {
-            if id == circle {
+        let revision = storage.membership_revision();
+        if let Some((id, cached_revision, supported)) = entry.spaces_support {
+            if id == circle && revision == cached_revision {
                 return supported;
             }
         }
@@ -608,7 +609,7 @@ impl Connectivity {
                 .unwrap_or_else(|| supports_spaces(&peer.app_version)),
             Err(_) => return false,
         };
-        entry.spaces_support = Some((circle, supported));
+        entry.spaces_support = Some((circle, revision, supported));
         supported
     }
 
@@ -636,7 +637,7 @@ impl Connectivity {
             for peer in circle
                 .active_members()
                 .iter()
-                .filter(|p| p.device_id != local)
+                .filter(|p| p.device_id != local && p.device_id != proposed.device_id)
             {
                 if !self.supports_spaces_in(storage, circle.circle_id(), peer) {
                     return Err(format!("Update {} to UniSync 0.8.0 or later and reconnect before changing Space roles", peer.device_name));
@@ -1308,7 +1309,7 @@ impl UniSyncEngine {
             info!(peer = %id, route = ?link.tier, session = %link.session, "sync session ready");
             let mut peers = self.connectivity.peers.lock().expect("peer lock");
             let state = peers.entry(id).or_default();
-            state.spaces_support = Some((circle, link.supports_spaces));
+            state.spaces_support = Some((circle, self.storage.membership_revision(), link.supports_spaces));
             state.failures = 0;
             state.diagnostics.last_connected_ms = Some(now);
             state.diagnostics.last_error = None;
