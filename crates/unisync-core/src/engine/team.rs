@@ -2635,7 +2635,7 @@ impl UniSyncEngine {
             }
         };
 
-        if cancel_flag.load(Ordering::Acquire) {
+        if cancel_flag.load(Ordering::Acquire) || !self.dispatch_recipient_current(&row) {
             return;
         }
 
@@ -2703,7 +2703,7 @@ impl UniSyncEngine {
             }
         };
 
-        if cancel_flag.load(Ordering::Acquire) {
+        if cancel_flag.load(Ordering::Acquire) || !self.dispatch_recipient_current(&row) {
             return;
         }
 
@@ -3099,7 +3099,23 @@ impl UniSyncEngine {
         Ok(())
     }
 
-    fn team_sender_active(&self, team: TeamCircleId, user: UserId, device: DeviceId) -> bool {
+    // An offer can outlive its TTL or the recipient's membership while we wait
+    // for the network. Do not rely on the periodic expiry sweep to run first.
+    fn dispatch_recipient_current(&self, row: &TeamDispatchRow) -> bool {
+        if row.expires_at_ms.is_some_and(|deadline| deadline <= now_unix_ms()) {
+            let _ = self.transition_team_dispatch(row.dispatch_id, TeamDispatchStatus::Expired, None);
+            return false;
+        }
+        if !self.team_peer_active(row.team_circle_id, row.recipient_user_id, row.recipient_device_id) {
+            let _ = self.transition_team_dispatch(
+                row.dispatch_id, TeamDispatchStatus::Cancelled, Some("Team membership changed"),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn team_peer_active(&self, team: TeamCircleId, user: UserId, device: DeviceId) -> bool {
         let circles = self.team_circles.read().expect("team_circles lock");
         circles.get(&team).is_some_and(|circle| {
             !circle.is_dissolved() && circle.is_active_device(&self.device_id())
@@ -3110,7 +3126,7 @@ impl UniSyncEngine {
 
     fn team_offer_current(&self, offer: &TeamArrivalOfferSnapshot) -> bool {
         offer.expires_at_ms.is_none_or(|exp| exp > now_unix_ms())
-            && self.team_sender_active(offer.team_circle_id, offer.sender_user_id, offer.sender_device_id)
+            && self.team_peer_active(offer.team_circle_id, offer.sender_user_id, offer.sender_device_id)
     }
 
     /// Change local sender trust only for a current member, and notify other views.
@@ -3417,7 +3433,7 @@ impl UniSyncEngine {
                 || inbox_item.team_circle_id != dispatch.team_circle_id
                 || inbox_item.sender_user_id != dispatch.sender_user_id
                 || dispatch.recipient_device_id != self.device_id()
-                || !self.team_sender_active(dispatch.team_circle_id, dispatch.sender_user_id, dispatch.sender_device_id)
+                || !self.team_peer_active(dispatch.team_circle_id, dispatch.sender_user_id, dispatch.sender_device_id)
             {
                 return Err(EngineError::State("Team item no longer available".into()));
             }
@@ -4546,7 +4562,7 @@ impl UniSyncEngine {
 
         let now = now_unix_ms();
         if col.expires_at_ms.is_some_and(|exp| exp <= now)
-            || !self.team_sender_active(col.team_circle_id, col.sender_user_id, col.sender_device_id)
+            || !self.team_peer_active(col.team_circle_id, col.sender_user_id, col.sender_device_id)
         {
             return;
         }
