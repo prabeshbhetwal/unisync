@@ -2,6 +2,8 @@ mod replication;
 pub(crate) mod transfers;
 
 use crate::clock::now_unix_ms;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +28,8 @@ pub enum StorageError {
     Corrupt(String),
     #[error("unsafe file path: {0}")]
     UnsafePath(String),
+    #[error("invalid pagination cursor: {0}")]
+    InvalidCursor(String),
 }
 
 /// Durable background task persisted in SQLite so crashes never orphan deletes or sync pushes.
@@ -70,13 +74,55 @@ pub enum SortOrder {
     ChronologicalOnly,
 }
 
+/// Canonical UI clip kind filter mapped directly to SQLite `primary_type` + `is_code_snippet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipKindFilter {
+    Text,
+    Code,
+    Rich,
+    Url,
+    Image,
+    File,
+    Color,
+}
+
+impl ClipKindFilter {
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" => Some(Self::Text),
+            "code" => Some(Self::Code),
+            "rich" => Some(Self::Rich),
+            "url" => Some(Self::Url),
+            "image" => Some(Self::Image),
+            "file" => Some(Self::File),
+            "color" => Some(Self::Color),
+            _ => None,
+        }
+    }
+
+    pub fn matches_record(self, record: &PasteRecord) -> bool {
+        match self {
+            Self::Text => record.primary_type == PasteType::Text && !record.is_code_snippet,
+            Self::Code => record.primary_type == PasteType::Text && record.is_code_snippet,
+            Self::Rich => matches!(record.primary_type, PasteType::Html | PasteType::Rtf),
+            Self::Url => record.primary_type == PasteType::Url,
+            Self::Image => record.primary_type == PasteType::Image,
+            Self::File => record.primary_type == PasteType::File,
+            Self::Color => record.primary_type == PasteType::Color,
+        }
+    }
+}
+
 /// Extended search filter adding Quick Shelf Device Tab scoping, UniSync Spaces filtering,
-/// and `SortOrder` while keeping [`SearchFilter`]'s 8 public fields 100% backward compatible.
+/// SQL-native `ClipKindFilter`, and `SortOrder` while keeping [`SearchFilter`]'s 8 public fields
+/// 100% backward compatible.
 #[derive(Debug, Clone, Default)]
 pub struct ShelfSearchFilter {
     pub query: Option<String>,
     pub tag: Option<String>,
     pub paste_type: Option<PasteType>,
+    pub clip_kind: Option<ClipKindFilter>,
     pub smart_lens: Option<SmartLens>,
     pub active_otp_only: bool,
     pub pinned_only: bool,
@@ -89,12 +135,175 @@ pub struct ShelfSearchFilter {
 
 pub type ExtendedSearchFilter = ShelfSearchFilter;
 
+const HISTORY_CURSOR_VERSION: u8 = 1;
+const MAX_ENCODED_CURSOR_LEN: usize = 512;
+
+/// Keyset pagination cursor for deterministic clipboard history paging.
+///
+/// Encodes as an opaque base64url (no padding) JSON token so callers never construct cursors
+/// manually or mix cursors across incompatible [`SortOrder`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub v: u8,
+    pub sort_order: SortOrder,
+    pub is_pinned: bool,
+    pub updated_phys_ms: u64,
+    pub updated_logical: u32,
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_otp_id: Option<Uuid>,
+}
+
+impl HistoryCursor {
+    pub fn from_record(
+        record: &PasteRecord,
+        sort_order: SortOrder,
+        promoted_otp_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            v: HISTORY_CURSOR_VERSION,
+            sort_order,
+            is_pinned: record.is_pinned,
+            updated_phys_ms: record.updated_hlc.physical_ms,
+            updated_logical: record.updated_hlc.logical,
+            id: record.id,
+            promoted_otp_id,
+        }
+    }
+
+    /// Creates a top-of-stream cursor carrying only `promoted_otp_id` (used when `limit == 1`
+    /// and CD-14 promoted an older active OTP ahead of the newest chronological clip).
+    pub(crate) fn top_excluding_otp(promoted_otp_id: Uuid) -> Self {
+        Self {
+            v: HISTORY_CURSOR_VERSION,
+            sort_order: SortOrder::ChronologicalOnly,
+            is_pinned: true,
+            updated_phys_ms: i64::MAX as u64,
+            updated_logical: u32::MAX,
+            id: Uuid::max(),
+            promoted_otp_id: Some(promoted_otp_id),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).expect("HistoryCursor JSON serialization cannot fail");
+        URL_SAFE_NO_PAD.encode(json)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, StorageError> {
+        if raw.is_empty() || raw.len() > MAX_ENCODED_CURSOR_LEN {
+            return Err(StorageError::InvalidCursor(
+                "cursor is empty or exceeds maximum length".into(),
+            ));
+        }
+        if raw.bytes().any(|b| b.is_ascii_whitespace() || b == b'=') {
+            return Err(StorageError::InvalidCursor(
+                "cursor must be unpadded base64url".into(),
+            ));
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(raw)
+            .map_err(|e| StorageError::InvalidCursor(format!("invalid base64url cursor: {e}")))?;
+        let cursor: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| StorageError::InvalidCursor(format!("invalid cursor payload: {e}")))?;
+        cursor.validate()?;
+        Ok(cursor)
+    }
+
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.v != HISTORY_CURSOR_VERSION {
+            return Err(StorageError::InvalidCursor(format!(
+                "unsupported cursor version {}",
+                self.v
+            )));
+        }
+        if self.updated_phys_ms > i64::MAX as u64 {
+            return Err(StorageError::InvalidCursor(
+                "cursor timestamp out of range".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_for_sort_order(&self, expected: SortOrder) -> Result<(), StorageError> {
+        self.validate()?;
+        if self.sort_order != expected {
+            return Err(StorageError::InvalidCursor(format!(
+                "cursor sort_order {:?} does not match query sort_order {:?}",
+                self.sort_order, expected
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns true if `record` sorts strictly after `self` in the canonical descending order
+    /// (and is not already emitted via `promoted_otp_id`).
+    pub fn allows_record(&self, record: &PasteRecord) -> bool {
+        if self.promoted_otp_id == Some(record.id) {
+            return false;
+        }
+        match self.sort_order {
+            SortOrder::PinnedFirst => (
+                record.is_pinned,
+                record.updated_hlc.physical_ms,
+                record.updated_hlc.logical,
+                record.id,
+            ) < (
+                self.is_pinned,
+                self.updated_phys_ms,
+                self.updated_logical,
+                self.id,
+            ),
+            SortOrder::ChronologicalOnly => (
+                record.updated_hlc.physical_ms,
+                record.updated_hlc.logical,
+                record.id,
+            ) < (self.updated_phys_ms, self.updated_logical, self.id),
+        }
+    }
+}
+
+/// Paginated clipboard history page returned by [`Storage::search_items_page`] and
+/// `UniSyncEngine::search_page`.
+#[derive(Debug, Clone)]
+pub struct HistoryPage {
+    pub items: Vec<PasteRecord>,
+    pub next_cursor: Option<HistoryCursor>,
+    pub has_more: bool,
+    pub total_count: Option<usize>,
+}
+
+/// Canonical total-order comparator matching SQLite's `ORDER BY` for both `SortOrder` variants:
+/// - `PinnedFirst`: `(is_pinned DESC, updated_phys_ms DESC, updated_logical DESC, id DESC)`
+/// - `ChronologicalOnly`: `(updated_phys_ms DESC, updated_logical DESC, id DESC)`
+pub fn compare_paste_records(
+    a: &PasteRecord,
+    b: &PasteRecord,
+    sort_order: SortOrder,
+) -> std::cmp::Ordering {
+    match sort_order {
+        SortOrder::PinnedFirst => b
+            .is_pinned
+            .cmp(&a.is_pinned)
+            .then_with(|| b.updated_hlc.physical_ms.cmp(&a.updated_hlc.physical_ms))
+            .then_with(|| b.updated_hlc.logical.cmp(&a.updated_hlc.logical))
+            .then_with(|| b.id.cmp(&a.id)),
+        SortOrder::ChronologicalOnly => b
+            .updated_hlc
+            .physical_ms
+            .cmp(&a.updated_hlc.physical_ms)
+            .then_with(|| b.updated_hlc.logical.cmp(&a.updated_hlc.logical))
+            .then_with(|| b.id.cmp(&a.id)),
+    }
+}
+
 impl From<SearchFilter> for ShelfSearchFilter {
     fn from(f: SearchFilter) -> Self {
         Self {
             query: f.query,
             tag: f.tag,
             paste_type: f.paste_type,
+            clip_kind: None,
             smart_lens: f.smart_lens,
             active_otp_only: f.active_otp_only,
             pinned_only: f.pinned_only,
@@ -113,6 +322,7 @@ impl From<&SearchFilter> for ShelfSearchFilter {
             query: f.query.clone(),
             tag: f.tag.clone(),
             paste_type: f.paste_type,
+            clip_kind: None,
             smart_lens: f.smart_lens,
             active_otp_only: f.active_otp_only,
             pinned_only: f.pinned_only,
@@ -172,6 +382,20 @@ impl ShelfSearchFilter {
     pub fn with_paste_type(mut self, paste_type: PasteType) -> Self {
         self.paste_type = Some(paste_type);
         self
+    }
+
+    pub fn with_clip_kind(mut self, clip_kind: ClipKindFilter) -> Self {
+        self.clip_kind = Some(clip_kind);
+        self
+    }
+
+    /// Returns true if this filter requires Rust-side CBOR entity classification (`Notes`,
+    /// `WebContacts`, or `DevDesign` Smart Lens) rather than pure SQLite predicates.
+    pub fn uses_post_filter_lens(&self) -> bool {
+        matches!(
+            self.smart_lens,
+            Some(SmartLens::Notes | SmartLens::WebContacts | SmartLens::DevDesign)
+        )
     }
 
     pub fn with_smart_lens(mut self, smart_lens: SmartLens) -> Self {
@@ -389,7 +613,7 @@ impl Storage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_paste_updated
-                ON paste_items (is_deleted, local_only_deleted, is_pinned DESC, updated_phys_ms DESC, updated_logical DESC);
+                ON paste_items (is_deleted, local_only_deleted, is_pinned DESC, updated_phys_ms DESC, updated_logical DESC, id DESC);
 
             CREATE INDEX IF NOT EXISTS idx_paste_dedup
                 ON paste_items (content_hash, primary_type, created_phys_ms DESC);
@@ -593,6 +817,7 @@ impl Storage {
         storage.migrate_deleted_at_ms()?;
         storage.migrate_otp_columns()?;
         storage.migrate_space_columns()?;
+        storage.migrate_paste_indexes_id_tiebreak()?;
         storage.migrate_component_sources()?;
         storage.migrate_legacy_blob_access()?;
         storage.backfill_device_directory_if_empty()?;
@@ -699,20 +924,68 @@ impl Storage {
         tx.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_paste_active_by_space_origin
-                ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, updated_phys_ms DESC, updated_logical DESC, is_otp, expires_at_ms)
+                ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, updated_phys_ms DESC, updated_logical DESC, id DESC, is_otp, expires_at_ms)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
 
             CREATE INDEX IF NOT EXISTS idx_paste_active_by_origin
-                ON paste_items (is_deleted, local_only_deleted, origin_device_id, updated_phys_ms DESC, updated_logical DESC, is_otp, expires_at_ms)
+                ON paste_items (is_deleted, local_only_deleted, origin_device_id, updated_phys_ms DESC, updated_logical DESC, id DESC, is_otp, expires_at_ms)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
 
             CREATE INDEX IF NOT EXISTS idx_paste_active_by_space
-                ON paste_items (is_deleted, local_only_deleted, space_id, updated_phys_ms DESC, updated_logical DESC)
+                ON paste_items (is_deleted, local_only_deleted, space_id, updated_phys_ms DESC, updated_logical DESC, id DESC)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
 
             CREATE INDEX IF NOT EXISTS idx_paste_active_chrono
-                ON paste_items (is_deleted, local_only_deleted, updated_phys_ms DESC, updated_logical DESC)
+                ON paste_items (is_deleted, local_only_deleted, updated_phys_ms DESC, updated_logical DESC, id DESC)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
+            "#,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One-time idempotent migration recreating the 5 history ordering indexes with `id DESC`
+    /// immediately after `updated_logical DESC` so deterministic tie-breaking and keyset paging
+    /// preserve zero-`TEMP B-TREE` covering-index plans on upgraded databases.
+    fn migrate_paste_indexes_id_tiebreak(&self) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let done: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key='paste_indexes_id_tiebreak_v1')",
+            [],
+            |row| row.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        tx.execute_batch(
+            r#"
+            DROP INDEX IF EXISTS idx_paste_updated;
+            CREATE INDEX idx_paste_updated
+                ON paste_items (is_deleted, local_only_deleted, is_pinned DESC, updated_phys_ms DESC, updated_logical DESC, id DESC);
+
+            DROP INDEX IF EXISTS idx_paste_active_by_space_origin;
+            CREATE INDEX idx_paste_active_by_space_origin
+                ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, updated_phys_ms DESC, updated_logical DESC, id DESC, is_otp, expires_at_ms)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+
+            DROP INDEX IF EXISTS idx_paste_active_by_origin;
+            CREATE INDEX idx_paste_active_by_origin
+                ON paste_items (is_deleted, local_only_deleted, origin_device_id, updated_phys_ms DESC, updated_logical DESC, id DESC, is_otp, expires_at_ms)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+
+            DROP INDEX IF EXISTS idx_paste_active_by_space;
+            CREATE INDEX idx_paste_active_by_space
+                ON paste_items (is_deleted, local_only_deleted, space_id, updated_phys_ms DESC, updated_logical DESC, id DESC)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+
+            DROP INDEX IF EXISTS idx_paste_active_chrono;
+            CREATE INDEX idx_paste_active_chrono
+                ON paste_items (is_deleted, local_only_deleted, updated_phys_ms DESC, updated_logical DESC, id DESC)
+                WHERE is_deleted = 0 AND local_only_deleted = 0;
+
+            INSERT OR REPLACE INTO kv_config (key, value)
+                VALUES ('paste_indexes_id_tiebreak_v1', '1');
             "#,
         )?;
         tx.commit()?;
@@ -1948,6 +2221,56 @@ impl Storage {
         }
     }
 
+    /// Loads a visible (non-deleted, non-locally-deleted, unexpired) item together with its
+    /// persisted `space_id`. Used when evaluating bridged-clip overlays so locally hidden or
+    /// expired items never leak into Space queries.
+    pub(crate) fn get_visible_item_with_space(
+        &self,
+        item_id: Uuid,
+        now_ms: u64,
+    ) -> Result<Option<(PasteRecord, SpaceId)>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let row: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT record_cbor, space_id FROM paste_items
+                 WHERE id = ?1
+                   AND is_deleted = 0
+                   AND local_only_deleted = 0
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
+                params![item_id.to_string(), now_ms as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((bytes, space_i)) => {
+                let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                let space = SpaceId::from_u8(space_i as u8).unwrap_or_default();
+                Ok(Some((rec, space)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Checks whether `item_id` matches a pre-built FTS5 query string (from `fts_prefix_query`),
+    /// ensuring bridged-clip text search uses the exact same FTS5 semantics as SQLite history queries.
+    pub(crate) fn item_matches_fts(
+        &self,
+        item_id: Uuid,
+        fts_query: &str,
+    ) -> Result<bool, StorageError> {
+        if fts_query.is_empty() {
+            return Ok(true);
+        }
+        let conn = self.conn.lock().expect("db lock");
+        let matched: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paste_fts WHERE item_id = ?1 AND paste_fts MATCH ?2)",
+            params![item_id.to_string(), fts_query],
+            |r| r.get(0),
+        )?;
+        Ok(matched)
+    }
+
     /// Finds any stored local in-place reference path for a given blob hash.
     pub fn find_local_ref_path(
         &self,
@@ -2180,41 +2503,13 @@ impl Storage {
                 r.otp_info.is_some() && r.expires_at_ms.is_none_or(|exp| exp > now_u64)
             };
             let has_otp_in_page = out.iter().any(is_active_otp);
-            if !has_otp_in_page
-                && !filter.pinned_only
-                && !filter.active_otp_only
-                && filter.smart_lens.is_none()
-                && !has_fts
-                && filter.tag.is_none()
-                && (filter.paste_type.is_none() || filter.paste_type == Some(PasteType::Text))
-            {
-                let mut otp_sql = String::from(
-                    "SELECT record_cbor FROM paste_items
-                     WHERE is_deleted = 0 AND local_only_deleted = 0
-                       AND is_otp = 1
-                       AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)",
-                );
-                let mut otp_bindings: Vec<(&str, rusqlite::types::Value)> =
-                    vec![(":now_ms", now.into())];
-                if let Some(space) = filter.space_id {
-                    otp_sql.push_str(" AND space_id = :space_id");
-                    otp_bindings.push((":space_id", (space.as_u8() as i64).into()));
-                }
-                if let Some(dev) = filter.origin_device_id {
-                    otp_sql.push_str(" AND origin_device_id = :origin_dev");
-                    otp_bindings.push((":origin_dev", dev.to_hex().into()));
-                }
-                otp_sql.push_str(" ORDER BY updated_phys_ms DESC, updated_logical DESC LIMIT 1");
-                let otp_refs: Vec<(&str, &dyn rusqlite::ToSql)> = otp_bindings
-                    .iter()
-                    .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
-                    .collect();
-                let top_otp_raw: Option<Vec<u8>> = conn
-                    .query_row(&otp_sql, otp_refs.as_slice(), |r| r.get(0))
-                    .optional()?;
-                if let Some(bytes) = top_otp_raw {
-                    let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
-                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            if !has_otp_in_page && filter_allows_cd14_otp_promotion(filter, has_fts) {
+                if let Some(rec) = query_top_active_otp_in_conn(
+                    &conn,
+                    now,
+                    filter.space_id,
+                    filter.origin_device_id,
+                )? {
                     if is_active_otp(&rec) && !out.iter().any(|existing| existing.id == rec.id) {
                         out.insert(0, rec);
                         if out.len() > limit {
@@ -2242,6 +2537,210 @@ impl Storage {
         Ok(out)
     }
 
+    /// Keyset-paginated clipboard history query returning a deterministic [`HistoryPage`]
+    /// (`items`, `next_cursor`, `has_more`, and optional `total_count`).
+    ///
+    /// Uses `(is_pinned DESC, updated_phys_ms DESC, updated_logical DESC, id DESC)` for
+    /// `SortOrder::PinnedFirst` and `(updated_phys_ms DESC, updated_logical DESC, id DESC)` for
+    /// `SortOrder::ChronologicalOnly`, avoiding offset drift under concurrent inserts, promotions,
+    /// deletions, and expirations.
+    pub fn search_items_page(
+        &self,
+        filter: &ShelfSearchFilter,
+        cursor: Option<&HistoryCursor>,
+        include_total: bool,
+    ) -> Result<HistoryPage, StorageError> {
+        let now_u64 = now_unix_ms();
+        let limit = if filter.limit == 0 {
+            60
+        } else {
+            filter.limit.min(500)
+        } as usize;
+        let (raw, extra_otp) =
+            self.search_items_page_raw_at(filter, cursor, limit, include_total, now_u64, true)?;
+        Ok(finalize_history_page(
+            raw.items,
+            limit,
+            filter.sort_order,
+            cursor,
+            raw.skipped_promoted_otp,
+            extra_otp,
+            now_u64,
+            raw.total_count,
+        ))
+    }
+
+    /// Internal raw keyset scan used by `UniSyncEngine::search_page` when merging active
+    /// bridged-grant overlays before final truncation, CD-14 OTP promotion, and cursor emission.
+    pub(crate) fn search_items_page_raw_at(
+        &self,
+        filter: &ShelfSearchFilter,
+        cursor: Option<&HistoryCursor>,
+        limit: usize,
+        include_total: bool,
+        now_u64: u64,
+        fetch_cd14_otp: bool,
+    ) -> Result<(RawStoragePage, Option<PasteRecord>), StorageError> {
+        if let Some(c) = cursor {
+            c.validate_for_sort_order(filter.sort_order)?;
+        }
+        let limit = limit.clamp(1, 500);
+        let conn = self.conn.lock().expect("db lock");
+        let now = now_u64 as i64;
+        let promoted_skip_id = cursor.and_then(|c| c.promoted_otp_id);
+
+        // Fetch `limit + 1` rows (plus 1 extra slot if skipping a previously promoted OTP ID)
+        // so `has_more` is exact in a single query.
+        let sql_limit = limit + 1 + usize::from(promoted_skip_id.is_some());
+        let plan = build_search_page_sql_and_bindings(filter, cursor, sql_limit, now);
+
+        let mut fetched = Vec::with_capacity(limit + 1);
+        let mut skipped_promoted_otp = false;
+        let mut single_pass_total: Option<usize> = None;
+
+        {
+            let mut stmt = conn.prepare(&plan.sql)?;
+            let refs: Vec<(&str, &dyn rusqlite::ToSql)> = plan
+                .bindings
+                .iter()
+                .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+                .collect();
+            let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, Vec<u8>>(0))?;
+
+            if let Some(target_lens) = plan.post_filter_lens {
+                // On page 0 with `include_total`, scan the full candidate set once to both
+                // collect the first `limit + 1` matches and compute the exact total count.
+                let count_in_same_pass = include_total && cursor.is_none();
+                let mut matched_total = 0usize;
+                for row in rows {
+                    let bytes = row?;
+                    let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    if crate::smart::classify_smart_lens(&rec) != target_lens {
+                        continue;
+                    }
+                    if count_in_same_pass {
+                        matched_total += 1;
+                    }
+                    if promoted_skip_id == Some(rec.id) {
+                        if fetched.len() < limit {
+                            skipped_promoted_otp = true;
+                        }
+                        continue;
+                    }
+                    if fetched.len() <= limit {
+                        fetched.push(rec);
+                        if !count_in_same_pass && fetched.len() > limit {
+                            break;
+                        }
+                    }
+                }
+                if count_in_same_pass {
+                    single_pass_total = Some(matched_total);
+                }
+            } else {
+                for row in rows {
+                    let bytes = row?;
+                    let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    if promoted_skip_id == Some(rec.id) {
+                        if fetched.len() < limit {
+                            skipped_promoted_otp = true;
+                        }
+                        continue;
+                    }
+                    if fetched.len() <= limit {
+                        fetched.push(rec);
+                    }
+                }
+            }
+        }
+
+        let total_count = if !include_total {
+            None
+        } else if let Some(counted) = single_pass_total {
+            Some(counted)
+        } else if let Some(target_lens) = plan.post_filter_lens {
+            // Cursor page with explicit `include_total = true` on a regex lens: count from
+            // the unfiltered-by-cursor base query under the same DB lock & `now` snapshot.
+            let base = build_search_base_clause(filter, now);
+            let mut count_sql = format!("SELECT p.record_cbor FROM paste_items p {}", base.joins);
+            count_sql.push_str("WHERE ");
+            count_sql.push_str(&base.conditions.join(" AND "));
+            let mut stmt = conn.prepare(&count_sql)?;
+            let refs: Vec<(&str, &dyn rusqlite::ToSql)> = base
+                .bindings
+                .iter()
+                .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+                .collect();
+            let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, Vec<u8>>(0))?;
+            let mut total = 0usize;
+            for row in rows {
+                let bytes = row?;
+                let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                if crate::smart::classify_smart_lens(&rec) == target_lens {
+                    total += 1;
+                }
+            }
+            Some(total)
+        } else {
+            let (count_sql, count_bindings) = build_search_count_sql_and_bindings(filter, now);
+            let mut stmt = conn.prepare(&count_sql)?;
+            let refs: Vec<(&str, &dyn rusqlite::ToSql)> = count_bindings
+                .iter()
+                .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+                .collect();
+            let count: i64 = stmt.query_row(refs.as_slice(), |r| r.get(0))?;
+            Some(count.max(0) as usize)
+        };
+
+        let extra_otp = if fetch_cd14_otp
+            && filter.sort_order == SortOrder::ChronologicalOnly
+            && cursor.is_none()
+            && !fetched.is_empty()
+            && filter_allows_cd14_otp_promotion(filter, plan.has_fts)
+        {
+            let is_active_otp = |r: &PasteRecord| {
+                r.otp_info.is_some() && r.expires_at_ms.is_none_or(|exp| exp > now_u64)
+            };
+            let has_otp_in_page = fetched.iter().take(limit).any(is_active_otp);
+            if has_otp_in_page {
+                None
+            } else {
+                query_top_active_otp_in_conn(
+                    &conn,
+                    now,
+                    filter.space_id,
+                    filter.origin_device_id,
+                )?
+            }
+        } else {
+            None
+        };
+
+        Ok((
+            RawStoragePage {
+                items: fetched,
+                skipped_promoted_otp,
+                total_count,
+                has_fts: plan.has_fts,
+            },
+            extra_otp,
+        ))
+    }
+
+    /// Queries the single newest active unexpired OTP matching optional `space_id` / `origin_device_id`.
+    pub(crate) fn top_active_otp_at(
+        &self,
+        now_ms: u64,
+        space_id: Option<SpaceId>,
+        origin_device_id: Option<DeviceId>,
+    ) -> Result<Option<PasteRecord>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        query_top_active_otp_in_conn(&conn, now_ms as i64, space_id, origin_device_id)
+    }
+
     /// Returns SQLite's `EXPLAIN QUERY PLAN` detail lines for [`Self::search_items_extended`]
     /// to assert covering-index scans and zero temp B-tree sorts in tests/diagnostics.
     pub fn explain_search_query_plan(
@@ -2254,6 +2753,36 @@ impl Storage {
         let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
         let mut stmt = conn.prepare(&explain_sql)?;
         let refs: Vec<(&str, &dyn rusqlite::ToSql)> = bindings
+            .iter()
+            .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+            .collect();
+        let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, String>(3))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Returns SQLite's `EXPLAIN QUERY PLAN` detail lines for [`Self::search_items_page`]
+    /// (both unpaged and keyset-cursor paged) to assert covering-index scans and zero temp B-tree sorts.
+    pub fn explain_search_page_query_plan(
+        &self,
+        filter: &ShelfSearchFilter,
+        cursor: Option<&HistoryCursor>,
+    ) -> Result<Vec<String>, StorageError> {
+        if let Some(c) = cursor {
+            c.validate_for_sort_order(filter.sort_order)?;
+        }
+        let conn = self.conn.lock().expect("db lock");
+        let now = now_unix_ms() as i64;
+        let limit = if filter.limit == 0 {
+            60
+        } else {
+            filter.limit.min(500)
+        } as usize;
+        let sql_limit = limit + 1 + usize::from(cursor.and_then(|c| c.promoted_otp_id).is_some());
+        let plan = build_search_page_sql_and_bindings(filter, cursor, sql_limit, now);
+        let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+        let mut stmt = conn.prepare(&explain_sql)?;
+        let refs: Vec<(&str, &dyn rusqlite::ToSql)> = plan
+            .bindings
             .iter()
             .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
             .collect();
@@ -3496,6 +4025,167 @@ pub(crate) fn platform_from_u8(v: u8) -> Option<PlatformKind> {
     }
 }
 
+pub(crate) struct RawStoragePage {
+    pub items: Vec<PasteRecord>,
+    pub skipped_promoted_otp: bool,
+    pub total_count: Option<usize>,
+    pub has_fts: bool,
+}
+
+pub(crate) fn filter_allows_cd14_otp_promotion(filter: &ShelfSearchFilter, has_fts: bool) -> bool {
+    !filter.pinned_only
+        && !filter.active_otp_only
+        && filter.smart_lens.is_none()
+        && !has_fts
+        && filter.tag.as_deref().is_none_or(|t| t.trim().is_empty())
+        && (filter.paste_type.is_none() || filter.paste_type == Some(PasteType::Text))
+        && (filter.clip_kind.is_none() || filter.clip_kind == Some(ClipKindFilter::Text))
+}
+
+fn query_top_active_otp_in_conn(
+    conn: &Connection,
+    now_ms: i64,
+    space_id: Option<SpaceId>,
+    origin_device_id: Option<DeviceId>,
+) -> Result<Option<PasteRecord>, StorageError> {
+    let mut otp_sql = String::from(
+        "SELECT record_cbor FROM paste_items
+         WHERE is_deleted = 0 AND local_only_deleted = 0
+           AND is_otp = 1
+           AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)",
+    );
+    let mut otp_bindings: Vec<(&str, rusqlite::types::Value)> = vec![(":now_ms", now_ms.into())];
+    if let Some(space) = space_id {
+        otp_sql.push_str(" AND space_id = :space_id");
+        otp_bindings.push((":space_id", (space.as_u8() as i64).into()));
+    }
+    if let Some(dev) = origin_device_id {
+        otp_sql.push_str(" AND origin_device_id = :origin_dev");
+        otp_bindings.push((":origin_dev", dev.to_hex().into()));
+    }
+    otp_sql.push_str(" ORDER BY updated_phys_ms DESC, updated_logical DESC, id DESC LIMIT 1");
+    let otp_refs: Vec<(&str, &dyn rusqlite::ToSql)> = otp_bindings
+        .iter()
+        .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+        .collect();
+    let top_otp_raw: Option<Vec<u8>> = conn
+        .query_row(&otp_sql, otp_refs.as_slice(), |r| r.get(0))
+        .optional()?;
+    match top_otp_raw {
+        Some(bytes) => {
+            let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            Ok(Some(rec))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Finalizes a canonical-order page candidate list (`fetched`, length up to `limit + 1`) into a
+/// [`HistoryPage`] with exact `has_more`, deterministic `next_cursor`, and CD-14 OTP Slot-1 parity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_history_page(
+    mut fetched: Vec<PasteRecord>,
+    limit: usize,
+    sort_order: SortOrder,
+    cursor: Option<&HistoryCursor>,
+    skipped_promoted_otp: bool,
+    extra_otp: Option<PasteRecord>,
+    now_u64: u64,
+    total_count: Option<usize>,
+) -> HistoryPage {
+    let mut has_more = fetched.len() > limit;
+    if has_more {
+        fetched.truncate(limit);
+    }
+
+    let carry_promoted = if skipped_promoted_otp {
+        None
+    } else {
+        cursor.and_then(|c| c.promoted_otp_id)
+    };
+
+    let is_active_otp = |r: &PasteRecord| {
+        r.otp_info.is_some() && r.expires_at_ms.is_none_or(|exp| exp > now_u64)
+    };
+
+    if sort_order == SortOrder::ChronologicalOnly && cursor.is_none() && !fetched.is_empty() {
+        let has_otp_in_page = fetched.iter().any(is_active_otp);
+        if !has_otp_in_page {
+            if let Some(otp) = extra_otp.filter(|rec| {
+                is_active_otp(rec) && !fetched.iter().any(|existing| existing.id == rec.id)
+            }) {
+                let promoted_id = otp.id;
+                fetched.insert(0, otp);
+                if fetched.len() > limit {
+                    fetched.truncate(limit);
+                    has_more = true;
+                }
+                let next_cursor = if has_more {
+                    if fetched.len() >= 2 {
+                        fetched.last().map(|r| {
+                            HistoryCursor::from_record(r, sort_order, Some(promoted_id))
+                        })
+                    } else {
+                        Some(HistoryCursor::top_excluding_otp(promoted_id))
+                    }
+                } else {
+                    None
+                };
+                return HistoryPage {
+                    items: fetched,
+                    next_cursor,
+                    has_more,
+                    total_count,
+                };
+            }
+        } else {
+            // Capture the oldest chronological record in the page BEFORE moving active OTPs to
+            // index 0 so the next page resumes immediately after the true chronological tail
+            // without duplicating promoted OTPs.
+            let tail_before_reorder = fetched.last().cloned();
+            let mut otps = Vec::new();
+            let mut rest = Vec::with_capacity(fetched.len());
+            for rec in fetched {
+                if is_active_otp(&rec) {
+                    otps.push(rec);
+                } else {
+                    rest.push(rec);
+                }
+            }
+            otps.extend(rest);
+            let next_cursor = if has_more {
+                tail_before_reorder
+                    .as_ref()
+                    .map(|r| HistoryCursor::from_record(r, sort_order, None))
+            } else {
+                None
+            };
+            return HistoryPage {
+                items: otps,
+                next_cursor,
+                has_more,
+                total_count,
+            };
+        }
+    }
+
+    let next_cursor = if has_more {
+        fetched
+            .last()
+            .map(|r| HistoryCursor::from_record(r, sort_order, carry_promoted))
+    } else {
+        None
+    };
+
+    HistoryPage {
+        items: fetched,
+        next_cursor,
+        has_more,
+        total_count,
+    }
+}
+
 type SearchSqlPlan = (
     String,
     Vec<(&'static str, rusqlite::types::Value)>,
@@ -3505,44 +4195,83 @@ type SearchSqlPlan = (
     bool,
 );
 
-fn build_search_sql_and_bindings(filter: &ShelfSearchFilter, now_ms: i64) -> SearchSqlPlan {
-    let limit = if filter.limit == 0 {
-        50
-    } else {
-        filter.limit.min(500)
-    } as usize;
-    let offset = filter.offset as usize;
+struct SearchBaseClause {
+    joins: String,
+    conditions: Vec<String>,
+    bindings: Vec<(&'static str, rusqlite::types::Value)>,
+    post_filter_lens: Option<SmartLens>,
+    has_fts: bool,
+}
 
+struct SearchPageSqlPlan {
+    sql: String,
+    bindings: Vec<(&'static str, rusqlite::types::Value)>,
+    post_filter_lens: Option<SmartLens>,
+    has_fts: bool,
+}
+
+fn build_search_base_clause(filter: &ShelfSearchFilter, now_ms: i64) -> SearchBaseClause {
     let fts_query = filter
         .query
         .as_deref()
         .map(build_fts_prefix_query)
         .filter(|q| !q.is_empty());
     let has_fts = fts_query.is_some();
+    let tag_filter = filter
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    let mut sql = String::from("SELECT p.record_cbor FROM paste_items p ");
+    let mut joins = String::new();
     let mut conditions = vec![
         "p.is_deleted = 0".to_string(),
         "p.local_only_deleted = 0".to_string(),
         "(p.expires_at_ms IS NULL OR p.expires_at_ms > :now_ms)".to_string(),
     ];
+    let mut bindings: Vec<(&'static str, rusqlite::types::Value)> = vec![(":now_ms", now_ms.into())];
 
-    if has_fts {
-        sql.push_str("JOIN paste_fts f ON f.item_id = p.id ");
+    if let Some(q) = fts_query {
+        joins.push_str("JOIN paste_fts f ON f.item_id = p.id ");
         conditions.push("paste_fts MATCH :fts".to_string());
+        bindings.push((":fts", q.into()));
     }
-    if filter.tag.is_some() {
-        sql.push_str("JOIN item_tags t ON t.item_id = p.id ");
+    if let Some(tag) = tag_filter {
+        joins.push_str("JOIN item_tags t ON t.item_id = p.id ");
         conditions.push("t.tag = :tag".to_string());
+        bindings.push((":tag", tag.into()));
     }
-    if filter.space_id.is_some() {
+    if let Some(space) = filter.space_id {
         conditions.push("p.space_id = :space_id".to_string());
+        bindings.push((":space_id", (space.as_u8() as i64).into()));
     }
-    if filter.origin_device_id.is_some() {
+    if let Some(dev) = filter.origin_device_id {
         conditions.push("p.origin_device_id = :origin_dev".to_string());
+        bindings.push((":origin_dev", dev.to_hex().into()));
     }
-    if filter.paste_type.is_some() {
+    if let Some(kind) = filter.clip_kind {
+        match kind {
+            ClipKindFilter::Text => {
+                conditions.push("p.primary_type = 0".to_string());
+                conditions.push("p.is_code_snippet = 0".to_string());
+            }
+            ClipKindFilter::Code => {
+                conditions.push("p.primary_type = 0".to_string());
+                conditions.push("p.is_code_snippet = 1".to_string());
+            }
+            ClipKindFilter::Rich => {
+                conditions.push("p.primary_type IN (2, 5)".to_string());
+            }
+            ClipKindFilter::Url => conditions.push("p.primary_type = 1".to_string()),
+            ClipKindFilter::Image => conditions.push("p.primary_type = 4".to_string()),
+            ClipKindFilter::File => conditions.push("p.primary_type = 3".to_string()),
+            ClipKindFilter::Color => conditions.push("p.primary_type = 6".to_string()),
+        }
+    }
+    if let Some(pt) = filter.paste_type {
         conditions.push("p.primary_type = :ptype".to_string());
+        bindings.push((":ptype", (pt.as_u8() as i64).into()));
     }
     if filter.pinned_only {
         conditions.push("p.is_pinned = 1".to_string());
@@ -3570,40 +4299,115 @@ fn build_search_sql_and_bindings(filter: &ShelfSearchFilter, now_ms: i64) -> Sea
         }
     };
 
-    sql.push_str("WHERE ");
-    sql.push_str(&conditions.join(" AND "));
-    match filter.sort_order {
+    SearchBaseClause {
+        joins,
+        conditions,
+        bindings,
+        post_filter_lens,
+        has_fts,
+    }
+}
+
+fn append_sort_order_sql(sql: &mut String, sort_order: SortOrder) {
+    match sort_order {
         SortOrder::PinnedFirst => {
-            sql.push_str(" ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC");
+            sql.push_str(
+                " ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC, p.id DESC",
+            );
         }
         SortOrder::ChronologicalOnly => {
-            sql.push_str(" ORDER BY p.updated_phys_ms DESC, p.updated_logical DESC");
+            sql.push_str(" ORDER BY p.updated_phys_ms DESC, p.updated_logical DESC, p.id DESC");
         }
     }
+}
 
-    let mut bindings: Vec<(&'static str, rusqlite::types::Value)> = vec![(":now_ms", now_ms.into())];
-    if post_filter_lens.is_none() {
+fn build_search_sql_and_bindings(filter: &ShelfSearchFilter, now_ms: i64) -> SearchSqlPlan {
+    let limit = if filter.limit == 0 {
+        50
+    } else {
+        filter.limit.min(500)
+    } as usize;
+    let offset = filter.offset as usize;
+    let base = build_search_base_clause(filter, now_ms);
+
+    let mut sql = format!("SELECT p.record_cbor FROM paste_items p {}", base.joins);
+    sql.push_str("WHERE ");
+    sql.push_str(&base.conditions.join(" AND "));
+    append_sort_order_sql(&mut sql, filter.sort_order);
+
+    let mut bindings = base.bindings;
+    if base.post_filter_lens.is_none() {
         sql.push_str(" LIMIT :limit OFFSET :offset");
         bindings.push((":limit", (limit as i64).into()));
         bindings.push((":offset", (offset as i64).into()));
     }
-    if let Some(q) = fts_query {
-        bindings.push((":fts", q.into()));
-    }
-    if let Some(tag) = &filter.tag {
-        bindings.push((":tag", tag.clone().into()));
-    }
-    if let Some(space) = filter.space_id {
-        bindings.push((":space_id", (space.as_u8() as i64).into()));
-    }
-    if let Some(dev) = filter.origin_device_id {
-        bindings.push((":origin_dev", dev.to_hex().into()));
-    }
-    if let Some(pt) = filter.paste_type {
-        bindings.push((":ptype", (pt.as_u8() as i64).into()));
+
+    (sql, bindings, base.post_filter_lens, limit, offset, base.has_fts)
+}
+
+fn build_search_page_sql_and_bindings(
+    filter: &ShelfSearchFilter,
+    cursor: Option<&HistoryCursor>,
+    sql_limit: usize,
+    now_ms: i64,
+) -> SearchPageSqlPlan {
+    let mut base = build_search_base_clause(filter, now_ms);
+    if let Some(c) = cursor {
+        match filter.sort_order {
+            SortOrder::PinnedFirst => {
+                base.conditions.push(
+                    "(p.is_pinned, p.updated_phys_ms, p.updated_logical, p.id) < (:c_pinned, :c_phys, :c_log, :c_id)"
+                        .to_string(),
+                );
+                base.bindings
+                    .push((":c_pinned", i64::from(c.is_pinned).into()));
+                base.bindings
+                    .push((":c_phys", (c.updated_phys_ms as i64).into()));
+                base.bindings
+                    .push((":c_log", (c.updated_logical as i64).into()));
+                base.bindings.push((":c_id", c.id.to_string().into()));
+            }
+            SortOrder::ChronologicalOnly => {
+                base.conditions.push(
+                    "(p.updated_phys_ms, p.updated_logical, p.id) < (:c_phys, :c_log, :c_id)"
+                        .to_string(),
+                );
+                base.bindings
+                    .push((":c_phys", (c.updated_phys_ms as i64).into()));
+                base.bindings
+                    .push((":c_log", (c.updated_logical as i64).into()));
+                base.bindings.push((":c_id", c.id.to_string().into()));
+            }
+        }
     }
 
-    (sql, bindings, post_filter_lens, limit, offset, has_fts)
+    let mut sql = format!("SELECT p.record_cbor FROM paste_items p {}", base.joins);
+    sql.push_str("WHERE ");
+    sql.push_str(&base.conditions.join(" AND "));
+    append_sort_order_sql(&mut sql, filter.sort_order);
+
+    if base.post_filter_lens.is_none() {
+        sql.push_str(" LIMIT :limit");
+        base.bindings.push((":limit", (sql_limit as i64).into()));
+    }
+
+    SearchPageSqlPlan {
+        sql,
+        bindings: base.bindings,
+        post_filter_lens: base.post_filter_lens,
+        has_fts: base.has_fts,
+    }
+}
+
+fn build_search_count_sql_and_bindings(
+    filter: &ShelfSearchFilter,
+    now_ms: i64,
+) -> (String, Vec<(&'static str, rusqlite::types::Value)>) {
+    let base = build_search_base_clause(filter, now_ms);
+    let mut sql = format!("SELECT COUNT(*) FROM paste_items p {}", base.joins);
+    sql.push_str("WHERE ");
+    sql.push_str(&base.conditions.join(" AND "));
+    (sql, base.bindings)
 }
 
 fn backfill_device_directory_tx(
@@ -5361,5 +6165,556 @@ mod tests {
             storage.get_item_space(rec.id).unwrap(),
             Some((SpaceId::Personal, true))
         );
+    }
+
+    #[test]
+    fn history_paging_cursor_stability_tie_breaking_and_mutations() {
+        let storage = Storage::open_in_memory(&[0x71; 32]).unwrap();
+        let dev_a = DeviceId([0x11; 16]);
+        let dev_b = DeviceId([0x22; 16]);
+        let now = now_unix_ms();
+
+        // 1. Insert 6 items with two pinned items + equal (phys_ms, logical) tie across devices.
+        let mut p1 = make_text_record(dev_a, "pinned-1", now - 40_000, 1);
+        p1.is_pinned = true;
+        p1.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0020);
+
+        let mut p2 = make_text_record(dev_b, "pinned-2", now - 40_000, 1);
+        p2.is_pinned = true;
+        p2.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0010);
+
+        let mut u1 = make_text_record(dev_a, "unpinned-1", now - 20_000, 5);
+        u1.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0040);
+        let mut u2 = make_text_record(dev_b, "unpinned-2-tie", now - 20_000, 5);
+        u2.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0030);
+        let mut u3 = make_text_record(dev_a, "unpinned-3", now - 25_000, 1);
+        u3.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0025);
+        let mut u4 = make_text_record(dev_a, "unpinned-4-to-promote", now - 30_000, 1);
+        u4.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0015);
+        let mut u5 = make_text_record(dev_b, "unpinned-5-expiring", now - 35_000, 1);
+        u5.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0012);
+        u5.expires_at_ms = Some(now + 60_000);
+        let mut u6 = make_text_record(dev_a, "unpinned-6-oldest", now - 45_000, 1);
+        u6.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0005);
+
+        for rec in [&p2, &p1, &u2, &u1, &u3, &u4, &u5, &u6] {
+            storage.insert_or_merge_paste(rec, &[], true).unwrap();
+        }
+
+        let filter = ShelfSearchFilter::default().with_limit(2);
+
+        // Page 0: pinned tie-break p1.id > p2.id -> [p1, p2]
+        let page0 = storage.search_items_page(&filter, None, true).unwrap();
+        assert_eq!(page0.total_count, Some(8));
+        assert!(page0.has_more);
+        assert_eq!(
+            page0.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![p1.id, p2.id]
+        );
+        let c0 = page0.next_cursor.expect("page0 cursor");
+
+        // While user is scrolling to page 1:
+        // - insert a brand-new pinned clip AND a brand-new unpinned clip above cursor
+        // - delete p1 (already seen on page 0)
+        // - promote u4 (which was on page 2) to the top of unpinned
+        // - expire u5 by setting expires_at_ms in the past
+        let mut live_new = make_text_record(dev_a, "live-new-clip", now + 10_000, 1);
+        live_new.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0099);
+        storage.insert_or_merge_paste(&live_new, &[], true).unwrap();
+
+        let mut live_pinned = make_text_record(dev_b, "live-new-pinned", now + 12_000, 1);
+        live_pinned.is_pinned = true;
+        live_pinned.id = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0098);
+        storage
+            .insert_or_merge_paste(&live_pinned, &[], true)
+            .unwrap();
+
+        storage
+            .apply_mutation(
+                &PasteMutation::Delete {
+                    item_id: p1.id,
+                    hlc: HlcTimestamp::new(now + 13_000, 1, dev_a),
+                },
+                true,
+            )
+            .unwrap();
+        storage
+            .promote_item(u4.id, HlcTimestamp::new(now + 14_000, 1, dev_a))
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE paste_items SET expires_at_ms = ?2 WHERE id = ?1",
+                    params![u5.id.to_string(), (now - 1_000) as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Page 1 using cursor c0 (from p2): pinned section is done; unpinned starts with
+        // promoted u4 (now + 14s) and live_new (now + 10s), then u1, u2, u3, u6 — ZERO
+        // duplicate of p2, ZERO skipped rows from deleting p1 or inserting live_pinned!
+        let page1 = storage.search_items_page(&filter, Some(&c0), true).unwrap();
+        assert_eq!(page1.total_count, Some(8)); // live_pinned, p2, u4, live_new, u1, u2, u3, u6
+        assert!(page1.has_more);
+        assert_eq!(
+            page1.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![u4.id, live_new.id]
+        );
+        let c1 = page1.next_cursor.expect("page1 cursor");
+
+        // Page 2: equal (phys_ms, logical) tie between u1 and u2 resolved deterministically via id DESC!
+        let page2 = storage.search_items_page(&filter, Some(&c1), true).unwrap();
+        assert!(page2.has_more);
+        assert_eq!(
+            page2.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![u1.id, u2.id]
+        );
+        let c2 = page2.next_cursor.expect("page2 cursor");
+
+        // Page 3: exact remaining 2 items [u3, u6] (u5 expired, u4 already promoted above) -> has_more == false!
+        let page3 = storage.search_items_page(&filter, Some(&c2), true).unwrap();
+        assert!(!page3.has_more);
+        assert!(page3.next_cursor.is_none());
+        assert_eq!(
+            page3.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![u3.id, u6.id]
+        );
+
+        // Verify zero duplicate IDs across all fetched pages!
+        let mut all_ids = Vec::new();
+        all_ids.extend(page0.items.iter().map(|r| r.id));
+        all_ids.extend(page1.items.iter().map(|r| r.id));
+        all_ids.extend(page2.items.iter().map(|r| r.id));
+        all_ids.extend(page3.items.iter().map(|r| r.id));
+        let unique: HashSet<Uuid> = all_ids.iter().copied().collect();
+        assert_eq!(all_ids.len(), unique.len(), "paging must never duplicate IDs");
+    }
+
+    #[test]
+    fn history_paging_explain_query_plan_and_index_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_indexes.db");
+        let key = [0x72u8; 32];
+        let dev_a = DeviceId([0xAA; 16]);
+        let now = now_unix_ms();
+
+        // 1. Create DB, then downgrade the 5 indexes to pre-migration definitions (without `id DESC`)
+        //    and clear the migration sentinel to verify idempotent upgrade on reopen.
+        {
+            let storage = Storage::open(&db_path, &key).unwrap();
+            let rec = make_text_record(dev_a, "migrated row", now - 1_000, 1);
+            storage
+                .insert_paste_in_space(&rec, SpaceId::Work, false, &[], true)
+                .unwrap();
+            storage
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        r#"
+                        DELETE FROM kv_config WHERE key = 'paste_indexes_id_tiebreak_v1';
+                        DROP INDEX IF EXISTS idx_paste_updated;
+                        CREATE INDEX idx_paste_updated
+                            ON paste_items (is_deleted, local_only_deleted, is_pinned DESC, updated_phys_ms DESC, updated_logical DESC);
+                        DROP INDEX IF EXISTS idx_paste_active_chrono;
+                        CREATE INDEX idx_paste_active_chrono
+                            ON paste_items (is_deleted, local_only_deleted, updated_phys_ms DESC, updated_logical DESC)
+                            WHERE is_deleted = 0 AND local_only_deleted = 0;
+                        DROP INDEX IF EXISTS idx_paste_active_by_space;
+                        CREATE INDEX idx_paste_active_by_space
+                            ON paste_items (is_deleted, local_only_deleted, space_id, updated_phys_ms DESC, updated_logical DESC)
+                            WHERE is_deleted = 0 AND local_only_deleted = 0;
+                        DROP INDEX IF EXISTS idx_paste_active_by_origin;
+                        CREATE INDEX idx_paste_active_by_origin
+                            ON paste_items (is_deleted, local_only_deleted, origin_device_id, updated_phys_ms DESC, updated_logical DESC, is_otp, expires_at_ms)
+                            WHERE is_deleted = 0 AND local_only_deleted = 0;
+                        DROP INDEX IF EXISTS idx_paste_active_by_space_origin;
+                        CREATE INDEX idx_paste_active_by_space_origin
+                            ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, updated_phys_ms DESC, updated_logical DESC, is_otp, expires_at_ms)
+                            WHERE is_deleted = 0 AND local_only_deleted = 0;
+                        "#,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // Reopen triggers `migrate_paste_indexes_id_tiebreak`
+        let storage = Storage::open(&db_path, &key).unwrap();
+        let migrated: bool = storage
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key='paste_indexes_id_tiebreak_v1')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(migrated, "migration sentinel must be persisted");
+
+        let pinned_cursor = HistoryCursor {
+            v: HISTORY_CURSOR_VERSION,
+            sort_order: SortOrder::PinnedFirst,
+            is_pinned: false,
+            updated_phys_ms: now,
+            updated_logical: 1,
+            id: Uuid::now_v7(),
+            promoted_otp_id: None,
+        };
+        let chrono_cursor = HistoryCursor {
+            v: HISTORY_CURSOR_VERSION,
+            sort_order: SortOrder::ChronologicalOnly,
+            is_pinned: false,
+            updated_phys_ms: now,
+            updated_logical: 1,
+            id: Uuid::now_v7(),
+            promoted_otp_id: None,
+        };
+
+        let cases: [(&str, ShelfSearchFilter, Option<&HistoryCursor>, &str); 10] = [
+            (
+                "pinned unpaged",
+                ShelfSearchFilter::default().with_sort_order(SortOrder::PinnedFirst),
+                None,
+                "idx_paste_updated",
+            ),
+            (
+                "pinned paged",
+                ShelfSearchFilter::default().with_sort_order(SortOrder::PinnedFirst),
+                Some(&pinned_cursor),
+                "idx_paste_updated",
+            ),
+            (
+                "chrono unpaged",
+                ShelfSearchFilter::default().with_sort_order(SortOrder::ChronologicalOnly),
+                None,
+                "idx_paste_active_chrono",
+            ),
+            (
+                "chrono paged",
+                ShelfSearchFilter::default().with_sort_order(SortOrder::ChronologicalOnly),
+                Some(&chrono_cursor),
+                "idx_paste_active_chrono",
+            ),
+            (
+                "space unpaged",
+                ShelfSearchFilter::default()
+                    .with_space(SpaceId::Work)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+                None,
+                "idx_paste_active_by_space",
+            ),
+            (
+                "space paged",
+                ShelfSearchFilter::default()
+                    .with_space(SpaceId::Work)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+                Some(&chrono_cursor),
+                "idx_paste_active_by_space",
+            ),
+            (
+                "origin unpaged",
+                ShelfSearchFilter::default()
+                    .with_origin_device(dev_a)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+                None,
+                "idx_paste_active_by_origin",
+            ),
+            (
+                "origin paged",
+                ShelfSearchFilter::default()
+                    .with_origin_device(dev_a)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+                Some(&chrono_cursor),
+                "idx_paste_active_by_origin",
+            ),
+            (
+                "space+origin unpaged",
+                ShelfSearchFilter::default()
+                    .with_space(SpaceId::Work)
+                    .with_origin_device(dev_a)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+                None,
+                "idx_paste_active_by_space_origin",
+            ),
+            (
+                "space+origin paged",
+                ShelfSearchFilter::default()
+                    .with_space(SpaceId::Work)
+                    .with_origin_device(dev_a)
+                    .with_sort_order(SortOrder::ChronologicalOnly),
+                Some(&chrono_cursor),
+                "idx_paste_active_by_space_origin",
+            ),
+        ];
+
+        for (label, filter, cursor, expected_index) in cases {
+            let plan = storage
+                .explain_search_page_query_plan(&filter, cursor)
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains(expected_index),
+                "[{label}] expected {expected_index}, got: {joined}"
+            );
+            assert!(
+                !joined.to_ascii_uppercase().contains("TEMP B-TREE"),
+                "[{label}] unexpected TEMP B-TREE: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_paging_cursor_validation_rejects_malformed_and_mismatched() {
+        let storage = Storage::open_in_memory(&[0x73; 32]).unwrap();
+
+        // Malformed encoded cursors
+        for bad in [
+            "",
+            "   ",
+            "not valid base64!",
+            "eyJ2IjoxfQ==", // padded base64 rejected
+            &"a".repeat(MAX_ENCODED_CURSOR_LEN + 1),
+            &URL_SAFE_NO_PAD.encode(b"{not-json"),
+            &URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&HistoryCursor {
+                    v: 99,
+                    sort_order: SortOrder::PinnedFirst,
+                    is_pinned: false,
+                    updated_phys_ms: 1_000,
+                    updated_logical: 1,
+                    id: Uuid::now_v7(),
+                    promoted_otp_id: None,
+                })
+                .unwrap(),
+            ),
+            &URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&HistoryCursor {
+                    v: HISTORY_CURSOR_VERSION,
+                    sort_order: SortOrder::PinnedFirst,
+                    is_pinned: false,
+                    updated_phys_ms: u64::MAX,
+                    updated_logical: 1,
+                    id: Uuid::now_v7(),
+                    promoted_otp_id: None,
+                })
+                .unwrap(),
+            ),
+        ] {
+            assert!(
+                matches!(HistoryCursor::decode(bad), Err(StorageError::InvalidCursor(_))),
+                "expected InvalidCursor for {bad:?}"
+            );
+        }
+
+        // Valid round-trip cursor rejected on sort_order mismatch
+        let pinned_cursor = HistoryCursor {
+            v: HISTORY_CURSOR_VERSION,
+            sort_order: SortOrder::PinnedFirst,
+            is_pinned: false,
+            updated_phys_ms: 10_000,
+            updated_logical: 2,
+            id: Uuid::now_v7(),
+            promoted_otp_id: None,
+        };
+        let encoded = pinned_cursor.encode();
+        assert!(!encoded.contains('='));
+        assert_eq!(HistoryCursor::decode(&encoded).unwrap(), pinned_cursor);
+
+        let chrono_filter = ShelfSearchFilter::default().with_sort_order(SortOrder::ChronologicalOnly);
+        assert!(matches!(
+            storage.search_items_page(&chrono_filter, Some(&pinned_cursor), true),
+            Err(StorageError::InvalidCursor(_))
+        ));
+    }
+
+    #[test]
+    fn history_paging_sql_clip_kind_filter_post_filter_smart_lens_and_cd14_otp() {
+        let storage = Storage::open_in_memory(&[0x74; 32]).unwrap();
+        let dev = DeviceId([0x33; 16]);
+        let now = now_unix_ms();
+
+        // 1. SQL-native ClipKindFilter: Text vs Code vs Rich (Html + Rtf) + Url
+        let plain1 = make_text_record(dev, "plain note one", now - 10_000, 1);
+        let plain2 = make_text_record(dev, "plain note two", now - 20_000, 2);
+
+        let mut code1 = make_text_record(dev, "fn main() { println!(\"hi\"); }", now - 12_000, 3);
+        code1.is_code_snippet = true;
+        code1.code_language = Some("rust".into());
+        let mut code2 = make_text_record(dev, "const x = 42;", now - 22_000, 4);
+        code2.is_code_snippet = true;
+        let mut code3 = make_text_record(dev, "def hello(): pass", now - 32_000, 5);
+        code3.is_code_snippet = true;
+
+        let mut html_rec = make_text_record(dev, "bold html", now - 15_000, 6);
+        html_rec.primary_type = PasteType::Html;
+        let mut rtf_rec = make_text_record(dev, "rtf doc", now - 25_000, 7);
+        rtf_rec.primary_type = PasteType::Rtf;
+
+        let email1 = make_text_record(dev, "reach alice@example.com soon", now - 16_000, 8);
+        let email2 = make_text_record(dev, "reach bob@example.com soon", now - 26_000, 9);
+        let email3 = make_text_record(dev, "reach carol@example.com soon", now - 36_000, 10);
+
+        for rec in [
+            &plain1, &plain2, &code1, &code2, &code3, &html_rec, &rtf_rec, &email1, &email2,
+            &email3,
+        ] {
+            storage.insert_or_merge_paste(rec, &[], true).unwrap();
+        }
+
+        // Code kind paging (limit 2 -> [code1, code2], then [code3], total 3)
+        let code_filter = ShelfSearchFilter::default()
+            .with_clip_kind(ClipKindFilter::Code)
+            .with_limit(2);
+        let cp0 = storage.search_items_page(&code_filter, None, true).unwrap();
+        assert_eq!(cp0.total_count, Some(3));
+        assert!(cp0.has_more);
+        assert_eq!(
+            cp0.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![code1.id, code2.id]
+        );
+        let cp1 = storage
+            .search_items_page(&code_filter, cp0.next_cursor.as_ref(), true)
+            .unwrap();
+        assert_eq!(cp1.total_count, Some(3));
+        assert!(!cp1.has_more);
+        assert_eq!(cp1.items.iter().map(|r| r.id).collect::<Vec<_>>(), vec![code3.id]);
+
+        // Rich kind matches BOTH Html and Rtf
+        let rich_page = storage
+            .search_items_page(
+                &ShelfSearchFilter::default()
+                    .with_clip_kind(ClipKindFilter::Rich)
+                    .with_limit(10),
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(rich_page.total_count, Some(2));
+        assert_eq!(
+            rich_page.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![html_rec.id, rtf_rec.id]
+        );
+
+        // Text kind excludes Code snippets and Rich records
+        let text_page = storage
+            .search_items_page(
+                &ShelfSearchFilter::default()
+                    .with_clip_kind(ClipKindFilter::Text)
+                    .with_limit(10),
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(text_page.total_count, Some(5)); // plain1, plain2, email1..3
+        assert!(text_page.items.iter().all(|r| !r.is_code_snippet));
+
+        // 2. Post-filtered SmartLens (WebContacts) paging across pages
+        let lens_filter = ShelfSearchFilter::default()
+            .with_smart_lens(SmartLens::WebContacts)
+            .with_limit(2);
+        let lp0 = storage.search_items_page(&lens_filter, None, true).unwrap();
+        assert_eq!(lp0.total_count, Some(3));
+        assert!(lp0.has_more);
+        assert_eq!(
+            lp0.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![email1.id, email2.id]
+        );
+        let lp1 = storage
+            .search_items_page(&lens_filter, lp0.next_cursor.as_ref(), false)
+            .unwrap();
+        assert_eq!(lp1.total_count, None);
+        assert!(!lp1.has_more);
+        assert_eq!(
+            lp1.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![email3.id]
+        );
+
+        // 3. CD-14 ChronologicalOnly OTP Slot-1 promotion across pages (including boundary & limit=1)
+        let otp_storage = Storage::open_in_memory(&[0x75; 32]).unwrap();
+        let a = make_text_record(dev, "chrono-A", now - 1_000, 1);
+        let b = make_text_record(dev, "chrono-B", now - 2_000, 2);
+        let c = make_text_record(dev, "chrono-C", now - 3_000, 3);
+        let mut otp = make_text_record(dev, "918273", now - 4_000, 4);
+        otp.expires_at_ms = Some(now + 300_000);
+        otp.otp_info = Some(unisync_protocol::OtpInfo {
+            code: "918273".into(),
+            normalized_code: "918273".into(),
+            service_name: Some("Stripe".into()),
+            domain_hint: Some("stripe.com".into()),
+            channel: unisync_protocol::OtpChannel::Sms,
+            sender_label: Some("Stripe".into()),
+            confidence: 95,
+            consumed_at_ms: None,
+        });
+        let d = make_text_record(dev, "chrono-D", now - 5_000, 5);
+        for rec in [&a, &b, &c, &otp, &d] {
+            otp_storage.insert_or_merge_paste(rec, &[], true).unwrap();
+        }
+
+        // Case A: limit = 2 -> OTP sits right between page 1's limit (c) and lookahead (d)!
+        let f2 = ShelfSearchFilter::default()
+            .with_sort_order(SortOrder::ChronologicalOnly)
+            .with_limit(2);
+        let o0 = otp_storage.search_items_page(&f2, None, true).unwrap();
+        assert_eq!(o0.total_count, Some(5));
+        assert!(o0.has_more);
+        assert_eq!(
+            o0.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![otp.id, a.id]
+        );
+        let o1 = otp_storage
+            .search_items_page(&f2, o0.next_cursor.as_ref(), true)
+            .unwrap();
+        assert!(o1.has_more);
+        assert_eq!(
+            o1.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![b.id, c.id]
+        );
+        let o2 = otp_storage
+            .search_items_page(&f2, o1.next_cursor.as_ref(), true)
+            .unwrap();
+        assert!(!o2.has_more);
+        assert_eq!(
+            o2.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![d.id]
+        );
+
+        // Case B: limit = 4 -> OTP is ALREADY the last item of page 0 ([a, b, c, otp] -> [otp, a, b, c])
+        let f4 = ShelfSearchFilter::default()
+            .with_sort_order(SortOrder::ChronologicalOnly)
+            .with_limit(4);
+        let p4_0 = otp_storage.search_items_page(&f4, None, true).unwrap();
+        assert!(p4_0.has_more);
+        assert_eq!(
+            p4_0.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![otp.id, a.id, b.id, c.id]
+        );
+        let p4_1 = otp_storage
+            .search_items_page(&f4, p4_0.next_cursor.as_ref(), true)
+            .unwrap();
+        assert!(!p4_1.has_more);
+        assert_eq!(
+            p4_1.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![d.id]
+        );
+
+        // Case C: limit = 1 with older OTP -> page 0 emits [otp], then [a], [b], [c], [d]
+        let f1 = ShelfSearchFilter::default()
+            .with_sort_order(SortOrder::ChronologicalOnly)
+            .with_limit(1);
+        let mut cursor = None;
+        let mut collected = Vec::new();
+        loop {
+            let page = otp_storage
+                .search_items_page(&f1, cursor.as_ref(), false)
+                .unwrap();
+            collected.extend(page.items.iter().map(|r| r.id));
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+        assert_eq!(collected, vec![otp.id, a.id, b.id, c.id, d.id]);
     }
 }

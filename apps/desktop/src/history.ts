@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, getClipSpaceOverride } from "./api";
 import type { ClipActions } from "./clips";
+import {
+  areAllVisibleSelected,
+  buildHistoryScopeKey,
+  computeScopeLoadDelayMs,
+  computeVisibleTotalCount,
+  HistoryPagingController,
+  PAGE_SIZE,
+  toggleSelectAllVisible,
+  type HistoryScope,
+  type HistorySectionLabel,
+} from "./history-paging";
 import type { ClipKind, HistorySummary, PasteItemDto, SmartLens, SpaceId, SpaceScope } from "./types";
 
-const pageSize = 60;
-const maxBackendLimit = 500;
 const undoMs = 60_000;
 const pendingKey = "unisync.pending-removals";
 
@@ -71,7 +80,7 @@ export function computeRangeSelection(params: {
   return out;
 }
 
-/** Promotes a re-copied clip into canonical history order (`is_pinned DESC, updated_ms DESC`) without duplicates. */
+/** Promotes a re-copied clip into canonical history order (`is_pinned DESC, updated_ms DESC, id DESC`) without duplicates. */
 export function promoteClipInList(
   records: readonly PasteItemDto[],
   promoted: PasteItemDto,
@@ -80,12 +89,16 @@ export function promoteClipInList(
   return next.sort(
     (a, b) =>
       Number(b.is_pinned) - Number(a.is_pinned) ||
-      b.updated_ms - a.updated_ms,
+      b.updated_ms - a.updated_ms ||
+      (b.id > a.id ? 1 : b.id < a.id ? -1 : 0),
   );
 }
 
 /** Groups a clip into Pinned / Today / Yesterday / Earlier using its recency (`updated_ms`). */
-export function historySectionFor(item: Pick<PasteItemDto, "is_pinned" | "updated_ms">, now: number) {
+export function historySectionFor(
+  item: Pick<PasteItemDto, "is_pinned" | "updated_ms">,
+  now: number,
+): HistorySectionLabel {
   if (item.is_pinned) return "Pinned";
   const today = new Date(now);
   today.setHours(0, 0, 0, 0);
@@ -119,6 +132,49 @@ export function sortWithOtpPriority(records: readonly PasteItemDto[], now: numbe
   return [...activeOtps, ...rest];
 }
 
+function hydrateVisibleRecords(
+  records: readonly PasteItemDto[],
+  hidden: ReadonlySet<string>,
+): PasteItemDto[] {
+  return records
+    .filter(clip => !hidden.has(clip.id))
+    .map(clip => {
+      const override = getClipSpaceOverride(clip.id);
+      const resolvedSpace = override?.space_id ?? clip.space_id ?? resolveClipSpace(clip);
+      return {
+        ...clip,
+        space_id: resolvedSpace,
+        is_bridged: override?.is_bridged ?? clip.is_bridged ?? false,
+        bridged_expires_at_ms: override?.bridged_expires_at_ms ?? clip.bridged_expires_at_ms ?? null,
+      };
+    });
+}
+
+function filterHydratedRecords(
+  hydrated: readonly PasteItemDto[],
+  params: {
+    originDeviceId: string | null;
+    spacesEnabled: boolean;
+    activeSpace: SpaceScope;
+    now: number;
+  },
+): PasteItemDto[] {
+  let filtered = hydrated;
+  if (params.originDeviceId) {
+    filtered = filtered.filter(clip => clip.origin_device_id === params.originDeviceId);
+  }
+  if (params.spacesEnabled && params.activeSpace !== "both") {
+    filtered = filtered.filter(clip => {
+      if (clip.space_id === params.activeSpace) return true;
+      if (clip.is_bridged && (!clip.bridged_expires_at_ms || clip.bridged_expires_at_ms > params.now)) {
+        return true;
+      }
+      return false;
+    });
+  }
+  return sortWithOtpPriority(filtered, params.now);
+}
+
 export function useHistory({
   enabled,
   version,
@@ -130,6 +186,8 @@ export function useHistory({
   refresh,
   notify,
   confirm,
+  onBeforeLiveUpdate,
+  onScopeReset,
 }: {
   enabled: boolean;
   version: number;
@@ -141,17 +199,16 @@ export function useHistory({
   refresh: () => void;
   notify: Notice;
   confirm: (value: Confirm) => void;
+  onBeforeLiveUpdate?: () => void;
+  onScopeReset?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<ClipKind | null>(null);
   const [smartLens, setSmartLens] = useState<SmartLens | null>(null);
   const [tag, setTag] = useState("");
   const [pinned, setPinned] = useState(false);
-  const [limit, setLimit] = useState(pageSize);
-  const [result, setResult] = useState<{ scope: string; records: PasteItemDto[]; hasMore: boolean } | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [summary, setSummary] = useState<HistorySummary>();
-  const [loading, setLoading] = useState(true);
-  const [listError, setListError] = useState<{ scope: string; message: string } | null>(null);
   const [active, setActive] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [pending, setPending] = useState<PendingRemoval[]>(restoreRemovals);
@@ -159,56 +216,110 @@ export function useHistory({
   const [pasting, setPasting] = useState(false);
   const [announcement, setAnnouncement] = useState<{ seq: number; text: string } | null>(null);
 
+  const currentScope = useMemo<HistoryScope>(
+    () => ({
+      query,
+      kind,
+      smartLens,
+      tag,
+      pinned,
+      originDeviceId: originDeviceId ?? null,
+      spacesEnabled,
+      activeSpace,
+    }),
+    [query, kind, smartLens, tag, pinned, originDeviceId, spacesEnabled, activeSpace],
+  );
+  const scopeKey = useMemo(() => buildHistoryScopeKey(currentScope), [currentScope]);
+
+  const controllerRef = useRef<HistoryPagingController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new HistoryPagingController(currentScope, {
+      fetchPage: api.searchItemsPage,
+      pageSize: PAGE_SIZE,
+    });
+  }
+  const controller = controllerRef.current;
+
+  const [pagingState, setPagingState] = useState(() => controller.getState());
+
   const committing = useRef(new Set<string>());
   const cancelledCommits = useRef(new Set<string>());
   const recentlyCommitted = useRef<{ ids: string[]; expires: number }[]>([]);
   const anchor = useRef<string | null>(null);
   const rangeBase = useRef<string[]>([]);
   const announcementSeq = useRef(0);
-  const scope = JSON.stringify([query, kind, smartLens, tag, pinned, originDeviceId]);
+  const scopeRef = useRef(currentScope);
+  const versionRef = useRef(version);
+  const lastScopeKeyRef = useRef<string | null>(null);
+  const lastQueryRef = useRef(query);
+  const lastVersionRef = useRef(version);
+  const debouncePendingRef = useRef(false);
+  const onBeforeLiveUpdateRef = useRef(onBeforeLiveUpdate);
+  const onScopeResetRef = useRef(onScopeReset);
+
+  scopeRef.current = currentScope;
+  versionRef.current = version;
+  onBeforeLiveUpdateRef.current = onBeforeLiveUpdate;
+  onScopeResetRef.current = onScopeReset;
 
   const announce = useCallback((text: string) => {
     setAnnouncement({ seq: ++announcementSeq.current, text });
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
-    let disposed = false;
-    const timer = window.setTimeout(async () => {
-      setLoading(true);
-      setListError(null);
-      try {
-        const params = {
-          query,
-          kind,
-          smartLens,
-          tag,
-          pinnedOnly: pinned,
-          originDeviceId: originDeviceId ?? null,
-        };
-        const needed = limit + 1;
-        const batch: PasteItemDto[] = [];
-        for (let offset = 0; offset < needed; offset += maxBackendLimit) {
-          const size = Math.min(maxBackendLimit, needed - offset);
-          const page = await api.searchItems({ ...params, offset, limit: size });
-          if (disposed) return;
-          batch.push(...page);
-          if (page.length < size) break;
-        }
-        if (!disposed) {
-          setResult({ scope, records: batch.slice(0, limit), hasMore: batch.length > limit });
-        }
-      } catch (error) {
-        if (!disposed) setListError({ scope, message: String(error) });
-      } finally {
-        if (!disposed) setLoading(false);
-      }
-    }, query ? 120 : 0);
+    const unsub = controller.subscribe(setPagingState);
+    setPagingState(controller.getState());
     return () => {
-      disposed = true;
+      unsub();
+      controller.dispose();
+    };
+  }, [controller]);
+
+  // Initial load & scope-change transitions (query, filter, device, space, or manual Retry)
+  useEffect(() => {
+    if (!enabled) return;
+    const activeScopeObj = scopeRef.current;
+    const isScopeChange = lastScopeKeyRef.current !== null && lastScopeKeyRef.current !== scopeKey;
+    const queryChanged = lastQueryRef.current !== activeScopeObj.query;
+    lastScopeKeyRef.current = scopeKey;
+    lastQueryRef.current = activeScopeObj.query;
+    lastVersionRef.current = versionRef.current;
+
+    if (isScopeChange) {
+      setSelectedIds([]);
+      anchor.current = null;
+      rangeBase.current = [];
+      onScopeResetRef.current?.();
+    }
+
+    const gen = controller.beginScopeTransition(activeScopeObj);
+    const delay = computeScopeLoadDelayMs({
+      isScopeChange,
+      queryChanged,
+      query: activeScopeObj.query,
+    });
+    debouncePendingRef.current = delay > 0;
+    const timer = window.setTimeout(() => {
+      debouncePendingRef.current = false;
+      void controller.loadInitial(activeScopeObj, { expectedScopeGen: gen });
+    }, delay);
+
+    return () => {
+      debouncePendingRef.current = false;
       window.clearTimeout(timer);
     };
-  }, [enabled, version, query, kind, smartLens, tag, pinned, originDeviceId, limit, scope]);
+  }, [enabled, scopeKey, retryNonce, controller]);
+
+  // Background live refresh on engine/mutation version bumps while preserving paged depth
+  useEffect(() => {
+    if (!enabled) return;
+    if (version === lastVersionRef.current) return;
+    lastVersionRef.current = version;
+    if (debouncePendingRef.current) return;
+    void controller.refreshLoadedWindow({
+      onBeforeCommit: () => onBeforeLiveUpdateRef.current?.(),
+    });
+  }, [enabled, version, controller]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -265,6 +376,9 @@ export function useHistory({
           return;
         }
         if (deleted.length) {
+          controller.removeRecords(deleted, {
+            onBeforeCommit: () => onBeforeLiveUpdateRef.current?.(),
+          });
           const stamp = Date.now();
           recentlyCommitted.current = [
             ...recentlyCommitted.current.filter(entry => entry.expires > stamp),
@@ -297,42 +411,60 @@ export function useHistory({
       }
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [pending, enabled, notify, announce, refresh]);
+  }, [pending, enabled, notify, announce, refresh, controller]);
 
   const hidden = useMemo(() => new Set(pending.flatMap(batch => batch.ids)), [pending]);
-  const staleScope = Boolean(result && result.scope !== scope);
-  const currentError = listError?.scope === scope ? listError.message : "";
+  const hiddenRef = useRef(hidden);
+  const nowRef = useRef(now);
+  hiddenRef.current = hidden;
+  nowRef.current = now;
 
-  const allHydratedItems = useMemo(() => {
-    const raw = result?.records.filter(clip => !hidden.has(clip.id)) ?? [];
-    return raw.map(clip => {
-      const override = getClipSpaceOverride(clip.id);
-      const resolvedSpace = override?.space_id ?? clip.space_id ?? resolveClipSpace(clip);
-      return {
-        ...clip,
-        space_id: resolvedSpace,
-        is_bridged: override?.is_bridged ?? clip.is_bridged ?? false,
-        bridged_expires_at_ms: override?.bridged_expires_at_ms ?? clip.bridged_expires_at_ms ?? null,
-      };
-    });
-  }, [result, hidden]);
+  const countVisibleForRecords = useCallback((records: readonly PasteItemDto[]) => {
+    const scope = scopeRef.current;
+    const hydrated = hydrateVisibleRecords(records, hiddenRef.current);
+    return filterHydratedRecords(hydrated, {
+      originDeviceId: scope.originDeviceId,
+      spacesEnabled: scope.spacesEnabled,
+      activeSpace: scope.activeSpace,
+      now: nowRef.current,
+    }).length;
+  }, []);
 
-  const items = useMemo(() => {
-    let filtered = allHydratedItems;
-    if (originDeviceId) {
-      filtered = filtered.filter(clip => clip.origin_device_id === originDeviceId);
-    }
-    if (spacesEnabled && activeSpace !== "both") {
-      filtered = filtered.filter(clip => {
-        if (clip.space_id === activeSpace) return true;
-        if (clip.is_bridged && (!clip.bridged_expires_at_ms || clip.bridged_expires_at_ms > now)) {
-          return true;
-        }
-        return false;
-      });
-    }
-    return sortWithOtpPriority(filtered, now);
-  }, [allHydratedItems, originDeviceId, spacesEnabled, activeSpace, now]);
+  const allHydratedItems = useMemo(
+    () => hydrateVisibleRecords(pagingState.records, hidden),
+    [pagingState.records, hidden],
+  );
+
+  const items = useMemo(
+    () =>
+      filterHydratedRecords(allHydratedItems, {
+        originDeviceId: originDeviceId ?? null,
+        spacesEnabled,
+        activeSpace,
+        now,
+      }),
+    [allHydratedItems, originDeviceId, spacesEnabled, activeSpace, now],
+  );
+
+  const totalCount = useMemo(
+    () =>
+      computeVisibleTotalCount({
+        backendTotalCount: pagingState.totalCount,
+        loadedRawCount: pagingState.records.length,
+        visibleCount: items.length,
+        hasMore: pagingState.hasMore,
+        clientFiltered: hidden.size > 0 || (spacesEnabled && activeSpace !== "both"),
+      }),
+    [
+      pagingState.totalCount,
+      pagingState.records.length,
+      pagingState.hasMore,
+      items.length,
+      hidden.size,
+      spacesEnabled,
+      activeSpace,
+    ],
+  );
 
   const activeItem = useMemo(
     () => items.find(item => item.id === active) ?? items[0],
@@ -342,30 +474,25 @@ export function useHistory({
     const visibleIds = new Set(items.map(item => item.id));
     return selectedIds.filter(id => visibleIds.has(id));
   }, [selectedIds, items]);
+  const allVisibleSelected = useMemo(
+    () => areAllVisibleSelected(multi, items),
+    [multi, items],
+  );
   const recentRemoval = useMemo(
     () => [...pending].reverse().find(batch => !committing.current.has(batch.id)),
     [pending],
   );
 
   const patchItem = useCallback((updated: PasteItemDto) => {
-    setResult(previous => {
-      if (!previous) return previous;
-      let matched = false;
-      const records = previous.records.map(record => {
-        if (record.id !== updated.id) return record;
-        matched = true;
-        return updated;
-      });
-      return matched ? { ...previous, records } : previous;
-    });
-  }, []);
+    controller.patchRecord(updated);
+  }, [controller]);
 
   const promoteItem = useCallback((promoted: PasteItemDto) => {
     setNow(Date.now());
-    setResult(previous =>
-      previous ? { ...previous, records: promoteClipInList(previous.records, promoted) } : previous,
-    );
-  }, []);
+    controller.promoteRecord(promoted, promoteClipInList, {
+      onBeforeCommit: () => onBeforeLiveUpdateRef.current?.(),
+    });
+  }, [controller]);
 
   const filters = useCallback((next: {
     query?: string;
@@ -379,7 +506,6 @@ export function useHistory({
     if (next.smartLens !== undefined) setSmartLens(next.smartLens);
     if (next.tag !== undefined) setTag(next.tag);
     if (next.pinned !== undefined) setPinned(next.pinned);
-    setLimit(pageSize);
     setSelectedIds([]);
     anchor.current = null;
     rangeBase.current = [];
@@ -398,9 +524,12 @@ export function useHistory({
   }, []);
 
   const selectAllVisible = useCallback((visibleItems: readonly PasteItemDto[]) => {
-    const ids = visibleItems.map(item => item.id);
-    setSelectedIds(prev => (prev.length === ids.length && ids.length > 0 ? [] : ids));
-    rangeBase.current = ids;
+    setSelectedIds(prev => {
+      const next = toggleSelectAllVisible(prev, visibleItems);
+      rangeBase.current = next;
+      if (next.length === 0) anchor.current = null;
+      return next;
+    });
   }, []);
 
   const select = useCallback((id: string, mode?: "range" | "toggle") => {
@@ -649,7 +778,24 @@ export function useHistory({
     anchor.current = null;
   }, []);
 
-  const loadMore = useCallback(() => setLimit(current => current + pageSize), []);
+  const loadMoreAuto = useCallback(
+    () => controller.loadMore({ auto: true, countVisible: countVisibleForRecords }),
+    [controller, countVisibleForRecords],
+  );
+
+  const loadMore = useCallback(
+    () => controller.loadMore({ auto: false, countVisible: countVisibleForRecords }),
+    [controller, countVisibleForRecords],
+  );
+
+  const retry = useCallback(() => {
+    setRetryNonce(n => n + 1);
+  }, []);
+
+  const retryLoadMore = useCallback(
+    () => controller.loadMore({ auto: false, countVisible: countVisibleForRecords }),
+    [controller, countVisibleForRecords],
+  );
 
   return {
     query,
@@ -657,17 +803,27 @@ export function useHistory({
     smartLens,
     tag,
     pinned,
+    scopeKey,
     filters,
     items,
     allItems: allHydratedItems,
     summary,
-    hasMore: result?.hasMore ?? false,
-    loading: !result && !currentError && loading,
-    searching: loading || staleScope,
-    listError: currentError,
+    hasMore: pagingState.hasMore,
+    totalCount,
+    loading: pagingState.status === "loading-initial",
+    loadingMore: pagingState.status === "loading-more",
+    refreshing: pagingState.refreshing,
+    searching: pagingState.status === "loading-initial" || pagingState.refreshing,
+    listError: pagingState.initialError ?? "",
+    loadMoreError: pagingState.loadMoreError ?? "",
+    autoFillPaused: pagingState.autoFillPaused,
     loadMore,
+    loadMoreAuto,
+    retry,
+    retryLoadMore,
     activeItem,
     multi,
+    allVisibleSelected,
     select,
     toggle,
     selectAllVisible,

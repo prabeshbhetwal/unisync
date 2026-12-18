@@ -1335,3 +1335,136 @@ async fn shelf_tabs_deterministic_colors_ranking_prefs_archived_and_unread_team_
     eng_b.shutdown();
     eng_c.shutdown();
 }
+
+#[tokio::test]
+async fn spaces_search_page_work_safe_and_bridged_clips_multi_page() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(loopback_config(dir.path(), "Dual-Paging"))
+        .await
+        .unwrap();
+    engine.set_spaces_enabled(true).unwrap();
+
+    // Capture 6 chronological clips with explicit spaces so ordering spans 3 pages (limit = 2):
+    // Oldest -> Newest:
+    //   1. p_bridged_old (Personal, bridged into Work -> MUST appear on page 2!)
+    //   2. w1 (Work)
+    //   3. p_private (Personal, NOT bridged -> MUST NEVER appear in Work / WorkSafe)
+    //   4. w2 (Work)
+    //   5. p_bridged_mid (Personal, bridged into Work -> appears between w2 and w3!)
+    //   6. w3 (Work)
+    let capture_in_space = |text: String, space: SpaceId| {
+        let eng = Arc::clone(&engine);
+        async move {
+            let rec = eng
+                .capture_manual_text(text, None, None, &test_probe(None, None))
+                .await
+                .unwrap()
+                .unwrap();
+            eng.set_clip_space(rec.id, space).await.unwrap();
+            // Brief sleep so physical_ms/logical strictly advance deterministically
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            rec
+        }
+    };
+
+    let p_bridged_old = capture_in_space("bridge_canary alpha old".into(), SpaceId::Personal).await;
+    let w1 = capture_in_space("work_canary alpha one".into(), SpaceId::Work).await;
+    let p_private = capture_in_space("private_secret alpha hidden".into(), SpaceId::Personal).await;
+    let w2 = capture_in_space("work_canary alpha two".into(), SpaceId::Work).await;
+    let p_bridged_mid = capture_in_space("bridge_canary alpha mid".into(), SpaceId::Personal).await;
+    let w3 = capture_in_space("work_canary alpha three".into(), SpaceId::Work).await;
+
+    engine
+        .bridge_clip_once(p_bridged_old.id, SpaceId::Work, 900)
+        .await
+        .unwrap();
+    engine
+        .bridge_clip_once(p_bridged_mid.id, SpaceId::Work, 900)
+        .await
+        .unwrap();
+
+    // Multi-page traversal of Work Space (limit = 2): expects all 5 visible clips in exact order
+    // [w3, p_bridged_mid, w2, w1, p_bridged_old] across 3 pages with total_count == 5!
+    let work_filter = ShelfSearchFilter::default()
+        .with_space(SpaceId::Work)
+        .with_limit(2);
+    let mut cursor = None;
+    let mut collected = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = engine
+            .search_page(&work_filter, cursor.as_ref(), true)
+            .unwrap();
+        assert_eq!(page.total_count, Some(5));
+        collected.extend(page.items.iter().map(|r| r.id));
+        pages += 1;
+        if !page.has_more {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        cursor = page.next_cursor;
+        assert!(cursor.is_some());
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        collected,
+        vec![w3.id, p_bridged_mid.id, w2.id, w1.id, p_bridged_old.id]
+    );
+    assert!(!collected.contains(&p_private.id));
+
+    // FTS query matches bridged clips consistently across pages too
+    let fts_page = engine
+        .search_page(
+            &ShelfSearchFilter::default()
+                .with_space(SpaceId::Work)
+                .with_query("bridge_canary")
+                .with_limit(1),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(fts_page.total_count, Some(2));
+    assert!(fts_page.has_more);
+    assert_eq!(fts_page.items[0].id, p_bridged_mid.id);
+    let fts_page2 = engine
+        .search_page(
+            &ShelfSearchFilter::default()
+                .with_space(SpaceId::Work)
+                .with_query("bridge_canary")
+                .with_limit(1),
+            fts_page.next_cursor.as_ref(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(fts_page2.total_count, Some(2));
+    assert!(!fts_page2.has_more);
+    assert_eq!(fts_page2.items[0].id, p_bridged_old.id);
+
+    // WorkSafe clamps `space_id = None` AND `space_id = Some(Personal)` to Work Space across pages!
+    engine.set_work_safe(true).unwrap();
+    let ws_page = engine
+        .search_page(
+            &ShelfSearchFilter::default()
+                .with_space(SpaceId::Personal)
+                .with_limit(10),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(ws_page.total_count, Some(5));
+    assert!(!ws_page.items.iter().any(|r| r.id == p_private.id));
+    assert_eq!(
+        ws_page.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![w3.id, p_bridged_mid.id, w2.id, w1.id, p_bridged_old.id]
+    );
+
+    // Locally deleting a bridged clip removes it immediately from Work pages and total_count
+    engine.delete_item(p_bridged_old.id, true).await.unwrap();
+    let after_del = engine
+        .search_page(&ShelfSearchFilter::default().with_limit(10), None, true)
+        .unwrap();
+    assert_eq!(after_del.total_count, Some(4));
+    assert!(!after_del.items.iter().any(|r| r.id == p_bridged_old.id));
+
+    engine.shutdown();
+}
