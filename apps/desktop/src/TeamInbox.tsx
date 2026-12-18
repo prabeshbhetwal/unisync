@@ -1,5 +1,18 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
+import { ClipContextMenu } from "./ClipContextMenu";
+import {
+  anchorFromElementRect,
+  anchorFromPointer,
+  buildTeamInboxContextMenuSections,
+  getSafeTeamContextMenuHeader,
+  isContextMenuKeyboardShortcut,
+  isEditableContextTarget,
+  isMacCtrlContextClick,
+  type ClipContextMenuAnchor,
+  type ContextMenuEntry,
+  type TeamContextActionId,
+} from "./clip-context-menu";
 import { formatSize, timeAgo } from "./clips";
 import {
   ArrowLeftIcon,
@@ -28,10 +41,17 @@ export interface TeamInboxProps {
   bundles: TeamInboxBundleDto[];
   spacesEnabled: boolean;
   defaultPromoteSpace: SpaceId;
+  privacyVeil?: boolean;
   onRefreshInbox: () => Promise<void>;
   onRefreshHistory: () => void;
   onBackToMyClips: () => void;
   notify: Notify;
+}
+
+interface TeamContextMenuState {
+  itemId: string;
+  anchor: ClipContextMenuAnchor;
+  restoreFocusEl: HTMLElement | null;
 }
 
 function inboxBadgeFor(item: TeamInboxItemDto) {
@@ -93,6 +113,7 @@ export function TeamInbox({
   bundles,
   spacesEnabled,
   defaultPromoteSpace,
+  privacyVeil = false,
   onRefreshInbox,
   onRefreshHistory,
   onBackToMyClips,
@@ -102,6 +123,8 @@ export function TeamInbox({
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<TeamContextMenuState | null>(null);
+  const listRef = useRef<HTMLElement | null>(null);
 
   const circlesInInbox = useMemo(() => {
     const map = new Map<string, { id: string; name: string; monogram: string }>();
@@ -125,6 +148,11 @@ export function TeamInbox({
     [bundles, circleFilter],
   );
 
+  const visibleItems = useMemo(
+    () => visibleBundles.flatMap(b => b.items),
+    [visibleBundles],
+  );
+
   const selectedPair = useMemo(() => {
     for (const b of visibleBundles) {
       const hit = b.items.find(it => it.team_item_id === selectedItemId);
@@ -137,7 +165,30 @@ export function TeamInbox({
     return null;
   }, [visibleBundles, selectedItemId]);
 
-  async function handleCopyItem(item: TeamInboxItemDto) {
+  const ctxTargetItem = useMemo(
+    () => (ctxMenu ? visibleItems.find(it => it.team_item_id === ctxMenu.itemId) ?? null : null),
+    [ctxMenu, visibleItems],
+  );
+
+  const ctxHeader = useMemo(
+    () =>
+      ctxTargetItem
+        ? getSafeTeamContextMenuHeader(ctxTargetItem, Boolean(revealedIds[ctxTargetItem.team_item_id]))
+        : null,
+    [ctxTargetItem, revealedIds],
+  );
+
+  const ctxSections = useMemo(
+    () =>
+      ctxTargetItem
+        ? buildTeamInboxContextMenuSections(ctxTargetItem, {
+            revealed: Boolean(revealedIds[ctxTargetItem.team_item_id]),
+          })
+        : [],
+    [ctxTargetItem, revealedIds],
+  );
+
+  const handleCopyItem = useCallback(async (item: TeamInboxItemDto) => {
     try {
       await api.copyValue(item.preview_text || item.file_name || "");
       notify("Copied to clipboard", `From ${item.sender_display_name} · Team Inbox`);
@@ -149,9 +200,9 @@ export function TeamInbox({
         notify("Couldn't copy item", String(err));
       }
     }
-  }
+  }, [notify]);
 
-  async function handlePromote(item: TeamInboxItemDto) {
+  const handlePromote = useCallback(async (item: TeamInboxItemDto) => {
     if (item.promoted_paste_id || busyId) return;
     setBusyId(item.team_item_id);
     try {
@@ -167,9 +218,9 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }
+  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, spacesEnabled]);
 
-  async function handleSaveBundleAll(bundle: TeamInboxBundleDto) {
+  const handleSaveBundleAll = useCallback(async (bundle: TeamInboxBundleDto) => {
     if (busyId) return;
     setBusyId(bundle.dispatch_id);
     try {
@@ -185,9 +236,9 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }
+  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, spacesEnabled]);
 
-  async function handleDismiss(item: TeamInboxItemDto) {
+  const handleDismiss = useCallback(async (item: TeamInboxItemDto) => {
     if (busyId) return;
     setBusyId(item.team_item_id);
     try {
@@ -199,7 +250,100 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }
+  }, [busyId, notify, onRefreshInbox]);
+
+  const handleContextMenuSelect = useCallback((entry: ContextMenuEntry<TeamContextActionId>) => {
+    if (!ctxTargetItem) return;
+    switch (entry.id) {
+      case "team-copy":
+        void handleCopyItem(ctxTargetItem);
+        break;
+      case "team-save":
+        void handlePromote(ctxTargetItem);
+        break;
+      case "team-toggle-reveal":
+        setRevealedIds(prev => ({
+          ...prev,
+          [ctxTargetItem.team_item_id]: !prev[ctxTargetItem.team_item_id],
+        }));
+        break;
+      case "team-dismiss":
+        void handleDismiss(ctxTargetItem);
+        break;
+      default: {
+        const _exhaustive: never = entry.id;
+        void _exhaustive;
+      }
+    }
+  }, [ctxTargetItem, handleCopyItem, handleDismiss, handlePromote]);
+
+  const closeContextMenu = useCallback(() => {
+    setCtxMenu(null);
+  }, []);
+
+  // Auto-close context menu when Privacy Veil engages or target disappears.
+  useEffect(() => {
+    if (!ctxMenu) return;
+    if (privacyVeil || !ctxTargetItem) {
+      setCtxMenu(null);
+    }
+  }, [ctxMenu, privacyVeil, ctxTargetItem]);
+
+  // Keyboard context-menu invocation (Shift+F10 / ContextMenu) & list arrow navigation.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || privacyVeil || ctxMenu || visibleItems.length === 0) return;
+      if (isEditableContextTarget(event.target)) return;
+      if (typeof document !== "undefined" && document.querySelector('[aria-modal="true"]')) {
+        return;
+      }
+
+      if (isContextMenuKeyboardShortcut(event)) {
+        const target = selectedPair?.item ?? visibleItems[0];
+        if (!target) return;
+        event.preventDefault();
+        setSelectedItemId(target.team_item_id);
+        const rowEl =
+          typeof document !== "undefined"
+            ? document.getElementById(`team-clip-${target.team_item_id}`)
+            : null;
+        const anchor = rowEl
+          ? anchorFromElementRect(rowEl.getBoundingClientRect())
+          : listRef.current
+            ? anchorFromElementRect(listRef.current.getBoundingClientRect())
+            : anchorFromPointer(160, 140);
+        setCtxMenu({
+          itemId: target.team_item_id,
+          anchor,
+          restoreFocusEl: rowEl,
+        });
+        return;
+      }
+
+      if (
+        (event.key === "ArrowDown" || event.key === "ArrowUp") &&
+        listRef.current?.contains(document.activeElement)
+      ) {
+        event.preventDefault();
+        const currentId = selectedPair?.item.team_item_id ?? visibleItems[0].team_item_id;
+        const idx = visibleItems.findIndex(it => it.team_item_id === currentId);
+        const nextIdx = Math.min(
+          Math.max(idx + (event.key === "ArrowDown" ? 1 : -1), 0),
+          visibleItems.length - 1,
+        );
+        const nextItem = visibleItems[nextIdx];
+        if (nextItem) {
+          setSelectedItemId(nextItem.team_item_id);
+          window.requestAnimationFrame(() => {
+            document.getElementById(`team-clip-${nextItem.team_item_id}`)?.focus({ preventScroll: false });
+          });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [ctxMenu, privacyVeil, selectedPair, visibleItems]);
 
   if (bundles.length === 0) {
     return (
@@ -248,7 +392,16 @@ export function TeamInbox({
 
   return (
     <div className="split-layout">
-      <aside className="master-pane" aria-label="Isolated Team Inbox">
+      <aside
+        ref={listRef}
+        className="master-pane"
+        aria-label="Isolated Team Inbox"
+        onContextMenu={e => {
+          if (!isEditableContextTarget(e.target)) {
+            e.preventDefault();
+          }
+        }}
+      >
         {circlesInInbox.length >= 2 && (
           <div className="master-subbar">
             <div style={{ display: "flex", alignItems: "center", gap: 4, overflowX: "auto" }}>
@@ -302,11 +455,35 @@ export function TeamInbox({
                 <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 2 }}>
                   {bundle.items.map(it => {
                     const active = sel?.team_item_id === it.team_item_id;
+                    const isCtxTarget = ctxMenu?.itemId === it.team_item_id;
                     return (
                       <div
                         key={it.team_item_id}
-                        className={`list-row team-row ${active ? "on" : ""}`}
-                        onClick={() => setSelectedItemId(it.team_item_id)}
+                        id={`team-clip-${it.team_item_id}`}
+                        tabIndex={active ? 0 : -1}
+                        className={[
+                          "list-row",
+                          "team-row",
+                          active ? "on" : "",
+                          isCtxTarget ? "ctx-target" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                        onClick={e => {
+                          if (isMacCtrlContextClick(e)) return;
+                          setSelectedItemId(it.team_item_id);
+                        }}
+                        onContextMenu={e => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (privacyVeil) return;
+                          setSelectedItemId(it.team_item_id);
+                          setCtxMenu({
+                            itemId: it.team_item_id,
+                            anchor: anchorFromPointer(e.clientX, e.clientY),
+                            restoreFocusEl: e.currentTarget,
+                          });
+                        }}
                       >
                         {inboxBadgeFor(it)}
                         <div style={{ flex: 1, minWidth: 0 }}>
@@ -514,6 +691,16 @@ export function TeamInbox({
           </div>
         </section>
       )}
+      <ClipContextMenu<TeamContextActionId>
+        open={Boolean(ctxMenu && ctxTargetItem && !privacyVeil)}
+        anchor={ctxMenu?.anchor ?? null}
+        sections={ctxSections}
+        header={ctxHeader}
+        privacyVeil={privacyVeil}
+        restoreFocusEl={ctxMenu?.restoreFocusEl ?? null}
+        onSelect={handleContextMenuSelect}
+        onClose={closeContextMenu}
+      />
     </div>
   );
 }
