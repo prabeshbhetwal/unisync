@@ -42,6 +42,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.R
@@ -97,6 +99,7 @@ class UniSyncForegroundService : Service() {
     private var engineJob: Job? = null
     private var engineAttempt = -1L
     private val incomingPasteQueue = IncomingPasteQueue()
+    private val otpAlerts = Mutex()
     private var shizuku: ShizukuCapture? = null
 
     private fun refreshShizuku(requestPermission: Boolean = false) {
@@ -120,6 +123,9 @@ class UniSyncForegroundService : Service() {
     }
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == UniSyncPrefs.KEY_OTP_SYNC_ENABLED || key == UniSyncPrefs.KEY_OTP_MASK_BY_DEFAULT) {
+            scope.launch { reconcileOtpAlerts() }
+        }
         if (key == null || key == UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC) {
             incomingPasteQueue.onAutomaticSyncChanged(UniSyncPrefs.automaticClipboardSync(this))
         }
@@ -134,6 +140,10 @@ class UniSyncForegroundService : Service() {
                 }
             }
         }
+    }
+
+    private suspend fun reconcileOtpAlerts() = otpAlerts.withLock {
+        OtpNotificationManager.reconcile(this)
     }
 
     private fun canObserveCopies(): Boolean =
@@ -259,13 +269,24 @@ class UniSyncForegroundService : Service() {
         clipboardRegistered = true
         clipboardObservers++
 
+        // Space changes, Work Safe and remote burns all advance the bridge version.
+        // Serialize the visibility check and post with cleanup so a stale post cannot win.
+        scope.launch {
+            UniSyncBridge.stateVersion.collect { reconcileOtpAlerts() }
+        }
         scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
                 val now = System.currentTimeMillis()
-                if (item.isOtp && !item.isExpired(now)) {
-                    if (!withContext(Dispatchers.IO) { UniSyncBridge.visibleInWorkspace(item.id) }) return@collect
-                    OtpNotificationManager.postIncomingOtp(this@UniSyncForegroundService, item, now)
-                    val otpCode = item.otpInfo?.normalizedCode
+                if (item.isOtp) {
+                    if (item.isExpired(now)) return@collect
+                    val otpCode = otpAlerts.withLock {
+                        val active = withContext(Dispatchers.IO) {
+                            UniSyncBridge.listActiveOtps().firstOrNull { it.id == item.id }
+                                ?.takeIf { UniSyncBridge.visibleInWorkspace(it.id) }
+                        } ?: return@collect
+                        if (!OtpNotificationManager.postIncomingOtp(this@UniSyncForegroundService, active)) return@collect
+                        active.otpInfo?.normalizedCode
+                    }
                     if (!otpCode.isNullOrBlank() &&
                         UniSyncPrefs.otpAutoCopyIncoming(this@UniSyncForegroundService) &&
                         canInspectClipboard()
@@ -542,6 +563,7 @@ class UniSyncForegroundService : Service() {
             clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
         }
         scope.cancel()
+        OtpNotificationManager.reconcile(this) { emptyList() }
         markDestroyed()
         releaseMulticastLock()
         if (engineJob != null) nativeCleanupScope.launch { runCatching { UniSyncBridge.stop() } }

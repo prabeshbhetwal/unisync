@@ -302,14 +302,11 @@ class OtpBridgeAndHealthTest {
         assertEquals(OtpHealthOverallStatus.READY, ready.overallStatus)
     }
 
-    @Test
-    fun incomingOtpNotificationRespectsMaskingAndCopyActionSetsSensitiveClip() {
-        UniSyncPrefs.setOtpMaskByDefault(context, true)
-        val now = System.currentTimeMillis()
-        val item = PasteItem(
+    private fun testOtp(now: Long) =
+        PasteItem(
             id = "otp-item-1",
             originDeviceId = "peer-mac",
-            originDeviceName = "PraBookPro",
+            originDeviceName = "Test device",
             updatedMs = now,
             primaryType = "PlainText",
             previewText = "482910",
@@ -332,6 +329,63 @@ class OtpBridgeAndHealthTest {
             smartLens = SmartLens.CODES
         )
 
+    @Test
+    fun reconciliationOnlyKeepsVisibleActiveCodesAndLeavesOtherChannelsAlone() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val active = testOtp(System.currentTimeMillis())
+        val hidden = active.copy(id = "Aa")
+        val collision = active.copy(id = "BB")
+        assertEquals(
+            OtpNotificationManager.notificationIdFor(hidden.id),
+            OtpNotificationManager.notificationIdFor(collision.id)
+        )
+        val consumed = active.copy(id = "consumed")
+        val expired = active.copy(id = "expired")
+        listOf(active, hidden, consumed, expired).forEach { OtpNotificationManager.postIncomingOtp(context, it) }
+        val legacy = NotificationCompat.Builder(context, OtpNotificationManager.OTP_CHANNEL_ID).build()
+        manager.notify(11, legacy)
+        manager.notify(12, NotificationCompat.Builder(context, "other").build())
+        assertEquals(6, manager.activeNotifications.size)
+
+        OtpNotificationManager.reconcile(context) {
+            listOf(
+                active, collision,
+                consumed.copy(otpInfo = consumed.otpInfo!!.copy(consumedAtMs = 1L)),
+                expired.copy(expiresAtMs = 1L)
+            )
+        }
+        assertEquals(
+            setOf(12, OtpNotificationManager.notificationIdFor(active.id)),
+            manager.activeNotifications.map { it.id }.toSet()
+        )
+        OtpNotificationManager.reconcile(context) { emptyList() }
+        assertEquals(12, manager.activeNotifications.single().id)
+        OtpNotificationManager.reconcile(context) { error("No native lookup without OTP alerts") }
+    }
+
+    @Test
+    fun maskingAndSyncChangesRemoveUnsafeAlertsWithoutReposting() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val item = testOtp(System.currentTimeMillis())
+        assertFalse(OtpNotificationManager.postIncomingOtp(context, item.copy(expiresAtMs = 1L)))
+        assertTrue(OtpNotificationManager.postIncomingOtp(context, item))
+        UniSyncPrefs.setOtpMaskByDefault(context, true)
+        OtpNotificationManager.reconcile(context) { listOf(item) }
+        assertTrue(manager.activeNotifications.isEmpty())
+        OtpNotificationManager.postIncomingOtp(context, item)
+        OtpNotificationManager.reconcile(context) { listOf(item) }
+        assertEquals(1, manager.activeNotifications.size)
+        UniSyncPrefs.setOtpSyncEnabled(context, false)
+        OtpNotificationManager.reconcile(context) { error("Disabled sync must not query codes") }
+        assertTrue(manager.activeNotifications.isEmpty())
+        assertFalse(OtpNotificationManager.postIncomingOtp(context, item))
+    }
+
+    @Test
+    fun incomingOtpNotificationRespectsMaskingAndCopyActionSetsSensitiveClip() {
+        UniSyncPrefs.setOtpMaskByDefault(context, true)
+        val now = System.currentTimeMillis()
+        val item = testOtp(now)
         OtpNotificationManager.postIncomingOtp(context, item, nowMs = now)
         val nm = context.getSystemService(NotificationManager::class.java)
         val posted = shadowOf(nm).allNotifications

@@ -5,9 +5,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import org.unisync.android.R
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.theme.UniSyncPrefs
@@ -19,6 +21,7 @@ import org.unisync.android.ui.theme.UniSyncPrefs
 object OtpNotificationManager {
     const val OTP_CHANNEL_ID = "unisync_otp_codes"
     private const val OTP_NOTIFICATION_BASE_ID = 14500
+    private const val EXTRA_MASKED = "org.unisync.android.extra.OTP_MASKED"
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -36,16 +39,43 @@ object OtpNotificationManager {
     fun notificationIdFor(itemId: String): Int =
         OTP_NOTIFICATION_BASE_ID + ((itemId.hashCode() and 0x7FFF) % 500)
 
+    // The native list already filters by current Space and Work Safe. A missing engine
+    // returns an empty list, so stale alerts from a previous process also fail closed.
+    internal fun reconcile(context: Context, activeOtps: () -> List<PasteItem> = UniSyncBridge::listActiveOtps) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val posted = runCatching { manager.activeNotifications }.getOrNull()
+            ?.filter { it.notification.channelId == OTP_CHANNEL_ID }.orEmpty()
+        if (posted.isEmpty()) return
+
+        val allowed = if (UniSyncPrefs.otpSyncEnabled(context)) {
+            activeOtps().filter { it.canNotify() }.mapTo(mutableSetOf()) { it.id }
+        } else emptySet()
+        val mask = UniSyncPrefs.otpMaskByDefault(context)
+        for (alert in posted) {
+            val extras = alert.notification.extras
+            // Notification IDs can collide. Require the exact item ID, including after restart.
+            val id = extras.getString(OtpNotificationActionReceiver.EXTRA_ITEM_ID)
+            if (id == null || id !in allowed || (mask && !extras.getBoolean(EXTRA_MASKED))) {
+                runCatching { manager.cancel(alert.tag, alert.id) }
+            }
+        }
+    }
+
+    private fun PasteItem.canNotify(nowMs: Long = System.currentTimeMillis()): Boolean =
+        otpInfo != null && otpInfo.consumedAtMs == null && !isExpired(nowMs)
+
+    /** Returns whether the item is eligible for incoming actions, even if Android blocks alerts. */
     fun postIncomingOtp(
         context: Context,
         item: PasteItem,
         nowMs: Long = System.currentTimeMillis()
-    ) {
-        val otp = item.otpInfo ?: return
+    ): Boolean {
+        val otp = item.otpInfo ?: return false
         val appContext = context.applicationContext
+        if (!item.canNotify(nowMs) || !UniSyncPrefs.otpSyncEnabled(appContext)) return false
         ensureChannel(appContext)
 
-        val remainingMs = item.expiresAtMs?.let { (it - nowMs).coerceAtLeast(1_000L) } ?: 300_000L
+        val remainingMs = item.expiresAtMs?.let { it - nowMs } ?: 300_000L
         val notifId = notificationIdFor(item.id)
         val masked = UniSyncPrefs.otpMaskByDefault(appContext)
         val displayCode = if (masked) {
@@ -97,6 +127,10 @@ object OtpNotificationManager {
         )
 
         val notification = NotificationCompat.Builder(appContext, OTP_CHANNEL_ID)
+            .addExtras(Bundle().apply {
+                putString(OtpNotificationActionReceiver.EXTRA_ITEM_ID, item.id)
+                putBoolean(EXTRA_MASKED, masked)
+            })
             .setSmallIcon(R.drawable.ic_stat_unisync)
             .setContentTitle(title)
             .setContentText(body)
@@ -113,6 +147,7 @@ object OtpNotificationManager {
         runCatching {
             appContext.getSystemService(NotificationManager::class.java)?.notify(notifId, notification)
         }
+        return true
     }
 
     fun cancel(context: Context, notificationId: Int) {
