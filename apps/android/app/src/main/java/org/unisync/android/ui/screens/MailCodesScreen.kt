@@ -2,6 +2,13 @@ package org.unisync.android.ui.screens
 
 import android.content.Context
 import android.util.AtomicFile
+import android.view.WindowManager
+import androidx.activity.compose.LocalActivity
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -73,7 +80,7 @@ private data class MailForm(
     val idle: Boolean = true
 ) {
     fun sameLogin(other: MailForm?) = other != null && host.trim() == other.host &&
-        port.toIntOrNull() == other.port.toIntOrNull() && username.trim() == other.username
+        port.trim().toIntOrNull() == other.port.toIntOrNull() && username.trim() == other.username
 }
 
 private fun JSONObject.form() = MailForm(
@@ -85,6 +92,8 @@ private data class MailStatus(
     val saved: MailForm? = null,
     val running: Boolean = false,
     val otpEnabled: Boolean = false,
+    val hasAccount: Boolean = false,
+    val pause: String? = null,
     val unavailable: Boolean = false
 )
 
@@ -94,6 +103,11 @@ private object MailVault {
     private const val ALIAS = "org.unisync.android.email_codes_v1"
     private fun file(context: Context) = AtomicFile(context.noBackupFilesDir.resolve("email-codes.v1"))
 
+    fun hasAccount(context: Context): Boolean {
+        val base = file(context).baseFile
+        return base.exists() || context.noBackupFilesDir.resolve("email-codes.v1.bak").exists()
+    }
+
     fun load(context: Context): JSONObject? {
         val vault = file(context)
         val sealed = try {
@@ -102,6 +116,7 @@ private object MailVault {
             if (!vault.baseFile.exists()) return null
             throw e
         }
+        check(AndroidKeystoreVault.hasKey(ALIAS))
         val bytes = AndroidKeystoreVault.decrypt(sealed, ALIAS)
         return try {
             JSONObject(bytes.decodeToString())
@@ -134,23 +149,33 @@ private object MailVault {
         val vault = file(context)
         vault.delete()
         AndroidKeystoreVault.deleteKey(ALIAS)
-        check(!vault.baseFile.exists())
+        check(!hasAccount(context))
     }
 }
 
 private val mailLock = Mutex()
+// Guarded by mailLock. A later verification or removal supersedes older network requests.
+private var revision = 0L
+
+private fun JSONObject.pauseReason(): String? = when {
+    getBoolean("work_only") -> "Email codes are unavailable on Work-only devices."
+    getBoolean("work_safe") -> "Paused while Work Safe is active."
+    else -> null
+}
 
 internal object MailCodes {
-    /** Called after native startup and OTP switch changes. No network access without consent. */
     suspend fun resume(context: Context): Unit = withContext(Dispatchers.IO) {
         mailLock.withLock {
             try {
+                if (!MailVault.hasAccount(context)) return@withLock
+                val state = UniSyncBridge.workspace("mail.state")
+                if (state.pauseReason() != null || !state.getBoolean("otp_enabled")) return@withLock
                 val account = MailVault.load(context) ?: return@withLock
                 if (account.optBoolean("enabled")) UniSyncBridge.workspace("mail.resume", account)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // Fail closed. The screen offers recovery without logging vault or bridge errors.
+                // Fail closed. Never log account data or the native response.
             }
         }
     }
@@ -158,57 +183,78 @@ internal object MailCodes {
 
 private fun mailStatus(context: Context): MailStatus {
     val state = UniSyncBridge.workspace("mail.state")
-    val saved = try {
-        MailVault.load(context)?.let {
-            check(it.getString("device_id") == state.getString("device_id"))
-            check(it.getBoolean("enabled") && it.getString("password").isNotEmpty())
-            it.form()
-        }
+    val base = MailStatus(
+        running = state.getBoolean("running"),
+        otpEnabled = state.getBoolean("otp_enabled"),
+        pause = state.pauseReason(),
+        hasAccount = MailVault.hasAccount(context)
+    )
+    // A paused screen can offer removal without decrypting account metadata.
+    if (base.pause != null || !base.hasAccount) return base
+    return try {
+        val saved = checkNotNull(MailVault.load(context))
+        check(saved.getString("device_id") == state.getString("device_id"))
+        check(saved.getBoolean("enabled") && saved.getString("password").isNotEmpty())
+        base.copy(saved = saved.form())
     } catch (_: Exception) {
-        return MailStatus(unavailable = true)
+        base.copy(unavailable = true)
     }
-    return MailStatus(saved, state.getBoolean("running"), state.getBoolean("otp_enabled"))
 }
 
 private suspend fun verifyMail(context: Context, form: MailForm, password: String, save: Boolean): String {
-    val state = UniSyncBridge.workspace("mail.state")
-    val device = state.getString("device_id")
-    val secret = password.ifEmpty {
-        // Re-check against the actual encrypted record, not just the displayed form.
-        val saved = MailVault.load(context)
-        if (saved == null || saved.getString("device_id") != device || !form.sameLogin(saved.form())) {
-            throw MailProblem("Enter an app password for this server and username.")
+    val (account, attempt) = mailLock.withLock {
+        val state = UniSyncBridge.workspace("mail.state")
+        state.pauseReason()?.let { throw MailProblem(it) }
+        val device = state.getString("device_id")
+        val secret = password.ifEmpty {
+            val saved = MailVault.load(context)
+            if (saved == null || !saved.getBoolean("enabled") ||
+                saved.getString("device_id") != device || !form.sameLogin(saved.form())
+            ) {
+                throw MailProblem("Enter an app password for this server and username.")
+            }
+            saved.getString("password")
         }
-        saved.getString("password")
+        val request = JSONObject()
+            .put("device_id", device).put("enabled", save)
+            .put("host", form.host.trim()).put("port", form.port.trim().toInt())
+            .put("username", form.username.trim()).put("password", secret)
+            .put("mailbox", form.mailbox.trim().ifEmpty { "INBOX" })
+            .put("use_tls", true).put("use_idle", form.idle)
+        revision++
+        request to revision
     }
-    val account = JSONObject()
-        .put("device_id", device).put("enabled", save)
-        .put("host", form.host.trim()).put("port", form.port.toInt())
-        .put("username", form.username.trim()).put("password", secret)
-        .put("mailbox", form.mailbox.trim().ifEmpty { "INBOX" })
-        .put("use_tls", true).put("use_idle", form.idle)
-    val result = UniSyncBridge.workspace("mail.test", account)
-    if (!result.getBoolean("verified")) throw MailProblem(result.getString("issue"))
-    val mode = if (form.idle && result.getBoolean("supports_idle")) "IMAP IDLE ready" else "Polling"
-    if (!save) return "Connected · ${result.getInt("unseen_count")} unread · $mode"
 
+    // Native verification is bounded but blocking. Never serialize other actions behind it.
     currentCoroutineContext().ensureActive()
-    val latest = UniSyncBridge.workspace("mail.state")
-    if (!latest.getBoolean("otp_enabled") || latest.getString("device_id") != device) {
-        throw MailProblem("Check your device profile and enable OTP Sync before saving.")
+    val result = UniSyncBridge.workspace("mail.test", account)
+    currentCoroutineContext().ensureActive()
+    return mailLock.withLock {
+        if (attempt != revision) throw MailProblem("Account settings changed. Try again.")
+        val latest = UniSyncBridge.workspace("mail.state")
+        latest.pauseReason()?.let { throw MailProblem(it) }
+        if (latest.getString("device_id") != account.getString("device_id")) {
+            throw MailProblem("Device profile changed. Reopen email codes.")
+        }
+        if (!result.getBoolean("verified")) throw MailProblem(result.getString("issue"))
+        val mode = if (form.idle && result.getBoolean("supports_idle")) "IMAP IDLE ready" else "Polling"
+        if (!save) return@withLock "Connected · ${result.getInt("unseen_count")} unread · $mode"
+        if (!latest.getBoolean("otp_enabled")) throw MailProblem("Turn on OTP Sync before saving.")
+        currentCoroutineContext().ensureActive()
+        try {
+            MailVault.save(context, account)
+        } catch (_: Exception) {
+            throw MailProblem("Couldn’t save the account securely. Unlock your device and retry.")
+        }
+        currentCoroutineContext().ensureActive()
+        val started = UniSyncBridge.workspace("mail.start", account)
+        if (started.getBoolean("running")) "Email codes enabled · $mode"
+        else started.pauseReason() ?: "Account saved. Turn on OTP Sync to start checking mail."
     }
-    try {
-        MailVault.save(context, account)
-    } catch (_: Exception) {
-        throw MailProblem("Couldn’t save the account securely. Unlock your device and retry.")
-    }
-    if (!UniSyncBridge.workspace("mail.start", account).getBoolean("running")) {
-        return "Account saved. Turn on OTP Sync to start checking mail."
-    }
-    return "Email codes enabled · $mode"
 }
 
 private fun forgetMail(context: Context) {
+    revision++
     val stopped = runCatching { UniSyncBridge.workspace("mail.stop") }.isSuccess
     try {
         MailVault.clear(context)
@@ -236,62 +282,130 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     var error by remember { mutableStateOf<String?>(null) }
     var confirmForget by remember { mutableStateOf(false) }
 
-    suspend fun perform(action: MailAction) {
-        if (pending != null) return
+    var active by remember { mutableStateOf(true) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    var generation by remember { mutableStateOf(0L) }
+    val engineReady = engine == UniSyncForegroundService.EngineState.READY
+    val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    val window = LocalActivity.current?.window
+
+    fun reset() {
+        generation++
+        if (pending != MailAction.FORGET) job?.cancel()
+        job = null
+        pending = null
+        form = MailForm()
+        password = ""
+        status = null
+        confirmForget = false
+        notice = null
+        error = null
+    }
+
+    fun submit(action: MailAction) {
+        if (!active || !engineReady || pending == MailAction.FORGET) return
+        if (pending != null && action != MailAction.FORGET) return
+        if (action == MailAction.FORGET) {
+            job?.cancel()
+            password = ""
+            form = MailForm()
+        }
+        generation++
+        val current = generation
+        val draft = form
+        val input = password
         pending = action
         focus.clearFocus()
         error = null
         notice = null
-        try {
-            val (next, message) = withContext(Dispatchers.IO) {
-                mailLock.withLock {
-                    val result = when (action) {
-                        MailAction.LOAD -> null
-                        MailAction.TEST, MailAction.SAVE -> verifyMail(context, form, password, action == MailAction.SAVE)
-                        MailAction.FORGET -> {
-                            forgetMail(context)
-                            "Email codes turned off. Account removed."
+        job = scope.launch {
+            try {
+                val message = when (action) {
+                    MailAction.LOAD -> null
+                    MailAction.TEST, MailAction.SAVE -> withContext(Dispatchers.IO) {
+                        verifyMail(context, draft, input, action == MailAction.SAVE)
+                    }
+                    MailAction.FORGET -> withContext(NonCancellable + Dispatchers.IO) {
+                        mailLock.withLock { forgetMail(context) }
+                        "Email codes turned off. Account removed."
+                    }
+                }
+                val next = withContext(Dispatchers.IO) { mailLock.withLock { mailStatus(context) } }
+                if (current != generation) return@launch
+                status = next
+                if (action != MailAction.TEST || next.pause != null || next.unavailable) {
+                    form = next.saved ?: MailForm()
+                    password = ""
+                }
+                if (next.unavailable) {
+                    error = "Couldn’t open the saved account for this profile. Unlock your device and retry, or remove the account."
+                } else {
+                    notice = if (next.pause == null || action == MailAction.FORGET) message else null
+                    if (message != null) actions.confirmFeedback()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (current != generation) return@launch
+                val refreshed = withContext(Dispatchers.IO) {
+                    mailLock.withLock {
+                        runCatching { mailStatus(context) }.getOrElse {
+                            MailStatus(unavailable = true, hasAccount = MailVault.hasAccount(context))
                         }
                     }
-                    mailStatus(context) to result
                 }
+                if (current != generation) return@launch
+                status = refreshed
+                if (refreshed.pause != null || refreshed.unavailable || action == MailAction.FORGET) {
+                    password = ""
+                    form = MailForm()
+                }
+                error = (e as? MailProblem)?.explanation ?: "Can’t reach UniSync. Check that the sync service is running and retry."
+                if (action != MailAction.LOAD) actions.rejectFeedback()
+            } finally {
+                if (current == generation) pending = null
             }
-            status = next
-            if (action != MailAction.TEST) {
-                form = next.saved ?: MailForm()
-                password = ""
-            }
-            if (next.unavailable) {
-                error = "Couldn’t open the saved account for this profile. Unlock your device and retry, or remove the account."
-            } else {
-                notice = message
-                if (message != null) actions.confirmFeedback()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = (e as? MailProblem)?.explanation ?: "Can’t reach UniSync. Check that the sync service is running and retry."
-            if (action == MailAction.LOAD || action == MailAction.FORGET || e !is MailProblem) {
-                password = ""
-                status = null
-            }
-            if (action != MailAction.LOAD) actions.rejectFeedback()
-        } finally {
-            pending = null
         }
     }
 
-    LaunchedEffect(engine) { perform(MailAction.LOAD) }
-    fun submit(action: MailAction) { scope.launch { perform(action) } }
+    DisposableEffect(window) {
+        val flag = WindowManager.LayoutParams.FLAG_SECURE
+        val added = window != null && (window.attributes.flags and flag) == 0
+        if (added) window?.addFlags(flag)
+        onDispose {
+            reset()
+            if (added) window?.clearFlags(flag)
+        }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        active = false
+        reset()
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { active = true }
+    LaunchedEffect(engine, active) {
+        reset()
+        if (active && engineReady) submit(MailAction.LOAD)
+    }
+    LaunchedEffect(version, status != null) {
+        if (!active || !engineReady || status?.unavailable != false) return@LaunchedEffect
+        val pause = withContext(Dispatchers.IO) {
+            runCatching { UniSyncBridge.workspace("mail.state").pauseReason() }
+                .getOrDefault("Can’t verify Personal Space access.")
+        }
+        if (pause != status?.pause && pending != MailAction.FORGET) {
+            reset()
+            submit(MailAction.LOAD)
+        }
+    }
     fun edit(next: MailForm) {
         form = next
         error = null
         notice = null
     }
 
-    val state = status
-    val ready = pending == null
-    val portValid = form.port.toIntOrNull()?.let { it in 1..65535 } == true
+    val state = status.takeIf { active && engineReady }
+    val ready = pending == null && engineReady && active
+    val portValid = form.port.trim().toIntOrNull()?.let { it in 1..65535 } == true
     val canReuse = form.sameLogin(state?.saved)
     val valid = ready && portValid && form.host.isNotBlank() && form.username.isNotBlank() &&
         (password.isNotEmpty() || canReuse)
@@ -303,11 +417,14 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         SettingsGroup("Email verification", UniSyncIcons.Email) {
             SettingRow(
                 title = "Check unread mail",
-                subtitle = "UniSync scans short previews on this device without marking mail as read. Codes and service details sync to your Circle.",
+                subtitle = "UniSync scans unread messages on this device without marking them as read. Codes sync to Personal Space only. Checks pause in Work Safe and on Work-only devices.",
                 trailing = {
                     UniSyncPill(
                         when {
-                            state == null || state.unavailable -> "—"
+                            !engineReady -> "Waiting"
+                            state == null -> "Checking"
+                            state.pause != null -> "Paused"
+                            state.unavailable -> "Unavailable"
                             state.running -> "On"
                             state.saved != null -> "Paused"
                             else -> "Off"
@@ -322,11 +439,12 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 subtitle = "Checks run while the sync service is active. Android battery restrictions can delay delivery."
             )
         }
-        if (state != null && !state.unavailable) {
+        state?.pause?.let { Text(it, color = colors.status.warning.fg) }
+        if (state != null && !state.unavailable && state.pause == null) {
             SettingsGroup("IMAP account", UniSyncIcons.LocalOnly) {
                 SettingRow(
-                    title = "Secure connection · TLS",
-                    subtitle = "Use your provider’s IMAP app password. The account is encrypted with Android Keystore on this device."
+                    title = "Direct TLS · usually port 993",
+                    subtitle = "STARTTLS on port 143 isn’t supported. Use an app password. Android Keystore protects the account on this device."
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     MailField("IMAP server", form.host, ready, KeyboardType.Uri) { edit(form.copy(host = it)) }
@@ -348,12 +466,10 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         MailField("Mailbox", form.mailbox, ready, KeyboardType.Text, Modifier.weight(1.6f)) {
                             edit(form.copy(mailbox = it))
                         }
-                        MailField("Port", form.port, ready, KeyboardType.Number, Modifier.weight(1f)) {
-                            if (it.length <= 5 && it.all(Char::isDigit)) edit(form.copy(port = it))
+                        MailField("Port", form.port, ready, KeyboardType.Number, Modifier.weight(1f), invalid = !portValid) {
+                            val port = it.trim()
+                            if (port.length <= 5 && port.all { digit -> digit in '0'..'9' }) edit(form.copy(port = port))
                         }
-                    }
-                    if (!portValid) {
-                        Text("Enter a port from 1 to 65535.", color = colors.status.danger.fg)
                     }
                 }
                 SettingRow(
@@ -370,7 +486,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 Text("Turn on Cross-device OTP Sync in Settings to enable mail checks.", color = colors.status.warning.fg)
             }
         }
-        if (!ready) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (pending != null || engine == UniSyncForegroundService.EngineState.STARTING) LinearProgressIndicator(Modifier.fillMaxWidth())
         (error ?: notice)?.let {
             Text(
                 it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -378,7 +494,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 style = MaterialTheme.typography.bodyMedium
             )
         }
-        if (state != null && !state.unavailable) {
+        if (state != null && !state.unavailable && state.pause == null) {
             OutlinedButton(onClick = { submit(MailAction.TEST) }, enabled = valid, modifier = Modifier.fillMaxWidth()) {
                 Text(if (pending == MailAction.TEST) "Testing…" else "Test connection")
             }
@@ -393,11 +509,11 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     else -> "Verify and save changes"
                 })
             }
-        } else if (ready) {
+        } else if (ready && state?.unavailable == true) {
             OutlinedButton(onClick = { submit(MailAction.LOAD) }, modifier = Modifier.fillMaxWidth()) { Text("Retry") }
         }
-        if (state?.saved != null || state?.running == true || state?.unavailable == true || (state == null && error != null)) {
-            TextButton(onClick = { confirmForget = true }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
+        if (state?.hasAccount == true || state?.running == true) {
+            TextButton(onClick = { confirmForget = true }, enabled = pending != MailAction.FORGET, modifier = Modifier.fillMaxWidth()) {
                 Text("Turn off and remove account", color = colors.status.danger.fg)
             }
         }
@@ -428,6 +544,7 @@ private fun MailField(
     enabled: Boolean,
     type: KeyboardType,
     modifier: Modifier = Modifier,
+    invalid: Boolean = false,
     change: (String) -> Unit
 ) {
     OutlinedTextField(
@@ -435,6 +552,8 @@ private fun MailField(
         onValueChange = change,
         enabled = enabled,
         singleLine = true,
+        isError = invalid,
+        supportingText = if (invalid) { { Text("Enter a port from 1 to 65535.") } } else null,
         label = { Text(label) },
         modifier = modifier.fillMaxWidth(),
         keyboardOptions = KeyboardOptions(keyboardType = type, autoCorrectEnabled = false),
