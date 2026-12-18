@@ -73,6 +73,24 @@ public enum ShelfSpaceScope: String, CaseIterable, Codable, Identifiable, Hashab
         case .both: .work
         }
     }
+
+    /// Clamps a requested or cached scope so it can never widen past `activeScope`
+    /// and is always strictly locked to `.work` when `spacesEnabled && workSafe`.
+    public static func clamped(
+        activeScope: ShelfSpaceScope,
+        requestedScope: ShelfSpaceScope?,
+        spacesEnabled: Bool,
+        workSafe: Bool
+    ) -> ShelfSpaceScope {
+        guard spacesEnabled else { return .both }
+        if workSafe { return .work }
+        guard let requestedScope else { return activeScope }
+        switch activeScope {
+        case .both: return requestedScope
+        case .work: return .work
+        case .personal: return .personal
+        }
+    }
 }
 
 public enum ShelfDeviceSpaceRole: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
@@ -978,7 +996,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
     ) -> Bool {
         guard spacesEnabled else { return true }
         if workSafe {
-            return spaceId == .work || isActivelyBridged(at: now)
+            // Work Safe strictly excludes Personal clips, including active Personal->Work bridges.
+            return spaceId == .work
         }
         switch scope {
         case .both: return true
@@ -1001,8 +1020,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
         thumbnailB64.flatMap { Data(base64Encoded: $0) }
     }
 
-    /// Converts this workspace shelf clip to a `PasteItem` compatible with `UniSyncStore`,
-    /// `PasteDetailSheet`, `ClipboardShareView`, and delivery receipt helpers.
+    /// Converts this workspace shelf clip to a shared `PasteItem` compatible with the app clipboard feed,
+    /// detail sheets, share sheets, and delivery receipt helpers.
     public func toPasteItem() -> PasteItem {
         let resolvedUUID = UUID(uuidString: id) ?? UUID()
         return PasteItem(
@@ -1392,7 +1411,12 @@ public struct ShelfSpacesInfo: Codable, Equatable, Hashable, Sendable {
         self.enabled = enabled
         self.activeScope = activeScope
         self.workSafe = workSafe
-        self.effectiveScope = effectiveScope ?? ((enabled && workSafe) ? .work : activeScope)
+        self.effectiveScope = ShelfSpaceScope.clamped(
+            activeScope: activeScope,
+            requestedScope: effectiveScope,
+            spacesEnabled: enabled,
+            workSafe: workSafe
+        )
         self.personalLocked = personalLocked ?? (enabled && workSafe)
         self.autoDetectAppSpace = autoDetectAppSpace
         self.requireBiometricPersonalUnlock = requireBiometricPersonalUnlock
@@ -1405,8 +1429,13 @@ public struct ShelfSpacesInfo: Codable, Equatable, Hashable, Sendable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         activeScope = try c.decodeIfPresent(ShelfSpaceScope.self, forKey: .activeScope) ?? .both
         workSafe = try c.decodeIfPresent(Bool.self, forKey: .workSafe) ?? false
-        effectiveScope = try c.decodeIfPresent(ShelfSpaceScope.self, forKey: .effectiveScope)
-            ?? ((enabled && workSafe) ? .work : activeScope)
+        let decodedEffective = try c.decodeIfPresent(ShelfSpaceScope.self, forKey: .effectiveScope)
+        effectiveScope = ShelfSpaceScope.clamped(
+            activeScope: activeScope,
+            requestedScope: decodedEffective,
+            spacesEnabled: enabled,
+            workSafe: workSafe
+        )
         personalLocked = try c.decodeIfPresent(Bool.self, forKey: .personalLocked) ?? (enabled && workSafe)
         autoDetectAppSpace = try c.decodeIfPresent(Bool.self, forKey: .autoDetectAppSpace) ?? false
         requireBiometricPersonalUnlock = try c.decodeIfPresent(Bool.self, forKey: .requireBiometricPersonalUnlock) ?? false
@@ -1468,17 +1497,30 @@ public struct ShelfStateResponse: Codable, Equatable, Sendable {
         let topActive = try c.decodeIfPresent(ShelfSpaceScope.self, forKey: .activeSpace)
         let topEffective = try c.decodeIfPresent(ShelfSpaceScope.self, forKey: .effectiveSpace)
         let topWorkSafe = try c.decodeIfPresent(Bool.self, forKey: .workSafe)
-        let resolvedSpaces = decodedSpaces ?? ShelfSpacesInfo(
-            enabled: topEnabled ?? false,
-            activeScope: topActive ?? .both,
-            effectiveScope: topEffective ?? topActive ?? .both,
-            workSafe: topWorkSafe ?? false
+        let resolvedEnabled = topEnabled ?? decodedSpaces?.enabled ?? false
+        let resolvedActive = topActive ?? decodedSpaces?.activeScope ?? .both
+        let resolvedWorkSafe = topWorkSafe ?? decodedSpaces?.workSafe ?? false
+        let resolvedEffective = ShelfSpaceScope.clamped(
+            activeScope: resolvedActive,
+            requestedScope: topEffective ?? decodedSpaces?.effectiveScope,
+            spacesEnabled: resolvedEnabled,
+            workSafe: resolvedWorkSafe
         )
-        spaces = resolvedSpaces
-        spacesEnabled = topEnabled ?? resolvedSpaces.enabled
-        activeSpace = topActive ?? resolvedSpaces.activeScope
-        workSafe = topWorkSafe ?? resolvedSpaces.workSafe
-        effectiveSpace = topEffective ?? resolvedSpaces.effectiveScope
+        spaces = ShelfSpacesInfo(
+            enabled: resolvedEnabled,
+            activeScope: resolvedActive,
+            effectiveScope: resolvedEffective,
+            workSafe: resolvedWorkSafe,
+            personalLocked: resolvedEnabled && resolvedWorkSafe,
+            autoDetectAppSpace: decodedSpaces?.autoDetectAppSpace ?? false,
+            requireBiometricPersonalUnlock: decodedSpaces?.requireBiometricPersonalUnlock ?? false,
+            deviceRoles: decodedSpaces?.deviceRoles ?? [:],
+            routingRules: decodedSpaces?.routingRules ?? []
+        )
+        spacesEnabled = resolvedEnabled
+        activeSpace = resolvedActive
+        workSafe = resolvedWorkSafe
+        effectiveSpace = resolvedEffective
         prefs = try c.decodeIfPresent(ShelfPrefs.self, forKey: .prefs) ?? .empty
     }
 }
@@ -2004,8 +2046,11 @@ public final class QuickShelfController: ObservableObject {
     private let requester: WorkspaceRequester
     private let searchDebounceNanoseconds: UInt64
     private var hasLoadedOnce = false
+    private var stateGeneration: Int = 0
     private var queryGeneration: Int = 0
+    private var pendingExternalRefresh = false
     private var debounceTask: Task<Void, Never>?
+    private var externalRefreshTask: Task<Void, Never>?
     private var cachedTeamsList: ShelfTeamsListResponse?
 
     public init(
@@ -2018,9 +2063,24 @@ public final class QuickShelfController: ObservableObject {
 
     // MARK: - Derived View State
 
+    public var hasLoaded: Bool { hasLoadedOnce }
     public var spacesEnabled: Bool { spaces.enabled }
     public var workSafe: Bool { spaces.enabled && spaces.workSafe }
-    public var effectiveSpace: ShelfSpaceScope { workSafe ? .work : spaces.effectiveScope }
+    public var effectiveSpace: ShelfSpaceScope {
+        ShelfSpaceScope.clamped(
+            activeScope: spaces.activeScope,
+            requestedScope: spaces.effectiveScope,
+            spacesEnabled: spaces.enabled,
+            workSafe: spaces.workSafe
+        )
+    }
+
+    /// The `space_scope` sent on `shelf.query` / `shelf.hits` when Spaces is enabled:
+    /// strictly clamped to `.work` under Work Safe and never broader than `spaces.activeScope`.
+    public var querySpaceScope: ShelfSpaceScope? {
+        guard spacesEnabled else { return nil }
+        return effectiveSpace
+    }
 
     /// Quarantined Team Inbox stays accessible & isolated across Spaces (matching desktop QuickShelf.tsx),
     /// while work-scoped `teamDevices` tabs in the strip are hidden in Personal space.
@@ -2078,10 +2138,16 @@ public final class QuickShelfController: ObservableObject {
         if let found = allManageableDeviceTabs.first(where: { $0.deviceId.caseInsensitiveCompare(activeTab) == .orderedSame }) {
             return found
         }
-        if let zero = zeroClipDevices.first(where: { $0.deviceId.caseInsensitiveCompare(activeTab) == .orderedSame }) {
+        if let zero = zeroClipDevices.first(where: {
+            $0.deviceId.caseInsensitiveCompare(activeTab) == .orderedSame
+                && $0.spaceRole.isVisible(in: effectiveSpace, spacesEnabled: spacesEnabled)
+        }) {
             return ShelfTabDescriptor(from: zero)
         }
-        if let archived = archivedDevices.first(where: { $0.deviceId.caseInsensitiveCompare(activeTab) == .orderedSame }) {
+        if let archived = archivedDevices.first(where: {
+            $0.deviceId.caseInsensitiveCompare(activeTab) == .orderedSame
+                && $0.spaceRole.isVisible(in: effectiveSpace, spacesEnabled: spacesEnabled)
+        }) {
             return ShelfTabDescriptor(from: archived)
         }
         return nil
@@ -2182,16 +2248,45 @@ public final class QuickShelfController: ObservableObject {
     public func cancelPendingTasks() {
         debounceTask?.cancel()
         debounceTask = nil
+        externalRefreshTask?.cancel()
+        externalRefreshTask = nil
+        pendingExternalRefresh = false
     }
 
     // MARK: - Initial Load & Refresh
 
     public func loadInitialIfNeeded() async {
-        guard !hasLoadedOnce else { return }
+        guard !hasLoadedOnce, !isLoading else { return }
         await refreshAll(applyDefaultTab: true)
     }
 
+    /// Coalesced refresh hook for external store/foreground updates. Never drops a bump that
+    /// arrives mid-load or mid-refresh: once loaded, runs a newer `refreshAll` (where
+    /// `stateGeneration` lets the newer result win); during an in-flight initial load, sets
+    /// `pendingExternalRefresh` so one follow-up refresh runs immediately after it completes.
+    public func scheduleExternalRefresh(debounceMilliseconds: UInt64 = 200) {
+        externalRefreshTask?.cancel()
+        let delay = debounceMilliseconds * 1_000_000
+        externalRefreshTask = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            if !self.hasLoadedOnce {
+                if self.isLoading {
+                    self.pendingExternalRefresh = true
+                } else {
+                    await self.loadInitialIfNeeded()
+                }
+            } else {
+                await self.refreshAll(applyDefaultTab: false)
+            }
+        }
+    }
+
     public func refreshAll(applyDefaultTab: Bool = false) async {
+        stateGeneration += 1
+        let generation = stateGeneration
         if hasLoadedOnce {
             isRefreshing = true
         } else {
@@ -2199,30 +2294,45 @@ public final class QuickShelfController: ObservableObject {
         }
         errorMessage = nil
 
+        var shouldRunPendingFollowUp = false
         defer {
-            isLoading = false
-            isRefreshing = false
+            if generation == stateGeneration && !shouldRunPendingFollowUp {
+                isLoading = false
+                isRefreshing = false
+            }
         }
 
         do {
-            let stateArgs: [String: Any] = spacesEnabled ? ["space_scope": effectiveSpace.rawValue] : [:]
-            let rawState = try await requester("shelf.state", stateArgs)
+            // Omit `space_scope` on `shelf.state` so the engine's authoritative current active Space
+            // and Work Safe state are always read without risking a stale or broader scope override.
+            let rawState = try await requester("shelf.state", [:])
+            guard generation == stateGeneration else { return }
             let state = try ShelfCodec.decode(ShelfStateResponse.self, from: rawState)
 
             // Fetch `teams.list` best-effort so team member devices merge cleanly with real hex IDs.
             let teamsResponse: ShelfTeamsListResponse?
             if let rawTeams = try? await requester("teams.list", [:]) {
                 teamsResponse = try? ShelfCodec.decode(ShelfTeamsListResponse.self, from: rawTeams)
-                cachedTeamsList = teamsResponse
+                if generation == stateGeneration {
+                    cachedTeamsList = teamsResponse
+                }
             } else {
                 teamsResponse = cachedTeamsList
             }
+            guard generation == stateGeneration else { return }
 
             applyState(state, teamsList: teamsResponse, applyDefaultTab: applyDefaultTab && !hasLoadedOnce)
             hasLoadedOnce = true
             await runQuery(cursor: nil, append: false)
         } catch {
+            guard generation == stateGeneration else { return }
             errorMessage = error.localizedDescription
+        }
+
+        if generation == stateGeneration && pendingExternalRefresh {
+            pendingExternalRefresh = false
+            shouldRunPendingFollowUp = true
+            await refreshAll(applyDefaultTab: !hasLoadedOnce)
         }
     }
 
@@ -2230,21 +2340,21 @@ public final class QuickShelfController: ObservableObject {
 
     public func selectTab(_ tab: String) async {
         guard tab != activeTab else { return }
-        if tab != "all" && tab != "pinned" && tab != "team"
-            && spacesEnabled && effectiveSpace == .personal
-            && teamDevices.contains(where: { $0.deviceId.caseInsensitiveCompare(tab) == .orderedSame }) {
-            noticeMessage = "Team device tabs are available in Work or Both space."
-            return
+        if tab != "all" && tab != "pinned" && tab != "team" {
+            if spacesEnabled && effectiveSpace == .personal
+                && teamDevices.contains(where: { $0.deviceId.caseInsensitiveCompare(tab) == .orderedSame }) {
+                noticeMessage = "Team device tabs are available in Work or Both space."
+                return
+            }
+            if spacesEnabled && !isTabAvailable(tab) {
+                noticeMessage = workSafe
+                    ? QuickShelfError.workSafeLocked.errorDescription
+                    : "This device tab is unavailable in the active Space."
+                return
+            }
         }
         activeTab = tab
-        if tab == "all" { activeTabKind = .all }
-        else if tab == "pinned" { activeTabKind = .pinned }
-        else if tab == "team" { activeTabKind = .team }
-        else if teamDevices.contains(where: { $0.deviceId.caseInsensitiveCompare(tab) == .orderedSame }) {
-            activeTabKind = .teamDevice
-        } else {
-            activeTabKind = .personalDevice
-        }
+        activeTabKind = resolvedTabKind(for: tab)
         await runQuery(cursor: nil, append: false)
     }
 
@@ -2292,8 +2402,8 @@ public final class QuickShelfController: ObservableObject {
             "query": query,
             "type_filter": typeFilter.rawValue,
         ]
-        if spacesEnabled {
-            args["space_scope"] = effectiveSpace.rawValue
+        if let scope = querySpaceScope {
+            args["space_scope"] = scope.rawValue
         }
         if activeTabKind == .personalDevice {
             args["exclude_device_id"] = activeTab
@@ -2330,7 +2440,7 @@ public final class QuickShelfController: ObservableObject {
             tab: activeTab,
             query: query,
             typeFilter: typeFilter,
-            spaceScope: spacesEnabled ? effectiveSpace : nil,
+            spaceScope: querySpaceScope,
             pinnedOnly: activeTab == "pinned",
             limit: 80,
             cursor: cursor,
@@ -2342,7 +2452,29 @@ public final class QuickShelfController: ObservableObject {
             let raw = try await requester("shelf.query", args)
             guard generation == queryGeneration else { return }
             let resp = try ShelfCodec.decode(ShelfQueryResponse.self, from: raw)
-            activeTabKind = resp.tabKind
+            let didForceFallback: Bool
+            if resp.spacesEnabled && resp.workSafe && !workSafe {
+                let previousTab = activeTab
+                let forcedWorkSafe = ShelfSpacesInfo(
+                    enabled: true,
+                    activeScope: spaces.activeScope,
+                    effectiveScope: .work,
+                    workSafe: true,
+                    personalLocked: true,
+                    autoDetectAppSpace: spaces.autoDetectAppSpace,
+                    requireBiometricPersonalUnlock: spaces.requireBiometricPersonalUnlock,
+                    deviceRoles: spaces.deviceRoles,
+                    routingRules: spaces.routingRules
+                )
+                applySpacesUpdate(forcedWorkSafe)
+                revealedTeamItemIds.removeAll()
+                didForceFallback = (activeTab != previousTab)
+            } else {
+                didForceFallback = false
+            }
+            if !didForceFallback {
+                activeTabKind = resp.tabKind
+            }
             if append {
                 let existingIds = Set(items.map(\.id))
                 items.append(contentsOf: resp.items.filter { !existingIds.contains($0.id) })
@@ -2362,7 +2494,7 @@ public final class QuickShelfController: ObservableObject {
             remoteHitTotal = resp.remoteHitTotal
             errorMessage = nil
 
-            if spacesEnabled && workSafe {
+            if spacesEnabled {
                 let validIds = Set(visibleClips.map(\.id))
                 selectedClipIds.removeAll { !validIds.contains($0) }
             }
@@ -2640,6 +2772,14 @@ public final class QuickShelfController: ObservableObject {
 
     @discardableResult
     public func toggleClipPin(_ clip: ShelfClip) async -> ShelfClipPinResponse? {
+        if spacesEnabled && workSafe && clip.spaceId != .work {
+            errorMessage = QuickShelfError.workSafeLocked.errorDescription
+            return nil
+        }
+        if spacesEnabled && !clip.isVisible(in: effectiveSpace, spacesEnabled: true, workSafe: workSafe) {
+            errorMessage = "Clip is hidden in the active Space."
+            return nil
+        }
         do {
             let raw = try await requester("shelf.clip.pin", [
                 "item_id": clip.id,
@@ -2689,8 +2829,12 @@ public final class QuickShelfController: ObservableObject {
         burnOtp: Bool = false,
         emitNotice: Bool = true
     ) async -> ShelfClipCopyResponse? {
-        if spacesEnabled && workSafe && clip.spaceId != .work && !clip.isActivelyBridged() {
+        if spacesEnabled && workSafe && clip.spaceId != .work {
             errorMessage = QuickShelfError.workSafeLocked.errorDescription
+            return nil
+        }
+        if spacesEnabled && !clip.isVisible(in: effectiveSpace, spacesEnabled: true, workSafe: workSafe) {
+            errorMessage = "Clip is hidden in the active Space."
             return nil
         }
         do {
@@ -2763,6 +2907,15 @@ public final class QuickShelfController: ObservableObject {
             if action == .bridgeSpace {
                 errorMessage = QuickShelfError.workSafeLocked.errorDescription
                 return nil
+            }
+            if let itemId {
+                let knownClip = items.first(where: { $0.id == itemId })
+                    ?? activeOtps.first(where: { $0.id == itemId })
+                    ?? (recentlyDeletedClip?.id == itemId ? recentlyDeletedClip : nil)
+                if let knownClip, knownClip.spaceId != .work {
+                    errorMessage = QuickShelfError.workSafeLocked.errorDescription
+                    return nil
+                }
             }
         }
 
@@ -2869,6 +3022,7 @@ public final class QuickShelfController: ObservableObject {
         teamsList: ShelfTeamsListResponse?,
         applyDefaultTab: Bool
     ) {
+        let wasWorkSafe = workSafe
         localDeviceId = state.localDeviceId
         personalDevices = state.devices
         zeroClipDevices = state.zeroClipDevices
@@ -2877,8 +3031,28 @@ public final class QuickShelfController: ObservableObject {
         unreadTeamInboxCount = state.unreadTeamInboxCount
         pinnedCount = state.pinnedCount
         totalPersonalClips = state.totalPersonalClips
-        spaces = state.spaces
+        let resolvedEffective = ShelfSpaceScope.clamped(
+            activeScope: state.activeSpace,
+            requestedScope: state.effectiveSpace,
+            spacesEnabled: state.spacesEnabled,
+            workSafe: state.workSafe
+        )
+        spaces = ShelfSpacesInfo(
+            enabled: state.spacesEnabled,
+            activeScope: state.activeSpace,
+            effectiveScope: resolvedEffective,
+            workSafe: state.workSafe,
+            personalLocked: state.spacesEnabled && state.workSafe,
+            autoDetectAppSpace: state.spaces.autoDetectAppSpace,
+            requireBiometricPersonalUnlock: state.spaces.requireBiometricPersonalUnlock,
+            deviceRoles: state.spaces.deviceRoles,
+            routingRules: state.spaces.routingRules
+        )
         prefs = state.prefs
+
+        if !wasWorkSafe && workSafe {
+            revealedTeamItemIds.removeAll()
+        }
 
         let personalIds = Set(
             (state.devices + state.zeroClipDevices + state.archivedDevices).map { $0.deviceId.lowercased() }
@@ -2890,7 +3064,7 @@ public final class QuickShelfController: ObservableObject {
             localDeviceId: state.localDeviceId,
             prefs: state.prefs,
             spacesEnabled: state.spacesEnabled,
-            effectiveSpace: state.effectiveSpace
+            effectiveSpace: resolvedEffective
         )
 
         if applyDefaultTab {
@@ -2901,9 +3075,20 @@ public final class QuickShelfController: ObservableObject {
                 activeTab = "all"
             }
             activeTabKind = resolvedTabKind(for: activeTab)
-        } else if !isTabAvailable(activeTab) {
+        } else if (spacesEnabled && effectiveSpace == .personal && activeTabKind == .teamDevice) || !isTabAvailable(activeTab) {
             activeTab = "all"
             activeTabKind = .all
+        } else {
+            activeTabKind = resolvedTabKind(for: activeTab)
+        }
+
+        if spacesEnabled {
+            let validIds = Set(visibleClips.map(\.id))
+            selectedClipIds.removeAll { !validIds.contains($0) }
+            if let deleted = recentlyDeletedClip,
+               !deleted.isVisible(in: effectiveSpace, spacesEnabled: spacesEnabled, workSafe: workSafe) {
+                recentlyDeletedClip = nil
+            }
         }
     }
 
@@ -2918,16 +3103,37 @@ public final class QuickShelfController: ObservableObject {
     }
 
     private func applySpacesUpdate(_ updated: ShelfSpacesInfo) {
-        spaces = updated
-        if updated.enabled && updated.effectiveScope == .personal && isTeamDeviceTab {
+        let clampedEffective = ShelfSpaceScope.clamped(
+            activeScope: updated.activeScope,
+            requestedScope: updated.effectiveScope,
+            spacesEnabled: updated.enabled,
+            workSafe: updated.workSafe
+        )
+        spaces = ShelfSpacesInfo(
+            enabled: updated.enabled,
+            activeScope: updated.activeScope,
+            effectiveScope: clampedEffective,
+            workSafe: updated.workSafe,
+            personalLocked: updated.enabled && updated.workSafe,
+            autoDetectAppSpace: updated.autoDetectAppSpace,
+            requireBiometricPersonalUnlock: updated.requireBiometricPersonalUnlock,
+            deviceRoles: updated.deviceRoles,
+            routingRules: updated.routingRules
+        )
+        if spacesEnabled && effectiveSpace == .personal && isTeamDeviceTab {
             activeTab = "all"
             activeTabKind = .all
         }
-        if updated.enabled && updated.workSafe {
-            let allowedDeviceIds = Set(visibleDeviceTabs.map { $0.deviceId.lowercased() })
-            if isDeviceTab && !allowedDeviceIds.contains(activeTab.lowercased()) {
-                activeTab = "all"
-                activeTabKind = .all
+        if spacesEnabled && isDeviceTab && !isTabAvailable(activeTab) {
+            activeTab = "all"
+            activeTabKind = .all
+        }
+        if spacesEnabled {
+            let validIds = Set(visibleClips.map(\.id))
+            selectedClipIds.removeAll { !validIds.contains($0) }
+            if let deleted = recentlyDeletedClip,
+               !deleted.isVisible(in: effectiveSpace, spacesEnabled: spacesEnabled, workSafe: workSafe) {
+                recentlyDeletedClip = nil
             }
         }
     }
@@ -2937,8 +3143,14 @@ public final class QuickShelfController: ObservableObject {
         if tab == "team" { return showTeamTab }
         let lower = tab.lowercased()
         if visibleDeviceTabs.contains(where: { $0.deviceId.lowercased() == lower }) { return true }
-        if zeroClipDevices.contains(where: { $0.deviceId.lowercased() == lower }) { return true }
-        if archivedDevices.contains(where: { $0.deviceId.lowercased() == lower }) { return true }
+        if zeroClipDevices.contains(where: {
+            $0.deviceId.lowercased() == lower
+                && $0.spaceRole.isVisible(in: effectiveSpace, spacesEnabled: spacesEnabled)
+        }) { return true }
+        if archivedDevices.contains(where: {
+            $0.deviceId.lowercased() == lower
+                && $0.spaceRole.isVisible(in: effectiveSpace, spacesEnabled: spacesEnabled)
+        }) { return true }
         return false
     }
 

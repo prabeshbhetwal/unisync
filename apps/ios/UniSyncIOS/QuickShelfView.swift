@@ -11,6 +11,26 @@ struct QuickShelfView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct StoreSyncToken: Equatable, Sendable {
+        struct ItemStamp: Equatable, Sendable {
+            let id: UUID
+            let updatedAt: Date
+            let pinned: Bool
+        }
+
+        struct PeerStamp: Equatable, Sendable {
+            let deviceId: String
+            let name: String
+            let online: Bool
+        }
+
+        let nativeState: NativeStoreState
+        let items: [ItemStamp]
+        let activeOtpIds: [UUID]
+        let peers: [PeerStamp]
+    }
 
     @StateObject private var controller: QuickShelfController
     @State private var detailItem: PasteItem?
@@ -29,6 +49,19 @@ struct QuickShelfView: View {
     }
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+
+    private var externalStoreSyncToken: StoreSyncToken {
+        StoreSyncToken(
+            nativeState: store.nativeState,
+            items: store.items.map {
+                StoreSyncToken.ItemStamp(id: $0.id, updatedAt: $0.updatedAt, pinned: $0.pinned)
+            },
+            activeOtpIds: store.activeOtps.map(\.id),
+            peers: store.circle.peers.map {
+                StoreSyncToken.PeerStamp(deviceId: $0.deviceId, name: $0.name, online: $0.online)
+            }
+        )
+    }
 
     var body: some View {
         ScrollView {
@@ -77,6 +110,18 @@ struct QuickShelfView: View {
             guard let newNotice, !newNotice.isEmpty else { return }
             store.showToast(newNotice, symbol: "checkmark.circle.fill", kind: .info)
             controller.noticeMessage = nil
+        }
+        .onChange(of: externalStoreSyncToken) { oldToken, newToken in
+            guard oldToken != newToken, newToken.nativeState == .ready else { return }
+            if oldToken.nativeState != .ready {
+                controller.scheduleExternalRefresh(debounceMilliseconds: 100)
+            } else if controller.hasLoaded {
+                controller.scheduleExternalRefresh(debounceMilliseconds: 220)
+            }
+        }
+        .onChange(of: scenePhase) { oldPhase, newPhase in
+            guard oldPhase != .active, newPhase == .active, store.nativeReady, controller.hasLoaded else { return }
+            controller.scheduleExternalRefresh(debounceMilliseconds: 150)
         }
         .sheet(isPresented: $showingPreferences) {
             QuickShelfPreferencesSheet(
@@ -271,7 +316,7 @@ struct QuickShelfView: View {
 
     private var spacesVisibilitySummary: String {
         if controller.workSafe {
-            return "Personal clips and personal-only devices are hidden while Work Safe is active."
+            return "Personal clips (including bridged items) and personal-only devices are hidden while Work Safe is active."
         }
         switch controller.effectiveSpace {
         case .work:
@@ -1210,7 +1255,7 @@ struct QuickShelfView: View {
             return "Matches were found on other devices in your Circle."
         }
         if controller.workSafe {
-            return "Work Safe is active. Personal clips remain hidden until unlocked."
+            return "Work Safe is active. Personal clips, including bridged items, remain hidden until unlocked."
         }
         if !controller.query.isEmpty || controller.typeFilter != .all {
             return "Try another search term, clear the content filter, or switch device tabs."
@@ -1245,7 +1290,7 @@ struct QuickShelfView: View {
                         UniSyncPill(text: otp.channel.title, symbol: otp.channel.symbol, variant: .accent)
 
                         if controller.spacesEnabled {
-                            spaceBadge(clip.spaceId, isBridged: clip.isBridged)
+                            spaceBadge(clip.spaceId, isBridged: clip.isActivelyBridged())
                         }
 
                         Spacer(minLength: 4)
@@ -1406,7 +1451,7 @@ struct QuickShelfView: View {
                         .lineLimit(1)
 
                     if controller.spacesEnabled {
-                        spaceBadge(clip.spaceId, isBridged: clip.isBridged)
+                        spaceBadge(clip.spaceId, isBridged: clip.isActivelyBridged())
                     }
 
                     if clip.keptOffline {

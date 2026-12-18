@@ -1051,16 +1051,17 @@ final class QuickShelfTests: XCTestCase {
         XCTAssertEqual(pinnedQueryCall?.args["pinned_only"] as? Bool, true)
     }
 
-    // MARK: - 7. Active Bridged Personal→Work Clips Under Work Safe & Copy Notice Suppression
+    // MARK: - 7. Work Safe Strictly Excludes Personal Bridges While Normal Work Scope Allows Active Bridges
 
     @MainActor
-    func testActiveBridgedClipsVisibleAndCopyableUnderWorkSafeWhileExpiredAndUnbridgedBlocked() async throws {
+    func testWorkSafeStrictlyExcludesPersonalBridgesWhileWorkScopeAllowsActiveBridges() async throws {
         let now = Date()
         let futureBridgeMs = UInt64((now.timeIntervalSince1970 + 600) * 1000)
         let expiredBridgeMs = UInt64((now.timeIntervalSince1970 - 60) * 1000)
 
         let activeBridgedId = "10000000-0000-4000-8000-000000000010"
         let expiredBridgedId = "10000000-0000-4000-8000-000000000011"
+        let activeBridgedOtpId = "10000000-0000-4000-8000-000000000012"
 
         var activeBridgedDict = Fixtures.personalColorClipDict()
         activeBridgedDict["id"] = activeBridgedId
@@ -1072,32 +1073,62 @@ final class QuickShelfTests: XCTestCase {
         expiredBridgedDict["is_bridged"] = true
         expiredBridgedDict["bridged_expires_at_ms"] = expiredBridgeMs
 
+        var activeBridgedOtpDict = Fixtures.otpClipDict()
+        activeBridgedOtpDict["id"] = activeBridgedOtpId
+        activeBridgedOtpDict["space_id"] = "personal"
+        activeBridgedOtpDict["is_bridged"] = true
+        activeBridgedOtpDict["bridged_expires_at_ms"] = futureBridgeMs
+
+        let box = MockWorkspaceRecorder()
+        box.spacesEnabled = true
+        box.activeSpace = "work"
+        box.workSafe = false
+
         let controller = QuickShelfController(searchDebounceMilliseconds: 0) { op, args in
+            box.calls.append((op, args))
             switch op {
             case "shelf.state":
-                return Fixtures.stateDict(spacesEnabled: true, activeSpace: "work", workSafe: true)
+                return Fixtures.stateDict(
+                    spacesEnabled: box.spacesEnabled,
+                    activeSpace: box.activeSpace,
+                    workSafe: box.workSafe
+                )
             case "teams.list":
                 return ["teams": []]
             case "shelf.query":
+                // Intentionally return all clips + bridged personal OTP to verify strict client visibility gating
                 return Fixtures.queryDict(
                     tab: "all",
                     tabKind: "all",
-                    effectiveSpace: "work",
-                    spacesEnabled: true,
-                    workSafe: true,
-                    items: [Fixtures.workUrlClipDict(), activeBridgedDict, expiredBridgedDict, Fixtures.personalColorClipDict()]
+                    effectiveSpace: box.workSafe ? "work" : box.activeSpace,
+                    spacesEnabled: box.spacesEnabled,
+                    workSafe: box.workSafe,
+                    items: [Fixtures.workUrlClipDict(), activeBridgedDict, expiredBridgedDict, Fixtures.personalColorClipDict()],
+                    activeOtps: [activeBridgedOtpDict]
+                )
+            case "shelf.spaces.set":
+                if let ws = args["work_safe"] as? Bool { box.workSafe = ws }
+                if let scope = args["active_scope"] as? String {
+                    box.activeSpace = box.workSafe ? "work" : scope
+                }
+                if box.workSafe { box.activeSpace = "work" }
+                return Fixtures.spacesInfoDict(
+                    enabled: box.spacesEnabled,
+                    activeScope: box.activeSpace,
+                    workSafe: box.workSafe
                 )
             case "shelf.clip.copy":
+                let itemId = args["item_id"] as? String ?? ""
                 return [
                     "copied": true,
-                    "item_id": args["item_id"] as? String ?? "",
+                    "item_id": itemId,
                     "mode": args["mode"] as? String ?? "default",
-                    "text": "#2563EB",
+                    "text": itemId == Fixtures.clipWorkId ? "https://example.org/docs" : "#2563EB",
                     "html": NSNull(),
                     "sensitive": false,
                     "promoted": false,
                     "burned": false,
-                    "primary_type": "Color",
+                    "primary_type": itemId == Fixtures.clipWorkId ? "Url" : "Color",
                     "item": NSNull(),
                 ]
             default:
@@ -1105,26 +1136,37 @@ final class QuickShelfTests: XCTestCase {
             }
         }
 
+        // Phase A: Normal Work scope (`effectiveSpace == .work && !workSafe`)
         await controller.loadInitialIfNeeded()
-        XCTAssertTrue(controller.workSafe)
+        XCTAssertTrue(controller.spacesEnabled)
+        XCTAssertFalse(controller.workSafe)
+        XCTAssertEqual(controller.effectiveSpace, .work)
 
-        // Only Work clip + active unexpired bridged Personal clip are visible under Work Safe
-        let visibleIds = controller.visibleClips.map(\.id)
-        XCTAssertTrue(visibleIds.contains(Fixtures.clipWorkId))
-        XCTAssertTrue(visibleIds.contains(activeBridgedId))
-        XCTAssertFalse(visibleIds.contains(expiredBridgedId))
-        XCTAssertFalse(visibleIds.contains(Fixtures.clipPersonalId))
+        let workQueryCall = box.calls.last { $0.op == "shelf.query" }
+        XCTAssertEqual(workQueryCall?.args["space_scope"] as? String, "work")
 
-        // Active bridged Personal clip is copyable under Work Safe; emitNotice: false suppresses duplicate notice
+        // Active unexpired Personal->Work bridge + bridged Personal OTP + native Work clip ARE visible;
+        // expired-bridge and unbridged Personal clips are hidden.
+        let workVisibleIds = controller.visibleClips.map(\.id)
+        XCTAssertTrue(workVisibleIds.contains(Fixtures.clipWorkId))
+        XCTAssertTrue(workVisibleIds.contains(activeBridgedId))
+        XCTAssertTrue(workVisibleIds.contains(activeBridgedOtpId))
+        XCTAssertFalse(workVisibleIds.contains(expiredBridgedId))
+        XCTAssertFalse(workVisibleIds.contains(Fixtures.clipPersonalId))
+
         let activeBridgedClip = try XCTUnwrap(controller.visibleClips.first { $0.id == activeBridgedId })
         XCTAssertTrue(activeBridgedClip.isActivelyBridged(at: now))
+        XCTAssertTrue(activeBridgedClip.isVisible(in: .work, spacesEnabled: true, workSafe: false, at: now))
+        XCTAssertFalse(activeBridgedClip.isVisible(in: .work, spacesEnabled: true, workSafe: true, at: now))
+
+        // Active unexpired bridged Personal->Work clip IS copyable under normal Work scope (`!workSafe`);
+        // emitNotice: false suppresses duplicate notice.
         controller.noticeMessage = nil
-        let copiedBridged = await controller.copyClip(activeBridgedClip, mode: .default, emitNotice: false)
-        XCTAssertEqual(copiedBridged?.copied, true)
-        XCTAssertEqual(copiedBridged?.text, "#2563EB")
+        let copiedInWorkScope = await controller.copyClip(activeBridgedClip, mode: .default, emitNotice: false)
+        XCTAssertEqual(copiedInWorkScope?.copied, true)
+        XCTAssertEqual(copiedInWorkScope?.text, "#2563EB")
         XCTAssertNil(controller.noticeMessage)
 
-        // Expired bridged clip and unbridged Personal clip remain strictly blocked from copying under Work Safe
         let expiredClip = ShelfClip(
             id: expiredBridgedId,
             originDeviceId: Fixtures.personalTabletHex,
@@ -1135,9 +1177,393 @@ final class QuickShelfTests: XCTestCase {
             isBridged: true,
             bridgedExpiresAtMs: expiredBridgeMs
         )
+        let unbridgedPersonalClip = ShelfClip(
+            id: Fixtures.clipPersonalId,
+            originDeviceId: Fixtures.personalTabletHex,
+            originDeviceName: "Personal iPad",
+            createdMs: 1_739_999_000_000,
+            previewText: "#2563EB",
+            spaceId: .personal,
+            isBridged: false
+        )
         XCTAssertFalse(expiredClip.isActivelyBridged(at: now))
-        let blockedExpired = await controller.copyClip(expiredClip)
-        XCTAssertNil(blockedExpired)
+        XCTAssertFalse(expiredClip.isVisible(in: .work, spacesEnabled: true, workSafe: false, at: now))
+        XCTAssertFalse(unbridgedPersonalClip.isVisible(in: .work, spacesEnabled: true, workSafe: false, at: now))
+
+        let copyCountBeforeHidden = box.calls.filter { $0.op == "shelf.clip.copy" }.count
+        let blockedExpiredInWork = await controller.copyClip(expiredClip)
+        let blockedPersonalInWork = await controller.copyClip(unbridgedPersonalClip)
+        XCTAssertNil(blockedExpiredInWork)
+        XCTAssertNil(blockedPersonalInWork)
+        XCTAssertEqual(box.calls.filter { $0.op == "shelf.clip.copy" }.count, copyCountBeforeHidden)
+
+        // Phase B: Work Safe ON (`workSafe == true`) — STRICTLY excludes Personal bridges!
+        await controller.setWorkSafe(true)
+        XCTAssertTrue(controller.workSafe)
+        XCTAssertEqual(controller.effectiveSpace, .work)
+
+        // ONLY native `.work` clips remain visible; active bridged Personal clip & OTP are STRICTLY hidden.
+        let workSafeVisibleIds = controller.visibleClips.map(\.id)
+        XCTAssertEqual(workSafeVisibleIds, [Fixtures.clipWorkId])
+        XCTAssertFalse(workSafeVisibleIds.contains(activeBridgedId))
+        XCTAssertFalse(workSafeVisibleIds.contains(activeBridgedOtpId))
+        XCTAssertFalse(workSafeVisibleIds.contains(expiredBridgedId))
+        XCTAssertFalse(workSafeVisibleIds.contains(Fixtures.clipPersonalId))
+
+        // Active bridged Personal clip, expired bridged clip, and unbridged Personal clip are ALL copy-blocked!
+        let copyCountBeforeWorkSafeBlocks = box.calls.filter { $0.op == "shelf.clip.copy" }.count
+        controller.errorMessage = nil
+        let blockedActiveBridged = await controller.copyClip(activeBridgedClip)
+        XCTAssertNil(blockedActiveBridged)
         XCTAssertEqual(controller.errorMessage, QuickShelfError.workSafeLocked.errorDescription)
+
+        controller.errorMessage = nil
+        let blockedExpiredUnderWorkSafe = await controller.copyClip(expiredClip)
+        XCTAssertNil(blockedExpiredUnderWorkSafe)
+        XCTAssertEqual(controller.errorMessage, QuickShelfError.workSafeLocked.errorDescription)
+
+        controller.errorMessage = nil
+        let blockedUnbridgedUnderWorkSafe = await controller.copyClip(unbridgedPersonalClip)
+        XCTAssertNil(blockedUnbridgedUnderWorkSafe)
+        XCTAssertEqual(controller.errorMessage, QuickShelfError.workSafeLocked.errorDescription)
+
+        // Zero backend copy calls leaked for blocked Personal/bridged items under Work Safe
+        XCTAssertEqual(box.calls.filter { $0.op == "shelf.clip.copy" }.count, copyCountBeforeWorkSafeBlocks)
+
+        // Native `.work` clip remains visible and copyable under Work Safe
+        let nativeWorkClip = try XCTUnwrap(controller.visibleClips.first { $0.id == Fixtures.clipWorkId })
+        XCTAssertTrue(nativeWorkClip.isVisible(in: .work, spacesEnabled: true, workSafe: true, at: now))
+        let copiedNativeWork = await controller.copyClip(nativeWorkClip, mode: .default, emitNotice: false)
+        XCTAssertEqual(copiedNativeWork?.copied, true)
+        XCTAssertEqual(copiedNativeWork?.itemId, Fixtures.clipWorkId)
+        XCTAssertEqual(box.calls.filter { $0.op == "shelf.clip.copy" }.count, copyCountBeforeWorkSafeBlocks + 1)
+    }
+
+    // MARK: - 8. Spaces Scope Clamping & Team Device Tab Fallback on External Refresh
+
+    @MainActor
+    func testSpacesScopeClampingAndTeamDeviceTabFallbackOnExternalRefresh() async throws {
+        // Verify ShelfSpaceScope.clamped never widens past activeScope and locks to .work under Work Safe
+        XCTAssertEqual(
+            ShelfSpaceScope.clamped(activeScope: .both, requestedScope: .personal, spacesEnabled: true, workSafe: true),
+            .work
+        )
+        XCTAssertEqual(
+            ShelfSpaceScope.clamped(activeScope: .personal, requestedScope: .both, spacesEnabled: true, workSafe: false),
+            .personal
+        )
+        XCTAssertEqual(
+            ShelfSpaceScope.clamped(activeScope: .work, requestedScope: .both, spacesEnabled: true, workSafe: false),
+            .work
+        )
+        XCTAssertEqual(
+            ShelfSpaceScope.clamped(activeScope: .work, requestedScope: .personal, spacesEnabled: true, workSafe: false),
+            .work
+        )
+        XCTAssertEqual(
+            ShelfSpaceScope.clamped(activeScope: .both, requestedScope: .work, spacesEnabled: true, workSafe: false),
+            .work
+        )
+        XCTAssertEqual(
+            ShelfSpaceScope.clamped(activeScope: .work, requestedScope: .work, spacesEnabled: false, workSafe: true),
+            .both
+        )
+
+        // Verify ShelfStateResponse decoding clamps an overly broad effective_space down to active_space
+        var overlyBroadState = Fixtures.stateDict(spacesEnabled: true, activeSpace: "personal", workSafe: false)
+        overlyBroadState["effective_space"] = "both"
+        let decodedBroad = try ShelfCodec.decode(ShelfStateResponse.self, from: overlyBroadState)
+        XCTAssertEqual(decodedBroad.activeSpace, .personal)
+        XCTAssertEqual(decodedBroad.effectiveSpace, .personal)
+        XCTAssertEqual(decodedBroad.spaces.effectiveScope, .personal)
+
+        let box = MockWorkspaceRecorder()
+        box.spacesEnabled = true
+        box.activeSpace = "work"
+        box.workSafe = false
+
+        let controller = QuickShelfController(searchDebounceMilliseconds: 0) { op, args in
+            box.calls.append((op, args))
+            switch op {
+            case "shelf.state":
+                return Fixtures.stateDict(
+                    spacesEnabled: box.spacesEnabled,
+                    activeSpace: box.activeSpace,
+                    workSafe: box.workSafe
+                )
+            case "teams.list":
+                return ["teams": []]
+            case "shelf.query":
+                let tab = args["tab"] as? String ?? "all"
+                let effective = box.workSafe ? "work" : box.activeSpace
+                let tabKind: String
+                if tab == "all" { tabKind = "all" }
+                else if tab == Fixtures.teamPeerHex { tabKind = "team_device" }
+                else { tabKind = "personal_device" }
+                return Fixtures.queryDict(
+                    tab: tab,
+                    tabKind: tabKind,
+                    effectiveSpace: effective,
+                    spacesEnabled: box.spacesEnabled,
+                    workSafe: box.workSafe,
+                    items: effective == "personal" ? [Fixtures.personalColorClipDict()] : [Fixtures.workUrlClipDict()],
+                    teamItems: tab == Fixtures.teamPeerHex ? [Fixtures.teamInboxItemDict()] : []
+                )
+            case "shelf.hits":
+                return [
+                    "query": args["query"] as? String ?? "",
+                    "effective_space": box.workSafe ? "work" : box.activeSpace,
+                    "total_hits": 1,
+                    "pinned_hits": 0,
+                    "team_hits": 1,
+                    "hits": [],
+                ]
+            default:
+                return [:]
+            }
+        }
+
+        // Initial load in Work space: `shelf.state` omits stale `space_scope`, `shelf.query` sends `"work"`.
+        await controller.loadInitialIfNeeded()
+        XCTAssertTrue(controller.hasLoaded)
+        XCTAssertEqual(controller.effectiveSpace, .work)
+        XCTAssertEqual(controller.querySpaceScope, .work)
+        let firstStateCall = box.calls.last { $0.op == "shelf.state" }
+        XCTAssertNil(firstStateCall?.args["space_scope"])
+        let firstQueryCall = box.calls.last { $0.op == "shelf.query" }
+        XCTAssertEqual(firstQueryCall?.args["space_scope"] as? String, "work")
+
+        // Select a team_device tab while in Work space
+        XCTAssertTrue(controller.visibleDeviceTabs.contains { $0.deviceId == Fixtures.teamPeerHex && $0.isTeam })
+        await controller.selectTab(Fixtures.teamPeerHex)
+        XCTAssertEqual(controller.activeTab, Fixtures.teamPeerHex)
+        XCTAssertEqual(controller.activeTabKind, .teamDevice)
+        XCTAssertTrue(controller.isTeamDeviceTab)
+        let teamTabQueryCall = box.calls.last { $0.op == "shelf.query" }
+        XCTAssertEqual(teamTabQueryCall?.args["tab"] as? String, Fixtures.teamPeerHex)
+        XCTAssertEqual(teamTabQueryCall?.args["space_scope"] as? String, "work")
+        XCTAssertEqual(teamTabQueryCall?.args["include_team_inbox"] as? Bool, true)
+
+        // External state change switches Spaces from `.work` -> `.personal` (hiding team_device tabs)
+        box.activeSpace = "personal"
+        await controller.refreshAll(applyDefaultTab: false)
+
+        // `shelf.state` must NOT pass stale `"work"` or broader `"both"`, and selected team_device tab
+        // must cleanly fall back to `"all"` instead of stranding the user.
+        let refreshStateCall = box.calls.last { $0.op == "shelf.state" }
+        XCTAssertNil(refreshStateCall?.args["space_scope"])
+        XCTAssertEqual(controller.effectiveSpace, .personal)
+        XCTAssertEqual(controller.querySpaceScope, .personal)
+        XCTAssertTrue(controller.teamDevices.isEmpty)
+        XCTAssertFalse(controller.visibleDeviceTabs.contains { $0.isTeam })
+        XCTAssertEqual(controller.activeTab, "all")
+        XCTAssertEqual(controller.activeTabKind, .all)
+
+        let fallbackQueryCall = box.calls.last { $0.op == "shelf.query" }
+        XCTAssertEqual(fallbackQueryCall?.args["tab"] as? String, "all")
+        XCTAssertEqual(fallbackQueryCall?.args["space_scope"] as? String, "personal")
+        XCTAssertEqual(fallbackQueryCall?.args["include_team_inbox"] as? Bool, false)
+
+        // `shelf.hits` also respects the clamped current Space scope
+        await controller.refreshHitCounts()
+        let hitsCall = box.calls.last { $0.op == "shelf.hits" }
+        XCTAssertEqual(hitsCall?.args["space_scope"] as? String, "personal")
+
+        // Coalesced external refresh picks up external scope transition to `.both` cleanly
+        box.activeSpace = "both"
+        let stateCountBeforeSchedule = box.calls.filter { $0.op == "shelf.state" }.count
+        controller.scheduleExternalRefresh(debounceMilliseconds: 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(box.calls.filter { $0.op == "shelf.state" }.count, stateCountBeforeSchedule + 1)
+        XCTAssertEqual(controller.effectiveSpace, .both)
+        XCTAssertEqual(controller.querySpaceScope, .both)
+    }
+
+    @MainActor
+    func testExternalRefreshBumpWhileRefreshOrInitialLoadSuspendedWinsWithLatestSpace() async throws {
+        @MainActor
+        final class RefreshGate {
+            var stateCallCount = 0
+            var suspendTargetCall: Int?
+            var enteredCont: CheckedContinuation<Void, Never>?
+            var resumeCont: CheckedContinuation<Void, Never>?
+            var waitCompleteTargetCall: Int?
+            var completedTargetCall = false
+            var completeCont: CheckedContinuation<Void, Never>?
+        }
+
+        // Part A: Bump arriving while an already-loaded `refreshAll` is suspended triggers a
+        // second `shelf.state` call, and `stateGeneration` discards the stale earlier result.
+        let box = MockWorkspaceRecorder()
+        box.spacesEnabled = true
+        box.activeSpace = "work"
+        box.workSafe = false
+        let gate = RefreshGate()
+
+        let controller = QuickShelfController(searchDebounceMilliseconds: 0) { op, args in
+            box.calls.append((op, args))
+            switch op {
+            case "shelf.state":
+                gate.stateCallCount += 1
+                let callIndex = gate.stateCallCount
+                let capturedScope = box.activeSpace
+                if gate.suspendTargetCall == callIndex {
+                    gate.suspendTargetCall = nil
+                    await withCheckedContinuation { cont in
+                        gate.resumeCont = cont
+                        gate.enteredCont?.resume()
+                        gate.enteredCont = nil
+                    }
+                    return Fixtures.stateDict(
+                        spacesEnabled: box.spacesEnabled,
+                        activeSpace: capturedScope,
+                        workSafe: box.workSafe
+                    )
+                }
+                let result = Fixtures.stateDict(
+                    spacesEnabled: box.spacesEnabled,
+                    activeSpace: capturedScope,
+                    workSafe: box.workSafe
+                )
+                if gate.waitCompleteTargetCall == callIndex {
+                    gate.completedTargetCall = true
+                    gate.completeCont?.resume()
+                    gate.completeCont = nil
+                }
+                return result
+            case "teams.list":
+                return ["teams": []]
+            case "shelf.query":
+                let effective = box.workSafe ? "work" : box.activeSpace
+                return Fixtures.queryDict(
+                    tab: args["tab"] as? String ?? "all",
+                    tabKind: "all",
+                    effectiveSpace: effective,
+                    spacesEnabled: box.spacesEnabled,
+                    workSafe: box.workSafe,
+                    items: effective == "personal" ? [Fixtures.personalColorClipDict()] : [Fixtures.workUrlClipDict()]
+                )
+            default:
+                return [:]
+            }
+        }
+
+        await controller.loadInitialIfNeeded()
+        XCTAssertEqual(gate.stateCallCount, 1)
+        XCTAssertEqual(controller.effectiveSpace, .work)
+
+        // Start a refresh in `.work` and suspend it inside `shelf.state` (call #2)
+        gate.suspendTargetCall = 2
+        let staleRefreshTask = Task { await controller.refreshAll(applyDefaultTab: false) }
+        await withCheckedContinuation { cont in
+            if gate.resumeCont != nil {
+                cont.resume()
+            } else {
+                gate.enteredCont = cont
+            }
+        }
+        XCTAssertTrue(controller.isRefreshing)
+        XCTAssertEqual(gate.stateCallCount, 2)
+
+        // While the earlier `refreshAll` is suspended, Spaces changes to `.personal` and bumps external refresh
+        box.activeSpace = "personal"
+        gate.waitCompleteTargetCall = 3
+        gate.completedTargetCall = false
+        controller.scheduleExternalRefresh(debounceMilliseconds: 0)
+        await withCheckedContinuation { cont in
+            if gate.completedTargetCall {
+                cont.resume()
+            } else {
+                gate.completeCont = cont
+            }
+        }
+
+        // A newer `shelf.state` call ran even though the first refresh was still suspended
+        XCTAssertEqual(gate.stateCallCount, 3)
+
+        // Now resume the stale `.work` `shelf.state` call after the newer `.personal` one completed
+        gate.resumeCont?.resume()
+        gate.resumeCont = nil
+        await staleRefreshTask.value
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        XCTAssertEqual(controller.effectiveSpace, .personal)
+        XCTAssertEqual(controller.querySpaceScope, .personal)
+        XCTAssertFalse(controller.isRefreshing)
+        XCTAssertFalse(controller.isLoading)
+
+        // Part B: Bump arriving while initial `loadInitialIfNeeded()` is suspended queues one
+        // follow-up `refreshAll` immediately after the initial load completes.
+        let initialBox = MockWorkspaceRecorder()
+        initialBox.spacesEnabled = true
+        initialBox.activeSpace = "work"
+        initialBox.workSafe = false
+        let initialGate = RefreshGate()
+        initialGate.suspendTargetCall = 1
+
+        let initialController = QuickShelfController(searchDebounceMilliseconds: 0) { op, args in
+            initialBox.calls.append((op, args))
+            switch op {
+            case "shelf.state":
+                initialGate.stateCallCount += 1
+                let callIndex = initialGate.stateCallCount
+                let capturedScope = initialBox.activeSpace
+                if initialGate.suspendTargetCall == callIndex {
+                    initialGate.suspendTargetCall = nil
+                    await withCheckedContinuation { cont in
+                        initialGate.resumeCont = cont
+                        initialGate.enteredCont?.resume()
+                        initialGate.enteredCont = nil
+                    }
+                }
+                return Fixtures.stateDict(
+                    spacesEnabled: initialBox.spacesEnabled,
+                    activeSpace: capturedScope,
+                    workSafe: initialBox.workSafe
+                )
+            case "teams.list":
+                return ["teams": []]
+            case "shelf.query":
+                let effective = initialBox.workSafe ? "work" : initialBox.activeSpace
+                return Fixtures.queryDict(
+                    tab: args["tab"] as? String ?? "all",
+                    tabKind: "all",
+                    effectiveSpace: effective,
+                    spacesEnabled: initialBox.spacesEnabled,
+                    workSafe: initialBox.workSafe,
+                    items: effective == "personal" ? [Fixtures.personalColorClipDict()] : [Fixtures.workUrlClipDict()]
+                )
+            default:
+                return [:]
+            }
+        }
+
+        let initialLoadTask = Task { await initialController.loadInitialIfNeeded() }
+        await withCheckedContinuation { cont in
+            if initialGate.resumeCont != nil {
+                cont.resume()
+            } else {
+                initialGate.enteredCont = cont
+            }
+        }
+        XCTAssertTrue(initialController.isLoading)
+        XCTAssertFalse(initialController.hasLoaded)
+
+        // External Spaces change lands mid-initial-load
+        initialBox.activeSpace = "personal"
+        initialController.scheduleExternalRefresh(debounceMilliseconds: 0)
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        initialGate.resumeCont?.resume()
+        initialGate.resumeCont = nil
+        await initialLoadTask.value
+
+        XCTAssertEqual(initialGate.stateCallCount, 2)
+        XCTAssertTrue(initialController.hasLoaded)
+        XCTAssertEqual(initialController.effectiveSpace, .personal)
+        XCTAssertEqual(initialController.querySpaceScope, .personal)
+        XCTAssertFalse(initialController.isLoading)
+        XCTAssertFalse(initialController.isRefreshing)
     }
 }

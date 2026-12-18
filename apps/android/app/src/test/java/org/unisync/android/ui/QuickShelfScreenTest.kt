@@ -1,6 +1,10 @@
 package org.unisync.android.ui
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -57,7 +61,9 @@ class QuickShelfScreenTest {
         private const val CLIP_PAGE_2 = "00000000-0000-4000-8000-000000000004"
         private const val CLIP_BRIDGED_ACTIVE = "00000000-0000-4000-8000-000000000005"
         private const val CLIP_BRIDGED_EXPIRED = "00000000-0000-4000-8000-000000000006"
+        private const val CLIP_RESTORED_WORK = "00000000-0000-4000-8000-000000000007"
         private const val TEAM_ITEM_1 = "10000000-0000-4000-8000-000000000010"
+        private const val TEAM_ITEM_2 = "10000000-0000-4000-8000-000000000011"
         private const val DISPATCH_1 = "20000000-0000-4000-8000-000000000020"
     }
 
@@ -65,7 +71,7 @@ class QuickShelfScreenTest {
     private data class ClipboardWrite(val text: String, val html: String?, val sensitive: Boolean)
 
     private class FakeTransport(
-        private val handler: (operation: String, args: JSONObject) -> JSONObject
+        private val handler: suspend (operation: String, args: JSONObject) -> JSONObject
     ) : ShelfWorkspaceTransport {
         val calls = mutableListOf<RecordedCall>()
 
@@ -640,7 +646,7 @@ class QuickShelfScreenTest {
 
     @Test
     fun spacesWorkSafeLocksPersonalClipsMutationsAndTeamPromotion() = runBlocking {
-        var workSafe = true
+        var workSafe = false
         var activeScope = "work"
         val futureBridgeExpiryMs = System.currentTimeMillis() + 600_000L
         val expiredBridgeMs = 1_700_000_000_000L
@@ -658,7 +664,8 @@ class QuickShelfScreenTest {
                     workSafe = workSafe,
                     items = listOf(
                         sampleClipJson(CLIP_WORK_TEXT, DEV_WORKSTATION, "Desk Rig", spaceId = "work"),
-                        // Active unexpired bridged Personal->Work clip stays visible & copyable under Work Safe!
+                        // Active unexpired bridged Personal->Work clip: visible & copyable in WORK when !workSafe,
+                        // but STRICTLY HIDDEN & COPY-BLOCKED when workSafe == true!
                         sampleClipJson(
                             CLIP_BRIDGED_ACTIVE,
                             DEV_SELF,
@@ -668,7 +675,7 @@ class QuickShelfScreenTest {
                             isBridged = true,
                             bridgedExpiresAtMs = futureBridgeExpiryMs
                         ),
-                        // Expired bridged Personal clip must stay hidden & copy-blocked under Work Safe!
+                        // Expired bridged Personal clip: hidden & copy-blocked in WORK and under Work Safe!
                         sampleClipJson(
                             CLIP_BRIDGED_EXPIRED,
                             DEV_SELF,
@@ -678,7 +685,7 @@ class QuickShelfScreenTest {
                             isBridged = true,
                             bridgedExpiresAtMs = expiredBridgeMs
                         ),
-                        // Defense-in-depth: unbridged Personal clip is strictly hidden under work_safe!
+                        // Defense-in-depth: unbridged Personal clip is hidden in WORK and under work_safe!
                         sampleClipJson(CLIP_PERSONAL_URL, DEV_SELF, "My Phone", spaceId = "personal")
                     ),
                     teamItems = listOf(sampleTeamInboxItemJson(TEAM_ITEM_1, DEV_TEAM_A))
@@ -716,24 +723,25 @@ class QuickShelfScreenTest {
             },
             onFeedback = { msg, err -> feedback.add(msg to err) }
         )
-        controller.loadInitial()
 
-        // Client-side Spaces defense-in-depth keeps Work + active bridged Personal->Work clips visible,
-        // while strictly hiding unbridged and expired-bridge Personal clips under Work Safe.
+        // Phase 1: effectiveSpace == WORK && !workSafe -> Work + active unexpired Personal->Work bridge visible & copyable
+        controller.loadInitial()
+        val initialQueryCall = transport.calls.last { it.operation == "shelf.query" }
+        assertEquals("work", initialQueryCall.args.getString("space_scope"))
         assertEquals(
             listOf(CLIP_WORK_TEXT, CLIP_BRIDGED_ACTIVE),
             controller.uiState.value.visibleClips.map { it.id }
         )
 
-        // Active bridged Personal->Work clip IS copyable under Work Safe!
         val activeBridgedClip = controller.uiState.value.visibleClips.first { it.id == CLIP_BRIDGED_ACTIVE }
         assertTrue(activeBridgedClip.isActivelyBridged())
-        assertTrue(activeBridgedClip.isVisibleInWorkSafe())
-        val bridgedCopy = controller.copyClip(activeBridgedClip)
-        assertNotNull(bridgedCopy)
+        assertFalse("Personal bridge must NOT be marked visible in Work Safe", activeBridgedClip.isVisibleInWorkSafe())
+        assertFalse(controller.isBlockedByWorkSafe(activeBridgedClip))
+        val bridgedCopyInWork = controller.copyClip(activeBridgedClip)
+        assertNotNull("Active Personal->Work bridge remains copyable when !workSafe", bridgedCopyInWork)
         assertEquals("bridged snippet", clipboardWrites.last().text)
 
-        // Expired bridged Personal clip is strictly copy-blocked under Work Safe!
+        // Expired bridge is hidden & copy-blocked even when !workSafe in WORK scope
         val expiredBridgedClip = QuickShelfCodec.parseShelfClip(
             sampleClipJson(
                 CLIP_BRIDGED_EXPIRED,
@@ -748,15 +756,71 @@ class QuickShelfScreenTest {
         assertFalse(expiredBridgedClip.isVisibleInWorkSafe())
         assertNull(controller.copyClip(expiredBridgedClip))
 
+        // Verify query scope clamping never broadens beyond active space
+        val workSpacesInfo = controller.uiState.value.spaces
+        assertEquals(
+            ShelfSpaceScope.WORK,
+            QuickShelfCodec.resolveEffectiveSpaceScope(workSpacesInfo, requested = ShelfSpaceScope.BOTH)
+        )
+
+        // Phase 1b: Select bridged Personal clip while !workSafe -> refreshSpaces() flips workSafe=true ->
+        // selection is cleared and stale batch/move/delete/beam calls with that id send ZERO transport calls!
+        controller.toggleSelectClip(CLIP_BRIDGED_ACTIVE)
+        assertEquals(listOf(CLIP_BRIDGED_ACTIVE), controller.uiState.value.selectedClipIds)
+        workSafe = true
+        val refreshedLocked = controller.refreshSpaces()
+        assertNotNull(refreshedLocked)
+        assertTrue(refreshedLocked!!.workSafe)
+        assertTrue(
+            "refreshSpaces turning Work Safe ON must clear selectedClipIds",
+            controller.uiState.value.selectedClipIds.isEmpty()
+        )
+        assertEquals(listOf(CLIP_WORK_TEXT), controller.uiState.value.visibleClips.map { it.id })
+        val callsBeforeStaleBatch = transport.calls.size
+        assertNull(controller.batchPinClips(listOf(CLIP_BRIDGED_ACTIVE), pinned = true))
+        assertNull(controller.moveClipSpace(listOf(CLIP_BRIDGED_ACTIVE), ShelfSpaceId.WORK))
+        assertNull(controller.deleteClips(listOf(CLIP_BRIDGED_ACTIVE)))
+        assertNull(controller.syncClipsToPeer(listOf(CLIP_BRIDGED_ACTIVE), DEV_WORKSTATION, "Desk Rig"))
+        assertEquals(
+            "Stale bridged Personal clip ID must trigger zero transport calls under Work Safe",
+            callsBeforeStaleBatch,
+            transport.calls.size
+        )
+        controller.toggleSelectClip(CLIP_BRIDGED_ACTIVE)
+        assertTrue(controller.uiState.value.selectedClipIds.isEmpty())
+
+        // Phase 2: Explicit setSpaces(workSafe = true) -> strictly excludes ALL Personal clips INCLUDING active unexpired Personal->Work bridges!
+        val locked = controller.setSpaces(workSafe = true)
+        assertNotNull(locked)
+        assertTrue(locked!!.workSafe)
+        assertEquals(ShelfSpaceScope.WORK, controller.uiState.value.effectiveSpaceScope)
+        assertEquals("work", transport.calls.last { it.operation == "shelf.query" }.args.getString("space_scope"))
+        assertEquals(
+            "Work Safe must strictly exclude active unexpired Personal bridges",
+            listOf(CLIP_WORK_TEXT),
+            controller.uiState.value.visibleClips.map { it.id }
+        )
+
+        // Active unexpired Personal->Work bridge is STRICTLY COPY-BLOCKED & PIN-BLOCKED under Work Safe!
+        val copyCountBeforeWorkSafeBlock = transport.calls.count { it.operation == "shelf.clip.copy" }
+        assertTrue(controller.isBlockedByWorkSafe(activeBridgedClip))
+        assertNull(controller.copyClip(activeBridgedClip))
+        assertNull(controller.togglePinClip(activeBridgedClip))
+        assertEquals(copyCountBeforeWorkSafeBlock, transport.calls.count { it.operation == "shelf.clip.copy" })
+
+        // Expired bridged & unbridged Personal clips are also copy-blocked under Work Safe
+        assertNull(controller.copyClip(expiredBridgedClip))
+        val personalClip = QuickShelfCodec.parseShelfClip(sampleClipJson(CLIP_PERSONAL_URL, DEV_SELF, "My Phone", spaceId = "personal"))
+        assertNull(controller.copyClip(personalClip))
+
         // Attempting to cycle space or switch to Personal while work_safe=true is rejected without hitting backend
+        val spacesSetCallsBeforeLockGuards = transport.calls.count { it.operation == "shelf.spaces.set" }
         assertNull(controller.cycleSpaceScope())
         assertNull(controller.setSpaces(activeScope = ShelfSpaceScope.PERSONAL))
         assertTrue(feedback.any { it.second && it.first.contains("Work Safe") })
-        assertFalse(transport.calls.any { it.operation == "shelf.spaces.set" })
+        assertEquals(spacesSetCallsBeforeLockGuards, transport.calls.count { it.operation == "shelf.spaces.set" })
 
-        // Attempting to copy or move/bridge an unbridged Personal clip while work_safe=true is blocked
-        val personalClip = QuickShelfCodec.parseShelfClip(sampleClipJson(CLIP_PERSONAL_URL, DEV_SELF, "My Phone", spaceId = "personal"))
-        assertNull(controller.copyClip(personalClip))
+        // Attempting to move/bridge to Personal while work_safe=true is blocked
         assertNull(controller.moveClipSpace(listOf(CLIP_WORK_TEXT), ShelfSpaceId.PERSONAL))
         assertNull(controller.bridgeClipOnce(CLIP_WORK_TEXT, ShelfSpaceId.PERSONAL))
 
@@ -768,7 +832,7 @@ class QuickShelfScreenTest {
         assertEquals("promote_team_item", promoteCall.args.getString("action"))
         assertEquals("work", promoteCall.args.getString("space_id"))
 
-        // Atomic unlock + switch to personal + device role update in one call (contract addendum #10)
+        // Phase 3: Atomic unlock + switch to personal + device role update in one call (contract addendum #10)
         val unlocked = controller.setSpaces(
             workSafe = false,
             activeScope = ShelfSpaceScope.PERSONAL,
@@ -778,6 +842,11 @@ class QuickShelfScreenTest {
         assertNotNull(unlocked)
         assertFalse(unlocked!!.workSafe)
         assertEquals(ShelfSpaceScope.PERSONAL, unlocked.effectiveScope)
+        assertEquals(
+            ShelfSpaceScope.PERSONAL,
+            QuickShelfCodec.resolveEffectiveSpaceScope(unlocked, requested = ShelfSpaceScope.BOTH)
+        )
+        assertEquals("personal", transport.calls.last { it.operation == "shelf.query" }.args.getString("space_scope"))
         val setSpacesCall = transport.calls.last { it.operation == "shelf.spaces.set" }
         assertEquals(DEV_WORKSTATION, setSpacesCall.args.getString("device_id"))
         assertEquals("dual", setSpacesCall.args.getString("device_role"))
@@ -789,7 +858,222 @@ class QuickShelfScreenTest {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Error Recovery & Graceful `teams.list` Failure
+    // 7. External `stateVersion` Bumps (Spaces, `backup.restore`, Inbox)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun externalStateVersionBumpsRefreshSpacesBackupRestoreAndInboxSafely() = runBlocking {
+        var activeScope = "both"
+        var workSafe = false
+        var unreadInboxCount = 1
+        var backendItems = listOf(
+            sampleClipJson(CLIP_WORK_TEXT, DEV_WORKSTATION, "Desk Rig", previewText = "work clip", spaceId = "work"),
+            sampleClipJson(CLIP_PERSONAL_URL, DEV_SELF, "My Phone", previewText = "personal clip", spaceId = "personal")
+        )
+        var backendTeamItems = listOf(sampleTeamInboxItemJson(TEAM_ITEM_1, DEV_TEAM_A))
+        var backendTeamDevices = listOf(sampleTeamDeviceTabJson(DEV_TEAM_A, "Alex Laptop", online = true, inboxItemCount = 1))
+
+        var gateNextStateCall = false
+        var stateStarted: CompletableDeferred<Unit>? = null
+        var releaseState: CompletableDeferred<Unit>? = null
+
+        val teamsPayload = JSONObject().put(
+            "teams",
+            JSONArray().put(
+                JSONObject()
+                    .put("id", TEAM_ID)
+                    .put("name", "Core Platform")
+                    .put(
+                        "members",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", MEMBER_ID)
+                                .put("name", "Alex Rivera")
+                                .put(
+                                    "devices",
+                                    JSONArray().put(
+                                        JSONObject().put("id", DEV_TEAM_A).put("name", "Alex Laptop").put("online", true)
+                                    )
+                                )
+                        )
+                    )
+            )
+        )
+
+        val transport = FakeTransport { op, args ->
+            when (op) {
+                "shelf.state" -> {
+                    val snapshotUnread = unreadInboxCount
+                    if (gateNextStateCall) {
+                        gateNextStateCall = false
+                        stateStarted?.complete(Unit)
+                        releaseState?.await()
+                    }
+                    sampleStateJson(
+                        spacesEnabled = true,
+                        activeScope = activeScope,
+                        workSafe = workSafe,
+                        teamDevices = if (activeScope == "personal" && !workSafe) emptyList() else backendTeamDevices,
+                        unreadTeamInboxCount = snapshotUnread
+                    )
+                }
+                "teams.list" -> teamsPayload
+                "shelf.query" -> sampleQueryJson(
+                    tab = args.optString("tab", TAB_ALL),
+                    tabKind = when (args.optString("tab", TAB_ALL)) {
+                        TAB_ALL -> "all"
+                        TAB_PINNED -> "pinned"
+                        TAB_TEAM -> "team"
+                        DEV_TEAM_A -> "team_device"
+                        else -> "personal_device"
+                    },
+                    spacesEnabled = true,
+                    effectiveSpace = if (workSafe) "work" else activeScope,
+                    workSafe = workSafe,
+                    items = backendItems,
+                    teamItems = backendTeamItems
+                )
+                else -> JSONObject()
+            }
+        }
+
+        val stateVersionFlow = MutableStateFlow(10L)
+        val controller = QuickShelfController(transport = transport)
+        controller.loadInitial(applyDefaultTab = true, initialStateVersion = stateVersionFlow.value)
+
+        val observerJob = launch { controller.observeStateVersion(stateVersionFlow) }
+        yield()
+
+        // Initial collected value (10L) MUST be ignored so initial load is never duplicated
+        assertEquals(1, transport.calls.count { it.operation == "shelf.state" })
+        assertEquals(1, transport.calls.count { it.operation == "teams.list" })
+        assertEquals(1, transport.calls.count { it.operation == "shelf.query" })
+        assertFalse(
+            "shelf.state must not send a stale space_scope override",
+            transport.calls.last { it.operation == "shelf.state" }.args.has("space_scope")
+        )
+        assertEquals("both", transport.calls.last { it.operation == "shelf.query" }.args.getString("space_scope"))
+
+        // Duplicate / stale stateVersion calls are ignored without touching transport
+        assertFalse(controller.onExternalStateVersionChanged(10L))
+        assertFalse(controller.onExternalStateVersionChanged(9L))
+        assertEquals(1, transport.calls.count { it.operation == "shelf.state" })
+
+        // User selects team_device tab DEV_TEAM_A while in BOTH scope
+        controller.selectTab(DEV_TEAM_A)
+        assertEquals(DEV_TEAM_A, controller.uiState.value.activeTab)
+        assertTrue(controller.uiState.value.isTeamView)
+
+        // 1. External Spaces change switches activeScope -> "personal" and bumps stateVersion -> 11L
+        activeScope = "personal"
+        stateVersionFlow.value = 11L
+        repeat(10) {
+            if (transport.calls.count { it.operation == "shelf.state" } < 2) yield()
+        }
+        yield()
+
+        assertEquals(2, transport.calls.count { it.operation == "shelf.state" })
+        assertEquals(2, transport.calls.count { it.operation == "teams.list" })
+        assertEquals(
+            "Hidden team_device tab must fall back cleanly to 'all' before querying",
+            TAB_ALL,
+            controller.uiState.value.activeTab
+        )
+        assertFalse(controller.uiState.value.isTeamView)
+        val afterSpacesQuery = transport.calls.last { it.operation == "shelf.query" }
+        assertEquals(TAB_ALL, afterSpacesQuery.args.getString("tab"))
+        assertEquals("personal", afterSpacesQuery.args.getString("space_scope"))
+        assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.visibleClips.map { it.id })
+
+        // Re-emitting duplicate version 11L does not trigger extra refresh or loop
+        stateVersionFlow.value = 11L
+        yield()
+        assertEquals(2, transport.calls.count { it.operation == "shelf.state" })
+
+        // 2. External backup.restore restores Work clip + enables Work Safe + updates unread inbox count, bumps -> 12L
+        activeScope = "work"
+        workSafe = true
+        unreadInboxCount = 2
+        backendItems = listOf(
+            sampleClipJson(CLIP_RESTORED_WORK, DEV_WORKSTATION, "Desk Rig", previewText = "restored work clip", spaceId = "work"),
+            sampleClipJson(
+                CLIP_BRIDGED_ACTIVE,
+                DEV_SELF,
+                "My Phone",
+                previewText = "restored personal bridge",
+                spaceId = "personal",
+                isBridged = true,
+                bridgedExpiresAtMs = System.currentTimeMillis() + 600_000L
+            )
+        )
+        stateVersionFlow.value = 12L
+        repeat(10) {
+            if (transport.calls.count { it.operation == "shelf.state" } < 3) yield()
+        }
+        yield()
+
+        assertEquals(3, transport.calls.count { it.operation == "shelf.state" })
+        assertEquals(3, transport.calls.count { it.operation == "teams.list" })
+        assertTrue(controller.uiState.value.spaces.workSafe)
+        assertEquals(2, controller.uiState.value.state?.unreadTeamInboxCount)
+        assertEquals("work", transport.calls.last { it.operation == "shelf.query" }.args.getString("space_scope"))
+        assertEquals(
+            "Restored Work clip visible; restored Personal bridge strictly excluded under Work Safe",
+            listOf(CLIP_RESTORED_WORK),
+            controller.uiState.value.visibleClips.map { it.id }
+        )
+
+        // 3. External inbox mutation adds TEAM_ITEM_2 and increments unreadTeamInboxCount -> 3, bumps -> 13L
+        controller.selectTab(TAB_TEAM)
+        unreadInboxCount = 3
+        backendTeamItems = listOf(
+            sampleTeamInboxItemJson(TEAM_ITEM_1, DEV_TEAM_A),
+            sampleTeamInboxItemJson(TEAM_ITEM_2, DEV_TEAM_A)
+        )
+        stateVersionFlow.value = 13L
+        repeat(10) {
+            if (transport.calls.count { it.operation == "shelf.state" } < 4) yield()
+        }
+        yield()
+
+        assertEquals(4, transport.calls.count { it.operation == "shelf.state" })
+        assertEquals(3, controller.uiState.value.state?.unreadTeamInboxCount)
+        assertEquals(listOf(TEAM_ITEM_1, TEAM_ITEM_2), controller.uiState.value.visibleTeamItems.map { it.teamItemId })
+
+        // 4. Rapid consecutive bumps (14 -> 15 -> 16 -> 17) coalesce cleanly and settle on latest state without looping
+        val stateCallsBeforeBurst = transport.calls.count { it.operation == "shelf.state" }
+        stateStarted = CompletableDeferred()
+        releaseState = CompletableDeferred()
+        gateNextStateCall = true
+        unreadInboxCount = 4
+        stateVersionFlow.value = 14L
+        stateStarted!!.await()
+
+        stateVersionFlow.value = 15L
+        stateVersionFlow.value = 16L
+        unreadInboxCount = 5
+        stateVersionFlow.value = 17L
+        releaseState!!.complete(Unit)
+
+        repeat(20) {
+            if (controller.uiState.value.state?.unreadTeamInboxCount != 5) yield()
+        }
+        yield()
+
+        assertEquals(5, controller.uiState.value.state?.unreadTeamInboxCount)
+        val burstStateCalls = transport.calls.count { it.operation == "shelf.state" } - stateCallsBeforeBurst
+        assertEquals(
+            "Rapid 14->15->16->17 bumps must coalesce onto latest state (in-flight 14 + settled 17)",
+            2,
+            burstStateCalls
+        )
+        assertFalse(controller.onExternalStateVersionChanged(17L))
+
+        observerJob.cancel()
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Error Recovery & Graceful `teams.list` Failure
     // -------------------------------------------------------------------------
 
     @Test
@@ -922,6 +1206,7 @@ class QuickShelfScreenTest {
         activeScope: String = "both",
         workSafe: Boolean = false,
         teamDevices: List<JSONObject> = emptyList(),
+        unreadTeamInboxCount: Int = 1,
         prefs: JSONObject = JSONObject()
             .put("default_tab", TAB_ALL)
             .put("tab_order", JSONArray())
@@ -943,7 +1228,7 @@ class QuickShelfScreenTest {
             .put("archived_devices", archived)
             .put("team_devices", teamDevsArr)
             .put("active_team_circles_count", 1)
-            .put("unread_team_inbox_count", 1)
+            .put("unread_team_inbox_count", unreadTeamInboxCount)
             .put("pinned_count", 1)
             .put("total_personal_clips", 15)
             .put("spaces", spaces)

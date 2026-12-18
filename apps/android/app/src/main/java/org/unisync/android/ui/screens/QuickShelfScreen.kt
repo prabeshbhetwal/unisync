@@ -101,6 +101,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -151,6 +153,7 @@ import org.unisync.android.ui.theme.UniSyncMicro
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 // =============================================================================
 // 1. Hardware Tint Palette & Quick Shelf Domain Models (Desktop Parity · PRO-81)
@@ -334,8 +337,21 @@ internal data class ShelfClip(
     fun isActivelyBridged(nowMs: Long = System.currentTimeMillis()): Boolean =
         isBridged && (bridgedExpiresAtMs == null || bridgedExpiresAtMs > nowMs)
 
-    fun isVisibleInWorkSafe(nowMs: Long = System.currentTimeMillis()): Boolean =
-        spaceId == ShelfSpaceId.WORK || isActivelyBridged(nowMs)
+    /**
+     * Work Safe strictly permits only native Work-space clips; Personal clips and
+     * Personal→Work bridges (even unexpired) are excluded.
+     */
+    fun isVisibleInWorkSafe(): Boolean = spaceId == ShelfSpaceId.WORK
+
+    fun isVisibleInSpaces(spaces: ShelfSpacesInfo, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!spaces.enabled) return true
+        if (spaces.workSafe) return isVisibleInWorkSafe()
+        return when (spaces.effectiveScope) {
+            ShelfSpaceScope.BOTH -> true
+            ShelfSpaceScope.WORK -> spaceId == ShelfSpaceId.WORK || isActivelyBridged(nowMs)
+            ShelfSpaceScope.PERSONAL -> spaceId == ShelfSpaceId.PERSONAL || isActivelyBridged(nowMs)
+        }
+    }
 }
 
 internal data class ShelfTeamInboxItem(
@@ -1032,10 +1048,12 @@ internal object QuickShelfCodec {
         val workSafe = o.optBoolean("work_safe", false)
         val activeScope = ShelfSpaceScope.fromWire(o.optCleanString("active_scope"))
         val effectiveRaw = o.optCleanString("effective_scope") ?: o.optCleanString("effective_space")
+        val parsedEffective = if (effectiveRaw != null) ShelfSpaceScope.fromWire(effectiveRaw) else activeScope
         val effectiveScope = when {
-            enabled && workSafe -> ShelfSpaceScope.WORK
-            effectiveRaw != null -> ShelfSpaceScope.fromWire(effectiveRaw)
-            else -> activeScope
+            !enabled -> ShelfSpaceScope.BOTH
+            workSafe -> ShelfSpaceScope.WORK
+            activeScope != ShelfSpaceScope.BOTH -> activeScope
+            else -> parsedEffective
         }
         val rolesMap = mutableMapOf<String, ShelfDeviceSpaceRole>()
         o.optJSONObject("device_roles")?.let { rolesObj ->
@@ -1120,10 +1138,14 @@ internal object QuickShelfCodec {
             val enabled = o.optBoolean("spaces_enabled", false)
             val workSafe = o.optBoolean("work_safe", false)
             val active = ShelfSpaceScope.fromWire(o.optCleanString("active_space"))
-            val effective = if (enabled && workSafe) {
-                ShelfSpaceScope.WORK
-            } else {
-                ShelfSpaceScope.fromWire(o.optCleanString("effective_space") ?: o.optCleanString("active_space"))
+            val parsedEffective = ShelfSpaceScope.fromWire(
+                o.optCleanString("effective_space") ?: o.optCleanString("active_space")
+            )
+            val effective = when {
+                !enabled -> ShelfSpaceScope.BOTH
+                workSafe -> ShelfSpaceScope.WORK
+                active != ShelfSpaceScope.BOTH -> active
+                else -> parsedEffective
             }
             ShelfSpacesInfo(
                 enabled = enabled,
@@ -1170,14 +1192,18 @@ internal object QuickShelfCodec {
             TAB_TEAM -> TAB_TEAM
             else -> shelfNormalizeHexId(rawTab)
         }
+        val spacesEnabled = o.optBoolean("spaces_enabled", false)
+        val workSafe = o.optBoolean("work_safe", false)
+        val rawEffectiveSpace = ShelfSpaceScope.fromWire(o.optCleanString("effective_space"))
+        val effectiveSpace = if (spacesEnabled && workSafe) ShelfSpaceScope.WORK else rawEffectiveSpace
         return ShelfQueryResponse(
             tab = normalizedTab,
             tabKind = ShelfQueryTabKind.fromWire(o.optCleanString("tab_kind")),
             query = o.optString("query"),
             typeFilter = ShelfTypeFilter.fromWire(o.optCleanString("type_filter")),
-            effectiveSpace = ShelfSpaceScope.fromWire(o.optCleanString("effective_space")),
-            spacesEnabled = o.optBoolean("spaces_enabled", false),
-            workSafe = o.optBoolean("work_safe", false),
+            effectiveSpace = effectiveSpace,
+            spacesEnabled = spacesEnabled,
+            workSafe = workSafe,
             items = parseClipArray("items"),
             activeOtps = parseClipArray("active_otps"),
             teamItems = teamItems,
@@ -1439,6 +1465,26 @@ internal object QuickShelfCodec {
         )
     }
 
+    /**
+     * Resolves the space scope sent to `shelf.query` / `shelf.hits` from authoritative backend
+     * Spaces state:
+     * - Returns `null` when Spaces is disabled.
+     * - Clamps strictly to [ShelfSpaceScope.WORK] when Work Safe is active.
+     * - Never requests a broader scope than [spaces.activeScope] when Spaces is enabled.
+     */
+    fun resolveEffectiveSpaceScope(
+        spaces: ShelfSpacesInfo,
+        requested: ShelfSpaceScope? = null
+    ): ShelfSpaceScope? {
+        if (!spaces.enabled) return null
+        if (spaces.workSafe) return ShelfSpaceScope.WORK
+        return when (spaces.activeScope) {
+            ShelfSpaceScope.WORK -> ShelfSpaceScope.WORK
+            ShelfSpaceScope.PERSONAL -> ShelfSpaceScope.PERSONAL
+            ShelfSpaceScope.BOTH -> requested ?: spaces.effectiveScope
+        }
+    }
+
     /** Client-side Spaces visibility defense-in-depth matching desktop & Rust guards. */
     fun enforceSpacesVisibility(
         clips: List<ShelfClip>,
@@ -1446,14 +1492,7 @@ internal object QuickShelfCodec {
         nowMs: Long = System.currentTimeMillis()
     ): List<ShelfClip> {
         if (!spaces.enabled) return clips
-        if (spaces.workSafe) {
-            return clips.filter { it.isVisibleInWorkSafe(nowMs) }
-        }
-        return when (spaces.effectiveScope) {
-            ShelfSpaceScope.BOTH -> clips
-            ShelfSpaceScope.WORK -> clips.filter { it.spaceId == ShelfSpaceId.WORK || it.isActivelyBridged(nowMs) }
-            ShelfSpaceScope.PERSONAL -> clips.filter { it.spaceId == ShelfSpaceId.PERSONAL || it.isActivelyBridged(nowMs) }
-        }
+        return clips.filter { it.isVisibleInSpaces(spaces, nowMs) }
     }
 }
 
@@ -1496,20 +1535,17 @@ internal data class QuickShelfUiState(
         get() = activeTab == TAB_TEAM || activeDeviceTab?.tabKind == ShelfTabKind.TEAM
     val isPersonalDeviceTab: Boolean
         get() = activeDeviceTab?.tabKind == ShelfTabKind.PERSONAL
+    fun visibleClipsAt(nowMs: Long): List<ShelfClip> =
+        QuickShelfCodec.enforceSpacesVisibility(queryResult?.items.orEmpty(), spaces, nowMs)
+
     val visibleClips: List<ShelfClip>
-        get() {
-            val raw = queryResult?.items.orEmpty()
-            return QuickShelfCodec.enforceSpacesVisibility(raw, spaces)
-        }
+        get() = visibleClipsAt(System.currentTimeMillis())
+
     val visibleTeamItems: List<ShelfTeamInboxItem>
         get() = queryResult?.teamItems.orEmpty().filter { !it.isDismissed }
+
     val effectiveSpaceScope: ShelfSpaceScope?
-        get() = when {
-            spaces.enabled && spaces.workSafe -> ShelfSpaceScope.WORK
-            spaceScopeOverride != null -> spaceScopeOverride
-            spaces.enabled -> spaces.effectiveScope
-            else -> null
-        }
+        get() = QuickShelfCodec.resolveEffectiveSpaceScope(spaces, spaceScopeOverride)
 }
 
 internal class QuickShelfController(
@@ -1522,10 +1558,31 @@ internal class QuickShelfController(
     val uiState: StateFlow<QuickShelfUiState> = _uiState.asStateFlow()
 
     private var appliedInitialDefaultTab = false
+    private val externalRefreshMutex = Mutex()
+    private val stateVersionLock = Any()
+    private var hasObservedStateVersionBaseline = false
+    private var lastObservedStateVersion: Long = 0L
+    private var inFlightStateVersion: Long = Long.MIN_VALUE
+    private var pendingStateVersion: Long? = null
+    private val stateSeq = AtomicLong(0L)
+    private val querySeq = AtomicLong(0L)
 
-    suspend fun loadInitial(applyDefaultTab: Boolean = true) {
+    suspend fun loadInitial(
+        applyDefaultTab: Boolean = true,
+        initialStateVersion: Long? = null
+    ) {
+        if (initialStateVersion != null) {
+            synchronized(stateVersionLock) {
+                if (!hasObservedStateVersionBaseline || initialStateVersion > lastObservedStateVersion) {
+                    lastObservedStateVersion = initialStateVersion
+                }
+                hasObservedStateVersionBaseline = true
+            }
+        }
+        val myStateSeq = stateSeq.incrementAndGet()
         _uiState.update { it.copy(isInitialLoading = it.state == null, isRefreshing = true, errorMessage = null) }
-        val stateResult = fetchStateAndTeams(_uiState.value.spaceScopeOverride)
+        val stateResult = fetchStateAndTeams()
+        if (myStateSeq != stateSeq.get()) return
         if (stateResult.isFailure) {
             val msg = stateResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                 ?: "Couldn't load Quick Shelf"
@@ -1536,6 +1593,7 @@ internal class QuickShelfController(
         val resolved = QuickShelfCodec.buildOrderedDeviceTabs(loadedState, loadedTeams)
         val initialTab = resolveActiveTabAfterState(
             currentTab = _uiState.value.activeTab,
+            ephemeralTabId = _uiState.value.ephemeralTabId,
             prefs = loadedState.prefs,
             resolved = resolved,
             applyDefault = applyDefaultTab && !appliedInitialDefaultTab
@@ -1548,6 +1606,7 @@ internal class QuickShelfController(
                 resolvedTabs = resolved,
                 activeTab = initialTab,
                 ephemeralTabId = it.ephemeralTabId?.takeIf { id -> id == initialTab },
+                spaceScopeOverride = null,
                 errorMessage = null
             )
         }
@@ -1557,7 +1616,9 @@ internal class QuickShelfController(
     suspend fun refresh(includeState: Boolean = true) {
         _uiState.update { it.copy(isRefreshing = true, errorMessage = null) }
         if (includeState) {
-            val stateResult = fetchStateAndTeams(_uiState.value.spaceScopeOverride)
+            val myStateSeq = stateSeq.incrementAndGet()
+            val stateResult = fetchStateAndTeams()
+            if (myStateSeq != stateSeq.get()) return
             if (stateResult.isFailure) {
                 val msg = stateResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                     ?: "Couldn't refresh Quick Shelf"
@@ -1568,21 +1629,118 @@ internal class QuickShelfController(
             val resolved = QuickShelfCodec.buildOrderedDeviceTabs(loadedState, loadedTeams)
             val nextTab = resolveActiveTabAfterState(
                 currentTab = _uiState.value.activeTab,
+                ephemeralTabId = _uiState.value.ephemeralTabId,
                 prefs = loadedState.prefs,
                 resolved = resolved,
                 applyDefault = false
             )
-            _uiState.update {
-                it.copy(
+            _uiState.update { current ->
+                val spaceChanged = current.state?.spaces?.enabled != loadedState.spaces.enabled ||
+                    current.state?.spaces?.effectiveScope != loadedState.spaces.effectiveScope ||
+                    current.state?.spaces?.workSafe != loadedState.spaces.workSafe
+                val tabChanged = current.activeTab != nextTab
+                current.copy(
                     state = loadedState,
                     teams = loadedTeams,
                     resolvedTabs = resolved,
                     activeTab = nextTab,
-                    ephemeralTabId = it.ephemeralTabId?.takeIf { id -> id == nextTab }
+                    ephemeralTabId = current.ephemeralTabId?.takeIf { id -> id == nextTab },
+                    spaceScopeOverride = null,
+                    selectedClipIds = if (tabChanged || spaceChanged || loadedState.spaces.workSafe) {
+                        emptyList()
+                    } else {
+                        current.selectedClipIds
+                    }
                 )
             }
         }
         runQueryInternal(resetList = true)
+    }
+
+    /**
+     * Observes external `UniSyncBridge.stateVersion` bumps (Spaces changes, `backup.restore`,
+     * inbox mutations). The first collected emission seeds the baseline without duplicating
+     * initial load, while bumps arriving after (or during) initial load trigger a coalesced
+     * refresh of `shelf.state`, `teams.list`, and the current tab query.
+     */
+    suspend fun observeStateVersion(stateVersionFlow: StateFlow<Long>) {
+        stateVersionFlow.collect { version ->
+            val shouldSkipInitial = synchronized(stateVersionLock) {
+                if (!hasObservedStateVersionBaseline) {
+                    hasObservedStateVersionBaseline = true
+                    lastObservedStateVersion = version
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!shouldSkipInitial) {
+                onExternalStateVersionChanged(version)
+            }
+        }
+    }
+
+    /**
+     * Handles an external `stateVersion` bump by refreshing `shelf.state`, `teams.list`, and the
+     * active tab query (falling back cleanly to [TAB_ALL] if the active tab is no longer visible).
+     * Duplicate or stale versions are ignored, and rapid consecutive bumps coalesce cleanly onto
+     * the latest state without looping.
+     *
+     * @return `true` if a refresh was executed, `false` if ignored or coalesced.
+     */
+    suspend fun onExternalStateVersionChanged(version: Long): Boolean {
+        synchronized(stateVersionLock) {
+            val floor = maxOf(
+                lastObservedStateVersion,
+                inFlightStateVersion,
+                pendingStateVersion ?: Long.MIN_VALUE
+            )
+            if (version <= floor) {
+                return false
+            }
+            pendingStateVersion = version
+            hasObservedStateVersionBaseline = true
+        }
+        return externalRefreshMutex.withLock {
+            var refreshed = false
+            while (true) {
+                val targetVersion = synchronized(stateVersionLock) {
+                    val pending = pendingStateVersion
+                    if (pending == null || pending <= lastObservedStateVersion) {
+                        pendingStateVersion = null
+                        null
+                    } else {
+                        pendingStateVersion = null
+                        inFlightStateVersion = pending
+                        pending
+                    }
+                } ?: break
+                try {
+                    if (!appliedInitialDefaultTab) {
+                        loadInitial(applyDefaultTab = true)
+                    } else {
+                        refresh(includeState = true)
+                    }
+                    synchronized(stateVersionLock) {
+                        if (targetVersion > lastObservedStateVersion) {
+                            lastObservedStateVersion = targetVersion
+                        }
+                        inFlightStateVersion = Long.MIN_VALUE
+                    }
+                    refreshed = true
+                } catch (c: CancellationException) {
+                    synchronized(stateVersionLock) {
+                        inFlightStateVersion = Long.MIN_VALUE
+                        val existing = pendingStateVersion
+                        if (existing == null || targetVersion > existing) {
+                            pendingStateVersion = targetVersion
+                        }
+                    }
+                    throw c
+                }
+            }
+            refreshed
+        }
     }
 
     fun updateQueryDraft(nextQuery: String) {
@@ -1681,8 +1839,10 @@ internal class QuickShelfController(
         _uiState.update { current ->
             val next = if (clipId in current.selectedClipIds) {
                 current.selectedClipIds.filterNot { it == clipId }
-            } else {
+            } else if (current.visibleClipsAt(nowMsProvider()).any { it.id == clipId }) {
                 current.selectedClipIds + clipId
+            } else {
+                current.selectedClipIds
             }
             current.copy(selectedClipIds = next)
         }
@@ -1731,12 +1891,13 @@ internal class QuickShelfController(
     }
 
     suspend fun batchPinClips(itemIds: List<String>, pinned: Boolean): ShelfPinResponse? {
-        if (itemIds.isEmpty()) return null
+        val allowedIds = filterActionableClipIds(itemIds)
+        if (allowedIds.isEmpty()) return null
         val res = runSuspendCatching {
             QuickShelfCodec.parsePinResponse(
                 transport.request(
                     "shelf.clip.pin",
-                    QuickShelfCodec.encodePinArgs(itemIds = itemIds, pinned = pinned)
+                    QuickShelfCodec.encodePinArgs(itemIds = allowedIds, pinned = pinned)
                 )
             )
         }
@@ -1764,6 +1925,11 @@ internal class QuickShelfController(
     ): ShelfCopyResponse? {
         if (isBlockedByWorkSafe(clip)) {
             onFeedback("Work Safe is ON · Personal Space locked", true)
+            return null
+        }
+        val spaces = _uiState.value.spaces
+        if (spaces.enabled && !clip.isVisibleInSpaces(spaces, nowMsProvider())) {
+            onFeedback("Clip is outside the active Space", true)
             return null
         }
         setBusy(clip.id, true)
@@ -1855,12 +2021,13 @@ internal class QuickShelfController(
     }
 
     suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean = false): ShelfActionResponse? {
-        if (itemIds.isEmpty()) return null
+        val allowedIds = filterActionableClipIds(itemIds)
+        if (allowedIds.isEmpty()) return null
         val res = runSuspendCatching {
-            val args = if (itemIds.size == 1) {
-                QuickShelfCodec.encodeActionArgs("delete", itemId = itemIds.first(), localOnly = localOnly)
+            val args = if (allowedIds.size == 1) {
+                QuickShelfCodec.encodeActionArgs("delete", itemId = allowedIds.first(), localOnly = localOnly)
             } else {
-                QuickShelfCodec.encodeActionArgs("delete", itemIds = itemIds, localOnly = localOnly)
+                QuickShelfCodec.encodeActionArgs("delete", itemIds = allowedIds, localOnly = localOnly)
             }
             QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
         }
@@ -1868,12 +2035,12 @@ internal class QuickShelfController(
             onSuccess = { actionResp ->
                 _uiState.update { current ->
                     current.copy(
-                        selectedClipIds = current.selectedClipIds.filterNot { it in itemIds },
-                        lastDeletedClipIds = actionResp.itemIds.ifEmpty { itemIds }
+                        selectedClipIds = current.selectedClipIds.filterNot { it in allowedIds },
+                        lastDeletedClipIds = actionResp.itemIds.ifEmpty { allowedIds }
                     )
                 }
                 onFeedback(
-                    if (itemIds.size == 1) "Clip removed" else "${itemIds.size} clips removed",
+                    if (allowedIds.size == 1) "Clip removed" else "${allowedIds.size} clips removed",
                     false
                 )
                 refresh(includeState = true)
@@ -1917,11 +2084,13 @@ internal class QuickShelfController(
             onFeedback("Work Safe is ON · Personal Space locked", true)
             return null
         }
+        val allowedIds = filterActionableClipIds(itemIds)
+        if (allowedIds.isEmpty()) return null
         val res = runSuspendCatching {
-            val args = if (itemIds.size == 1) {
-                QuickShelfCodec.encodeActionArgs("move_space", itemId = itemIds.first(), spaceId = targetSpace)
+            val args = if (allowedIds.size == 1) {
+                QuickShelfCodec.encodeActionArgs("move_space", itemId = allowedIds.first(), spaceId = targetSpace)
             } else {
-                QuickShelfCodec.encodeActionArgs("move_space", itemIds = itemIds, spaceId = targetSpace)
+                QuickShelfCodec.encodeActionArgs("move_space", itemIds = allowedIds, spaceId = targetSpace)
             }
             QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
         }
@@ -1976,12 +2145,13 @@ internal class QuickShelfController(
     }
 
     suspend fun syncClipsToPeer(itemIds: List<String>, peerDeviceId: String, peerName: String): ShelfActionResponse? {
-        if (itemIds.isEmpty()) return null
+        val allowedIds = filterActionableClipIds(itemIds)
+        if (allowedIds.isEmpty()) return null
         val res = runSuspendCatching {
-            val args = if (itemIds.size == 1) {
-                QuickShelfCodec.encodeActionArgs("sync_to_peer", itemId = itemIds.first(), peerDeviceId = peerDeviceId)
+            val args = if (allowedIds.size == 1) {
+                QuickShelfCodec.encodeActionArgs("sync_to_peer", itemId = allowedIds.first(), peerDeviceId = peerDeviceId)
             } else {
-                QuickShelfCodec.encodeActionArgs("sync_to_peer", itemIds = itemIds, peerDeviceId = peerDeviceId)
+                QuickShelfCodec.encodeActionArgs("sync_to_peer", itemIds = allowedIds, peerDeviceId = peerDeviceId)
             }
             QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
         }
@@ -2284,7 +2454,28 @@ internal class QuickShelfController(
             _uiState.update { current ->
                 val nextState = current.state?.copy(spaces = updatedSpaces) ?: return@update current
                 val nextResolved = QuickShelfCodec.buildOrderedDeviceTabs(nextState, current.teams)
-                current.copy(state = nextState, resolvedTabs = nextResolved)
+                val nextTab = resolveActiveTabAfterState(
+                    currentTab = current.activeTab,
+                    ephemeralTabId = current.ephemeralTabId,
+                    prefs = nextState.prefs,
+                    resolved = nextResolved,
+                    applyDefault = false
+                )
+                val spaceChanged = current.spaces.enabled != updatedSpaces.enabled ||
+                    current.spaces.effectiveScope != updatedSpaces.effectiveScope ||
+                    current.spaces.workSafe != updatedSpaces.workSafe
+                current.copy(
+                    state = nextState,
+                    resolvedTabs = nextResolved,
+                    activeTab = nextTab,
+                    ephemeralTabId = current.ephemeralTabId?.takeIf { id -> id == nextTab },
+                    spaceScopeOverride = null,
+                    selectedClipIds = if (updatedSpaces.workSafe || nextTab != current.activeTab || spaceChanged) {
+                        emptyList()
+                    } else {
+                        current.selectedClipIds
+                    }
+                )
             }
         }
     }
@@ -2330,7 +2521,13 @@ internal class QuickShelfController(
                         current.resolvedTabs
                     }
                     val nextTab = if (nextState != null) {
-                        resolveActiveTabAfterState(current.activeTab, nextState.prefs, nextResolved, false)
+                        resolveActiveTabAfterState(
+                            currentTab = current.activeTab,
+                            ephemeralTabId = current.ephemeralTabId,
+                            prefs = nextState.prefs,
+                            resolved = nextResolved,
+                            applyDefault = false
+                        )
                     } else {
                         current.activeTab
                     }
@@ -2338,8 +2535,13 @@ internal class QuickShelfController(
                         state = nextState,
                         resolvedTabs = nextResolved,
                         activeTab = nextTab,
-                        spaceScopeOverride = if (updatedSpaces.enabled) updatedSpaces.effectiveScope else null,
-                        selectedClipIds = if (updatedSpaces.workSafe) emptyList() else current.selectedClipIds
+                        ephemeralTabId = current.ephemeralTabId?.takeIf { id -> id == nextTab },
+                        spaceScopeOverride = null,
+                        selectedClipIds = if (updatedSpaces.workSafe || nextTab != current.activeTab) {
+                            emptyList()
+                        } else {
+                            current.selectedClipIds
+                        }
                     )
                 }
                 refresh(includeState = true)
@@ -2366,12 +2568,10 @@ internal class QuickShelfController(
 
     // ---- Internals ----
 
-    private suspend fun fetchStateAndTeams(
-        spaceScope: ShelfSpaceScope?
-    ): Result<Pair<ShelfStateResponse, List<ShelfTeamCircle>>> {
+    private suspend fun fetchStateAndTeams(): Result<Pair<ShelfStateResponse, List<ShelfTeamCircle>>> {
         val stateRes = runSuspendCatching {
             QuickShelfCodec.parseStateResponse(
-                transport.request("shelf.state", QuickShelfCodec.encodeStateArgs(spaceScope))
+                transport.request("shelf.state", QuickShelfCodec.encodeStateArgs(spaceScope = null))
             )
         }
         if (stateRes.isFailure) {
@@ -2384,6 +2584,7 @@ internal class QuickShelfController(
     }
 
     private suspend fun runQueryInternal(resetList: Boolean, cursor: String? = null) {
+        val myQuerySeq = querySeq.incrementAndGet()
         val snap = _uiState.value
         val includeTeam = snap.isTeamView
         val args = QuickShelfCodec.encodeQueryArgs(
@@ -2401,6 +2602,7 @@ internal class QuickShelfController(
         val res = runSuspendCatching {
             QuickShelfCodec.parseQueryResponse(transport.request("shelf.query", args))
         }
+        if (myQuerySeq != querySeq.get()) return
         res.fold(
             onSuccess = { loaded ->
                 _uiState.update { current ->
@@ -2436,12 +2638,25 @@ internal class QuickShelfController(
         _uiState.update { current ->
             val nextState = current.state?.copy(prefs = updatedPrefs) ?: return@update current
             val nextResolved = QuickShelfCodec.buildOrderedDeviceTabs(nextState, current.teams)
-            current.copy(state = nextState, resolvedTabs = nextResolved)
+            val nextTab = resolveActiveTabAfterState(
+                currentTab = current.activeTab,
+                ephemeralTabId = current.ephemeralTabId,
+                prefs = updatedPrefs,
+                resolved = nextResolved,
+                applyDefault = false
+            )
+            current.copy(
+                state = nextState,
+                resolvedTabs = nextResolved,
+                activeTab = nextTab,
+                ephemeralTabId = current.ephemeralTabId?.takeIf { id -> id == nextTab }
+            )
         }
     }
 
     private fun resolveActiveTabAfterState(
         currentTab: String,
+        ephemeralTabId: String?,
         prefs: ShelfPrefs,
         resolved: ShelfResolvedTabs,
         applyDefault: Boolean
@@ -2450,13 +2665,30 @@ internal class QuickShelfController(
         return when (candidate) {
             TAB_ALL, TAB_PINNED -> candidate
             TAB_TEAM -> if (resolved.showTeamInboxTab) TAB_TEAM else TAB_ALL
-            else -> if (candidate in resolved.byId) candidate else TAB_ALL
+            else -> {
+                val isVisible = resolved.visibleTabs.any { it.deviceId == candidate }
+                val isAllowedEphemeral = !applyDefault &&
+                    ephemeralTabId == candidate &&
+                    candidate in resolved.byId
+                if (isVisible || isAllowedEphemeral) candidate else TAB_ALL
+            }
         }
     }
 
-    private fun isBlockedByWorkSafe(clip: ShelfClip, nowMs: Long = nowMsProvider()): Boolean {
+    internal fun isBlockedByWorkSafe(clip: ShelfClip): Boolean {
         val spaces = _uiState.value.spaces
-        return spaces.enabled && spaces.workSafe && !clip.isVisibleInWorkSafe(nowMs)
+        return spaces.enabled && spaces.workSafe && !clip.isVisibleInWorkSafe()
+    }
+
+    private fun filterActionableClipIds(itemIds: List<String>): List<String> {
+        if (itemIds.isEmpty()) return emptyList()
+        val snap = _uiState.value
+        val visibleIds = snap.visibleClipsAt(nowMsProvider()).mapTo(HashSet()) { it.id }
+        val allowed = itemIds.filter { it in visibleIds }
+        if (allowed.isEmpty() && snap.spaces.enabled && snap.spaces.workSafe) {
+            onFeedback("Work Safe is ON · Personal Space locked", true)
+        }
+        return allowed
     }
 
     private fun setBusy(clipId: String, busy: Boolean) {
@@ -2499,7 +2731,8 @@ fun QuickShelfScreen(
     QuickShelfContent(
         controller = controller,
         actions = actions,
-        modifier = modifier
+        modifier = modifier,
+        stateVersionFlow = UniSyncBridge.stateVersion
     )
 }
 
@@ -2509,12 +2742,13 @@ internal fun QuickShelfContent(
     controller: QuickShelfController,
     actions: ClipActions,
     modifier: Modifier = Modifier,
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    stateVersionFlow: StateFlow<Long> = UniSyncBridge.stateVersion
 ) {
     val c = UniSyncTheme.colors
     val scope = rememberCoroutineScope()
     val ui by controller.uiState.collectAsState()
-    val bridgeVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    val bridgeVersion by stateVersionFlow.collectAsStateWithLifecycle()
     val engineStatus by UniSyncBridge.status.collectAsStateWithLifecycle()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -2529,14 +2763,15 @@ internal fun QuickShelfContent(
         }
     }
 
-    // Initial load & live refresh on bridge state changes
-    LaunchedEffect(Unit) {
-        controller.loadInitial(applyDefaultTab = true)
-    }
-    LaunchedEffect(bridgeVersion) {
-        if (bridgeVersion > 0L && ui.state != null) {
-            controller.refresh(includeState = true)
-        }
+    // Initial load & live observation of external stateVersion bumps (Spaces changes,
+    // backup.restore, inbox mutations). Capturing the current version before initial load
+    // ignores the initial emission while still catching any bump that lands mid-load.
+    LaunchedEffect(controller, stateVersionFlow) {
+        controller.loadInitial(
+            applyDefaultTab = true,
+            initialStateVersion = stateVersionFlow.value
+        )
+        controller.observeStateVersion(stateVersionFlow)
     }
 
     // Live / debounced search query execution
@@ -2549,8 +2784,11 @@ internal fun QuickShelfContent(
         controller.submitQuery()
     }
 
+    val visibleClips = ui.visibleClipsAt(nowMs)
+
     // Tick clock every second while OTPs are visible, otherwise every 30 s
-    val hasActiveOtps = ui.visibleClips.any { it.isOtp } || (ui.queryResult?.activeOtps?.isNotEmpty() == true)
+    val hasActiveOtps = visibleClips.any { it.isOtp } ||
+        QuickShelfCodec.enforceSpacesVisibility(ui.queryResult?.activeOtps.orEmpty(), ui.spaces, nowMs).isNotEmpty()
     LaunchedEffect(hasActiveOtps) {
         while (true) {
             delay(if (hasActiveOtps) 1_000L else 30_000L)
@@ -2562,7 +2800,7 @@ internal fun QuickShelfContent(
     var expandedClipId by remember { mutableStateOf<String?>(null) }
     var detailClipId by remember { mutableStateOf<String?>(null) }
     var receiptClipId by remember { mutableStateOf<String?>(null) }
-    var quickActionClip by remember { mutableStateOf<ShelfClip?>(null) }
+    var quickActionClipId by remember { mutableStateOf<String?>(null) }
     var confirmDeletePinned by remember { mutableStateOf<ShelfClip?>(null) }
     var showTabPrefsSheet by remember { mutableStateOf(false) }
     var showOverflowSheet by remember { mutableStateOf(false) }
@@ -2590,12 +2828,17 @@ internal fun QuickShelfContent(
     }
 
     fun handleCopyClip(clip: ShelfClip, mode: ShelfCopyMode = ShelfCopyMode.DEFAULT, burnOtp: Boolean = false) {
+        if (ui.spaces.enabled && ui.spaces.workSafe && !clip.isVisibleInWorkSafe()) {
+            actions.rejectFeedback()
+            actions.message("Work Safe is ON · Personal Space locked")
+            return
+        }
+        if (ui.spaces.enabled && !clip.isVisibleInSpaces(ui.spaces, nowMs)) {
+            actions.rejectFeedback()
+            actions.message("Clip is outside the active Space")
+            return
+        }
         if (mode == ShelfCopyMode.DEFAULT && clip.pasteItem.isAttachment) {
-            if (ui.spaces.enabled && ui.spaces.workSafe && !clip.isVisibleInWorkSafe(nowMs)) {
-                actions.rejectFeedback()
-                actions.message("Work Safe is ON · Personal Space locked")
-                return
-            }
             actions.copy(clip.pasteItem)
         } else {
             scope.launch { controller.copyClip(clip, mode = mode, burnOtp = burnOtp) }
@@ -2709,7 +2952,14 @@ internal fun QuickShelfContent(
                 ui.state == null && ui.errorMessage != null -> {
                     ShelfErrorState(
                         message = ui.errorMessage ?: "Unable to connect to UniSync engine",
-                        onRetry = { scope.launch { controller.loadInitial(applyDefaultTab = true) } }
+                        onRetry = {
+                            scope.launch {
+                                controller.loadInitial(
+                                    applyDefaultTab = true,
+                                    initialStateVersion = stateVersionFlow.value
+                                )
+                            }
+                        }
                     )
                 }
 
@@ -2748,12 +2998,13 @@ internal fun QuickShelfContent(
                         }
 
                         // Multi-select batch actions bar
-                        if (ui.selectedClipIds.isNotEmpty() && !ui.isTeamView) {
+                        val selectedClips = visibleClips.filter { it.id in ui.selectedClipIds }
+                        val selectedIds = selectedClips.map { it.id }
+                        if (selectedIds.isNotEmpty() && !ui.isTeamView) {
                             item(key = "shelf-multiselect-bar") {
-                                val selectedClips = ui.visibleClips.filter { it.id in ui.selectedClipIds }
-                                val allPinned = selectedClips.isNotEmpty() && selectedClips.all { it.isPinned }
+                                val allPinned = selectedClips.all { it.isPinned }
                                 MultiSelectActionBar(
-                                    count = ui.selectedClipIds.size,
+                                    count = selectedIds.size,
                                     allPinned = allPinned,
                                     spacesEnabled = ui.spaces.enabled,
                                     workSafe = ui.spaces.workSafe,
@@ -2761,17 +3012,17 @@ internal fun QuickShelfContent(
                                         it.tabKind == ShelfTabKind.PERSONAL && !it.isSelf && it.online
                                     },
                                     onPinAll = {
-                                        scope.launch { controller.batchPinClips(ui.selectedClipIds, !allPinned) }
+                                        scope.launch { controller.batchPinClips(selectedIds, !allPinned) }
                                     },
                                     onMoveWork = {
-                                        scope.launch { controller.moveClipSpace(ui.selectedClipIds, ShelfSpaceId.WORK) }
+                                        scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.WORK) }
                                     },
                                     onMovePersonal = {
-                                        scope.launch { controller.moveClipSpace(ui.selectedClipIds, ShelfSpaceId.PERSONAL) }
+                                        scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.PERSONAL) }
                                     },
-                                    onBeam = { beamTargetClipIds = ui.selectedClipIds },
+                                    onBeam = { beamTargetClipIds = selectedIds },
                                     onDelete = {
-                                        scope.launch { controller.deleteClips(ui.selectedClipIds) }
+                                        scope.launch { controller.deleteClips(selectedIds) }
                                     },
                                     onClear = { controller.clearSelection() }
                                 )
@@ -2837,7 +3088,7 @@ internal fun QuickShelfContent(
                                 }
                             }
                         } else {
-                            val clips = ui.visibleClips
+                            val clips = visibleClips
                             if (clips.isEmpty()) {
                                 item(key = "shelf-empty-personal") {
                                     if (ui.isPersonalDeviceTab && ui.query.isNotBlank() && ui.remoteHitTotal > 0) {
@@ -2959,11 +3210,12 @@ internal fun QuickShelfContent(
                                                 clip = clip,
                                                 deviceTint = devTint,
                                                 spacesEnabled = ui.spaces.enabled,
+                                                workSafe = ui.spaces.workSafe,
                                                 isSelected = isSelected,
                                                 selectionMode = ui.selectedClipIds.isNotEmpty(),
                                                 nowMs = nowMs,
                                                 onToggleSelect = { controller.toggleSelectClip(clip.id) },
-                                                onOpenQuickActions = { quickActionClip = clip }
+                                                onOpenQuickActions = { quickActionClipId = clip.id }
                                             )
                                             if (item.isOtp) {
                                                 OtpClipCard(
@@ -3071,7 +3323,7 @@ internal fun QuickShelfContent(
     // ---- Modal Bottom Sheets & Dialogs ----
 
     // 1. Clip Detail Sheet (reuses native UniSync detail/edit sheet)
-    val detailClip = detailClipId?.let { id -> ui.visibleClips.firstOrNull { it.id == id } }
+    val detailClip = detailClipId?.let { id -> visibleClips.firstOrNull { it.id == id } }
     if (detailClip != null) {
         val item = detailClip.pasteItem
         val detailReceiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
@@ -3139,7 +3391,7 @@ internal fun QuickShelfContent(
     }
 
     // 2. Delivery Receipts Sheet
-    val receiptClip = receiptClipId?.let { id -> ui.visibleClips.firstOrNull { it.id == id } }
+    val receiptClip = receiptClipId?.let { id -> visibleClips.firstOrNull { it.id == id } }
     if (receiptClip != null) {
         val item = receiptClip.pasteItem
         val sheetReceiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
@@ -3164,6 +3416,7 @@ internal fun QuickShelfContent(
     }
 
     // 3. Quick Shelf Clip Actions Sheet (Smart Copy modes, Space move/bridge, Beam, Pin, Tags, Delete)
+    val quickActionClip = quickActionClipId?.let { id -> visibleClips.firstOrNull { it.id == id } }
     quickActionClip?.let { clip ->
         val onlineTargetPeers = ui.resolvedTabs.allConfigurableTabs.filter {
             it.tabKind == ShelfTabKind.PERSONAL && !it.isSelf && it.online
@@ -3173,49 +3426,49 @@ internal fun QuickShelfContent(
             spaces = ui.spaces,
             onlinePeers = onlineTargetPeers,
             isSelected = clip.id in ui.selectedClipIds,
-            onDismiss = { quickActionClip = null },
+            onDismiss = { quickActionClipId = null },
             onCopyMode = { mode ->
-                quickActionClip = null
+                quickActionClipId = null
                 handleCopyClip(clip, mode = mode)
             },
             onTogglePin = {
-                quickActionClip = null
+                quickActionClipId = null
                 scope.launch { controller.togglePinClip(clip) }
             },
             onMoveSpace = { spaceId ->
-                quickActionClip = null
+                quickActionClipId = null
                 scope.launch { controller.moveClipSpace(listOf(clip.id), spaceId) }
             },
             onBridgeOnce = { targetSpace ->
-                quickActionClip = null
+                quickActionClipId = null
                 scope.launch { controller.bridgeClipOnce(clip.id, targetSpace) }
             },
             onSyncToPeer = { peer ->
-                quickActionClip = null
+                quickActionClipId = null
                 scope.launch { controller.syncClipsToPeer(listOf(clip.id), peer.deviceId, peer.effectiveLabel) }
             },
             onKeepOffline = {
-                quickActionClip = null
+                quickActionClipId = null
                 scope.launch { controller.keepClipOffline(clip.id) }
             },
             onSaveTags = { nextTags ->
-                quickActionClip = null
+                quickActionClipId = null
                 scope.launch { controller.setClipTags(clip.id, nextTags) }
             },
             onToggleSelect = {
-                quickActionClip = null
+                quickActionClipId = null
                 controller.toggleSelectClip(clip.id)
             },
             onShare = {
-                quickActionClip = null
+                quickActionClipId = null
                 actions.share(clip.pasteItem)
             },
             onOpenDetail = {
-                quickActionClip = null
+                quickActionClipId = null
                 detailClipId = clip.id
             },
             onDelete = {
-                quickActionClip = null
+                quickActionClipId = null
                 requestDeleteClip(clip)
             }
         )
@@ -3378,7 +3631,8 @@ internal fun QuickShelfContent(
     }
 
     // 8. Beam Selection to Online Device Dialog
-    beamTargetClipIds?.let { ids ->
+    val visibleIdSet = visibleClips.mapTo(HashSet()) { it.id }
+    beamTargetClipIds?.filter { it in visibleIdSet }?.takeIf { it.isNotEmpty() }?.let { ids ->
         val onlinePeers = ui.resolvedTabs.allConfigurableTabs.filter {
             it.tabKind == ShelfTabKind.PERSONAL && !it.isSelf && it.online
         }
@@ -3434,7 +3688,7 @@ internal fun QuickShelfContent(
     }
 
     // 9. Confirm Delete Pinned Clip Dialog
-    confirmDeletePinned?.let { pinned ->
+    confirmDeletePinned?.takeIf { candidate -> visibleClips.any { it.id == candidate.id } }?.let { pinned ->
         AlertDialog(
             onDismissRequest = { confirmDeletePinned = null },
             containerColor = c.surface.floating,
@@ -3496,7 +3750,7 @@ private fun SpacesScopeBanner(
                         color = c.e2ee.attention.fg
                     )
                     Text(
-                        text = "Personal space & personal-only devices are hidden.",
+                        text = "Personal clips, bridges & personal-only devices are hidden.",
                         style = UniSyncCaption,
                         color = c.text.secondary
                     )
@@ -4121,6 +4375,7 @@ private fun ShelfClipMetaRibbon(
     clip: ShelfClip,
     deviceTint: Color,
     spacesEnabled: Boolean,
+    workSafe: Boolean,
     isSelected: Boolean,
     selectionMode: Boolean,
     nowMs: Long,
@@ -4148,7 +4403,7 @@ private fun ShelfClipMetaRibbon(
                 style = if (clip.spaceId == ShelfSpaceId.WORK) PillStyle.INFO else PillStyle.NEUTRAL,
                 uppercase = false
             )
-            if (clip.isActivelyBridged(nowMs)) {
+            if (!workSafe && clip.isActivelyBridged(nowMs)) {
                 val minsLeft = clip.bridgedExpiresAtMs?.let { ((it - nowMs) / 60_000L).coerceAtLeast(1L) }
                 UniSyncPill(
                     text = if (minsLeft != null) "Bridged · ${minsLeft}m" else "Bridged",
@@ -5562,7 +5817,7 @@ private fun ClipQuickActionsSheet(
                 }
             }
 
-            if (spaces.enabled) {
+            if (spaces.enabled && !(spaces.workSafe && clip.spaceId == ShelfSpaceId.WORK)) {
                 SectionLabel("Spaces (${clip.spaceId.label})")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

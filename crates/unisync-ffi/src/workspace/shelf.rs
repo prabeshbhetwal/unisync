@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use unisync_core::{
-    classify_smart_lens, detect_entities, now_unix_ms, ClipKindFilter, DeviceHitCount,
+    classify_smart_lens, compare_paste_records, detect_entities, now_unix_ms, ClipKindFilter,
     DeviceSpaceRole, DeviceTabInfo, DeviceTabPref, DeviceTabPrefUpdate, HistoryCursor,
     ItemSpaceInfo, ShelfSearchFilter, ShelfTabState, SortOrder, SpaceRoutingRule, SpaceScope,
     SpacesState, TeamCircleView, TeamInboxBundle, TeamInboxItemView, UniSyncEngine,
@@ -800,12 +800,16 @@ impl LoadedShelfPrefs {
 // =============================================================================
 
 fn resolve_effective_space(spaces: &SpacesState, requested: Option<SpaceScope>) -> SpaceScope {
-    if spaces.enabled && spaces.work_safe {
-        SpaceScope::Work
-    } else if spaces.enabled {
-        requested.unwrap_or(spaces.active_scope)
-    } else {
-        SpaceScope::Both
+    if !spaces.enabled {
+        return SpaceScope::Both;
+    }
+    if spaces.work_safe {
+        return SpaceScope::Work;
+    }
+    match spaces.active_scope {
+        SpaceScope::Work => SpaceScope::Work,
+        SpaceScope::Personal => SpaceScope::Personal,
+        SpaceScope::Both => requested.unwrap_or(SpaceScope::Both),
     }
 }
 
@@ -845,25 +849,132 @@ fn routing_rule_to_json(rule: &SpaceRoutingRule) -> SpaceRoutingRuleJson {
     }
 }
 
-fn clip_visible_in_work_safe(info: ItemSpaceInfo, now_ms: u64) -> bool {
+fn clip_visible_in_work_safe(info: ItemSpaceInfo) -> bool {
     info.space_id == SpaceId::Work
-        || (info.is_bridged && info.bridged_expires_at_ms.is_none_or(|exp| exp > now_ms))
 }
 
-fn ensure_clip_visible_under_work_safe(
+fn clip_visible_in_space_scope(
+    spaces: &SpacesState,
+    effective_space: SpaceScope,
+    info: ItemSpaceInfo,
+    now_ms: u64,
+) -> bool {
+    if !spaces.enabled {
+        return true;
+    }
+    if spaces.work_safe {
+        return clip_visible_in_work_safe(info);
+    }
+    match effective_space.to_space_id() {
+        None => true,
+        Some(target_space) => {
+            info.space_id == target_space
+                || (info.is_bridged && info.bridged_expires_at_ms.is_none_or(|exp| exp > now_ms))
+        }
+    }
+}
+
+fn is_clip_visible_in_scope(
+    engine: &UniSyncEngine,
+    spaces: &SpacesState,
+    effective_space: SpaceScope,
+    item_id: Uuid,
+    space_info: Option<ItemSpaceInfo>,
+    now_ms: u64,
+) -> bool {
+    if crate::workspace::require_visible(engine, item_id).is_err() {
+        return false;
+    }
+    if !spaces.enabled {
+        return true;
+    }
+    let info = match space_info {
+        Some(info) => info,
+        None => match engine.get_item_space_info(item_id) {
+            Ok(info) => info,
+            Err(_) => return false,
+        },
+    };
+    clip_visible_in_space_scope(spaces, effective_space, info, now_ms)
+}
+
+fn ensure_clip_space_allowed_for_restore(
     engine: &UniSyncEngine,
     item_id: Uuid,
 ) -> Result<(), String> {
     let spaces = engine.get_spaces_state();
-    if spaces.enabled && spaces.work_safe {
-        let info = engine
-            .get_item_space_info(item_id)
-            .map_err(|e| e.to_string())?;
-        if !clip_visible_in_work_safe(info, now_unix_ms()) {
+    if !spaces.enabled {
+        return Ok(());
+    }
+    let info = engine
+        .get_item_space_info(item_id)
+        .map_err(|e| e.to_string())?;
+    if spaces.work_safe {
+        if !clip_visible_in_work_safe(info) {
             return Err("Work Safe is active; Personal Space clips are locked".into());
         }
+        return Ok(());
+    }
+    let effective = resolve_effective_space(&spaces, None);
+    let now = now_unix_ms();
+    if !clip_visible_in_space_scope(&spaces, effective, info, now) {
+        return Err(format!(
+            "clip {} is outside the active {} Space scope",
+            item_id,
+            effective.as_str()
+        ));
     }
     Ok(())
+}
+
+fn collect_visible_clips(
+    engine: &UniSyncEngine,
+    spaces: &SpacesState,
+    effective_space: SpaceScope,
+    base_filter: &ShelfSearchFilter,
+    now_ms: u64,
+) -> Result<Vec<PasteRecord>, String> {
+    let mut filter = base_filter.clone();
+    filter.space_id = if spaces.enabled {
+        effective_space.to_space_id()
+    } else {
+        None
+    };
+    filter.limit = MAX_QUERY_LIMIT;
+    filter.offset = 0;
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor: Option<HistoryCursor> = None;
+
+    loop {
+        let page = engine
+            .search_page(&filter, cursor.as_ref(), false)
+            .map_err(|e| e.to_string())?;
+        if page.items.is_empty() {
+            break;
+        }
+        let ids: Vec<Uuid> = page.items.iter().map(|r| r.id).collect();
+        let space_info_map = engine.get_items_space_info(&ids).unwrap_or_default();
+        for rec in page.items {
+            if !seen.insert(rec.id) {
+                continue;
+            }
+            let info = space_info_map.get(&rec.id).copied();
+            if is_clip_visible_in_scope(engine, spaces, effective_space, rec.id, info, now_ms) {
+                out.push(rec);
+            }
+        }
+        if !page.has_more {
+            break;
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    Ok(out)
 }
 
 // =============================================================================
@@ -1257,12 +1368,19 @@ fn serialize_clips(engine: &UniSyncEngine, records: &[PasteRecord]) -> Vec<Value
     if records.is_empty() {
         return Vec::new();
     }
-    let ids: Vec<Uuid> = records.iter().map(|r| r.id).collect();
+    let visible_records: Vec<&PasteRecord> = records
+        .iter()
+        .filter(|rec| crate::workspace::require_visible(engine, rec.id).is_ok())
+        .collect();
+    if visible_records.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<Uuid> = visible_records.iter().map(|r| r.id).collect();
     let spaces_map = engine.get_items_space_info(&ids).unwrap_or_default();
     let members = engine.active_members();
     let mut name_cache = HashMap::new();
-    records
-        .iter()
+    visible_records
+        .into_iter()
         .map(|rec| {
             let info = spaces_map.get(&rec.id).copied().unwrap_or_default();
             shelf_clip_to_json(engine, rec, info, &members, &mut name_cache)
@@ -1275,6 +1393,18 @@ fn serialize_single_clip(engine: &UniSyncEngine, rec: &PasteRecord) -> Value {
     let members = engine.active_members();
     let mut name_cache = HashMap::new();
     shelf_clip_to_json(engine, rec, info, &members, &mut name_cache)
+}
+
+fn serialize_visible_clip_by_id(engine: &UniSyncEngine, id: Uuid) -> Result<Value, String> {
+    if crate::workspace::require_visible(engine, id).is_err() {
+        return Ok(Value::Null);
+    }
+    Ok(engine
+        .storage()
+        .get_item(id)
+        .map_err(|e| e.to_string())?
+        .map(|rec| serialize_single_clip(engine, &rec))
+        .unwrap_or(Value::Null))
 }
 
 fn team_inbox_item_preview(view: &TeamInboxItemView) -> String {
@@ -1557,11 +1687,6 @@ fn compute_hits(
 ) -> Result<ComputedHits, String> {
     let now = now_unix_ms();
     let trimmed_query = raw_query.trim();
-    let space_filter = if spaces.enabled {
-        effective_space.to_space_id()
-    } else {
-        None
-    };
 
     let team_hits = filter_team_inbox(
         bundles,
@@ -1576,199 +1701,62 @@ fn compute_hits(
     let members = engine.active_members();
     let mut name_cache = HashMap::new();
 
-    // Fast index-only path when query, type_filter, smart_lens, and tag are all empty.
-    if trimmed_query.is_empty()
-        && type_filter == ShelfTypeFilter::All
-        && smart_lens.is_none()
-        && tag.is_none()
-    {
-        let activity = engine
-            .storage()
-            .device_activity_summary(now, space_filter)
-            .map_err(|e| e.to_string())?;
-        let mut by_device: HashMap<DeviceId, usize> = activity
+    let is_at_device = trimmed_query.starts_with('@');
+    let try_fts =
+        !trimmed_query.is_empty() && !is_at_device && type_filter != ShelfTypeFilter::Text;
+
+    let mut matched: Vec<PasteRecord> = Vec::new();
+    if try_fts {
+        let mut fts_filter = ShelfSearchFilter {
+            query: Some(trimmed_query.to_string()),
+            smart_lens,
+            tag: tag.map(ToString::to_string),
+            sort_order: SortOrder::PinnedFirst,
+            ..Default::default()
+        };
+        apply_type_filter_to_sql(&mut fts_filter, type_filter);
+        let fts_candidates =
+            collect_visible_clips(engine, spaces, effective_space, &fts_filter, now)?;
+        matched = fts_candidates
             .into_iter()
-            .filter(|r| r.total_clips > 0)
-            .map(|r| (r.device_id, r.total_clips))
+            .filter(|rec| type_filter.matches_record(rec, now))
             .collect();
+    }
 
-        // Also surface any active bridged items targeting `space_filter` that aren't native to it.
-        let mut bridged_pinned = 0usize;
-        if let Some(target_space) = space_filter {
-            let probe = ShelfSearchFilter {
-                space_id: Some(target_space),
-                limit: MAX_QUERY_LIMIT,
-                ..Default::default()
-            };
-            if let Ok(all_in_space) = engine.search_extended(&probe) {
-                let ids: Vec<Uuid> = all_in_space.iter().map(|r| r.id).collect();
-                let space_info = engine.get_items_space_info(&ids).unwrap_or_default();
-                for rec in &all_in_space {
-                    if space_info
-                        .get(&rec.id)
-                        .is_some_and(|i| i.space_id != target_space && i.is_bridged)
-                    {
-                        *by_device.entry(rec.origin_device_id).or_insert(0) += 1;
-                        if rec.is_pinned {
-                            bridged_pinned += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        let pinned_page = engine
-            .search_page(
-                &ShelfSearchFilter {
-                    pinned_only: true,
-                    space_id: space_filter,
-                    limit: 1,
-                    ..Default::default()
-                },
-                None,
-                true,
-            )
-            .map_err(|e| e.to_string())?;
-        let pinned_hits = pinned_page.total_count.unwrap_or(bridged_pinned);
-
-        let total_hits: usize = by_device.values().sum();
-        let mut device_hits: Vec<DeviceHitCountJson> = by_device
+    if matched.is_empty() && (!try_fts || !trimmed_query.is_empty()) {
+        let mut filter = ShelfSearchFilter {
+            smart_lens,
+            tag: tag.map(ToString::to_string),
+            sort_order: SortOrder::PinnedFirst,
+            ..Default::default()
+        };
+        apply_type_filter_to_sql(&mut filter, type_filter);
+        let candidates = collect_visible_clips(engine, spaces, effective_space, &filter, now)?;
+        matched = candidates
             .into_iter()
-            .map(|(dev_id, hit_count)| DeviceHitCountJson {
-                device_name: resolve_device_display_name(engine, dev_id, &members, &mut name_cache),
-                device_id: dev_id.to_hex(),
-                hit_count,
+            .filter(|rec| {
+                if !type_filter.matches_record(rec, now) {
+                    return false;
+                }
+                if trimmed_query.is_empty() {
+                    return true;
+                }
+                let origin_name = resolve_device_display_name(
+                    engine,
+                    rec.origin_device_id,
+                    &members,
+                    &mut name_cache,
+                );
+                clip_matches_query_local(rec, trimmed_query, &origin_name)
             })
             .collect();
-        device_hits.sort_by(|a, b| {
-            b.hit_count
-                .cmp(&a.hit_count)
-                .then_with(|| a.device_id.cmp(&b.device_id))
-        });
-
-        return Ok(ComputedHits {
-            device_hits,
-            total_hits,
-            pinned_hits,
-            team_hits,
-        });
     }
 
-    // Standard FTS5 fast path when no @device / Text / smart_lens / tag post-filters apply.
-    let is_at_device = trimmed_query.starts_with('@');
-    if !trimmed_query.is_empty()
-        && !is_at_device
-        && type_filter == ShelfTypeFilter::All
-        && smart_lens.is_none()
-        && tag.is_none()
-    {
-        let fts_hits: Vec<DeviceHitCount> = engine
-            .search_device_hit_counts(trimmed_query, Some(effective_space))
-            .map_err(|e| e.to_string())?;
-        if !fts_hits.is_empty() {
-            let mut by_device: HashMap<DeviceId, (String, usize)> = fts_hits
-                .into_iter()
-                .map(|h| (h.device_id, (h.device_name, h.hit_count)))
-                .collect();
-
-            // Supplement with any active bridged clips matching the query when scoped to a Space.
-            if let Some(target_space) = space_filter {
-                let probe = ShelfSearchFilter {
-                    query: Some(trimmed_query.to_string()),
-                    space_id: Some(target_space),
-                    limit: MAX_QUERY_LIMIT,
-                    ..Default::default()
-                };
-                if let Ok(recs) = engine.search_extended(&probe) {
-                    let ids: Vec<Uuid> = recs.iter().map(|r| r.id).collect();
-                    let space_info = engine.get_items_space_info(&ids).unwrap_or_default();
-                    for rec in &recs {
-                        if space_info
-                            .get(&rec.id)
-                            .is_some_and(|i| i.space_id != target_space && i.is_bridged)
-                        {
-                            let entry =
-                                by_device.entry(rec.origin_device_id).or_insert_with(|| {
-                                    (
-                                        resolve_device_display_name(
-                                            engine,
-                                            rec.origin_device_id,
-                                            &members,
-                                            &mut name_cache,
-                                        ),
-                                        0,
-                                    )
-                                });
-                            entry.1 += 1;
-                        }
-                    }
-                }
-            }
-
-            let pinned_page = engine
-                .search_page(
-                    &ShelfSearchFilter {
-                        query: Some(trimmed_query.to_string()),
-                        pinned_only: true,
-                        space_id: space_filter,
-                        limit: 1,
-                        ..Default::default()
-                    },
-                    None,
-                    true,
-                )
-                .map_err(|e| e.to_string())?;
-            let pinned_hits = pinned_page.total_count.unwrap_or(0);
-
-            let total_hits: usize = by_device.values().map(|(_, c)| *c).sum();
-            let mut device_hits: Vec<DeviceHitCountJson> = by_device
-                .into_iter()
-                .map(|(dev_id, (device_name, hit_count))| DeviceHitCountJson {
-                    device_id: dev_id.to_hex(),
-                    device_name,
-                    hit_count,
-                })
-                .collect();
-            device_hits.sort_by(|a, b| {
-                b.hit_count
-                    .cmp(&a.hit_count)
-                    .then_with(|| a.device_id.cmp(&b.device_id))
-            });
-
-            return Ok(ComputedHits {
-                device_hits,
-                total_hits,
-                pinned_hits,
-                team_hits,
-            });
-        }
-    }
-
-    // General filtered / substring / @device / type_filter tally (space-clamped by engine).
-    let mut filter = ShelfSearchFilter {
-        space_id: space_filter,
-        smart_lens,
-        tag: tag.map(ToString::to_string),
-        limit: MAX_QUERY_LIMIT,
-        sort_order: SortOrder::ChronologicalOnly,
-        ..Default::default()
-    };
-    apply_type_filter_to_sql(&mut filter, type_filter);
-
-    let candidates = engine.search_extended(&filter).map_err(|e| e.to_string())?;
     let mut by_device: HashMap<DeviceId, usize> = HashMap::new();
     let mut total_hits = 0usize;
     let mut pinned_hits = 0usize;
 
-    for rec in &candidates {
-        if !type_filter.matches_record(rec, now) {
-            continue;
-        }
-        let origin_name =
-            resolve_device_display_name(engine, rec.origin_device_id, &members, &mut name_cache);
-        if !clip_matches_query_local(rec, trimmed_query, &origin_name) {
-            continue;
-        }
+    for rec in &matched {
         *by_device.entry(rec.origin_device_id).or_insert(0) += 1;
         total_hits += 1;
         if rec.is_pinned {
@@ -2011,6 +1999,32 @@ fn format_copy_payload(
 // Operation Handlers
 // =============================================================================
 
+#[derive(Debug, Default)]
+struct VisibleDeviceStats {
+    total_clips: usize,
+    clips_24h: usize,
+    has_active_otp: bool,
+    last_clip_ms: Option<u64>,
+}
+
+fn apply_visible_stats_to_tab(
+    tab: &mut DeviceTabJson,
+    device_id: DeviceId,
+    stats_by_device: &HashMap<DeviceId, VisibleDeviceStats>,
+) {
+    if let Some(stats) = stats_by_device.get(&device_id) {
+        tab.total_clips = stats.total_clips;
+        tab.clips_24h = stats.clips_24h;
+        tab.has_active_otp = stats.has_active_otp;
+        tab.last_clip_ms = stats.last_clip_ms;
+    } else {
+        tab.total_clips = 0;
+        tab.clips_24h = 0;
+        tab.has_active_otp = false;
+        tab.last_clip_ms = None;
+    }
+}
+
 async fn handle_state(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, String> {
     let parsed: StateArgs = parse_optional_args(args)?;
     let requested_scope = match parsed.space_scope.as_deref() {
@@ -2018,13 +2032,18 @@ async fn handle_state(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
         _ => None,
     };
 
+    let spaces_pre = engine.get_spaces_state();
+    let clamped_scope = resolve_effective_space(&spaces_pre, requested_scope);
+
     let tab_state: ShelfTabState = engine
-        .get_shelf_tab_state(requested_scope)
+        .get_shelf_tab_state(Some(clamped_scope))
         .await
         .map_err(|e| e.to_string())?;
 
     let eng = Arc::clone(&engine);
     tokio::task::spawn_blocking(move || {
+        let now = now_unix_ms();
+        let cutoff_24h = now.saturating_sub(86_400_000);
         let spaces = eng.get_spaces_state();
         let effective_space = resolve_effective_space(&spaces, requested_scope);
         let prefs = load_shelf_prefs(&eng)?;
@@ -2032,22 +2051,70 @@ async fn handle_state(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
         let bundles = eng.list_team_inbox(None).unwrap_or_default();
         let dispatch_map = build_dispatch_sender_device_map(&eng, &circles, &bundles);
 
-        let mut devices: Vec<DeviceTabJson> = tab_state
+        let visible_clips = collect_visible_clips(
+            &eng,
+            &spaces,
+            effective_space,
+            &ShelfSearchFilter {
+                sort_order: SortOrder::PinnedFirst,
+                ..Default::default()
+            },
+            now,
+        )?;
+
+        let mut stats_by_device: HashMap<DeviceId, VisibleDeviceStats> = HashMap::new();
+        let mut total_personal_clips = 0usize;
+        let mut pinned_count = 0usize;
+        for rec in &visible_clips {
+            total_personal_clips += 1;
+            if rec.is_pinned {
+                pinned_count += 1;
+            }
+            let entry = stats_by_device.entry(rec.origin_device_id).or_default();
+            entry.total_clips += 1;
+            let ts = rec.updated_hlc.physical_ms;
+            if ts >= cutoff_24h {
+                entry.clips_24h += 1;
+            }
+            if rec.otp_info.is_some() && rec.expires_at_ms.is_none_or(|exp| exp > now) {
+                entry.has_active_otp = true;
+            }
+            entry.last_clip_ms = Some(entry.last_clip_ms.map_or(ts, |prev| prev.max(ts)));
+        }
+
+        let mut devices: Vec<DeviceTabJson> = Vec::new();
+        let mut zero_clip_devices: Vec<DeviceTabJson> = Vec::new();
+        for info in tab_state
             .devices
             .into_iter()
-            .map(|d| device_tab_to_json(d, &prefs))
-            .collect();
+            .chain(tab_state.zero_clip_devices)
+        {
+            let dev_id = info.device_id;
+            let mut tab = device_tab_to_json(info, &prefs);
+            apply_visible_stats_to_tab(&mut tab, dev_id, &stats_by_device);
+            if tab.is_self || tab.is_pinned_tab || tab.total_clips > 0 {
+                devices.push(tab);
+            } else {
+                zero_clip_devices.push(tab);
+            }
+        }
         sort_personal_device_tabs(&mut devices);
+        zero_clip_devices.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
 
-        let zero_clip_devices: Vec<DeviceTabJson> = tab_state
-            .zero_clip_devices
-            .into_iter()
-            .map(|d| device_tab_to_json(d, &prefs))
-            .collect();
         let archived_devices: Vec<DeviceTabJson> = tab_state
             .archived_devices
             .into_iter()
-            .map(|d| device_tab_to_json(d, &prefs))
+            .map(|info| {
+                let dev_id = info.device_id;
+                let mut tab = device_tab_to_json(info, &prefs);
+                apply_visible_stats_to_tab(&mut tab, dev_id, &stats_by_device);
+                tab
+            })
             .collect();
 
         let (all_team_devices, _) =
@@ -2068,8 +2135,8 @@ async fn handle_state(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
             "team_devices": team_devices,
             "active_team_circles_count": tab_state.active_team_circles_count,
             "unread_team_inbox_count": tab_state.unread_team_inbox_count,
-            "pinned_count": tab_state.pinned_count,
-            "total_personal_clips": tab_state.total_personal_clips,
+            "pinned_count": pinned_count,
+            "total_personal_clips": total_personal_clips,
             "spaces": spaces_info,
             "spaces_enabled": spaces.enabled,
             "active_space": spaces.active_scope.as_str(),
@@ -2133,11 +2200,6 @@ async fn handle_query(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
         let now = now_unix_ms();
         let spaces = engine.get_spaces_state();
         let effective_space = resolve_effective_space(&spaces, requested_scope);
-        let space_filter = if spaces.enabled {
-            effective_space.to_space_id()
-        } else {
-            None
-        };
         let prefs = load_shelf_prefs(&engine)?;
         let circles = engine.list_team_circles().unwrap_or_default();
         let bundles = engine.list_team_inbox(None).unwrap_or_default();
@@ -2204,24 +2266,18 @@ async fn handle_query(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
 
         let trimmed_query = query_str.trim();
 
-        // Active unexpired OTPs visible within the active Space scope.
+        // Active unexpired OTPs visible within the active Space scope (and passing `require_visible`).
         let active_otp_records: Vec<PasteRecord> = {
             let raw_otps = engine.list_active_otps().unwrap_or_default();
-            if let Some(target_space) = space_filter {
-                let ids: Vec<Uuid> = raw_otps.iter().map(|r| r.id).collect();
-                let info_map = engine.get_items_space_info(&ids).unwrap_or_default();
-                raw_otps
-                    .into_iter()
-                    .filter(|r| {
-                        let info = info_map.get(&r.id).copied().unwrap_or_default();
-                        info.space_id == target_space
-                            || (info.is_bridged
-                                && info.bridged_expires_at_ms.is_none_or(|exp| exp > now))
-                    })
-                    .collect()
-            } else {
-                raw_otps
-            }
+            let ids: Vec<Uuid> = raw_otps.iter().map(|r| r.id).collect();
+            let info_map = engine.get_items_space_info(&ids).unwrap_or_default();
+            raw_otps
+                .into_iter()
+                .filter(|r| {
+                    let info = info_map.get(&r.id).copied();
+                    is_clip_visible_in_scope(&engine, &spaces, effective_space, r.id, info, now)
+                })
+                .collect()
         };
         let active_otps_json = serialize_clips(&engine, &active_otp_records);
 
@@ -2260,13 +2316,14 @@ async fn handle_query(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
 
                 let (page_records, next_cur, more, total_in_tab) = query_personal_clips(
                     &engine,
+                    &spaces,
+                    effective_space,
                     trimmed_query,
                     type_filter,
                     smart_lens,
                     tag_filter.as_deref(),
                     effective_pinned_only,
                     origin_device_id,
-                    space_filter,
                     sort_order,
                     limit,
                     decoded_cursor.as_ref(),
@@ -2359,96 +2416,90 @@ async fn handle_query(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, 
 #[allow(clippy::too_many_arguments)]
 fn query_personal_clips(
     engine: &UniSyncEngine,
+    spaces: &SpacesState,
+    effective_space: SpaceScope,
     trimmed_query: &str,
     type_filter: ShelfTypeFilter,
     smart_lens: Option<SmartLens>,
     tag: Option<&str>,
     pinned_only: bool,
     origin_device_id: Option<DeviceId>,
-    space_filter: Option<SpaceId>,
     sort_order: SortOrder,
     limit: u32,
     cursor: Option<&HistoryCursor>,
     now_ms: u64,
 ) -> Result<(Vec<PasteRecord>, Option<String>, bool, usize), String> {
-    let is_at_device = trimmed_query.starts_with('@');
-    let use_sql_fast_path = !is_at_device && type_filter != ShelfTypeFilter::Text;
-
-    if use_sql_fast_path {
-        let mut filter = ShelfSearchFilter {
-            query: (!trimmed_query.is_empty()).then(|| trimmed_query.to_string()),
-            tag: tag.map(ToString::to_string),
-            smart_lens,
-            pinned_only,
-            origin_device_id,
-            space_id: space_filter,
-            sort_order,
-            limit,
-            ..Default::default()
-        };
-        apply_type_filter_to_sql(&mut filter, type_filter);
-
-        let page = engine
-            .search_page(&filter, cursor, true)
-            .map_err(|e| e.to_string())?;
-
-        if !page.items.is_empty() || trimmed_query.is_empty() || cursor.is_some() {
-            let total = page.total_count.unwrap_or(page.items.len());
-            return Ok((
-                page.items,
-                page.next_cursor.map(|c| c.encode()),
-                page.has_more,
-                total,
-            ));
-        }
-    }
-
-    // Substring / @device / Text-group fallback scan (respects WorkSafe & active bridged grants).
     if let Some(c) = cursor {
         c.validate_for_sort_order(sort_order)
             .map_err(|e| e.to_string())?;
     }
 
-    let mut base_filter = ShelfSearchFilter {
-        tag: tag.map(ToString::to_string),
-        smart_lens,
-        pinned_only,
-        origin_device_id,
-        space_id: space_filter,
-        sort_order,
-        limit: MAX_QUERY_LIMIT,
-        ..Default::default()
-    };
-    apply_type_filter_to_sql(&mut base_filter, type_filter);
+    let is_at_device = trimmed_query.starts_with('@');
+    let try_fts =
+        !trimmed_query.is_empty() && !is_at_device && type_filter != ShelfTypeFilter::Text;
 
-    let candidates = engine
-        .search_extended(&base_filter)
-        .map_err(|e| e.to_string())?;
-    let members = engine.active_members();
-    let mut name_cache = HashMap::new();
+    let mut matched: Vec<PasteRecord> = Vec::new();
+    if try_fts {
+        let mut fts_filter = ShelfSearchFilter {
+            query: Some(trimmed_query.to_string()),
+            tag: tag.map(ToString::to_string),
+            smart_lens,
+            pinned_only,
+            origin_device_id,
+            sort_order: SortOrder::PinnedFirst,
+            ..Default::default()
+        };
+        apply_type_filter_to_sql(&mut fts_filter, type_filter);
+        let fts_candidates =
+            collect_visible_clips(engine, spaces, effective_space, &fts_filter, now_ms)?;
+        matched = fts_candidates
+            .into_iter()
+            .filter(|rec| type_filter.matches_record(rec, now_ms))
+            .collect();
+    }
 
-    let mut matched: Vec<PasteRecord> = candidates
-        .into_iter()
-        .filter(|rec| {
-            if !type_filter.matches_record(rec, now_ms) {
-                return false;
-            }
-            let origin_name = resolve_device_display_name(
-                engine,
-                rec.origin_device_id,
-                &members,
-                &mut name_cache,
-            );
-            clip_matches_query_local(rec, trimmed_query, &origin_name)
-        })
-        .collect();
+    if matched.is_empty() && (!try_fts || !trimmed_query.is_empty()) {
+        let mut base_filter = ShelfSearchFilter {
+            tag: tag.map(ToString::to_string),
+            smart_lens,
+            pinned_only,
+            origin_device_id,
+            sort_order: SortOrder::PinnedFirst,
+            ..Default::default()
+        };
+        apply_type_filter_to_sql(&mut base_filter, type_filter);
+        let candidates =
+            collect_visible_clips(engine, spaces, effective_space, &base_filter, now_ms)?;
+        let members = engine.active_members();
+        let mut name_cache = HashMap::new();
+        matched = candidates
+            .into_iter()
+            .filter(|rec| {
+                if !type_filter.matches_record(rec, now_ms) {
+                    return false;
+                }
+                if trimmed_query.is_empty() {
+                    return true;
+                }
+                let origin_name = resolve_device_display_name(
+                    engine,
+                    rec.origin_device_id,
+                    &members,
+                    &mut name_cache,
+                );
+                clip_matches_query_local(rec, trimmed_query, &origin_name)
+            })
+            .collect();
+    }
 
+    matched.sort_by(|a, b| compare_paste_records(a, b, sort_order));
     let total_matched = matched.len();
+
     if let Some(c) = cursor {
         matched.retain(|rec| c.allows_record(rec));
     }
 
-    // CD-14: Promote active unexpired OTP to Slot 1 on first chronological page when unfiltered by pin.
+    // CD-14: Promote active unexpired visible OTP to Slot 1 on first chronological page when unfiltered by pin.
     let mut promoted_otp_id = None;
     if sort_order == SortOrder::ChronologicalOnly
         && cursor.is_none()
@@ -2818,7 +2869,7 @@ async fn handle_clip_pin(engine: Arc<UniSyncEngine>, args: Value) -> Result<Valu
     }
 
     for &id in &targets {
-        ensure_clip_visible_under_work_safe(&engine, id)?;
+        crate::workspace::require_visible(engine.as_ref(), id)?;
     }
 
     let target_pinned = match parsed.pinned {
@@ -2848,16 +2899,32 @@ async fn handle_clip_pin(engine: Arc<UniSyncEngine>, args: Value) -> Result<Valu
         updated_ids.push(id.to_string());
     }
 
-    let tab_state = engine
-        .get_shelf_tab_state(None)
-        .await
-        .map_err(|e| e.to_string())?;
+    let eng = Arc::clone(&engine);
+    let pinned_count = tokio::task::spawn_blocking(move || {
+        let spaces = eng.get_spaces_state();
+        let effective_space = resolve_effective_space(&spaces, None);
+        let now = now_unix_ms();
+        let visible_pinned = collect_visible_clips(
+            &eng,
+            &spaces,
+            effective_space,
+            &ShelfSearchFilter {
+                pinned_only: true,
+                sort_order: SortOrder::PinnedFirst,
+                ..Default::default()
+            },
+            now,
+        )?;
+        Ok::<usize, String>(visible_pinned.len())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     Ok(json!({
         "pinned": target_pinned,
         "changed_count": changed_count,
         "updated_ids": updated_ids,
-        "pinned_count": tab_state.pinned_count,
+        "pinned_count": pinned_count,
     }))
 }
 
@@ -2928,7 +2995,7 @@ async fn handle_clip_copy(engine: Arc<UniSyncEngine>, args: Value) -> Result<Val
         }
         (Some(raw_item_id), None) => {
             let id = parse_uuid(raw_item_id, "item_id")?;
-            ensure_clip_visible_under_work_safe(&engine, id)?;
+            crate::workspace::require_visible(engine.as_ref(), id)?;
 
             let now = now_unix_ms();
             let mut rec = engine
@@ -3003,11 +3070,12 @@ async fn handle_clip_copy(engine: Arc<UniSyncEngine>, args: Value) -> Result<Val
                 }
             }
 
-            let item_json = if burned {
-                Value::Null
-            } else {
-                serialize_single_clip(&engine, &rec)
-            };
+            let item_json =
+                if burned || crate::workspace::require_visible(engine.as_ref(), id).is_err() {
+                    Value::Null
+                } else {
+                    serialize_single_clip(&engine, &rec)
+                };
 
             Ok(json!({
                 "copied": true,
@@ -3060,7 +3128,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
             let targets =
                 collect_target_uuids(parsed.item_id.as_deref(), parsed.item_ids.as_deref())?;
             for &id in &targets {
-                ensure_clip_visible_under_work_safe(&engine, id)?;
+                crate::workspace::require_visible(engine.as_ref(), id)?;
             }
             let mut affected = 0usize;
             for &id in &targets {
@@ -3087,7 +3155,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
             let targets =
                 collect_target_uuids(parsed.item_id.as_deref(), parsed.item_ids.as_deref())?;
             for &id in &targets {
-                ensure_clip_visible_under_work_safe(&engine, id)?;
+                ensure_clip_space_allowed_for_restore(engine.as_ref(), id)?;
             }
             let mut affected = 0usize;
             for &id in &targets {
@@ -3096,12 +3164,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 }
             }
             let item = if targets.len() == 1 {
-                engine
-                    .storage()
-                    .get_item(targets[0])
-                    .map_err(|e| e.to_string())?
-                    .map(|rec| serialize_single_clip(&engine, &rec))
-                    .unwrap_or(Value::Null)
+                serialize_visible_clip_by_id(engine.as_ref(), targets[0])?
             } else {
                 Value::Null
             };
@@ -3122,17 +3185,12 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .as_deref()
                 .ok_or_else(|| "item_id is required for keep_offline".to_string())?;
             let id = parse_uuid(raw, "item_id")?;
-            ensure_clip_visible_under_work_safe(&engine, id)?;
+            crate::workspace::require_visible(engine.as_ref(), id)?;
             engine
                 .keep_clipboard_item_offline(id)
                 .await
                 .map_err(|e| e.to_string())?;
-            let item = engine
-                .storage()
-                .get_item(id)
-                .map_err(|e| e.to_string())?
-                .map(|rec| serialize_single_clip(&engine, &rec))
-                .unwrap_or(Value::Null);
+            let item = serialize_visible_clip_by_id(engine.as_ref(), id)?;
             Ok(json!({
                 "ok": true,
                 "action": "keep_offline",
@@ -3153,7 +3211,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .ok_or_else(|| "peer_device_id is required for sync_to_peer".to_string())?;
             let peer_id = parse_device_id(peer_raw)?;
             for &id in &targets {
-                ensure_clip_visible_under_work_safe(&engine, id)?;
+                crate::workspace::require_visible(engine.as_ref(), id)?;
             }
             let mut confirmed = 0usize;
             for &id in &targets {
@@ -3182,7 +3240,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .as_deref()
                 .ok_or_else(|| "item_id is required for burn_otp".to_string())?;
             let id = parse_uuid(raw, "item_id")?;
-            ensure_clip_visible_under_work_safe(&engine, id)?;
+            crate::workspace::require_visible(engine.as_ref(), id)?;
             let changed = engine
                 .consume_otp(id, true)
                 .await
@@ -3204,18 +3262,12 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .as_deref()
                 .ok_or_else(|| "item_id is required for dismiss_otp".to_string())?;
             let id = parse_uuid(raw, "item_id")?;
-            ensure_clip_visible_under_work_safe(&engine, id)?;
+            crate::workspace::require_visible(engine.as_ref(), id)?;
             let changed = engine
                 .dismiss_otp(id, parsed.suppress_sender)
                 .await
                 .map_err(|e| e.to_string())?;
-            let item = engine
-                .storage()
-                .get_item(id)
-                .map_err(|e| e.to_string())?
-                .filter(|r| !r.is_deleted)
-                .map(|rec| serialize_single_clip(&engine, &rec))
-                .unwrap_or(Value::Null);
+            let item = serialize_visible_clip_by_id(engine.as_ref(), id)?;
             Ok(json!({
                 "ok": true,
                 "action": "dismiss_otp",
@@ -3242,7 +3294,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 );
             }
             for &id in &targets {
-                ensure_clip_visible_under_work_safe(&engine, id)?;
+                crate::workspace::require_visible(engine.as_ref(), id)?;
             }
             let mut affected = 0usize;
             for &id in &targets {
@@ -3255,12 +3307,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 }
             }
             let item = if targets.len() == 1 {
-                engine
-                    .storage()
-                    .get_item(targets[0])
-                    .map_err(|e| e.to_string())?
-                    .map(|rec| serialize_single_clip(&engine, &rec))
-                    .unwrap_or(Value::Null)
+                serialize_visible_clip_by_id(engine.as_ref(), targets[0])?
             } else {
                 Value::Null
             };
@@ -3287,6 +3334,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .as_deref()
                 .ok_or_else(|| "item_id is required for bridge_space".to_string())?;
             let id = parse_uuid(raw, "item_id")?;
+            crate::workspace::require_visible(engine.as_ref(), id)?;
             let current_space = engine
                 .get_item_space_info(id)
                 .map_err(|e| e.to_string())?
@@ -3314,12 +3362,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                     .bridged_at_ms
                     .saturating_add(ttl_secs.saturating_mul(1_000))
             });
-            let item = engine
-                .storage()
-                .get_item(id)
-                .map_err(|e| e.to_string())?
-                .map(|rec| serialize_single_clip(&engine, &rec))
-                .unwrap_or(Value::Null);
+            let item = serialize_visible_clip_by_id(engine.as_ref(), id)?;
             Ok(json!({
                 "ok": true,
                 "action": "bridge_space",
@@ -3337,7 +3380,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .as_deref()
                 .ok_or_else(|| "item_id is required for set_tags".to_string())?;
             let id = parse_uuid(raw, "item_id")?;
-            ensure_clip_visible_under_work_safe(&engine, id)?;
+            crate::workspace::require_visible(engine.as_ref(), id)?;
             let raw_tags = parsed
                 .tags
                 .ok_or_else(|| "tags array is required for set_tags".to_string())?;
@@ -3353,12 +3396,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .set_tags(id, clean)
                 .await
                 .map_err(|e| e.to_string())?;
-            let item = engine
-                .storage()
-                .get_item(id)
-                .map_err(|e| e.to_string())?
-                .map(|rec| serialize_single_clip(&engine, &rec))
-                .unwrap_or(Value::Null);
+            let item = serialize_visible_clip_by_id(engine.as_ref(), id)?;
             Ok(json!({
                 "ok": true,
                 "action": "set_tags",
@@ -3376,7 +3414,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .as_deref()
                 .ok_or_else(|| "item_id is required for edit_text".to_string())?;
             let id = parse_uuid(raw, "item_id")?;
-            ensure_clip_visible_under_work_safe(&engine, id)?;
+            crate::workspace::require_visible(engine.as_ref(), id)?;
             let new_text = parsed
                 .text
                 .ok_or_else(|| "text is required for edit_text".to_string())?;
@@ -3384,12 +3422,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 .edit_text(id, new_text, parsed.html)
                 .await
                 .map_err(|e| e.to_string())?;
-            let item = engine
-                .storage()
-                .get_item(id)
-                .map_err(|e| e.to_string())?
-                .map(|rec| serialize_single_clip(&engine, &rec))
-                .unwrap_or(Value::Null);
+            let item = serialize_visible_clip_by_id(engine.as_ref(), id)?;
             Ok(json!({
                 "ok": true,
                 "action": "edit_text",
@@ -3439,12 +3472,7 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 let promoted_id = engine
                     .promote_team_item(team_id, target_space)
                     .map_err(|e| e.to_string())?;
-                let item = engine
-                    .storage()
-                    .get_item(promoted_id)
-                    .map_err(|e| e.to_string())?
-                    .map(|rec| serialize_single_clip(&engine, &rec))
-                    .unwrap_or(Value::Null);
+                let item = serialize_visible_clip_by_id(engine.as_ref(), promoted_id)?;
                 Ok(json!({
                     "ok": true,
                     "action": "promote_team_item",
@@ -3602,7 +3630,8 @@ mod tests {
         TeamDispatchDirection, TeamDispatchRow, TeamDispatchStatus, TeamInboxItemRow,
     };
     use unisync_protocol::{
-        OtpChannel, PasteRepresentation, PlatformKind, TeamItemPayload, TeamJoinPolicy, TeamTtlMode,
+        HlcTimestamp, OtpChannel, OtpInfo, PasteRepresentation, PlatformKind, TeamItemPayload,
+        TeamJoinPolicy, TeamTtlMode,
     };
 
     fn synthetic_engine_config(dir: &Path, name: &str) -> EngineConfig {
@@ -3924,7 +3953,25 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let engine = start_synthetic_engine(dir.path(), "SynthDual").await;
 
-        // Enable Spaces in Personal scope and capture a Personal clip.
+        // Direct unit check: Work Safe strictly excludes Personal clips even when actively bridged.
+        let now = now_unix_ms();
+        assert!(clip_visible_in_work_safe(ItemSpaceInfo {
+            space_id: SpaceId::Work,
+            is_bridged: false,
+            bridged_expires_at_ms: None,
+        }));
+        assert!(!clip_visible_in_work_safe(ItemSpaceInfo {
+            space_id: SpaceId::Personal,
+            is_bridged: false,
+            bridged_expires_at_ms: None,
+        }));
+        assert!(!clip_visible_in_work_safe(ItemSpaceInfo {
+            space_id: SpaceId::Personal,
+            is_bridged: true,
+            bridged_expires_at_ms: Some(now + 900_000),
+        }));
+
+        // Enable Spaces in Personal scope and capture a Personal text clip + Personal OTP.
         let s1 = handle(
             Arc::clone(&engine),
             "spaces.set",
@@ -3941,6 +3988,20 @@ mod tests {
             .await
             .expect("capture personal")
             .expect("personal rec");
+
+        let personal_otp = engine
+            .capture_otp(OtpCaptureInput {
+                raw_text: "Personal bank verification code 619420".into(),
+                title: Some("PersonalBank".into()),
+                sender: Some("PersonalBank".into()),
+                app_id: Some("org.example.mail".into()),
+                app_name: Some("Mail".into()),
+                channel: OtpChannel::Email,
+                received_at_ms: now_unix_ms(),
+            })
+            .await
+            .expect("capture personal otp")
+            .expect("personal otp rec");
 
         // Switch to Work scope and capture a Work clip.
         let _ = handle(
@@ -3961,6 +4022,58 @@ mod tests {
             .await
             .expect("capture work")
             .expect("work rec");
+
+        // Queries, hits, and state must stay clamped to active Work scope even when caller
+        // requests a broader `space_scope` ("both" or "personal").
+        for broad in ["both", "personal"] {
+            let clamped_q = handle(
+                Arc::clone(&engine),
+                "query",
+                json!({ "space_scope": broad }),
+            )
+            .await
+            .expect("clamped work query");
+            assert_eq!(clamped_q["effective_space"], "work");
+            assert_eq!(clamped_q["items"].as_array().unwrap().len(), 1);
+            assert_eq!(clamped_q["items"][0]["id"], work_clip.id.to_string());
+            assert_eq!(clamped_q["active_otps"].as_array().unwrap().len(), 0);
+            assert_eq!(clamped_q["total_hits"], 1);
+            assert_eq!(clamped_q["tab_hits"], 1);
+
+            let clamped_h = handle(Arc::clone(&engine), "hits", json!({ "space_scope": broad }))
+                .await
+                .expect("clamped work hits");
+            assert_eq!(clamped_h["effective_space"], "work");
+            assert_eq!(clamped_h["total_hits"], 1);
+
+            let clamped_s = handle(
+                Arc::clone(&engine),
+                "state",
+                json!({ "space_scope": broad }),
+            )
+            .await
+            .expect("clamped work state");
+            assert_eq!(clamped_s["effective_space"], "work");
+            assert_eq!(clamped_s["total_personal_clips"], 1);
+            assert_eq!(clamped_s["devices"][0]["total_clips"], 1);
+            assert_eq!(clamped_s["devices"][0]["has_active_otp"], false);
+        }
+
+        // Acting on out-of-scope Personal clip while active_scope == "work" must fail.
+        assert!(handle(
+            Arc::clone(&engine),
+            "clip.copy",
+            json!({ "item_id": personal_clip.id.to_string() }),
+        )
+        .await
+        .is_err());
+        assert!(handle(
+            Arc::clone(&engine),
+            "clip.pin",
+            json!({ "item_id": personal_clip.id.to_string(), "pinned": true }),
+        )
+        .await
+        .is_err());
 
         // Engage Work Safe: Personal clip is hidden & locked against copy/mutation.
         let ws = handle(
@@ -4027,7 +4140,25 @@ mod tests {
         assert_eq!(unlocked["work_safe"], false);
         assert_eq!(unlocked["active_scope"], "personal");
 
-        // Bridge the Personal clip into Work for 15 minutes and confirm Work query sees both clips.
+        // While active_scope == "personal", requesting "work" or "both" stays clamped to "personal".
+        for broad in ["work", "both"] {
+            let clamped_personal = handle(
+                Arc::clone(&engine),
+                "query",
+                json!({ "space_scope": broad }),
+            )
+            .await
+            .expect("clamped personal query");
+            assert_eq!(clamped_personal["effective_space"], "personal");
+            assert_eq!(clamped_personal["items"].as_array().unwrap().len(), 2);
+            assert!(clamped_personal["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["id"] != work_clip.id.to_string()));
+        }
+
+        // Bridge both the Personal clip and Personal OTP into Work for 15 minutes.
         let bridged = handle(
             Arc::clone(&engine),
             "clip.action",
@@ -4039,19 +4170,491 @@ mod tests {
             }),
         )
         .await
-        .expect("bridge_space");
+        .expect("bridge_space clip");
         assert_eq!(bridged["ok"], true);
         assert!(bridged["expires_at_ms"].as_u64().unwrap_or(0) > 0);
         assert_eq!(bridged["item"]["is_bridged"], true);
 
-        let work_with_bridge = handle(
+        let bridged_otp = handle(
             Arc::clone(&engine),
-            "query",
-            json!({ "space_scope": "work" }),
+            "clip.action",
+            json!({
+                "action": "bridge_space",
+                "item_id": personal_otp.id.to_string(),
+                "space_id": "work",
+                "ttl_secs": 900
+            }),
         )
         .await
-        .expect("query work with bridged clip");
-        assert_eq!(work_with_bridge["items"].as_array().unwrap().len(), 2);
+        .expect("bridge_space otp");
+        assert_eq!(bridged_otp["ok"], true);
+
+        // Switch to Work scope (NOT Work Safe): unexpired Personal->Work bridges ARE visible & usable.
+        let _ = handle(
+            Arc::clone(&engine),
+            "spaces.set",
+            json!({ "active_scope": "work" }),
+        )
+        .await
+        .expect("switch to work");
+
+        let pin_bridged = handle(
+            Arc::clone(&engine),
+            "clip.pin",
+            json!({ "item_id": personal_clip.id.to_string(), "pinned": true }),
+        )
+        .await
+        .expect("pin bridged clip when work_safe is off");
+        assert_eq!(pin_bridged["pinned_count"], 1);
+
+        let copy_bridged = handle(
+            Arc::clone(&engine),
+            "clip.copy",
+            json!({ "item_id": personal_clip.id.to_string() }),
+        )
+        .await
+        .expect("copy bridged clip when work_safe is off");
+        assert_eq!(copy_bridged["text"], "Personal grocery list");
+
+        let work_with_bridge = handle(Arc::clone(&engine), "query", json!({}))
+            .await
+            .expect("query work with active bridges");
+        assert_eq!(work_with_bridge["effective_space"], "work");
+        assert_eq!(work_with_bridge["items"].as_array().unwrap().len(), 3);
+        assert_eq!(work_with_bridge["active_otps"].as_array().unwrap().len(), 1);
+        assert_eq!(work_with_bridge["total_hits"], 3);
+        assert_eq!(work_with_bridge["tab_hits"], 3);
+        assert_eq!(work_with_bridge["pinned_hits"], 1);
+
+        let hits_with_bridge = handle(Arc::clone(&engine), "hits", json!({}))
+            .await
+            .expect("hits work with active bridges");
+        assert_eq!(hits_with_bridge["total_hits"], 3);
+        assert_eq!(hits_with_bridge["pinned_hits"], 1);
+
+        let state_with_bridge = handle(Arc::clone(&engine), "state", json!({}))
+            .await
+            .expect("state work with active bridges");
+        assert_eq!(state_with_bridge["total_personal_clips"], 3);
+        assert_eq!(state_with_bridge["pinned_count"], 1);
+        assert_eq!(state_with_bridge["devices"][0]["total_clips"], 3);
+        assert_eq!(state_with_bridge["devices"][0]["has_active_otp"], true);
+
+        // Re-engage Work Safe while bridges are STILL unexpired:
+        // Work Safe MUST strictly exclude Personal bridges everywhere!
+        let _ = handle(
+            Arc::clone(&engine),
+            "spaces.set",
+            json!({ "work_safe": true }),
+        )
+        .await
+        .expect("re-enable work_safe");
+
+        let ws_q = handle(Arc::clone(&engine), "query", json!({}))
+            .await
+            .expect("work_safe query excludes bridges");
+        assert_eq!(ws_q["effective_space"], "work");
+        assert_eq!(ws_q["items"].as_array().unwrap().len(), 1);
+        assert_eq!(ws_q["items"][0]["id"], work_clip.id.to_string());
+        assert_eq!(ws_q["active_otps"].as_array().unwrap().len(), 0);
+        assert_eq!(ws_q["total_hits"], 1);
+        assert_eq!(ws_q["tab_hits"], 1);
+        assert_eq!(ws_q["pinned_hits"], 0);
+        assert_eq!(ws_q["device_hits"].as_array().unwrap().len(), 1);
+        assert_eq!(ws_q["device_hits"][0]["hit_count"], 1);
+
+        let ws_hits = handle(Arc::clone(&engine), "hits", json!({}))
+            .await
+            .expect("work_safe hits excludes bridges");
+        assert_eq!(ws_hits["total_hits"], 1);
+        assert_eq!(ws_hits["pinned_hits"], 0);
+        assert_eq!(ws_hits["hits"][0]["hit_count"], 1);
+
+        let ws_state = handle(Arc::clone(&engine), "state", json!({}))
+            .await
+            .expect("work_safe state excludes bridges");
+        assert_eq!(ws_state["total_personal_clips"], 1);
+        assert_eq!(ws_state["pinned_count"], 0);
+        assert_eq!(ws_state["devices"][0]["total_clips"], 1);
+        assert_eq!(ws_state["devices"][0]["has_active_otp"], false);
+
+        // Copy, pin, and all clip actions on bridged Personal clips are strictly rejected under Work Safe.
+        assert!(handle(
+            Arc::clone(&engine),
+            "clip.copy",
+            json!({ "item_id": personal_clip.id.to_string() }),
+        )
+        .await
+        .is_err());
+        assert!(handle(
+            Arc::clone(&engine),
+            "clip.pin",
+            json!({ "item_id": personal_clip.id.to_string(), "pinned": false }),
+        )
+        .await
+        .is_err());
+        for action_payload in [
+            json!({ "action": "set_tags", "item_id": personal_clip.id.to_string(), "tags": ["nope"] }),
+            json!({ "action": "edit_text", "item_id": personal_clip.id.to_string(), "text": "blocked" }),
+            json!({ "action": "delete", "item_id": personal_clip.id.to_string(), "local_only": true }),
+            json!({ "action": "restore", "item_id": personal_clip.id.to_string() }),
+            json!({ "action": "move_space", "item_id": personal_clip.id.to_string(), "space_id": "work" }),
+            json!({ "action": "burn_otp", "item_id": personal_otp.id.to_string() }),
+        ] {
+            assert!(
+                handle(Arc::clone(&engine), "clip.action", action_payload)
+                    .await
+                    .is_err(),
+                "Work Safe must reject action on bridged Personal clip"
+            );
+        }
+
+        // When active_scope == "both" (work_safe == false), caller may narrow to "personal" or "work".
+        let _ = handle(
+            Arc::clone(&engine),
+            "spaces.set",
+            json!({ "work_safe": false, "active_scope": "both" }),
+        )
+        .await
+        .expect("switch to both");
+
+        let both_q = handle(Arc::clone(&engine), "query", json!({}))
+            .await
+            .expect("query both");
+        assert_eq!(both_q["effective_space"], "both");
+        assert_eq!(both_q["items"].as_array().unwrap().len(), 3);
+
+        let narrow_personal = handle(
+            Arc::clone(&engine),
+            "query",
+            json!({ "space_scope": "personal" }),
+        )
+        .await
+        .expect("narrow to personal from both");
+        assert_eq!(narrow_personal["effective_space"], "personal");
+        assert_eq!(narrow_personal["items"].as_array().unwrap().len(), 2);
+
+        // Moving a clip out of current space returns item: null instead of exposing an out-of-space clip.
+        let _ = handle(
+            Arc::clone(&engine),
+            "spaces.set",
+            json!({ "active_scope": "personal" }),
+        )
+        .await
+        .expect("switch back to personal");
+        let moved_out = handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({
+                "action": "move_space",
+                "item_id": personal_clip.id.to_string(),
+                "space_id": "work"
+            }),
+        )
+        .await
+        .expect("move personal clip out to work");
+        assert_eq!(moved_out["ok"], true);
+        assert_eq!(moved_out["affected_count"], 1);
+        assert!(moved_out["item"].is_null());
+
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn deleted_tombstoned_and_expired_clips_excluded_and_rejected() {
+        let dir = tempdir().expect("tempdir");
+        let engine = start_synthetic_engine(dir.path(), "SynthVisibility").await;
+
+        let live_clip = engine
+            .capture_local_text(
+                "Visible synthetic live note".into(),
+                None,
+                None,
+                &probe("Notes"),
+            )
+            .await
+            .expect("capture live")
+            .expect("live rec");
+
+        let synced_deleted_clip = engine
+            .capture_local_text(
+                "Synced deleted synthetic secret".into(),
+                None,
+                None,
+                &probe("Notes"),
+            )
+            .await
+            .expect("capture synced deleted")
+            .expect("synced deleted rec");
+
+        let local_tombstoned_clip = engine
+            .capture_local_text(
+                "Local tombstoned synthetic note".into(),
+                None,
+                None,
+                &probe("Notes"),
+            )
+            .await
+            .expect("capture local tombstone")
+            .expect("local tombstoned rec");
+
+        // Pin all three before deleting two of them so pinned counts are also verified.
+        let _ = handle(
+            Arc::clone(&engine),
+            "clip.pin",
+            json!({
+                "item_ids": [
+                    live_clip.id.to_string(),
+                    synced_deleted_clip.id.to_string(),
+                    local_tombstoned_clip.id.to_string()
+                ],
+                "pinned": true
+            }),
+        )
+        .await
+        .expect("batch pin");
+
+        // Synced delete + local-only tombstone delete.
+        let _ = handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({
+                "action": "delete",
+                "item_id": synced_deleted_clip.id.to_string(),
+                "local_only": false
+            }),
+        )
+        .await
+        .expect("synced delete");
+
+        let _ = handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({
+                "action": "delete",
+                "item_id": local_tombstoned_clip.id.to_string(),
+                "local_only": true
+            }),
+        )
+        .await
+        .expect("local tombstone delete");
+
+        // Insert synthetic already-expired pinned text clip and expired OTP directly into storage.
+        let past_ms = now_unix_ms().saturating_sub(60_000);
+        let expired_hlc = HlcTimestamp::new(past_ms, 0, engine.device_id());
+        let expired_text_bytes = b"Expired synthetic ephemeral note".to_vec();
+        let expired_text_rec = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: engine.device_id(),
+            created_hlc: expired_hlc,
+            updated_hlc: expired_hlc,
+            primary_type: PasteType::Text,
+            content_hash: [0x91; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain".into(),
+                inline_data: Some(expired_text_bytes.clone()),
+                blob_ref: None,
+                size_bytes: expired_text_bytes.len() as u64,
+            }],
+            source_app_id: Some("org.example.notes".into()),
+            source_app_name: Some("Notes".into()),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: true,
+            is_deleted: false,
+            tags: vec!["ephemeral".into()],
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: expired_text_bytes.len() as u64,
+            expires_at_ms: Some(past_ms),
+            relay_seen: vec![engine.device_id()],
+            otp_info: None,
+        };
+        engine
+            .storage()
+            .insert_or_merge_paste(&expired_text_rec, &[], true)
+            .expect("insert expired text");
+
+        let expired_otp_hlc = HlcTimestamp::new(past_ms, 1, engine.device_id());
+        let expired_otp_bytes = b"551209".to_vec();
+        let expired_otp_rec = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: engine.device_id(),
+            created_hlc: expired_otp_hlc,
+            updated_hlc: expired_otp_hlc,
+            primary_type: PasteType::Text,
+            content_hash: [0x92; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain".into(),
+                inline_data: Some(expired_otp_bytes.clone()),
+                blob_ref: None,
+                size_bytes: expired_otp_bytes.len() as u64,
+            }],
+            source_app_id: Some("org.example.mail".into()),
+            source_app_name: Some("Mail".into()),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: expired_otp_bytes.len() as u64,
+            expires_at_ms: Some(past_ms),
+            relay_seen: vec![engine.device_id()],
+            otp_info: Some(OtpInfo {
+                code: "551209".into(),
+                normalized_code: "551209".into(),
+                service_name: Some("ExpiredSvc".into()),
+                domain_hint: None,
+                channel: OtpChannel::Email,
+                sender_label: Some("ExpiredSvc".into()),
+                confidence: 95,
+                consumed_at_ms: None,
+            }),
+        };
+        engine
+            .storage()
+            .insert_or_merge_paste(&expired_otp_rec, &[], true)
+            .expect("insert expired otp");
+
+        // shelf.query excludes deleted, locally tombstoned, and expired clips from items, active_otps, and hit counts.
+        let q = handle(Arc::clone(&engine), "query", json!({ "tab": "all" }))
+            .await
+            .expect("query all");
+        assert_eq!(q["items"].as_array().unwrap().len(), 1);
+        assert_eq!(q["items"][0]["id"], live_clip.id.to_string());
+        assert_eq!(q["active_otps"].as_array().unwrap().len(), 0);
+        assert_eq!(q["total_hits"], 1);
+        assert_eq!(q["tab_hits"], 1);
+        assert_eq!(q["pinned_hits"], 1);
+        assert_eq!(q["device_hits"].as_array().unwrap().len(), 1);
+        assert_eq!(q["device_hits"][0]["hit_count"], 1);
+
+        // Searching specifically for hidden clip text returns 0 items and 0 hits.
+        for hidden_term in ["secret", "tombstoned", "ephemeral", "551209"] {
+            let hidden_q = handle(
+                Arc::clone(&engine),
+                "query",
+                json!({ "query": hidden_term }),
+            )
+            .await
+            .expect("query hidden term");
+            assert_eq!(hidden_q["items"].as_array().unwrap().len(), 0);
+            assert_eq!(hidden_q["total_hits"], 0);
+            assert_eq!(hidden_q["tab_hits"], 0);
+        }
+
+        // shelf.hits strictly matches visible clips.
+        let h = handle(Arc::clone(&engine), "hits", json!({}))
+            .await
+            .expect("shelf.hits");
+        assert_eq!(h["total_hits"], 1);
+        assert_eq!(h["pinned_hits"], 1);
+        assert_eq!(h["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(h["hits"][0]["hit_count"], 1);
+
+        // shelf.state strictly matches visible clips.
+        let st = handle(Arc::clone(&engine), "state", json!({}))
+            .await
+            .expect("shelf.state");
+        assert_eq!(st["total_personal_clips"], 1);
+        assert_eq!(st["pinned_count"], 1);
+        assert_eq!(st["devices"][0]["total_clips"], 1);
+        assert_eq!(st["devices"][0]["clips_24h"], 1);
+        assert_eq!(st["devices"][0]["has_active_otp"], false);
+
+        // clip.copy, clip.pin, and all non-restore clip.action ops reject hidden/expired clips.
+        for hidden_id in [
+            synced_deleted_clip.id,
+            local_tombstoned_clip.id,
+            expired_text_rec.id,
+            expired_otp_rec.id,
+        ] {
+            let id_str = hidden_id.to_string();
+            assert!(handle(
+                Arc::clone(&engine),
+                "clip.copy",
+                json!({ "item_id": id_str }),
+            )
+            .await
+            .is_err());
+            assert!(handle(
+                Arc::clone(&engine),
+                "clip.pin",
+                json!({ "item_id": id_str, "pinned": false }),
+            )
+            .await
+            .is_err());
+            for action_payload in [
+                json!({ "action": "delete", "item_id": id_str, "local_only": true }),
+                json!({ "action": "keep_offline", "item_id": id_str }),
+                json!({ "action": "sync_to_peer", "item_id": id_str, "peer_device_id": DeviceId([0x77; 16]).to_hex() }),
+                json!({ "action": "set_tags", "item_id": id_str, "tags": ["tag"] }),
+                json!({ "action": "edit_text", "item_id": id_str, "text": "edited" }),
+                json!({ "action": "move_space", "item_id": id_str, "space_id": "work" }),
+                json!({ "action": "bridge_space", "item_id": id_str, "space_id": "work" }),
+                json!({ "action": "burn_otp", "item_id": id_str }),
+                json!({ "action": "dismiss_otp", "item_id": id_str }),
+            ] {
+                assert!(
+                    handle(Arc::clone(&engine), "clip.action", action_payload)
+                        .await
+                        .is_err(),
+                    "non-visible clip {hidden_id} must be rejected"
+                );
+            }
+        }
+
+        // Restoring a deleted Personal clip while in Work scope is rejected before restore.
+        let _ = handle(
+            Arc::clone(&engine),
+            "spaces.set",
+            json!({ "enabled": true, "active_scope": "work" }),
+        )
+        .await
+        .expect("switch to work");
+        assert!(handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({
+                "action": "restore",
+                "item_id": local_tombstoned_clip.id.to_string()
+            }),
+        )
+        .await
+        .is_err());
+
+        // Switching back to Personal allows restoring the locally tombstoned Personal clip and renders it.
+        let _ = handle(
+            Arc::clone(&engine),
+            "spaces.set",
+            json!({ "active_scope": "personal" }),
+        )
+        .await
+        .expect("switch to personal");
+        let restored = handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({
+                "action": "restore",
+                "item_id": local_tombstoned_clip.id.to_string()
+            }),
+        )
+        .await
+        .expect("restore in matching space");
+        assert_eq!(restored["affected_count"], 1);
+        assert_eq!(restored["item"]["id"], local_tombstoned_clip.id.to_string());
+
+        let after_restore = handle(Arc::clone(&engine), "state", json!({}))
+            .await
+            .expect("state after restore");
+        assert_eq!(after_restore["total_personal_clips"], 2);
+        assert_eq!(after_restore["pinned_count"], 2);
 
         engine.shutdown();
     }
