@@ -238,10 +238,10 @@ internal object ClipboardCapture {
             val savedTs = UniSyncPrefs.lastCapturedTimestamp(context)
             val savedHash = UniSyncPrefs.lastCapturedHash(context)
             if (savedTs == 0L && savedHash == payload.contentHash) {
-                // A foreground read knows only the URI. Two bridge deliveries can
-                // also compare the bytes, since Gallery may reuse that URI.
+                // Gallery can reuse a URI. A known byte hash must match a known
+                // prior hash, even when the previous read was in the foreground.
                 val previous = UniSyncPrefs.lastImageHash(context)
-                return imageHash == null || previous == null || previous == imageHash
+                return imageHash == null || previous == imageHash
             }
         }
         return false
@@ -322,15 +322,15 @@ internal object ClipboardCapture {
                 // A Share intent is a fresh user action. Some galleries reuse the
                 // same URI for different images, even on timestamp-less devices.
                 if (!payload.fromShare && alreadyCapturedPayload(context, payload, imageHash)) {
-                    if (imageHash != null && UniSyncPrefs.lastImageHash(context) == null) {
-                        recordCaptured(context, payload.timestamp, payload.contentHash, imageHash)
-                    }
                     return@withLock CaptureResult.ALREADY_CAPTURED
                 }
+                var capturedImageHash = imageHash
                 val result = try {
                     when {
                         preparedImage != null -> captureImage(preparedImage, source)
-                        payload.attachments.isNotEmpty() -> captureAttachments(context, payload, source, canCapture)
+                        payload.attachments.isNotEmpty() -> captureAttachments(context, payload, source, canCapture) {
+                            capturedImageHash = it
+                        }
                         else -> engineResult(payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) })
                     }
                 } catch (e: CancellationException) {
@@ -339,7 +339,7 @@ internal object ClipboardCapture {
                     CaptureResult.FAILED
                 }
                 if (!payload.fromShare && (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED)) {
-                    recordCaptured(context, payload.timestamp, payload.contentHash, imageHash)
+                    recordCaptured(context, payload.timestamp, payload.contentHash, capturedImageHash)
                 }
                 result
             }
@@ -352,7 +352,8 @@ internal object ClipboardCapture {
         context: Context,
         payload: CapturePayload,
         source: String,
-        canCapture: () -> Boolean
+        canCapture: () -> Boolean,
+        onImageHash: (String) -> Unit
     ): CaptureResult {
         // The engine keeps files above its cache threshold as local references. Stage them in filesDir.
         val root = File(context.filesDir, "clipboard-imports").apply { mkdirs() }
@@ -369,6 +370,19 @@ internal object ClipboardCapture {
             // recording the revision so the user can still share the same image later.
             if (!canCapture()) return CaptureResult.PAUSED
             singleDesktopImage(staged)?.let { image ->
+                if (!payload.fromShare && payload.timestamp == 0L && UniSyncPrefs.shizukuCapture(context)) {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    image.file.inputStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            digest.update(buffer, 0, n)
+                        }
+                    }
+                    onImageHash(digest.digest().joinToString("") { "%02x".format(it) })
+                    if (!canCapture()) return CaptureResult.PAUSED
+                }
                 // Pass staged file path straight to Rust (`nativeCaptureImageFile`) to avoid
                 // allocating a duplicate multi-megabyte ByteArray on the JVM heap.
                 return captureImage(image, source)

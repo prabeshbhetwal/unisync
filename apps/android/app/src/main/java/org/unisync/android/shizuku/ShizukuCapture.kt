@@ -12,10 +12,12 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.UserManager
+import java.lang.SecurityException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,7 +56,15 @@ private class Manager(context: Context) : ShizukuAccess {
     override fun preflight(): ShizukuStatus = when {
         !Shizuku.pingBinder() -> ShizukuStatus.UNAVAILABLE
         Shizuku.isPreV11() || Shizuku.getVersion() < 13 || Shizuku.getUid() != Process.SHELL_UID -> ShizukuStatus.ERROR
-        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> ShizukuStatus.CONNECTING
+        // The SDK caches successful self checks. A server-side call enforces
+        // today's authorization even if this process survived a revocation.
+        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> try {
+            if (Shizuku.checkRemotePermission("android.permission.READ_CLIPBOARD_IN_BACKGROUND") ==
+                PackageManager.PERMISSION_GRANTED
+            ) ShizukuStatus.CONNECTING else ShizukuStatus.ERROR
+        } catch (_: SecurityException) {
+            ShizukuStatus.DENIED
+        }
         Shizuku.shouldShowRequestPermissionRationale() -> ShizukuStatus.DENIED
         else -> ShizukuStatus.NEEDS_PERMISSION
     }
@@ -80,7 +90,11 @@ internal class ShizukuCapture(
     @Volatile private var current: Session? = null
     private var closed = false
     private var reconnect: Job? = null
-    private val received = Shizuku.OnBinderReceivedListener { refresh() }
+    private var retries = 0
+    private val received = Shizuku.OnBinderReceivedListener {
+        if (!closed && status.value == ShizukuStatus.CONNECTING) disconnect()
+        refresh()
+    }
     private val dead = Shizuku.OnBinderDeadListener {
         if (!closed) {
             disconnect()
@@ -96,11 +110,11 @@ internal class ShizukuCapture(
         }
     }
 
-    fun start() {
+    fun start(requestPermission: Boolean = false) {
         Shizuku.addBinderReceivedListener(received)
         Shizuku.addBinderDeadListener(dead)
         Shizuku.addRequestPermissionResultListener(permission)
-        refresh()
+        refresh(requestPermission)
     }
 
     private fun enabled() = engineReady() && UniSyncPrefs.shizukuCapture(context) &&
@@ -112,11 +126,19 @@ internal class ShizukuCapture(
     }
 
     fun pauseForLock() {
+        if (closed) return
         disconnect()
-        status.value = ShizukuStatus.PAUSED
+        if (status.value == ShizukuStatus.CONNECTING || status.value == ShizukuStatus.ACTIVE) {
+            status.value = ShizukuStatus.PAUSED
+        }
     }
 
     fun refresh(requestPermission: Boolean = false) {
+        retries = 0
+        connect(requestPermission)
+    }
+
+    private fun connect(requestPermission: Boolean) {
         if (closed) return
         val next = when {
             !UniSyncPrefs.shizukuCapture(context) -> ShizukuStatus.OFF
@@ -140,12 +162,21 @@ internal class ShizukuCapture(
             delay(12_000)
             if (current === session && status.value == ShizukuStatus.CONNECTING) fail()
         }
-        runCatching { manager.bind(session) }.onFailure { fail() }
+        runCatching { manager.bind(session) }.onFailure { fail(retry = true) }
     }
 
-    private fun fail() {
+    private fun fail(retry: Boolean = false) {
         disconnect()
         status.value = ShizukuStatus.ERROR
+        // A quick unlock can race the previous helper's termination. Give the
+        // SDK a chance to clear the dead binder, but don't spin on a broken ROM.
+        if (retry && retries < 3) {
+            val wait = 1_000L shl retries++
+            reconnect = scope.launch(Dispatchers.Main) {
+                delay(wait)
+                connect(requestPermission = false)
+            }
+        }
     }
 
     private fun disconnect() {
@@ -153,10 +184,11 @@ internal class ShizukuCapture(
         val old = current ?: return
         current = null
         old.timeout?.cancel()
+        old.worker?.cancel()
         old.events.cancel()
         // The helper may outlive a lost manager binder. Stop listening through the
         // direct one-way connection even if Shizuku cannot process an unbind.
-        runCatching { old.remote?.stop() }
+        old.stopRemote()
         manager.unbind(old)
     }
 
@@ -175,11 +207,28 @@ internal class ShizukuCapture(
 
     private inner class Session : ServiceConnection {
         var timeout: Job? = null
-        val events = Channel<Event>(capacity = 8, onUndeliveredElement = Event::close)
-        var remote: IClipboardBridge? = null
-            private set
+        var worker: Job? = null
+        val events = Channel<Event>(8, BufferOverflow.DROP_OLDEST, onUndeliveredElement = Event::close)
+        private var remote: IClipboardBridge? = null
 
         private fun allowed() = current === this && enabled() && unlocked()
+
+        private fun authorized(): Boolean {
+            if (!allowed()) return false
+            val access = runCatching { manager.preflight() }.getOrDefault(ShizukuStatus.ERROR)
+            if (access == ShizukuStatus.CONNECTING) return allowed()
+            scope.launch(Dispatchers.Main) {
+                if (current === this@Session) {
+                    disconnect()
+                    status.value = access
+                }
+            }
+            return false
+        }
+
+        fun stopRemote() {
+            runCatching { remote?.stop(callback) }
+        }
 
         private val callback = object : IClipboardCallback.Stub() {
             override fun onClip(clip: ClipData?, timestamp: Long, image: ParcelFileDescriptor?) {
@@ -194,20 +243,29 @@ internal class ShizukuCapture(
             if (current !== this || remote != null) return
             val bridge = IClipboardBridge.Stub.asInterface(binder)
             remote = bridge
-            scope.launch(Dispatchers.Main) {
+            worker = scope.launch(Dispatchers.Main) {
                 if (current !== this@Session) return@launch
                 val ok = withContext(Dispatchers.IO) {
-                    runCatching { current === this@Session && enabled() && bridge.start(callback) }
-                        .getOrDefault(false)
+                    val started = runCatching { allowed() && bridge.start(callback) }.getOrDefault(false)
+                    // Binder calls are not cancellable. Clean up on this thread
+                    // before returning into a possibly cancelled Main continuation.
+                    if (started && current !== this@Session) stopRemote()
+                    started
                 }
                 if (current !== this@Session) return@launch
-                if (!ok) return@launch fail()
+                if (!ok) return@launch fail(retry = true)
                 timeout?.cancel()
                 status.value = ShizukuStatus.ACTIVE
+                launch {
+                    delay(10_000)
+                    if (current === this@Session) retries = 0
+                }
                 withContext(Dispatchers.IO) {
                     for (event in events) {
                         try {
-                            captureBridgeClip(context, event.clip, event.image, event.timestamp, ::allowed)
+                            if (authorized()) {
+                                captureBridgeClip(context, event.clip, event.image, event.timestamp, ::authorized, ::allowed)
+                            }
                         } catch (cancel: CancellationException) {
                             throw cancel
                         } catch (_: Exception) {
@@ -225,12 +283,7 @@ internal class ShizukuCapture(
             // Let the SDK finish removing its old ServiceConnection before binding again.
             scope.launch(Dispatchers.Main) {
                 if (current !== this@Session) return@launch
-                val wasActive = status.value == ShizukuStatus.ACTIVE
-                fail()
-                if (wasActive) reconnect = scope.launch(Dispatchers.Main) {
-                    delay(1_000)
-                    refresh()
-                }
+                fail(retry = true)
             }
         }
     }

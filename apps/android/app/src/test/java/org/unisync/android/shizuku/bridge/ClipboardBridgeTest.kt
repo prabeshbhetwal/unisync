@@ -138,11 +138,33 @@ class ClipboardBridgeTest {
     }
 
     @Test
+    fun zeroTimestampGalleryCanReuseTheUriPresentAtRegistration() {
+        copy(imageClip())
+        ReflectionHelpers.callInstanceMethod<Void>(
+            clipboard.primaryClipDescription,
+            "setTimestamp",
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, 0L)
+        )
+        assertTrue(monitor.start(callback))
+        assertEquals(0, opened)
+        val listener = ReflectionHelpers.getStaticField<Collection<ClipboardManager.OnPrimaryClipChangedListener>>(
+            ShadowClipboardManager::class.java, "listeners"
+        ).single()
+        // The observable URI and timestamp stay the same even when the bytes change.
+        repeat(2) { listener.onPrimaryClipChanged() }
+        assertEquals(2, opened)
+        assertEquals(2, callback.deliveries.size)
+        assertEquals(0L, callback.timestamp)
+    }
+
+    @Test
     fun oldDeathCannotEndReplacementAndNewDeathRemovesListener() {
         assertTrue(monitor.start(callback))
         val oldRecipient = checkNotNull(callback.recipient)
         val replacement = Callback()
         assertTrue(monitor.start(replacement))
+        assertFalse(monitor.isRegistered(callback))
+        assertTrue(monitor.isRegistered(replacement))
         assertNull(callback.recipient)
         oldRecipient.binderDied()
         copy(ClipData.newPlainText(null, "replacement"))

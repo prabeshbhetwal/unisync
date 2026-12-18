@@ -9,9 +9,15 @@ import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
+import android.os.Process
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.OsConstants
 import java.io.File
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,15 +38,19 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowBinder
 import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.MAX_IMAGE_BYTES
 import org.unisync.android.clipboard.OWN_CLIP_EXTRA
 import org.unisync.android.clipboard.SENSITIVE_EXTRA
+import org.unisync.android.clipboard.ZeroTimestampTracker
 import org.unisync.android.clipboard.desktopImageMimeForFile
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.shizuku.bridge.IClipboardBridge
+import org.unisync.android.shizuku.bridge.IClipboardCallback
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncPrefsState
 
@@ -56,7 +66,7 @@ class ShizukuCaptureTest {
     private var ready = true
 
     private class FakeManager : ShizukuAccess {
-        var result = ShizukuStatus.UNAVAILABLE
+        @Volatile var result = ShizukuStatus.UNAVAILABLE
         var requests = 0
         var checks = 0
         val connected = mutableListOf<ServiceConnection>()
@@ -65,6 +75,36 @@ class ShizukuCaptureTest {
         override fun requestPermission() { requests++ }
         override fun bind(connection: ServiceConnection) { connected.add(connection) }
         override fun unbind(connection: ServiceConnection) { detached.add(connection) }
+    }
+
+    private class FakeBridge(private val onStart: () -> Boolean = { true }) : IClipboardBridge.Stub() {
+        lateinit var listener: IClipboardCallback
+        val stops = AtomicInteger()
+        override fun start(callback: IClipboardCallback): Boolean {
+            listener = callback
+            return onStart()
+        }
+        override fun stop(callback: IClipboardCallback) {
+            if (listener == callback) stops.incrementAndGet()
+        }
+        override fun destroy() = Unit
+    }
+
+    private fun connect(bridge: FakeBridge) {
+        manager.result = ShizukuStatus.CONNECTING
+        prefs.updateShizukuCapture(true)
+        monitor.start()
+        manager.connected.single().onServiceConnected(ComponentName(context, "Fake"), bridge)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun awaitStatus(expected: ShizukuStatus) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (status.value != expected && System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(2)
+        }
+        assertEquals(expected, status.value)
     }
 
     @Before
@@ -78,6 +118,97 @@ class ShizukuCaptureTest {
     fun tearDown() {
         monitor.close()
         scope.cancel()
+    }
+
+    @Test
+    fun activeSessionChecksRevocationOnEachNewCopyAndRejectsLateEvents() {
+        val bridge = FakeBridge()
+        connect(bridge)
+        awaitStatus(ShizukuStatus.ACTIVE)
+        manager.result = ShizukuStatus.DENIED
+        ShadowBinder.setCallingUid(Process.SHELL_UID)
+        bridge.listener.onClip(ClipData.newPlainText(null, "revoked"), 123, null)
+        awaitStatus(ShizukuStatus.DENIED)
+        assertEquals(1, bridge.stops.get())
+        assertEquals(manager.connected, manager.detached)
+        monitor.pauseForLock()
+        assertEquals(ShizukuStatus.DENIED, status.value)
+        val file = File(context.cacheDir, "stale").apply { writeText("stale") }
+        val image = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val descriptor = image.fileDescriptor
+        bridge.listener.onClip(ClipData.newRawUri(null, Uri.parse("content://gallery/1")), 124, image)
+        assertFalse(descriptor.valid())
+    }
+
+    @Test
+    fun slowStartCompletingAfterDisconnectStopsAgainAndDropsQueuedImages() {
+        val starting = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val bridge = FakeBridge {
+            starting.countDown()
+            finish.await(5, TimeUnit.SECONDS)
+        }
+        connect(bridge)
+        try {
+            assertTrue(starting.await(5, TimeUnit.SECONDS))
+            val file = File(context.cacheDir, "queued").apply { writeText("queued") }
+            fun send(): java.io.FileDescriptor {
+                val image = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val descriptor = image.fileDescriptor
+                bridge.listener.onClip(ClipData.newRawUri(null, Uri.parse("content://gallery/1")), 0, image)
+                return descriptor
+            }
+            ShadowBinder.setCallingUid(Process.myUid())
+            assertFalse(send().valid())
+            ShadowBinder.setCallingUid(Process.SHELL_UID)
+            val images = List(9) { send() }
+            assertFalse(images.first().valid())
+            assertTrue(images.last().valid())
+            monitor.pauseForLock()
+            assertTrue(images.none { it.valid() })
+            assertEquals(1, bridge.stops.get())
+        } finally {
+            finish.countDown()
+        }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (bridge.stops.get() < 2 && System.nanoTime() < deadline) Thread.sleep(2)
+        assertEquals(2, bridge.stops.get())
+        assertEquals(ShizukuStatus.PAUSED, status.value)
+    }
+
+    @Test
+    fun retriesFailedStartsAndDisconnectsWithABound() {
+        connect(FakeBridge { false })
+        awaitStatus(ShizukuStatus.ERROR)
+        val main = shadowOf(Looper.getMainLooper())
+        for (attempt in 0..2) {
+            main.idleFor(Duration.ofSeconds(1L shl attempt))
+            assertEquals(attempt + 2, manager.connected.size)
+            manager.connected.last().onServiceDisconnected(ComponentName(context, "Fake"))
+            main.idle()
+        }
+        main.idleFor(Duration.ofSeconds(30))
+        assertEquals(4, manager.connected.size)
+        assertEquals(ShizukuStatus.ERROR, status.value)
+        assertEquals(manager.connected, manager.detached)
+    }
+
+    @Test
+    fun pipePollingBoundsWaitAndChecksCancellationAfterInterrupts() {
+        var attempts = 0
+        val start = SystemClock.elapsedRealtime()
+        assertFalse(awaitPipe(start + 15_000, { attempts < 3 }) { ms ->
+            assertEquals(250, ms)
+            if (++attempts == 1) throw ErrnoException("poll", OsConstants.EINTR)
+            SystemClock.sleep(ms.toLong())
+            0
+        })
+        assertEquals(3, attempts)
+        assertFalse(awaitPipe(SystemClock.elapsedRealtime() + 45, { true }) { ms ->
+            assertEquals(45, ms)
+            SystemClock.sleep(ms.toLong())
+            0
+        })
     }
 
     @Test
@@ -218,6 +349,8 @@ class ShizukuCaptureTest {
         val bytes = byteArrayOf(-1, -40, -1, -32).copyOf(457 * 1024)
         val hash = requireNotNull(stageBridgeImage(bytes.inputStream(), file) { true })
         val payload = requireNotNull(bridgePayload(context, clip, true))
+        ClipboardCapture.recordCaptured(context, 0L, payload.contentHash)
+        assertFalse(ClipboardCapture.alreadyCapturedPayload(context, payload, hash))
         ClipboardCapture.recordCaptured(context, 0L, payload.contentHash, hash)
         assertTrue(ClipboardCapture.alreadyCapturedPayload(context, payload))
         assertFalse(ClipboardCapture.alreadyCapturedPayload(context, payload, "different image"))
@@ -229,6 +362,10 @@ class ShizukuCaptureTest {
             fun descriptor() = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             descriptor().use {
                 assertEquals(CaptureResult.ALREADY_CAPTURED, captureBridgeClip(context, clip, it) { true })
+            }
+            assertTrue(ZeroTimestampTracker.firstObservedMs(context, payload.contentHash, recordIfMissing = false) != null)
+            descriptor().use {
+                assertEquals(CaptureResult.PAUSED, captureBridgeClip(context, clip, it, authorizeImport = { false }) { true })
             }
             file.writeText("invalid image")
             descriptor().use {

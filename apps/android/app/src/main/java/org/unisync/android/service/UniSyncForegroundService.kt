@@ -59,6 +59,7 @@ import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.otp.OtpNotificationManager
 import org.unisync.android.shizuku.ShizukuCapture
 import org.unisync.android.shizuku.ShizukuStatus
+import org.unisync.android.shizuku.cleanBridgeCache
 import org.unisync.android.shizuku.shizukuSupported
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.state.buildE2eeChip
@@ -114,7 +115,7 @@ class UniSyncForegroundService : Service() {
         } else {
             shizuku = ShizukuCapture(applicationContext, scope, mutableShizukuStatus, engineReady = {
                 !destroyed.get() && !stoppedByUser.get() && engineState.value == EngineState.READY
-            }).also { it.start() }
+            }).also { it.start(requestPermission) }
         }
     }
 
@@ -250,7 +251,7 @@ class UniSyncForegroundService : Service() {
         UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
 
         scope.launch(Dispatchers.Main.immediate) {
-            shizukuRequests.collect { request -> refreshShizuku(request) }
+            shizukuRequests.collect { refreshShizuku(permissionRequested.getAndSet(false)) }
         }
 
         // The selected IME's service can be unbound while Gallery has no text field.
@@ -485,6 +486,7 @@ class UniSyncForegroundService : Service() {
     }
 
     private fun applyPersistedEngineSettings() {
+        runCatching { cleanBridgeCache(applicationContext) }
         runCatching { SendStageManager.cleanupOrphanedOnStartup(this) }
 
         val savedDeviceName = UniSyncPrefs.deviceName(this).trim()
@@ -526,6 +528,7 @@ class UniSyncForegroundService : Service() {
         UniSyncPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
         shizuku?.close()
         shizuku = null
+        permissionRequested.set(false)
         if (clipboardRegistered) {
             clipboardRegistered = false
             clipboardObservers--
@@ -692,10 +695,13 @@ class UniSyncForegroundService : Service() {
         internal val engineState = mutableEngineState.asStateFlow()
         private val mutableShizukuStatus = MutableStateFlow(ShizukuStatus.OFF)
         internal val shizukuStatus = mutableShizukuStatus.asStateFlow()
-        private val shizukuRequests = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
+        private val shizukuRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        private val permissionRequested = AtomicBoolean()
 
         internal fun checkShizuku(requestPermission: Boolean = false) {
-            shizukuRequests.tryEmit(requestPermission)
+            // Coalesce resume/retry events without losing an explicit permission tap.
+            if (requestPermission && shizukuRequests.subscriptionCount.value > 0) permissionRequested.set(true)
+            shizukuRequests.tryEmit(Unit)
         }
         private val clipboardAccessVersion = MutableStateFlow(0L)
         private val mainHasClipboardFocus = AtomicBoolean(false)

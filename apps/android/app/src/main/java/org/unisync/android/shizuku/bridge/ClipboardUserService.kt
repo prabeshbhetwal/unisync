@@ -57,12 +57,12 @@ class ClipboardUserService : IClipboardBridge.Stub() {
     }
 
     @Synchronized
-    override fun stop() {
-        val caller = Binder.getCallingUid()
-        if (caller != clientUid && caller != Process.myUid()) return
-        monitor?.stop()
-        monitor = null
-        clientUid = null
+    override fun stop(callback: IClipboardCallback?) {
+        if (Binder.getCallingUid() != clientUid || callback == null) return
+        // A late start completion must never stop a replacement registration.
+        // This non-daemon process is dedicated to one UniSync connection. Exit
+        // even when the manager has died and cannot perform its usual teardown.
+        if (monitor?.isRegistered(callback) == true) destroy()
     }
 
     @Synchronized
@@ -70,7 +70,9 @@ class ClipboardUserService : IClipboardBridge.Stub() {
         // Shizuku sends its reserved destroy transaction from the UserService's own UID.
         val caller = Binder.getCallingUid()
         if (caller != clientUid && caller != Process.myUid()) return
-        stop()
+        monitor?.stop()
+        monitor = null
+        clientUid = null
         exitProcess(0)
     }
 }
@@ -85,9 +87,11 @@ internal class ClipboardMonitor(
 ) {
     @Volatile private var current: Registration? = null
 
+    fun isRegistered(callback: IClipboardCallback) = current?.callback?.asBinder() == callback.asBinder()
+
     @Synchronized
     fun start(callback: IClipboardCallback): Boolean {
-        if (current?.callback?.asBinder() == callback.asBinder()) return true
+        if (isRegistered(callback)) return true
         stop()
         if (!unlocked()) return false
         val registration = Registration(callback, clipboard())
@@ -117,12 +121,14 @@ internal class ClipboardMonitor(
         // Classification can cause a second change event, including for a pre-existing clip.
         private var lastTimestamp = now()
         private var lastClock = lastTimestamp
-        // Some One UI builds omit timestamps. Fingerprint only a pre-existing
-        // unmarked zero-timestamp item, never open its URI or send it to the app.
+        // Some One UI builds omit timestamps. A delayed text classification may
+        // replay a pre-existing clip. A photo URI, on the other hand, can be reused
+        // with entirely new bytes. Only compare those after a change notification.
         private var previous = manager.primaryClipDescription?.takeIf {
-            it.timestamp == 0L && !it.isBlocked()
+            it.timestamp == 0L && !it.isBlocked() && !it.hasMimeType("image/*")
         }?.let {
-            manager.primaryClip?.let(::selectClip)?.let { item -> computeClipHash(item.clip) }
+            manager.primaryClip?.let(::selectClip)?.takeIf { item -> item.image == null }
+                ?.let { item -> computeClipHash(item.clip) }
         }
         private var lockedEvent = false
         @Volatile private var revision = 0L
@@ -145,7 +151,11 @@ internal class ClipboardMonitor(
                 // Recover if the wall clock was corrected backwards after registration.
                 if (clock < lastClock) lastTimestamp = clock - 1
                 lastClock = clock
-                val description = manager.primaryClipDescription ?: return
+                val description = manager.primaryClipDescription ?: run {
+                    revision++
+                    previous = null
+                    return
+                }
                 if (description.isStale()) return
                 val event = ++revision
                 if (description.isBlocked()) return
@@ -161,7 +171,10 @@ internal class ClipboardMonitor(
                         lockedEvent = false
                         previous = fingerprint
                     }
-                    if (previous == fingerprint) return
+                    if (previous == fingerprint) {
+                        if (selection.image != null) previous = null
+                        return
+                    }
                 }
                 previous = null
                 lockedEvent = false
