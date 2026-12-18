@@ -676,7 +676,6 @@ function OnboardingFlow({
 
 export default function App() {
   const [status, setStatus] = useState<StatusDto>();
-  const upgradeGuide = useUpgradeGuide(status);
   const [nearby, setNearby] = useState<DiscoveredPeerDto[]>([]);
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
@@ -1285,10 +1284,12 @@ export default function App() {
   }
 
   // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
+  const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
+  const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || event.isComposing) return;
-    if (settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || confirm || document.querySelector("[data-image-viewer]")) {
+    if (upgradeGuide || modalOpen || document.querySelector("[data-image-viewer]")) {
       return;
     }
     const target = event.target instanceof HTMLElement ? event.target : null;

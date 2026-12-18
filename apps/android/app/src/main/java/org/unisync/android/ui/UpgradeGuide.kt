@@ -29,18 +29,18 @@ internal data class UpgradeTip(val id: String, val changedIn: String, val title:
 internal val androidTips = listOf(
     UpgradeTip(
         "attachment-limit", "0.9.0", "Choose an automatic download limit",
-        "In Settings → Clipboard downloads, set a custom size limit or turn it off to download attachments of any size."
+        "In Settings → Clipboard downloads, choose text and attachments. Turn on the size limit to set a maximum, or turn it off for unlimited downloads."
     )
 )
 
-private data class Release(val major: UInt, val minor: UInt, val patch: UInt) : Comparable<Release> {
+private data class Release(val major: Long, val minor: Long, val patch: Long) : Comparable<Release> {
     override fun compareTo(other: Release) = compareValuesBy(this, other, Release::major, Release::minor, Release::patch)
 }
 
 private fun release(value: String): Release? {
     val parts = value.split('.')
     if (parts.size != 3) return null
-    val (major, minor, patch) = parts.map { it.toUIntOrNull() ?: return null }
+    val (major, minor, patch) = parts.map { it.toLongOrNull()?.takeIf { n -> n >= 0L } ?: return null }
     return Release(major, minor, patch)
 }
 
@@ -62,11 +62,13 @@ internal fun takeUpgradeTips(
 }
 
 @Composable
-internal fun UpgradeGuide(onOpenSettings: () -> Unit) {
+internal fun UpgradeGuide(blocked: Boolean, onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     val colors = UniSyncTheme.colors
     // Preserve the visible sheet across rotation without replaying it on a new launch.
     var ids by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    // Keep the saved selection alive while pairing or another dialog takes priority.
+    if (blocked) return
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (ids.isEmpty()) {
             ids = takeUpgradeTips(UniSyncPrefs.prefs(context), BuildConfig.VERSION_NAME).map { it.id }

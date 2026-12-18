@@ -25,7 +25,7 @@ export const desktopTips: readonly Tip[] = [
     id: "attachment-limit",
     changedIn: "0.9.0",
     title: "Choose an automatic download limit",
-    instruction: "In Settings → Sync & Privacy, set a custom size limit or turn it off to download attachments of any size.",
+    instruction: "In Settings → Sync & Privacy, choose text and attachments. Turn on the size limit to set a maximum, or turn it off for unlimited downloads.",
     Icon: DownloadIcon,
   },
   {
@@ -71,7 +71,7 @@ export function takeUpgradeTips(
   return tips.filter(({ changedIn }) => compare(seen, changedIn) < 0 && compare(changedIn, installed) <= 0);
 }
 
-export function useUpgradeGuide(status?: StatusDto) {
+export function useUpgradeGuide(status: StatusDto | undefined, blocked = false) {
   const [tips, setTips] = useState<readonly Tip[]>([]);
   const installed = status?.app_version;
   const device = status?.device_id;
@@ -79,7 +79,7 @@ export function useUpgradeGuide(status?: StatusDto) {
   const pairing = status?.nearby_pairing?.incoming;
 
   useEffect(() => {
-    if (!installed || !device || ready === undefined || (ready && pairing)) return;
+    if (!installed || !device || ready === undefined || (ready && (blocked || pairing))) return;
     const install = { app_version: installed, device_id: device, setup_completed: ready };
     function present() {
       // The main window can start hidden in the tray. Only consume tips on
@@ -101,9 +101,9 @@ export function useUpgradeGuide(status?: StatusDto) {
     document.addEventListener("visibilitychange", present);
     present();
     return stop;
-  }, [installed, device, ready, pairing]);
+  }, [installed, device, ready, pairing, blocked]);
 
-  return ready && !pairing && tips.length > 0
+  return ready && !blocked && !pairing && tips.length > 0
     ? <UpgradeDialog tips={tips} onDismiss={() => setTips([])} />
     : null;
 }

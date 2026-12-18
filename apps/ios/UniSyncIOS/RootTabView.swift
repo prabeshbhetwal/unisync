@@ -15,7 +15,8 @@ struct RootTabView: View {
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
-        let canShowGuide = scenePhase == .active && incomingPairing == nil && store.message == nil
+        let canShowGuide = scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true
+            && store.message == nil && alertMessage == nil
 
         TabView(selection: $tab) {
             ClipboardFeedView()
@@ -58,7 +59,7 @@ struct RootTabView: View {
             tab = target
             store.requestedTab = nil
         }
-        .onChange(of: store.nearbyPairing) { _, prompt in
+        .onChange(of: store.nearbyPairing, initial: true) { _, prompt in
             incomingPairing = prompt?.incoming == true ? prompt : nil
         }
         .overlay(alignment: .top) {
@@ -116,18 +117,20 @@ struct RootTabView: View {
             guard ready, upgradeGuide == nil else { return }
             upgradeGuide = UpgradeGuide.take(
                 installed: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                onboardingComplete: onboardingComplete
+                onboardingComplete: onboardingComplete,
+                deferUntilPresented: true
             )
         }
         .sheet(item: $upgradeGuide) { guide in
             UpgradeGuideView(guide: guide) { tab = 3 }
+                .onAppear { guide.markPresented() }
                 .tint(appearance.accent.fg(for: effectiveScheme))
         }
         .onChange(of: store.message, initial: true) { _, message in
             alertMessage = message
         }
         .alert("UniSync", isPresented: Binding(
-            get: { alertMessage != nil },
+            get: { alertMessage != nil && upgradeGuide == nil && incomingPairing == nil },
             set: { presented in
                 if !presented {
                     alertMessage = nil
@@ -143,7 +146,7 @@ struct RootTabView: View {
             Text(alertMessage ?? "")
         }
         .alert("Pair with \(incomingPairing?.device_name ?? "nearby device")?", isPresented: Binding(
-            get: { incomingPairing != nil },
+            get: { incomingPairing != nil && upgradeGuide == nil },
             set: { if !$0 { incomingPairing = nil } }
         ), presenting: incomingPairing) { prompt in
             Button("Approve") { store.respondToNearbyPairing(prompt, approve: true) }

@@ -14,6 +14,17 @@ final class UpgradeGuideTests: XCTestCase {
         XCTAssertNil(UpgradeGuide.take(installed: "0.9.0", onboardingComplete: true, defaults: defaults))
     }
 
+    func testInterruptedSheetIsEligibleUntilItAppears() {
+        func pending() -> UpgradeGuide? {
+            UpgradeGuide.take(installed: "0.9.0", onboardingComplete: true, defaults: defaults, deferUntilPresented: true)
+        }
+        XCTAssertNotNil(pending())
+        let retry = pending()
+        XCTAssertNotNil(retry)
+        retry?.markPresented(defaults: defaults)
+        XCTAssertNil(pending())
+    }
+
     func testLegacyProfileGetsOnlyMobileChangesOnce() {
         let guide = UpgradeGuide.take(installed: "0.9.0", onboardingComplete: true, defaults: defaults)
         XCTAssertEqual(guide?.tips.map(\.id), ["attachment-limit"])
