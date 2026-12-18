@@ -2223,14 +2223,15 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         plan: TeamDispatchPlan,
         versions: HashMap<Uuid, String>,
+        target: SpaceId,
     ) -> Result<TeamDispatchBatchReceipt, EngineError> {
-        self.dispatch_team_batch_inner(plan, Some(versions)).await
+        self.dispatch_team_batch_inner(plan, Some((versions, target))).await
     }
 
     async fn dispatch_team_batch_inner(
         self: &Arc<Self>,
         plan: TeamDispatchPlan,
-        versions: Option<HashMap<Uuid, String>>,
+        review: Option<(HashMap<Uuid, String>, SpaceId)>,
     ) -> Result<TeamDispatchBatchReceipt, EngineError> {
         let now = now_unix_ms();
         if plan.routes.is_empty() {
@@ -2283,16 +2284,18 @@ impl UniSyncEngine {
         // Freeze the whole batch before creating any receipts. A concurrent edit
         // must never substitute new bytes for a previously approved item ID.
         let mut sources = HashMap::with_capacity(unique_items.len());
+        let mut source_spaces = HashMap::with_capacity(unique_items.len());
         for &id in &unique_items {
             let (record, space) = self.storage.get_visible_item_with_space(id, now)?
                 .ok_or_else(|| EngineError::State("Clip unavailable. Review the selection.".into()))?;
-            if let Some(versions) = &versions {
+            if let Some((versions, _)) = &review {
                 if versions.get(&id) != Some(&Self::team_clip_review_version(&record, space))
                     || !self.item_in_active_space(id)?
                 {
                     return Err(EngineError::State("A clip changed. Review the selection again.".into()));
                 }
             }
+            source_spaces.insert(id, space);
             sources.insert(id, record);
         }
 
@@ -2426,7 +2429,10 @@ impl UniSyncEngine {
                     updated_at_ms: now,
                 };
                 self.storage.insert_team_dispatch(&dispatch_row)?;
-                self.storage.insert_team_dispatch_items(&item_rows)?;
+                self.storage.insert_dispatch_manifest(
+                    &item_rows,
+                    review.as_ref().map(|(_, target)| (&source_spaces, *target)),
+                )?;
 
                 self.team_runtime
                     .outgoing_dispatches
@@ -2524,11 +2530,21 @@ impl UniSyncEngine {
             self.fail_outgoing_dispatch(dispatch_id, "Incomplete manifest. Review and send again.");
             return;
         }
+        let Ok(reviewed) = self.storage.dispatch_review_spaces(dispatch_id) else {
+            self.fail_outgoing_dispatch(dispatch_id, "Cannot verify the original Spaces.");
+            return;
+        };
         for item in &items {
             let current = item.source_paste_id.and_then(|id| {
                 self.storage.get_visible_item_with_space(id, now_unix_ms()).ok().flatten()
             });
-            if current.is_none_or(|(record, _)| record.content_hash != item.content_hash) {
+            if current.is_none_or(|(record, space)| {
+                record.content_hash != item.content_hash || (!reviewed.is_empty()
+                    && reviewed.get(&item.item_index).is_none_or(|(source, target)| {
+                        *source != space || (self.get_spaces_state().work_safe
+                            && (space != SpaceId::Work || *target != SpaceId::Work))
+                    }))
+            }) {
                 self.fail_outgoing_dispatch(dispatch_id, "Source changed. Review and send again.");
                 return;
             }

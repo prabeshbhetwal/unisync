@@ -1018,7 +1018,7 @@ async fn execute_screened_dispatch(
     };
 
     let receipt = engine
-        .dispatch_reviewed_team_batch(core_plan, review.versions)
+        .dispatch_reviewed_team_batch(core_plan, review.versions, target_space)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1450,7 +1450,7 @@ async fn handle_retry(
     let eng_lookup = engine.clone();
     let (row, items, live_status, versions, target) = tokio::task::spawn_blocking(move || {
         let mut versions = HashMap::new();
-        let mut target = SpaceId::Work;
+        let mut target = None;
         let Some(row) = find_persisted_dispatch_row(&eng_lookup, dispatch_id)? else {
             return Err(format!("dispatch not found: {dispatch_uuid}"));
         };
@@ -1459,6 +1459,10 @@ async fn handle_retry(
             .list_dispatch_items(dispatch_id)
             .map_err(|e| e.to_string())?;
         if row.direction == TeamDispatchDirection::Outgoing {
+            let reviewed = eng_lookup
+                .storage()
+                .dispatch_review_spaces(dispatch_id)
+                .map_err(|_| "Cannot verify the original dispatch. Review and send again.")?;
             if items.len() != row.total_items as usize {
                 return Err(
                     "Incomplete dispatch manifest. Review the items and send again.".into(),
@@ -1477,13 +1481,16 @@ async fn handle_retry(
                     .map_err(|_| "Original clip unavailable")?
                     .space_id;
                 versions.insert(id, UniSyncEngine::team_clip_review_version(&source, space));
-                // A Personal source previously allowed without an override needs the
-                // Personal shield context. Never reuse a historical Shield exception.
+                // Never infer a destination from the current Space or reuse a Shield exception.
+                let &(original, destination) = reviewed
+                    .get(&item.item_index)
+                    .ok_or("The original Spaces are unavailable. Review and send again.")?;
+                if space != original || target.is_some_and(|previous| previous != destination) {
+                    return Err("A Space changed. Review the items and send again.".into());
+                }
+                target = Some(destination);
                 if item.sender_overridden_secret {
                     return Err("Review sensitive items again before sending.".into());
-                }
-                if space == SpaceId::Personal && eng_lookup.get_spaces_state().enabled {
-                    target = SpaceId::Personal;
                 }
                 if source.content_hash != item.content_hash {
                     return Err("A clip changed. Review the items and send again.".into());
@@ -1541,7 +1548,7 @@ async fn handle_retry(
         row.team_circle_id,
         base_ttl,
         ShieldPolicy::Strict,
-        target,
+        target.ok_or("Review the items and send again.")?,
         DispatchReview {
             overrides: HashSet::new(),
             versions,

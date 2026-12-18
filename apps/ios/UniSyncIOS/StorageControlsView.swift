@@ -223,6 +223,7 @@ struct StorageControlsView: View {
                 let result = try await MobileWorkspace.request("controls.clear_unpinned_local", [
                     "confirm": true, "token": confirmed.token
                 ])
+                store.purgeMaterializedClips()
                 store.refresh()
                 snapshot = try StorageSnapshot.decode(result["status"] as? [String: Any] ?? [:])
                 store.showToast("Cleared unpinned history from \(space) on this device.", kind: .success)
@@ -332,6 +333,7 @@ struct StorageControlsView: View {
                 budgetDraft = nil
                 store.showToast("Storage policy saved", kind: .success)
             case .clean:
+                store.purgeMaterializedClips()
                 store.refresh()
                 if response["wal_checkpointed"] as? Bool == true {
                     store.showToast("Storage cleanup complete", kind: .success)

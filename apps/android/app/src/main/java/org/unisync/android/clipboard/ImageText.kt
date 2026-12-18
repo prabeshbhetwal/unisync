@@ -50,6 +50,9 @@ internal object ImageText {
             return digest.digest().joinToString("") { "%02x".format(it) } == SHA256
         }
         if (!verified()) {
+            // Discard only invalid copies of the bundled model. Some file systems
+            // refuse the final atomic rename over an existing corrupt file.
+            atomic.delete()
             model.parentFile?.mkdirs()
             val out = atomic.startWrite()
             try {

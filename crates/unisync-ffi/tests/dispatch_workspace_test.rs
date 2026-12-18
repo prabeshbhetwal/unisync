@@ -1174,6 +1174,11 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
         .await
         .unwrap()
         .unwrap();
+    sender.set_spaces_enabled(true).unwrap();
+    sender
+        .set_active_space_scope(unisync_core::SpaceScope::Both)
+        .unwrap();
+    sender.set_clip_space(clip.id, SpaceId::Work).await.unwrap();
 
     let mut recv_events = recv.subscribe();
     let sent = dispatch::handle(
@@ -1253,6 +1258,20 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
     assert_eq!(receipt["state"], "Failed");
     assert_eq!(receipt["error"], "expired");
     assert_eq!(receipt["cancellable"], false);
+
+    // A move keeps the payload hash. The original route must still invalidate
+    // instead of silently reclassifying a Work destination as Personal.
+    assert_eq!(
+        sender.storage().dispatch_review_spaces(id).unwrap().get(&0),
+        Some(&(SpaceId::Work, SpaceId::Work))
+    );
+    sender
+        .set_clip_space(clip.id, SpaceId::Personal)
+        .await
+        .unwrap();
+    let moved = dispatch::handle(sender.clone(), "retry", json!({"dispatch_id":dispatch_id})).await;
+    assert!(moved.unwrap_err().contains("Space changed"));
+    sender.set_clip_space(clip.id, SpaceId::Work).await.unwrap();
 
     sender.delete_item(clip.id, true).await.unwrap();
     let retry = dispatch::handle(sender.clone(), "retry", json!({"dispatch_id":dispatch_id})).await;
