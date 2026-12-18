@@ -92,6 +92,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -953,6 +954,11 @@ internal class CopiedStackController(
     private val seededInitialIds = LinkedHashSet<String>()
     private val pendingInitialSeed = LinkedHashSet<String>()
 
+    // Keep the request until a current read returns. If a mutation overtakes a
+    // running read, its completion must still refresh the stack and open picker.
+    private data class StateRead(val id: Long, val pruneStale: Boolean)
+    private var pendingRead: StateRead? = null
+
     fun clearError() {
         _uiState.update { it.copy(error = null) }
     }
@@ -975,6 +981,7 @@ internal class CopiedStackController(
     fun clearSensitiveInMemoryState() {
         securityEpoch.incrementAndGet()
         mutationSeq.incrementAndGet()
+        pendingRead = null
         _liveMeta.value = emptyMap()
         _historyClips.value = emptyList()
         _uiState.update {
@@ -999,16 +1006,13 @@ internal class CopiedStackController(
         val unseededKeys = unseeded.map { it.lowercase(Locale.ROOT) }
         val epoch = securityEpoch.get()
         val seq = mutationSeq.incrementAndGet()
-        _uiState.update { it.copy(loading = true, error = null) }
+        _uiState.update { it.copy(loading = true, busy = true, error = null) }
         try {
             val stateRaw = transport.call(StackOps.STATE, CopiedStackCodec.encodeStateArgs(pruneStale = false))
             val envelope = CopiedStackCodec.parseStateResponse(stateRaw)
             if (!applyMutationEnvelopeIfCurrent(epoch, seq, envelope)) return
 
-            if (envelope.state.locked) {
-                _uiState.update { it.copy(loading = false) }
-                return
-            }
+            if (envelope.state.locked) return
 
             if (unseeded.isNotEmpty()) {
                 pendingInitialSeed.addAll(unseededKeys)
@@ -1025,38 +1029,56 @@ internal class CopiedStackController(
                     pendingInitialSeed.removeAll(unseededKeys.toSet())
                 }
             }
-
-            _uiState.update { it.copy(loading = false) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
-            _uiState.update { it.copy(loading = false) }
+        } finally {
+            finishMutation(epoch, seq)
         }
     }
 
+    // A bridge change can be caused by the current operation (for example, a
+    // blob download or stack.ack). Invalidate previews without cancelling the
+    // mutation, losing the initial selection, or interfering with its ticket.
     suspend fun refresh(pruneStale: Boolean = false) {
-        if (_uiState.value.busy) return
-        val read = readSeq.incrementAndGet()
+        pendingRead = StateRead(readSeq.incrementAndGet(), pruneStale || pendingRead?.pruneStale == true)
+        searchSeq.incrementAndGet()
+        _liveMeta.value = emptyMap()
+        _historyClips.value = emptyList()
+        _uiState.update { it.copy(pickerLoading = it.pickerOpen) }
+        if (!_uiState.value.busy) readPendingState()
+    }
+
+    private suspend fun finishMutation(epoch: Long, seq: Long) {
+        if (securityEpoch.get() != epoch || mutationSeq.get() != seq) return
+        _uiState.update { it.copy(busy = false, loading = false) }
+        readPendingState(keepError = _uiState.value.error)
+    }
+
+    private suspend fun readPendingState(keepError: String? = null) {
+        val read = pendingRead ?: return
         val epoch = securityEpoch.get()
         val seqSnapshot = mutationSeq.get()
         try {
-            val raw = transport.call(StackOps.STATE, CopiedStackCodec.encodeStateArgs(pruneStale = pruneStale))
-            if (readSeq.get() != read) return
+            val raw = transport.call(StackOps.STATE, CopiedStackCodec.encodeStateArgs(pruneStale = read.pruneStale))
+            if (!isCurrentRead(epoch, seqSnapshot, read.id)) return
             val envelope = CopiedStackCodec.parseStateResponse(raw)
-            if (!applyReadEnvelopeIfCurrent(epoch, seqSnapshot, envelope)) return
-            _uiState.update { it.copy(loading = false, error = null) }
+            pendingRead = null
+            applyEnvelope(envelope)
+            _uiState.update { it.copy(loading = false, error = if (envelope.state.locked) null else keepError) }
             if (!envelope.state.locked && _uiState.value.pickerOpen) {
                 refreshHistoryCache(epoch, query = _uiState.value.pickerQuery)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            if (readSeq.get() == read && securityEpoch.get() == epoch && mutationSeq.get() == seqSnapshot) {
+            if (isCurrentRead(epoch, seqSnapshot, read.id)) {
+                pendingRead = null
                 _liveMeta.value = emptyMap()
                 closePicker()
-                handleError(epoch, seqSnapshot, e)
                 _uiState.update { it.copy(loading = false) }
+                handleError(epoch, seqSnapshot, e)
             }
         }
     }
@@ -1122,9 +1144,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleCopyError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1175,9 +1195,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1204,9 +1222,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1234,9 +1250,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1261,9 +1275,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1288,9 +1300,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1312,9 +1322,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1336,9 +1344,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1389,9 +1395,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1436,9 +1440,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleCopyError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1462,9 +1464,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1488,9 +1488,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1518,9 +1516,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1545,9 +1541,7 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
@@ -1571,24 +1565,25 @@ internal class CopiedStackController(
         } catch (e: Throwable) {
             handleError(epoch, seq, e)
         } finally {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seq) {
-                _uiState.update { it.copy(busy = false) }
-            }
+            finishMutation(epoch, seq)
         }
     }
 
     suspend fun peekNext(): StackPeekResult? {
-        if (_uiState.value.session.locked) return null
+        if (_uiState.value.busy || pendingRead != null || _uiState.value.session.locked) return null
+        val read = readSeq.get()
         val epoch = securityEpoch.get()
         val seqSnapshot = mutationSeq.get()
         return try {
             val raw = transport.call(StackOps.PEEK, CopiedStackCodec.encodePeekArgs())
             val result = CopiedStackCodec.parsePeekResponse(raw)
-            if (applyReadEnvelopeIfCurrent(epoch, seqSnapshot, result.envelope)) result else null
+            if (!isCurrentRead(epoch, seqSnapshot, read)) return null
+            applyEnvelope(result.envelope)
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            if (securityEpoch.get() == epoch && mutationSeq.get() == seqSnapshot) {
+            if (isCurrentRead(epoch, seqSnapshot, read)) {
                 handleError(epoch, seqSnapshot, e)
             }
             null
@@ -1596,7 +1591,7 @@ internal class CopiedStackController(
     }
 
     private suspend fun refreshHistoryCache(expectedEpoch: Long, query: String) {
-        if (_uiState.value.session.locked) {
+        if (_uiState.value.session.locked || pendingRead != null) {
             _historyClips.value = emptyList()
             return
         }
@@ -1635,7 +1630,7 @@ internal class CopiedStackController(
         if (epoch != securityEpoch.get() || seq != mutationSeq.get()) return
         clipboardSink.feedbackReject()
         _liveMeta.value = emptyMap()
-        val state = runCatching { transport.call(StackOps.STATE) }.getOrNull()
+        val state = if (pendingRead == null) runCatching { transport.call(StackOps.STATE) }.getOrNull() else null
         if (epoch != securityEpoch.get() || seq != mutationSeq.get()) return
         if (state != null) runCatching { applyEnvelope(CopiedStackCodec.parseStateResponse(state)) }
         val message = when {
@@ -1656,15 +1651,8 @@ internal class CopiedStackController(
         return true
     }
 
-    private fun applyReadEnvelopeIfCurrent(
-        expectedEpoch: Long,
-        expectedSeq: Long,
-        envelope: ParsedStackEnvelope,
-    ): Boolean {
-        if (securityEpoch.get() != expectedEpoch || mutationSeq.get() != expectedSeq) return false
-        applyEnvelope(envelope)
-        return true
-    }
+    private fun isCurrentRead(epoch: Long, seq: Long, read: Long): Boolean =
+        securityEpoch.get() == epoch && mutationSeq.get() == seq && readSeq.get() == read
 
     private fun applyEnvelope(envelope: ParsedStackEnvelope) {
         if (envelope.state.locked) {
@@ -1679,7 +1667,7 @@ internal class CopiedStackController(
                     error = null,
                 )
             }
-        } else {
+        } else if (pendingRead == null) {
             _liveMeta.value = envelope.liveMetaByEntryId
             _uiState.update { it.copy(session = envelope.state, error = null) }
         }
@@ -1690,6 +1678,7 @@ internal class CopiedStackController(
         _historyClips.value = emptyList()
         _uiState.update {
             it.copy(
+                loading = false,
                 busy = false,
                 session = it.session.redactedLocked(reason),
                 pickerOpen = false,
@@ -1707,10 +1696,14 @@ internal class CopiedStackController(
             val lockEpoch = securityEpoch.incrementAndGet()
             val lockSeq = mutationSeq.incrementAndGet()
             scrubLockedState(CopiedStackCodec.extractLockedReason(error))
+            // The lock recovery read also satisfies any queued invalidation.
+            val read = readSeq.incrementAndGet()
+            pendingRead = null
             runCatching {
                 val stateRaw = transport.call(StackOps.STATE, CopiedStackCodec.encodeStateArgs(false))
-                val env = CopiedStackCodec.parseStateResponse(stateRaw)
-                applyMutationEnvelopeIfCurrent(lockEpoch, lockSeq, env)
+                if (isCurrentRead(lockEpoch, lockSeq, read)) {
+                    applyEnvelope(CopiedStackCodec.parseStateResponse(stateRaw))
+                }
             }
         } else {
             _uiState.update { it.copy(error = CopiedStackCodec.friendlyErrorMessage(error)) }
@@ -1791,23 +1784,20 @@ internal fun CopiedStackScreenBody(
     val liveMeta by controller.liveMeta.collectAsState()
     val historyClips by controller.historyClips.collectAsState()
     val pendingDeletes by PendingDeletes.pending.collectAsState()
-    val bridgeVersion by UniSyncBridge.stateVersion.collectAsState()
+    val initialVersion = remember(controller) { UniSyncBridge.stateVersion.value }
     val listState = rememberLazyListState()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var lastObservedVersion by remember { mutableLongStateOf(bridgeVersion) }
     var overflowExpanded by remember { mutableStateOf(false) }
 
     val normalizedInitialIds = remember(initialIds) { normalizeClipIds(initialIds) }
-    LaunchedEffect(normalizedInitialIds) {
+    LaunchedEffect(controller, normalizedInitialIds) {
         controller.initialize(normalizedInitialIds)
     }
 
-    var pausedSinceResume by remember { mutableStateOf(false) }
-    LaunchedEffect(bridgeVersion, pausedSinceResume) {
-        if (pausedSinceResume) return@LaunchedEffect
-        if (bridgeVersion != lastObservedVersion) {
-            lastObservedVersion = bridgeVersion
-            controller.refresh(pruneStale = false)
+    var pausedSinceResume by remember(controller) { mutableStateOf(false) }
+    LaunchedEffect(controller) {
+        UniSyncBridge.stateVersion.collectLatest { version ->
+            if (!pausedSinceResume && version != initialVersion) controller.refresh()
         }
     }
 
@@ -3104,7 +3094,7 @@ internal fun stackOtpTitle(code: String?, masked: Boolean, expired: Boolean): St
 private fun buildItemTitle(ref: StackEntryRef, meta: StackItemMeta?, nowMs: Long): String {
     if (ref.workSafeHidden) return "Hidden in this Space"
     if (ref.stale || !ref.available) return "Clip removed from clipboard history"
-    if (meta == null) return "Clip ${ref.clipId.take(8)}"
+    if (meta == null) return "Queued clip"
     if (meta.isOtp) {
         return stackOtpTitle(
             meta.previewText,
