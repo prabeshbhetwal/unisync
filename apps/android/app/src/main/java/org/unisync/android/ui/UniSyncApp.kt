@@ -152,6 +152,10 @@ fun UniSyncApp(
 
         LaunchedEffect(requestedTab) {
             when (requestedTab) {
+                UniSyncForegroundService.TAB_CAPTURE -> {
+                    tabOrdinal = AppTab.CAPTURE.ordinal
+                    onConsumeRequestedTab()
+                }
                 UniSyncForegroundService.TAB_SEND -> {
                     tabOrdinal = AppTab.SEND.ordinal
                     onConsumeRequestedTab()

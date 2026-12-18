@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
+### Added
+- On Android 12 and later, open **Capture → Shizuku capture** to sync new text and supported images in the background while keeping your usual keyboard. This optional feature works in the primary profile with Shizuku running in ADB mode. You must approve shell access and restart Shizuku after a reboot.
+- The UniSync notification shows when Shizuku capture needs attention. Manual capture and **Share → UniSync** remain available.
+
 ## [0.9.1] - 2026-12-18
 
 ### Fixed

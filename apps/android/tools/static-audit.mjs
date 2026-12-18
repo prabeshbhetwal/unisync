@@ -169,6 +169,14 @@ function addDecl(pkg, name, kind, file, sig = "") {
   m.set(key, { file, kind, name });
 }
 
+// Generated Binder interfaces are JVM declarations too, even before Gradle runs.
+for (const file of walk(join(mainDir, "aidl"), ".aidl")) {
+  const aidl = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "");
+  const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(aidl)?.[1];
+  const name = /^\s*(?:oneway\s+)?interface\s+(\w+)\s*\{/m.exec(aidl)?.[1];
+  if (pkg && name) addDecl(pkg, name, "interface", file);
+}
+
 for (const file of ktFiles) {
   const raw = readFileSync(file, "utf8");
   const code = lexKotlin(file, raw);
@@ -217,7 +225,7 @@ const KOTLIN_DEFAULT_TYPES = new Set([
   "Any", "Array", "Boolean", "Byte", "Char", "CharSequence", "Comparable", "Double", "Enum", "Float", "Int", "Long",
   "Nothing", "Number", "Pair", "Triple", "Short", "String", "Throwable", "Unit", "List", "Map", "Set", "MutableList",
   "MutableMap", "MutableSet", "Collection", "Iterable", "Regex", "RegexOption", "Result", "Exception",
-  "RuntimeException", "Math", "System", "Thread", "Runnable", "Suppress", "Deprecated", "OptIn", "Volatile",
+  "RuntimeException", "UnsupportedOperationException", "Math", "System", "Thread", "Runnable", "Suppress", "Deprecated", "OptIn", "Volatile",
   "Synchronized", "JvmStatic", "JvmField", "ByteArray", "IntArray", "Function", "Lazy", "StringBuilder", "Locale",
   "UnsatisfiedLinkError", "NoSuchElementException", "IllegalStateException", "IllegalArgumentException", "Void",
   "ArrayList", "HashMap", "MutableCollection", "Sequence", "CharRange", "IntRange", "Annotation", "SuppressWarnings", "Override",

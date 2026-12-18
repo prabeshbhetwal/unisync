@@ -12,8 +12,8 @@ android {
         applicationId = "org.unisync.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.9.1"
+        versionCode = 17
+        versionName = "0.10.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -58,6 +58,7 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         compose = true
         buildConfig = true
     }
@@ -71,6 +72,9 @@ android {
 }
 
 dependencies {
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
     // Pinned to latest versions compatible with compileSdk 35 & AGP 8.7.3 (newer releases require SDK 36 / AGP 8.9+).

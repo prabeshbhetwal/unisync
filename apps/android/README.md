@@ -10,14 +10,46 @@ tap **Sync Clipboard** in Quick Settings or **Capture** in the UniSync notificat
 while the copy is still available. Use Share if Gallery does not grant access to the copy.
 
 [Android 10 and later](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data)
-limit clipboard reads to the focused app or the selected keyboard. For automatic capture
-while Gallery has focus, keep the phone unlocked, select **UniSync Clipboard Keyboard**
-as the current keyboard, and keep **Automatic clipboard sync** and **Background sync** on.
-The UniSync keyboard is a clipboard picker with no typing keys. Switching back to another
-keyboard ends this access. Download limits apply after capture.
+limit ordinary clipboard reads to the focused app or selected keyboard. For automatic
+capture with the UniSync keyboard, select **UniSync Clipboard Keyboard** and keep the
+phone unlocked with **Automatic clipboard sync** and **Background sync** on. Switching
+back to a typing keyboard ends this access. The optional Shizuku feature below lets
+you keep a typing keyboard. Download limits apply after capture.
 
 Gallery can offer several versions of a photo. UniSync can use a JPEG offered for a HEIC
 photo. If only an unsupported format is available, UniSync keeps it as a file.
+
+## Background capture with Samsung Keyboard or another keyboard
+
+Shizuku capture is off by default. It requires the primary user profile on Android 12
+or later and Shizuku 13 or newer in ADB mode. Shizuku grants UniSync broad shell
+privileges. Enable this only if you trust both apps. Other apps may copy private
+information without marking it sensitive.
+
+1. Install and start [Shizuku](https://shizuku.rikka.app/guide/setup/) using wireless
+   debugging or USB debugging. Use the ADB option even on a rooted phone.
+2. Enable **Automatic clipboard sync** in UniSync settings. In **Capture**, start
+   **Background sync**, enable **Shizuku capture** and approve the access request.
+   If permission was denied, allow UniSync under **Authorized applications** in Shizuku.
+3. Wait for **Active**, then copy new text or a photo in Gallery while unlocked.
+   Check the paired Mac's history and paste with **⌘V**. No keyboard switch is needed.
+4. Restart Shizuku after rebooting the phone. UniSync reconnects when Shizuku is
+   available again. To stop, disable **Shizuku capture** in Capture. To revoke shell
+   access as well, remove UniSync from Shizuku's authorized apps.
+
+The helper listens for new copies only. It skips locked, sensitive and UniSync-originated
+clips. It accepts one text item (up to 24,576 UTF-16 code units) or one readable JPEG,
+PNG, BMP or TIFF up to 16 MiB. The provider must grant access to the copied content.
+For other formats, restricted images, multiple files or longer text, use **Share → UniSync**.
+Automatic pasting into the Android clipboard still follows the normal Android access rules.
+
+### Device verification
+
+With Samsung Keyboard selected, verify a new text copy and a Gallery JPEG on the paired
+desktop without opening UniSync on the phone. Check that another copy during a download
+wins, that a marked-sensitive test clip is skipped, and that disabling either sync switch
+prevents new imports. Stop Shizuku and check the notification and manual tile. Restart it
+and verify that only a fresh copy syncs. Repeat after a reboot and with permission revoked.
 
 ## Project layout
 

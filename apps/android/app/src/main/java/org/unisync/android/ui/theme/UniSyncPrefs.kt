@@ -77,6 +77,7 @@ object UniSyncPrefs {
     const val KEY_ONBOARDING_DONE = "onboardingDone"
     const val KEY_GUIDE_VERSION = "onboarding.guideVersion"
     const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
+    const val KEY_SHIZUKU_CAPTURE = "shizukuCapture"
     const val KEY_AUTO_CAPTURE_ON_OPEN = "autoCaptureOnOpen"
     const val KEY_LOCAL_ONLY_DELETES = "localOnlyDeletes"
     const val KEY_RELAY_URL = "relayUrl"
@@ -124,6 +125,9 @@ object UniSyncPrefs {
 
     fun automaticClipboardSync(context: Context): Boolean =
         prefs(context).getBoolean(KEY_AUTOMATIC_CLIPBOARD_SYNC, true)
+
+    fun shizukuCapture(context: Context): Boolean =
+        getBoolean(context, KEY_SHIZUKU_CAPTURE, false)
 
     fun setAutomaticClipboardSync(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_AUTOMATIC_CLIPBOARD_SYNC, enabled).apply()
@@ -299,6 +303,8 @@ class UniSyncPrefsState(private val appContext: Context) {
         private set
     var automaticClipboardSync by mutableStateOf(UniSyncPrefs.automaticClipboardSync(appContext))
         private set
+    var shizukuCapture by mutableStateOf(UniSyncPrefs.shizukuCapture(appContext))
+        private set
     var autoCaptureOnOpen by mutableStateOf(UniSyncPrefs.autoCaptureOnOpen(appContext))
         private set
     var localOnlyDeletes by mutableStateOf(
@@ -340,6 +346,11 @@ class UniSyncPrefsState(private val appContext: Context) {
     fun updateAutomaticClipboardSync(value: Boolean) {
         automaticClipboardSync = value
         UniSyncPrefs.setAutomaticClipboardSync(appContext, value)
+    }
+
+    fun updateShizukuCapture(value: Boolean) {
+        shizukuCapture = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_SHIZUKU_CAPTURE, value)
     }
 
     fun updateAutoCaptureOnOpen(value: Boolean) {

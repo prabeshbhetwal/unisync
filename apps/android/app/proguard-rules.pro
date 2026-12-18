@@ -39,6 +39,8 @@
 -keep class com.google.zxing.** { *; }
 
 # Keep Android service/activity/receiver entry points referenced from manifest
+# Shizuku loads this Binder implementation from our APK by name in a separate process.
+-keep class org.unisync.android.shizuku.bridge.ClipboardUserService { *; }
 -keep class org.unisync.android.ui.MainActivity { *; }
 -keep class org.unisync.android.ui.ShareActivity { *; }
 -keep class org.unisync.android.ui.ClipboardGrabActivity { *; }

@@ -1,0 +1,305 @@
+package org.unisync.android.shizuku.bridge
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.res.AssetFileDescriptor
+import android.net.Uri
+import android.os.DeadObjectException
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.PersistableBundle
+import android.os.Process
+import android.os.SystemClock
+import android.text.SpannableString
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowProcess
+import org.unisync.android.clipboard.OWN_CLIP_EXTRA
+import org.unisync.android.clipboard.SENSITIVE_EXTRA
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34, 35])
+class ClipboardBridgeTest {
+    private val app = RuntimeEnvironment.getApplication()
+    private val clipboard = app.getSystemService(ClipboardManager::class.java)
+    private val photo = Uri.parse("content://gallery.example/42")
+    private var unlocked = true
+    private var opened = 0
+    private var beforeReturn: () -> Unit = {}
+    private val callback = Callback()
+    private val monitor = ClipboardMonitor(
+        clipboard = { clipboard },
+        unlocked = { unlocked },
+        openImage = {
+            opened++
+            beforeReturn()
+            if (it.uri == photo) {
+                val file = File(app.cacheDir, "fixture").apply { writeText("fixture") }
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            } else null
+        },
+        now = SystemClock::uptimeMillis // Robolectric uses uptime for setPrimaryClip.
+    )
+
+    @After
+    fun cleanUp() = monitor.stop()
+
+    @Test
+    fun reservedTransactionAndNoAppProcessFallback() {
+        assertEquals(16777115, IClipboardBridge.Stub.TRANSACTION_destroy)
+        assertFalse(ClipboardUserService().start(callback))
+    }
+
+    @Test
+    fun shellUsesItsOwnAppOpsAndProviderAttribution() {
+        val shell = "com.android.shell"
+        ShadowProcess.setUid(Process.SHELL_UID)
+        shadowOf(app.packageManager).installPackage(PackageInfo().apply {
+            packageName = shell
+            applicationInfo = ApplicationInfo().apply {
+                packageName = shell
+                uid = Process.SHELL_UID
+            }
+            requestedPermissions = arrayOf("android.permission.READ_CLIPBOARD_IN_BACKGROUND")
+            requestedPermissionsFlags = intArrayOf(PackageInfo.REQUESTED_PERMISSION_GRANTED)
+        })
+        val context = ShellContext.create()
+        assertEquals(shell, context.opPackageName)
+        assertEquals(shell, context.attributionSource.packageName)
+        assertEquals(Process.SHELL_UID, context.attributionSource.uid)
+        assertNull(context.attributionTag)
+        assertNotNull(context.newClipboardManager())
+        assertFalse(ClipboardUserService().start(callback)) // shell itself is not the UniSync client
+    }
+
+    @Test
+    fun onlyChangesAfterRegistrationAndNoClassificationReplay() {
+        copy(ClipData.newPlainText(null, "old"))
+        assertTrue(monitor.start(callback))
+        assertTrue(monitor.start(callback))
+        assertTrue(callback.deliveries.isEmpty())
+        clipboard.setPrimaryClip(ClipData.newPlainText(null, "same timestamp as registration"))
+        assertTrue(callback.deliveries.isEmpty())
+        val fresh = ClipData.newHtmlText("untrusted label", SpannableString("new"), "<b>new</b>")
+        copy(fresh)
+        clipboard.setPrimaryClip(fresh)
+        val received = callback.deliveries.single()
+        assertEquals(fresh.description.timestamp, received.description.timestamp)
+        assertNull(received.description.label)
+        assertEquals("new", received.getItemAt(0).text)
+        assertEquals("<b>new</b>", received.getItemAt(0).htmlText)
+        assertNull(callback.descriptor)
+        monitor.stop()
+        assertNull(callback.recipient)
+        copy(ClipData.newPlainText(null, "after stop"))
+        assertEquals(1, callback.deliveries.size)
+    }
+
+    @Test
+    fun oldDeathCannotEndReplacementAndNewDeathRemovesListener() {
+        assertTrue(monitor.start(callback))
+        val oldRecipient = checkNotNull(callback.recipient)
+        val replacement = Callback()
+        assertTrue(monitor.start(replacement))
+        assertNull(callback.recipient)
+        oldRecipient.binderDied()
+        copy(ClipData.newPlainText(null, "replacement"))
+        assertEquals(1, replacement.deliveries.size)
+        checkNotNull(replacement.recipient).binderDied()
+        assertNull(replacement.recipient)
+        copy(imageClip())
+        assertEquals(0, opened)
+        assertTrue(callback.deliveries.isEmpty())
+    }
+
+    @Test
+    fun failedDeliveryAndDeadClientRegistrationUnsubscribe() {
+        callback.dead = true
+        assertFalse(monitor.start(callback))
+        copy(imageClip())
+        assertEquals(0, opened)
+        callback.dead = false
+        assertTrue(monitor.start(callback))
+        callback.dead = true
+        copy(imageClip())
+        assertNull(callback.recipient)
+        copy(imageClip())
+        assertEquals(1, opened)
+        assertTrue(callback.deliveries.isEmpty())
+    }
+
+    @Test
+    fun lockedSensitiveAndOwnClipsAreRejectedBeforeImageOpen() {
+        assertTrue(monitor.start(callback))
+        unlocked = false
+        copy(imageClip())
+        unlocked = true
+        for (flag in listOf(SENSITIVE_EXTRA, OWN_CLIP_EXTRA)) {
+            copy(imageClip().apply {
+                description.extras = PersistableBundle().apply { putBoolean(flag, true) }
+            })
+            copy(imageClip().apply {
+                description.extras = PersistableBundle().apply { putString(flag, "true") }
+            })
+            copy(imageClip().apply {
+                addItem(ClipData.Item(Intent().putExtra(flag, true)))
+            })
+            val nested = imageClip().apply {
+                description.extras = PersistableBundle().apply { putBoolean(flag, true) }
+            }
+            copy(ClipData.newIntent(null, Intent().apply { clipData = nested }))
+        }
+        assertTrue(callback.deliveries.isEmpty())
+        assertEquals(0, opened)
+    }
+
+    @Test
+    fun explicitGrantRequiredForEachRepresentationAndAfterOpen() {
+        val requested = mutableListOf<String>()
+        val image = ImageCandidate(photo, advertised = true)
+        fun miss(type: String): AssetFileDescriptor? {
+            requested += type
+            return null
+        }
+        assertNull(image.openGrantedImage({ false }, ::miss))
+        assertTrue(requested.isEmpty())
+        assertNull(image.copy(advertised = false).openGrantedImage({ true }, ::miss))
+        assertEquals(listOf("image/*"), requested)
+        requested.clear()
+        assertNull(image.openGrantedImage({ true }, ::miss))
+        assertEquals(listOf("image/*", "*/*"), requested)
+        requested.clear()
+        assertNull(image.openGrantedImage({ requested.isEmpty() }, ::miss))
+        assertEquals(listOf("image/*"), requested)
+
+        val file = File(app.cacheDir, "asset").apply { writeText("fixture") }
+        for (revoked in listOf(true, false)) {
+            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val fd = pfd.fileDescriptor
+            var grant = true
+            val result = image.openGrantedImage({ grant }) {
+                grant = !revoked
+                // Either a revoked whole file or a still-granted subrange must be closed.
+                AssetFileDescriptor(pfd, if (revoked) 0L else 1L, 2L)
+            }
+            assertNull(result)
+            assertFalse(fd.valid())
+        }
+    }
+
+    @Test
+    fun aLockOrStopWhileOpeningAnImageDiscardsIt() {
+        assertTrue(monitor.start(callback))
+        beforeReturn = { unlocked = false }
+        copy(imageClip())
+        unlocked = true
+        beforeReturn = { monitor.stop() }
+        copy(imageClip())
+        assertEquals(2, opened)
+        assertTrue(callback.deliveries.isEmpty())
+    }
+
+    @Test
+    fun onlyFirstImageIsSentWithDescriptorAndNoIntentOrCaption() {
+        assertTrue(monitor.start(callback))
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            setDataAndType(photo, "image/jpeg")
+            putExtra(Intent.EXTRA_TEXT, "private metadata")
+        }
+        val source = ClipData.newPlainText("label", "filename").apply {
+            addItem(ClipData.Item(intent))
+            addItem(ClipData.Item(Uri.parse("content://gallery.example/43")))
+            description.extras = PersistableBundle().apply { putString("arbitrary", "ignored") }
+        }
+        copy(source)
+        val clip = callback.deliveries.single()
+        assertEquals(1, opened)
+        assertEquals(1, clip.itemCount)
+        assertNull(clip.description.extras)
+        assertNull(clip.description.label)
+        assertNull(clip.getItemAt(0).intent)
+        assertNull(clip.getItemAt(0).text)
+        assertEquals(photo, clip.getItemAt(0).uri)
+        assertTrue(callback.wasOpen)
+        assertFalse(checkNotNull(callback.descriptor).valid())
+    }
+
+    @Test
+    fun noFallbackToCaptionOrExtraIfGrantFails() {
+        assertTrue(monitor.start(callback))
+        val noGrant = Uri.parse("content://other.example/id")
+        copy(ClipData(null, arrayOf("image/png"), ClipData.Item("caption", null, noGrant)))
+        copy(ClipData.newIntent(null, Intent().putExtra(Intent.EXTRA_STREAM, photo)))
+        assertEquals(1, opened)
+        assertTrue(callback.deliveries.isEmpty())
+        beforeReturn = { throw SecurityException() }
+        copy(imageClip())
+        assertTrue(callback.deliveries.isEmpty())
+        copy(ClipData.newPlainText(null, "later"))
+        assertEquals(1, callback.deliveries.size)
+    }
+
+    @Test
+    fun noFilePathsCrossUserAuthoritiesOrOversizeBinderPayloads() {
+        for (value in listOf("file:///secret", "content://10@media/file", "content://10%40media/file",
+            "content:///no-authority", "content://a/" + "x".repeat(4096), "data:image/png;base64,AA")
+        ) {
+            assertNull(selectClip(ClipData.newRawUri(null, Uri.parse(value))))
+        }
+        assertNull(selectClip(ClipData.newPlainText(null, "x".repeat(32 * 1024))))
+        val trimmed = selectClip(ClipData.newHtmlText(null, "short", "x".repeat(32 * 1024)))
+        assertNotNull(trimmed)
+        assertNull(trimmed!!.clip.getItemAt(0).htmlText)
+        val plain = selectClip(ClipData.newPlainText(null, photo.toString()))!!
+        assertNull(plain.image)
+        assertEquals(photo.toString(), plain.clip.getItemAt(0).text)
+        assertEquals(0L, plain.clip.description.timestamp)
+    }
+
+    private fun copy(clip: ClipData) {
+        SystemClock.sleep(2)
+        clipboard.setPrimaryClip(clip)
+    }
+
+    private fun imageClip() = ClipData(null, arrayOf("image/jpeg"), ClipData.Item(photo))
+
+    private class Callback : IClipboardCallback.Stub() {
+        val deliveries = mutableListOf<ClipData>()
+        var recipient: IBinder.DeathRecipient? = null
+        var descriptor: java.io.FileDescriptor? = null
+        var wasOpen = false
+        var dead = false
+
+        override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+            if (dead) throw DeadObjectException()
+            this.recipient = recipient
+        }
+
+        override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean {
+            if (this.recipient !== recipient) return false
+            this.recipient = null
+            return true
+        }
+
+        override fun onClip(clip: ClipData, image: ParcelFileDescriptor?) {
+            if (dead) throw DeadObjectException()
+            descriptor = image?.fileDescriptor
+            wasOpen = descriptor?.valid() == true
+            deliveries += clip
+        }
+    }
+}
