@@ -14,6 +14,10 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        exclusiveContent {
+            forRepository { maven("https://jitpack.io") }
+            filter { includeModule("cz.adaptech.tesseract4android", "tesseract4android") }
+        }
         google()
         if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
             maven("https://maven-central.storage-download.googleapis.com/maven2/")
