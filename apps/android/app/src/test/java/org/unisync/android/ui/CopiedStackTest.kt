@@ -1,6 +1,7 @@
 package org.unisync.android.ui
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -489,6 +490,112 @@ class CopiedStackTest {
     }
 
     @Test
+    fun invalidationsDuringReverseScrubBothCachesUntilOneFreshRead() = runBlocking {
+        val clips = mutableListOf(syntheticClip("clip-1", "Synthetic first"), syntheticClip("clip-2", "Synthetic second"))
+        val backend = FakeStackBackendTransport(clips)
+        val controller = CopiedStackController(backend, FakeClipboardSink(), FakeHistorySource(clips))
+        controller.initialize(clips.map { it.id })
+        controller.openPicker()
+        assertEquals(2, controller.liveMeta.value.size)
+        assertEquals(2, controller.historyClips.value.size)
+
+        // Hold a response containing clip-1 after the backend has already reversed the queue.
+        val release = CompletableDeferred<Unit>()
+        backend.onReply = { if (it == StackOps.REVERSE) release.await() }
+        val reverse = async(start = CoroutineStart.UNDISPATCHED) { controller.reverseOrder() }
+        assertFalse(reverse.isCompleted)
+        backend.deleteClip(clips.removeAt(0).id)
+        controller.refresh()
+        controller.refresh()
+        assertTrue(controller.uiState.value.busy)
+        assertTrue(controller.liveMeta.value.isEmpty())
+        assertTrue(controller.historyClips.value.isEmpty())
+        assertEquals(1, backend.calls.count { it.first == StackOps.STATE })
+
+        var stillScrubbed = false
+        backend.onStateCall = {
+            stillScrubbed = controller.liveMeta.value.isEmpty() && controller.historyClips.value.isEmpty()
+        }
+        release.complete(Unit)
+        reverse.await()
+        assertTrue(stillScrubbed)
+        assertEquals(2, backend.calls.count { it.first == StackOps.STATE })
+        assertFalse(controller.uiState.value.busy)
+        val entries = controller.uiState.value.session.entries
+        assertEquals(listOf("clip-2", "clip-1"), entries.map { it.clipId })
+        assertTrue(entries.last().stale)
+        assertFalse(controller.liveMeta.value.values.any { it.previewText == "Synthetic first" })
+        assertEquals(listOf("clip-2"), controller.historyClips.value.map { it.id })
+    }
+
+    @Test
+    fun reorderOvertakingARefreshReloadsHistoryAndDiscardsTheOlderState() = runBlocking {
+        val clips = mutableListOf(syntheticClip("clip-1", "Synthetic first"), syntheticClip("clip-2", "Synthetic second"))
+        val backend = FakeStackBackendTransport(clips)
+        val controller = CopiedStackController(backend, FakeClipboardSink(), FakeHistorySource(clips))
+        controller.initialize(clips.map { it.id })
+        controller.openPicker()
+        backend.onReply = {
+            if (it == StackOps.STATE) {
+                backend.onReply = null
+                backend.deleteClip(clips.removeAt(0).id)
+                controller.reorderByIndex(fromIndex = 1, toIndex = 0)
+            }
+        }
+        controller.refresh()
+        assertEquals(3, backend.calls.count { it.first == StackOps.STATE })
+        val entries = controller.uiState.value.session.entries
+        assertEquals(listOf("clip-2", "clip-1"), entries.map { it.clipId })
+        assertTrue(entries.last().stale)
+        assertEquals(listOf("clip-2"), controller.historyClips.value.map { it.id })
+        assertFalse(controller.uiState.value.pickerLoading)
+    }
+
+    @Test
+    fun bootstrapInvalidationsRefreshAfterSeedingWithoutReplayingTheSelection() = runBlocking {
+        val clip = syntheticClip("clip-1", "Synthetic first")
+        val backend = FakeStackBackendTransport(listOf(clip))
+        val controller = CopiedStackController(backend, FakeClipboardSink(), FakeHistorySource(emptyList()))
+        var stillScrubbed = false
+        backend.onReply = { operation ->
+            if (operation == StackOps.STATE && backend.calls.size == 1) controller.refresh()
+            if (operation == StackOps.LOAD) {
+                backend.deleteClip(clip.id)
+                controller.refresh()
+                backend.onStateCall = { stillScrubbed = controller.liveMeta.value.isEmpty() }
+            }
+        }
+        controller.initialize(listOf(clip.id))
+        assertEquals(listOf(StackOps.STATE, StackOps.LOAD, StackOps.STATE), backend.calls.map { it.first })
+        assertTrue(stillScrubbed)
+        assertTrue(controller.uiState.value.session.entries.single().stale)
+        assertFalse(controller.uiState.value.loading)
+        assertFalse(controller.uiState.value.busy)
+        controller.initialize(listOf(clip.id))
+        assertEquals(1, backend.calls.count { it.first == StackOps.LOAD })
+    }
+
+    @Test
+    fun invalidationDuringPasteStillValidatesAndAcknowledgesExactlyOnce() = runBlocking {
+        val clip = syntheticClip("clip-1", "Synthetic first")
+        val backend = FakeStackBackendTransport(listOf(clip))
+        val sink = FakeClipboardSink()
+        val controller = CopiedStackController(backend, sink, FakeHistorySource(emptyList()))
+        controller.initialize(listOf(clip.id))
+        backend.onReply = {
+            if (it == StackOps.PASTE_NEXT || it == StackOps.ACK) controller.refresh()
+        }
+        controller.pasteNext()
+        assertEquals(1, sink.staged.size)
+        assertEquals(1, controller.uiState.value.session.stagedCount)
+        assertEquals(0, controller.uiState.value.session.count)
+        assertEquals(
+            listOf(StackOps.PASTE_NEXT, StackOps.VALIDATE, StackOps.ACK, StackOps.STATE),
+            backend.calls.drop(2).map { it.first },
+        )
+    }
+
+    @Test
     fun lockSafeClearingScrubsInMemoryStateAndDropsStaleInFlightRefresh() = runBlocking {
         val c1 = syntheticClip("clip-1", "Confidential synthetic text")
         val c2 = syntheticClip("clip-2", "Second synthetic text")
@@ -745,6 +852,7 @@ class CopiedStackTest {
         val calls = mutableListOf<Pair<String, JSONObject>>()
         var nextError: Throwable? = null
         var onStateCall: (suspend () -> Unit)? = null
+        var onReply: (suspend (String) -> Unit)? = null
 
         fun deleteClip(clipId: String) {
             clipsById.remove(clipId)
@@ -766,7 +874,7 @@ class CopiedStackTest {
             if (operation == StackOps.STATE) {
                 onStateCall?.invoke()
             }
-            return when (operation) {
+            val response = when (operation) {
                 StackOps.STATE -> JSONObject().put("state", stateJson())
                 StackOps.LOAD -> handleLoad(args)
                 StackOps.ENQUEUE -> handleEnqueue(args)
@@ -796,6 +904,8 @@ class CopiedStackTest {
                 StackOps.PRUNE -> handlePrune()
                 else -> throw IllegalArgumentException("invalid_op: $operation")
             }
+            onReply?.invoke(operation)
+            return response
         }
 
         private fun requireUnlocked() {
