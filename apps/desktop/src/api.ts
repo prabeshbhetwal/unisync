@@ -1555,21 +1555,19 @@ export const api = {
   setDeviceSpaceRole: (deviceId: string, role: DeviceSpaceRole) =>
     invoke<SpacesStateDto>("set_device_space_role", { deviceId, role }),
 
-  upsertSpaceRoutingRule: (rule: SpaceRoutingRuleDto) =>
-    invokeWithFallback<SpacesStateDto>(
-      "upsert_space_routing_rule",
-      { rule },
-      () => {
-        const exists = fallbackState.spaces.routing_rules.some((r) => r.rule_id === rule.rule_id);
-        const routing_rules = exists
-          ? fallbackState.spaces.routing_rules.map((r) => (r.rule_id === rule.rule_id ? rule : r))
-          : [...fallbackState.spaces.routing_rules, rule];
-        fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
-        saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
-        emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
-        return { ...fallbackState.spaces };
-      },
-    ),
+  upsertSpaceRoutingRule: async (rule: SpaceRoutingRuleDto) => {
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      return invoke<SpacesStateDto>("upsert_space_routing_rule", { rule });
+    }
+    const rules = fallbackState.spaces.routing_rules;
+    const routing_rules = rules.some(r => r.rule_id === rule.rule_id)
+      ? rules.map(r => r.rule_id === rule.rule_id ? rule : r)
+      : [...rules, rule];
+    fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
+    saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
+    emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
+    return { ...fallbackState.spaces };
+  },
 
   // --- Sequential Paste Stack (FIFO / LIFO · CD-04, CD-07) ---
   getPasteStackState: () =>

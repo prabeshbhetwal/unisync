@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
 import { api, getDeviceTint, getDeviceTintSlot } from "./api";
@@ -862,6 +862,7 @@ export function SettingsModal({
   const [rulePattern, setRulePattern] = useState("");
   const [ruleTarget, setRuleTarget] = useState<SpaceId>("work");
   const [addingRule, setAddingRule] = useState(false);
+  const rulePatternInput = useRef<HTMLInputElement>(null);
 
   // Clipboard download policy
   const policyState: ClipboardDownloadPolicyState = status.clipboard_download_policy ?? {
@@ -996,6 +997,8 @@ export function SettingsModal({
 
   async function handleAddSpaceRule() {
     if (!canAddRule) return;
+    const field = rulePatternInput.current;
+    const restoreFocus = field?.form?.contains(document.activeElement);
     setAddingRule(true);
     try {
       const rule: SpaceRoutingRuleDto = {
@@ -1014,6 +1017,10 @@ export function SettingsModal({
       notify("Couldn't add routing rule", String(err));
     } finally {
       setAddingRule(false);
+      // Disabling a focused submit button can send focus to the document.
+      if (restoreFocus) requestAnimationFrame(() => {
+        if (document.activeElement === document.body && field?.isConnected) field.focus();
+      });
     }
   }
 
@@ -1373,6 +1380,7 @@ export function SettingsModal({
                       </div>
 
                       <input
+                        ref={rulePatternInput}
                         type="text"
                         aria-label="Routing match pattern"
                         autoComplete="off"

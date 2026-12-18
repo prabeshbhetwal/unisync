@@ -1882,6 +1882,11 @@ kbd {
 .retention-card form {
   align-items: end;
 }
+.retention-card input,
+.retention-card .btn {
+  min-width: 0;
+  width: 100%;
+}
 .attachment-limit-form {
   display: flex;
   flex-wrap: wrap;
