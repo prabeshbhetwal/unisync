@@ -1229,6 +1229,30 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
     .expect_err("re-cancelling terminal dispatch must error");
     assert!(second_cancel.contains("terminal state"));
 
+    // Expiry is persisted by the retention worker without a streaming callback.
+    // A stale in-memory receipt must not hide a newer terminal state.
+    let id = unisync_protocol::DispatchId(Uuid::parse_str(&dispatch_id).unwrap());
+    assert!(sender
+        .storage()
+        .update_team_dispatch_status(
+            id,
+            unisync_core::TeamDispatchStatus::Expired,
+            None,
+            cancel_res["updated_at_ms"].as_u64().unwrap() + 10,
+        )
+        .unwrap());
+    let refreshed = dispatch::handle(
+        sender.clone(),
+        "receipts",
+        json!({"batch_id":sent["batch_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        refreshed["batches"][0]["device_receipts"][0]["state"],
+        "Expired"
+    );
+
     sender.delete_item(clip.id, true).await.unwrap();
     let retry = dispatch::handle(sender.clone(), "retry", json!({"dispatch_id":dispatch_id})).await;
     assert!(retry.unwrap_err().contains("unavailable"));

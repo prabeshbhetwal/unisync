@@ -2548,6 +2548,23 @@ impl UniSyncEngine {
     // Cross-Device Mutations (Delete, Pin, Tag, Edit, OCR)
     // -------------------------------------------------------------------------
 
+    /// Commit only the reviewed local selection. Keep routing fixed through the
+    /// transaction, then notify local views without queuing remote deletions.
+    pub fn clear_unpinned_local(&self, token: &str) -> Result<usize, EngineError> {
+        let hlc = self.clock.tick();
+        let ids = {
+            let state = self.spaces_runtime.state.read().expect("spaces lock");
+            self.storage.clear_unpinned_local(&state, token, hlc)?
+        };
+        for &item_id in &ids {
+            let _ = self.events.send(EngineEvent::ItemMutated(PasteMutation::Delete { item_id, hlc }));
+        }
+        if !ids.is_empty() {
+            self.replica_wake.notify_one();
+        }
+        Ok(ids.len())
+    }
+
     pub async fn delete_item(
         self: &Arc<Self>,
         item_id: Uuid,

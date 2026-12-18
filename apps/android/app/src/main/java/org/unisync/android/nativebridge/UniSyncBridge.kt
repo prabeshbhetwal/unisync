@@ -416,6 +416,7 @@ object UniSyncBridge {
             operation == "stack.ack" || operation == "shelf.spaces.set" ||
             operation == "shelf.clip.pin" || operation == "shelf.clip.action" ||
             operation == "controls.run_gc" || operation == "controls.clear_finished_transfers" ||
+            operation == "controls.clear_unpinned_local" ||
             operation == "backup.restore" || operation == "inbox.promote" || operation == "workspace.sync"
         ) bumpStateVersion()
         return data
