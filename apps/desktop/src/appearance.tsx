@@ -178,6 +178,18 @@ export function useAppearance({ theme, accent, density }: Appearance) {
   }, [theme, accent, density]);
 }
 
+// The main window owns the cache. Its optimistic selection can be newer than
+// a native save acknowledgement received by an overlay.
+export function overlayAppearance(raw: unknown, storage: Pick<Storage, "getItem"> | null = defaultBrowserStorage()): Appearance {
+  try {
+    const cached = storage?.getItem(APPEARANCE_STORAGE_KEY);
+    if (cached) return normalizeAppearance(JSON.parse(cached));
+  } catch {
+    // A window without shared storage can still use native events.
+  }
+  return normalizeAppearance(raw);
+}
+
 export function useSyncedAppearance(): Appearance {
   const [appearance, setAppearance] = useState<Appearance>(() => readCachedAppearance());
 
@@ -188,16 +200,14 @@ export function useSyncedAppearance(): Appearance {
     let receivedLiveUpdate = false;
 
     const applyIncoming = (raw: unknown, isLive: boolean) => {
-      const normalized = normalizeAppearance(raw);
+      if (disposed) return;
+      const normalized = overlayAppearance(raw);
       if (isLive) {
         receivedLiveUpdate = true;
       } else if (receivedLiveUpdate) {
         return;
       }
-      writeCachedAppearance(normalized);
-      if (!disposed) {
-        setAppearance((prev) => (sameAppearance(prev, normalized) ? prev : normalized));
-      }
+      setAppearance((prev) => (sameAppearance(prev, normalized) ? prev : normalized));
     };
 
     const unlistenPromise = api.onAppearanceChanged((next) => {

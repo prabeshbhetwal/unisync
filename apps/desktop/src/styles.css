@@ -1476,6 +1476,7 @@ kbd {
   color: var(--us-accent-on-solid);
 }
 .list-row:hover .row-chk,
+.row-chk:focus-visible,
 .has-selection .row-chk,
 .row-chk.on {
   width: 16px;
@@ -2787,6 +2788,10 @@ kbd {
 .qs-card.selected {
   border-color: var(--us-accent-solid);
   box-shadow: 0 0 0 2px var(--us-accent-ring), 0 0 16px var(--us-accent-glow), var(--shadow-card);
+}
+.qs-card.selected.focused {
+  outline: 2px solid var(--ink-1);
+  outline-offset: 2px;
 }
 .qs-card.ctx-target {
   border-color: var(--accent-ring);

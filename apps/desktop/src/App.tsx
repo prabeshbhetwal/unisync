@@ -843,7 +843,7 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     const applyIncoming = (raw: unknown, isLive: boolean) => {
-      if (isLive && pendingAppearanceWrites.current > 0) return;
+      if (disposed || (isLive && pendingAppearanceWrites.current > 0)) return;
       if (!isLive && appearanceDirtyRef.current) return;
       if (isLive) {
         appearanceDirtyRef.current = true;
@@ -2255,7 +2255,7 @@ export default function App() {
       <div className="aether-app">
         <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
           <header className="top-bar">
-            <div className="brand"><BrandPrismMark size={20} /> UniSync</div>
+            <div className="brand"><Brand size={20} /> UniSync</div>
           </header>
           <main className="veil-stage">
             <div className="veil-card" id="privacyVeilCard">
@@ -2751,7 +2751,7 @@ export default function App() {
                                   )}
                                   {item.is_pinned && <PinIcon size={10} active color="var(--ink-3)" />}
                                 </div>
-                                <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)", marginTop: 1, display: "flex", alignItems: "center", gap: 4 }}>
+                                <div className="mono trunc" style={{ fontSize: 9.5, color: isActive || isChecked ? "var(--ink-2)" : "var(--ink-3)", marginTop: 1, display: "flex", alignItems: "center", gap: 4 }}>
                                   {spacesState.enabled && effectiveSpaceScope === "both" && (
                                     <span className={`dot ${itemSpace === "work" ? "work" : ""}`} style={{ width: 5, height: 5, boxShadow: "none" }} />
                                   )}

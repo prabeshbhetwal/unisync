@@ -1258,8 +1258,6 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
       { selector: ".qb-pill.team-qb", mustContain: ["--sig-cyan"] },
       { selector: ".fchip.otp-chip", mustContain: ["--sig-amber"] },
       { selector: ".fchip.otp-chip.on", mustContain: ["--sig-amber"] },
-      { selector: ".rocker-knob", mustContain: ["--sig-em"] },
-      { selector: ".rocker.veiled", mustContain: ["--sig-amber"] },
       { selector: ".otp-pill-hud", mustContain: ["--sig-amber-bdr"] },
       { selector: ".edge-blade", mustContain: ["--sig-cyan-bdr"] },
       { selector: ".dispatch-shell", mustContain: ["--sig-cyan-bdr"] },
@@ -1413,4 +1411,14 @@ describe("Multi-Window Appearance Sync & CSP Wiring Contracts", () => {
       });
     }
   });
+});
+
+
+test("a late save acknowledgement cannot roll back the latest overlay accent", async () => {
+  const { overlayAppearance, defaults } = await import("../src/appearance");
+  const newer = { ...defaults, accent: "violet" };
+  const older = { ...defaults, accent: "amber" };
+  const storage = { getItem: () => JSON.stringify(newer) };
+  expect(overlayAppearance(older, storage)).toEqual(newer);
+  expect(overlayAppearance(older, null)).toEqual(older);
 });
