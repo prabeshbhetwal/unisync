@@ -88,6 +88,7 @@ class UniSyncForegroundService : Service() {
     private var receiverRegistered = false
     private var reconnectDebounceJob: Job? = null
     private var engineJob: Job? = null
+    private var engineAttempt = -1L
     private val incomingPasteQueue = IncomingPasteQueue()
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -167,9 +168,11 @@ class UniSyncForegroundService : Service() {
             )
         }.isSuccess
         if (!promoted) {
-            clearPendingStart()
-            mutableEngineState.value = EngineState.FAILED
-            stopSelf()
+            synchronized(Companion) {
+                clearPendingStart()
+                if (!stoppedByUser.get()) mutableEngineState.value = EngineState.FAILED
+                stopSelf()
+            }
             return
         }
 
@@ -370,11 +373,14 @@ class UniSyncForegroundService : Service() {
             return START_NOT_STICKY
         }
         if (!promoted) return START_NOT_STICKY
-        if (!acceptStart(engineReady)) {
+        val attempt = acceptStart(engineReady)
+        if (attempt == null) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (engineJob?.isActive != true) {
+        if (engineJob?.isActive != true || (!engineReady && engineAttempt != attempt)) {
+            engineJob?.cancel()
+            engineAttempt = attempt
             engineJob = scope.launch(Dispatchers.Main.immediate) {
                 val ready = withContext(nativeLifecycleDispatcher) {
                     val dataDir = profileDirectory(this@UniSyncForegroundService)
@@ -403,8 +409,11 @@ class UniSyncForegroundService : Service() {
                     started
                 }
                 if (!ready) {
-                    mutableEngineState.value = EngineState.FAILED
-                    stopSelf()
+                    synchronized(Companion) {
+                        if (attempt == stopGeneration &&
+                            mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.FAILED)
+                        ) stopSelf()
+                    }
                     return@launch
                 }
                 engineReady = true
@@ -650,6 +659,8 @@ class UniSyncForegroundService : Service() {
         // Suppress duplicate requests briefly, then allow retry even if Android
         // discarded the first request without a lifecycle callback.
         private var pendingUntil = 0L
+        // An earlier native start can finish after Stop and a new start request.
+        private var stopGeneration = 0L
 
         @Synchronized
         private fun clearPendingStart() {
@@ -657,11 +668,11 @@ class UniSyncForegroundService : Service() {
         }
 
         @Synchronized
-        private fun acceptStart(engineReady: Boolean): Boolean {
+        private fun acceptStart(engineReady: Boolean): Long? {
             clearPendingStart()
-            if (stoppedByUser.get()) return false
+            if (stoppedByUser.get()) return null
             mutableEngineState.value = if (engineReady) EngineState.READY else EngineState.STARTING
-            return true
+            return stopGeneration
         }
 
         @Synchronized
@@ -669,11 +680,12 @@ class UniSyncForegroundService : Service() {
             if (mutableEngineState.value != EngineState.FAILED) {
                 mutableEngineState.value = EngineState.STOPPED
             }
-            clearPendingStart()
+            // An explicit restart may already be queued for the next instance.
         }
 
         @Synchronized
         private fun markStopped() {
+            stopGeneration++
             stoppedByUser.set(true)
             clearPendingStart()
             mutableEngineState.value = EngineState.STOPPED

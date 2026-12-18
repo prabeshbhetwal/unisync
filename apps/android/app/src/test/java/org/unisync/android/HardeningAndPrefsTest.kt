@@ -442,6 +442,9 @@ class HardeningAndPrefsTest {
         assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
         assertTrue(UniSyncForegroundService.start(context))
         assertNotNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedService)
+        service.onDestroy()
+        assertTrue(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedService)
     }
 
     @Test
