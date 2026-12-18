@@ -5,6 +5,7 @@ import UIKit
 final class ShareViewController: UIViewController {
     private let model = ShareExtensionModel()
     private let appearance = UniSyncAppearance()
+    private var finishing = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -35,16 +36,29 @@ final class ShareViewController: UIViewController {
     }
 
     private func cancelExtension() {
-        model.cancelAndCleanup()
-        extensionContext?.cancelRequest(withError: NSError(
-            domain: NSCocoaErrorDomain,
-            code: NSUserCancelledError,
-            userInfo: [NSLocalizedDescriptionKey: "Cancelled sharing to UniSync."]
-        ))
+        guard !finishing else { return }
+        finishing = true
+        let delivery = model.cancelAndCleanup()
+        Task {
+            // The host can suspend us immediately after cancelRequest. Release the profile first.
+            await delivery?.value
+            extensionContext?.cancelRequest(withError: NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSUserCancelledError,
+                userInfo: [NSLocalizedDescriptionKey: "Cancelled sharing to UniSync."]
+            ))
+        }
     }
 
     private func completeExtension() {
+        guard !finishing else { return }
+        finishing = true
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if !finishing && (isBeingDismissed || isMovingFromParent) { model.cancelAndCleanup() }
     }
 }
 
@@ -220,10 +234,11 @@ final class ShareExtensionModel: ObservableObject {
         tags.removeAll { $0 == value }
     }
 
-    func cancelAndCleanup() {
+    @discardableResult
+    func cancelAndCleanup() -> Task<Void, Never>? {
         activeDeliveryTask?.cancel()
-        activeDeliveryTask = nil
         cleanupGuard.discardNow()
+        return activeDeliveryTask
     }
 
     func commitAndAttemptDelivery() {
@@ -267,6 +282,7 @@ final class ShareExtensionModel: ObservableObject {
                 }.value
             } catch {
                 SharedImportQueue.discardStagingDirectory(for: entry.id)
+                guard !Task.isCancelled else { return }
                 let feedback = UINotificationFeedbackGenerator()
                 feedback.notificationOccurred(.error)
                 self.phase = .failed("Could not save shared content to the queue: \(error.localizedDescription)")
@@ -324,7 +340,7 @@ final class ShareExtensionModel: ObservableObject {
 
         phase = .sending("Connecting to your Circle…")
 
-        return await Task.detached(priority: .userInitiated) {
+        let delivery = Task.detached(priority: .userInitiated) {
             // Retry briefly in case the host app was just minimized and is finishing releasing ownership.
             var acquiredLock: DataDirOwnerLock?
             for attempt in 0..<6 {
@@ -350,6 +366,8 @@ final class ShareExtensionModel: ObservableObject {
             }
 
             let bridge = UniSyncIOSBridge.shared
+            // The host retries for 4.75s. Reserve time for Rust's 2s runtime shutdown.
+            let deadline = ContinuousClock.now + .milliseconds(2500)
             var engineStarted = false
             defer {
                 if engineStarted {
@@ -359,6 +377,7 @@ final class ShareExtensionModel: ObservableObject {
             }
 
             do {
+                try Task.checkCancellation()
                 _ = bridge.registerSharedKeychainVault()
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profileDir),
                    !receipt.referencesRebased {
@@ -370,6 +389,7 @@ final class ShareExtensionModel: ObservableObject {
                         UniSyncSharedContainer.markMigrationReferencesRebased(in: profileDir)
                     }
                 }
+                try Task.checkCancellation()
                 let startResponse = bridge.start(
                     dataDir: profileDir.path,
                     deviceName: deviceName,
@@ -377,6 +397,7 @@ final class ShareExtensionModel: ObservableObject {
                 )
                 let _: NativeStart = try SharedNativeCapture.decode(startResponse)
                 engineStarted = true
+                try Task.checkCancellation()
             } catch {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return .queued(
@@ -385,16 +406,23 @@ final class ShareExtensionModel: ObservableObject {
                 )
             }
 
-            return await Self.deliverClipboardEntry(entry: entry, profileDir: profileDir, bridge: bridge)
-        }.value
+            return await Self.deliverClipboardEntry(entry: entry, profileDir: profileDir, bridge: bridge, deadline: deadline)
+        }
+        return await withTaskCancellationHandler {
+            await delivery.value
+        } onCancel: {
+            delivery.cancel()
+        }
     }
 
     private nonisolated static func deliverClipboardEntry(
         entry: SharedQueueEntry,
         profileDir: URL,
-        bridge: UniSyncIOSBridge
+        bridge: UniSyncIOSBridge,
+        deadline: ContinuousClock.Instant
     ) async -> ShareOutcomeKind {
-        guard let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
+        guard !Task.isCancelled, ContinuousClock.now < deadline,
+              let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
             return .queued(
                 title: "Queued for UniSync",
                 detail: "Saved in the UniSync queue and awaiting handoff."
@@ -403,6 +431,7 @@ final class ShareExtensionModel: ObservableObject {
 
         let captureResult: SharedNativeCapture.CaptureBatchResult
         do {
+            try Task.checkCancellation()
             captureResult = try SharedNativeCapture.captureClipboardEntry(
                 claimed,
                 profileDirectory: profileDir,
@@ -418,8 +447,13 @@ final class ShareExtensionModel: ObservableObject {
             )
         }
 
-        let initialStatus = SharedNativeCapture.decodeStatus(bridge.status())
-        let remotePeers = (initialStatus?.peers ?? []).filter { !$0.is_self }
+        let unconfirmed = ShareOutcomeKind.queued(
+            title: "Saved to history",
+            detail: "Delivery could not be confirmed. Open UniSync to check sync status."
+        )
+        guard !Task.isCancelled, ContinuousClock.now < deadline,
+              let initialStatus = SharedNativeCapture.decodeStatus(bridge.status()) else { return unconfirmed }
+        let remotePeers = initialStatus.peers.filter { !$0.is_self }
         if remotePeers.isEmpty {
             return .queued(
                 title: "Saved to history · Waiting for a device",
@@ -434,34 +468,27 @@ final class ShareExtensionModel: ObservableObject {
             )
         }
 
+        guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
         _ = bridge.refreshConnectivity()
 
         let remotePeerIDs = Set(remotePeers.map(\.device_id))
         var peerNamesByID: [String: String] = Dictionary(uniqueKeysWithValues: remotePeers.map { ($0.device_id, $0.device_name) })
-        var allAcknowledged = false
         var acknowledgedDeviceIDs: Set<String> = []
 
         // Poll durable replica ACKs for EVERY newly captured item ID before claiming delivery.
-        let deadline = Date().addingTimeInterval(7.0)
-        while Date() < deadline && !Task.isCancelled {
+        while ContinuousClock.now < deadline && !Task.isCancelled {
             var everyItemAcked = true
             var unionAcked: Set<String> = []
             for itemID in captureResult.capturedItemIDs {
-                if let status: NativeClipboardDeliveryStatus = try? SharedNativeCapture.decode(
-                    bridge.clipboardDeliveryStatus(itemID)
-                ) {
-                    let remoteAcks = status.acknowledged_device_ids.filter { remotePeerIDs.contains($0) || remotePeerIDs.isEmpty }
-                    if remoteAcks.isEmpty {
-                        everyItemAcked = false
-                    } else {
-                        unionAcked.formUnion(remoteAcks)
-                    }
-                } else {
-                    everyItemAcked = false
-                }
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
+                guard let status: NativeClipboardDeliveryStatus = try? SharedNativeCapture.decode(
+                    captureResult.deliveryStatus(itemID, bridge: bridge)
+                ) else { return unconfirmed }
+                let remoteAcks = status.acknowledged_device_ids.filter { remotePeerIDs.contains($0) }
+                if remoteAcks.isEmpty { everyItemAcked = false }
+                unionAcked.formUnion(remoteAcks)
             }
             if everyItemAcked && !unionAcked.isEmpty {
-                allAcknowledged = true
                 acknowledgedDeviceIDs = unionAcked
                 if let refreshed = SharedNativeCapture.decodeStatus(bridge.status()) {
                     for peer in refreshed.peers where !peer.is_self {
@@ -470,15 +497,10 @@ final class ShareExtensionModel: ObservableObject {
                 }
                 break
             }
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(until: min(deadline, ContinuousClock.now + .milliseconds(300)), clock: .continuous)
         }
 
-        guard allAcknowledged else {
-            return .queued(
-                title: "Saved to history · Waiting for a device",
-                detail: "Saved to your UniSync clipboard history, but delivery was not acknowledged by a paired device before the Share Sheet timed out. Open UniSync when a device is online to finish syncing."
-            )
-        }
+        guard !acknowledgedDeviceIDs.isEmpty else { return unconfirmed }
 
         let names = acknowledgedDeviceIDs
             .map { peerNamesByID[$0] ?? String($0.prefix(8)) }
