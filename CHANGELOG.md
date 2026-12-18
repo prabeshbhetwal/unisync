@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
+### Added
+- Right-click a clip or a selection in desktop history to see the actions available for those items.
+- In Full Size, zoom and pan, select an area, then copy the crop or extract text from just that area.
+- After an upgrade, a short guide introduces new or changed features available on that device. It skips tips you have already seen.
+
+### Changed
+- Scroll down in desktop history to load older clips. The selection count follows the clips currently loaded.
+- Automatic attachment downloads start at 100 MB on new desktop and mobile profiles. In Sync & Privacy, choose a custom limit or switch it off for unlimited downloads by size. Use **Apply to all paired devices** to share the rule. Existing saved preferences are preserved.
+- **Hide content** and **Show content** replace Live and Veil in the main window. Hiding content leaves capture and sync settings unchanged.
+
+### Fixed
+- Selecting a downloaded screenshot now shows it immediately, including when you return to it. Windows can preview TIFF screenshots from a Mac even when the original filename ends in .png.
+- The desktop header and Windows installer use the UniSync app icon. Highlight colours apply to interactive controls, and settings buttons line up with their fields.
+- Personal sync continues with older compatible peers. Update suggestions are dismissible. Features that need a newer peer are handled separately.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added
