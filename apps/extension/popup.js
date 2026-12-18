@@ -1484,6 +1484,8 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+let updateRequest = 0;
+
 function renderUpdateBanner(info) {
   const banner = $("update-banner");
   if (!banner) return;
@@ -1497,6 +1499,11 @@ function renderUpdateBanner(info) {
   if (info && info.updateAvailable && safeHref) {
     $("update-banner-text").textContent = `UniSync v${info.latestVersion} available`;
     $("update-download-link").href = safeHref;
+    $("dismiss-update").onclick = () => {
+      updateRequest++;
+      banner.hidden = true;
+      void extension.storage.local.set({ unisync_dismissed_update: info.latestVersion }).catch(() => {});
+    };
     banner.hidden = false;
   } else {
     banner.hidden = true;
@@ -1504,15 +1511,19 @@ function renderUpdateBanner(info) {
 }
 
 if ($("check-updates")) {
+  void sendRuntimeMessage({ type: "CHECK_UPDATES", automatic: true })
+    .then(info => { if (updateRequest === 0) renderUpdateBanner(info); })
+    .catch(() => {});
   $("check-updates").onclick = () => {
     void guard(async () => {
       const btn = $("check-updates");
       const labelSpan = btn.querySelector("span") || btn;
+      const request = ++updateRequest;
       btn.disabled = true;
       labelSpan.textContent = "Checking…";
       try {
         const res = await sendRuntimeMessage({ type: "CHECK_UPDATES" });
-        renderUpdateBanner(res);
+        if (request === updateRequest) renderUpdateBanner(res);
         if (!res?.ok) {
           toast(`Update check: ${res?.error || "failed"}`);
         } else if (res.updateAvailable) {
@@ -1562,7 +1573,7 @@ void guard(async () => {
   renderSpaceBar();
 
   const state = await message("GET_STATE");
-  renderUpdateBanner(state?.lastUpdateCheck);
+
   linked = Boolean(state?.desktopActive);
   status();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });

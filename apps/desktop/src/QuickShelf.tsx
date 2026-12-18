@@ -946,6 +946,22 @@ export function QuickShelf({
     setDragTargetDevId(null);
   };
 
+  const syncSelection = async (ids: string[], device: DeviceTabDto) => {
+    if (device.is_self) return;
+    let confirmed = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        if (await api.syncClipToPeer(id, device.device_id)) confirmed++;
+      } catch {
+        failed++;
+      }
+    }
+    const pending = ids.length - confirmed - failed;
+    showToast(`${device.display_name} · ${confirmed} confirmed · ${pending} pending${failed ? ` · ${failed} unavailable` : ""}`);
+    onRefresh?.();
+  };
+
   // Drag-onto-device-tab beam handler
   const handleTabDrop = (e: DragEvent<HTMLButtonElement>, targetDev: DeviceTabDto) => {
     e.preventDefault();
@@ -955,11 +971,9 @@ export function QuickShelf({
     if (clipIdsRaw) {
       try {
         const ids = JSON.parse(clipIdsRaw) as string[];
-        showToast(
-          targetDev.online
-            ? `Beaming ${ids.length} clip${ids.length === 1 ? "" : "s"} → ${targetDev.display_name}`
-            : `Queued ${ids.length} clip${ids.length === 1 ? "" : "s"} for ${targetDev.display_name} (offline)`,
-        );
+        if (Array.isArray(ids) && ids.length && ids.every(id => typeof id === "string")) {
+          void syncSelection(ids, targetDev);
+        }
       } catch {
         // ignore parse error
       }
@@ -967,7 +981,7 @@ export function QuickShelf({
     }
     const droppedFiles = Array.from(e.dataTransfer.files || []);
     if (droppedFiles.length > 0) {
-      showToast(`Initiating QUIC transfer (${droppedFiles.length} file${droppedFiles.length === 1 ? "" : "s"}) → ${targetDev.display_name}`);
+      showToast("Use Transfers to send files to this device");
     }
   };
 
@@ -1429,12 +1443,12 @@ export function QuickShelf({
                   ))}
                 </div>
               </div>
-              {selectedIds.length > 0 && (
+              {!ctxMenu.device.is_self && selectedIds.length > 0 && (
                 <button
                   type="button"
                   className="dropdown-item"
                   onClick={() => {
-                    showToast(`Beaming ${selectedIds.length} clips → ${ctxMenu.device.display_name}`);
+                    void syncSelection(selectedIds, ctxMenu.device);
                     setCtxMenu(null);
                   }}
                 >

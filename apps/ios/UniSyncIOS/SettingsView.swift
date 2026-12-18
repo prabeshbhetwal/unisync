@@ -113,7 +113,6 @@ struct SettingsView: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                #if UNISYNC_SIDELOAD_UPDATER
                 Section("Software Updates") {
                     Button {
                         store.checkForUpdates()
@@ -133,13 +132,18 @@ struct SettingsView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
+                        #if UNISYNC_SIDELOAD_UPDATER
                         if info.update_available, let url = info.download_url {
                             Button("Download Update") { store.openUpdateRelease(url) }
                         }
+                        #else
+                        if info.update_available, let releases = URL(string: "https://github.com/prabeshbhetwal/unisync/releases/latest") {
+                            Link("View release notes", destination: releases)
+                        }
+                        #endif
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-                #endif
 
                 Section("About UniSync") {
                     LabeledContent("License", value: "GPL-3.0")

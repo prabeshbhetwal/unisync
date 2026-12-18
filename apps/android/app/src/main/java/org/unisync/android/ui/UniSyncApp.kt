@@ -78,6 +78,8 @@ import org.unisync.android.clipboard.saveAttachment
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.UpdateCheckInfo
+import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.E2eeStatusChip
@@ -90,6 +92,7 @@ import org.unisync.android.ui.screens.ClipboardScreen
 import org.unisync.android.ui.screens.OnboardingScreen
 import org.unisync.android.ui.screens.SendFilesScreen
 import org.unisync.android.ui.screens.SettingsScreen
+import org.unisync.android.ui.screens.SOFTWARE_UPDATES_INDEX
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.ClipFilter
 import org.unisync.android.ui.state.FileAction
@@ -101,6 +104,9 @@ import org.unisync.android.ui.state.promotePasteItemInList
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
+
+internal fun UpdateCheckInfo.shouldPrompt(dismissedVersion: String?): Boolean =
+    updateAvailable && latestVersion.isNotBlank() && currentVersion != latestVersion && latestVersion != dismissedVersion
 
 /** Top-level destinations (Clipboard · Transfers · Circle · Capture · Settings) with filled & outlined icons. */
 enum class AppTab(val label: String) {
@@ -387,9 +393,27 @@ private fun MainScaffold(
         )
     }
 
+    val releasePrefs = remember(context) { UniSyncPrefs.prefs(context) }
+    var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
+    var dismissedVersion by remember {
+        mutableStateOf(releasePrefs.getString("dismissedUpdateVersion", null))
+    }
+    var lastCheck by remember { mutableLongStateOf(0L) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        scope.launch(Dispatchers.IO) {
-            runCatching { UniSyncBridge.refreshConnectivity() }
+        if (UniSyncForegroundService.resumeIfAllowed(context)) {
+            scope.launch(Dispatchers.IO) {
+                if (UniSyncForegroundService.awaitEngine()) {
+                    runCatching { UniSyncBridge.refreshConnectivity() }
+                }
+            }
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastCheck >= 86_400_000L) {
+            lastCheck = now
+            scope.launch {
+                val info = withContext(Dispatchers.IO) { UniSyncBridge.checkForUpdates().getOrNull() }
+                if (info != null) updateInfo = info
+            }
         }
     }
 
@@ -505,12 +529,32 @@ private fun MainScaffold(
     Scaffold(
         containerColor = c.surface.canvas,
         topBar = {
-            UniSyncTopBar(
-                chip = chip,
-                scrolled = isScrolled,
-                onChipClick = { showEncryption = true },
-                onCaptureNow = actions::captureNow
-            )
+            Column {
+                UniSyncTopBar(
+                    chip = chip,
+                    scrolled = isScrolled,
+                    onChipClick = { showEncryption = true },
+                    onCaptureNow = actions::captureNow
+                )
+                updateInfo?.takeIf {
+                    tab != AppTab.SETTINGS && it.shouldPrompt(dismissedVersion)
+                }?.let { info ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("UniSync v${info.latestVersion} available", Modifier.weight(1f), color = c.text.primary)
+                        TextButton(onClick = {
+                            settingsListState.requestScrollToItem(SOFTWARE_UPDATES_INDEX)
+                            onTabChange(AppTab.SETTINGS)
+                        }) { Text("Review") }
+                        TextButton(onClick = {
+                            dismissedVersion = info.latestVersion
+                            releasePrefs.edit().putString("dismissedUpdateVersion", info.latestVersion).apply()
+                        }) { Text("Not now") }
+                    }
+                }
+            }
         },
         bottomBar = {
             if (!useRail) {
@@ -663,6 +707,8 @@ private fun MainScaffold(
                                 filterOrdinal = ClipFilter.CODES.ordinal
                                 onTabChange(AppTab.CLIPBOARD)
                             },
+                            initialUpdate = updateInfo,
+                            onUpdateChecked = { updateInfo = it },
                             listState = settingsListState
                         )
                     }

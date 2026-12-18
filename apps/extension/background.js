@@ -90,6 +90,26 @@ function parseAppcastForBrowser(xmlText) {
   return best;
 }
 
+// The popup can reopen many times a day. Keep network I/O off the vault queue.
+async function automaticUpdateNotice() {
+  const storage = extension.storage.local;
+  const { unisync_last_update_check: last, unisync_update_attempt: attempt } =
+    await storage.get(["unisync_last_update_check", "unisync_update_attempt"]);
+  const current = extension.runtime.getManifest().version;
+  const cached = last?.currentVersion === current && last.feedUrl === DEFAULT_APPCAST_URL
+    ? last : null;
+  let info = cached;
+  const now = Date.now();
+  if ((!cached || now - cached.checkedAt >= 86_400_000) &&
+      (!attempt || now - attempt >= 3_600_000)) {
+    await storage.set({ unisync_update_attempt: now });
+    const result = await checkSparkleUpdates();
+    if (result.ok) info = result;
+  }
+  const { unisync_dismissed_update: dismissed } = await storage.get("unisync_dismissed_update");
+  return info?.updateAvailable && info.latestVersion !== dismissed ? info : null;
+}
+
 async function checkSparkleUpdates(customUrl) {
   const currentVersion = extension.runtime.getManifest().version;
   const feedUrl = customUrl ? validateHttpsUrl(customUrl) : DEFAULT_APPCAST_URL;
@@ -116,23 +136,14 @@ async function checkSparkleUpdates(customUrl) {
     }
     const xml = await resp.text();
     const latest = parseAppcastForBrowser(xml);
-    if (!latest) {
-      return {
-        ok: true,
-        currentVersion,
-        latestVersion: currentVersion,
-        updateAvailable: false,
-        feedUrl,
-      };
-    }
-    const updateAvailable = compareSemver(latest.version, currentVersion) > 0;
+    const updateAvailable = !!latest && compareSemver(latest.version, currentVersion) > 0;
     const result = {
       ok: true,
       currentVersion,
-      latestVersion: latest.version,
+      latestVersion: latest?.version ?? currentVersion,
       updateAvailable,
-      downloadUrl: latest.downloadUrl,
-      hasSparkleSignature: Boolean(latest.edSignature),
+      downloadUrl: latest?.downloadUrl,
+      hasSparkleSignature: Boolean(latest?.edSignature),
       checkedAt: Date.now(),
       feedUrl,
     };
@@ -1095,7 +1106,9 @@ function enqueueVault(msg) {
 
 async function dispatchAsync(msg) {
   const action = String(msg?.type || "");
-  if (action === "CHECK_UPDATES") return checkSparkleUpdates(msg.feedUrl);
+  if (action === "CHECK_UPDATES") {
+    return msg.automatic ? automaticUpdateNotice() : checkSparkleUpdates(msg.feedUrl);
+  }
   if (action === "PROBE_DESKTOP") return probe(Boolean(msg.force));
 
   if (action === "get_active_otps" || action === "GET_ACTIVE_OTPS") {

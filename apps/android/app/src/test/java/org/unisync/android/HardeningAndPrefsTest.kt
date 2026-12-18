@@ -432,14 +432,22 @@ class HardeningAndPrefsTest {
         val receiver = BootReceiver()
         // Without profile, no service is started.
         receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
-        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedService)
+        val app = shadowOf(RuntimeEnvironment.getApplication())
+        assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(app.nextStartedService)
 
         // With profile present, MY_PACKAGE_REPLACED starts UniSyncForegroundService.
         assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
+        UniSyncForegroundService.stop(context)
+        assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(app.nextStartedService)
         receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
-        val started = shadowOf(RuntimeEnvironment.getApplication()).nextStartedService
+        val started = app.nextStartedService
         assertNotNull(started)
         assertEquals(UniSyncForegroundService::class.java.name, started.component?.className)
+        // A resume during STARTING must not launch a duplicate service.
+        assertTrue(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(app.nextStartedService)
     }
 
     @Test

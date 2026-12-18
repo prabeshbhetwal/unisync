@@ -687,6 +687,8 @@ export const api = {
     }),
   keepClipboardItemOffline: (itemId: string) =>
     invoke<PasteItemDto>("keep_clipboard_item_offline", { itemId }),
+  syncClipToPeer: (itemId: string, deviceId: string) =>
+    invoke<boolean>("sync_clip_to_peer", { itemId, deviceId }),
   captureNow: () => invoke<boolean>("capture_now"),
   getItem: (itemId: string) => invoke<PasteItemDto>("get_item", { itemId }),
   getImage: (itemId: string, cachedOnly = false) => invoke<string>("get_image", { itemId, cachedOnly }),
@@ -1539,23 +1541,9 @@ export const api = {
       },
     ),
 
+  // A native refusal must not be replaced with an unsigned local role.
   setDeviceSpaceRole: (deviceId: string, role: DeviceSpaceRole) =>
-    invokeWithFallback<SpacesStateDto>(
-      "set_device_space_role",
-      { deviceId, role },
-      () => {
-        fallbackState.spaces = {
-          ...fallbackState.spaces,
-          device_roles: {
-            ...fallbackState.spaces.device_roles,
-            [deviceId]: role,
-          },
-        };
-        saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
-        emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
-        return { ...fallbackState.spaces };
-      },
-    ),
+    invoke<SpacesStateDto>("set_device_space_role", { deviceId, role }),
 
   upsertSpaceRoutingRule: (rule: SpaceRoutingRuleDto) =>
     invokeWithFallback<SpacesStateDto>(

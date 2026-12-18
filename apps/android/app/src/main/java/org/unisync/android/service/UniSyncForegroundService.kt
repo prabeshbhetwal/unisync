@@ -127,6 +127,7 @@ class UniSyncForegroundService : Service() {
 
         override fun onLost(network: Network) {
             refreshWifiState()
+            scheduleConnectivityRefresh()
         }
     }
 
@@ -146,6 +147,7 @@ class UniSyncForegroundService : Service() {
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
                     refreshWifiState()
+                    scheduleConnectivityRefresh()
                 }
             }
         }
@@ -400,6 +402,8 @@ class UniSyncForegroundService : Service() {
                     return@launch
                 }
                 mutableEngineState.value = EngineState.READY
+                // Initial network and resume callbacks can arrive before native startup.
+                scheduleConnectivityRefresh()
                 while (isActive) {
                     runCatching { ClipboardCapture.cleanupImports() }
                     delay(5 * 60 * 1_000L)
@@ -499,6 +503,7 @@ class UniSyncForegroundService : Service() {
         }
     }
 
+    @Synchronized
     private fun scheduleConnectivityRefresh() {
         if (engineState.value != EngineState.READY) return
         reconnectDebounceJob?.cancel()
@@ -641,8 +646,12 @@ class UniSyncForegroundService : Service() {
             return requestStart(context)
         }
 
+        // Resume a lost service only while the activity is visible. Honour notification Stop.
+        internal fun resumeIfAllowed(context: Context): Boolean =
+            !stoppedByUser.get() && requestStart(context)
+
         internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
-            if (explicit) start(context) else !stoppedByUser.get() && requestStart(context)
+            if (explicit) start(context) else resumeIfAllowed(context)
 
         internal fun stop(context: Context) {
             stoppedByUser.set(true)

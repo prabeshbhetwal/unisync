@@ -494,6 +494,29 @@ impl UniSyncEngine {
         device_id: DeviceId,
         role: DeviceSpaceRole,
     ) -> Result<SpacesState, EngineError> {
+        // A non-default mask is part of the signed epoch. Pre-0.8 decoders
+        // drop it before signature verification, stranding them on the previous
+        // head. Never edit an existing chain or persist a role before this check.
+        if device_id == self.device_id() && role != DeviceSpaceRole::Dual {
+            let links = self.peer_links.read().await;
+            for peer in self
+                .active_members()
+                .iter()
+                .filter(|p| p.device_id != device_id)
+            {
+                let supported = links
+                    .get(&peer.device_id)
+                    .filter(|link| !link.is_closed())
+                    .map(|link| link.supports_spaces)
+                    .unwrap_or_else(|| self.last_known_spaces_support(peer));
+                if !supported {
+                    return Err(EngineError::State(format!(
+                        "Update {} to UniSync 0.8.0 or later and reconnect before changing this device’s Space role",
+                        peer.device_name
+                    )));
+                }
+            }
+        }
         let next = {
             let mut st = self.spaces_runtime.state.write().expect("spaces lock");
             st.device_roles.insert(device_id.to_hex(), role);
@@ -798,17 +821,21 @@ impl UniSyncEngine {
         &self,
         item_id: Uuid,
         peer: &DeviceProfile,
+        supports_spaces: bool,
     ) -> (bool, Option<BridgedItemEnvelope>) {
         let now = now_unix_ms();
-        let (item_space, _) = self
-            .storage
-            .get_item_space(item_id)
-            .ok()
-            .flatten()
-            .unwrap_or((SpaceId::Personal, false));
+        let Ok(Some((item_space, bridged))) = self.storage.get_item_space(item_id) else {
+            return (false, None);
+        };
+        if !supports_spaces && (item_space != SpaceId::Personal || bridged) {
+            return (false, None);
+        }
         let peer_mask = self.effective_peer_allowed_spaces(peer);
         if can_sync_space_to_peer(item_space, peer_mask) {
             return (true, None);
+        }
+        if !supports_spaces {
+            return (false, None);
         }
         let grant = self.active_bridge_grant(item_id, now);
         let allowed = should_sync_record_to_peer(item_space, peer_mask, grant.as_ref(), now);

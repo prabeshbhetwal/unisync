@@ -3472,6 +3472,20 @@ async fn get_discovered_peers(
 }
 
 #[tauri::command]
+async fn sync_clip_to_peer(
+    state: State<'_, Arc<AppState>>,
+    item_id: Uuid,
+    device_id: String,
+) -> Result<bool, String> {
+    let id = DeviceId::from_hex(&device_id).map_err(|e| e.to_string())?;
+    state
+        .engine
+        .sync_clip_to_peer(item_id, id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn request_nearby_pairing(
     state: State<'_, Arc<AppState>>,
     device_id: String,
@@ -5536,6 +5550,7 @@ pub fn run() {
             search_items,
             list_items,
             get_item,
+            sync_clip_to_peer,
             get_image,
             file_item_action,
             open_link,

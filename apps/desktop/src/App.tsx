@@ -109,6 +109,7 @@ import type {
   Arrival,
   ClipKind,
   DiscoveredPeerDto,
+  PeerDto,
   FileTransferDto,
   HotkeyPrefsDto,
   OtpConfigDto,
@@ -154,7 +155,16 @@ const SHELF_KBD = IS_MAC ? "⌘⇧V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+
 const TEAM_KBD = IS_MAC ? "⌘⇧S" : "Ctrl+Shift+S";
 const LOAD_STACK_KBD = IS_MAC ? "⌘⇧E" : "Ctrl+Shift+E";
 const SPACE_KBD = IS_MAC ? "⌘`" : "Ctrl+`";
+const DISMISSED_UPDATE_KEY = "unisync.dismissed_update";
 const WHISPER_KEY = "unisync.v5.day1_whisper_dismissed";
+
+export function shouldPromptForUpdate(
+  info: Pick<UpdateCheckDto, "current_version" | "latest_version" | "update_available"> | null,
+  dismissed: string | null,
+): boolean {
+  return !!info?.update_available && !!info.latest_version &&
+    info.latest_version !== info.current_version && info.latest_version !== dismissed;
+}
 
 export function shouldOpenSettingsShortcut(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "key" | "isComposing">,
@@ -672,6 +682,9 @@ export default function App() {
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
   const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState(() => {
+    try { return window.localStorage.getItem(DISMISSED_UPDATE_KEY); } catch { return null; }
+  });
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -953,10 +966,13 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (status?.setup_completed && status.auto_check_updates && !updateCheckedOnBoot.current) {
+    if (!status?.setup_completed || !status.auto_check_updates) return;
+    if (!updateCheckedOnBoot.current) {
       updateCheckedOnBoot.current = true;
       void checkUpdates(false);
     }
+    const timer = window.setInterval(() => void checkUpdates(false), 24 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
   }, [status?.setup_completed, status?.auto_check_updates, checkUpdates]);
 
   const setActiveItem = history.setActive;
@@ -1146,6 +1162,20 @@ export default function App() {
 
   // Reset detail-stage local state when active item changes
   const selectedItem = history.activeItem ?? null;
+
+  const syncToDevice = async (itemId: string, peer: PeerDto) => {
+    try {
+      const confirmed = await api.syncClipToPeer(itemId, peer.device_id);
+      notify(
+        confirmed ? `Confirmed by ${peer.device_name}` : `Waiting for ${peer.device_name}`,
+        confirmed ? "Clip revision acknowledged" : "UniSync retries unconfirmed clips automatically",
+        { tone: confirmed ? "em" : "amb" },
+      );
+      refresh();
+    } catch (error) {
+      notify("Could not sync clip", String(error), { tone: "error" });
+    }
+  };
   useEffect(() => {
     setOcrLensOpen(false);
     setOcrLiveText(null);
@@ -2583,7 +2613,7 @@ export default function App() {
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <span className="caps">Quick Beam · Personal &amp; Team</span>
                         <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-                          {onlinePeerCount}/{sortedPeers.length || 1} personal
+                          {onlinePeerCount}/{sortedPeers.length || 1} online · Personal
                           {activeCircle ? ` · ${activeCircle.online_member_count} team` : ""}
                         </span>
                       </div>
@@ -2593,14 +2623,7 @@ export default function App() {
                             key={peer.device_id}
                             type="button"
                             className="qb-pill"
-                            onClick={() => {
-                              history.actions.copy(selectedItem, false, false);
-                              notify(
-                                peer.connected ? `Synced to ${peer.device_name}` : `Queued for ${peer.device_name}`,
-                                peer.connected ? "Direct E2EE Personal Circle" : "Delivers automatically on reconnect",
-                                { tone: peer.connected ? "em" : "amb" },
-                              );
-                            }}
+                            onClick={() => void syncToDevice(selectedItem.id, peer)}
                           >
                             <span className={`dot ${peer.connected ? "" : "off"}`} />
                             <span>{peer.device_name}</span>
@@ -2905,10 +2928,7 @@ export default function App() {
                       <button
                         type="button"
                         className={`btn xs ${summary.online ? "em" : "amb"}`}
-                        onClick={() => {
-                          history.actions.copy(selectedItem, false, false);
-                          notify(summary.online ? `Beamed to ${peer.device_name}` : `Queued for ${peer.device_name}`);
-                        }}
+                        onClick={() => void syncToDevice(selectedItem.id, peer)}
                       >
                         {summary.online ? "Beam" : "Queue"}
                       </button>
@@ -2968,7 +2988,7 @@ export default function App() {
             <span className={`dot ${privacyVeil ? "amb" : ""}`} />
             <span className="mono trunc" style={{ color: "var(--ink-2)" }}>
               {remotePeers.length > 0
-                ? `${onlinePeerCount}/${sortedPeers.length} synced · E2EE`
+                ? `${onlinePeerCount}/${sortedPeers.length} online · E2EE`
                 : "Local Vault · E2EE"}
             </span>
             {!whisperDismissed && remotePeers.length === 0 && (
@@ -2989,27 +3009,52 @@ export default function App() {
             )}
           </div>
 
-          <div className="hide-md" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)" }}>
-            <button
-              type="button"
-              className="mono"
-              style={{ fontSize: 10, color: "var(--ink-3)" }}
-              title="Open Quick Copied Stack"
-              onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
-            >
-              {STACK_KBD} Stack
-            </button>
-            <span>·</span>
-            <button
-              type="button"
-              className="mono"
-              style={{ fontSize: 10, color: "var(--ink-3)" }}
-              title="Open Quick Shelf"
-              onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
-            >
-              {SHELF_KBD} Shelf
-            </button>
-          </div>
+          {status.auto_check_updates && updateInfo && !installingUpdate &&
+            shouldPromptForUpdate(updateInfo, dismissedUpdate) ? (
+            <div role="status" style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn xs pri"
+                title="Review release notes and update options"
+                onClick={() => { setSettingsTab("updates"); setSettingsOpen(true); }}
+              >
+                Review update · v{updateInfo.latest_version}
+              </button>
+              <button
+                type="button"
+                className="btn xs"
+                onClick={() => {
+                  setDismissedUpdate(updateInfo.latest_version);
+                  try { window.localStorage.setItem(DISMISSED_UPDATE_KEY, updateInfo.latest_version); }
+                  catch { /* Remain dismissed for this session. */ }
+                }}
+              >
+                Not now
+              </button>
+            </div>
+          ) : (
+            <div className="hide-md" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)" }}>
+              <button
+                type="button"
+                className="mono"
+                style={{ fontSize: 10, color: "var(--ink-3)" }}
+                title="Open Quick Copied Stack"
+                onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
+              >
+                {STACK_KBD} Stack
+              </button>
+              <span>·</span>
+              <button
+                type="button"
+                className="mono"
+                style={{ fontSize: 10, color: "var(--ink-3)" }}
+                title="Open Quick Shelf"
+                onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
+              >
+                {SHELF_KBD} Shelf
+              </button>
+            </div>
+          )}
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {history.recentRemoval && <RemovalChip batch={history.recentRemoval} onUndo={history.undo} />}

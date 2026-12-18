@@ -757,6 +757,7 @@ impl Storage {
         peer: DeviceId,
         platform: PlatformKind,
         route: &str,
+        supports_spaces: bool,
         limit: u32,
     ) -> Result<Vec<ReplicaState>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
@@ -768,6 +769,7 @@ impl Storage {
              WHERE s.scope >= ?3 AND s.circle_id = ?4
                AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
+               AND (?7 OR (p.space_id = 0 AND p.is_bridged = 0))
                AND (u.digest IS NULL OR u.digest != s.digest OR u.sent_at <= ?5)
              ORDER BY COALESCE(u.sent_at, 0), s.item_id LIMIT ?6",
         )?;
@@ -780,7 +782,8 @@ impl Storage {
                 minimum_scope,
                 circle.to_hex(),
                 retry_before,
-                limit
+                limit,
+                supports_spaces
             ],
             |row| row.get::<_, Vec<u8>>(0),
         )?;

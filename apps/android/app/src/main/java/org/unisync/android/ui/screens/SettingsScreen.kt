@@ -85,6 +85,9 @@ private fun appVersion(context: Context): String = runCatching {
     context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "dev"
 }.getOrElse { "dev" }
 
+// Position of the Software Updates group in the settings list.
+internal const val SOFTWARE_UPDATES_INDEX = 7
+
 private const val SOURCE_URL = "https://github.com/prabeshbhetwal/unisync"
 
 /** Tab 5 — Appearance, Sync, Storage, Privacy, Updates, About (DESIGN.md §9.8 IA, §10). */
@@ -98,6 +101,8 @@ fun SettingsScreen(
     otpConfig: OtpConfig = OtpConfig(),
     onOtpConfigUpdated: (OtpConfig) -> Unit = {},
     onOpenCodes: () -> Unit = {},
+    initialUpdate: UpdateCheckInfo? = null,
+    onUpdateChecked: (UpdateCheckInfo) -> Unit = {},
     listState: LazyListState = rememberLazyListState()
 ) {
     val c = UniSyncTheme.colors
@@ -107,7 +112,7 @@ fun SettingsScreen(
     var relayToken by remember { mutableStateOf("") }
     var storageBytes by remember { mutableLongStateOf(0L) }
     var cacheBytes by remember { mutableLongStateOf(0L) }
-    var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
+    val updateInfo = initialUpdate
     var checkingUpdate by remember { mutableStateOf(false) }
     var installingUpdate by remember { mutableStateOf(false) }
     var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -411,7 +416,7 @@ fun SettingsScreen(
                                     withContext(Dispatchers.Main) {
                                         checkingUpdate = false
                                         res.onSuccess { info ->
-                                            updateInfo = info
+                                            onUpdateChecked(info)
                                             if (pendingInstallVersion != info.latestVersion) {
                                                 pendingInstallApkPath = null
                                                 pendingInstallVersion = null

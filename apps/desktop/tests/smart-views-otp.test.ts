@@ -9,6 +9,7 @@ import {
   resolveClipSpace,
   sortWithOtpPriority,
 } from "../src/history";
+import { shouldPromptForUpdate } from "../src/App";
 import { OtpPillCard } from "../src/OtpPill";
 import { OtpSettingsSection } from "../src/OtpSettingsSection";
 import { computeBlake3DisplayHash, computeDeliveryReceipt, DeliveryReceiptBadge } from "../src/receipts";
@@ -344,6 +345,36 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
       expect(receipt.limitLabel).toBeNull();
     }
     expect(describeClipboardPolicy(buildClipboardPolicy("size_limit", "0", false).policy!)).toContain("Unlimited");
+  });
+
+  test("automatic update prompts dismiss one release without suppressing later updates", () => {
+    const release = { current_version: "0.7.1", latest_version: "0.8.0", update_available: true };
+    expect(shouldPromptForUpdate(release, null)).toBe(true);
+    expect(shouldPromptForUpdate(release, "0.8.0")).toBe(false);
+    expect(shouldPromptForUpdate({ ...release, latest_version: "0.8.1" }, "0.8.0")).toBe(true);
+    expect(shouldPromptForUpdate({ ...release, update_available: false }, null)).toBe(false);
+    expect(shouldPromptForUpdate(null, null)).toBe(false);
+  });
+
+  test("presence and revision receipts remain independent for an older Android peer", () => {
+    const desktop = makePeer({ device_id: "desktop", connected: true });
+    const self = makePeer({ device_id: "self", is_self: true });
+    const phone = makePeer({ device_id: "phone", platform: "Android", connected: false, seen_on_lan: true });
+    const item = makeItem({ origin_device_id: "self", acked_peer_ids: ["desktop"] });
+    const pending = computeDeliveryReceipt(item, [self, desktop, phone]);
+    expect(pending.countLabel).toBe("2/3");
+    expect(pending.summaryText).toContain("unconfirmed");
+    expect(pending.rows.find(row => row.deviceId === "phone")?.connected).toBe(false);
+    const connected = computeDeliveryReceipt(item, [self, desktop, { ...phone, connected: true }]);
+    expect(connected.countLabel).toBe("2/3");
+    const received = computeDeliveryReceipt({ ...item, acked_peer_ids: ["desktop", "phone"] }, [self, desktop, phone]);
+    expect(received.countLabel).toBe("3/3");
+    expect(received.onlineRemoteCount).toBe(1);
+    const incompatible = peerPresenceSummary({
+      ...phone, last_error: "signed Circle history contains Space roles; update the peer to reconcile",
+    });
+    expect(incompatible.online).toBe(false);
+    expect(incompatible.statusLabel).toBe("Update needed");
   });
 
   test("SettingsModal policy, countdown, initials, and peer sorting helpers", () => {
