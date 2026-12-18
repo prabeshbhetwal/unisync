@@ -678,11 +678,10 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
 
   const invalidateOcrResult = useCallback(() => {
     actionSeqRef.current += 1;
-    busyRef.current = null;
+    // A pending native clipboard write must finish before another can start.
     if (typeof window !== "undefined") {
       window.clearTimeout(recopyTimerRef.current);
     }
-    setBusyAction(null);
     setOcrResult(null);
     setOcrRecopied(false);
     setStatusMessage(null);
@@ -741,7 +740,6 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
     }
 
     if (keyboardAdjusting) {
-      invalidateOcrResult();
       setKeyboardAdjusting(false);
       setErrorMessage(null);
       announce(
@@ -832,9 +830,10 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
 
     const result = await copyImageRegionAction(img, imageSize, cropSnapshot, actionDeps);
 
-    if (!mountedRef.current || actionSeqRef.current !== seq) return;
+    if (!mountedRef.current) return;
     busyRef.current = null;
     setBusyAction(null);
+    if (actionSeqRef.current !== seq) return;
 
     if (result.ok) {
       const message =
@@ -898,9 +897,10 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
       actionDeps,
     );
 
-    if (!mountedRef.current || actionSeqRef.current !== seq) return;
+    if (!mountedRef.current) return;
     busyRef.current = null;
     setBusyAction(null);
+    if (actionSeqRef.current !== seq) return;
 
     if (result.ok) {
       const lines = countNonEmptyLines(result.text);
@@ -944,7 +944,9 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
   ]);
 
   const handleRecopyOcrText = useCallback(async () => {
-    if (!ocrResult) return;
+    if (!ocrResult || busyRef.current || dragRef.current?.kind === "select") return;
+    busyRef.current = "copy";
+    setBusyAction("copy");
     const seq = actionSeqRef.current;
     const snapshot = ocrResult;
     try {
@@ -966,6 +968,9 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
       const msg = error instanceof Error ? error.message : String(error);
       setErrorMessage(msg || "Couldn't copy OCR text to clipboard.");
       announce("Couldn't copy OCR text to clipboard.");
+    } finally {
+      busyRef.current = null;
+      if (mountedRef.current) setBusyAction(null);
     }
   }, [ocrResult, announce]);
 
@@ -1266,9 +1271,10 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
         return;
       }
 
-      invalidateOcrResult();
+      // Keep the old drawer's footprint until the crop is committed. Resizing
+      // the stage here would move the source pixels underneath the pointer.
+      actionSeqRef.current += 1;
       setKeyboardAdjusting(false);
-      setErrorMessage(null);
 
       const start = getStagePoint(event.clientX, event.clientY, true);
       dragRef.current = {
@@ -1281,7 +1287,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
       setDraftDrag({ start, current: start });
       safeSetPointerCapture(event.currentTarget, event.pointerId);
     },
-    [imageLoaded, loadError, stageReady, spacePressed, tool, invalidateOcrResult, getStagePoint],
+    [imageLoaded, loadError, stageReady, spacePressed, tool, getStagePoint],
   );
 
   const handleStagePointerMove = useCallback(
@@ -1824,7 +1830,8 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
         )}
 
         {ocrResult && (
-          <section className="img-viewer-ocr-drawer" aria-label="Extracted OCR text">
+          <section className="img-viewer-ocr-drawer" aria-label="Extracted OCR text"
+            style={{ visibility: draftDrag ? "hidden" : "visible" }}>
             <div className="img-viewer-ocr-header">
               <div className="img-viewer-ocr-meta">
                 <ScannerIcon size={13} color="var(--sig-em)" aria-hidden="true" />
@@ -1841,6 +1848,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                 <button
                   type="button"
                   className="btn xs em"
+                  disabled={busyAction !== null}
                   onClick={() => void handleRecopyOcrText()}
                 >
                   {ocrRecopied ? (
