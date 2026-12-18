@@ -523,7 +523,7 @@ pub struct MacosPollerState {
     pending_retry: Option<(i64, u32)>,
     max_retries: u32,
     latest_local_hlc: Option<HlcTimestamp>,
-    last_applied_remote_hlc: Option<HlcTimestamp>,
+    last_applied_remote: Option<(i64, HlcTimestamp)>,
     last_ignored_local_change_ms: Option<u64>,
 }
 
@@ -535,7 +535,7 @@ impl MacosPollerState {
             pending_retry: None,
             max_retries,
             latest_local_hlc: None,
-            last_applied_remote_hlc: None,
+            last_applied_remote: None,
             last_ignored_local_change_ms: None,
         }
     }
@@ -618,8 +618,8 @@ impl MacosPollerState {
 
     pub fn record_remote_applied(&mut self, change_count: i64, hlc: HlcTimestamp) {
         self.record_self_write(change_count);
-        if self.last_applied_remote_hlc.is_none_or(|prev| hlc > prev) {
-            self.last_applied_remote_hlc = Some(hlc);
+        if self.last_applied_remote.is_none_or(|(_, prev)| hlc > prev) {
+            self.last_applied_remote = Some((change_count, hlc));
         }
     }
 
@@ -645,8 +645,8 @@ impl MacosPollerState {
             return Err("newer_ignored_local_pasteboard_change");
         }
         if self
-            .last_applied_remote_hlc
-            .is_some_and(|applied| applied > record_hlc)
+            .last_applied_remote
+            .is_some_and(|(_, applied)| applied > record_hlc)
         {
             return Err("newer_remote_paste_already_applied");
         }
@@ -663,8 +663,12 @@ impl MacosPollerState {
         if self.pending_retry.is_some() {
             return Err("local_pasteboard_capture_pending");
         }
+        // Only another automatic delivery can be superseded mid-download. A manual
+        // History copy is a self-write for echo suppression but must win this race.
         if current_change_count != baseline_change_count
-            && self.last_self_write_change_count != Some(current_change_count)
+            && self
+                .last_applied_remote
+                .is_none_or(|(cc, _)| cc != current_change_count)
         {
             return Err("local_pasteboard_changed_before_write");
         }
@@ -678,8 +682,8 @@ impl MacosPollerState {
             return Err("newer_ignored_local_pasteboard_change");
         }
         if self
-            .last_applied_remote_hlc
-            .is_some_and(|applied| applied > record_hlc)
+            .last_applied_remote
+            .is_some_and(|(_, applied)| applied > record_hlc)
         {
             return Err("newer_remote_paste_already_applied");
         }
@@ -1245,6 +1249,28 @@ mod tests {
         assert!(poller
             .can_commit_remote_paste(11, 12, HlcTimestamp::new(6000, 0, dev_remote))
             .is_ok());
+    }
+
+    #[test]
+    fn history_copy_during_remote_download_wins_without_blocking_the_next_paste() {
+        use unisync_protocol::DeviceId;
+
+        let peer = DeviceId::from_ed25519_pub(&[9; 32]);
+        let remote = HlcTimestamp::new(2_000, 0, peer);
+        let mut poller = MacosPollerState::new(10, 3);
+        poller.record_remote_applied(11, HlcTimestamp::new(1_000, 0, peer));
+        assert!(poller.can_accept_remote_paste(11, remote).is_ok());
+
+        // An explicit Copy from History is also a self-write, but it is a user action.
+        poller.record_self_write(12);
+        assert!(!poller.should_poll(12));
+        assert_eq!(
+            poller.can_commit_remote_paste(11, 12, remote),
+            Err("local_pasteboard_changed_before_write")
+        );
+        let next = HlcTimestamp::new(3_000, 0, peer);
+        assert!(poller.can_accept_remote_paste(12, next).is_ok());
+        assert!(poller.can_commit_remote_paste(12, 12, next).is_ok());
     }
 
     #[test]
