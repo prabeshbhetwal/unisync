@@ -7,6 +7,7 @@ import {
   buildClipContextMenuSections,
   buildTeamInboxContextMenuSections,
   computeContextMenuPosition,
+  computeScrollTopForItem,
   findNextEnabledMenuIndex,
   getSafeContextMenuHeader,
   getSafeTeamContextMenuHeader,
@@ -17,10 +18,23 @@ import {
   isMacPlatform,
   isMultiSelectModifier,
   resolveContextMenuTarget,
+  resolveFocusedClipId,
   type ClipContextCapabilities,
   type EditableTargetLike,
+  type FocusedClipTargetLike,
 } from "../src/clip-context-menu";
+import { redactToastForPrivacyVeil } from "../src/App";
 import { ClipContextMenu } from "../src/ClipContextMenu";
+import {
+  PENDING_UNDO_MS,
+  createPendingRemovalController,
+  readPendingRemovals,
+  reconcileFocusMainItem,
+  writePendingRemovals,
+  type FocusMainItemFiltersState,
+  type PendingRemovalStorage,
+} from "../src/history";
+import { resolveTeamCopyPayload } from "../src/TeamInbox";
 import type { PasteItemDto, TeamInboxItemDto } from "../src/types";
 
 function makeClip(overrides: Partial<PasteItemDto> = {}): PasteItemDto {
@@ -223,12 +237,12 @@ describe("Selection & Context Menu Target Resolution", () => {
     makeClip({ id: "d" }),
   ];
 
-  test("right-clicking a row inside an active multiselection preserves multiselection in visible order", () => {
+  test("right-clicking a row inside an active multiselection preserves multiselection in selection order", () => {
     const resolved = resolveContextMenuTarget({
       clickedId: "c",
       activeId: "a",
-      // Out-of-order + includes non-visible ID "hidden"
-      selectedIds: ["c", "hidden", "a", "d"],
+      // Out-of-order + includes non-visible ID "hidden" + duplicate "a"
+      selectedIds: ["c", "hidden", "a", "d", "a"],
       visibleItems: visible,
       trigger: "pointer",
     });
@@ -238,7 +252,7 @@ describe("Selection & Context Menu Target Resolution", () => {
     expect(resolved?.preserveSelection).toBe(true);
     expect(resolved?.primaryItem.id).toBe("c");
     expect(resolved?.anchorItemId).toBe("c");
-    expect(resolved?.items.map(i => i.id)).toEqual(["a", "c", "d"]);
+    expect(resolved?.items.map(i => i.id)).toEqual(["c", "a", "d"]);
   });
 
   test("right-clicking an unselected row (or <=1 selected) targets that single row", () => {
@@ -266,7 +280,7 @@ describe("Selection & Context Menu Target Resolution", () => {
     expect(singleSelectedClick?.primaryItem.id).toBe("a");
   });
 
-  test("keyboard invocation targets active multiselection or falls back to active/first visible item", () => {
+  test("keyboard invocation targets active multiselection in selection order or falls back to active/first visible item", () => {
     const multiAnchoredToActive = resolveContextMenuTarget({
       activeId: "c",
       selectedIds: ["d", "c", "a"],
@@ -276,7 +290,7 @@ describe("Selection & Context Menu Target Resolution", () => {
     expect(multiAnchoredToActive?.mode).toBe("multi");
     expect(multiAnchoredToActive?.preserveSelection).toBe(true);
     expect(multiAnchoredToActive?.anchorItemId).toBe("c");
-    expect(multiAnchoredToActive?.items.map(i => i.id)).toEqual(["a", "c", "d"]);
+    expect(multiAnchoredToActive?.items.map(i => i.id)).toEqual(["d", "c", "a"]);
 
     const multiActiveOutsideSelection = resolveContextMenuTarget({
       activeId: "b",
@@ -285,7 +299,8 @@ describe("Selection & Context Menu Target Resolution", () => {
       trigger: "keyboard",
     });
     expect(multiActiveOutsideSelection?.mode).toBe("multi");
-    expect(multiActiveOutsideSelection?.anchorItemId).toBe("c");
+    expect(multiActiveOutsideSelection?.anchorItemId).toBe("d");
+    expect(multiActiveOutsideSelection?.items.map(i => i.id)).toEqual(["d", "c"]);
 
     const singleActive = resolveContextMenuTarget({
       activeId: "b",
@@ -313,6 +328,144 @@ describe("Selection & Context Menu Target Resolution", () => {
         trigger: "keyboard",
       }),
     ).toBeNull();
+  });
+
+  test("resolveFocusedClipId extracts clip IDs from data-clip-id rows, #clip- IDs, nested checkboxes, and activeElement fallback", () => {
+    // 1. Direct row with [data-clip-id]
+    const rowWithDataAttr: FocusedClipTargetLike = {
+      getAttribute: name => (name === "data-clip-id" ? "clip-row-b" : null),
+      closest: selector => (selector === "[data-clip-id]" ? rowWithDataAttr : null),
+    };
+    expect(resolveFocusedClipId(rowWithDataAttr)).toBe("clip-row-b");
+
+    // 2. Nested .row-chk checkbox button inside row B ([data-clip-id])
+    const checkboxInsideDataRow: FocusedClipTargetLike = {
+      closest: selector => (selector === "[data-clip-id]" ? rowWithDataAttr : null),
+    };
+    expect(resolveFocusedClipId(checkboxInsideDataRow)).toBe("clip-row-b");
+
+    // 3. Nested button inside row B identified only via #clip-B
+    const rowWithPrefixedId: FocusedClipTargetLike = {
+      id: "clip-row-b-id",
+      getAttribute: name => (name === "id" ? "clip-row-b-id" : null),
+      closest: selector => (selector === '[id^="clip-"]' ? rowWithPrefixedId : null),
+    };
+    const checkboxInsidePrefixedRow: FocusedClipTargetLike = {
+      closest: selector => (selector === '[id^="clip-"]' ? rowWithPrefixedId : null),
+    };
+    expect(resolveFocusedClipId(checkboxInsidePrefixedRow)).toBe("row-b-id");
+
+    // 4. DOM Text node inside a child element without `closest` (walks parentElement)
+    const parentRow: FocusedClipTargetLike = {
+      getAttribute: name => (name === "data-clip-id" ? "row-parent" : null),
+    };
+    const spanChild: FocusedClipTargetLike = { parentElement: parentRow };
+    const textNode: FocusedClipTargetLike = { nodeType: 3, parentElement: spanChild };
+    expect(resolveFocusedClipId(textNode)).toBe("row-parent");
+
+    // 5. Fallback from non-clip event.target (e.g. document.body) to document.activeElement
+    const nonClipBody: FocusedClipTargetLike = { closest: () => null };
+    expect(resolveFocusedClipId(nonClipBody, checkboxInsideDataRow)).toBe("clip-row-b");
+
+    // 6. Empty attribute / bare "clip-" prefix / nulls return null
+    const emptyAttrs: FocusedClipTargetLike = {
+      id: "clip-",
+      getAttribute: name => (name === "data-clip-id" ? "   " : name === "id" ? "clip-" : null),
+      closest: () => emptyAttrs,
+    };
+    expect(resolveFocusedClipId(emptyAttrs)).toBeNull();
+    expect(resolveFocusedClipId(null, null)).toBeNull();
+  });
+
+  test("keyboard invocation with focusedId targets focused row B over active row A, and preserves multiselection when focused row is inside it", () => {
+    // Active is A, no multiselection, keyboard focus is on row B (e.g. B's .row-chk) -> MUST target B, never A
+    const focusedOverActive = resolveContextMenuTarget({
+      focusedId: "b",
+      activeId: "a",
+      selectedIds: [],
+      visibleItems: visible,
+      trigger: "keyboard",
+    });
+    expect(focusedOverActive?.mode).toBe("single");
+    expect(focusedOverActive?.preserveSelection).toBe(false);
+    expect(focusedOverActive?.primaryItem.id).toBe("b");
+    expect(focusedOverActive?.anchorItemId).toBe("b");
+    expect(focusedOverActive?.items.map(i => i.id)).toEqual(["b"]);
+
+    // Focused row B is OUTSIDE active multiselection [c, a] -> targets single row B
+    const focusedOutsideMulti = resolveContextMenuTarget({
+      focusedId: "b",
+      activeId: "a",
+      selectedIds: ["c", "a"],
+      visibleItems: visible,
+      trigger: "keyboard",
+    });
+    expect(focusedOutsideMulti?.mode).toBe("single");
+    expect(focusedOutsideMulti?.preserveSelection).toBe(false);
+    expect(focusedOutsideMulti?.primaryItem.id).toBe("b");
+    expect(focusedOutsideMulti?.items.map(i => i.id)).toEqual(["b"]);
+
+    // Focused row A is INSIDE active multiselection [b, a] -> preserves [b, a] selection order, anchored to A
+    const focusedInsideMulti = resolveContextMenuTarget({
+      focusedId: "a",
+      activeId: "c",
+      selectedIds: ["b", "a"],
+      visibleItems: visible,
+      trigger: "keyboard",
+    });
+    expect(focusedInsideMulti?.mode).toBe("multi");
+    expect(focusedInsideMulti?.preserveSelection).toBe(true);
+    expect(focusedInsideMulti?.primaryItem.id).toBe("a");
+    expect(focusedInsideMulti?.anchorItemId).toBe("a");
+    expect(focusedInsideMulti?.items.map(i => i.id)).toEqual(["b", "a"]);
+
+    // Unknown/hidden focusedId falls back to active multiselection or activeId
+    const staleFocusedFallback = resolveContextMenuTarget({
+      focusedId: "hidden-id",
+      activeId: "c",
+      selectedIds: ["b", "a"],
+      visibleItems: visible,
+      trigger: "keyboard",
+    });
+    expect(staleFocusedFallback?.mode).toBe("multi");
+    expect(staleFocusedFallback?.anchorItemId).toBe("b");
+    expect(staleFocusedFallback?.items.map(i => i.id)).toEqual(["b", "a"]);
+  });
+
+  test("multi-selection preserves [B, A] selection order, deduplicates repeats, and excludes non-visible IDs", () => {
+    // Pointer trigger: selecting B then A preserves [B, A]
+    const pointerOrder = resolveContextMenuTarget({
+      clickedId: "a",
+      activeId: "a",
+      selectedIds: ["b", "missing-1", "a", "b", "missing-2"],
+      visibleItems: visible,
+      trigger: "pointer",
+    });
+    expect(pointerOrder?.mode).toBe("multi");
+    expect(pointerOrder?.items.map(i => i.id)).toEqual(["b", "a"]);
+
+    // Keyboard trigger: selecting B then A preserves [B, A]
+    const keyboardOrder = resolveContextMenuTarget({
+      focusedId: "b",
+      activeId: "a",
+      selectedIds: ["b", "missing-1", "a", "a"],
+      visibleItems: visible,
+      trigger: "keyboard",
+    });
+    expect(keyboardOrder?.mode).toBe("multi");
+    expect(keyboardOrder?.items.map(i => i.id)).toEqual(["b", "a"]);
+
+    // Duplicate single ID must NOT promote single selection to multi-selection
+    const duplicateSingle = resolveContextMenuTarget({
+      clickedId: "b",
+      activeId: "b",
+      selectedIds: ["b", "b", "hidden"],
+      visibleItems: visible,
+      trigger: "pointer",
+    });
+    expect(duplicateSingle?.mode).toBe("single");
+    expect(duplicateSingle?.preserveSelection).toBe(false);
+    expect(duplicateSingle?.items.map(i => i.id)).toEqual(["b"]);
   });
 });
 
@@ -842,6 +995,84 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
     expect(savedEntries.map(e => e.id)).toEqual(["team-copy", "team-save", "team-dismiss"]);
     expect(savedEntries.find(e => e.id === "team-save")?.disabled).toBe(true);
   });
+
+  test("Team Inbox context menu honestly handles Image, File, and 160-char preview payloads", () => {
+    // 1. Image item: MUST omit `team-copy` (even when backend fallback preview_text is "Image item")
+    const teamImage = makeTeamItem({
+      primary_type: "Image",
+      preview_text: "Image item",
+      image_width: 1280,
+      image_height: 720,
+      promoted_paste_id: null,
+    });
+    const imageEntries = buildTeamInboxContextMenuSections(teamImage, { revealed: true }).flatMap(
+      s => s.entries,
+    );
+    expect(imageEntries.some(e => e.id === "team-copy")).toBe(false);
+    expect(imageEntries.map(e => e.id)).toEqual(["team-save", "team-dismiss"]);
+    expect(imageEntries.find(e => e.id === "team-save")?.label).toBe("Save to My Clips");
+
+    // 2. File item with non-empty file_name: labels "Copy file name" with trimmed file_name payload
+    const teamFile = makeTeamItem({
+      primary_type: "File",
+      preview_text: "File item",
+      file_name: "  quarterly-roadmap.pdf  ",
+    });
+    const fileEntries = buildTeamInboxContextMenuSections(teamFile, { revealed: true }).flatMap(
+      s => s.entries,
+    );
+    const fileCopy = fileEntries.find(e => e.id === "team-copy");
+    expect(fileCopy?.label).toBe("Copy file name");
+    expect(fileCopy?.meta?.copyValue).toBe("quarterly-roadmap.pdf");
+
+    // 3. File item with empty/missing file_name: omits `team-copy`
+    const teamUnnamedFile = makeTeamItem({
+      primary_type: "File",
+      preview_text: "File item",
+      file_name: "   ",
+    });
+    const unnamedFileEntries = buildTeamInboxContextMenuSections(teamUnnamedFile, {
+      revealed: true,
+    }).flatMap(s => s.entries);
+    expect(unnamedFileEntries.some(e => e.id === "team-copy")).toBe(false);
+    expect(unnamedFileEntries.map(e => e.id)).toEqual(["team-save", "team-dismiss"]);
+
+    // 4. Truncated 160-char Text item: labels "Copy preview" with preview_text payload
+    const truncatedText = "A".repeat(160);
+    const teamLongText = makeTeamItem({
+      primary_type: "Text",
+      preview_text: truncatedText,
+      total_size_bytes: 4096,
+    });
+    const textEntries = buildTeamInboxContextMenuSections(teamLongText, { revealed: true }).flatMap(
+      s => s.entries,
+    );
+    const textCopy = textEntries.find(e => e.id === "team-copy");
+    expect(textCopy?.label).toBe("Copy preview");
+    expect(textCopy?.meta?.copyValue).toBe(truncatedText);
+
+    // 5. Truncated 160-char URL item: labels "Copy link preview" (never misrepresenting as full URL)
+    const truncatedUrl = `https://unisync.dev/releases/${"segment-".repeat(20)}`.slice(0, 160);
+    const teamLongUrl = makeTeamItem({
+      primary_type: "Url",
+      preview_text: truncatedUrl,
+      total_size_bytes: 280,
+    });
+    const urlEntries = buildTeamInboxContextMenuSections(teamLongUrl, { revealed: true }).flatMap(
+      s => s.entries,
+    );
+    const urlCopy = urlEntries.find(e => e.id === "team-copy");
+    expect(urlCopy?.label).toBe("Copy link preview");
+    expect(urlCopy?.meta?.copyValue).toBe(truncatedUrl);
+
+    // 6. Empty/whitespace preview_text on Text/Url omits `team-copy`
+    const emptyText = makeTeamItem({ primary_type: "Text", preview_text: "   \n  " });
+    expect(
+      buildTeamInboxContextMenuSections(emptyText, { revealed: true })
+        .flatMap(s => s.entries)
+        .some(e => e.id === "team-copy"),
+    ).toBe(false);
+  });
 });
 
 describe("Privacy, Shield Redaction & Header Sanitization", () => {
@@ -1165,6 +1396,112 @@ describe("Viewport Edge Placement & Keyboard Navigation Math", () => {
     expect(findNextEnabledMenuIndex([{ disabled: true }, { disabled: true }], 0, "next")).toBe(-1);
     expect(findNextEnabledMenuIndex([], 0, "first")).toBe(-1);
   });
+
+  test("computeScrollTopForItem scrolls off-screen menu items into view in a constrained 256px Quick Shelf viewport", () => {
+    // Simulated 13-item URL menu inside a 256px Quick Shelf (240px menu maxHeight):
+    // header (46px) + 13 rows (30px each, indices 0..12, with 3 section separators of 9px)
+    const containerClientHeight = 240;
+    const itemOffsetHeight = 30;
+    const padding = 4;
+    const firstItemTop = 51; // Copy link (below 46px header + 5px menu padding)
+    const removeItemTop = 438; // 13th item ("Remove") well below 240px fold
+
+    // 1. Top item already visible at scrollTop = 0 -> no jump
+    expect(
+      computeScrollTopForItem({
+        containerScrollTop: 0,
+        containerClientHeight,
+        itemOffsetTop: firstItemTop,
+        itemOffsetHeight,
+        padding,
+      }),
+    ).toBe(0);
+
+    // 2. Pressing `End` focuses `Remove` (bottom = 468 > 236) -> minimal scroll to align bottom edge
+    const afterEnd = computeScrollTopForItem({
+      containerScrollTop: 0,
+      containerClientHeight,
+      itemOffsetTop: removeItemTop,
+      itemOffsetHeight,
+      padding,
+    });
+    expect(afterEnd).toBe(removeItemTop + itemOffsetHeight + padding - containerClientHeight);
+    expect(afterEnd).toBe(232);
+    // Verify `Remove` is now fully inside [afterEnd + padding, afterEnd + containerClientHeight - padding]
+    expect(removeItemTop).toBeGreaterThanOrEqual(afterEnd + padding);
+    expect(removeItemTop + itemOffsetHeight).toBeLessThanOrEqual(
+      afterEnd + containerClientHeight - padding,
+    );
+
+    // 3. Focusing an already-visible item near the bottom does not jump scrollTop
+    expect(
+      computeScrollTopForItem({
+        containerScrollTop: afterEnd,
+        containerClientHeight,
+        itemOffsetTop: 348,
+        itemOffsetHeight,
+        padding,
+      }),
+    ).toBe(afterEnd);
+
+    // 4. Pressing `Home` focuses top item above viewport -> minimal scroll up to align top edge
+    const afterHome = computeScrollTopForItem({
+      containerScrollTop: afterEnd,
+      containerClientHeight,
+      itemOffsetTop: firstItemTop,
+      itemOffsetHeight,
+      padding,
+    });
+    expect(afterHome).toBe(firstItemTop - padding);
+    expect(afterHome).toBe(47);
+
+    // 5. Partially clipped item below viewport scrolls only the clipped overflow distance
+    expect(
+      computeScrollTopForItem({
+        containerScrollTop: 0,
+        containerClientHeight: 240,
+        itemOffsetTop: 225,
+        itemOffsetHeight: 30,
+      }),
+    ).toBe(15);
+
+    // 6. Partially clipped item above viewport scrolls up only the clipped distance
+    expect(
+      computeScrollTopForItem({
+        containerScrollTop: 100,
+        containerClientHeight: 240,
+        itemOffsetTop: 88,
+        itemOffsetHeight: 30,
+      }),
+    ).toBe(88);
+
+    // 7. Edge cases: zero viewport height keeps scrollTop; top clamp prevents negative values; tall item aligns top
+    expect(
+      computeScrollTopForItem({
+        containerScrollTop: 40,
+        containerClientHeight: 0,
+        itemOffsetTop: 200,
+        itemOffsetHeight: 30,
+      }),
+    ).toBe(40);
+    expect(
+      computeScrollTopForItem({
+        containerScrollTop: 20,
+        containerClientHeight: 240,
+        itemOffsetTop: 2,
+        itemOffsetHeight: 30,
+        padding: 5,
+      }),
+    ).toBe(0);
+    expect(
+      computeScrollTopForItem({
+        containerScrollTop: 0,
+        containerClientHeight: 24,
+        itemOffsetTop: 60,
+        itemOffsetHeight: 40,
+      }),
+    ).toBe(60);
+  });
 });
 
 describe("ClipContextMenu SSR Smoke & Privacy Rendering", () => {
@@ -1323,5 +1660,539 @@ describe("ClipContextMenu SSR Smoke & Privacy Rendering", () => {
       }),
     );
     expect(closedHtml).toBe("");
+  });
+});
+
+function makeMockStorage(): PendingRemovalStorage & { dump: () => Record<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    getItem: key => map.get(key) ?? null,
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+    dump: () => Object.fromEntries(map.entries()),
+  };
+}
+
+function makeFakeTimerScheduler() {
+  let nextHandle = 1;
+  const scheduled = new Map<number, { fn: () => void; ms: number }>();
+  const cleared: number[] = [];
+
+  return {
+    scheduled,
+    cleared,
+    setTimer: (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+      const id = nextHandle++;
+      scheduled.set(id, { fn, ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (handle: ReturnType<typeof setTimeout>) => {
+      const id = handle as unknown as number;
+      if (scheduled.delete(id)) {
+        cleared.push(id);
+      }
+    },
+    fireNext: () => {
+      const first = scheduled.entries().next().value;
+      if (!first) return false;
+      const [id, entry] = first;
+      scheduled.delete(id);
+      entry.fn();
+      return true;
+    },
+  };
+}
+
+describe("Shared Pending Removal Safeguard, Privacy Redaction, Team Copy & Focus Reconciliation", () => {
+  test("Defect #1: createPendingRemovalController delays 6 removals for 60s, retains all 6 batches across storage rehydration, and cancels uncommitted timers cleanly on Undo", async () => {
+    const storage = makeMockStorage();
+    const timers = makeFakeTimerScheduler();
+    let nowMs = 1_000_000;
+    const deleteCalls: { id: string; localOnly?: boolean }[] = [];
+    const restoreCalls: string[] = [];
+
+    const controller = createPendingRemovalController({
+      enabled: true,
+      undoMs: PENDING_UNDO_MS,
+      storage,
+      now: () => nowMs,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      deleteItem: async (id, localOnly) => {
+        deleteCalls.push({ id, localOnly });
+        return true;
+      },
+      restoreItem: async id => {
+        restoreCalls.push(id);
+        return true;
+      },
+    });
+
+    // Enqueue 6 individual clips within 60s
+    for (let i = 1; i <= 6; i += 1) {
+      nowMs += 1_000;
+      const batch = controller.enqueue([`clip-${i}`], false);
+      expect(batch).not.toBeNull();
+    }
+
+    // Zero immediate backend deletes, and all 6 unexpired batches retained (no 5-batch cap)
+    expect(deleteCalls).toEqual([]);
+    expect(controller.getPending()).toHaveLength(6);
+    expect(controller.getHiddenIds().size).toBe(6);
+    expect(controller.canUndo()).toBe(true);
+    expect(timers.scheduled.size).toBe(1);
+
+    // Persisted & rehydrated with all 6 unexpired batches intact
+    expect(readPendingRemovals(storage)).toHaveLength(6);
+    const rehydrated = createPendingRemovalController({
+      enabled: false,
+      storage,
+      now: () => nowMs,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    expect(rehydrated.getPending().map(b => b.ids[0])).toEqual([
+      "clip-1",
+      "clip-2",
+      "clip-3",
+      "clip-4",
+      "clip-5",
+      "clip-6",
+    ]);
+    rehydrated.dispose();
+
+    // Undo all 6 uncommitted batches in LIFO order -> cancels timers without invoking restoreItem
+    for (let remaining = 5; remaining >= 0; remaining -= 1) {
+      const undone = await controller.undo();
+      expect(undone).toBe(true);
+      expect(controller.getPending()).toHaveLength(remaining);
+    }
+    expect(restoreCalls).toEqual([]);
+    expect(deleteCalls).toEqual([]);
+    expect(timers.scheduled.size).toBe(0);
+    expect(timers.cleared.length).toBeGreaterThan(0);
+    expect(readPendingRemovals(storage)).toEqual([]);
+    controller.dispose();
+  });
+
+  test("Defect #1: Undo awaits an in-flight deleteItem promise BEFORE invoking restoreItem", async () => {
+    const storage = makeMockStorage();
+    const timers = makeFakeTimerScheduler();
+    let nowMs = 2_000_000;
+    const events: string[] = [];
+    let resolveDelete: ((ok: boolean) => void) | null = null;
+
+    const controller = createPendingRemovalController({
+      enabled: true,
+      undoMs: PENDING_UNDO_MS,
+      storage,
+      now: () => nowMs,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      deleteItem: id => {
+        events.push(`delete:start:${id}`);
+        return new Promise<boolean>(resolve => {
+          resolveDelete = ok => {
+            events.push(`delete:end:${id}`);
+            resolve(ok);
+          };
+        });
+      },
+      restoreItem: async id => {
+        events.push(`restore:${id}`);
+        return true;
+      },
+    });
+
+    const batch = controller.enqueue(["clip-inflight"], false);
+    expect(batch).not.toBeNull();
+
+    // Advance past 60s and fire timer so deleteItem is mid-flight
+    nowMs += PENDING_UNDO_MS + 10;
+    expect(timers.fireNext()).toBe(true);
+    expect(controller.isCommitting(batch!.id)).toBe(true);
+    expect(events).toEqual(["delete:start:clip-inflight"]);
+
+    // Invoke undo while deleteItem is still in flight
+    const undoPromise = controller.undo();
+    await Promise.resolve();
+    // restoreItem MUST NOT run before deleteItem finishes
+    expect(events).toEqual(["delete:start:clip-inflight"]);
+
+    resolveDelete!(true);
+    const restored = await undoPromise;
+    expect(restored).toBe(true);
+    expect(events).toEqual([
+      "delete:start:clip-inflight",
+      "delete:end:clip-inflight",
+      "restore:clip-inflight",
+    ]);
+    expect(controller.getPending()).toEqual([]);
+    controller.dispose();
+  });
+
+  test("Defect #1: surfaces deleteItem and restoreItem failures via onError rather than swallowing them", async () => {
+    const storage = makeMockStorage();
+    const timers = makeFakeTimerScheduler();
+    let nowMs = 3_000_000;
+    const errors: { phase: "delete" | "restore"; message: string; failedIds: string[] }[] = [];
+
+    const controller = createPendingRemovalController({
+      enabled: true,
+      undoMs: PENDING_UNDO_MS,
+      storage,
+      now: () => nowMs,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      deleteItem: async id => {
+        if (id === "clip-fail-delete") {
+          throw new Error("delete I/O error");
+        }
+        return true;
+      },
+      restoreItem: async id => {
+        if (id === "clip-fail-restore") {
+          throw new Error("restore denied");
+        }
+        return true;
+      },
+      onError: (phase, error, failedIds) => {
+        errors.push({
+          phase,
+          message: error instanceof Error ? error.message : String(error),
+          failedIds,
+        });
+      },
+    });
+
+    // 1. Delete failure surfaces via onError("delete", ...)
+    controller.enqueue(["clip-fail-delete"], false);
+    nowMs += PENDING_UNDO_MS + 10;
+    expect(timers.fireNext()).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(errors).toEqual([
+      { phase: "delete", message: "delete I/O error", failedIds: ["clip-fail-delete"] },
+    ]);
+
+    // 2. Restore failure on a committed batch surfaces via onError("restore", ...)
+    controller.enqueue(["clip-fail-restore"], false);
+    nowMs += PENDING_UNDO_MS + 10;
+    expect(timers.fireNext()).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const restored = await controller.undo();
+    expect(restored).toBe(false);
+    expect(errors).toEqual([
+      { phase: "delete", message: "delete I/O error", failedIds: ["clip-fail-delete"] },
+      { phase: "restore", message: "restore denied", failedIds: ["clip-fail-restore"] },
+    ]);
+    controller.dispose();
+  });
+
+  test("Defect #1: cross-window controllers share storage commit leases, merge concurrent writes, and restore on cross-window mid-commit Undo", async () => {
+    const storage = makeMockStorage();
+    const mainTimers = makeFakeTimerScheduler();
+    const overlayTimers = makeFakeTimerScheduler();
+    let nowMs = 4_000_000;
+    const events: string[] = [];
+    const deferredDeletes = new Map<string, (ok: boolean) => void>();
+
+    const makeDeleteItem = (source: string) => (id: string) => {
+      events.push(`${source}:delete:start:${id}`);
+      return new Promise<boolean>(resolve => {
+        deferredDeletes.set(id, ok => {
+          events.push(`${source}:delete:end:${id}`);
+          resolve(ok);
+        });
+      });
+    };
+    const makeRestoreItem = (source: string) => async (id: string) => {
+      events.push(`${source}:restore:${id}`);
+      return true;
+    };
+
+    // 1. Cold rehydration on an already-expired persisted batch: only ONE controller commits
+    //    while the second defers on the fresh 15s storage commit lease.
+    writePendingRemovals(
+      [{ id: "batch-cold", ids: ["clip-cold"], expires: nowMs - 10, localOnly: false }],
+      storage,
+    );
+
+    const main = createPendingRemovalController({
+      instanceId: "main",
+      enabled: false,
+      undoMs: PENDING_UNDO_MS,
+      storage,
+      now: () => nowMs,
+      setTimer: mainTimers.setTimer,
+      clearTimer: mainTimers.clearTimer,
+      deleteItem: makeDeleteItem("main"),
+      restoreItem: makeRestoreItem("main"),
+    });
+    const overlay = createPendingRemovalController({
+      instanceId: "overlay",
+      enabled: false,
+      undoMs: PENDING_UNDO_MS,
+      storage,
+      now: () => nowMs,
+      setTimer: overlayTimers.setTimer,
+      clearTimer: overlayTimers.clearTimer,
+      deleteItem: makeDeleteItem("overlay"),
+      restoreItem: makeRestoreItem("overlay"),
+    });
+
+    main.setEnabled(true);
+    overlay.setEnabled(true);
+
+    expect(events).toEqual(["main:delete:start:clip-cold"]);
+    expect(main.isCommitting("batch-cold")).toBe(true);
+    expect(overlay.isCommitting("batch-cold")).toBe(false);
+    expect(overlayTimers.scheduled.size).toBe(1);
+    const deferredDelay = Array.from(overlayTimers.scheduled.values())[0]?.ms;
+    expect(deferredDelay).toBe(15_000);
+
+    // 2. Enqueueing a new batch in `overlay` while `main` is mid-commit is preserved in storage
+    //    after `main`'s commit completes (merge-before-write never drops `overlay`'s batch).
+    const overlayBatch = overlay.enqueue(["clip-overlay-new"], false);
+    expect(overlayBatch).not.toBeNull();
+    expect(readPendingRemovals(storage).map(b => b.id)).toEqual(["batch-cold", overlayBatch!.id]);
+
+    deferredDeletes.get("clip-cold")!(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(events).toEqual(["main:delete:start:clip-cold", "main:delete:end:clip-cold"]);
+    expect(readPendingRemovals(storage).map(b => b.ids[0])).toEqual(["clip-overlay-new"]);
+
+    // Clear `overlayBatch` so the next batch is the latest undo target in shared storage
+    expect(await overlay.undo()).toBe(true);
+    expect(readPendingRemovals(storage)).toEqual([]);
+
+    // 3. Calling `overlay.undo()` while `main`'s 2-item commit is mid-flight halts before
+    //    deleting item #2 and restores item #1 strictly AFTER `deleteItem` settles.
+    events.length = 0;
+    const raceBatch = main.enqueue(["clip-race-1", "clip-race-2"], false);
+    expect(raceBatch).not.toBeNull();
+
+    nowMs += PENDING_UNDO_MS + 10;
+    expect(mainTimers.fireNext()).toBe(true);
+    expect(main.isCommitting(raceBatch!.id)).toBe(true);
+    expect(events).toEqual(["main:delete:start:clip-race-1"]);
+
+    // Overlay undoes the batch from shared storage while `main`'s `deleteItem` is still in flight
+    expect(await overlay.undo()).toBe(true);
+    await Promise.resolve();
+    expect(events).toEqual(["main:delete:start:clip-race-1"]);
+
+    deferredDeletes.get("clip-race-1")!(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(events).toEqual([
+      "main:delete:start:clip-race-1",
+      "main:delete:end:clip-race-1",
+      "main:restore:clip-race-1",
+    ]);
+    expect(deferredDeletes.has("clip-race-2")).toBe(false);
+    expect(main.getPending()).toEqual([]);
+    expect(readPendingRemovals(storage)).toEqual([]);
+
+    main.dispose();
+    overlay.dispose();
+  });
+
+  test("Defect #4 Path 1: redactToastForPrivacyVeil strips path details, actions, and arrival titles while veiled and preserves them when unveiled", () => {
+    const downloadToast = {
+      title: "Saved to Downloads",
+      detail: "/Users/alice/Downloads/board-compensation-2026.pdf",
+      actionLabel: "Reveal in Finder",
+    };
+
+    const unveiledDownload = redactToastForPrivacyVeil(downloadToast, false);
+    expect(unveiledDownload).toEqual({
+      title: "Saved to Downloads",
+      detail: "/Users/alice/Downloads/board-compensation-2026.pdf",
+      showAction: true,
+    });
+
+    const veiledDownload = redactToastForPrivacyVeil(downloadToast, true);
+    expect(veiledDownload).toEqual({
+      title: "Saved to Downloads",
+      detail: undefined,
+      showAction: false,
+    });
+
+    const arrivalToast = {
+      title: "Copied secret token from Studio Mac",
+      detail: "sk_live_secret_value",
+      actionLabel: "Inspect",
+      arrival: { id: "clip-arrived-1" },
+    };
+
+    const unveiledArrival = redactToastForPrivacyVeil(arrivalToast, false);
+    expect(unveiledArrival.title).toBe("Copied secret token from Studio Mac");
+    expect(unveiledArrival.detail).toBe("sk_live_secret_value");
+    expect(unveiledArrival.showAction).toBe(true);
+
+    const veiledArrival = redactToastForPrivacyVeil(arrivalToast, true);
+    expect(veiledArrival.title).toBe("Clip synced (hidden by Privacy Veil)");
+    expect(veiledArrival.detail).toBeUndefined();
+    expect(veiledArrival.showAction).toBe(false);
+    expect(veiledArrival.title).not.toContain("secret");
+  });
+
+  // The mounted privacy-windows suite exercises cache refresh with content hidden.
+  test("Defect #6: resolveTeamCopyPayload omits Image items, copies file_name for Files, and labels Text/URL previews honestly", () => {
+    const imgItem = makeTeamItem({
+      primary_type: "Image",
+      preview_text: "Image item",
+      file_name: "screenshot.png",
+    });
+    expect(resolveTeamCopyPayload(imgItem)).toBeNull();
+    expect(resolveTeamCopyPayload(imgItem, "Image item")).toBeNull();
+
+    const fileItem = makeTeamItem({
+      primary_type: "File",
+      preview_text: "File item",
+      file_name: "  architecture-spec.pdf  ",
+    });
+    expect(resolveTeamCopyPayload(fileItem)).toEqual({
+      value: "architecture-spec.pdf",
+      toastTitle: "Copied file name",
+    });
+
+    const emptyFile = makeTeamItem({
+      primary_type: "File",
+      preview_text: "File item",
+      file_name: "   ",
+    });
+    expect(resolveTeamCopyPayload(emptyFile)).toBeNull();
+
+    const truncatedText = "T".repeat(160);
+    const textItem = makeTeamItem({
+      primary_type: "Text",
+      preview_text: truncatedText,
+    });
+    const textCopyEntry = buildTeamInboxContextMenuSections(textItem, { revealed: true })
+      .flatMap(s => s.entries)
+      .find(e => e.id === "team-copy");
+    expect(resolveTeamCopyPayload(textItem, textCopyEntry?.meta?.copyValue)).toEqual({
+      value: truncatedText,
+      toastTitle: "Copied preview",
+    });
+
+    const truncatedUrl = `https://unisync.dev/releases/${"item-".repeat(30)}`.slice(0, 160);
+    const urlItem = makeTeamItem({
+      primary_type: "Url",
+      preview_text: truncatedUrl,
+    });
+    const urlCopyEntry = buildTeamInboxContextMenuSections(urlItem, { revealed: true })
+      .flatMap(s => s.entries)
+      .find(e => e.id === "team-copy");
+    expect(resolveTeamCopyPayload(urlItem, urlCopyEntry?.meta?.copyValue)).toEqual({
+      value: truncatedUrl,
+      toastTitle: "Copied link preview",
+    });
+  });
+
+  test("Defect #10: reconcileFocusMainItem clears conflicting filters/tab/space to reveal clip B and strictly blocks Personal clips under Work Safe", () => {
+    const clipB = makeClip({
+      id: "clip-b",
+      primary_type: "Text",
+      preview_text: "Sprint handoff notes",
+      is_pinned: false,
+      tags: ["handoff"],
+      origin_device_id: "dev-mac",
+      smart_lens: "notes",
+      space_id: "personal",
+    });
+
+    // Main window filtered to an unrelated pinned Image clip A on another device/space in Team Inbox
+    const conflictingState: FocusMainItemFiltersState = {
+      query: "clip-a-only-search",
+      kind: "Image",
+      smartLens: "media",
+      tag: "urgent",
+      pinned: true,
+      originDeviceId: "dev-windows",
+      spacesEnabled: true,
+      workSafe: false,
+      activeSpace: "work",
+      splitScope: "team-inbox",
+    };
+
+    const reconciled = reconcileFocusMainItem(clipB, conflictingState, new Set(["clip-a"]));
+    expect(reconciled).toEqual({
+      blockedByWorkSafe: false,
+      switchToClipsView: true,
+      nextSpace: "personal",
+      clearQuery: true,
+      clearKind: true,
+      clearSmartLens: true,
+      clearTag: true,
+      clearPinned: true,
+      clearOriginDeviceId: true,
+      needsFilterReset: true,
+    });
+
+    // Already visible in clips view -> keeps active matching filters untouched
+    const alreadyVisible = reconcileFocusMainItem(
+      clipB,
+      {
+        query: "handoff",
+        kind: "Text",
+        smartLens: "notes",
+        tag: "handoff",
+        pinned: false,
+        originDeviceId: "dev-mac",
+        spacesEnabled: true,
+        workSafe: false,
+        activeSpace: "personal",
+        splitScope: "clips",
+      },
+      new Set(["clip-a", "clip-b"]),
+    );
+    expect(alreadyVisible.blockedByWorkSafe).toBe(false);
+    expect(alreadyVisible.switchToClipsView).toBe(false);
+    expect(alreadyVisible.needsFilterReset).toBe(false);
+
+    // Work Safe ON -> strictly refuses revealing Personal Space clip B
+    const blockedByWorkSafe = reconcileFocusMainItem(
+      clipB,
+      { ...conflictingState, workSafe: true, splitScope: "clips" },
+      new Set(["clip-a"]),
+    );
+    expect(blockedByWorkSafe.blockedByWorkSafe).toBe(true);
+    expect(blockedByWorkSafe.reason).toContain("Work Safe");
+    expect(blockedByWorkSafe.nextSpace).toBeNull();
+    expect(blockedByWorkSafe.needsFilterReset).toBe(false);
+    expect(blockedByWorkSafe.switchToClipsView).toBe(false);
+
+    // Work Safe ON -> Work Space clip W IS allowed and reconciles stale query
+    const workClip = makeClip({
+      id: "clip-w",
+      preview_text: "Quarterly OKR plan",
+      space_id: "work",
+    });
+    const allowedWork = reconcileFocusMainItem(
+      workClip,
+      {
+        query: "non-matching",
+        kind: null,
+        smartLens: null,
+        tag: "",
+        pinned: false,
+        originDeviceId: null,
+        spacesEnabled: true,
+        workSafe: true,
+        activeSpace: "work",
+        splitScope: "team-inbox",
+      },
+      new Set(["clip-other-work"]),
+    );
+    expect(allowedWork.blockedByWorkSafe).toBe(false);
+    expect(allowedWork.switchToClipsView).toBe(true);
+    expect(allowedWork.nextSpace).toBeNull();
+    expect(allowedWork.clearQuery).toBe(true);
+    expect(allowedWork.needsFilterReset).toBe(true);
   });
 });

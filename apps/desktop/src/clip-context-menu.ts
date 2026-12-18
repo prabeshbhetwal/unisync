@@ -204,6 +204,89 @@ export function isContextMenuKeyboardShortcut(event: KeyboardShortcutLike): bool
   return false;
 }
 
+export interface FocusedClipTargetLike {
+  nodeType?: number;
+  id?: string | null;
+  dataset?: { clipId?: string | null };
+  parentElement?: FocusedClipTargetLike | null;
+  parentNode?: FocusedClipTargetLike | null;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => FocusedClipTargetLike | null;
+}
+
+const CLIP_DOM_ID_PREFIX = "clip-";
+
+function readClipIdFromElement(node: FocusedClipTargetLike | null | undefined): string | null {
+  if (!node || typeof node !== "object") return null;
+  const dataId = node.getAttribute?.("data-clip-id") ?? node.dataset?.clipId ?? null;
+  if (typeof dataId === "string") {
+    const trimmed = dataId.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  const domId = node.getAttribute?.("id") ?? node.id ?? null;
+  if (typeof domId === "string" && domId.startsWith(CLIP_DOM_ID_PREFIX)) {
+    const stripped = domId.slice(CLIP_DOM_ID_PREFIX.length).trim();
+    if (stripped.length > 0) return stripped;
+  }
+  return null;
+}
+
+function resolveFocusedClipIdFromNode(
+  candidate: EventTarget | FocusedClipTargetLike | null | undefined,
+): string | null {
+  if (!candidate || typeof candidate !== "object") return null;
+  let current: FocusedClipTargetLike | null = candidate as FocusedClipTargetLike;
+
+  // Step out of DOM Text nodes (nodeType === 3) to their containing element.
+  if (current.nodeType === 3) {
+    current = current.parentElement ?? current.parentNode ?? null;
+  }
+  if (!current) return null;
+
+  if (typeof current.closest === "function") {
+    const byDataAttr = current.closest("[data-clip-id]");
+    const attrId = byDataAttr
+      ? (byDataAttr.getAttribute?.("data-clip-id") ?? byDataAttr.dataset?.clipId ?? "").trim()
+      : "";
+    if (attrId.length > 0) return attrId;
+
+    const byPrefixedId = current.closest('[id^="clip-"]');
+    const rawId = byPrefixedId
+      ? (byPrefixedId.getAttribute?.("id") ?? byPrefixedId.id ?? "")
+      : "";
+    if (typeof rawId === "string" && rawId.startsWith(CLIP_DOM_ID_PREFIX)) {
+      const stripped = rawId.slice(CLIP_DOM_ID_PREFIX.length).trim();
+      if (stripped.length > 0) return stripped;
+    }
+    return null;
+  }
+
+  let steps = 0;
+  while (current && steps < 64) {
+    const found = readClipIdFromElement(current);
+    if (found) return found;
+    const next: FocusedClipTargetLike | null = current.parentElement ?? current.parentNode ?? null;
+    current = next && next !== current ? next : null;
+    steps += 1;
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the focused clip ID from a keyboard event's `target` or `document.activeElement`
+ * by finding the nearest enclosing `[data-clip-id]` or `[id^="clip-"]` element.
+ */
+export function resolveFocusedClipId(
+  target: EventTarget | FocusedClipTargetLike | null,
+  activeElement?: EventTarget | FocusedClipTargetLike | null,
+): string | null {
+  return (
+    resolveFocusedClipIdFromNode(target) ??
+    resolveFocusedClipIdFromNode(activeElement ?? null)
+  );
+}
+
 // =============================================================================
 // Selection & Target Resolution
 // =============================================================================
@@ -220,28 +303,39 @@ export interface ContextMenuTargetResolution<T extends { id: string } = PasteIte
 
 /**
  * Resolves whether a pointer or keyboard context-menu invocation targets a single clip
- * or the active multiselection (returned in visible list order).
+ * or the active multiselection (preserving `selectedIds` selection order, deduplicated).
+ * For keyboard invocations, `focusedId` takes precedence over `activeId`.
  */
 export function resolveContextMenuTarget<T extends { id: string }>(params: {
   clickedId?: string | null;
+  focusedId?: string | null;
   activeId?: string | null;
   selectedIds: readonly string[];
   visibleItems: readonly T[];
   trigger: ContextMenuTrigger;
 }): ContextMenuTargetResolution<T> | null {
-  const { clickedId, activeId, selectedIds, visibleItems, trigger } = params;
+  const { clickedId, focusedId, activeId, selectedIds, visibleItems, trigger } = params;
   if (visibleItems.length === 0) return null;
 
-  const byId = new Map<string, T>();
+  const visibleById = new Map<string, T>();
   for (const item of visibleItems) {
-    byId.set(item.id, item);
+    visibleById.set(item.id, item);
   }
 
-  const selectedSet = new Set(selectedIds);
-  const visibleSelected = visibleItems.filter(item => selectedSet.has(item.id));
+  // Preserve `selectedIds` order (deduplicated) filtered to visible items so batch actions
+  // such as Load Paste Stack and Paste sequentially execute in user selection order.
+  const selectedSet = new Set<string>();
+  const visibleSelected: T[] = [];
+  for (const id of selectedIds) {
+    if (selectedSet.has(id)) continue;
+    const item = visibleById.get(id);
+    if (!item) continue;
+    selectedSet.add(id);
+    visibleSelected.push(item);
+  }
 
   if (trigger === "pointer") {
-    const clickedItem = clickedId ? byId.get(clickedId) ?? null : null;
+    const clickedItem = clickedId ? visibleById.get(clickedId) ?? null : null;
     if (!clickedItem) return null;
 
     if (visibleSelected.length >= 2 && selectedSet.has(clickedItem.id)) {
@@ -263,10 +357,31 @@ export function resolveContextMenuTarget<T extends { id: string }>(params: {
     };
   }
 
-  // Keyboard invocation (`Shift+F10` / `ContextMenu`)
+  // Keyboard invocation (`Shift+F10` / `ContextMenu`): prefer the focused row when present.
+  const focusedItem = focusedId ? visibleById.get(focusedId) ?? null : null;
+  if (focusedItem) {
+    if (visibleSelected.length >= 2 && selectedSet.has(focusedItem.id)) {
+      return {
+        mode: "multi",
+        items: visibleSelected,
+        primaryItem: focusedItem,
+        anchorItemId: focusedItem.id,
+        preserveSelection: true,
+      };
+    }
+
+    return {
+      mode: "single",
+      items: [focusedItem],
+      primaryItem: focusedItem,
+      anchorItemId: focusedItem.id,
+      preserveSelection: false,
+    };
+  }
+
   if (visibleSelected.length >= 2) {
     const activeSelected =
-      activeId && selectedSet.has(activeId) ? byId.get(activeId) ?? null : null;
+      activeId && selectedSet.has(activeId) ? visibleById.get(activeId) ?? null : null;
     const anchorItem = activeSelected ?? visibleSelected[0];
     return {
       mode: "multi",
@@ -277,7 +392,7 @@ export function resolveContextMenuTarget<T extends { id: string }>(params: {
     };
   }
 
-  const singleTarget = (activeId ? byId.get(activeId) ?? null : null) ?? visibleItems[0];
+  const singleTarget = (activeId ? visibleById.get(activeId) ?? null : null) ?? visibleItems[0];
   return {
     mode: "single",
     items: [singleTarget],
@@ -1369,33 +1484,43 @@ export function buildClipContextMenuSections({
 
 /**
  * Builds declarative context menu sections for an isolated Team Inbox item.
+ * Team Inbox DTOs expose 160-char summary previews (`title_preview`) and metadata rather
+ * than native image/file clipboard bytes, so `team-copy` is only emitted with honest labels
+ * and payloads (`Save to My Clips` remains the full-payload promotion action).
  */
 export function buildTeamInboxContextMenuSections(
   item: TeamInboxItemDto,
   options: { revealed: boolean },
 ): ContextMenuSection<TeamContextActionId>[] {
-  const copyLabel =
-    item.primary_type === "Image"
-      ? "Copy image"
-      : item.primary_type === "File"
-        ? "Copy file"
-        : item.primary_type === "Url"
-          ? "Copy link"
-          : "Copy";
+  const primaryEntries: ContextMenuEntry<TeamContextActionId>[] = [];
 
-  const primaryEntries: ContextMenuEntry<TeamContextActionId>[] = [
-    {
-      id: "team-copy",
-      label: copyLabel,
-      icon: "copy",
-    },
-    {
-      id: "team-save",
-      label: item.promoted_paste_id ? "Saved to My Clips" : "Save to My Clips",
-      icon: item.promoted_paste_id ? "check" : "inbox",
-      disabled: Boolean(item.promoted_paste_id),
-    },
-  ];
+  if (item.primary_type === "File") {
+    const trimmedFileName = item.file_name?.trim() ?? "";
+    if (trimmedFileName.length > 0) {
+      primaryEntries.push({
+        id: "team-copy",
+        label: "Copy file name",
+        icon: "copy",
+        meta: { copyValue: trimmedFileName },
+      });
+    }
+  } else if (item.primary_type !== "Image") {
+    if (item.preview_text.trim().length > 0) {
+      primaryEntries.push({
+        id: "team-copy",
+        label: item.primary_type === "Url" ? "Copy link preview" : "Copy preview",
+        icon: "copy",
+        meta: { copyValue: item.preview_text },
+      });
+    }
+  }
+
+  primaryEntries.push({
+    id: "team-save",
+    label: item.promoted_paste_id ? "Saved to My Clips" : "Save to My Clips",
+    icon: item.promoted_paste_id ? "check" : "inbox",
+    disabled: Boolean(item.promoted_paste_id),
+  });
 
   if (item.marked_sensitive) {
     primaryEntries.push({
@@ -1627,4 +1752,50 @@ export function findNextEnabledMenuIndex(
     if (!entries[idx].disabled) return idx;
   }
   return -1;
+}
+
+/**
+ * Computes the minimal nearest-edge `scrollTop` required to keep a focused menu item
+ * fully inside its scrollable menu container. Returns `containerScrollTop` unchanged when
+ * the item is already fully visible.
+ */
+export function computeScrollTopForItem(params: {
+  containerScrollTop: number;
+  containerClientHeight: number;
+  itemOffsetTop: number;
+  itemOffsetHeight: number;
+  padding?: number;
+}): number {
+  const { containerScrollTop, containerClientHeight, itemOffsetTop, itemOffsetHeight } = params;
+  const safeScrollTop = Number.isFinite(containerScrollTop) ? Math.max(0, containerScrollTop) : 0;
+  if (
+    !Number.isFinite(containerClientHeight) ||
+    !Number.isFinite(itemOffsetTop) ||
+    !Number.isFinite(itemOffsetHeight) ||
+    containerClientHeight <= 0 ||
+    itemOffsetHeight <= 0
+  ) {
+    return safeScrollTop;
+  }
+
+  const rawPadding = params.padding ?? 0;
+  const maxSafePadding = Math.max(0, Math.floor((containerClientHeight - itemOffsetHeight) / 2));
+  const pad = Number.isFinite(rawPadding)
+    ? Math.max(0, Math.min(rawPadding, maxSafePadding))
+    : 0;
+
+  const itemTop = Math.max(0, itemOffsetTop);
+  const itemBottom = itemTop + itemOffsetHeight;
+  const viewTop = safeScrollTop + pad;
+  const viewBottom = safeScrollTop + containerClientHeight - pad;
+
+  if (itemTop >= viewTop && itemBottom <= viewBottom) {
+    return safeScrollTop;
+  }
+
+  if (itemOffsetHeight >= containerClientHeight || itemTop < viewTop) {
+    return Math.max(0, itemTop - pad);
+  }
+
+  return Math.max(0, itemBottom + pad - containerClientHeight);
 }

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
 import { isEditableContextTarget } from "./clip-context-menu";
 import { CopiedStack } from "./CopiedStack";
+import { PENDING_UNDO_MS, resolveClipSpace, usePendingRemovals } from "./history";
 import { AlertTriangleIcon, CloseIcon, TrashIcon, UndoIcon } from "./icons";
 import { useContentPrivacy } from "./privacy";
 import { QuickShelf } from "./QuickShelf";
@@ -29,9 +30,6 @@ const EMPTY_PASTE_STACK: PasteStackStateDto = {
   auto_pop_experimental: false,
 };
 
-const OVERLAY_UNDO_MS = 60_000;
-const MAX_OVERLAY_UNDO_BATCHES = 5;
-
 export interface OverlayDeleteOptions {
   onConfirmed?: () => void;
   restoreFocusEl?: HTMLElement | null;
@@ -44,10 +42,10 @@ interface PendingOverlayDeleteConfirm {
   restoreFocusEl: HTMLElement | null;
 }
 
-interface OverlayUndoBatch {
-  id: string;
-  items: PasteItemDto[];
-  expiresAtMs: number;
+interface OverlayNoticeState {
+  message: string;
+  detail?: string;
+  tone: "info" | "error";
 }
 
 /**
@@ -75,6 +73,9 @@ export function QuickOverlayHost() {
   const [spaceScope, setSpaceScope] = useState<SpaceScope>("personal");
   const { hidden } = useContentPrivacy();
   const [payloadHidden, setPayloadHidden] = useState(false);
+  const privacyVeil = hidden || payloadHidden;
+  const [workSafeHint, setWorkSafeHint] = useState(false);
+  const [localOnlyDelete, setLocalOnlyDelete] = useState(false);
   const [targetMeta, setTargetMeta] = useState<{
     appName: string | null;
     appId: string | null;
@@ -91,19 +92,45 @@ export function QuickOverlayHost() {
   const [sessionNonce, setSessionNonce] = useState(0);
   const [pendingDeleteConfirm, setPendingDeleteConfirm] =
     useState<PendingOverlayDeleteConfirm | null>(null);
-  const [undoBatches, setUndoBatches] = useState<OverlayUndoBatch[]>([]);
+  const [dismissedUndoId, setDismissedUndoId] = useState<string | null>(null);
+  const [overlayNotice, setOverlayNotice] = useState<OverlayNoticeState | null>(null);
 
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const confirmBtnRef = useRef<HTMLButtonElement>(null);
   const pendingDeleteConfirmRef = useRef<PendingOverlayDeleteConfirm | null>(pendingDeleteConfirm);
   const itemsRef = useRef<PasteItemDto[]>(items);
   const activeOtpsRef = useRef<PasteItemDto[]>(activeOtps);
+  const privacyVeilRef = useRef<boolean>(privacyVeil);
+  const localOnlyDeleteRef = useRef<boolean>(localOnlyDelete);
+  const noticeTimerRef = useRef<number>(0);
+  const refreshSeqRef = useRef<number>(0);
   pendingDeleteConfirmRef.current = pendingDeleteConfirm;
   itemsRef.current = items;
   activeOtpsRef.current = activeOtps;
+  privacyVeilRef.current = privacyVeil;
+  localOnlyDeleteRef.current = localOnlyDelete;
+
+  const showOverlayNotice = useCallback(
+    (message: string, opts?: { detail?: string; tone?: "info" | "error" }) => {
+      const tone = opts?.tone ?? "info";
+      const veiled = privacyVeilRef.current;
+      setOverlayNotice({
+        message,
+        detail: veiled ? undefined : opts?.detail,
+        tone,
+      });
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = window.setTimeout(
+        () => setOverlayNotice(null),
+        tone === "error" ? 4500 : 2400,
+      );
+    },
+    [],
+  );
+
+  useEffect(() => () => window.clearTimeout(noticeTimerRef.current), []);
 
   useSyncedAppearance();
-  const privacyVeil = hidden || payloadHidden;
   useEffect(() => {
     if (!hidden) setPayloadHidden(false);
   }, [hidden]);
@@ -117,35 +144,88 @@ export function QuickOverlayHost() {
     };
   }, [mode]);
 
-  const refreshWarmCache = useCallback(async (spaceOverride?: SpaceScope) => {
-    try {
-      const [list, otps, shelfState, inbox, status, spaceState, stackState, hk] = await Promise.all([
-        api.listItems({ limit: 80, offset: 0, sortOrder: "chronological" }).catch(() => [] as PasteItemDto[]),
-        api.listActiveOtps().catch(() => [] as PasteItemDto[]),
-        api.getShelfTabState(spaceOverride ?? null).catch(() => null),
-        api.listTeamInbox().catch(() => [] as TeamInboxBundleDto[]),
-        api.getStatus().catch(() => null),
-        api.getSpacesState().catch(() => null),
-        api.getPasteStackState().catch(() => EMPTY_PASTE_STACK),
-        api.getHotkeyPrefs().catch(() => null),
-      ]);
-      setItems(list);
-      setActiveOtps(otps);
-      if (shelfState) setTabState(shelfState);
-      setTeamBundles(inbox);
-      if (status) setPeers(status.peers);
-      if (spaceState) {
-        setSpaces(spaceState);
-        if (!spaceOverride) {
-          setSpaceScope(spaceState.work_safe ? "work" : spaceState.active_scope);
+  const refreshWarmCache = useCallback(
+    async (spaceOverride?: SpaceScope) => {
+      const refreshSeq = ++refreshSeqRef.current;
+      try {
+        const [list, otps, shelfState, inbox, status, spaceState, stackState, hk] = await Promise.all([
+          api.listItems({ limit: 80, offset: 0, sortOrder: "chronological" }).catch(() => [] as PasteItemDto[]),
+          api.listActiveOtps().catch(() => [] as PasteItemDto[]),
+          api.getShelfTabState(spaceOverride ?? null).catch(() => null),
+          api.listTeamInbox().catch(() => [] as TeamInboxBundleDto[]),
+          api.getStatus().catch(() => null),
+          api.getSpacesState().catch(() => null),
+          api.getPasteStackState().catch(() => EMPTY_PASTE_STACK),
+          api.getHotkeyPrefs().catch(() => null),
+        ]);
+        // Drop stale out-of-order refresh completions so earlier requests cannot roll back newer state.
+        if (refreshSeq !== refreshSeqRef.current) return;
+        setItems(list);
+        setActiveOtps(otps);
+        if (shelfState) setTabState(shelfState);
+        setTeamBundles(inbox);
+        if (status) {
+          setPeers(status.peers);
+          setLocalOnlyDelete(Boolean(status.local_only_delete));
         }
+        if (spaceState) {
+          setSpaces(spaceState);
+          setWorkSafeHint(Boolean(spaceState.work_safe));
+          if (!spaceOverride) {
+            setSpaceScope(spaceState.work_safe ? "work" : spaceState.active_scope);
+          }
+        }
+        setPasteStack(stackState);
+        if (hk) setHotkeys(hk);
+      } catch {
+        // Non-fatal in non-Tauri preview
       }
-      setPasteStack(stackState);
-      if (hk) setHotkeys(hk);
-    } catch {
-      // Non-fatal in non-Tauri preview
-    }
-  }, []);
+    },
+    [],
+  );
+
+  const pendingRemovals = usePendingRemovals({
+    enabled: true,
+    undoMs: PENDING_UNDO_MS,
+    onCommitted: (result) => {
+      if (result.deletedIds.length > 0) {
+        const deletedSet = new Set(result.deletedIds);
+        setItems((prev) => prev.filter((it) => !deletedSet.has(it.id)));
+        setActiveOtps((prev) => prev.filter((it) => !deletedSet.has(it.id)));
+        void refreshWarmCache();
+      }
+    },
+    onRestored: (result) => {
+      if (result.error === null && result.ids.length > 0) {
+        if (result.fromBackend) {
+          void refreshWarmCache();
+        }
+        showOverlayNotice(
+          result.ids.length === 1 ? "Clip restored" : `Restored ${result.ids.length} clips`,
+          { tone: "info" },
+        );
+      }
+    },
+    onError: (phase, error, failedIds) => {
+      const count = failedIds.length;
+      const message =
+        phase === "delete"
+          ? count > 1
+            ? `Couldn't remove ${count} clips`
+            : "Couldn't remove clip"
+          : count > 1
+            ? `Couldn't restore ${count} clips`
+            : "Couldn't restore clip";
+      const detail =
+        error instanceof Error && error.message
+          ? error.message
+          : typeof error === "string" && error.trim()
+            ? error.trim()
+            : undefined;
+      showOverlayNotice(message, { detail, tone: "error" });
+      void refreshWarmCache();
+    },
+  });
 
   useEffect(() => {
     void refreshWarmCache();
@@ -161,6 +241,7 @@ export function QuickOverlayHost() {
         if (payload.initial_device_id !== undefined) setActiveDeviceId(payload.initial_device_id);
         if (payload.initial_space !== undefined) setSpaceScope(payload.initial_space);
         setPayloadHidden(payload.privacy_veil === true);
+        if (typeof payload.work_safe === "boolean") setWorkSafeHint(payload.work_safe);
         setTargetMeta((prev) => ({
           appName: payload.target_app_name ?? prev.appName,
           appId: payload.target_app_id ?? prev.appId,
@@ -181,6 +262,7 @@ export function QuickOverlayHost() {
       }),
       api.onSpacesChanged((nextSpaces) => {
         setSpaces(nextSpaces);
+        setWorkSafeHint(Boolean(nextSpaces.work_safe));
         setSpaceScope(nextSpaces.work_safe ? "work" : nextSpaces.active_scope);
         void api.getShelfTabState(nextSpaces.active_scope).then(setTabState, () => {});
       }),
@@ -251,27 +333,16 @@ export function QuickOverlayHost() {
       const uniqueItems = Array.from(uniqueMap.values());
       if (uniqueItems.length === 0) return;
 
-      const idSet = new Set(uniqueItems.map((it) => it.id));
-      setItems((prev) => prev.filter((it) => !idSet.has(it.id)));
-      setActiveOtps((prev) => prev.filter((it) => !idSet.has(it.id)));
-      onConfirmed?.();
-
-      const now = Date.now();
-      const batch: OverlayUndoBatch = {
-        id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
-        items: uniqueItems,
-        expiresAtMs: now + OVERLAY_UNDO_MS,
-      };
-      setUndoBatches((prev) => [
-        ...prev.filter((entry) => entry.expiresAtMs > now).slice(-(MAX_OVERLAY_UNDO_BATCHES - 1)),
-        batch,
-      ]);
-
-      void Promise.allSettled(uniqueItems.map((it) => api.deleteItem(it.id))).then(() =>
-        refreshWarmCache(),
+      const batch = pendingRemovals.enqueue(
+        uniqueItems.map((it) => it.id),
+        localOnlyDeleteRef.current,
       );
+      if (batch) {
+        setDismissedUndoId(null);
+      }
+      onConfirmed?.();
     },
-    [refreshWarmCache],
+    [pendingRemovals.enqueue],
   );
 
   const requestDeleteItems = useCallback(
@@ -312,11 +383,12 @@ export function QuickOverlayHost() {
         requestDeleteItems([found]);
         return;
       }
-      setItems((prev) => prev.filter((it) => it.id !== itemId));
-      setActiveOtps((prev) => prev.filter((it) => it.id !== itemId));
-      void api.deleteItem(itemId).then(() => refreshWarmCache(), () => {});
+      const batch = pendingRemovals.enqueue([itemId], localOnlyDeleteRef.current);
+      if (batch) {
+        setDismissedUndoId(null);
+      }
     },
-    [requestDeleteItems, refreshWarmCache],
+    [requestDeleteItems, pendingRemovals.enqueue],
   );
 
   const cancelDeleteConfirm = useCallback(() => {
@@ -337,55 +409,27 @@ export function QuickOverlayHost() {
   }, [executeDeleteItems, restoreFocusElement]);
 
   const handleUndoLastDelete = useCallback(() => {
-    const now = Date.now();
-    const valid = undoBatches.filter((b) => b.expiresAtMs > now);
-    const latest = valid[valid.length - 1];
-    if (!latest) {
-      setUndoBatches([]);
-      return;
-    }
-
-    setUndoBatches(valid.slice(0, -1));
-    setItems((prev) => {
-      const existingIds = new Set(prev.map((it) => it.id));
-      const restoredRegular = latest.items.filter((it) => !it.otp_info && !existingIds.has(it.id));
-      if (restoredRegular.length === 0) return prev;
-      return [...restoredRegular, ...prev].sort((a, b) => b.updated_ms - a.updated_ms);
-    });
-    setActiveOtps((prev) => {
-      const existingIds = new Set(prev.map((it) => it.id));
-      const restoredOtps = latest.items.filter(
-        (it) => Boolean(it.otp_info) && (!it.expires_at_ms || it.expires_at_ms > now) && !existingIds.has(it.id),
-      );
-      if (restoredOtps.length === 0) return prev;
-      return [...restoredOtps, ...prev];
-    });
-
-    void Promise.allSettled(latest.items.map((it) => api.restoreItem(it.id))).then(() =>
-      refreshWarmCache(),
-    );
-  }, [undoBatches, refreshWarmCache]);
+    setDismissedUndoId(null);
+    void pendingRemovals.undo();
+  }, [pendingRemovals.undo]);
 
   const dismissLatestUndo = useCallback(() => {
-    setUndoBatches((prev) => prev.slice(0, -1));
-  }, []);
+    if (pendingRemovals.recentRemoval) {
+      setDismissedUndoId(pendingRemovals.recentRemoval.id);
+    }
+  }, [pendingRemovals.recentRemoval]);
 
-  // Expire undo banner automatically when its 60s window elapses
+  // Close pending delete confirm and redact/clear content notices immediately if Privacy Veil engages
   useEffect(() => {
-    if (undoBatches.length === 0) return;
-    const nextExpiry = Math.min(...undoBatches.map((b) => b.expiresAtMs));
-    const delay = Math.max(0, nextExpiry - Date.now()) + 50;
-    const timer = window.setTimeout(() => {
-      const now = Date.now();
-      setUndoBatches((prev) => prev.filter((b) => b.expiresAtMs > now));
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [undoBatches]);
-
-  // Close pending delete confirm immediately if Privacy Veil engages
-  useEffect(() => {
-    if (privacyVeil && pendingDeleteConfirm) {
-      setPendingDeleteConfirm(null);
+    if (privacyVeil) {
+      if (pendingDeleteConfirm) {
+        setPendingDeleteConfirm(null);
+      }
+      setOverlayNotice((prev) => {
+        if (!prev) return null;
+        if (prev.tone !== "error") return null;
+        return prev.detail ? { ...prev, detail: undefined } : prev;
+      });
     }
   }, [privacyVeil, pendingDeleteConfirm]);
 
@@ -437,13 +481,14 @@ export function QuickOverlayHost() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [pendingDeleteConfirm, cancelDeleteConfirm, confirmDelete]);
 
-  // Support ⌘Z / Ctrl+Z undo inside overlays while an undo batch is active
+  // Support ⌘Z / Ctrl+Z undo inside overlays while any pending or recently committed removal is undoable
   useEffect(() => {
-    if (undoBatches.length === 0 || pendingDeleteConfirm || privacyVeil) return;
+    if (pendingDeleteConfirm || privacyVeil) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return;
       if (isEditableContextTarget(e.target) || isEditableContextTarget(document.activeElement)) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
+        if (!pendingRemovals.canUndo()) return;
         e.preventDefault();
         e.stopPropagation();
         handleUndoLastDelete();
@@ -451,7 +496,26 @@ export function QuickOverlayHost() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [undoBatches.length, pendingDeleteConfirm, privacyVeil, handleUndoLastDelete]);
+  }, [pendingDeleteConfirm, privacyVeil, pendingRemovals.canUndo, handleUndoLastDelete]);
+
+  const workSafe = Boolean(spaces ? spaces.work_safe : (tabState?.work_safe ?? workSafeHint));
+  const spacesEnabled = Boolean(spaces?.enabled || tabState?.spaces_enabled);
+
+  const visibleItems = useMemo(
+    () =>
+      pendingRemovals.hiddenIds.size === 0
+        ? items
+        : items.filter((it) => !pendingRemovals.hiddenIds.has(it.id)),
+    [items, pendingRemovals.hiddenIds],
+  );
+
+  const visibleActiveOtps = useMemo(
+    () =>
+      pendingRemovals.hiddenIds.size === 0
+        ? activeOtps
+        : activeOtps.filter((it) => !pendingRemovals.hiddenIds.has(it.id)),
+    [activeOtps, pendingRemovals.hiddenIds],
+  );
 
   const handleSwitchMode = useCallback(
     (nextMode: OverlayMode) => {
@@ -461,24 +525,44 @@ export function QuickOverlayHost() {
         initial_query: query,
         initial_device_id: activeDeviceId,
         initial_space: spaceScope,
+        privacy_veil: privacyVeilRef.current,
       });
     },
     [query, activeDeviceId, spaceScope],
   );
 
-  const handleEscalateMain = useCallback((itemId?: string) => {
-    if (itemId) {
-      void api.focusMainItem(itemId);
-    } else {
-      void api.focusMainItem("");
-    }
-    void api.hideQuickOverlay();
-  }, []);
+  const handleEscalateMain = useCallback(
+    (itemId?: string) => {
+      const trimmedId = itemId?.trim();
+      if (trimmedId) {
+        const found =
+          itemsRef.current.find((it) => it.id === trimmedId) ??
+          activeOtpsRef.current.find((it) => it.id === trimmedId);
+        if (workSafe && found && resolveClipSpace(found) !== "work") {
+          showOverlayNotice("Work Safe is ON · Personal Space locked", { tone: "info" });
+          return;
+        }
+        void api.focusMainItem(trimmedId);
+      } else {
+        void api.focusMainItem("");
+      }
+      void api.hideQuickOverlay();
+    },
+    [workSafe, showOverlayNotice],
+  );
 
-  const workSafe = Boolean(spaces?.work_safe || tabState?.work_safe);
-  const spacesEnabled = Boolean(spaces?.enabled || tabState?.spaces_enabled);
-  const activeUndoBatch = !privacyVeil && undoBatches.length > 0
-    ? undoBatches[undoBatches.length - 1]
+  const activeUndoBatch =
+    !privacyVeil &&
+    pendingRemovals.recentRemoval &&
+    pendingRemovals.recentRemoval.id !== dismissedUndoId
+      ? pendingRemovals.recentRemoval
+      : null;
+  const visibleNotice = overlayNotice
+    ? {
+        message: overlayNotice.message,
+        detail: privacyVeil ? undefined : overlayNotice.detail,
+        tone: overlayNotice.tone,
+      }
     : null;
   const isDeleteConfirmOpen = Boolean(pendingDeleteConfirm);
 
@@ -509,8 +593,8 @@ export function QuickOverlayHost() {
       {mode === "stack" ? (
         <div className={`stack-shell${targetMeta.peekSide === "left" ? " peek-left" : ""}`}>
           <CopiedStack
-            items={items}
-            activeOtps={activeOtps}
+            items={visibleItems}
+            activeOtps={visibleActiveOtps}
             devices={tabState?.devices ?? []}
             pasteStack={pasteStack}
             onPasteStackChange={setPasteStack}
@@ -541,8 +625,8 @@ export function QuickOverlayHost() {
         </div>
       ) : (
         <QuickShelf
-          items={items}
-          activeOtps={activeOtps}
+          items={visibleItems}
+          activeOtps={visibleActiveOtps}
           tabState={tabState}
           teamBundles={teamBundles}
           peers={peers}
@@ -577,7 +661,7 @@ export function QuickOverlayHost() {
         />
       )}
 
-      {/* Compact In-DOM Undo Banner (60s restorable removal, never steals OS window focus) */}
+      {/* Compact In-DOM Undo Banner (shared 60s delayed-deletion safeguard, never steals OS window focus) */}
       {activeUndoBatch && !pendingDeleteConfirm && (
         <div
           role="status"
@@ -592,9 +676,12 @@ export function QuickOverlayHost() {
           }}
         >
           <span className="trunc" style={{ fontWeight: 560 }}>
-            {activeUndoBatch.items.length === 1
+            {activeUndoBatch.ids.length === 1
               ? "Removed 1 clip"
-              : `Removed ${activeUndoBatch.items.length} clips`}
+              : `Removed ${activeUndoBatch.ids.length} clips`}
+            {pendingRemovals.pending.length > 1
+              ? ` · ${pendingRemovals.pending.length} pending`
+              : ""}
           </span>
           <button
             type="button"
@@ -610,6 +697,49 @@ export function QuickOverlayHost() {
             style={{ width: 19, height: 19 }}
             aria-label="Dismiss undo notice"
             onClick={dismissLatestUndo}
+          >
+            <CloseIcon size={10} />
+          </button>
+        </div>
+      )}
+
+      {/* Overlay Status / Error Banner (surfaces delete/restore failures; redacts details under Privacy Veil) */}
+      {visibleNotice && !pendingDeleteConfirm && (
+        <div
+          role={visibleNotice.tone === "error" ? "alert" : "status"}
+          aria-live={visibleNotice.tone === "error" ? "assertive" : "polite"}
+          className="overlay-undo-bar"
+          style={{
+            bottom:
+              mode === "stack"
+                ? activeUndoBatch
+                  ? 66
+                  : 30
+                : activeUndoBatch
+                  ? 78
+                  : 42,
+            borderColor:
+              visibleNotice.tone === "error" ? "var(--sig-rose)" : "var(--rim-hi)",
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          {visibleNotice.tone === "error" && (
+            <AlertTriangleIcon size={12} color="var(--sig-rose)" />
+          )}
+          <span className="trunc" style={{ fontWeight: 560 }}>
+            {visibleNotice.detail
+              ? `${visibleNotice.message}: ${visibleNotice.detail}`
+              : visibleNotice.message}
+          </span>
+          <button
+            type="button"
+            className="btn xs icon-only"
+            style={{ width: 19, height: 19 }}
+            aria-label="Dismiss notice"
+            onClick={() => setOverlayNotice(null)}
           >
             <CloseIcon size={10} />
           </button>

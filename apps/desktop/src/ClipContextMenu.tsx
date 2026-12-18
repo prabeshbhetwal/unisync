@@ -11,6 +11,7 @@ import {
 import { createPortal } from "react-dom";
 import {
   computeContextMenuPosition,
+  computeScrollTopForItem,
   findNextEnabledMenuIndex,
   type ClipContextActionId,
   type ClipContextIconName,
@@ -209,6 +210,29 @@ function isBareModifierKey(key: string): boolean {
   return key === "Shift" || key === "Control" || key === "Alt" || key === "Meta";
 }
 
+function getItemOffsetTopWithinContainer(
+  container: HTMLElement,
+  item: HTMLElement,
+): number {
+  let top = item.offsetTop;
+  let parent = item.offsetParent as HTMLElement | null;
+  let steps = 0;
+  while (parent && parent !== container && steps < 16) {
+    top += parent.offsetTop;
+    parent = parent.offsetParent as HTMLElement | null;
+    steps += 1;
+  }
+  if (parent === container) {
+    return top;
+  }
+  const containerRect = container.getBoundingClientRect();
+  const itemRect = item.getBoundingClientRect();
+  if (containerRect.height > 0 && itemRect.height > 0) {
+    return itemRect.top - containerRect.top + container.scrollTop;
+  }
+  return item.offsetTop;
+}
+
 export function ClipContextMenu<TAction extends string = ClipContextActionId>({
   open,
   anchor,
@@ -272,12 +296,35 @@ export function ClipContextMenu<TAction extends string = ClipContextActionId>({
   const flatEntriesRef = useRef(flatEntries);
   const anchorRef = useRef(anchor);
   const activeIndexRef = useRef<number>(activeIndex);
+  const activeChangeSourceRef = useRef<"keyboard" | "pointer">("keyboard");
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasVisibleRef = useRef<boolean>(false);
 
   flatEntriesRef.current = flatEntries;
   anchorRef.current = anchor;
   activeIndexRef.current = activeIndex;
+
+  const scrollItemIntoView = useCallback((index: number) => {
+    if (index < 0) return;
+    const menuEl = menuRef.current;
+    const itemEl = itemRefs.current[index];
+    if (!menuEl || !itemEl) return;
+
+    if (menuEl.clientHeight > 0 && itemEl.offsetHeight > 0) {
+      const nextScrollTop = computeScrollTopForItem({
+        containerScrollTop: menuEl.scrollTop,
+        containerClientHeight: menuEl.clientHeight,
+        itemOffsetTop: getItemOffsetTopWithinContainer(menuEl, itemEl),
+        itemOffsetHeight: itemEl.offsetHeight,
+        padding: 4,
+      });
+      if (nextScrollTop !== menuEl.scrollTop) {
+        menuEl.scrollTop = nextScrollTop;
+      }
+    }
+
+    itemEl.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, []);
 
   const restoreFocusTarget = useCallback(() => {
     if (skipRestoreFocus) return;
@@ -342,6 +389,7 @@ export function ClipContextMenu<TAction extends string = ClipContextActionId>({
     const nextIdx = focusFirst
       ? findNextEnabledMenuIndex(flatEntriesRef.current, -1, "first")
       : -1;
+    activeChangeSourceRef.current = "keyboard";
     setActiveIndex(nextIdx);
     activeIndexRef.current = nextIdx;
 
@@ -363,6 +411,7 @@ export function ClipContextMenu<TAction extends string = ClipContextActionId>({
       current >= flatEntries.length
         ? findNextEnabledMenuIndex(flatEntries, -1, "last")
         : findNextEnabledMenuIndex(flatEntries, current, "next");
+    activeChangeSourceRef.current = "keyboard";
     setActiveIndex(clamped);
     activeIndexRef.current = clamped;
     if (clamped >= 0 && itemRefs.current[clamped]) {
@@ -371,6 +420,14 @@ export function ClipContextMenu<TAction extends string = ClipContextActionId>({
       menuRef.current?.focus({ preventScroll: true });
     }
   }, [isVisible, flatEntries]);
+
+  // Keep the focused menu item scrolled into view (nearest-edge alignment)
+  // whenever `activeIndex` changes during keyboard navigation while open.
+  useIsomorphicLayoutEffect(() => {
+    if (!isVisible || activeIndex < 0) return;
+    if (activeChangeSourceRef.current === "pointer") return;
+    scrollItemIntoView(activeIndex);
+  }, [isVisible, activeIndex, scrollItemIntoView]);
 
   // Measure unscaled DOM dimensions before paint and clamp within the viewport.
   // Prefer `offsetWidth`/`offsetHeight` over `getBoundingClientRect()` so the mount
@@ -415,12 +472,14 @@ export function ClipContextMenu<TAction extends string = ClipContextActionId>({
 
     const moveFocusTo = (nextIdx: number) => {
       if (nextIdx < 0) return;
+      activeChangeSourceRef.current = "keyboard";
       setActiveIndex(nextIdx);
       activeIndexRef.current = nextIdx;
       const btn = itemRefs.current[nextIdx];
       if (btn) {
         btn.focus({ preventScroll: true });
       }
+      scrollItemIntoView(nextIdx);
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -533,7 +592,7 @@ export function ClipContextMenu<TAction extends string = ClipContextActionId>({
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("resize", onResize);
     };
-  }, [isVisible, dismiss, handleActivate]);
+  }, [isVisible, dismiss, handleActivate, scrollItemIntoView]);
 
   if (!isVisible) {
     return null;
@@ -625,6 +684,7 @@ export function ClipContextMenu<TAction extends string = ClipContextActionId>({
                   className={itemClassName}
                   onMouseEnter={() => {
                     if (!entry.disabled) {
+                      activeChangeSourceRef.current = "pointer";
                       setActiveIndex(entryIndex);
                     }
                   }}

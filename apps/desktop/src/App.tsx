@@ -25,6 +25,7 @@ import {
   isMacCtrlContextClick,
   isMultiSelectModifier,
   resolveContextMenuTarget,
+  resolveFocusedClipId,
   type ClipContextActionId,
   type ClipContextMenuAnchor,
   type ContextMenuEntry,
@@ -46,8 +47,10 @@ import {
   timeAgo,
 } from "./clips";
 import {
+  reconcileFocusMainItem,
   resolveClipSpace,
   useHistory,
+  type FocusMainItemFiltersState,
   type PendingRemoval,
 } from "./history";
 import {
@@ -215,6 +218,27 @@ export function shouldOpenSettingsShortcut(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "key" | "isComposing">,
 ): boolean {
   return !event.isComposing && !event.altKey && (event.metaKey || event.ctrlKey) && event.key === ",";
+}
+
+/** Redacts content-bearing toast details and action buttons whenever Privacy Veil is active. */
+export function redactToastForPrivacyVeil<
+  T extends { title: string; detail?: string; actionLabel?: string; arrival?: unknown },
+>(
+  toast: T,
+  privacyVeil: boolean,
+): { title: string; detail?: string; showAction: boolean } {
+  if (!privacyVeil) {
+    return {
+      title: toast.title,
+      detail: toast.detail,
+      showAction: Boolean(toast.actionLabel),
+    };
+  }
+  return {
+    title: toast.arrival ? "Clip synced (hidden by Privacy Veil)" : toast.title,
+    detail: undefined,
+    showAction: false,
+  };
 }
 
 function formatSecCountdown(seconds: number) {
@@ -824,6 +848,8 @@ export default function App() {
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [pasteStack, setPasteStack] = useState<PasteStackStateDto | null>(null);
   const [clipCtxMenu, setClipCtxMenu] = useState<MainClipContextMenuState | null>(null);
+  const [ctxOcrById, setCtxOcrById] = useState<Record<string, string>>({});
+  const [pendingFocusItemId, setPendingFocusItemId] = useState<string | null>(null);
 
   // Team Circle, Inbox & Split-Route Dispatch Studio
   const [circles, setCircles] = useState<TeamCircleDto[]>([]);
@@ -906,10 +932,30 @@ export default function App() {
   const appearanceWriteSeq = useRef(0);
   const toastId = useRef(0);
   const toastTimers = useRef(new Map<number, number>());
+  const ctxOcrByIdRef = useRef<Record<string, string>>({});
+  const ctxOcrReqRef = useRef(0);
+  const activeClipIdRef = useRef<string | null>(null);
+  const focusMainItemRef = useRef<(itemId: string) => void>(() => {});
+  const focusMainReqRef = useRef(0);
+  const focusFilterStateRef = useRef<FocusMainItemFiltersState>({
+    query: "",
+    kind: null,
+    smartLens: null,
+    tag: "",
+    pinned: false,
+    originDeviceId: null,
+    spacesEnabled: false,
+    workSafe: false,
+    activeSpace: "personal",
+    splitScope: "clips",
+  });
+  const visibleItemsRef = useRef<PasteItemDto[]>([]);
+  const allItemsRef = useRef<PasteItemDto[]>([]);
 
   setupCompletedRef.current = Boolean(status?.setup_completed);
   privacyVeilRef.current = privacyVeil;
   remoteArrivalsRef.current = Boolean(status?.remote_arrivals);
+  ctxOcrByIdRef.current = ctxOcrById;
   useAppearance(appearance);
 
   // Fast authoritative appearance hydration + live cross-window sync
@@ -1013,10 +1059,23 @@ export default function App() {
       if (privacyVeilRef.current) return;
       const id = ++toastId.current;
       const tone: ToastTone = opts?.tone ?? "em";
+      const veiled = privacyVeilRef.current;
+      const safeTitle = veiled && opts?.arrival ? "Clip synced (hidden by Privacy Veil)" : title;
+      const safeDetail = veiled ? undefined : detail;
+      const safeActionLabel = veiled ? undefined : opts?.actionLabel;
+      const safeOnAction = veiled ? undefined : opts?.onAction;
       setToasts(prev => {
         const next: Toast[] = [
           ...prev,
-          { id, title, detail, arrival: opts?.arrival, tone, actionLabel: opts?.actionLabel, onAction: opts?.onAction },
+          {
+            id,
+            title: safeTitle,
+            detail: safeDetail,
+            arrival: veiled ? undefined : opts?.arrival,
+            tone,
+            actionLabel: safeActionLabel,
+            onAction: safeOnAction,
+          },
         ];
         if (next.length > 3) {
           for (const dropped of next.slice(0, next.length - 3)) {
@@ -1027,7 +1086,7 @@ export default function App() {
         }
         return next;
       });
-      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), opts?.onAction ? 6500 : 3400));
+      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), safeOnAction ? 6500 : 3400));
     },
     [dismissToast],
   );
@@ -1336,8 +1395,95 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [status?.setup_completed, status?.auto_check_updates, status?.native_sparkle_active, checkUpdates]);
 
-  const setActiveItem = history.setActive;
   copyActionRef.current = history.actions.copy;
+  visibleItemsRef.current = history.items;
+  allItemsRef.current = history.allItems;
+  focusFilterStateRef.current = {
+    query: history.query,
+    kind: history.kind,
+    smartLens: history.smartLens,
+    tag: history.tag,
+    pinned: history.pinned,
+    originDeviceId: deviceFilterId,
+    spacesEnabled: spacesState.enabled,
+    workSafe: spacesState.work_safe,
+    activeSpace: effectiveSpaceScope,
+    splitScope,
+  };
+  focusMainItemRef.current = (rawItemId: string) => {
+    const itemId = rawItemId.trim();
+    if (!itemId) {
+      setSplitScope("clips");
+      return;
+    }
+    const reqSeq = ++focusMainReqRef.current;
+    void (async () => {
+      let targetItem =
+        visibleItemsRef.current.find(it => it.id === itemId) ??
+        allItemsRef.current.find(it => it.id === itemId) ??
+        null;
+      if (!targetItem) {
+        try {
+          targetItem = await api.getItem(itemId);
+        } catch (err) {
+          if (focusMainReqRef.current === reqSeq) {
+            notify(
+              "Couldn't open clip",
+              privacyVeilRef.current ? undefined : String(err),
+              { tone: "error" },
+            );
+          }
+          return;
+        }
+      }
+      if (focusMainReqRef.current !== reqSeq || !targetItem) return;
+
+      const visibleIds = new Set(visibleItemsRef.current.map(it => it.id));
+      const plan = reconcileFocusMainItem(targetItem, focusFilterStateRef.current, visibleIds);
+      if (plan.blockedByWorkSafe) {
+        setPendingFocusItemId(null);
+        notify(
+          plan.reason ?? "Clip is in Personal Space (Work Safe active)",
+          "Disable Work Safe to view Personal clips",
+          { tone: "amb" },
+        );
+        return;
+      }
+
+      if (plan.switchToClipsView) {
+        setSplitScope("clips");
+      }
+      if (plan.nextSpace) {
+        setActiveSpace(plan.nextSpace);
+      }
+      if (plan.clearOriginDeviceId) {
+        setDeviceFilterId(null);
+      }
+      if (plan.clearKind || plan.clearSmartLens || plan.clearPinned) {
+        setContentFilter("all");
+        setMoreFiltersOpen(false);
+      }
+      const filterPatch: Parameters<typeof history.filters>[0] = {};
+      if (plan.clearQuery) filterPatch.query = "";
+      if (plan.clearKind) filterPatch.kind = null;
+      if (plan.clearSmartLens) filterPatch.smartLens = null;
+      if (plan.clearTag) filterPatch.tag = "";
+      if (plan.clearPinned) filterPatch.pinned = false;
+      if (Object.keys(filterPatch).length > 0) {
+        history.filters(filterPatch);
+      }
+
+      if (visibleIds.has(itemId) && !plan.needsFilterReset && !plan.switchToClipsView) {
+        setPendingFocusItemId(null);
+        history.select(itemId);
+        window.requestAnimationFrame(() => {
+          document.getElementById(`clip-${itemId}`)?.scrollIntoView({ block: "nearest" });
+        });
+      } else {
+        setPendingFocusItemId(itemId);
+      }
+    })();
+  };
 
   // Event listeners (Existing + Aether v5.1) — stable deps, zero IPC listener churn
   useEffect(() => {
@@ -1412,8 +1558,7 @@ export default function App() {
       }),
       api.onFocusMainItem(({ itemId }) => {
         if (privacyVeilRef.current) return;
-        setSplitScope("clips");
-        setActiveItem(itemId);
+        focusMainItemRef.current(itemId);
       }),
       api.onSpacesChanged(st => {
         setSpacesState(st);
@@ -1436,7 +1581,7 @@ export default function App() {
       window.clearTimeout(refreshTimer);
       for (const l of stop) void l.then(un => un(), () => {});
     };
-  }, [refresh, checkUpdates, notify, refreshTeamInbox, setActiveItem]);
+  }, [refresh, checkUpdates, notify, refreshTeamInbox]);
 
   // Native OS file drag-and-drop into Main Split captures into clipboard history
   useEffect(() => {
@@ -1567,6 +1712,33 @@ export default function App() {
     setEditDraft(prev => (prev && prev.itemId === selectedItem?.id ? prev : null));
     setOtpMaskOverride(null);
   }, [selectedItem?.id]);
+
+  activeClipIdRef.current = selectedItem?.id ?? null;
+
+  // Complete deferred `Open in main window` selection once reconciled filters expose the item
+  useEffect(() => {
+    if (!pendingFocusItemId || splitScope !== "clips") return;
+    const found = history.items.find(it => it.id === pendingFocusItemId);
+    if (!found) return;
+    if (spacesState.enabled && spacesState.work_safe && resolveClipSpace(found) !== "work") {
+      setPendingFocusItemId(null);
+      return;
+    }
+    const targetId = pendingFocusItemId;
+    setPendingFocusItemId(null);
+    history.select(targetId);
+    window.requestAnimationFrame(() => {
+      document.getElementById(`clip-${targetId}`)?.scrollIntoView({ block: "nearest" });
+    });
+  }, [pendingFocusItemId, splitScope, history.items, history.select, spacesState.enabled, spacesState.work_safe]);
+
+  useEffect(() => {
+    if (!pendingFocusItemId) return;
+    const timer = window.setTimeout(() => {
+      setPendingFocusItemId(current => (current === pendingFocusItemId ? null : current));
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [pendingFocusItemId]);
 
   // Open Team Dispatch Studio with explicit staged IDs (CD-01, CD-11)
   const openDispatchWithIds = useCallback(
@@ -1778,7 +1950,9 @@ export default function App() {
     // Keyboard context menu invocation (Shift+F10 / ContextMenu)
     if (!privacyVeil && !isEditableContextTarget(event.target) && isContextMenuKeyboardShortcut(event)) {
       event.preventDefault();
+      const focusedId = resolveFocusedClipId(event.target, document.activeElement);
       const ctxTarget = resolveContextMenuTarget({
+        focusedId,
         activeId: selectedItem?.id ?? null,
         selectedIds: history.multi,
         visibleItems: history.items,
@@ -1786,6 +1960,12 @@ export default function App() {
       });
       if (!ctxTarget) return;
       const rowEl = document.getElementById(`clip-${ctxTarget.primaryItem.id}`);
+      const focusedEl =
+        event.target instanceof HTMLElement && rowEl?.contains(event.target)
+          ? event.target
+          : document.activeElement instanceof HTMLElement && rowEl?.contains(document.activeElement)
+            ? document.activeElement
+            : rowEl;
       const anchor = rowEl
         ? anchorFromElementRect(rowEl.getBoundingClientRect())
         : masterScrollRef.current
@@ -1800,7 +1980,7 @@ export default function App() {
         primaryId: ctxTarget.primaryItem.id,
         anchor,
         trigger: "keyboard",
-        restoreFocusEl: rowEl,
+        restoreFocusEl: focusedEl,
       });
       return;
     }
@@ -2071,11 +2251,13 @@ export default function App() {
   const ctxMenuSections = useMemo(() => {
     if (!resolvedCtxTarget) return [];
     const primary = resolvedCtxTarget.primaryItem;
+    const cachedOcr = ctxOcrById[primary.id];
+    const menuPrimary = cachedOcr && !primary.ocr_text ? { ...primary, ocr_text: cachedOcr } : primary;
     const isPrimarySelected = selectedItem?.id === primary.id;
     return buildClipContextMenuSections({
       mode: resolvedCtxTarget.mode,
       items: resolvedCtxTarget.items,
-      primaryItem: primary,
+      primaryItem: menuPrimary,
       surface: "main",
       capabilities: {
         nativeClipboard: Boolean(status?.native_clipboard),
@@ -2112,6 +2294,7 @@ export default function App() {
     });
   }, [
     resolvedCtxTarget,
+    ctxOcrById,
     selectedItem?.id,
     status?.native_clipboard,
     otpMaskOverride,
@@ -2189,27 +2372,41 @@ export default function App() {
         if (selectedItem?.id !== item.id) history.select(item.id);
         setOpenImageId(item.id);
         break;
-      case "run-ocr":
-        if (selectedItem?.id !== item.id) history.select(item.id);
-        if (ocrBusy) break;
+      case "run-ocr": {
+        const targetId = item.id;
+        const reqSeq = ++ctxOcrReqRef.current;
+        if (selectedItem?.id !== targetId) {
+          history.select(targetId);
+          activeClipIdRef.current = targetId;
+        }
         void (async () => {
           setOcrBusy(true);
           try {
-            const text = await api.runOcr(item.id, false);
-            if (visibleImageId.current !== item.id) return;
-            setOcrLiveText(text || "No text detected.");
-            setOcrLensOpen(true);
+            const text = await api.runOcr(targetId, false);
+            if (text) {
+              ctxOcrByIdRef.current = { ...ctxOcrByIdRef.current, [targetId]: text };
+              setCtxOcrById(prev => ({ ...prev, [targetId]: text }));
+            }
+            if (ctxOcrReqRef.current === reqSeq && activeClipIdRef.current === targetId && visibleImageId.current === targetId) {
+              setOcrLiveText(text || "No text detected.");
+              setOcrLensOpen(true);
+            }
             notify(text ? "Text extracted (OCR)" : "No text detected");
             refresh();
           } catch (err) {
-            notify("OCR failed", String(err), { tone: "error" });
+            if (ctxOcrReqRef.current === reqSeq) {
+              notify("OCR failed", privacyVeilRef.current ? undefined : String(err), { tone: "error" });
+            }
           } finally {
-            setOcrBusy(false);
+            if (ctxOcrReqRef.current === reqSeq) {
+              setOcrBusy(false);
+            }
           }
         })();
         break;
+      }
       case "copy-ocr": {
-        const ocrText = (selectedItem?.id === item.id ? ocrLiveText : null) ?? item.ocr_text;
+        const ocrText = ctxOcrByIdRef.current[item.id] ?? ctxOcrById[item.id] ?? item.ocr_text;
         if (ocrText) {
           copyValue(ocrText, (t, d) => notify(t, d), "Extracted text copied");
         }
@@ -2228,15 +2425,16 @@ export default function App() {
         void (async () => {
           try {
             const savedPath = await api.fileItemAction(item.id, "download");
+            const veiled = privacyVeilRef.current;
             notify(
               "Saved to Downloads",
-              savedPath || undefined,
-              savedPath
+              veiled ? undefined : savedPath || undefined,
+              !veiled && savedPath
                 ? {
                     actionLabel: IS_MAC ? "Reveal in Finder" : "Show file",
                     onAction: () => {
                       void api.revealPath(savedPath).catch(err =>
-                        notify("Couldn't reveal file", String(err), { tone: "error" }),
+                        notify("Couldn't reveal file", privacyVeilRef.current ? undefined : String(err), { tone: "error" }),
                       );
                     },
                   }
@@ -2244,7 +2442,7 @@ export default function App() {
             );
             refresh();
           } catch (err) {
-            notify("Couldn't download file", String(err), { tone: "error" });
+            notify("Couldn't download file", privacyVeilRef.current ? undefined : String(err), { tone: "error" });
           }
         })();
         break;
@@ -2298,6 +2496,7 @@ export default function App() {
         break;
       case "edit-text":
         if (selectedItem?.id !== item.id) history.select(item.id);
+        else history.setActive(item.id);
         setEditDraft({
           itemId: item.id,
           text: item.preview_text,
@@ -2351,7 +2550,7 @@ export default function App() {
         setProofModalOpen(true);
         break;
       case "toggle-select":
-        history.toggle(item.id);
+        history.toggle(item.id, true);
         break;
       case "team-dispatch":
         openDispatchWithIds([item.id]);
@@ -2437,6 +2636,7 @@ export default function App() {
     notify,
     ocrBusy,
     ocrLiveText,
+    ctxOcrById,
     refresh,
     run,
     pasteStack,
@@ -2949,8 +3149,8 @@ export default function App() {
                             <div
                               key={item.id}
                               id={`clip-${item.id}`}
-                              tabIndex={isActive ? 0 : -1}
                               data-clip-id={item.id}
+                              tabIndex={isActive ? 0 : -1}
                               className={[
                                 "list-row",
                                 isActive ? (isWork ? "on work-on" : "on") : "",
@@ -2988,9 +3188,6 @@ export default function App() {
                                 setDevicesOpen(false);
                                 setTeamPopoverOpen(false);
                                 setMoreFiltersOpen(false);
-                                if (!target.preserveSelection) {
-                                  history.select(item.id);
-                                }
                                 setClipCtxMenu({
                                   mode: target.mode,
                                   targetIds: target.items.map(it => it.id),
@@ -3631,13 +3828,14 @@ export default function App() {
                           <button
                             type="button"
                             className="btn"
-                            onClick={() =>
+                            onClick={() => {
+                              history.setActive(selectedItem.id);
                               setEditDraft({
                                 itemId: selectedItem.id,
                                 text: selectedItem.preview_text,
                                 html: selectedItem.html_content ?? "",
-                              })
-                            }
+                              });
+                            }}
                           >
                             <EditIcon size={12} /> Edit
                           </button>
@@ -4222,46 +4420,49 @@ export default function App() {
         {toasts.length > 0 && (
           <div className="toast-host" aria-live="polite" style={{ pointerEvents: "auto" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "center" }}>
-              {toasts.map(toast => (
-                <div
-                  key={toast.id}
-                  className={`toast-pill ${toast.tone === "amb" || toast.tone === "error" ? "amb" : toast.tone === "cyan" ? "cyan" : ""}`}
-                >
-                  {toast.tone === "error" ? (
-                    <AlertTriangleIcon size={13} color="var(--sig-rose)" />
-                  ) : toast.tone === "cyan" ? (
-                    <TeamDiamondMark size={9} />
-                  ) : toast.tone === "amb" ? (
-                    <ClockIcon size={12} color="var(--sig-amber)" />
-                  ) : (
-                    <CheckDoubleIcon size={12} color="var(--sig-em)" />
-                  )}
-                  <span>
-                    <strong>{toast.title}</strong>
-                    {toast.detail ? ` · ${toast.detail}` : ""}
-                  </span>
-                  {toast.actionLabel && toast.onAction && (
+              {toasts.map(toast => {
+                const displayToast = redactToastForPrivacyVeil(toast, privacyVeil);
+                return (
+                  <div
+                    key={toast.id}
+                    className={`toast-pill ${toast.tone === "amb" || toast.tone === "error" ? "amb" : toast.tone === "cyan" ? "cyan" : ""}`}
+                  >
+                    {toast.tone === "error" ? (
+                      <AlertTriangleIcon size={13} color="var(--sig-rose)" />
+                    ) : toast.tone === "cyan" ? (
+                      <TeamDiamondMark size={9} />
+                    ) : toast.tone === "amb" ? (
+                      <ClockIcon size={12} color="var(--sig-amber)" />
+                    ) : (
+                      <CheckDoubleIcon size={12} color="var(--sig-em)" />
+                    )}
+                    <span>
+                      <strong>{displayToast.title}</strong>
+                      {displayToast.detail ? ` · ${displayToast.detail}` : ""}
+                    </span>
+                    {displayToast.showAction && toast.actionLabel && toast.onAction && (
+                      <button
+                        type="button"
+                        className="btn xs em"
+                        onClick={() => {
+                          toast.onAction?.();
+                          dismissToast(toast.id);
+                        }}
+                      >
+                        {toast.actionLabel}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn xs em"
-                      onClick={() => {
-                        toast.onAction?.();
-                        dismissToast(toast.id);
-                      }}
+                      style={{ color: "var(--ink-3)", display: "inline-flex" }}
+                      aria-label="Dismiss"
+                      onClick={() => dismissToast(toast.id)}
                     >
-                      {toast.actionLabel}
+                      <CloseIcon size={11} />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    style={{ color: "var(--ink-3)", display: "inline-flex" }}
-                    aria-label="Dismiss"
-                    onClick={() => dismissToast(toast.id)}
-                  >
-                    <CloseIcon size={11} />
-                  </button>
-                </div>
-              ))}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
