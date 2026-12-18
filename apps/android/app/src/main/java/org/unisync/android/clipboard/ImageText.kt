@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.util.AtomicFile
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
+import java.lang.LinkageError
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
