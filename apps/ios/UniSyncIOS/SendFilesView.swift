@@ -1,4 +1,6 @@
+import QuickLook
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SendFilesView: View {
@@ -1155,7 +1157,16 @@ private struct TransferRow: View {
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
             }
 
-            if transfer.direction == "incoming" && transfer.status == "offered" {
+            if transfer.direction == "incoming" && transfer.status == "completed" {
+                if transfer.resolvedSavedPaths.isEmpty {
+                    Text("No received files available.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(transfer.resolvedSavedPaths, id: \.self) { path in
+                    ReceivedFileActions(path: path)
+                }
+            } else if transfer.direction == "incoming" && transfer.status == "offered" {
                 HStack(spacing: 10) {
                     Button("Accept") { store.acceptTransfer(transfer.id) }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
@@ -1199,6 +1210,68 @@ private struct TransferRow: View {
         }
         return parts.joined(separator: " · ")
     }
+}
+
+private struct ReceivedFileActions: View {
+    @EnvironmentObject private var store: UniSyncStore
+    @State private var preview: URL?
+    @State private var export: ReceivedFileExport?
+    let path: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label((path as NSString).lastPathComponent, systemImage: "doc")
+                .font(.subheadline.weight(.medium))
+                .lineLimit(2)
+                .truncationMode(.middle)
+            HStack {
+                Button("Open") {
+                    guard let url = resolve() else { return }
+                    guard QLPreviewController.canPreview(url as NSURL) else {
+                        store.showToast("No preview available. Try Save or Share.", symbol: "doc")
+                        return
+                    }
+                    preview = url
+                }
+                Button("Save") {
+                    if let url = resolve() { export = .save(url) }
+                }
+                Button("Share") {
+                    if let url = resolve() { export = .share(url) }
+                }
+            }
+            .buttonStyle(.bordered)
+            .frame(minHeight: 44)
+        }
+        .quickLookPreview($preview)
+        .sheet(item: $export) { $0 }
+    }
+
+    private func resolve() -> URL? {
+        let url = ReceivedFile.resolve(path, profileDirectory: store.profileResolution.directory)
+        if url == nil {
+            store.showToast("This received file is unavailable.", symbol: "exclamationmark.triangle", kind: .warning)
+        }
+        return url
+    }
+}
+
+private enum ReceivedFileExport: Hashable, Identifiable, UIViewControllerRepresentable {
+    case save(URL)
+    case share(URL)
+
+    nonisolated var id: Self { self }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        switch self {
+        case .save(let url):
+            UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        case .share(let url):
+            UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        }
+    }
+
+    func updateUIViewController(_ controller: UIViewController, context: Context) {}
 }
 
 private func transferPlatformSymbol(for platform: String) -> String {
