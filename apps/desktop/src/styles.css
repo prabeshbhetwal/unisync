@@ -1823,6 +1823,193 @@ kbd {
   border-color: var(--sig-em-bdr);
 }
 
+/* Spaces 4-Tier Auto-Routing Rule Controls */
+.routing-controls-wrap {
+  container-type: inline-size;
+  container-name: routing-controls;
+  width: 100%;
+  min-width: 0;
+}
+.routing-controls-form {
+  --routing-control-h: 30px;
+  display: grid;
+  grid-template-columns: minmax(118px, max-content) minmax(160px, 1fr) minmax(136px, max-content) auto;
+  align-items: center;
+  gap: var(--us-space-1_5, 6px);
+  width: 100%;
+  min-width: 0;
+}
+.routing-controls-form .routing-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+.routing-controls-form .routing-select-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  height: var(--routing-control-h);
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-control,
+.routing-controls-wrap .routing-controls-form button.routing-add-btn {
+  height: var(--routing-control-h);
+  min-height: var(--routing-control-h);
+  box-sizing: border-box;
+  margin: 0;
+  border: var(--control-border);
+  border-radius: var(--us-radius-sm, 8px);
+  font-family: var(--font-sans);
+  font-size: var(--us-type-footnote-size, 11.5px);
+  line-height: var(--us-type-footnote-line, 16px);
+  vertical-align: middle;
+  transition:
+    border-color 120ms var(--ease-out),
+    background 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    box-shadow 120ms var(--ease-out),
+    opacity 120ms var(--ease-out),
+    transform 80ms var(--ease-out);
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-select,
+.routing-controls-wrap .routing-controls-form .routing-field .routing-input {
+  width: 100%;
+  min-width: 0;
+  background: var(--surface-well);
+  color: var(--ink-1);
+  font-weight: 450;
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-input {
+  padding: 0 10px;
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-input::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-select {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  padding: 0 28px 0 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-select option {
+  background: var(--void);
+  color: var(--ink-1);
+}
+.routing-controls-wrap .routing-controls-form .routing-select-chevron {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--ink-2);
+  transition: color 120ms var(--ease-out);
+}
+.routing-controls-wrap .routing-controls-form .routing-select-wrap:hover .routing-select-chevron,
+.routing-controls-wrap .routing-controls-form .routing-select-wrap:focus-within .routing-select-chevron {
+  color: var(--ink-1);
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-control:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--rim);
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-control:focus:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--sig-em-bdr);
+}
+.routing-controls-wrap .routing-controls-form button.routing-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 12px;
+  background: var(--surface-2);
+  color: var(--ink-1);
+  font-weight: var(--us-type-label-weight, 580);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.routing-controls-wrap .routing-controls-form button.routing-add-btn:hover:not(:disabled) {
+  background: var(--surface-row-active);
+  border-color: var(--sig-em-bdr);
+}
+.routing-controls-wrap .routing-controls-form button.routing-add-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.routing-controls-wrap .routing-controls-form button.routing-add-btn:disabled {
+  height: var(--routing-control-h);
+  min-height: var(--routing-control-h);
+  background: var(--surface-well);
+  border-color: var(--rim);
+  color: var(--ink-1);
+  opacity: var(--us-opacity-disabled, 0.45);
+  cursor: not-allowed;
+  transform: none;
+}
+.routing-controls-wrap .routing-controls-form .routing-field .routing-control:focus-visible:not(:disabled),
+.routing-controls-wrap .routing-controls-form button.routing-add-btn:focus-visible:not(:disabled) {
+  border-color: var(--sig-em);
+  outline: 1.5px solid var(--sig-em);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--sig-em-sub);
+}
+
+@media (max-width: 760px) {
+  .routing-controls-form {
+    grid-template-columns: minmax(112px, max-content) minmax(0, 1fr) auto;
+  }
+  .routing-controls-form .routing-field-kind {
+    grid-column: 1 / 2;
+  }
+  .routing-controls-form .routing-field-pattern {
+    grid-column: 2 / -1;
+  }
+  .routing-controls-form .routing-field-target {
+    grid-column: 1 / 3;
+  }
+  .routing-controls-form button.routing-add-btn {
+    grid-column: 3 / 4;
+  }
+}
+
+@container routing-controls (max-width: 520px) {
+  .routing-controls-form {
+    grid-template-columns: minmax(112px, max-content) minmax(0, 1fr) auto;
+  }
+  .routing-controls-form .routing-field-kind {
+    grid-column: 1 / 2;
+  }
+  .routing-controls-form .routing-field-pattern {
+    grid-column: 2 / -1;
+  }
+  .routing-controls-form .routing-field-target {
+    grid-column: 1 / 3;
+  }
+  .routing-controls-form button.routing-add-btn {
+    grid-column: 3 / 4;
+  }
+}
+
+@container routing-controls (max-width: 320px) {
+  .routing-controls-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .routing-controls-form .routing-field-kind,
+  .routing-controls-form .routing-field-pattern,
+  .routing-controls-form .routing-field-target,
+  .routing-controls-form button.routing-add-btn {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+}
+
 /* Toggle Switch */
 .switch {
   appearance: none;
