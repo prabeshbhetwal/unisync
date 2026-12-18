@@ -965,6 +965,8 @@ export default function App() {
     setCheckingUpdate(true);
     try {
       const info = await api.checkForUpdates(null, interactiveNative);
+      // Native Sparkle owns interactive checks and returns no release metadata.
+      if (interactiveNative && info.native_sparkle_active) return;
       setUpdateInfo(info);
       if (interactiveNative) {
         notify(
@@ -994,14 +996,14 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (!status?.setup_completed || !status.auto_check_updates) return;
+    if (!status?.setup_completed || !status.auto_check_updates || status.native_sparkle_active) return;
     if (!updateCheckedOnBoot.current) {
       updateCheckedOnBoot.current = true;
       void checkUpdates(false);
     }
     const timer = window.setInterval(() => void checkUpdates(false), 24 * 60 * 60 * 1000);
     return () => window.clearInterval(timer);
-  }, [status?.setup_completed, status?.auto_check_updates, checkUpdates]);
+  }, [status?.setup_completed, status?.auto_check_updates, status?.native_sparkle_active, checkUpdates]);
 
   const setActiveItem = history.setActive;
   copyActionRef.current = history.actions.copy;
@@ -1193,6 +1195,8 @@ export default function App() {
 
   // Reset detail-stage local state when active item changes
   const selectedItem = history.activeItem ?? null;
+  const visibleImageId = useRef<string | undefined>(undefined);
+  visibleImageId.current = privacyVeil ? undefined : selectedItem?.id;
 
   const syncToDevice = async (itemId: string, peer: PeerDto) => {
     try {
@@ -1812,6 +1816,7 @@ export default function App() {
           setOcrBusy(true);
           try {
             const text = await api.runOcr(item.id, false);
+            if (visibleImageId.current !== item.id) return;
             setOcrLiveText(text || "No text detected.");
             setOcrLensOpen(true);
             notify(text ? "Text extracted (OCR)" : "No text detected");
@@ -3262,6 +3267,7 @@ export default function App() {
                               setOcrBusy(true);
                               try {
                                 const text = await api.runOcr(selectedItem.id, false);
+                                if (visibleImageId.current !== selectedItem.id) return;
                                 setOcrLiveText(text || "No text detected.");
                                 setOcrLensOpen(true);
                                 refresh();

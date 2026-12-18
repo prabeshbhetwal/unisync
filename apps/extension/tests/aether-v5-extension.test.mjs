@@ -470,6 +470,13 @@ test("automatic update checks respect a dismissed version, upgrades and manual r
     },
   };
   vm.runInNewContext(fs.readFileSync(path.join(extDir, "background.js"), "utf8"), sandbox);
+  assert.ok(sandbox.compareSemver("v0.8.0", "0.8.0-beta.2") > 0);
+  assert.ok(sandbox.compareSemver("0.8.0-rc.1", "0.8.0") < 0);
+  assert.ok(sandbox.compareSemver("0.8.0-beta.10", "0.8.0-beta.2") > 0);
+  assert.equal(sandbox.compareSemver("0.8.0+45", "0.8.0"), 0);
+  assert.equal(sandbox.parseAppcastForBrowser(
+    '<item><sparkle:version>1.0.0-rc.1</sparkle:version><enclosure sparkle:os="browser" url="https://example.test/beta.zip"/></item>'
+  ), null);
   const automatic = () => sandbox.dispatchAsync({ type: "CHECK_UPDATES", automatic: true });
   assert.equal((await automatic()).latestVersion, "0.8.0");
   data.unisync_dismissed_update = "0.8.0";

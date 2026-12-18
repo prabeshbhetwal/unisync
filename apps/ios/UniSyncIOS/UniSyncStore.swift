@@ -2372,7 +2372,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     // MARK: - Updates
 
     func checkForUpdates(automatic: Bool = false) {
-        guard nativeReady, !checkingUpdates else { return }
+        guard nativeReady, !checkingUpdates,
+              ProcessInfo.processInfo.environment["UNISYNC_LOOPBACK_ONLY"] != "1" else { return }
         if automatic && Date().timeIntervalSince(lastUpdateCheck) < 86_400 { return }
         lastUpdateCheck = Date()
         checkingUpdates = true

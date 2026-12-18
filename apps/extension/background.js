@@ -27,22 +27,29 @@ let otpCache = { items: null, fetchedAt: 0, desktopActive: false };
 let otpSettingsCache = null;
 let spaceSettingsCache = null;
 
+function parseRelease(value) {
+  const match = String(value).trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/i);
+  if (!match) return null;
+  return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") || [] };
+}
+
 function compareSemver(a, b) {
-  const pa = String(a || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
-    if (da !== db) return da > db ? 1 : -1;
+  const left = parseRelease(a);
+  const right = parseRelease(b);
+  if (!left || !right) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (left.core[i] !== right.core[i]) return Math.sign(left.core[i] - right.core[i]);
   }
-  return 0;
+  if (!left.pre.length || !right.pre.length) return Math.sign(right.pre.length - left.pre.length);
+  for (let i = 0; i < Math.min(left.pre.length, right.pre.length); i++) {
+    const x = left.pre[i], y = right.pre[i];
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    if (nx && ny) return Math.sign(Number(x) - Number(y));
+    if (nx !== ny) return nx ? -1 : 1;
+    return x > y ? 1 : -1;
+  }
+  return Math.sign(left.pre.length - right.pre.length);
 }
 
 function validateHttpsUrl(raw) {
@@ -77,7 +84,9 @@ function parseAppcastForBrowser(xmlText) {
       block.match(/<sparkle:version>([^<]+)<\/sparkle:version>/i) ||
       attrs.match(/sparkle:version="([^"]+)"/i);
     const version = (shortVerMatch?.[1] || verMatch?.[1] || "").trim();
-    if (!version || !safeUrl) continue;
+    const release = parseRelease(version);
+    if (!release || !safeUrl) continue;
+    if (release.pre.length && !parseRelease(extension.runtime.getManifest().version)?.pre.length) continue;
 
     if (!best || compareSemver(version, best.version) > 0) {
       best = {

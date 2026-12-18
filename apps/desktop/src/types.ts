@@ -770,6 +770,7 @@ export interface StatusDto extends Appearance {
   media_ttl_days: number;
   max_storage_mb: number;
   sparkle_backend: string;
+  native_sparkle_active?: boolean;
   sparkle_feed_url: string;
   auto_check_updates: boolean;
   mcp_running: boolean;

@@ -133,14 +133,13 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         #if UNISYNC_SIDELOAD_UPDATER
-                        if info.update_available, let url = info.download_url {
+                        if info.update_available, let url = info.download_url, URL(string: url)?.pathExtension.lowercased() == "ipa" {
                             Button("Download Update") { store.openUpdateRelease(url) }
                         }
-                        #else
+                        #endif
                         if info.update_available, let releases = URL(string: "https://github.com/prabeshbhetwal/unisync/releases/latest") {
                             Link("View release notes", destination: releases)
                         }
-                        #endif
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
