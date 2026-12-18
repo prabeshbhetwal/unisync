@@ -276,6 +276,7 @@ struct TeamDispatchCircle: Identifiable, Hashable, Sendable {
 
 struct TeamDispatchClip: Identifiable, Hashable, Sendable {
     let id: String
+    let reviewVersion: String?
     let primaryType: String
     let previewText: String
     let fileName: String?
@@ -671,6 +672,7 @@ enum TeamDispatchWireCodec {
     static func sendArgs(
         teamCircleID: String,
         itemIDs: [String],
+        reviewVersions: [String: String],
         recipientUserIDs: [String]? = nil,
         recipientDeviceIDs: [String]? = nil,
         onlineOnly: Bool = false,
@@ -689,6 +691,7 @@ enum TeamDispatchWireCodec {
         var args: [String: Any] = [
             "team_circle_id": teamCircleID.trimmingCharacters(in: .whitespacesAndNewlines),
             "item_ids": normalizedItems,
+            "review_versions": reviewVersions,
             "online_only": onlineOnly,
             "ttl_secs": effectiveTTL,
             "shield_policy": shieldPolicy.rawValue,
@@ -711,6 +714,7 @@ enum TeamDispatchWireCodec {
 
     static func splitRouteArgs(
         teamCircleID: String,
+        reviewVersions: [String: String],
         ttlSecs: Int,
         shieldPolicy: TeamDispatchShieldPolicy,
         targetSpace: TeamDispatchTargetSpace,
@@ -740,7 +744,8 @@ enum TeamDispatchWireCodec {
             "ttl_secs": effectiveTTL,
             "shield_policy": shieldPolicy.rawValue,
             "target_space": targetSpace.rawValue,
-            "routes": routeDicts
+            "routes": routeDicts,
+            "review_versions": reviewVersions
         ]
         if !allOverrides.isEmpty {
             args["overridden_secret_item_ids"] = Array(allOverrides).sorted()
@@ -855,6 +860,7 @@ enum TeamDispatchWireCodec {
             let ocrRaw = nonEmptyString(dict["ocr_status"])?.lowercased() ?? "not_applicable"
             return TeamDispatchClip(
                 id: normalizeClipID(rawID),
+                reviewVersion: nonEmptyString(dict["review_version"]),
                 primaryType: nonEmptyString(dict["primary_type"]) ?? "Text",
                 previewText: stringValue(dict["preview_text"]) ?? "",
                 fileName: nonEmptyString(dict["file_name"]),
@@ -1114,6 +1120,9 @@ final class TeamDispatchViewModel: ObservableObject {
     private let transport: WorkspaceTransport
     private var initialIDs: [String]
     private var hasLoadedOnce = false
+    private var preselectOnRefresh = false
+    private var refreshPending = false
+    private var reviewedVersions: [String: String] = [:]
     private var confirmOverrideTask: Task<Void, Never>?
     private var screenTask: Task<Void, Never>?
     private var workspaceRevision = 0
@@ -1131,7 +1140,7 @@ final class TeamDispatchViewModel: ObservableObject {
     @Published var missingInitialIDs: [String] = []
 
     // Clips Pool
-    @Published var clips: [TeamDispatchClip] = []
+    @Published private(set) var clips: [TeamDispatchClip] = []
     @Published var loadingWorkspace = false
     @Published var errorMessage: String?
     @Published var statusNotice: String?
@@ -1326,7 +1335,11 @@ final class TeamDispatchViewModel: ObservableObject {
 
     var sendEligibleClipCount: Int {
         let lookup = clipByID
-        return sendSelectedClipIDs.filter { lookup[$0]?.readyForDispatch == true }.count
+        return sendSelectedClipIDs.filter { id in
+            guard lookup[id]?.readyForDispatch == true else { return false }
+            return shieldPolicy != .excludeBlocked || verdictsByItemID[id]?.hasBlockingFinding != true
+                || overriddenSecretIDs.contains(id)
+        }.count
     }
 
     var sendValidationMessage: String? {
@@ -1339,8 +1352,12 @@ final class TeamDispatchViewModel: ObservableObject {
         if sendSelectedClipIDs.isEmpty {
             return "Select at least one clip to send."
         }
-        if sendEligibleClipCount != sendSelectedClipIDs.count {
+        let lookup = clipByID
+        if sendSelectedClipIDs.contains(where: { lookup[$0]?.readyForDispatch != true }) {
             return "Download unavailable clips in Clipboard or remove them from the selection."
+        }
+        if sendSelectedClipIDs.contains(where: { reviewedVersions[$0] == nil }) {
+            return "Refresh Dispatch to verify the selected clips before sending."
         }
         if loadingWorkspace || screeningShield || !screenedItemIDs.isSuperset(of: sendSelectedClipIDs) {
             return "Wait for Shield to finish or refresh Dispatch."
@@ -1351,7 +1368,10 @@ final class TeamDispatchViewModel: ObservableObject {
                 return "A recipient device changed. Review the selected devices."
             }
         }
-        if sendEligibleClipCount > TeamDispatchWireCodec.maxItemsPerSplitRoute {
+        if sendEligibleClipCount == 0 {
+            return "Auto-Exclude leaves no clips to send. Review the shielded clips."
+        }
+        if sendSelectedClipIDs.count > TeamDispatchWireCodec.maxItemsPerSplitRoute {
             return "Each dispatch supports at most \(TeamDispatchWireCodec.maxItemsPerSplitRoute) clips."
         }
         if sendTargetDeviceCount == 0 {
@@ -1369,7 +1389,7 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     var canExecuteTeamSend: Bool {
-        !sending && sendValidationMessage == nil
+        !sending && retryingDispatchIDs.isEmpty && sendValidationMessage == nil
     }
 
     // Split & Route computed views
@@ -1392,6 +1412,10 @@ final class TeamDispatchViewModel: ObservableObject {
 
     var splitRoutedCount: Int {
         splitRoutableClips.count - splitUnassignedClips.count
+    }
+
+    var hasSplitAssignments: Bool {
+        splitRoutes.values.contains { !$0.isEmpty }
     }
 
     var splitOverlapCount: Int {
@@ -1449,6 +1473,9 @@ final class TeamDispatchViewModel: ObservableObject {
                 if shieldPolicy == .excludeBlocked { continue }
                 return "Review the shielded clips or remove their assignments."
             }
+            guard reviewedVersions[id] != nil else {
+                return "Refresh Dispatch to verify the routed clips before sending."
+            }
             for user in users {
                 guard let member = members.first(where: { $0.id == user }) else {
                     return "A teammate left. Clear the routes and review recipients."
@@ -1477,6 +1504,9 @@ final class TeamDispatchViewModel: ObservableObject {
         }
         if loadingWorkspace || screeningShield { return "Checking clips and recipients…" }
         if let problem = splitAssignmentProblem { return problem }
+        if shieldPolicy == .excludeBlocked && hasSplitAssignments && splitRoutedCount == 0 {
+            return "Auto-Exclude leaves no assigned clips to send. Review or clear the routes."
+        }
         if splitRoutableClips.isEmpty {
             return "Stage at least one clean clip in the pool."
         }
@@ -1494,7 +1524,7 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     var canExecuteSplitRoute: Bool {
-        !sending && splitValidationMessage == nil
+        !sending && retryingDispatchIDs.isEmpty && splitValidationMessage == nil
     }
 
     // Receipts computed views
@@ -1516,8 +1546,8 @@ final class TeamDispatchViewModel: ObservableObject {
         let normalized = TeamDispatchWireCodec.normalizeClipIDs(ids)
         guard normalized != initialIDs else { return }
         initialIDs = normalized
-        resetDraft()
-        await refreshAll(preselect: true)
+        preselectOnRefresh = true
+        await refreshAll()
     }
 
     private func roster(_ team: TeamDispatchCircle?) -> [String: Set<String>] {
@@ -1528,7 +1558,17 @@ final class TeamDispatchViewModel: ObservableObject {
         return result
     }
 
-    func refreshAll(preselect: Bool = false) async {
+    func refreshAll() async {
+        // Hide stale previews and revoke approvals immediately. The request in
+        // flight already owns its arguments, so reload only after it returns.
+        clips = []
+        guard !sending, retryingDispatchIDs.isEmpty else {
+            invalidateClipReview()
+            refreshPending = true
+            return
+        }
+        refreshPending = false
+        if preselectOnRefresh { resetDraft() } else { invalidateResults() }
         workspaceRevision += 1
         let revision = workspaceRevision
         let firstLoad = !hasLoadedOnce
@@ -1537,8 +1577,6 @@ final class TeamDispatchViewModel: ObservableObject {
         let oldRoster = roster(activeTeam)
         let oldUser = localUserID
         let oldDevice = localDeviceID
-        invalidateResults()
-        clips = []
         defer {
             if revision == workspaceRevision { loadingWorkspace = false }
         }
@@ -1572,6 +1610,9 @@ final class TeamDispatchViewModel: ObservableObject {
             missingInitialIDs = initialIDs.filter { !seen.contains($0) }
             let available = Set(clips.filter(\.readyForDispatch).map(\.id))
             let draftIDs = Set(sendSelectedClipIDs + splitStagedClipIDs + Array(splitRoutes.keys))
+            let versions = clipByID.compactMapValues(\.reviewVersion)
+            let edited = draftIDs.contains { reviewedVersions[$0] != versions[$0] }
+            reviewedVersions = versions
             if firstLoad {
                 selectedTeamID = teams.first?.id
                 hasLoadedOnce = true
@@ -1585,8 +1626,11 @@ final class TeamDispatchViewModel: ObservableObject {
             } else if !draftIDs.isSubset(of: available) {
                 resetDraft()
                 circleSwitchNotice = "A clip is no longer available. Draft cleared. Review your selection."
+            } else if edited {
+                resetDraft()
+                circleSwitchNotice = "A selected clip changed. Review the updated clips and select them again."
             }
-            if (firstLoad || preselect) && activeTeam != nil {
+            if (firstLoad || preselectOnRefresh) && activeTeam != nil {
                 let valid = initialIDs.filter { available.contains($0) }
                 sendSelectedClipIDs = valid
                 splitStagedClipIDs = initialIDs.isEmpty ? Array(clips.filter(\.readyForDispatch).prefix(12).map(\.id)) : valid
@@ -1595,6 +1639,7 @@ final class TeamDispatchViewModel: ObservableObject {
                     circleSwitchNotice = "Some attachments need a local download. Download in Clipboard, then refresh Dispatch."
                 }
             }
+            preselectOnRefresh = false
             initializeDefaultDeviceSelections()
             await runShieldScreenNow()
             guard revision == workspaceRevision else { return }
@@ -1606,6 +1651,7 @@ final class TeamDispatchViewModel: ObservableObject {
             selectedTeamID = nil
             teams = []
             clips = []
+            reviewedVersions = [:]
             localUserID = nil
             localDeviceID = nil
             resetDraft()
@@ -1613,22 +1659,26 @@ final class TeamDispatchViewModel: ObservableObject {
         }
     }
 
-    private func invalidateResults() {
+    private func invalidateClipReview() {
         cancelPendingConfirmations()
         screeningRevision += 1
-        receiptsRevision += 1
-        historyRevision += 1
         screeningShield = false
-        loadingReceipts = false
-        loadingHistory = false
         shieldError = nil
         verdictsByItemID = [:]
         screenedItemIDs = []
         overriddenSecretIDs = []
-        selectedBatchID = nil
-        batches = []
+        historyRevision += 1
+        loadingHistory = false
         historyEntries = []
         expandedHistoryIDs = []
+    }
+
+    private func invalidateResults() {
+        invalidateClipReview()
+        receiptsRevision += 1
+        loadingReceipts = false
+        selectedBatchID = nil
+        batches = []
     }
 
     private func resetDraft() {
@@ -1877,7 +1927,6 @@ final class TeamDispatchViewModel: ObservableObject {
 
     func executeTeamSend() async {
         guard let team = activeTeam, canExecuteTeamSend else { return }
-        let revision = workspaceRevision
         let itemIDs = sendSelectedClipIDs
         let onlineOnly = sendRoutingScope == .wholeTeam && sendOnlineOnly
         let deviceIDs = sendRoutingScope == .wholeTeam
@@ -1892,42 +1941,63 @@ final class TeamDispatchViewModel: ObservableObject {
             ? []
             : itemIDs.filter { overriddenSecretIDs.contains($0) }
 
+        let args = TeamDispatchWireCodec.sendArgs(
+            teamCircleID: team.id,
+            itemIDs: itemIDs,
+            reviewVersions: reviewedVersions.filter { itemIDs.contains($0.key) },
+            recipientUserIDs: nil,
+            recipientDeviceIDs: deviceIDs,
+            onlineOnly: onlineOnly,
+            ttlSecs: ttlOption.rawValue,
+            note: sendNote,
+            shieldPolicy: shieldPolicy,
+            targetSpace: targetSpace,
+            overriddenSecretItemIDs: overrides
+        )
+        await submitDispatch("dispatch.send", args: args, teamID: team.id)
+    }
+
+    private func submitDispatch(_ operation: String, args: [String: Any], teamID: String) async {
+        let user = localUserID
+        let device = localDeviceID
+        let split = operation == "dispatch.split_route"
         sending = true
         errorMessage = nil
         statusNotice = nil
-        defer { sending = false }
-
+        let receipt: TeamDispatchBatchReceipt
         do {
-            let args = TeamDispatchWireCodec.sendArgs(
-                teamCircleID: team.id,
-                itemIDs: itemIDs,
-                recipientUserIDs: nil,
-                recipientDeviceIDs: deviceIDs,
-                onlineOnly: onlineOnly,
-                ttlSecs: ttlOption.rawValue,
-                note: sendNote,
-                shieldPolicy: shieldPolicy,
-                targetSpace: targetSpace,
-                overriddenSecretItemIDs: overrides
-            )
-            let payload = try await transport("dispatch.send", args)
-            guard revision == workspaceRevision, team.id == activeTeam?.id else { return }
-            receiptsRevision += 1
-            loadingReceipts = false
-            let receipt = try TeamDispatchWireCodec.decodeBatchReceipt(payload)
-            upsertBatchReceipt(receipt)
-            selectedBatchID = receipt.batchID
-            activeTab = .receipts
-            hapticSuccessTrigger += 1
-            if !receipt.excludedItemIDs.isEmpty {
-                statusNotice = "Dispatched to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices") · \(receipt.excludedItemIDs.count) shielded \(receipt.excludedItemIDs.count == 1 ? "item" : "items") auto-excluded."
-            } else {
-                statusNotice = "Dispatched batch \(String(receipt.batchID.prefix(8))) to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
-            }
-            await refreshHistory(silent: true)
+            let payload = try await transport(operation, args)
+            receipt = try TeamDispatchWireCodec.decodeBatchReceipt(payload)
         } catch {
-            errorMessage = "Dispatch failed: \(error.localizedDescription)"
+            sending = false
+            // Never replay a rejected request. Re-read the pool and re-screen
+            // the surviving draft before the next manual attempt.
+            await refreshAll()
+            errorMessage = "\(split ? "Split & Route" : "Dispatch") failed: \(error.localizedDescription)"
+            return
         }
+
+        sending = false
+        // Finish a queued reload before publishing the authoritative receipt.
+        if refreshPending { await refreshAll() }
+        guard teamID == activeTeam?.id, user == localUserID, device == localDeviceID else {
+            statusNotice = "Dispatch accepted. Check Receipts before sending again."
+            return
+        }
+        receiptsRevision += 1
+        loadingReceipts = false
+        upsertBatchReceipt(receipt)
+        selectedBatchID = receipt.batchID
+        activeTab = .receipts
+        hapticSuccessTrigger += 1
+        if split {
+            statusNotice = "Split-routed batch \(String(receipt.batchID.prefix(8))) across \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
+        } else if !receipt.excludedItemIDs.isEmpty {
+            statusNotice = "Dispatched to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices") · \(receipt.excludedItemIDs.count) shielded \(receipt.excludedItemIDs.count == 1 ? "item" : "items") auto-excluded."
+        } else {
+            statusNotice = "Dispatched batch \(String(receipt.batchID.prefix(8))) to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
+        }
+        await refreshHistory(silent: true)
     }
 
     // MARK: Split & Route Actions
@@ -2091,40 +2161,22 @@ final class TeamDispatchViewModel: ObservableObject {
 
     func executeSplitRoute() async {
         guard let team = activeTeam, canExecuteSplitRoute else { return }
-        let revision = workspaceRevision
         let entries = buildSplitRouteEntries()
         guard !entries.isEmpty else {
             errorMessage = "Assign clips and select at least one recipient device before beaming."
             return
         }
 
-        sending = true
-        errorMessage = nil
-        statusNotice = nil
-        defer { sending = false }
-
-        do {
-            let args = TeamDispatchWireCodec.splitRouteArgs(
-                teamCircleID: team.id,
-                ttlSecs: ttlOption.rawValue,
-                shieldPolicy: shieldPolicy,
-                targetSpace: targetSpace,
-                routes: entries
-            )
-            let payload = try await transport("dispatch.split_route", args)
-            guard revision == workspaceRevision, team.id == activeTeam?.id else { return }
-            receiptsRevision += 1
-            loadingReceipts = false
-            let receipt = try TeamDispatchWireCodec.decodeBatchReceipt(payload)
-            upsertBatchReceipt(receipt)
-            selectedBatchID = receipt.batchID
-            activeTab = .receipts
-            hapticSuccessTrigger += 1
-            statusNotice = "Split-routed batch \(String(receipt.batchID.prefix(8))) across \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
-            await refreshHistory(silent: true)
-        } catch {
-            errorMessage = "Split & Route failed: \(error.localizedDescription)"
-        }
+        let itemIDs = Set(entries.flatMap(\.itemIDs))
+        let args = TeamDispatchWireCodec.splitRouteArgs(
+            teamCircleID: team.id,
+            reviewVersions: reviewedVersions.filter { itemIDs.contains($0.key) },
+            ttlSecs: ttlOption.rawValue,
+            shieldPolicy: shieldPolicy,
+            targetSpace: targetSpace,
+            routes: entries
+        )
+        await submitDispatch("dispatch.split_route", args: args, teamID: team.id)
     }
 
     // MARK: Receipts, History, Cancel & Retry (Strictly Real State — Never Optimistic/Fake)
@@ -2295,28 +2347,38 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     func retryDispatch(_ dispatchID: String, ttlSecs: Int? = nil) async {
-        guard !retryingDispatchIDs.contains(dispatchID) else { return }
-        let revision = workspaceRevision
+        guard !sending, !loadingWorkspace, !retryingDispatchIDs.contains(dispatchID) else { return }
+        let user = localUserID
+        let device = localDeviceID
         retryingDispatchIDs.insert(dispatchID)
         errorMessage = nil
-        defer { retryingDispatchIDs.remove(dispatchID) }
 
+        let retriedBatch: TeamDispatchBatchReceipt
         do {
             let payload = try await transport(
                 "dispatch.retry",
                 TeamDispatchWireCodec.retryArgs(dispatchID: dispatchID, ttlSecs: ttlSecs)
             )
-            let retriedBatch = try TeamDispatchWireCodec.decodeBatchReceipt(payload)
-            guard revision == workspaceRevision else { return }
-            upsertBatchReceipt(retriedBatch)
-            selectedBatchID = retriedBatch.batchID
-            statusNotice = "Retried dispatch → new batch \(String(retriedBatch.batchID.prefix(8)))."
-            hapticSuccessTrigger += 1
-            await refreshReceipts(silent: true)
-            await refreshHistory(silent: true)
+            retriedBatch = try TeamDispatchWireCodec.decodeBatchReceipt(payload)
         } catch {
+            retryingDispatchIDs.remove(dispatchID)
+            await refreshAll()
             errorMessage = "Retry failed: \(error.localizedDescription)"
+            return
         }
+        retryingDispatchIDs.remove(dispatchID)
+        if refreshPending && retryingDispatchIDs.isEmpty { await refreshAll() }
+        guard user == localUserID, device == localDeviceID,
+              teams.contains(where: { $0.id == retriedBatch.teamCircleID }) else {
+            statusNotice = "Retry accepted. Check Receipts before retrying again."
+            return
+        }
+        upsertBatchReceipt(retriedBatch)
+        selectedBatchID = retriedBatch.batchID
+        statusNotice = "Retried dispatch → new batch \(String(retriedBatch.batchID.prefix(8)))."
+        hapticSuccessTrigger += 1
+        await refreshReceipts(silent: true)
+        await refreshHistory(silent: true)
     }
 
     private func upsertBatchReceipt(_ receipt: TeamDispatchBatchReceipt) {
@@ -2340,6 +2402,37 @@ struct TeamDispatchView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: TeamDispatchViewModel
+
+    // Watch clip metadata without keeping another copy of clipboard contents.
+    private struct PoolRevision: Equatable {
+        struct Clip: Equatable {
+            let id: UUID
+            let updated: Date
+            let cached: Bool
+            let expiry: UInt64?
+
+            init(_ item: PasteItem) {
+                id = item.id
+                updated = item.updatedAt
+                cached = item.cached
+                expiry = item.expiresAtMs
+            }
+        }
+
+        let ready: Bool
+        let space: String?
+        let clips: [Clip]
+        let codes: [Clip]
+    }
+
+    private var poolRevision: PoolRevision {
+        PoolRevision(
+            ready: store.nativeReady,
+            space: store.workspaceSummary?.spaceTitle,
+            clips: store.items.map(PoolRevision.Clip.init),
+            codes: store.activeOtps.map(PoolRevision.Clip.init)
+        )
+    }
 
     init(initialIDs: [String] = []) {
         self.initialIDs = initialIDs
@@ -2430,7 +2523,7 @@ struct TeamDispatchView: View {
         .refreshable {
             await viewModel.refreshAll()
         }
-        .task(id: store.workspaceSummary?.spaceTitle) {
+        .task(id: poolRevision) {
             await viewModel.refreshAll()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -3569,7 +3662,7 @@ struct TeamDispatchView: View {
                         viewModel.clearSplitRoutes()
                     }
                     .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
-                    .disabled(viewModel.splitRoutedCount == 0 || viewModel.sending)
+                    .disabled(!viewModel.hasSplitAssignments || viewModel.sending)
 
                     Button {
                         Task { await viewModel.executeSplitRoute() }
@@ -3809,7 +3902,7 @@ struct TeamDispatchView: View {
                     .background(UniSyncTokens.color("signal.teamSub", effectiveScheme), in: Capsule())
                     .overlay(Capsule().stroke(UniSyncTokens.color("signal.teamBdr", effectiveScheme), lineWidth: 1))
                     .buttonStyle(.plain)
-                    .disabled(isRetrying)
+                    .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace)
                     .accessibilityIdentifier("dispatch.retry.\(dv.dispatchID)")
                 }
             }
@@ -3978,7 +4071,7 @@ struct TeamDispatchView: View {
                     .frame(minHeight: 32)
                     .background(UniSyncTokens.color("signal.teamSub", effectiveScheme), in: Capsule())
                     .buttonStyle(.plain)
-                    .disabled(isRetrying)
+                    .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace)
                 }
             }
 
