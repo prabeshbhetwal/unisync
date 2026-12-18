@@ -182,7 +182,18 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP_BUNDLE"
 
           tar -czf "dist-macos/UniSync-macos-aarch64.app.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
-          hdiutil create -volname "UniSync" -srcfolder "$APP_BUNDLE" -ov -format UDZO "dist-macos/UniSync-macos-aarch64.dmg"
+          for attempt in 1 2 3 4 5; do
+            rm -f "dist-macos/UniSync-macos-aarch64.dmg"
+            if hdiutil create -volname "UniSync" -srcfolder "$APP_BUNDLE" -ov -format UDZO "dist-macos/UniSync-macos-aarch64.dmg"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "hdiutil create failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "hdiutil create failed (attempt ${attempt}/5); retrying in $((attempt * 5))s..." >&2
+            sleep $((attempt * 5))
+          done
       - name: Collect Release Artifacts
         shell: bash
         run: |
