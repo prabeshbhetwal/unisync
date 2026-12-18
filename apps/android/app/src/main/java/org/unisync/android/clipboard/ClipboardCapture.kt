@@ -35,6 +35,7 @@ internal data class CapturePayload(
     val advertisedTypes: List<String>,
     val timestamp: Long = 0,
     val sensitive: Boolean = false,
+    val fromShare: Boolean = false,
     val contentHash: String = ""
 )
 
@@ -211,7 +212,7 @@ internal fun Intent.sharePayload(): CapturePayload {
         ClipText(it, getStringExtra(Intent.EXTRA_HTML_TEXT))
     }
     val payload = capturePayload(clipData, streams, text, type)
-    return payload.copy(sensitive = payload.sensitive || shouldSkipCapture())
+    return payload.copy(fromShare = true, sensitive = payload.sensitive || shouldSkipCapture())
 }
 
 internal object ClipboardCapture {
@@ -301,7 +302,9 @@ internal object ClipboardCapture {
             captureLock.withLock {
                 // The keyboard or automatic sync setting can change during engine startup.
                 if (!canCapture()) return@withLock CaptureResult.PAUSED
-                if (alreadyCapturedPayload(context, payload)) {
+                // A Share intent is a fresh user action. Some galleries reuse the
+                // same URI for different images, even on timestamp-less devices.
+                if (!payload.fromShare && alreadyCapturedPayload(context, payload)) {
                     return@withLock CaptureResult.ALREADY_CAPTURED
                 }
                 val result = try {
@@ -315,7 +318,7 @@ internal object ClipboardCapture {
                 } catch (_: Exception) {
                     CaptureResult.FAILED
                 }
-                if (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED) {
+                if (!payload.fromShare && (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED)) {
                     recordCaptured(context, payload.timestamp, payload.contentHash)
                 }
                 result
@@ -384,12 +387,13 @@ internal object ClipboardCapture {
         val imageRequested = imageProvider || advertised.any { it.startsWith("image/", ignoreCase = true) }
         val candidates = if (imageRequested) offered.filter { it.startsWith("image/") } else offered
         val requested = advertised.firstNotNullOfOrNull { concreteMime(it)?.takeIf(candidates::contains) }
-        // Prefer the original bytes of real images (including animated formats). Virtual
-        // documents can expose an image alongside a text or other representation.
+        // Honour explicit image representations (e.g. a Gallery JPEG backed by HEIC).
+        // With no explicit request keep original images, including animated formats.
         val preferred = when {
+            requested != null -> requested
             imageProvider -> null
-            imageRequested -> requested ?: candidates.firstOrNull()
-            else -> requested
+            imageRequested -> candidates.firstOrNull()
+            else -> null
         }
         fun openTyped(type: String) = tryOpenStream {
             resolver.openTypedAssetFileDescriptor(uri, type, null)?.createInputStream()

@@ -201,6 +201,38 @@ class ClipboardRoutingTest {
     }
 
     @Test
+    fun explicitJpegShareCanReuseAnEarlierContentUriBackedByHeic() = runBlocking {
+        val uri = Uri.parse("content://fixtures/current-photo")
+        val payload = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+        }.sharePayload()
+        val jpeg = File(context.cacheDir, "converted.jpg").apply { writeBytes(byteArrayOf(-1, -40, -1, -32)) }
+        var requested: String? = null
+        registerProvider(object : FixtureProvider() {
+            override fun getType(uri: Uri) = "image/heic"
+            override fun getStreamTypes(uri: Uri, mimeTypeFilter: String) = arrayOf("image/jpeg")
+            override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?): AssetFileDescriptor {
+                requested = mimeTypeFilter
+                return AssetFileDescriptor(ParcelFileDescriptor.open(jpeg, ParcelFileDescriptor.MODE_READ_ONLY), 0, jpeg.length())
+            }
+        })
+        ClipboardCapture.recordCaptured(context, 0L, payload.contentHash)
+        val state = ReflectionHelpers.getStaticField<MutableStateFlow<UniSyncForegroundService.EngineState>>(
+            UniSyncForegroundService::class.java, "mutableEngineState"
+        )
+        state.value = UniSyncForegroundService.EngineState.READY
+        try {
+            // Stop before JNI. The explicit share should still open the newly granted stream.
+            val result = ClipboardCapture.capture(context, payload, "Android Share") { requested == null }
+            assertEquals(CaptureResult.PAUSED, result)
+            assertEquals("image/jpeg", requested)
+        } finally {
+            UniSyncForegroundService.resetLifecycleForTesting()
+        }
+    }
+
+    @Test
     fun wildcardImageShareUsesImageStreamAndDoesNotRetryDeniedGrants() {
         val file = File(context.cacheDir, "typed-file").apply { writeBytes(byteArrayOf(-1, -40, -1, -32)) }
         val seen = mutableListOf<String>()

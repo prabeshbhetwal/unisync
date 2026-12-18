@@ -50,6 +50,7 @@ extern "C" {
         bytes_len: usize,
         uti_ptr: *const u8,
         uti_len: usize,
+        expected_change_count: i64,
     ) -> i64;
 
     pub fn unisync_macos_pb_write_lazy_files(

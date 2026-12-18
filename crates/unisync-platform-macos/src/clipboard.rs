@@ -307,6 +307,15 @@ pub fn write_image_with_origin(
     bytes: &[u8],
     mime_or_uti: &str,
 ) -> Result<i64, PlatformError> {
+    write_image_if_unchanged(origin_tag, bytes, mime_or_uti, None)
+}
+
+fn write_image_if_unchanged(
+    origin_tag: &str,
+    bytes: &[u8],
+    mime_or_uti: &str,
+    expected_change_count: Option<i64>,
+) -> Result<i64, PlatformError> {
     let resolved = validate_and_resolve_image_write(bytes, mime_or_uti)
         .map_err(|msg| PlatformError::InvalidArgument(msg.into()))?;
     let uti = resolved.uti();
@@ -319,8 +328,14 @@ pub fn write_image_with_origin(
             bytes.len(),
             uti.as_ptr(),
             uti.len(),
+            expected_change_count.unwrap_or(-1),
         )
     };
+    if change_count == -2 {
+        return Err(PlatformError::Pasteboard(
+            "pasteboard changed while preparing the remote image".into(),
+        ));
+    }
     if change_count < 0 {
         return Err(PlatformError::Pasteboard(
             "failed to decode or write image item to NSPasteboard".into(),
@@ -1748,7 +1763,7 @@ async fn run_remote_paste_applier(
                                 )
                                 .map(|reg| reg.change_count),
                                 PreparedMacosRemoteWrite::Image { bytes, mime_type } => {
-                                    write_image_with_origin(&origin_tag, &bytes, &mime_type)
+                                    write_image_if_unchanged(&origin_tag, &bytes, &mime_type, Some(current_cc))
                                 }
                                 PreparedMacosRemoteWrite::Text {
                                     plain,

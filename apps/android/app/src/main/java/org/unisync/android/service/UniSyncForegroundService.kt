@@ -86,6 +86,8 @@ class UniSyncForegroundService : Service() {
     private var screenInteractive = true
     private var networkCallbackRegistered = false
     private var receiverRegistered = false
+    private var clipboardRegistered = false
+    private var emptyClipboardRetry: Job? = null
     private var reconnectDebounceJob: Job? = null
     private var engineJob: Job? = null
     private var engineAttempt = -1L
@@ -109,12 +111,16 @@ class UniSyncForegroundService : Service() {
         !destroyed.get() && !stoppedByUser.get() && canAutoCaptureInService(this)
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        emptyClipboardRetry?.cancel()
         if (!canObserveCopies()) return@OnPrimaryClipChangedListener
         val initial = ClipboardCapture.read(this)
-        scope.launch(Dispatchers.Main.immediate) {
+        emptyClipboardRetry = scope.launch(Dispatchers.Main.immediate) {
             val context = this@UniSyncForegroundService
             val (clip, _) = ClipboardCapture.retryEmptyRead(context, initial, ::canObserveCopies)
-            if (clip != null) ClipboardCapture.capture(context, clip, "Android", ::canObserveCopies)
+            // A later callback supersedes a pending read, never an import already in progress.
+            if (clip != null) scope.launch {
+                ClipboardCapture.capture(context, clip, "Android", ::canObserveCopies)
+            }
         }
     }
 
@@ -211,7 +217,8 @@ class UniSyncForegroundService : Service() {
 
         // The selected IME's service can be unbound while Gallery has no text field.
         clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
-        observingClipboard = true
+        clipboardRegistered = true
+        clipboardObservers++
 
         scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
@@ -471,8 +478,9 @@ class UniSyncForegroundService : Service() {
             receiverRegistered = false
         }
         UniSyncPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
-        if (observingClipboard) {
-            observingClipboard = false
+        if (clipboardRegistered) {
+            clipboardRegistered = false
+            clipboardObservers--
             clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
         }
         scope.cancel()
@@ -632,8 +640,8 @@ class UniSyncForegroundService : Service() {
         private val stoppedByUser = AtomicBoolean(false)
 
         // Both service lifecycles and clipboard callbacks run on the main thread.
-        internal var observingClipboard = false
-            private set
+        private var clipboardObservers = 0
+        internal val observingClipboard: Boolean get() = clipboardObservers > 0
 
         internal fun reportMainClipboardFocus(hasFocus: Boolean) {
             if (!mainHasClipboardFocus.compareAndSet(!hasFocus, hasFocus)) return

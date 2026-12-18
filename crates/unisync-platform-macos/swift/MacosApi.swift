@@ -729,7 +729,8 @@ public func unisync_macos_pb_write_image(
     _ bytesPtr: UnsafePointer<UInt8>?,
     _ bytesLen: Int,
     _ utiPtr: UnsafePointer<UInt8>?,
-    _ utiLen: Int
+    _ utiLen: Int,
+    _ expectedChangeCount: Int64
 ) -> Int64 {
     guard let imageData = dataFromBytes(bytesPtr, bytesLen), !imageData.isEmpty else {
         return -1
@@ -747,12 +748,19 @@ public func unisync_macos_pb_write_image(
     return runOnMainIfAppRunning {
         let pb = NSPasteboard.general
         let item = NSPasteboardItem()
-        item.setData(originData, forType: originPasteboardType)
-        item.setData(imageData, forType: NSPasteboard.PasteboardType(targetUti))
+        guard item.setData(originData, forType: originPasteboardType),
+              item.setData(imageData, forType: NSPasteboard.PasteboardType(targetUti)) else {
+            return -1
+        }
         if let companionPng {
             item.setData(companionPng, forType: pngPasteboardType)
         }
 
+        // A local copy can arrive during ImageIO conversion or the hop to the main thread.
+        // Only automatic writes pass an expected revision. Explicit copies use -1.
+        if expectedChangeCount >= 0 && Int64(pb.changeCount) != expectedChangeCount {
+            return -2
+        }
         pb.clearContents()
         let ok = pb.writeObjects([item])
         return ok ? Int64(pb.changeCount) : -1
