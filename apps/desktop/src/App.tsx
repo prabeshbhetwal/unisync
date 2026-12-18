@@ -15,7 +15,6 @@ import {
   fileName,
   formatSize,
   imageDetails,
-  ImageViewer,
   kindOf,
   linkDetails,
   OtpCountdownBadge,
@@ -56,7 +55,6 @@ import {
   LayersIcon,
   LinkIcon,
   LockIcon,
-  MaximizeIcon,
   PaletteIcon,
   PinIcon,
   PlatformIcon,
@@ -78,6 +76,7 @@ import {
   TrashIcon,
   UploadIcon,
 } from "./icons";
+import { InlineImagePreview } from "./InlineImagePreview";
 import { VerificationMotif } from "./motif";
 import { computeBlake3DisplayHash, computeDeliveryReceipt } from "./receipts";
 import {
@@ -742,8 +741,6 @@ export default function App() {
   const [otpMaskOverride, setOtpMaskOverride] = useState<boolean | null>(null);
   const [editDraft, setEditDraft] = useState<{ itemId: string; text: string; html: string } | null>(null);
   const [editSaving, setEditSaving] = useState(false);
-  const [fullImageSrc, setFullImageSrc] = useState<string | null>(null);
-  const [imageViewerOpen, setImageViewerOpen] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
   const [runningPluginId, setRunningPluginId] = useState<string | null>(null);
 
@@ -1153,8 +1150,6 @@ export default function App() {
     setRichPlainView(false);
     setEditDraft(null);
     setOtpMaskOverride(null);
-    setFullImageSrc(null);
-    setImageViewerOpen(false);
   }, [selectedItem?.id]);
 
   // Open Team Dispatch Studio with explicit staged IDs (CD-01, CD-11)
@@ -2196,99 +2191,54 @@ export default function App() {
                           onDismissOtp={sup => history.actions.dismissOtp?.(selectedItem, sup)}
                         />
                       ) : kindOf(selectedItem) === "Image" ? (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          <div className="detail-image-frame" style={{ height: 156, position: "relative" }}>
-                            {fullImageSrc || selectedItem.thumbnail_data_url ? (
-                              <img
-                                src={fullImageSrc ?? selectedItem.thumbnail_data_url ?? undefined}
-                                alt={selectedItem.file_name || "Captured image"}
-                                style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
-                              />
-                            ) : (
-                              <div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ink-3)" }}>
-                                <ImageIcon size={28} />
-                              </div>
-                            )}
-                            {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
-                              <div className="ocr-lens-box">
-                                <span className="caps" style={{ color: "var(--sig-em)" }}>Interactive OCR Lens</span>
-                                <span className="mono" style={{ fontSize: 10.5, color: "#F3F5FA", lineHeight: 1.45, overflowY: "auto" }}>
-                                  {ocrLiveText ?? selectedItem.ocr_text}
-                                </span>
-                                <div style={{ display: "flex", gap: 5, marginTop: 4 }}>
-                                  <button
-                                    type="button"
-                                    className="btn xs em"
-                                    onClick={() => copyValue((ocrLiveText ?? selectedItem.ocr_text)!, (t, d) => notify(t, d), "OCR text copied")}
-                                  >
-                                    <CopyIcon size={11} /> Copy OCR
-                                  </button>
-                                  <button type="button" className="btn xs" onClick={() => setOcrLensOpen(false)}>
-                                    Close Lens
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-                            {!ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
-                              <span
-                                className="mono"
-                                style={{
-                                  position: "absolute",
-                                  right: 8,
-                                  bottom: 7,
-                                  fontSize: 9.5,
-                                  padding: "2px 7px",
-                                  borderRadius: 6,
-                                  background: "rgba(7,9,12,0.82)",
-                                  border: "1px solid var(--sig-iris-bdr)",
-                                  color: "var(--sig-iris)",
-                                }}
-                              >
-                                OCR Indexed
+                        <InlineImagePreview
+                          item={selectedItem}
+                          onKeepOffline={() =>
+                            void run(async () => {
+                              const updated = await api.keepClipboardItemOffline(selectedItem.id);
+                              if (updated) history.actions.patchItem?.(updated);
+                            }, "Kept offline")
+                          }
+                        >
+                          {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
+                            <div className="ocr-lens-box">
+                              <span className="caps" style={{ color: "var(--sig-em)" }}>Interactive OCR Lens</span>
+                              <span className="mono" style={{ fontSize: 10.5, color: "#F3F5FA", lineHeight: 1.45, overflowY: "auto" }}>
+                                {ocrLiveText ?? selectedItem.ocr_text}
                               </span>
-                            )}
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                            <span style={{ fontSize: 12.5, fontWeight: 600 }} className="trunc">
-                              {selectedItem.file_name || "Clipboard Image"}
-                            </span>
-                            <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
-                              <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>{imageDetails(selectedItem)}</span>
-                              <button
-                                type="button"
-                                className="btn xs"
-                                onClick={async () => {
-                                  try {
-                                    const img = fullImageSrc || (await api.getImage(selectedItem.id));
-                                    setFullImageSrc(img);
-                                    setImageViewerOpen(true);
-                                  } catch (err) {
-                                    notify("Couldn't load full-size image", String(err), { tone: "error" });
-                                  }
-                                }}
-                              >
-                                <MaximizeIcon size={11} /> Full Size
-                              </button>
-                              {!selectedItem.kept_offline && (
+                              <div style={{ display: "flex", gap: 5, marginTop: 4 }}>
                                 <button
                                   type="button"
-                                  className="btn xs"
-                                  onClick={() =>
-                                    void run(async () => {
-                                      const updated = await api.keepClipboardItemOffline(selectedItem.id);
-                                      if (updated) history.actions.patchItem?.(updated);
-                                    }, "Kept offline")
-                                  }
+                                  className="btn xs em"
+                                  onClick={() => copyValue((ocrLiveText ?? selectedItem.ocr_text)!, (t, d) => notify(t, d), "OCR text copied")}
                                 >
-                                  <HardDriveIcon size={11} /> Keep Offline
+                                  <CopyIcon size={11} /> Copy OCR
                                 </button>
-                              )}
+                                <button type="button" className="btn xs" onClick={() => setOcrLensOpen(false)}>
+                                  Close Lens
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                          {imageViewerOpen && fullImageSrc && (
-                            <ImageViewer image={fullImageSrc} onClose={() => setImageViewerOpen(false)} />
                           )}
-                        </div>
+                          {!ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
+                            <span
+                              className="mono"
+                              style={{
+                                position: "absolute",
+                                right: 8,
+                                bottom: 7,
+                                fontSize: 9.5,
+                                padding: "2px 7px",
+                                borderRadius: 6,
+                                background: "rgba(7,9,12,0.82)",
+                                border: "1px solid var(--sig-iris-bdr)",
+                                color: "var(--sig-iris)",
+                              }}
+                            >
+                              OCR Indexed
+                            </span>
+                          )}
+                        </InlineImagePreview>
                       ) : kindOf(selectedItem) === "Color" && selectedColorBundle && selectedColorVals ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                           <div
