@@ -70,11 +70,9 @@ import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.WorkspacePage
 import org.unisync.android.ui.SyncClipMenu
 import org.unisync.android.ui.state.ClipFilter
-import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.buildPeerDeliveryBreakdown
 import org.unisync.android.ui.state.computeDeliveryReceiptState
 import org.unisync.android.ui.state.isToday
-import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -103,6 +101,12 @@ fun ClipboardScreen(
     onQueryChange: (String) -> Unit,
     filter: ClipFilter,
     onFilterChange: (ClipFilter) -> Unit,
+    selectedPeerId: String?,
+    onPeerChange: (String?) -> Unit,
+    loading: Boolean,
+    loadFailed: Boolean,
+    hasMore: Boolean,
+    onLoadMore: () -> Unit,
     pendingRemovalCount: Int,
     pendingSecondsLeft: Int,
     nowMs: Long,
@@ -120,7 +124,6 @@ fun ClipboardScreen(
     var detailId by remember { mutableStateOf<String?>(null) }
     var receiptItemId by remember { mutableStateOf<String?>(null) }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmPinned by remember { mutableStateOf<PasteItem?>(null) }
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     val policy by produceState<ClipboardDownloadPolicy?>(null, version, status?.deviceId) {
@@ -135,11 +138,7 @@ fun ClipboardScreen(
 
     val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
     val peers = status?.peers.orEmpty()
-    val effectivePeerId = selectedPeerId?.takeIf { id -> peers.any { it.deviceId == id } }
-    val peerFilteredItems = remember(items, effectivePeerId) {
-        if (effectivePeerId == null) items else items.filter { it.originDeviceId == effectivePeerId }
-    }
-    val sections = remember(peerFilteredItems, nowMs / 60_000L) { buildSections(peerFilteredItems, nowMs) }
+    val sections = remember(items, nowMs / 60_000L) { buildSections(items, nowMs) }
 
     fun requestDelete(item: PasteItem) {
         if (item.isPinned) confirmPinned = item else actions.delete(item)
@@ -155,14 +154,15 @@ fun ClipboardScreen(
             UniSyncSearchField(
                 value = query,
                 onValueChange = onQueryChange,
+                placeholder = "Search clips, tags and image text",
                 modifier = Modifier.padding(horizontal = UniSyncSpacing.screen)
             )
             if (peers.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 PeerFilterStrip(
                     peers = peers,
-                    selectedPeerId = effectivePeerId,
-                    onSelectPeer = { selectedPeerId = it }
+                    selectedPeerId = selectedPeerId,
+                    onSelectPeer = onPeerChange
                 )
             }
             Spacer(Modifier.height(6.dp))
@@ -184,9 +184,9 @@ fun ClipboardScreen(
                     onUndoRemovals()
                 }
             }
-            if (sections.isEmpty()) {
+            if (sections.isEmpty() && !hasMore && !loading && !loadFailed) {
                 EmptyFeed(
-                    searching = query.isNotBlank() || filter != ClipFilter.ALL || effectivePeerId != null,
+                    searching = query.isNotBlank() || filter != ClipFilter.ALL || selectedPeerId != null,
                     filter = filter,
                     onCapture = actions::captureNow
                 )
@@ -314,16 +314,27 @@ fun ClipboardScreen(
                                         attachmentRequest = actions.attachmentRequest(item),
                                         onRequestAttachment = { req -> actions.requestAttachment(item, req) },
                                         onRaiseDownloadLimit = raiseLimitAction(item),
-                                        onCopyValue = { value ->
-                                            actions.copyValue(
-                                                value,
-                                                sourceItem = item.takeIf { it.kind() == ClipKind.COLOR }
-                                            )
-                                        },
+                                        onCopyValue = { actions.copyValue(it, sourceItem = item) },
                                         onCopyCleanUrl = { actions.copyCleanUrl(item) },
-                                        onExtractOcr = { actions.extractImageOcr(item) }
+                                        onOpenLink = { clean -> actions.openClipUrl(item, clean) },
+                                        onCopyFencedCode = { actions.copyFencedCode(item) }
                                     )
                                 }
+                            }
+                        }
+                    }
+                    if (hasMore || loadFailed || (loading && sections.isEmpty())) {
+                        item(key = "clipboard-page") {
+                            TextButton(
+                                onClick = onLoadMore,
+                                enabled = !loading,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            ) {
+                                Text(when {
+                                    loading -> "Loading clips…"
+                                    loadFailed -> "Couldn’t load clips. Retry"
+                                    else -> "Load more clips"
+                                })
                             }
                         }
                     }
@@ -384,14 +395,11 @@ fun ClipboardScreen(
                 requestDelete(detailItem)
             },
             onSaveEdit = { text -> actions.editClip(detailItem, text) },
+            onUpdateTags = { actions.updateTags(detailItem, it) },
+            onViewImage = { show -> actions.whenVisible(detailItem, show) },
             attachmentRequest = actions.attachmentRequest(detailItem),
             onRequestAttachment = { actions.requestAttachment(detailItem, it) },
-            onCopyValue = { value ->
-                actions.copyValue(
-                    value,
-                    sourceItem = detailItem.takeIf { it.kind() == ClipKind.COLOR }
-                )
-            },
+            onCopyValue = { actions.copyValue(it, sourceItem = detailItem) },
             onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = detailItem) },
             onBurnOtp = if (detailItem.isOtp) {
                 {
@@ -442,7 +450,10 @@ fun ClipboardScreen(
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Remove pinned item?") },
-            text = { Text("It will disappear from every device in your Circle. You can undo for 60 seconds.") },
+            text = {
+                val where = if (actions.localOnlyDeletes) "this device" else "every device in your Circle"
+                Text("It will disappear from $where. You can undo for 60 seconds.")
+            },
             confirmButton = {
                 TextButton(
                     onClick = {

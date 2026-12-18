@@ -129,6 +129,7 @@ import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.components.UniSyncSwitch
+import org.unisync.android.ui.components.parseClipTags
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.AttachmentRequest
@@ -1687,7 +1688,7 @@ internal class QuickShelfController(
         }
     }
 
-    suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean = false): ShelfActionResponse? {
+    suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean): ShelfActionResponse? {
         if (itemIds.isEmpty()) return null
         val res = runSuspendCatching {
             val args = if (itemIds.size == 1) {
@@ -1702,7 +1703,7 @@ internal class QuickShelfController(
                 _uiState.update { current ->
                     current.copy(
                         selectedClipIds = current.selectedClipIds.filterNot { it in itemIds },
-                    lastDeletedClipIds = actionResp.itemIds
+                        lastDeletedClipIds = actionResp.itemIds
                     )
                 }
                 onFeedback(
@@ -2346,11 +2347,15 @@ internal fun QuickShelfContent(
             null
         }
 
+    fun deleteClips(ids: List<String>) {
+        scope.launch { controller.deleteClips(ids, localOnly = actions.localOnlyDeletes) }
+    }
+
     fun requestDeleteClip(clip: ShelfClip) {
         if (clip.isPinned) {
             confirmDeletePinned = clip
         } else {
-            scope.launch { controller.deleteClips(listOf(clip.id)) }
+            deleteClips(listOf(clip.id))
         }
     }
 
@@ -2538,9 +2543,7 @@ internal fun QuickShelfContent(
                                         scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.PERSONAL) }
                                     },
                                     onBeam = { beamTargetClipIds = selectedIds },
-                                    onDelete = {
-                                        scope.launch { controller.deleteClips(selectedIds) }
-                                    },
+                                    onDelete = { deleteClips(selectedIds) },
                                     onClear = { controller.clearSelection() }
                                 )
                             }
@@ -2636,11 +2639,7 @@ internal fun QuickShelfContent(
                                                     false
                                                 }
                                                 SwipeToDismissBoxValue.EndToStart -> {
-                                                    if (clip.isPinned) {
-                                                        confirmDeletePinned = clip
-                                                    } else {
-                                                        scope.launch { controller.deleteClips(listOf(clip.id)) }
-                                                    }
+                                                    requestDeleteClip(clip)
                                                     false
                                                 }
                                                 SwipeToDismissBoxValue.Settled -> false
@@ -2768,20 +2767,10 @@ internal fun QuickShelfContent(
                                                         }
                                                     },
                                                     onRaiseDownloadLimit = raiseLimitAction(item),
-                                                    onCopyValue = { value ->
-                                                        actions.copyValue(
-                                                            value,
-                                                            sourceItem = item.takeIf { it.kind() == ClipKind.COLOR }
-                                                        )
-                                                    },
+                                                    onCopyValue = { actions.copyValue(it, sourceItem = item) },
                                                     onCopyCleanUrl = { handleCopyClip(clip, ShelfCopyMode.CLEAN_URL) },
-                                                    onExtractOcr = {
-                                                        if (!item.ocrText.isNullOrBlank()) {
-                                                            handleCopyClip(clip, ShelfCopyMode.OCR)
-                                                        } else {
-                                                            actions.extractImageOcr(item)
-                                                        }
-                                                    }
+                                                    onOpenLink = { clean -> actions.openClipUrl(item, clean) },
+                                                    onCopyFencedCode = { actions.copyFencedCode(item) }
                                                 )
                                             }
                                         }
@@ -2813,7 +2802,7 @@ internal fun QuickShelfContent(
     // ---- Modal Bottom Sheets & Dialogs ----
 
     // 1. Clip Detail Sheet (reuses native UniSync detail/edit sheet)
-    val detailClip = detailClipId?.let { id -> ui.visibleClips.firstOrNull { it.id == id } }
+    val detailClip = detailClipId?.let { id -> visibleClips.firstOrNull { it.id == id } }
     if (detailClip != null) {
         val item = detailClip.pasteItem
         val detailReceiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
@@ -2842,6 +2831,8 @@ internal fun QuickShelfContent(
                 requestDeleteClip(detailClip)
             },
             onSaveEdit = { newText -> scope.launch { controller.editClipText(detailClip.id, newText) } },
+            onUpdateTags = { actions.updateTags(item, it) },
+            onViewImage = { show -> actions.whenVisible(item, show) },
             attachmentRequest = actions.attachmentRequest(item),
             onRequestAttachment = { req ->
                 if (req == AttachmentRequest.KEEP_OFFLINE) {
@@ -2850,9 +2841,7 @@ internal fun QuickShelfContent(
                     actions.requestAttachment(item, req)
                 }
             },
-            onCopyValue = { value ->
-                actions.copyValue(value, sourceItem = item.takeIf { it.kind() == ClipKind.COLOR })
-            },
+            onCopyValue = { actions.copyValue(it, sourceItem = item) },
             onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) },
             onBurnOtp = if (item.isOtp) {
                 {
@@ -3189,7 +3178,7 @@ internal fun QuickShelfContent(
                 TextButton(
                     onClick = {
                         confirmDeletePinned = null
-                        scope.launch { controller.deleteClips(listOf(pinned.id)) }
+                        deleteClips(listOf(pinned.id))
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
                 ) { Text("Remove") }
@@ -5180,10 +5169,7 @@ private fun ClipQuickActionsSheet(
                     modifier = Modifier.weight(1f)
                 )
                 Button(
-                    onClick = {
-                        val parsed = tagsDraft.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                        onSaveTags(parsed)
-                    },
+                    onClick = { onSaveTags(parseClipTags(tagsDraft)) },
                     shape = CircleShape
                 ) { Text("Save") }
             }

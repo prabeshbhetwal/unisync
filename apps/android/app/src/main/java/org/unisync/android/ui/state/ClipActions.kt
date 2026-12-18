@@ -43,6 +43,7 @@ class ClipActions internal constructor(
     private val chooseFile: (List<LocalAttachment>, FileAction) -> Unit
 ) {
     private val attachmentRequests = mutableStateMapOf<String, AttachmentRequest>()
+    internal val localOnlyDeletes get() = prefs.localOnlyDeletes
 
     fun confirmFeedback() = hapticConfirm()
 
@@ -56,10 +57,7 @@ class ClipActions internal constructor(
     }
 
     private suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
-        if (!withContext(Dispatchers.IO) { UniSyncBridge.visibleInWorkspace(item.id) }) {
-            message("This clip is no longer available in the current Space")
-            return null
-        }
+        if (!isVisible(item)) return null
         val previewBytes = item.previewText.encodeToByteArray().size.toLong()
         if (item.totalSizeBytes <= previewBytes && item.clipboardHtml == null) {
             return item.previewText to item.clipboardHtml
@@ -124,25 +122,43 @@ class ClipActions internal constructor(
         return visible
     }
 
-    private fun whenVisible(item: PasteItem?, action: () -> Unit) {
+    internal fun whenVisible(item: PasteItem, action: () -> Unit) {
         scope.launch {
-            if (item == null || isVisible(item)) action()
+            if (isVisible(item)) action()
         }
     }
 
-    fun copyValue(value: String, sourceItem: PasteItem? = null) = whenVisible(sourceItem) {
+    fun copyValue(
+        value: String,
+        sourceItem: PasteItem,
+        promote: Boolean = sourceItem.kind() == ClipKind.COLOR
+    ) = whenVisible(sourceItem) {
         val ok = runCatching { context.writeTextClip("UniSync", value) }.isSuccess
         if (ok) {
             hapticConfirm()
-            sourceItem?.let { promoteInBackground(it) }
+            if (promote) promoteInBackground(sourceItem)
         } else {
             hapticReject()
         }
         message(if (ok) "Copied" else "Couldn't copy this value")
     }
 
-    fun copyCleanUrl(item: PasteItem) = whenVisible(item) {
-        val raw = item.displayText().trim()
+    fun openClipUrl(item: PasteItem, clean: Boolean) {
+        scope.launch {
+            val raw = hydrateText(item)?.first?.trim() ?: return@launch
+            openUrl(context, if (clean) cleanTrackingUrl(raw) else raw)
+        }
+    }
+
+    fun copyFencedCode(item: PasteItem) {
+        scope.launch {
+            val text = hydrateText(item)?.first ?: return@launch
+            copyValue("```${item.codeLanguage.orEmpty()}\n$text\n```", sourceItem = item)
+        }
+    }
+
+    fun copyCleanUrl(item: PasteItem) = scope.launch {
+        val raw = hydrateText(item)?.first?.trim() ?: return@launch
         val cleaned = cleanTrackingUrl(raw)
         val ok = runCatching { context.writeTextClip("UniSync", cleaned) }.isSuccess
         if (ok) {
@@ -179,28 +195,6 @@ class ClipActions internal constructor(
                 message("Couldn't update the auto-sync limit")
             }
         }
-    }
-
-    fun extractImageOcr(item: PasteItem) = whenVisible(item) {
-        val existing = item.ocrText?.trim()
-        if (!existing.isNullOrEmpty()) {
-            val ok = runCatching { context.writeTextClip("UniSync OCR", existing) }.isSuccess
-            if (ok) {
-                hapticConfirm()
-                promoteInBackground(item)
-                message("Extracted text copied")
-            } else {
-                hapticReject()
-                message("Couldn't copy extracted text")
-            }
-            return@whenVisible
-        }
-        if (item.isAttachment && !item.blobCached) {
-            requestAttachment(item, AttachmentRequest.DOWNLOAD)
-            return@whenVisible
-        }
-        hapticConfirm()
-        message("OCR text syncs automatically when extracted on a paired desktop.")
     }
 
     fun copyOtp(item: PasteItem, burnAfterPaste: Boolean = false) {
@@ -259,11 +253,11 @@ class ClipActions internal constructor(
         }
     }
 
-    fun activateEntity(entity: DetectedEntity, sourceItem: PasteItem? = null) = whenVisible(sourceItem) {
+    fun activateEntity(entity: DetectedEntity, sourceItem: PasteItem) = whenVisible(sourceItem) {
         if (!entity.actionUrl.isNullOrBlank() && openEntityAction(context, entity)) {
             hapticConfirm()
         } else {
-            copyValue(entity.value, sourceItem = sourceItem)
+            copyValue(entity.value, sourceItem = sourceItem, promote = true)
         }
     }
 
