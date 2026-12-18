@@ -823,6 +823,7 @@ pub mod core_bridge {
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
         let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
+        workspace::controls::apply_persisted_config(&mut cfg);
         cfg.enable_clipboard_download_worker = !low_memory;
         #[cfg(not(test))]
         {

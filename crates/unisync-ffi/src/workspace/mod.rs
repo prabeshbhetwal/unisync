@@ -5,6 +5,15 @@ use std::sync::Arc;
 use unisync_core::UniSyncEngine;
 use unisync_protocol::{DeviceId, SpaceId};
 use uuid::Uuid;
+pub(crate) mod controls;
+mod shelf;
+mod teams;
+mod inbox;
+mod dispatch;
+mod spaces;
+mod stack;
+mod backup;
+mod mail;
 
 pub(crate) fn scope(engine: &UniSyncEngine) -> Option<SpaceId> {
     let spaces = engine.get_spaces_state();
@@ -48,17 +57,31 @@ pub(crate) async fn request(
         .split_once('.')
         .ok_or("Invalid workspace operation")?;
     match feature {
+        "controls" => controls::handle(engine, op, args).await,
+        "shelf" => shelf::handle(engine, op, args).await,
+        "teams" => teams::handle(engine, op, args).await,
+        "inbox" => inbox::handle(engine, op, args).await,
+        "dispatch" => dispatch::handle(engine, op, args).await,
+        "spaces" => spaces::handle(engine, op, args).await,
+        "stack" => stack::handle(engine, op, args).await,
+        "backup" => backup::handle(engine, op, args).await,
+        "mail" => mail::handle(engine, op, args).await,
         "workspace" => match op {
+            "linkPreviews" => {
+                let enabled = args["enabled"].as_bool().ok_or("Expected a link preview preference")?;
+                engine.set_url_previews_enabled(enabled);
+                Ok(json!({ "enabled": enabled }))
+            }
             "summary" => {
                 let spaces = engine.get_spaces_state();
-                let inbox = engine
-                    .list_team_inbox(None)
+                let unread = engine
+                    .unread_team_deliveries()
                     .map_err(|_| "Could not load the Team Inbox")?;
                 Ok(json!({
                     "scope": scope(&engine).map(|s| s.as_str()).unwrap_or("both"),
                     "spaces": spaces.enabled,
                     "work_safe": spaces.enabled && spaces.work_safe,
-                    "unread": inbox.iter().filter(|bundle| bundle.unread).count(),
+                    "unread": unread,
                     "offers": engine.list_pending_team_offers().len(),
                     "requests": engine.pending_team_nearby_joins().iter().filter(|join| join.incoming).count(),
                 }))
