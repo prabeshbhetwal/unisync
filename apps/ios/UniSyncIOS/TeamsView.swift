@@ -18,7 +18,7 @@ private struct TeamsSnapshot: Decodable {
         let id, name, role, monogram, joinPolicy, policy: String
         let epoch, online: Int
         let expiresAt: Int64?
-        let mesh, stealth, canInvite: Bool, canLeaveDevice
+        let mesh, stealth, canInvite, canLeaveDevice: Bool
         let members: [Person]
 
         var target: [String: Any] { ["id": id, "epoch": epoch] }
