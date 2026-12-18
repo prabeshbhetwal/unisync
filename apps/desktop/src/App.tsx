@@ -1789,8 +1789,8 @@ export default function App() {
       const rowEl = document.getElementById(`clip-${ctxTarget.primaryItem.id}`);
       const anchor = rowEl
         ? anchorFromElementRect(rowEl.getBoundingClientRect())
-        : masterListRef.current
-          ? anchorFromElementRect(masterListRef.current.getBoundingClientRect())
+        : masterScrollRef.current
+          ? anchorFromElementRect(masterScrollRef.current.getBoundingClientRect())
           : anchorFromPointer(160, 140);
       setDevicesOpen(false);
       setTeamPopoverOpen(false);
@@ -1816,7 +1816,7 @@ export default function App() {
       const next = history.items[nextIdx];
       if (next) {
         history.select(next.id, event.shiftKey ? "range" : undefined);
-        if (!inSearch && masterListRef.current?.contains(document.activeElement)) {
+        if (!inSearch && masterScrollRef.current?.contains(document.activeElement)) {
           window.requestAnimationFrame(() => {
             document.getElementById(`clip-${next.id}`)?.focus({ preventScroll: false });
           });
@@ -4160,6 +4160,11 @@ export default function App() {
           }}
           hotkeyPrefs={hotkeyPrefs}
           onHotkeyPrefsChange={setHotkeyPrefs}
+          onClipboardPolicyChange={saved => {
+            // Invalidate any device poll started before the native save returned.
+            statusRequest.current++;
+            setStatus(current => current && { ...current, clipboard_download_policy: saved });
+          }}
           transfers={transfers}
           plugins={plugins}
           onRefreshPlugins={refreshPlugins}

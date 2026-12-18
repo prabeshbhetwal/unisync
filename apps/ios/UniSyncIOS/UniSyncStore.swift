@@ -233,7 +233,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         item.deliveryReceiptState(
             peers: circle.peers,
             localDeviceId: localDeviceID,
-            downloadPolicy: clipboardPolicyState.effective
+            downloadPolicy: activeClipboardPolicy
         )
     }
 
@@ -242,7 +242,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             peers: circle.peers,
             localDeviceId: localDeviceID,
             localDeviceName: deviceName,
-            downloadPolicy: clipboardPolicyState.effective
+            downloadPolicy: activeClipboardPolicy
         )
     }
 
@@ -313,8 +313,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
+    var activeClipboardPolicy: ClipboardDownloadPolicy? {
+        !nativeMode || policyLoaded ? clipboardPolicyState.effective : nil
+    }
+
     func raiseAutoSyncLimit(to limitBytes: UInt64) {
-        let active = clipboardPolicyState.effective
+        guard let active = activeClipboardPolicy else { return }
         guard active.mode == .sizeLimit, !active.isUnlimited,
               limitBytes > active.limitBytes, limitBytes < ClipboardDownloadPolicy.unlimitedBytes else { return }
         let clamped = max(ClipboardDownloadPolicy.mib, limitBytes)

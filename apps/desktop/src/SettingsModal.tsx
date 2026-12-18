@@ -755,6 +755,7 @@ export interface SettingsModalProps {
   onSpacesStateChange: (next: SpacesStateDto) => void;
   hotkeyPrefs: HotkeyPrefsDto;
   onHotkeyPrefsChange: (next: HotkeyPrefsDto) => void;
+  onClipboardPolicyChange: (next: ClipboardDownloadPolicyState) => void;
   transfers: FileTransferDto[];
   plugins: PluginDto[];
   onRefreshPlugins: () => Promise<void>;
@@ -830,6 +831,7 @@ export function SettingsModal({
   onSpacesStateChange,
   hotkeyPrefs,
   onHotkeyPrefsChange,
+  onClipboardPolicyChange,
   transfers,
   plugins,
   onRefreshPlugins,
@@ -965,9 +967,9 @@ export function SettingsModal({
     setPolicyError("");
     setPolicySaving(applyToCircle ? "circle" : "local");
     try {
-      await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
+      const saved = await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
+      onClipboardPolicyChange(saved);
       notify(applyToCircle ? "Applied clipboard rule to Circle" : "Clipboard rule updated");
-      await run(async () => {});
     } catch (err) {
       setPolicyError(String(err));
       notify("Couldn't save clipboard rule", String(err));

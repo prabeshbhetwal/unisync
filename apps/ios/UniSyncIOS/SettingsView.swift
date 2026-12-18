@@ -197,115 +197,124 @@ struct SettingsView: View {
             .tint(appearance.accent.solid(for: effectiveScheme))
             .accessibilityIdentifier("settings.automaticClipboardSync")
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline) {
-                    Label("Active on this device", systemImage: state.effective.mode.symbol)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    UniSyncPill(text: state.usesShared ? "Circle rule" : "This device", variant: .accent)
-                }
-                Text(state.effective.summaryText)
-                    .font(.body)
-                    .accessibilityIdentifier("settings.policy.effectiveSummary")
-                if state.usesShared {
-                    Text("This device local override: \(state.local.summaryText)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if let shared = state.shared {
-                    Text("Circle shared rule: \(shared.summaryText) (overridden locally)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            if store.activeClipboardPolicy == nil {
+                if let error = store.policyError {
+                    Text(error).foregroundStyle(.secondary)
+                    Button("Retry") { store.refreshClipboardPolicy() }
                 } else {
-                    Text("No Circle-wide rule set yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    ProgressView("Loading clipboard rule…")
                 }
-            }
-            .padding(.vertical, 4)
-
-            Picker("Clipboard download rule", selection: Binding(
-                get: { state.effective.mode },
-                set: { mode in
-                    guard mode != state.effective.mode else { return }
-                    let bytes = mode == .sizeLimit ? customLimit : 0
-                    store.updateClipboardDownloadPolicy(
-                        ClipboardDownloadPolicy(mode: mode, limitBytes: bytes), applyToCircle: false
-                    )
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Label("Active on this device", systemImage: state.effective.mode.symbol)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        UniSyncPill(text: state.usesShared ? "Circle rule" : "This device", variant: .accent)
+                    }
+                    Text(state.effective.summaryText)
+                        .font(.body)
+                        .accessibilityIdentifier("settings.policy.effectiveSummary")
+                    if state.usesShared {
+                        Text("This device local override: \(state.local.summaryText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let shared = state.shared {
+                        Text("Circle shared rule: \(shared.summaryText) (overridden locally)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("No Circle-wide rule set yet.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-            )) {
-                ForEach(ClipboardDownloadMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .tint(appearance.accent.fg(for: effectiveScheme))
-            .id("policyPicker-\(appearance.accent.rawValue)-\(effectiveScheme)")
-            .accessibilityIdentifier("settings.policy.modePicker")
-            .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
+                .padding(.vertical, 4)
 
-            Text(state.effective.mode.descriptionText(automaticClipboardSync: store.automaticClipboardSync))
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-
-            if state.effective.mode == .sizeLimit {
-                Toggle("Set a custom limit", isOn: Binding(
-                    get: { !state.effective.isUnlimited },
-                    set: { enabled in
-                        let bytes = enabled ? customLimit : ClipboardDownloadPolicy.unlimitedBytes
+                Picker("Clipboard download rule", selection: Binding(
+                    get: { state.effective.mode },
+                    set: { mode in
+                        guard mode != state.effective.mode else { return }
+                        let bytes = mode == .sizeLimit ? customLimit : 0
                         store.updateClipboardDownloadPolicy(
-                            ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: bytes), applyToCircle: false
+                            ClipboardDownloadPolicy(mode: mode, limitBytes: bytes), applyToCircle: false
                         )
                     }
-                ))
-                .accessibilityIdentifier("settings.policy.customLimit")
+                )) {
+                    ForEach(ClipboardDownloadMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .tint(appearance.accent.fg(for: effectiveScheme))
+                .id("policyPicker-\(appearance.accent.rawValue)-\(effectiveScheme)")
+                .accessibilityIdentifier("settings.policy.modePicker")
                 .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
 
-                if state.effective.isUnlimited {
-                    Text("Unlimited by size. Large attachments can use more data and storage.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    HStack {
-                        TextField("Limit in MB", text: $draftLimitMiB)
-                            .keyboardType(.decimalPad)
-                            .accessibilityIdentifier("settings.policy.limitValue")
-                        Text("MB per item").foregroundStyle(.secondary)
-                        Button("Save") {
-                            if let draftPolicy {
-                                store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: false)
-                            }
+                Text(state.effective.mode.descriptionText(automaticClipboardSync: store.automaticClipboardSync))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                if state.effective.mode == .sizeLimit {
+                    Toggle("Set a custom limit", isOn: Binding(
+                        get: { !state.effective.isUnlimited },
+                        set: { enabled in
+                            let bytes = enabled ? customLimit : ClipboardDownloadPolicy.unlimitedBytes
+                            store.updateClipboardDownloadPolicy(
+                                ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: bytes), applyToCircle: false
+                            )
                         }
-                        .buttonStyle(.borderless)
-                        .disabled(draftPolicy == nil || draftPolicy == state.effective)
-                    }
+                    ))
+                    .accessibilityIdentifier("settings.policy.customLimit")
                     .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
-                    if draftPolicy == nil {
-                        Text("Enter a positive size in MB, at least 1 byte and below 8 PB.")
+
+                    if state.effective.isUnlimited {
+                        Text("Unlimited by size. Large attachments can use more data and storage.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        HStack {
+                            TextField("Limit in MB", text: $draftLimitMiB)
+                                .keyboardType(.decimalPad)
+                                .accessibilityIdentifier("settings.policy.limitValue")
+                            Text("MB per item").foregroundStyle(.secondary)
+                            Button("Save") {
+                                if let draftPolicy {
+                                    store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: false)
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(draftPolicy == nil || draftPolicy == state.effective)
+                        }
+                        .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
+                        if draftPolicy == nil {
+                            Text("Enter a positive size in MB, at least 1 byte and below 8 PB.")
+                                .font(.footnote)
+                                .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    applyCircleButton
+                        .disabled(draftPolicy == nil || store.savingPolicy || (store.nativeMode && !store.nativeReady))
+
+                    if store.savingPolicy {
+                        ProgressView("Saving clipboard rule…")
+                            .font(.footnote)
+                    }
+                    if let status = store.policyStatusMessage {
+                        Label(status, systemImage: "checkmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
+                    }
+                    if let error = store.policyError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                     }
                 }
+                .padding(.vertical, 4)
             }
-
-            VStack(alignment: .leading, spacing: 10) {
-                applyCircleButton
-                    .disabled(draftPolicy == nil || store.savingPolicy || (store.nativeMode && !store.nativeReady))
-
-                if store.savingPolicy {
-                    ProgressView("Saving clipboard rule…")
-                        .font(.footnote)
-                }
-                if let status = store.policyStatusMessage {
-                    Label(status, systemImage: "checkmark.circle")
-                        .font(.footnote)
-                        .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
-                }
-                if let error = store.policyError {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
-                }
-            }
-            .padding(.vertical, 4)
         } header: {
             Text("Clipboard & Sync")
         } footer: {

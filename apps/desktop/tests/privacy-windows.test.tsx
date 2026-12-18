@@ -25,6 +25,7 @@ const status = {
   clipboard_download_policy: { effective: { mode: "text_only", limit_bytes: 0 } },
 };
 const replies: Record<string, unknown> = {
+  search_items_page: { items: [clip], next_cursor: null, has_more: false, total_count: 1 },
   get_status: status, get_appearance: appearance, search_items: [clip], list_items: [clip],
   get_paste_stack_state: stack, get_shelf_tab_state: null, get_otp_config: DEFAULT_OTP_CONFIG,
   get_hotkey_prefs: { preset: "standard" }, get_spaces_state: { active_scope: "personal", enabled: false },
