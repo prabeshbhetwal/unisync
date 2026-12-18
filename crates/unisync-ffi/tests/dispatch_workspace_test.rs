@@ -1253,10 +1253,21 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
         .storage()
         .update_team_dispatch_progress(id, 1, 1, late)
         .unwrap());
+    let item = sender.storage().list_dispatch_items(id).unwrap().remove(0);
     assert!(!sender
         .storage()
-        .complete_team_dispatch_verified(id, 1, 1, &[1; 32], late)
+        .complete_team_dispatch_verified(
+            id,
+            &[(item.item_index, item.content_hash)],
+            1,
+            &[1; 32],
+            late,
+            None
+        )
         .unwrap());
+    let after = sender.storage().list_dispatch_items(id).unwrap().remove(0);
+    assert_eq!(item.decision, after.decision);
+    assert!(after.verified_blake3.is_none());
     let cancelled = sender.storage().get_team_dispatch(id).unwrap().unwrap();
     assert_eq!(
         cancelled.status,
@@ -1386,6 +1397,15 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
         }
     })
     .await;
+
+    for engine in [&sender, &recv] {
+        let rows = engine
+            .storage()
+            .list_dispatch_items(retry_offer.dispatch_id)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verified_blake3, Some(rows[0].content_hash));
+    }
 
     // 4. Retrying an AcceptedVerified dispatch must fail cleanly.
     let retry_verified_err = dispatch::handle(

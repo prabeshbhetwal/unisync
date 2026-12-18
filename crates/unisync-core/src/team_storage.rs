@@ -436,6 +436,28 @@ pub struct TeamDispatchRow {
     pub updated_at_ms: u64,
 }
 
+impl TeamDispatchRow {
+    /// Compare the immutable wire fields before re-acknowledging a pending
+    /// manifest. A reconnect can change the local timestamp and device name.
+    pub(crate) fn matches_pending_offer(&self, offer: &Self) -> bool {
+        self.direction == TeamDispatchDirection::Incoming
+            && self.status == TeamDispatchStatus::AwaitingConsent
+            && self.dispatch_id == offer.dispatch_id
+            && self.team_circle_id == offer.team_circle_id
+            && self.sender_device_id == offer.sender_device_id
+            && self.sender_user_id == offer.sender_user_id
+            && self.sender_device_name == offer.sender_device_name
+            && self.sender_user_name == offer.sender_user_name
+            && self.recipient_device_id == offer.recipient_device_id
+            && self.recipient_user_id == offer.recipient_user_id
+            && self.note == offer.note
+            && self.total_items == offer.total_items
+            && self.total_bytes == offer.total_bytes
+            && self.expires_at_ms == offer.expires_at_ms
+            && self.created_at_ms == offer.created_at_ms
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamDispatchItemRow {
     pub dispatch_id: DispatchId,
@@ -1370,13 +1392,15 @@ impl Storage {
     pub fn complete_team_dispatch_verified(
         &self,
         dispatch_id: DispatchId,
-        accepted_items: u32,
+        verified_items: &[(u32, [u8; 32])],
         transferred_bytes: u64,
         aggregate_blake3: &[u8; 32],
         updated_at_ms: u64,
+        inbox: Option<(&str, &[TeamInboxItemRow])>,
     ) -> Result<bool, StorageError> {
         self.with_conn(|conn| {
-            let changed = conn.execute(
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
                 "UPDATE team_dispatches
                  SET status = 'accepted_verified',
                      accepted_items = ?2,
@@ -1387,13 +1411,45 @@ impl Storage {
                  WHERE dispatch_id = ?1 AND status = 'streaming'",
                 params![
                     dispatch_id.0.to_string(),
-                    accepted_items as i64,
+                    verified_items.len() as i64,
                     transferred_bytes as i64,
                     aggregate_blake3.as_slice(),
                     updated_at_ms as i64,
                 ],
             )?;
-            Ok(changed > 0)
+            if changed == 0 {
+                return Ok(false);
+            }
+            // A late completion must not mark any children verified or publish
+            // anything to the Inbox if cancellation won the parent update.
+            for &(index, digest) in verified_items {
+                if tx.execute(
+                    "UPDATE team_dispatch_items
+                     SET decision = 'verified', verified_blake3 = ?3
+                     WHERE dispatch_id = ?1 AND item_index = ?2
+                       AND content_hash = ?3 AND decision = ?4",
+                    params![
+                        dispatch_id.0.to_string(),
+                        index,
+                        digest.as_slice(),
+                        if inbox.is_some() {
+                            "pending"
+                        } else {
+                            "accepted"
+                        },
+                    ],
+                )? != 1
+                {
+                    return Err(StorageError::Corrupt("Invalid Team item receipt".into()));
+                }
+            }
+            if let Some((team_name, items)) = inbox {
+                for item in items {
+                    Self::insert_team_inbox_item_in(&tx, item, team_name)?;
+                }
+            }
+            tx.commit()?;
+            Ok(true)
         })
     }
 
@@ -1579,32 +1635,13 @@ impl Storage {
         self.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE team_dispatch_items SET decision = ?3
-                 WHERE dispatch_id = ?1 AND item_index = ?2",
+                 WHERE dispatch_id = ?1 AND item_index = ?2
+                   AND EXISTS (SELECT 1 FROM team_dispatches
+                               WHERE dispatch_id = ?1 AND status IN ('awaiting_consent', 'streaming'))",
                 params![
                     dispatch_id.0.to_string(),
                     item_index as i64,
                     decision.as_str()
-                ],
-            )?;
-            Ok(changed > 0)
-        })
-    }
-
-    pub fn mark_dispatch_item_verified(
-        &self,
-        dispatch_id: DispatchId,
-        item_index: u32,
-        verified_blake3: &[u8; 32],
-    ) -> Result<bool, StorageError> {
-        self.with_conn(|conn| {
-            let changed = conn.execute(
-                "UPDATE team_dispatch_items
-                 SET decision = 'verified', verified_blake3 = ?3
-                 WHERE dispatch_id = ?1 AND item_index = ?2",
-                params![
-                    dispatch_id.0.to_string(),
-                    item_index as i64,
-                    verified_blake3.as_slice()
                 ],
             )?;
             Ok(changed > 0)
@@ -1692,6 +1729,19 @@ impl Storage {
         item: &TeamInboxItemRow,
         team_name: &str,
     ) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            Self::insert_team_inbox_item_in(&tx, item, team_name)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    fn insert_team_inbox_item_in(
+        tx: &rusqlite::Transaction<'_>,
+        item: &TeamInboxItemRow,
+        team_name: &str,
+    ) -> Result<(), StorageError> {
         item.payload
             .validate_file_paths()
             .map_err(StorageError::UnsafePath)?;
@@ -1705,67 +1755,63 @@ impl Storage {
         let sender_fts = tokenize_fts_text(&item.sender_user_name);
         let team_fts = tokenize_fts_text(team_name);
 
-        self.with_conn(|conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                "INSERT INTO team_inbox_items (
-                    team_item_id, dispatch_id, team_circle_id,
-                    sender_user_id, sender_user_name, sender_device_name,
-                    primary_type, title_preview, content_hash, total_size_bytes,
-                    marked_sensitive, is_read, is_dismissed,
-                    promoted_paste_id, saved_file_dir, expires_at_ms,
-                    received_at_ms, payload_cbor
-                 ) VALUES (
-                    ?1, ?2, ?3,
-                    ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10,
-                    ?11, ?12, ?13,
-                    ?14, ?15, ?16,
-                    ?17, ?18
-                 )
-                 ON CONFLICT(team_item_id) DO UPDATE SET
-                    title_preview = excluded.title_preview,
-                    total_size_bytes = excluded.total_size_bytes,
-                    marked_sensitive = excluded.marked_sensitive,
-                    saved_file_dir = COALESCE(excluded.saved_file_dir, team_inbox_items.saved_file_dir),
-                    expires_at_ms = excluded.expires_at_ms,
-                    payload_cbor = excluded.payload_cbor",
-                params![
-                    &item_id_str,
-                    item.dispatch_id.0.to_string(),
-                    item.team_circle_id.to_hex(),
-                    item.sender_user_id.to_hex(),
-                    &item.sender_user_name,
-                    &item.sender_device_name,
-                    item.primary_type.as_u8() as i64,
-                    &item.title_preview,
-                    item.content_hash.as_slice(),
-                    item.total_size_bytes as i64,
-                    item.marked_sensitive as i64,
-                    item.is_read as i64,
-                    item.is_dismissed as i64,
-                    item.promoted_paste_id.map(|id| id.to_string()),
-                    item.saved_file_dir.as_deref(),
-                    item.expires_at_ms.map(|v| v as i64),
-                    item.received_at_ms as i64,
-                    payload_cbor,
-                ],
-            )?;
+        tx.execute(
+            "INSERT INTO team_inbox_items (
+                team_item_id, dispatch_id, team_circle_id,
+                sender_user_id, sender_user_name, sender_device_name,
+                primary_type, title_preview, content_hash, total_size_bytes,
+                marked_sensitive, is_read, is_dismissed,
+                promoted_paste_id, saved_file_dir, expires_at_ms,
+                received_at_ms, payload_cbor
+             ) VALUES (
+                ?1, ?2, ?3,
+                ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13,
+                ?14, ?15, ?16,
+                ?17, ?18
+             )
+             ON CONFLICT(team_item_id) DO UPDATE SET
+                title_preview = excluded.title_preview,
+                total_size_bytes = excluded.total_size_bytes,
+                marked_sensitive = excluded.marked_sensitive,
+                saved_file_dir = COALESCE(excluded.saved_file_dir, team_inbox_items.saved_file_dir),
+                expires_at_ms = excluded.expires_at_ms,
+                payload_cbor = excluded.payload_cbor",
+            params![
+                &item_id_str,
+                item.dispatch_id.0.to_string(),
+                item.team_circle_id.to_hex(),
+                item.sender_user_id.to_hex(),
+                &item.sender_user_name,
+                &item.sender_device_name,
+                item.primary_type.as_u8() as i64,
+                &item.title_preview,
+                item.content_hash.as_slice(),
+                item.total_size_bytes as i64,
+                item.marked_sensitive as i64,
+                item.is_read as i64,
+                item.is_dismissed as i64,
+                item.promoted_paste_id.map(|id| id.to_string()),
+                item.saved_file_dir.as_deref(),
+                item.expires_at_ms.map(|v| v as i64),
+                item.received_at_ms as i64,
+                payload_cbor,
+            ],
+        )?;
 
+        tx.execute(
+            "DELETE FROM team_inbox_fts WHERE team_item_id = ?1",
+            params![&item_id_str],
+        )?;
+        if !item.is_dismissed {
             tx.execute(
-                "DELETE FROM team_inbox_fts WHERE team_item_id = ?1",
-                params![&item_id_str],
+                "INSERT INTO team_inbox_fts (team_item_id, search_text, sender_name, team_name)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![&item_id_str, &search_text, &sender_fts, &team_fts],
             )?;
-            if !item.is_dismissed {
-                tx.execute(
-                    "INSERT INTO team_inbox_fts (team_item_id, search_text, sender_name, team_name)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![&item_id_str, &search_text, &sender_fts, &team_fts],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     pub fn get_team_inbox_item(
@@ -2364,6 +2410,40 @@ mod tests {
         assert!(!storage
             .authorize_team_blob_pull(dispatch_id, peer_dev, &accepted_blob, 10_000)
             .unwrap());
+
+        // A bad second receipt must roll back both the parent and the first
+        // child. The skipped item cannot be verified by a late or invalid ACK.
+        assert!(storage
+            .complete_team_dispatch_verified(
+                dispatch_id,
+                &[(0, accepted_blob), (1, skipped_blob)],
+                2048,
+                &[8; 32],
+                3_600,
+                None,
+            )
+            .is_err());
+        let stored = storage.get_team_dispatch(dispatch_id).unwrap().unwrap();
+        assert_eq!(stored.status, TeamDispatchStatus::Streaming);
+        assert!(stored.aggregate_blake3.is_none());
+        let children = storage.list_dispatch_items(dispatch_id).unwrap();
+        assert_eq!(children[0].decision, TeamDispatchItemDecision::Accepted);
+        assert!(children[0].verified_blake3.is_none());
+
+        // A reconnect can re-acknowledge only an identical, still-pending offer.
+        let mut incoming = stored.clone();
+        incoming.direction = TeamDispatchDirection::Incoming;
+        incoming.status = TeamDispatchStatus::AwaitingConsent;
+        let mut replay = incoming.clone();
+        replay.updated_at_ms += 1;
+        assert!(incoming.matches_pending_offer(&replay));
+        replay.sender_device_id = other_dev;
+        assert!(!incoming.matches_pending_offer(&replay));
+        replay = incoming.clone();
+        replay.note = None;
+        assert!(!incoming.matches_pending_offer(&replay));
+        incoming.status = TeamDispatchStatus::Cancelled;
+        assert!(!incoming.matches_pending_offer(&incoming));
 
         // 4. Quarantined Team Inbox NEVER leaks into Personal paste_items / paste_fts
         let inbox_id = Uuid::now_v7();
