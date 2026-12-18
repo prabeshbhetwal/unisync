@@ -1,5 +1,6 @@
 package org.unisync.android.ui
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -711,5 +712,268 @@ class TeamDispatchLogicTest {
         assertEquals(1, verified.deviceReceipts[0].acceptedItemCount)
         assertEquals(listOf(clipSecretId), verified.excludedItemIds)
         assertEquals(ClipOcrStatus.PENDING, ClipOcrStatus.fromWire("pending"))
+    }
+
+    @Test
+    fun stateVersionReloadPrunesInvisibleClipsRoutesOverridesAndVerdicts() = runBlocking {
+        var workSafeActive = false
+        val opsAfterBump = mutableListOf<Pair<String, JSONObject>>()
+        var recordOps = false
+
+        val transport = WorkspaceTransport { op, args ->
+            if (recordOps) opsAfterBump.add(op to args)
+            when (op) {
+                "teams.list" -> syntheticTeamsJson()
+                "dispatch.clips" -> {
+                    if (workSafeActive) {
+                        if (args.has("ids")) {
+                            JSONObject()
+                                .put("spaces_enabled", true)
+                                .put("local_user_id", selfUserId)
+                                .put("local_device_id", selfDeviceId)
+                                .put("missing_ids", JSONArray(listOf(clipPersonalId, clipSecretId)))
+                                .put("clips", JSONArray())
+                        } else {
+                            JSONObject()
+                                .put("spaces_enabled", true)
+                                .put("local_user_id", selfUserId)
+                                .put("local_device_id", selfDeviceId)
+                                .put("missing_ids", JSONArray())
+                                .put("clips", JSONArray().put(clipJson(clipCleanId)))
+                        }
+                    } else {
+                        JSONObject()
+                            .put("spaces_enabled", true)
+                            .put("local_user_id", selfUserId)
+                            .put("local_device_id", selfDeviceId)
+                            .put("missing_ids", JSONArray())
+                            .put(
+                                "clips",
+                                JSONArray()
+                                    .put(clipJson(clipCleanId))
+                                    .put(clipJson(clipSecretId, preview = "synthetic_secret_token"))
+                                    .put(clipJson(clipPersonalId, spaceId = "personal"))
+                            )
+                    }
+                }
+                "dispatch.screen" -> {
+                    if (workSafeActive) {
+                        syntheticScreenJson(includeSecret = false, includePersonal = false)
+                    } else {
+                        syntheticScreenJson(includeSecret = true, includePersonal = true)
+                    }
+                }
+                "dispatch.receipts" -> JSONObject().put("batches", JSONArray())
+                "dispatch.history" -> JSONObject().put("dispatches", JSONArray())
+                else -> error("Unexpected op $op")
+            }
+        }
+
+        val controller = TeamDispatchController(TeamDispatchRepository(transport))
+        val initial = listOf(clipCleanId, clipPersonalId, clipSecretId)
+        controller.loadInitial(initial)
+
+        // Stage selections, 2-step override, split routes, and single-device pin before stateVersion bump.
+        assertFalse(controller.tapShieldOverride(clipSecretId))
+        assertTrue(controller.tapShieldOverride(clipSecretId))
+        assertEquals(setOf(clipSecretId), controller.state.overriddenClipIds)
+
+        controller.updateState { it.copy(splitCheckedClipIds = setOf(clipCleanId, clipPersonalId, clipSecretId)) }
+        assertEquals(3, controller.assignCheckedToMember(mayaUserId, pinDeviceId = mayaPhoneId))
+        controller.updateState {
+            it.copy(
+                splitCheckedClipIds = setOf(clipPersonalId),
+                openOverlapClipId = clipPersonalId,
+                confirmOverrideClipId = clipPersonalId
+            )
+        }
+        assertEquals(3, controller.state.verdicts.size)
+
+        // Simulate stateVersion bump after Work Safe / Spaces change / backup.restore.
+        workSafeActive = true
+        recordOps = true
+        controller.loadInitial(initial)
+
+        val st = controller.state
+        assertEquals(listOf(clipCleanId), st.clips.map { it.id })
+        assertEquals(setOf(clipCleanId), st.selectedSendClipIds)
+        assertTrue(st.splitCheckedClipIds.isEmpty())
+        assertEquals(setOf(clipCleanId), st.splitRoutesByClip.keys)
+        assertEquals(setOf(clipCleanId), st.splitDeviceOnlyRoutes.keys)
+        assertTrue(st.overriddenClipIds.isEmpty())
+        assertNull(st.confirmOverrideClipId)
+        assertNull(st.openOverlapClipId)
+        assertEquals(setOf(clipCleanId), st.verdicts.keys)
+        assertEquals(listOf(clipPersonalId, clipSecretId), st.missingInitialIds)
+        assertNotNull(st.visibilityPruneNotice)
+
+        val opNames = opsAfterBump.map { it.first }
+        assertTrue(opNames.contains("teams.list"))
+        assertTrue(opNames.contains("dispatch.clips"))
+        assertTrue(opNames.contains("dispatch.screen"))
+        assertTrue(opNames.contains("dispatch.receipts"))
+        assertTrue(opNames.contains("dispatch.history"))
+        val rescreenIds = opsAfterBump.first { it.first == "dispatch.screen" }.second.getJSONArray("item_ids")
+        assertEquals(1, rescreenIds.length())
+        assertEquals(clipCleanId, rescreenIds.getString(0))
+    }
+
+    @Test
+    fun requireVisibleErrorsSurfaceHonestlyAndRefreshClipPool() = runBlocking {
+        var personalVisible = true
+        var failScreenWithVisibility = false
+        var failSendError: String? = null
+        var failSplitError: String? = null
+        var failRetryError: String? = null
+
+        val transport = WorkspaceTransport { op, _ ->
+            when (op) {
+                "teams.list" -> syntheticTeamsJson()
+                "dispatch.clips" -> {
+                    val arr = JSONArray().put(clipJson(clipCleanId))
+                    if (personalVisible) arr.put(clipJson(clipPersonalId, spaceId = "personal"))
+                    JSONObject()
+                        .put("spaces_enabled", true)
+                        .put("local_user_id", selfUserId)
+                        .put("local_device_id", selfDeviceId)
+                        .put("missing_ids", JSONArray())
+                        .put("clips", arr)
+                }
+                "dispatch.screen" -> {
+                    if (failScreenWithVisibility) {
+                        throw IllegalStateException("clip $clipPersonalId is not visible under Work Safe")
+                    }
+                    syntheticScreenJson(includeSecret = false, includePersonal = personalVisible, targetSpace = "personal")
+                }
+                "dispatch.send" -> {
+                    failSendError?.let { throw IllegalStateException(it) }
+                    syntheticBatchReceiptJson()
+                }
+                "dispatch.split_route" -> {
+                    failSplitError?.let { throw IllegalStateException(it) }
+                    syntheticBatchReceiptJson()
+                }
+                "dispatch.retry" -> {
+                    failRetryError?.let { throw IllegalStateException(it) }
+                    syntheticBatchReceiptJson(batchId = batchIdRetry).put("retried_from_dispatch_id", dispatchMayaId)
+                }
+                "dispatch.receipts" -> JSONObject().put("batches", JSONArray().put(syntheticBatchReceiptJson(mayaState = "Failed")))
+                "dispatch.history" -> JSONObject().put("dispatches", JSONArray())
+                else -> error("Unexpected op $op")
+            }
+        }
+
+        val controller = TeamDispatchController(TeamDispatchRepository(transport))
+        controller.loadInitial(listOf(clipCleanId, clipPersonalId))
+        controller.switchMode(DispatchMode.TEAM_SEND)
+
+        // 1) dispatch.screen require_visible failure clears stale verdicts and surfaces exact error.
+        failScreenWithVisibility = true
+        controller.runScreen(listOf(clipCleanId, clipPersonalId))
+        assertNull(controller.state.screenResult)
+        assertEquals("clip $clipPersonalId is not visible under Work Safe", controller.state.screenError)
+        failScreenWithVisibility = false
+        controller.runScreen(listOf(clipCleanId, clipPersonalId))
+        assertEquals(2, controller.state.verdicts.size)
+
+        // 2) dispatch.send require_visible rejection surfaces real error, never fakes receipt, and prunes invisible clip.
+        personalVisible = false
+        failSendError = "clip $clipPersonalId is hidden by Work Safe"
+        val sendRes = controller.submitTeamSend()
+        assertTrue(sendRes.isFailure)
+        assertEquals("clip $clipPersonalId is hidden by Work Safe", controller.state.dispatchError)
+        assertEquals(DispatchSection.COMPOSE, controller.state.section)
+        assertEquals(listOf(clipCleanId), controller.state.clips.map { it.id })
+        assertEquals(setOf(clipCleanId), controller.state.selectedSendClipIds)
+        assertEquals(setOf(clipCleanId), controller.state.verdicts.keys)
+
+        // 3) dispatch.split_route require_visible rejection surfaces real error and prunes invisible route.
+        personalVisible = true
+        controller.loadInitial(listOf(clipCleanId, clipPersonalId))
+        controller.switchMode(DispatchMode.SPLIT_ROUTE)
+        controller.toggleRouteClipForMember(clipPersonalId, mayaUserId)
+        assertTrue(clipPersonalId in controller.state.splitRoutesByClip)
+        personalVisible = false
+        failSplitError = "clip $clipPersonalId was deleted (tombstone)"
+        val splitRes = controller.submitSplitRoute()
+        assertTrue(splitRes.isFailure)
+        assertEquals("clip $clipPersonalId was deleted (tombstone)", controller.state.dispatchError)
+        assertFalse(clipPersonalId in controller.state.splitRoutesByClip)
+        assertEquals(DispatchSection.COMPOSE, controller.state.section)
+
+        // 4) dispatch.retry require_visible rejection surfaces real error on receipts/history and never fakes a batch.
+        failRetryError = "source clip expired and is no longer visible"
+        val retryRes = controller.retryDispatch(dispatchMayaId)
+        assertTrue(retryRes.isFailure)
+        assertEquals("source clip expired and is no longer visible", controller.state.receiptsError)
+        assertEquals("source clip expired and is no longer visible", controller.state.historyError)
+        assertTrue(controller.state.batches.none { it.batchId == batchIdRetry })
+    }
+
+    @Test
+    fun cancellationDuringReloadRethrowsWithoutSettingFakeErrors() = runBlocking {
+        var cancelOp: String? = null
+        val transport = WorkspaceTransport { op, _ ->
+            if (op == cancelOp) throw CancellationException("StandaloneCoroutine was cancelled")
+            when (op) {
+                "teams.list" -> syntheticTeamsJson()
+                "dispatch.clips" -> JSONObject()
+                    .put("spaces_enabled", false)
+                    .put("local_user_id", selfUserId)
+                    .put("local_device_id", selfDeviceId)
+                    .put("missing_ids", JSONArray())
+                    .put("clips", JSONArray().put(clipJson(clipCleanId)))
+                "dispatch.screen" -> syntheticScreenJson(includeSecret = false)
+                "dispatch.receipts" -> JSONObject().put("batches", JSONArray())
+                "dispatch.history" -> JSONObject().put("dispatches", JSONArray())
+                else -> error("Unexpected op $op")
+            }
+        }
+
+        val controller = TeamDispatchController(TeamDispatchRepository(transport))
+        assertFalse(controller.hasLoaded)
+        controller.loadInitial(listOf(clipCleanId))
+        assertTrue(controller.hasLoaded)
+
+        // 1) Cancellation mid-reload during teams.list rethrows without writing loadError.
+        cancelOp = "teams.list"
+        var loadCancelled = false
+        try {
+            controller.loadInitial(listOf(clipCleanId))
+        } catch (_: CancellationException) {
+            loadCancelled = true
+        }
+        assertTrue(loadCancelled)
+        assertFalse(controller.state.loading)
+        assertNull(controller.state.loadError)
+        assertNull(controller.state.receiptsError)
+        assertNull(controller.state.historyError)
+
+        // 2) Cancellation mid-reload during dispatch.receipts rethrows without writing receiptsError or loadError.
+        cancelOp = "dispatch.receipts"
+        var receiptsCancelled = false
+        try {
+            controller.loadInitial(listOf(clipCleanId))
+        } catch (_: CancellationException) {
+            receiptsCancelled = true
+        }
+        assertTrue(receiptsCancelled)
+        assertFalse(controller.state.loading)
+        assertFalse(controller.state.receiptsLoading)
+        assertNull(controller.state.loadError)
+        assertNull(controller.state.receiptsError)
+
+        // 3) Cancellation during dispatch.screen rethrows without clearing existing verdicts or writing screenError.
+        cancelOp = "dispatch.screen"
+        var screenCancelled = false
+        try {
+            controller.runScreen(listOf(clipCleanId))
+        } catch (_: CancellationException) {
+            screenCancelled = true
+        }
+        assertTrue(screenCancelled)
+        assertFalse(controller.state.screening)
+        assertNull(controller.state.screenError)
+        assertNotNull(controller.state.screenResult)
     }
 }

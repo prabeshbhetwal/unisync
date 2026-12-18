@@ -61,6 +61,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1485,6 +1487,178 @@ internal object TeamDispatchLogic {
             else -> null
         }
     }
+
+    /** Detects backend `require_visible` / missing / expired / Spaces / Work Safe clip rejections. */
+    fun isVisibilityRejectionError(message: String?): Boolean {
+        val m = message?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (m.isEmpty()) return false
+        return m.contains("visible") ||
+            m.contains("visibility") ||
+            m.contains("not found") ||
+            m.contains("missing") ||
+            m.contains("deleted") ||
+            m.contains("tombstone") ||
+            m.contains("expired") ||
+            m.contains("work safe") ||
+            m.contains("work_safe") ||
+            m.contains("space") ||
+            m.contains("personal") ||
+            m.contains("hidden")
+    }
+
+    /**
+     * Prunes all staged/routed/overridden clip IDs, member/device references, and cached Shield
+     * verdicts against the latest authoritative `dispatch.clips` and `teams.list` snapshots.
+     */
+    fun pruneStateForVisibleClips(
+        current: TeamDispatchUiState,
+        visibleClips: List<DispatchClip>,
+        nextTeams: List<TeamRoster>,
+        nextTeamId: String?,
+        nextLocalUserId: String,
+        nextLocalDeviceId: String,
+        nextSpacesEnabled: Boolean,
+        nextMissingInitialIds: List<String>,
+        applyInitialPreselection: Boolean,
+        preselectedIds: Set<String>
+    ): Pair<TeamDispatchUiState, Set<String>> {
+        val visibleClipIds = visibleClips.map { it.id }.toSet()
+        val routableClipIds = visibleClips
+            .filter { it.availability != ClipAvailability.REMOTE_OFFLINE }
+            .map { it.id }
+            .toSet()
+        val teamChanged = current.selectedTeamId != null && current.selectedTeamId != nextTeamId
+        val nextTeam = nextTeams.firstOrNull { it.id == nextTeamId } ?: nextTeams.firstOrNull()
+        val nextRecipients = nonSelfMembers(nextTeam, nextLocalUserId)
+        val validRecipientIds = nextRecipients.map { it.id }.toSet()
+        val validDevicesByMember = nextRecipients.associate { m -> m.id to m.devices.map { it.id }.toSet() }
+
+        val previouslyActiveClips = current.selectedSendClipIds +
+            current.splitCheckedClipIds +
+            current.splitRoutesByClip.keys +
+            current.overriddenClipIds
+        val prunedClipIds = previouslyActiveClips - visibleClipIds
+
+        val nextSelectedSend = if (applyInitialPreselection) {
+            preselectedIds.filter { it in visibleClipIds }.toSet()
+        } else {
+            current.selectedSendClipIds.filter { it in visibleClipIds }.toSet()
+        }
+        val nextSplitChecked = if (applyInitialPreselection && preselectedIds.isNotEmpty()) {
+            preselectedIds.filter { it in routableClipIds }.toSet()
+        } else {
+            current.splitCheckedClipIds.filter { it in routableClipIds }.toSet()
+        }
+        val nextSplitRoutes = if (teamChanged) {
+            emptyMap()
+        } else {
+            buildMap<String, Set<String>> {
+                current.splitRoutesByClip.forEach { (clipId, memberIds) ->
+                    if (clipId in routableClipIds) {
+                        val kept = memberIds.filter { it in validRecipientIds }.toSet()
+                        if (kept.isNotEmpty()) put(clipId, kept)
+                    }
+                }
+            }
+        }
+        val nextDeviceOnlyRoutes = if (teamChanged) {
+            emptyMap()
+        } else {
+            buildMap<String, Map<String, String>> {
+                current.splitDeviceOnlyRoutes.forEach { (clipId, memberMap) ->
+                    if (clipId in routableClipIds) {
+                        val kept = memberMap.filter { (memberId, devId) ->
+                            memberId in validRecipientIds && devId in validDevicesByMember[memberId].orEmpty()
+                        }
+                        if (kept.isNotEmpty()) put(clipId, kept)
+                    }
+                }
+            }
+        }
+        val nextOverrides = if (teamChanged) {
+            emptySet()
+        } else {
+            current.overriddenClipIds.filter { it in routableClipIds }.toSet()
+        }
+        val nextConfirmOverride = if (teamChanged || current.confirmOverrideClipId !in routableClipIds) {
+            null
+        } else {
+            current.confirmOverrideClipId
+        }
+        val nextOpenOverlap = if (current.openOverlapClipId in routableClipIds) current.openOverlapClipId else null
+        val nextPeekMember = if (teamChanged || current.peekMemberId !in validRecipientIds) null else current.peekMemberId
+        val nextSendMembers = if (teamChanged) {
+            emptySet()
+        } else {
+            current.sendSelectedMemberIds.filter { it in validRecipientIds }.toSet()
+        }
+        val nextSplitNotes = if (teamChanged) {
+            emptyMap()
+        } else {
+            current.splitNotesByMember.filterKeys { it in validRecipientIds }
+        }
+        val nextDevicesByMember = defaultDevicesByMember(
+            nextRecipients,
+            if (teamChanged) emptyMap() else current.selectedDevicesByMember
+        )
+        val nextScreenResult = current.screenResult?.let { prev ->
+            val keptVerdicts = prev.verdicts.filterKeys { it in routableClipIds }
+            if (keptVerdicts.isEmpty()) {
+                null
+            } else {
+                prev.copy(
+                    spacesEnabled = nextSpacesEnabled,
+                    cleanCount = keptVerdicts.values.count { !it.excludedByDefault },
+                    excludedCount = keptVerdicts.values.count { it.excludedByDefault },
+                    pendingOcrCount = keptVerdicts.values.count { it.pendingOcrAdvisory },
+                    verdicts = keptVerdicts
+                )
+            }
+        }
+        val nextTtl = effectiveTtlSecs(
+            requestedTtlSecs = current.ttlSecs,
+            overriddenItemIds = nextOverrides,
+            recommendedOverrideTtlSecs = current.recommendedOverrideTtlSecs
+        )
+        val nextMode = if (applyInitialPreselection && preselectedIds.size > 1) {
+            DispatchMode.SPLIT_ROUTE
+        } else {
+            current.mode
+        }
+        val nextPoolFilter = if (applyInitialPreselection && nextMode == DispatchMode.SPLIT_ROUTE) {
+            DispatchPoolFilter.UNASSIGNED
+        } else {
+            current.poolFilter
+        }
+
+        val updated = current.copy(
+            loading = false,
+            loadError = null,
+            teams = nextTeams,
+            selectedTeamId = nextTeamId,
+            localUserId = nextLocalUserId,
+            localDeviceId = nextLocalDeviceId,
+            spacesEnabled = nextSpacesEnabled,
+            clips = visibleClips,
+            missingInitialIds = nextMissingInitialIds,
+            selectedSendClipIds = nextSelectedSend,
+            sendSelectedMemberIds = nextSendMembers,
+            splitCheckedClipIds = nextSplitChecked,
+            splitRoutesByClip = nextSplitRoutes,
+            splitDeviceOnlyRoutes = nextDeviceOnlyRoutes,
+            splitNotesByMember = nextSplitNotes,
+            peekMemberId = nextPeekMember,
+            openOverlapClipId = nextOpenOverlap,
+            selectedDevicesByMember = nextDevicesByMember,
+            overriddenClipIds = nextOverrides,
+            confirmOverrideClipId = nextConfirmOverride,
+            ttlSecs = nextTtl,
+            screenResult = nextScreenResult,
+            mode = nextMode,
+            poolFilter = nextPoolFilter
+        )
+        return updated to prunedClipIds
+    }
 }
 
 // =============================================================================
@@ -1499,6 +1673,7 @@ internal data class TeamDispatchUiState(
     val teams: List<TeamRoster> = emptyList(),
     val selectedTeamId: String? = null,
     val circleSwitchNotice: String? = null,
+    val visibilityPruneNotice: String? = null,
     val localUserId: String = "",
     val localDeviceId: String = "",
     val spacesEnabled: Boolean = false,
@@ -1576,11 +1751,17 @@ internal class TeamDispatchController(
     var state by mutableStateOf(TeamDispatchUiState())
         private set
 
+    private var lastInitialIds: List<String>? = null
+
+    val hasLoaded: Boolean
+        get() = lastInitialIds != null
+
     fun updateState(transform: (TeamDispatchUiState) -> TeamDispatchUiState) {
         state = transform(state)
     }
 
     suspend fun loadInitial(initialIds: List<String>) {
+        val isRefresh = lastInitialIds != null
         state = state.copy(loading = true, loadError = null)
         try {
             val teams = repository.listTeams()
@@ -1597,46 +1778,29 @@ internal class TeamDispatchController(
             val selectedTeam = state.selectedTeamId
                 ?.takeIf { id -> teams.any { it.id == id } }
                 ?: teams.firstOrNull()?.id
-            val activeTeam = teams.firstOrNull { it.id == selectedTeam }
-            val recipients = TeamDispatchLogic.nonSelfMembers(activeTeam, pool.localUserId)
-            val devicesByMember = TeamDispatchLogic.defaultDevicesByMember(recipients, state.selectedDevicesByMember)
+            val applyInitialPreselection = lastInitialIds == null || cleanInitial != lastInitialIds
+            lastInitialIds = cleanInitial
 
-            val isFirstLoad = state.teams.isEmpty() && state.clips.isEmpty()
-            val mergedClipIds = merged.clips.map { it.id }.toSet()
-            val initialPreselect = if (isFirstLoad && merged.preselectedIds.isNotEmpty()) {
-                merged.preselectedIds
-            } else {
-                (state.selectedSendClipIds + merged.preselectedIds).filter { it in mergedClipIds }.toSet()
-            }
-            val initialMode = if (isFirstLoad && merged.preselectedIds.size > 1) {
-                DispatchMode.SPLIT_ROUTE
-            } else {
-                state.mode
-            }
-            val initialPoolFilter = if (isFirstLoad && initialMode == DispatchMode.SPLIT_ROUTE) {
-                DispatchPoolFilter.UNASSIGNED
-            } else {
-                state.poolFilter
-            }
-
-            state = state.copy(
-                loading = false,
-                loadError = null,
-                teams = teams,
-                selectedTeamId = selectedTeam,
-                localUserId = pool.localUserId,
-                localDeviceId = pool.localDeviceId,
-                spacesEnabled = pool.spacesEnabled,
-                clips = merged.clips,
-                missingInitialIds = merged.missingInitialIds,
-                selectedSendClipIds = initialPreselect,
-                splitCheckedClipIds = if (merged.preselectedIds.isNotEmpty()) merged.preselectedIds else state.splitCheckedClipIds,
-                selectedDevicesByMember = devicesByMember,
-                mode = initialMode,
-                poolFilter = initialPoolFilter
+            val (prunedState, prunedClipIds) = TeamDispatchLogic.pruneStateForVisibleClips(
+                current = state,
+                visibleClips = merged.clips,
+                nextTeams = teams,
+                nextTeamId = selectedTeam,
+                nextLocalUserId = pool.localUserId,
+                nextLocalDeviceId = pool.localDeviceId,
+                nextSpacesEnabled = pool.spacesEnabled,
+                nextMissingInitialIds = merged.missingInitialIds,
+                applyInitialPreselection = applyInitialPreselection,
+                preselectedIds = merged.preselectedIds
             )
+            val pruneNotice = if (isRefresh && prunedClipIds.isNotEmpty()) {
+                "${prunedClipIds.size} staged clip(s) were removed because they are no longer visible in the active Space."
+            } else {
+                prunedState.visibilityPruneNotice
+            }
+            state = prunedState.copy(visibilityPruneNotice = pruneNotice)
 
-            // Screen available clips & load real receipts/history right away.
+            // Screen only remaining visible, non-offline clips; never leave stale verdicts behind.
             val screenIds = merged.clips
                 .filter { it.availability != ClipAvailability.REMOTE_OFFLINE }
                 .map { it.id }
@@ -1647,11 +1811,64 @@ internal class TeamDispatchController(
             }
             refreshReceipts()
             refreshHistory()
+        } catch (e: CancellationException) {
+            state = state.copy(loading = false)
+            throw e
         } catch (e: Exception) {
             state = state.copy(
                 loading = false,
                 loadError = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't load Team Dispatch data."
             )
+        }
+    }
+
+    /**
+     * Re-fetches `dispatch.clips`, prunes any clip that became invisible (e.g. deleted, expired,
+     * Spaces scope change, Work Safe toggle), and re-screens remaining visible clips while
+     * preserving the surfaced `require_visible` error banner.
+     */
+    private suspend fun refreshClipsAfterVisibilityError() {
+        try {
+            val pool = repository.loadClips(limit = 100)
+            val cleanInitial = lastInitialIds.orEmpty()
+            val poolIds = pool.clips.map { it.id }.toSet()
+            val missingFromPool = cleanInitial.filter { it !in poolIds }
+            val initialFetch = if (missingFromPool.isNotEmpty()) {
+                repository.loadClips(ids = missingFromPool, limit = missingFromPool.size.coerceAtLeast(1))
+            } else {
+                null
+            }
+            val merged = TeamDispatchLogic.mergePoolAndInitialClips(pool, initialFetch, cleanInitial)
+            val (prunedState, prunedClipIds) = TeamDispatchLogic.pruneStateForVisibleClips(
+                current = state,
+                visibleClips = merged.clips,
+                nextTeams = state.teams,
+                nextTeamId = state.selectedTeamId,
+                nextLocalUserId = pool.localUserId,
+                nextLocalDeviceId = pool.localDeviceId,
+                nextSpacesEnabled = pool.spacesEnabled,
+                nextMissingInitialIds = merged.missingInitialIds,
+                applyInitialPreselection = false,
+                preselectedIds = emptySet()
+            )
+            val pruneNotice = if (prunedClipIds.isNotEmpty()) {
+                "${prunedClipIds.size} clip(s) were removed because they are no longer visible."
+            } else {
+                prunedState.visibilityPruneNotice
+            }
+            state = prunedState.copy(visibilityPruneNotice = pruneNotice)
+            val screenIds = merged.clips
+                .filter { it.availability != ClipAvailability.REMOTE_OFFLINE }
+                .map { it.id }
+            if (screenIds.isNotEmpty()) {
+                runScreen(screenIds)
+            } else {
+                state = state.copy(screenResult = null, screenError = null)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Keep the already-surfaced visibility error banner intact if refresh also fails.
         }
     }
 
@@ -1670,9 +1887,13 @@ internal class TeamDispatchController(
                 spacesEnabled = result.spacesEnabled || state.spacesEnabled,
                 screenResult = result
             )
+        } catch (e: CancellationException) {
+            state = state.copy(screening = false)
+            throw e
         } catch (e: Exception) {
             state = state.copy(
                 screening = false,
+                screenResult = null,
                 screenError = e.message?.takeIf { it.isNotBlank() } ?: "Shield screening failed."
             )
         }
@@ -1954,9 +2175,15 @@ internal class TeamDispatchController(
             )
             refreshHistory()
             Result.success(batch)
+        } catch (e: CancellationException) {
+            state = state.copy(dispatching = false)
+            throw e
         } catch (e: Exception) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: "Team dispatch failed."
             state = state.copy(dispatching = false, dispatchError = msg)
+            if (TeamDispatchLogic.isVisibilityRejectionError(msg)) {
+                refreshClipsAfterVisibilityError()
+            }
             Result.failure(e)
         }
     }
@@ -2002,9 +2229,15 @@ internal class TeamDispatchController(
             )
             refreshHistory()
             Result.success(batch)
+        } catch (e: CancellationException) {
+            state = state.copy(dispatching = false)
+            throw e
         } catch (e: Exception) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: "Split & Route dispatch failed."
             state = state.copy(dispatching = false, dispatchError = msg)
+            if (TeamDispatchLogic.isVisibilityRejectionError(msg)) {
+                refreshClipsAfterVisibilityError()
+            }
             Result.failure(e)
         }
     }
@@ -2022,6 +2255,9 @@ internal class TeamDispatchController(
                 batches = list,
                 focusedBatchId = focused
             )
+        } catch (e: CancellationException) {
+            state = state.copy(receiptsLoading = false)
+            throw e
         } catch (e: Exception) {
             state = state.copy(
                 receiptsLoading = false,
@@ -2044,6 +2280,9 @@ internal class TeamDispatchController(
                 historyError = null,
                 history = list
             )
+        } catch (e: CancellationException) {
+            state = state.copy(historyLoading = false)
+            throw e
         } catch (e: Exception) {
             state = state.copy(
                 historyLoading = false,
@@ -2072,6 +2311,9 @@ internal class TeamDispatchController(
             refreshReceipts()
             refreshHistory()
             Result.success(result)
+        } catch (e: CancellationException) {
+            state = state.copy(cancellingDispatchIds = state.cancellingDispatchIds - dispatchId)
+            throw e
         } catch (e: Exception) {
             state = state.copy(cancellingDispatchIds = state.cancellingDispatchIds - dispatchId)
             Result.failure(e)
@@ -2095,8 +2337,20 @@ internal class TeamDispatchController(
             refreshReceipts()
             refreshHistory()
             Result.success(result)
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
             state = state.copy(retryingDispatchIds = state.retryingDispatchIds - dispatchId)
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: "Retry dispatch failed."
+            state = state.copy(
+                retryingDispatchIds = state.retryingDispatchIds - dispatchId,
+                dispatchError = msg,
+                receiptsError = msg,
+                historyError = msg
+            )
+            if (TeamDispatchLogic.isVisibilityRejectionError(msg)) {
+                refreshClipsAfterVisibilityError()
+            }
             Result.failure(e)
         }
     }
@@ -2114,11 +2368,13 @@ fun TeamDispatchScreen(
 ) {
     val controller = remember { TeamDispatchController() }
     val state = controller.state
+    val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val c = UniSyncTheme.colors
 
-    LaunchedEffect(initialIds) {
+    LaunchedEffect(initialIds, stateVersion) {
+        if (controller.hasLoaded) delay(300L)
         controller.loadInitial(initialIds)
     }
 
@@ -2348,6 +2604,38 @@ fun TeamDispatchScreen(
                                 icon = UniSyncIcons.Warning,
                                 text = "${state.missingInitialIds.size} pre-selected clip(s) are no longer available and were omitted."
                             )
+                        }
+                    }
+
+                    // Visibility prune banner (when Spaces/Work Safe/restore/delete removed staged clips)
+                    val pruneNotice = state.visibilityPruneNotice
+                    if (!pruneNotice.isNullOrBlank()) {
+                        item(key = "visibility-prune-notice") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.e2ee.attention.bg)
+                                    .border(1.dp, c.e2ee.attention.border, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(UniSyncIcons.Warning, contentDescription = null, tint = c.e2ee.attention.fg, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = pruneNotice,
+                                    style = UniSyncCaption,
+                                    color = c.e2ee.attention.fg,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                UniSyncIconButton(
+                                    icon = UniSyncIcons.Close,
+                                    contentDescription = "Dismiss visibility notice",
+                                    onClick = { controller.updateState { it.copy(visibilityPruneNotice = null) } },
+                                    tint = c.e2ee.attention.fg,
+                                    iconSize = 16.dp
+                                )
+                            }
                         }
                     }
 

@@ -1117,6 +1117,8 @@ final class TeamDispatchViewModel: ObservableObject {
     private let transport: WorkspaceTransport
     private var initialIDs: [String]
     private var hasLoadedOnce = false
+    private var refreshAllInFlight = false
+    private var refreshAllPending = false
     private var confirmOverrideTask: Task<Void, Never>?
     private var screenTask: Task<Void, Never>?
 
@@ -1469,6 +1471,11 @@ final class TeamDispatchViewModel: ObservableObject {
         await refreshAll()
     }
 
+    func refreshOnReturnIfLoaded() async {
+        guard hasLoadedOnce else { return }
+        await refreshAll()
+    }
+
     func applyInitialIDs(_ ids: [String]) async {
         let normalized = TeamDispatchWireCodec.normalizeClipIDs(ids)
         guard normalized != initialIDs else { return }
@@ -1480,31 +1487,71 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     func refreshAll() async {
+        if refreshAllInFlight {
+            refreshAllPending = true
+            return
+        }
+        refreshAllInFlight = true
         loadingWorkspace = true
-        errorMessage = nil
-        defer { loadingWorkspace = false }
-
-        do {
-            let teamsPayload = try await transport("teams.list", [:])
-            let parsedTeams = try TeamDispatchWireCodec.decodeTeamsList(teamsPayload)
-            teams = parsedTeams
-            if let current = selectedTeamID, parsedTeams.contains(where: { $0.id == current }) {
-                // Keep existing selection
-            } else {
-                selectedTeamID = parsedTeams.first?.id
-            }
-        } catch {
-            errorMessage = "Could not load teams: \(error.localizedDescription)"
+        defer {
+            refreshAllInFlight = false
+            loadingWorkspace = false
         }
 
-        await refreshClips(applyPreselection: sendSelectedClipIDs.isEmpty && splitStagedClipIDs.isEmpty)
-        initializeDefaultDeviceSelections()
-        await runShieldScreenNow()
-        await refreshReceipts(silent: true)
-        await refreshHistory(silent: true)
+        repeat {
+            refreshAllPending = false
+            errorMessage = nil
+
+            do {
+                let teamsPayload = try await transport("teams.list", [:])
+                let parsedTeams = try TeamDispatchWireCodec.decodeTeamsList(teamsPayload)
+                teams = parsedTeams
+                if let current = selectedTeamID, parsedTeams.contains(where: { $0.id == current }) {
+                    // Keep existing selection
+                } else {
+                    selectedTeamID = parsedTeams.first?.id
+                }
+            } catch {
+                errorMessage = "Could not load teams: \(error.localizedDescription)"
+            }
+
+            await refreshClips(applyPreselection: sendSelectedClipIDs.isEmpty && splitStagedClipIDs.isEmpty)
+            initializeDefaultDeviceSelections()
+            await runShieldScreenNow()
+            await refreshReceipts(silent: true)
+            await refreshHistory(silent: true)
+        } while refreshAllPending
     }
 
-    func refreshClips(applyPreselection: Bool) async {
+    private func pruneInvisibleClips(keeping validPoolIDs: Set<String>) {
+        sendSelectedClipIDs.removeAll { !validPoolIDs.contains($0) }
+        splitStagedClipIDs.removeAll { !validPoolIDs.contains($0) }
+        splitCheckedIDs.removeAll { !validPoolIDs.contains($0) }
+        splitRoutes = splitRoutes.filter { validPoolIDs.contains($0.key) }
+        splitDeviceOnlyRoutes = splitDeviceOnlyRoutes.filter { validPoolIDs.contains($0.key) }
+        overriddenSecretIDs = overriddenSecretIDs.intersection(validPoolIDs)
+        if let pendingID = confirmOverrideID, !validPoolIDs.contains(pendingID) {
+            confirmOverrideTask?.cancel()
+            confirmOverrideTask = nil
+            confirmOverrideID = nil
+        }
+        if let openID = openOverlapClipID, !validPoolIDs.contains(openID) {
+            openOverlapClipID = nil
+        }
+        verdictsByItemID = verdictsByItemID.filter { validPoolIDs.contains($0.key) }
+        screenedItemIDs = screenedItemIDs.intersection(validPoolIDs)
+        if quarantinedShieldClips.isEmpty {
+            shieldExpanded = false
+        }
+    }
+
+    private func clearStaleShieldVerdicts() {
+        verdictsByItemID = [:]
+        screenedItemIDs = []
+        shieldExpanded = false
+    }
+
+    func refreshClips(applyPreselection: Bool, preserveError: Bool = false) async {
         do {
             let poolPayload = try await transport("dispatch.clips", TeamDispatchWireCodec.clipsArgs(limit: 100))
             let poolResponse = try TeamDispatchWireCodec.decodeClipsResponse(poolPayload)
@@ -1519,7 +1566,7 @@ final class TeamDispatchViewModel: ObservableObject {
                 workspaceClips.append(clip)
             }
 
-            // Per contract #9: dispatch.clips with `ids` is filter-only; fetch any initialIDs not in first page.
+            // Per contract #9 & #25: dispatch.clips with `ids` is filter-only and omits invisible clips (reporting them in `missing_ids`).
             let unresolvedInitial = initialIDs.filter { !seen.contains($0) }
             var missing: [String] = []
             if !unresolvedInitial.isEmpty {
@@ -1538,9 +1585,7 @@ final class TeamDispatchViewModel: ObservableObject {
             clips = workspaceClips
 
             let validPoolIDs = Set(workspaceClips.map(\.id))
-            sendSelectedClipIDs.removeAll { !validPoolIDs.contains($0) }
-            splitStagedClipIDs.removeAll { !validPoolIDs.contains($0) }
-            splitCheckedIDs.removeAll { !validPoolIDs.contains($0) }
+            pruneInvisibleClips(keeping: validPoolIDs)
 
             if applyPreselection {
                 let validInitial = initialIDs.filter { validPoolIDs.contains($0) }
@@ -1555,7 +1600,7 @@ final class TeamDispatchViewModel: ObservableObject {
                 }
             }
         } catch {
-            if errorMessage == nil {
+            if !preserveError && errorMessage == nil {
                 errorMessage = "Could not load workspace clips: \(error.localizedDescription)"
             }
         }
@@ -1629,21 +1674,24 @@ final class TeamDispatchViewModel: ObservableObject {
         }
     }
 
-    func runShieldScreenNow() async {
-        // Per contract #9: dispatch.screen strictly errors on missing clip IDs; only screen clips confirmed in dispatch.clips.
+    func runShieldScreenNow(allowVisibilityRecovery: Bool = true, preserveErrorOnEmpty: Bool = false) async {
+        // Per contract #9 & #25: dispatch.screen strictly rejects invisible/missing clip IDs.
         let lookup = clipByID
         let screenableIDs = TeamDispatchWireCodec.normalizeClipIDs(
             activeCandidateIDs.filter { lookup[$0] != nil }
         )
         guard !screenableIDs.isEmpty else {
-            verdictsByItemID = [:]
-            screenedItemIDs = []
-            shieldError = nil
+            clearStaleShieldVerdicts()
+            if !preserveErrorOnEmpty {
+                shieldError = nil
+            }
             return
         }
 
         screeningShield = true
-        shieldError = nil
+        if !preserveErrorOnEmpty {
+            shieldError = nil
+        }
         defer { screeningShield = false }
 
         do {
@@ -1662,8 +1710,22 @@ final class TeamDispatchViewModel: ObservableObject {
             if quarantinedShieldClips.isEmpty {
                 shieldExpanded = false
             }
+            if !preserveErrorOnEmpty {
+                shieldError = nil
+            }
         } catch {
-            shieldError = "Shield check failed: \(error.localizedDescription)"
+            // Never retain stale verdicts after a failed screen (e.g., require_visible denial).
+            clearStaleShieldVerdicts()
+            let errText = "Shield check failed: \(error.localizedDescription)"
+            shieldError = errText
+            if allowVisibilityRecovery {
+                let priorCandidateCount = activeCandidateIDs.count
+                await refreshClips(applyPreselection: false, preserveError: true)
+                if activeCandidateIDs.count < priorCandidateCount {
+                    errorMessage = errText
+                    await runShieldScreenNow(allowVisibilityRecovery: false, preserveErrorOnEmpty: false)
+                }
+            }
         }
     }
 
@@ -1848,6 +1910,9 @@ final class TeamDispatchViewModel: ObservableObject {
             await refreshHistory(silent: true)
         } catch {
             errorMessage = "Dispatch failed: \(error.localizedDescription)"
+            clearStaleShieldVerdicts()
+            await refreshClips(applyPreselection: false, preserveError: true)
+            await runShieldScreenNow(allowVisibilityRecovery: false, preserveErrorOnEmpty: true)
         }
     }
 
@@ -2040,6 +2105,9 @@ final class TeamDispatchViewModel: ObservableObject {
             await refreshHistory(silent: true)
         } catch {
             errorMessage = "Split & Route failed: \(error.localizedDescription)"
+            clearStaleShieldVerdicts()
+            await refreshClips(applyPreselection: false, preserveError: true)
+            await runShieldScreenNow(allowVisibilityRecovery: false, preserveErrorOnEmpty: true)
         }
     }
 
@@ -2208,6 +2276,9 @@ final class TeamDispatchViewModel: ObservableObject {
             await refreshHistory(silent: true)
         } catch {
             errorMessage = "Retry failed: \(error.localizedDescription)"
+            await refreshClips(applyPreselection: false, preserveError: true)
+            await refreshReceipts(silent: true)
+            await refreshHistory(silent: true)
         }
     }
 
@@ -2229,6 +2300,7 @@ struct TeamDispatchView: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: TeamDispatchViewModel
 
@@ -2324,6 +2396,9 @@ struct TeamDispatchView: View {
         .task {
             await viewModel.loadInitial()
         }
+        .onAppear {
+            Task { await viewModel.refreshOnReturnIfLoaded() }
+        }
         .task(id: "\(viewModel.activeTab.rawValue)-\(viewModel.hasActiveReceipts)") {
             guard viewModel.activeTab == .receipts && viewModel.hasActiveReceipts else { return }
             while !Task.isCancelled && viewModel.hasActiveReceipts {
@@ -2337,6 +2412,11 @@ struct TeamDispatchView: View {
                 await viewModel.applyInitialIDs(updated)
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task { await viewModel.refreshOnReturnIfLoaded() }
+            }
+        }
         .onChange(of: store.nativeReady) { _, ready in
             if ready {
                 Task { await viewModel.refreshAll() }
@@ -2344,10 +2424,15 @@ struct TeamDispatchView: View {
         }
         .onChange(of: store.items.map(\.id)) { _, _ in
             guard store.nativeReady else { return }
-            Task {
-                await viewModel.refreshClips(applyPreselection: false)
-                viewModel.scheduleShieldScreen()
-            }
+            Task { await viewModel.refreshAll() }
+        }
+        .onChange(of: store.circle.epoch) { _, _ in
+            guard store.nativeReady else { return }
+            Task { await viewModel.refreshAll() }
+        }
+        .onChange(of: store.smartLensCounts) { _, _ in
+            guard store.nativeReady else { return }
+            Task { await viewModel.refreshAll() }
         }
         .onChange(of: viewModel.targetSpace) { _, _ in
             viewModel.scheduleShieldScreen()
@@ -2628,22 +2713,42 @@ struct TeamDispatchView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("dispatch.shieldToggle")
         } else {
+            let candidateCount = viewModel.activeCandidateIDs.count
+            let screenedCount = viewModel.screenedItemIDs.count
+            let statusIcon: String = {
+                if viewModel.shieldError != nil { return "shield.slash.fill" }
+                if candidateCount > 0 && (viewModel.screeningShield || screenedCount < candidateCount) {
+                    return "shield.lefthalf.filled"
+                }
+                return "checkmark.shield.fill"
+            }()
+            let statusColorToken: String = {
+                if viewModel.shieldError != nil { return "status.danger.fg" }
+                if candidateCount > 0 && (viewModel.screeningShield || screenedCount < candidateCount) {
+                    return "signal.team"
+                }
+                return "status.success.fg"
+            }()
+            let statusTitle: String = {
+                if viewModel.shieldError != nil {
+                    return "Shield Check Failed"
+                }
+                if candidateCount == 0 {
+                    return "6-Layer Sensitive Shield Ready"
+                }
+                if viewModel.screeningShield || screenedCount < candidateCount {
+                    return "Screening \(candidateCount) \(candidateCount == 1 ? "Clip" : "Clips")…"
+                }
+                return "\(screenedCount)/\(candidateCount) Screened · Shield Clear"
+            }()
             HStack(spacing: 8) {
-                Image(systemName: viewModel.shieldError != nil ? "shield.slash.fill" : "checkmark.shield.fill")
+                Image(systemName: statusIcon)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(
-                        viewModel.shieldError != nil
-                            ? UniSyncTokens.color("status.danger.fg", effectiveScheme)
-                            : UniSyncTokens.color("status.success.fg", effectiveScheme)
-                    )
+                    .foregroundStyle(UniSyncTokens.color(statusColorToken, effectiveScheme))
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(
-                        viewModel.activeCandidateIDs.isEmpty
-                            ? "6-Layer Sensitive Shield Ready"
-                            : "\(viewModel.screenedItemIDs.count)/\(viewModel.activeCandidateIDs.count) Screened · Shield Clear"
-                    )
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                    Text(statusTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                     if viewModel.hasActiveSecretOverride {
                         Text("\(viewModel.activeOverriddenIDs.count) manual override active · TTL locked to 15m")
                             .font(.caption2)

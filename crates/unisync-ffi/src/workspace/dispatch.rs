@@ -194,6 +194,10 @@ async fn handle_clips(
                         if !seen.insert(uuid) {
                             continue;
                         }
+                        if crate::workspace::require_visible(eng.as_ref(), uuid).is_err() {
+                            missing_ids.push(trimmed.to_string());
+                            continue;
+                        }
                         match eng.storage().get_item(uuid).map_err(|e| e.to_string())? {
                             Some(rec) => records.push(rec),
                             None => missing_ids.push(trimmed.to_string()),
@@ -205,8 +209,8 @@ async fn handle_clips(
                 }
             }
         } else {
-            let fetch_limit = if kind_filter.is_some() {
-                (limit.saturating_mul(3)).min(MAX_CLIPS_LIMIT.saturating_mul(2))
+            let fetch_limit = if kind_filter.is_some() || spaces_enabled {
+                limit.saturating_mul(4).clamp(limit, 500)
             } else {
                 limit
             };
@@ -218,7 +222,9 @@ async fn handle_clips(
                 })
                 .map_err(|e| e.to_string())?;
             for rec in found {
-                if kind_filter.is_none_or(|k| k.matches_record(&rec)) {
+                if kind_filter.is_none_or(|k| k.matches_record(&rec))
+                    && crate::workspace::require_visible(eng.as_ref(), rec.id).is_ok()
+                {
                     records.push(rec);
                     if records.len() >= limit as usize {
                         break;
@@ -355,6 +361,7 @@ async fn handle_screen(
     let eng = engine.clone();
     tokio::task::spawn_blocking(move || {
         for &id in &item_ids {
+            crate::workspace::require_visible(eng.as_ref(), id)?;
             if eng
                 .storage()
                 .get_item(id)
@@ -516,7 +523,7 @@ async fn handle_send(
         requested_ttl_secs,
         shield_policy,
         target_space,
-        &HashSet::new(),
+        &[],
         raw_routes,
     )
     .await
@@ -647,10 +654,7 @@ async fn handle_split_route(
     let shield_policy =
         ShieldPolicy::parse(parse_optional_string(args, "shield_policy")?.as_deref())?;
     let target_space = parse_optional_space(args, "target_space")?;
-    let top_overridden: HashSet<Uuid> =
-        parse_optional_uuid_list(args, "overridden_secret_item_ids")?
-            .into_iter()
-            .collect();
+    let top_overridden = parse_optional_uuid_list(args, "overridden_secret_item_ids")?;
 
     let routes_val = args
         .get("routes")
@@ -738,27 +742,47 @@ async fn execute_screened_dispatch(
     requested_ttl_secs: u64,
     shield_policy: ShieldPolicy,
     target_space: SpaceId,
-    top_overridden: &HashSet<Uuid>,
+    top_overridden: &[Uuid],
     raw_routes: Vec<TeamDispatchRoute>,
 ) -> Result<Value, String> {
-    // 1. Collect all unique item IDs in deterministic order.
+    // 1. Collect all unique item IDs and all referenced clip IDs (including overrides) in
+    // deterministic order so every source clip ID is visibility-checked before shield/dispatch.
     let mut unique_ids = Vec::new();
     let mut seen_ids = HashSet::new();
+    let mut all_source_ids = Vec::new();
+    let mut seen_source_ids = HashSet::new();
     for route in &raw_routes {
         for &id in &route.item_ids {
             if seen_ids.insert(id) {
                 unique_ids.push(id);
             }
+            if seen_source_ids.insert(id) {
+                all_source_ids.push(id);
+            }
+        }
+        for &id in &route.overridden_secret_item_ids {
+            if seen_source_ids.insert(id) {
+                all_source_ids.push(id);
+            }
+        }
+    }
+    for &id in top_overridden {
+        if seen_source_ids.insert(id) {
+            all_source_ids.push(id);
         }
     }
     if unique_ids.is_empty() {
         return Err("No items selected for dispatch".to_string());
     }
 
-    // 2. Verify all source clips exist and run real 6-Layer Sensitive Item Shield screening.
+    // 2. Enforce workspace visibility on ALL source clip IDs before shield screening or dispatch,
+    // verify all source clips exist, and run real 6-Layer Sensitive Item Shield screening.
     let eng_screen = engine.clone();
     let ids_to_screen = unique_ids.clone();
     let verdicts_by_id: HashMap<Uuid, ShieldVerdict> = tokio::task::spawn_blocking(move || {
+        for &id in &all_source_ids {
+            crate::workspace::require_visible(eng_screen.as_ref(), id)?;
+        }
         for &id in &ids_to_screen {
             if eng_screen
                 .storage()
@@ -782,6 +806,7 @@ async fn execute_screened_dispatch(
     .map_err(|e| format!("shield screening task failed: {e}"))??;
 
     // 3. Enforce shield policy on every route without ever silently bypassing it.
+    let top_overridden_set: HashSet<Uuid> = top_overridden.iter().copied().collect();
     let mut final_routes = Vec::with_capacity(raw_routes.len());
     let mut blocked_descriptions: Vec<String> = Vec::new();
     let mut blocked_seen: HashSet<Uuid> = HashSet::new();
@@ -790,7 +815,7 @@ async fn execute_screened_dispatch(
     let mut any_overridden = false;
 
     for route in raw_routes {
-        let mut route_override_set: HashSet<Uuid> = top_overridden.clone();
+        let mut route_override_set: HashSet<Uuid> = top_overridden_set.clone();
         for id in &route.overridden_secret_item_ids {
             route_override_set.insert(*id);
         }
@@ -1363,7 +1388,7 @@ async fn handle_retry(
         base_ttl,
         ShieldPolicy::AllowOverride,
         SpaceId::Work,
-        &HashSet::new(),
+        &[],
         vec![TeamDispatchRoute {
             recipient_user_id: row.recipient_user_id,
             recipient_device_ids: vec![row.recipient_device_id],

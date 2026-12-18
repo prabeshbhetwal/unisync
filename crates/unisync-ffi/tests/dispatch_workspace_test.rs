@@ -3,8 +3,62 @@
 //! Uses loopback-only `UniSyncEngine` instances (`enable_mdns = false`, `enable_iroh = false`,
 //! ephemeral localhost QUIC ports, `tempfile::tempdir`) with 100% synthetic data.
 
-#[path = "../src/workspace/dispatch.rs"]
-mod dispatch;
+mod workspace {
+    #[path = "../../src/workspace/dispatch.rs"]
+    pub(crate) mod dispatch;
+
+    /// Mirrors lead's `crate::workspace::require_visible(engine, id)` contract:
+    /// rejects missing, deleted, locally tombstoned, expired, out-of-scope Space, and
+    /// Work-Safe-hidden (including Personal bridges) clipboard items.
+    pub(crate) fn require_visible(
+        engine: &unisync_core::UniSyncEngine,
+        id: uuid::Uuid,
+    ) -> Result<(), String> {
+        let Some(_rec) = engine.storage().get_item(id).map_err(|e| e.to_string())? else {
+            return Err(format!("clip not found: {id}"));
+        };
+        let visible_in_search = engine
+            .search(&unisync_core::SearchFilter {
+                limit: 500,
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|r| r.id == id);
+        if !visible_in_search {
+            return Err(format!("clip is not visible: {id}"));
+        }
+
+        let spaces = engine.get_spaces_state();
+        if spaces.enabled {
+            let info = engine.get_item_space_info(id).map_err(|e| e.to_string())?;
+            if spaces.work_safe {
+                if info.space_id != unisync_protocol::SpaceId::Work {
+                    return Err(format!("clip is hidden by Work Safe mode: {id}"));
+                }
+            } else {
+                match spaces.active_scope {
+                    unisync_core::SpaceScope::Work => {
+                        if info.space_id != unisync_protocol::SpaceId::Work && !info.is_bridged {
+                            return Err(format!("clip is outside active Work space: {id}"));
+                        }
+                    }
+                    unisync_core::SpaceScope::Personal => {
+                        if info.space_id != unisync_protocol::SpaceId::Personal && !info.is_bridged
+                        {
+                            return Err(format!("clip is outside active Personal space: {id}"));
+                        }
+                    }
+                    unisync_core::SpaceScope::Both => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+use workspace::dispatch;
 
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -13,7 +67,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 use unisync_core::{
     ClipboardProbe, CreateTeamCircleParams, EngineConfig, EngineEvent, OtpCaptureInput,
-    SpaceRoutingRule, SpaceRuleMatchKind, TeamOfferAction, UniSyncEngine,
+    SpaceRoutingRule, SpaceRuleMatchKind, SpaceScope, TeamOfferAction, UniSyncEngine,
 };
 use unisync_protocol::{DeviceId, OtpChannel, PlatformKind, SpaceId, TeamCircleId, UserId};
 use uuid::Uuid;
@@ -1129,4 +1183,394 @@ async fn persisted_receipts_reconstruct_honestly_after_engine_restart() {
     assert!(dev["blake3_receipt"].as_str().is_some());
 
     restarted.shutdown();
+}
+
+#[tokio::test]
+async fn require_visible_blocks_invisible_clips_across_all_dispatch_ops() {
+    let d_sender = tempdir().unwrap();
+    let d_recv = tempdir().unwrap();
+
+    let sender = UniSyncEngine::start(loopback_config(d_sender.path(), "VisSender"))
+        .await
+        .unwrap();
+    let recv = UniSyncEngine::start(loopback_config(d_recv.path(), "VisReceiver"))
+        .await
+        .unwrap();
+
+    let circle = sender
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Visibility Gate".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let tid_hex = circle.team_circle_id.to_hex();
+    let code = circle.room_code.clone().unwrap();
+    recv.join_team_circle_room_code(circle.team_circle_id, sender.local_quic_addr(), &code)
+        .await
+        .unwrap();
+
+    let recv_uid = recv.user_identity().user_id.to_hex();
+    let recv_did = recv.device_id().to_hex();
+
+    sender.set_spaces_enabled(true).unwrap();
+    sender
+        .upsert_space_routing_rule(SpaceRoutingRule {
+            rule_id: "vis-work".into(),
+            match_kind: SpaceRuleMatchKind::AppId,
+            pattern: "WorkIDE".into(),
+            target_space: SpaceId::Work,
+            priority: 100,
+            enabled: true,
+        })
+        .unwrap();
+    sender
+        .upsert_space_routing_rule(SpaceRoutingRule {
+            rule_id: "vis-personal".into(),
+            match_kind: SpaceRuleMatchKind::AppId,
+            pattern: "PersonalApp".into(),
+            target_space: SpaceId::Personal,
+            priority: 100,
+            enabled: true,
+        })
+        .unwrap();
+
+    // Capture synthetic clips covering all 5 visibility failure modes plus one clean visible clip.
+    let visible_work = sender
+        .capture_manual_text(
+            "Visible work spec".into(),
+            None,
+            None,
+            &app_probe("WorkIDE", "Work IDE"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let deleted_clip = sender
+        .capture_manual_text(
+            "Soon deleted clip".into(),
+            None,
+            None,
+            &app_probe("WorkIDE", "Work IDE"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let local_tombstone_clip = sender
+        .capture_manual_text(
+            "Soon locally deleted clip".into(),
+            None,
+            None,
+            &app_probe("WorkIDE", "Work IDE"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let retry_source_clip = sender
+        .capture_manual_text(
+            "Retry source to delete later".into(),
+            None,
+            None,
+            &app_probe("WorkIDE", "Work IDE"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let personal_clip = sender
+        .capture_manual_text(
+            "Personal errands note".into(),
+            None,
+            None,
+            &app_probe("PersonalApp", "Personal App"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let bridged_personal_clip = sender
+        .capture_manual_text(
+            "Personal address bridged once".into(),
+            None,
+            None,
+            &app_probe("PersonalApp", "Personal App"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // Expired synthetic OTP (received in the past so expires_at_ms < now, while still in storage).
+    let expired_clip = sender
+        .capture_otp(OtpCaptureInput {
+            raw_text: "Your SynthBank code is 582019".into(),
+            title: Some("SynthBank".into()),
+            sender: Some("SynthBank".into()),
+            app_id: None,
+            app_name: Some("Messages".into()),
+            channel: OtpChannel::Sms,
+            received_at_ms: 1_700_000_000_000,
+        })
+        .await
+        .unwrap()
+        .expect("expired synthetic OTP captured");
+    assert!(
+        sender
+            .storage()
+            .get_item(expired_clip.id)
+            .unwrap()
+            .is_some(),
+        "expired clip must still exist in raw storage to prove require_visible catches it"
+    );
+
+    // Prepare a cancelled dispatch for `retry_source_clip` BEFORE deleting its source clip.
+    let mut recv_events = recv.subscribe();
+    let pre_retry_batch = dispatch::handle(
+        sender.clone(),
+        "send",
+        json!({
+            "team_circle_id": tid_hex,
+            "item_ids": [retry_source_clip.id.to_string()],
+            "recipient_device_ids": [recv_did]
+        }),
+    )
+    .await
+    .unwrap();
+    let retry_target_did = pre_retry_batch["device_receipts"][0]["dispatch_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::TeamOfferArrived(snap)) = recv_events.recv().await {
+                if snap.dispatch_id.0.to_string() == retry_target_did {
+                    return snap;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    dispatch::handle(
+        sender.clone(),
+        "cancel",
+        json!({ "dispatch_id": retry_target_did }),
+    )
+    .await
+    .unwrap();
+
+    // Apply real deletions and tombstones.
+    assert!(sender.delete_item(deleted_clip.id, false).await.unwrap());
+    assert!(sender
+        .delete_item(local_tombstone_clip.id, true)
+        .await
+        .unwrap());
+    assert!(sender
+        .delete_item(retry_source_clip.id, false)
+        .await
+        .unwrap());
+
+    // Switch active space to Work and bridge ONLY `bridged_personal_clip`.
+    sender.set_active_space_scope(SpaceScope::Work).unwrap();
+    sender
+        .bridge_clip_once(bridged_personal_clip.id, SpaceId::Work, 900)
+        .await
+        .unwrap();
+
+    // Helper asserting `clips` omits `hidden_id` & reports it in `missing_ids`, and that
+    // `screen`, `send`, and `split_route` (both item_ids and overridden_secret_item_ids)
+    // surface the exact `require_visible` error BEFORE shield or dispatch.
+    let assert_blocked = |hidden_id: Uuid, expected_err: &str| {
+        let sender = sender.clone();
+        let tid_hex = tid_hex.clone();
+        let recv_uid = recv_uid.clone();
+        let recv_did = recv_did.clone();
+        let vis_id = visible_work.id.to_string();
+        let hidden_str = hidden_id.to_string();
+        let expected_err = expected_err.to_string();
+        async move {
+            let pool = dispatch::handle(sender.clone(), "clips", json!({ "limit": 50 }))
+                .await
+                .unwrap();
+            assert!(
+                !pool["clips"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["id"] == hidden_str),
+                "clips pool must omit invisible clip {hidden_str}"
+            );
+
+            let by_ids = dispatch::handle(
+                sender.clone(),
+                "clips",
+                json!({ "ids": [vis_id, hidden_str] }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(by_ids["clips"].as_array().unwrap().len(), 1);
+            assert_eq!(by_ids["clips"][0]["id"], vis_id);
+            assert_eq!(by_ids["missing_ids"], json!([hidden_str]));
+
+            let screen_err = dispatch::handle(
+                sender.clone(),
+                "screen",
+                json!({ "item_ids": [hidden_str] }),
+            )
+            .await
+            .expect_err("screen must reject invisible clip");
+            assert_eq!(screen_err, expected_err);
+
+            // Even with `exclude_blocked`, require_visible runs BEFORE shield and rejects!
+            let send_err = dispatch::handle(
+                sender.clone(),
+                "send",
+                json!({
+                    "team_circle_id": tid_hex,
+                    "item_ids": [vis_id, hidden_str],
+                    "recipient_device_ids": [recv_did],
+                    "shield_policy": "exclude_blocked"
+                }),
+            )
+            .await
+            .expect_err("send must reject invisible item_id before shield/dispatch");
+            assert_eq!(send_err, expected_err);
+
+            // Invisible ID passed ONLY in `overridden_secret_item_ids` on `send` must also fail!
+            let send_override_err = dispatch::handle(
+                sender.clone(),
+                "send",
+                json!({
+                    "team_circle_id": tid_hex,
+                    "item_ids": [vis_id],
+                    "recipient_device_ids": [recv_did],
+                    "overridden_secret_item_ids": [hidden_str]
+                }),
+            )
+            .await
+            .expect_err("send must reject invisible overridden_secret_item_ids");
+            assert_eq!(send_override_err, expected_err);
+
+            // `split_route` item_ids check
+            let split_err = dispatch::handle(
+                sender.clone(),
+                "split_route",
+                json!({
+                    "team_circle_id": tid_hex,
+                    "routes": [{
+                        "recipient_user_id": recv_uid,
+                        "recipient_device_ids": [recv_did],
+                        "item_ids": [hidden_str]
+                    }]
+                }),
+            )
+            .await
+            .expect_err("split_route must reject invisible route item_id");
+            assert_eq!(split_err, expected_err);
+
+            // `split_route` top-level overridden_secret_item_ids check
+            let split_override_err = dispatch::handle(
+                sender.clone(),
+                "split_route",
+                json!({
+                    "team_circle_id": tid_hex,
+                    "overridden_secret_item_ids": [hidden_str],
+                    "routes": [{
+                        "recipient_user_id": recv_uid,
+                        "recipient_device_ids": [recv_did],
+                        "item_ids": [vis_id]
+                    }]
+                }),
+            )
+            .await
+            .expect_err("split_route must reject invisible top-level overridden_secret_item_ids");
+            assert_eq!(split_override_err, expected_err);
+        }
+    };
+
+    // 1. Deleted clip
+    assert_blocked(
+        deleted_clip.id,
+        &format!("clip is not visible: {}", deleted_clip.id),
+    )
+    .await;
+
+    // 2. Local tombstone clip
+    assert_blocked(
+        local_tombstone_clip.id,
+        &format!("clip is not visible: {}", local_tombstone_clip.id),
+    )
+    .await;
+
+    // 3. Expired OTP clip (must fail with require_visible BEFORE Layer 1 OTP shield!)
+    assert_blocked(
+        expired_clip.id,
+        &format!("clip is not visible: {}", expired_clip.id),
+    )
+    .await;
+
+    // 4. Out-of-scope Personal clip while active_scope == Work
+    assert_blocked(
+        personal_clip.id,
+        &format!("clip is outside active Work space: {}", personal_clip.id),
+    )
+    .await;
+
+    // 5. Bridged Personal clip IS visible while Work Safe is off, then blocked once Work Safe is on!
+    let bridged_ok = dispatch::handle(
+        sender.clone(),
+        "clips",
+        json!({ "ids": [bridged_personal_clip.id.to_string()] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bridged_ok["clips"].as_array().unwrap().len(), 1);
+    assert_eq!(bridged_ok["missing_ids"], json!([]));
+
+    sender.set_work_safe(true).unwrap();
+    assert_blocked(
+        bridged_personal_clip.id,
+        &format!(
+            "clip is hidden by Work Safe mode: {}",
+            bridged_personal_clip.id
+        ),
+    )
+    .await;
+
+    // 6. `retry` fails cleanly with exact `require_visible` error when source clip was deleted!
+    let history_before = dispatch::handle(
+        sender.clone(),
+        "history",
+        json!({ "team_circle_id": tid_hex, "direction": "outgoing" }),
+    )
+    .await
+    .unwrap()["dispatches"]
+        .as_array()
+        .unwrap()
+        .len();
+
+    let retry_err = dispatch::handle(
+        sender.clone(),
+        "retry",
+        json!({ "dispatch_id": retry_target_did }),
+    )
+    .await
+    .expect_err("retry must reject invisible/deleted source clip");
+    assert_eq!(
+        retry_err,
+        format!("clip is not visible: {}", retry_source_clip.id)
+    );
+
+    let history_after = dispatch::handle(
+        sender.clone(),
+        "history",
+        json!({ "team_circle_id": tid_hex, "direction": "outgoing" }),
+    )
+    .await
+    .unwrap()["dispatches"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        history_before, history_after,
+        "failed retry must not create any dispatch row"
+    );
+
+    sender.shutdown();
+    recv.shutdown();
 }
