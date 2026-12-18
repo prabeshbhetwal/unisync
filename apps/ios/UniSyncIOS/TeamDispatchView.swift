@@ -2035,7 +2035,7 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     func buildSplitRouteEntries() -> [TeamDispatchSplitRouteEntry] {
-        guard splitAssignmentProblem == nil else { return }
+        guard splitAssignmentProblem == nil else { return [] }
         var planRoutes: [TeamDispatchSplitRouteEntry] = []
         let routable = splitRoutableClips
 
