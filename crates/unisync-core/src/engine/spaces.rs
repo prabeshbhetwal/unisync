@@ -1549,6 +1549,9 @@ impl UniSyncEngine {
                 }
             })
             .collect();
+        if let Some(target_space) = space_filter {
+            archived_devices.retain(|tab| tab.space_role.allows(target_space));
+        }
         archived_devices.sort_by(|a, b| {
             b.total_clips
                 .cmp(&a.total_clips)

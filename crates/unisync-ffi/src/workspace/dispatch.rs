@@ -1063,7 +1063,7 @@ async fn handle_receipts(
     let eng = engine.clone();
     tokio::task::spawn_blocking(move || {
         let circle_names = active_circle_names(&eng, team_circle_id)?;
-        let by_batch_id: HashMap<BatchId, TeamDispatchBatchReceipt> = eng
+        let mut by_batch_id: HashMap<BatchId, TeamDispatchBatchReceipt> = eng
             .list_recent_team_receipts(team_circle_id)
             .into_iter()
             .filter(|b| circle_names.contains_key(&b.team_circle_id))
@@ -1074,20 +1074,16 @@ async fn handle_receipts(
         // Hydrate persisted batches from SQLCipher so receipts survive restarts and specific
         // `batch_id` lookups always reflect real persisted state.
         let persisted_rows: Vec<TeamDispatchRow> = if let Some(bid) = batch_id_filter {
-            if by_batch_id.contains_key(&bid) {
-                Vec::new()
-            } else {
-                eng.storage()
-                    .list_dispatches_for_batch(bid)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .filter(|r| {
-                        r.direction == TeamDispatchDirection::Outgoing
-                            && circle_names.contains_key(&r.team_circle_id)
-                            && team_circle_id.is_none_or(|tid| r.team_circle_id == tid)
-                    })
-                    .collect()
-            }
+            eng.storage()
+                .list_dispatches_for_batch(bid)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|r| {
+                    r.direction == TeamDispatchDirection::Outgoing
+                        && circle_names.contains_key(&r.team_circle_id)
+                        && team_circle_id.is_none_or(|tid| r.team_circle_id == tid)
+                })
+                .collect()
         } else {
             let circle_ids: Vec<TeamCircleId> = match team_circle_id {
                 Some(tid) => vec![tid],
@@ -1113,7 +1109,15 @@ async fn handle_receipts(
         let mut grouped: BTreeMap<Uuid, Vec<TeamDispatchRow>> = BTreeMap::new();
         for row in persisted_rows {
             if let Some(bid) = row.batch_id {
-                if !by_batch_id.contains_key(&bid) {
+                if let Some(batch) = by_batch_id.get_mut(&bid) {
+                    if let Some(device) = batch
+                        .device_receipts
+                        .iter_mut()
+                        .find(|device| device.dispatch_id == row.dispatch_id)
+                    {
+                        reconcile_receipt(device, &row);
+                    }
+                } else {
                     grouped.entry(bid.0).or_default().push(row);
                 }
             }
@@ -1276,7 +1280,7 @@ fn history_row_to_json(
     live: Option<&TeamDispatchDeviceReceipt>,
     items: Option<&[TeamDispatchItemRow]>,
 ) -> Value {
-    let use_live = live.filter(|l| l.updated_at_ms >= row.updated_at_ms);
+    let use_live = live.filter(|l| prefer_live(l, row));
     let status = use_live.map(|l| l.status).unwrap_or(row.status);
     let state = dispatch_state_str(status);
     let accepted_item_count = use_live
@@ -1444,8 +1448,9 @@ async fn handle_retry(
     let requested_ttl_secs = parse_optional_u64(args, "ttl_secs")?;
 
     let eng_lookup = engine.clone();
-    let (row, items, live_status, versions) = tokio::task::spawn_blocking(move || {
+    let (row, items, live_status, versions, target) = tokio::task::spawn_blocking(move || {
         let mut versions = HashMap::new();
+        let mut target = SpaceId::Work;
         let Some(row) = find_persisted_dispatch_row(&eng_lookup, dispatch_id)? else {
             return Err(format!("dispatch not found: {dispatch_uuid}"));
         };
@@ -1472,15 +1477,23 @@ async fn handle_retry(
                     .map_err(|_| "Original clip unavailable")?
                     .space_id;
                 versions.insert(id, UniSyncEngine::team_clip_review_version(&source, space));
+                // A Personal source previously allowed without an override needs the
+                // Personal shield context. Never reuse a historical Shield exception.
+                if item.sender_overridden_secret {
+                    return Err("Review sensitive items again before sending.".into());
+                }
+                if space == SpaceId::Personal && eng_lookup.get_spaces_state().enabled {
+                    target = SpaceId::Personal;
+                }
                 if source.content_hash != item.content_hash {
                     return Err("A clip changed. Review the items and send again.".into());
                 }
             }
         }
         let live_status = find_live_device_receipt(&eng_lookup, dispatch_id)
-            .filter(|r| r.updated_at_ms > row.updated_at_ms)
+            .filter(|r| prefer_live(r, &row))
             .map(|r| r.status);
-        Ok((row, items, live_status, versions))
+        Ok((row, items, live_status, versions, target))
     })
     .await
     .map_err(|e| format!("dispatch retry lookup failed: {e}"))??;
@@ -1506,7 +1519,6 @@ async fn handle_retry(
     }
 
     let mut item_ids = Vec::with_capacity(items.len());
-    let mut overridden_secret_item_ids = Vec::new();
     for it in &items {
         let Some(src_id) = it.source_paste_id else {
             return Err(format!(
@@ -1515,9 +1527,6 @@ async fn handle_retry(
             ));
         };
         item_ids.push(src_id);
-        if it.sender_overridden_secret {
-            overridden_secret_item_ids.push(src_id);
-        }
     }
 
     let default_ttl = row
@@ -1531,8 +1540,8 @@ async fn handle_retry(
         engine.clone(),
         row.team_circle_id,
         base_ttl,
-        ShieldPolicy::AllowOverride,
-        scope(&engine).unwrap_or(SpaceId::Work),
+        ShieldPolicy::Strict,
+        target,
         DispatchReview {
             overrides: HashSet::new(),
             versions,
@@ -1542,7 +1551,7 @@ async fn handle_retry(
             recipient_device_ids: vec![row.recipient_device_id],
             item_ids,
             note: row.note,
-            overridden_secret_item_ids,
+            overridden_secret_item_ids: Vec::new(),
         }],
     )
     .await?;
@@ -1607,6 +1616,23 @@ async fn load_active_circle(
         .map_err(|e| format!("team circle lookup task failed: {e}"))?
 }
 
+fn prefer_live(live: &TeamDispatchDeviceReceipt, row: &TeamDispatchRow) -> bool {
+    // Expiry and revocation can finalize a row outside the streaming task.
+    live.updated_at_ms >= row.updated_at_ms
+        && (live.status == row.status || is_cancellable_status(row.status))
+}
+
+fn reconcile_receipt(device: &mut TeamDispatchDeviceReceipt, row: &TeamDispatchRow) {
+    if !prefer_live(device, row) {
+        device.status = row.status;
+        device.updated_at_ms = row.updated_at_ms;
+        device.error.clone_from(&row.error_reason);
+        device.accepted_item_count = row.accepted_items;
+        device.transferred_bytes = row.transferred_bytes;
+        device.blake3_receipt = row.aggregate_blake3.map(hex::encode);
+    }
+}
+
 fn find_live_device_receipt(
     engine: &UniSyncEngine,
     dispatch_id: DispatchId,
@@ -1624,23 +1650,22 @@ fn find_persisted_dispatch_row(
     engine: &UniSyncEngine,
     dispatch_id: DispatchId,
 ) -> Result<Option<TeamDispatchRow>, String> {
-    for circle in active_circles(engine)? {
-        let rows = engine
-            .storage()
-            .list_recent_team_dispatches(circle.team_circle_id, 500)
-            .map_err(|e| e.to_string())?;
-        if let Some(found) = rows.into_iter().find(|r| r.dispatch_id == dispatch_id) {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
+    let circles = active_circle_names(engine, None)?;
+    Ok(engine
+        .storage()
+        .get_team_dispatch(dispatch_id)
+        .map_err(|e| e.to_string())?
+        .filter(|row| circles.contains_key(&row.team_circle_id)))
 }
 
 fn find_dispatch_status(
     engine: &UniSyncEngine,
     dispatch_id: DispatchId,
 ) -> Result<Option<TeamDispatchStatus>, String> {
-    if let Some(live) = find_live_device_receipt(engine, dispatch_id) {
+    let stored = find_persisted_dispatch_row(engine, dispatch_id)?;
+    if let Some(live) = find_live_device_receipt(engine, dispatch_id)
+        .filter(|live| stored.as_ref().is_none_or(|row| prefer_live(live, row)))
+    {
         return Ok(Some(live.status));
     }
     let circles = active_circle_names(engine, None)?;
@@ -1651,7 +1676,7 @@ fn find_dispatch_status(
     {
         return Ok(Some(TeamDispatchStatus::AwaitingConsent));
     }
-    Ok(find_persisted_dispatch_row(engine, dispatch_id)?.map(|r| r.status))
+    Ok(stored.map(|r| r.status))
 }
 
 fn historical_platform(platform: Option<&PlatformKind>) -> &'static str {

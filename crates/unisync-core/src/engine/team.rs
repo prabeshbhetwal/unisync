@@ -1268,15 +1268,32 @@ impl UniSyncEngine {
         Ok(out)
     }
 
+    fn can_approve_team_join(&self, circle: &TeamCircleManager, now: u64) -> bool {
+        !circle.is_dissolved()
+            && circle.policy().expires_at_ms.is_none_or(|exp| exp > now)
+            && circle.find_device(&self.device_id()).is_some_and(|(member, _)| {
+                matches!(member.role, TeamRole::Host | TeamRole::CoHost)
+            })
+    }
+
     /// Both sides need to recover the verification prompt after the app resumes.
     pub fn pending_team_nearby_joins(&self) -> Vec<TeamNearbyJoinPrompt> {
-        self.team_runtime
+        let now = now_unix_ms();
+        let mut prompts: Vec<_> = self.team_runtime
             .pending_nearby_joins
             .lock()
             .expect("pending nearby joins lock")
             .values()
+            .filter(|p| !p.prompt.incoming || p.response.is_some())
             .map(|pending| pending.prompt.clone())
-            .collect()
+            .collect();
+        let circles = self.team_circles.read().expect("team_circles lock");
+        prompts.retain(|p| {
+            now.saturating_sub(p.requested_at_ms) < TEAM_NEARBY_APPROVAL_WINDOW.as_millis() as u64
+                && (!p.incoming || circles.get(&p.team_circle_id)
+                    .is_some_and(|circle| self.can_approve_team_join(circle, now)))
+        });
+        prompts
     }
 
     /// Lists all active, non-expired Team Circles with live member presence, roles, room codes,
@@ -1431,13 +1448,9 @@ impl UniSyncEngine {
         };
 
         let pending_join_requests: Vec<TeamNearbyJoinPrompt> = self
-            .team_runtime
-            .pending_nearby_joins
-            .lock()
-            .expect("pending nearby joins lock")
-            .values()
-            .filter(|p| p.prompt.team_circle_id == team_circle_id && p.prompt.incoming)
-            .map(|p| p.prompt.clone())
+            .pending_team_nearby_joins()
+            .into_iter()
+            .filter(|p| p.team_circle_id == team_circle_id && p.incoming)
             .collect();
 
         let status = if mgr.is_dissolved() {
@@ -1909,6 +1922,9 @@ impl UniSyncEngine {
         request_id: Uuid,
         approve: bool,
     ) -> Result<(), EngineError> {
+        if approve && !self.pending_team_nearby_joins().iter().any(|p| p.request_id == request_id && p.incoming) {
+            return Err(EngineError::State("Team approval is no longer available".into()));
+        }
         let sender = {
             let mut pending = self
                 .team_runtime
@@ -2504,6 +2520,10 @@ impl UniSyncEngine {
         };
 
         // A queued or recovered dispatch cannot inherit consent for edited content.
+        if items.is_empty() || items.len() != row.total_items as usize {
+            self.fail_outgoing_dispatch(dispatch_id, "Incomplete manifest. Review and send again.");
+            return;
+        }
         for item in &items {
             let current = item.source_paste_id.and_then(|id| {
                 self.storage.get_visible_item_with_space(id, now_unix_ms()).ok().flatten()
@@ -2573,6 +2593,11 @@ impl UniSyncEngine {
                             source_records.insert(it.item_index, rec);
                         }
                     }
+                }
+                if source_records.len() != items.len() {
+                    drop(out);
+                    self.fail_outgoing_dispatch(dispatch_id, "Source unavailable. Review and send again.");
+                    return;
                 }
                 let flag = Arc::new(AtomicBool::new(false));
                 out.insert(
@@ -4559,6 +4584,11 @@ impl UniSyncEngine {
         };
 
         let now = now_unix_ms();
+        if col.expires_at_ms.is_some_and(|exp| exp <= now)
+            || !self.team_sender_active(col.team_circle_id, col.sender_user_id, col.sender_device_id)
+        {
+            return;
+        }
         let mut verified_items = Vec::new();
         let mut total_bytes = 0u64;
 
@@ -5072,6 +5102,9 @@ impl UniSyncEngine {
             let mgr = reg
                 .get_mut(&team_circle_id)
                 .ok_or_else(|| "Team Circle no longer active".to_string())?;
+            if !self.can_approve_team_join(mgr, now_unix_ms()) {
+                return Err("Team approval is no longer available".into());
+            }
             let mut next = mgr.clone();
             let assigned_role = next
                 .role_of_user(&joiner_user.user_id)
