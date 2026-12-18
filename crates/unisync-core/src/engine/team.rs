@@ -2512,13 +2512,7 @@ impl UniSyncEngine {
         let Ok(Some(row)) = self.load_team_dispatch(dispatch_id) else {
             return;
         };
-        if matches!(
-            row.status,
-            TeamDispatchStatus::Cancelled
-                | TeamDispatchStatus::Declined
-                | TeamDispatchStatus::AcceptedVerified
-                | TeamDispatchStatus::Expired
-        ) {
+        if !matches!(row.status, TeamDispatchStatus::Offering | TeamDispatchStatus::QueuedOffline) {
             return;
         }
         let Ok(items) = self.storage.list_dispatch_items(dispatch_id) else {
@@ -2557,15 +2551,9 @@ impl UniSyncEngine {
         {
             Ok(conn) => conn,
             Err(_) => {
-                let _ = self.storage.update_team_dispatch_status(
-                    dispatch_id,
-                    TeamDispatchStatus::QueuedOffline,
-                    None,
-                    now_unix_ms(),
+                let _ = self.transition_team_dispatch(
+                    dispatch_id, TeamDispatchStatus::QueuedOffline, None,
                 );
-                self.update_batch_receipt_device(dispatch_id, |r| {
-                    r.status = TeamDispatchStatus::QueuedOffline;
-                });
                 return;
             }
         };
@@ -2578,7 +2566,19 @@ impl UniSyncEngine {
                 .outgoing_dispatches
                 .lock()
                 .expect("outgoing dispatches lock");
+            // Cancellation can remove this entry during connection setup.
+            // Do not reconstruct a cancelled offer as an offline retry.
+            if !matches!(
+                self.load_team_dispatch(dispatch_id),
+                Ok(Some(current)) if matches!(current.status,
+                    TeamDispatchStatus::Offering | TeamDispatchStatus::QueuedOffline)
+            ) {
+                return;
+            }
             if let Some(st) = out.get_mut(&dispatch_id) {
+                if st.consent_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                    return;
+                }
                 st.consent_tx = Some(consent_tx);
                 st.complete_tx = Some(complete_tx);
                 st.cancel_flag.clone()
@@ -2669,26 +2669,17 @@ impl UniSyncEngine {
             Ok(Ok(Some(TeamWireMessage::TeamDispatchOfferAck { dispatch_id: id, .. })))
                 if id == dispatch_id =>
             {
-                let _ = self.storage.update_team_dispatch_status(
-                    dispatch_id,
-                    TeamDispatchStatus::AwaitingConsent,
-                    None,
-                    now_unix_ms(),
-                );
-                self.update_batch_receipt_device(dispatch_id, |r| {
-                    r.status = TeamDispatchStatus::AwaitingConsent;
-                });
+                if cancel_flag.load(Ordering::Acquire) || !matches!(
+                    self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::AwaitingConsent, None),
+                    Ok(true)
+                ) {
+                    return;
+                }
             }
             _ => {
-                let _ = self.storage.update_team_dispatch_status(
-                    dispatch_id,
-                    TeamDispatchStatus::QueuedOffline,
-                    Some("peer did not acknowledge offer"),
-                    now_unix_ms(),
+                let _ = self.transition_team_dispatch(
+                    dispatch_id, TeamDispatchStatus::QueuedOffline, Some("peer did not acknowledge offer"),
                 );
-                self.update_batch_receipt_device(dispatch_id, |r| {
-                    r.status = TeamDispatchStatus::QueuedOffline;
-                });
                 return;
             }
         }
@@ -2705,16 +2696,9 @@ impl UniSyncEngine {
                 return;
             }
             Err(_) => {
-                let _ = self.storage.update_team_dispatch_status(
-                    dispatch_id,
-                    TeamDispatchStatus::Expired,
-                    Some("timed out waiting for recipient consent"),
-                    now_unix_ms(),
+                let _ = self.transition_team_dispatch(
+                    dispatch_id, TeamDispatchStatus::Expired, Some("timed out waiting for recipient consent"),
                 );
-                self.update_batch_receipt_device(dispatch_id, |r| {
-                    r.status = TeamDispatchStatus::Expired;
-                    r.error = Some("timed out waiting for recipient consent".into());
-                });
                 return;
             }
         };
@@ -2732,16 +2716,9 @@ impl UniSyncEngine {
                         TeamDispatchItemDecision::Skipped,
                     );
                 }
-                let _ = self.storage.update_team_dispatch_status(
-                    dispatch_id,
-                    TeamDispatchStatus::Declined,
-                    reason.as_deref(),
-                    now_unix_ms(),
+                let _ = self.transition_team_dispatch(
+                    dispatch_id, TeamDispatchStatus::Declined, reason.as_deref(),
                 );
-                self.update_batch_receipt_device(dispatch_id, |r| {
-                    r.status = TeamDispatchStatus::Declined;
-                    r.error = reason;
-                });
                 return;
             }
             TeamConsentDecision::AcceptAll => items.iter().map(|i| i.item_index).collect(),
@@ -2751,15 +2728,9 @@ impl UniSyncEngine {
         };
 
         if accepted_indices.is_empty() {
-            let _ = self.storage.update_team_dispatch_status(
-                dispatch_id,
-                TeamDispatchStatus::Declined,
-                Some("no items accepted"),
-                now_unix_ms(),
+            let _ = self.transition_team_dispatch(
+                dispatch_id, TeamDispatchStatus::Declined, Some("no items accepted"),
             );
-            self.update_batch_receipt_device(dispatch_id, |r| {
-                r.status = TeamDispatchStatus::Declined;
-            });
             return;
         }
 
@@ -2774,20 +2745,19 @@ impl UniSyncEngine {
                 .storage
                 .update_dispatch_item_decision(dispatch_id, item.item_index, dec);
         }
-        let _ = self.storage.update_team_dispatch_status(
-            dispatch_id,
-            TeamDispatchStatus::Streaming,
-            None,
-            now_unix_ms(),
-        );
         let accepted_count = accepted_indices.len() as u32;
-        let _ = self
-            .storage
-            .update_team_dispatch_progress(dispatch_id, accepted_count, 0, now_unix_ms());
-        self.update_batch_receipt_device(dispatch_id, |r| {
-            r.status = TeamDispatchStatus::Streaming;
-            r.accepted_item_count = accepted_count;
-        });
+        if !matches!(
+            self.storage.update_team_dispatch_status(
+                dispatch_id, TeamDispatchStatus::Streaming, None, now_unix_ms(),
+            ),
+            Ok(true)
+        ) || !matches!(
+            self.storage.update_team_dispatch_progress(dispatch_id, accepted_count, 0, now_unix_ms()),
+            Ok(true)
+        ) {
+            return;
+        }
+        self.refresh_team_receipt(dispatch_id);
 
         // Step 4: Send sanitized inline payloads ONLY for accepted items.
         let (payloads, blob_jobs) = {
@@ -2829,6 +2799,9 @@ impl UniSyncEngine {
             (payloads, jobs)
         };
 
+        if cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
         let inline_msg = TeamWireMessage::TeamDispatchInlineBatch {
             dispatch_id,
             payloads,
@@ -2886,15 +2859,15 @@ impl UniSyncEngine {
                 return;
             }
             transferred_bytes = transferred_bytes.saturating_add(slice.size_bytes);
-            let _ = self.storage.update_team_dispatch_progress(
-                dispatch_id,
-                accepted_count,
-                transferred_bytes,
-                now_unix_ms(),
-            );
-            self.update_batch_receipt_device(dispatch_id, |r| {
-                r.transferred_bytes = transferred_bytes.min(r.total_bytes);
-            });
+            if !matches!(
+                self.storage.update_team_dispatch_progress(
+                    dispatch_id, accepted_count, transferred_bytes, now_unix_ms(),
+                ),
+                Ok(true)
+            ) {
+                return;
+            }
+            self.refresh_team_receipt(dispatch_id);
         }
 
         // Step 6: Await recipient's BLAKE3-256 verification receipt (`TeamDispatchCompleteAck`).
@@ -2906,21 +2879,15 @@ impl UniSyncEngine {
                         .mark_dispatch_item_verified(dispatch_id, *idx, digest);
                 }
                 let final_bytes = row.total_bytes.max(transferred_bytes);
-                let _ = self.storage.complete_team_dispatch_verified(
-                    dispatch_id,
-                    ack.verified_items.len() as u32,
-                    final_bytes,
-                    &ack.aggregate_blake3,
-                    now_unix_ms(),
-                );
-                let hex_receipt = hex::encode(ack.aggregate_blake3);
-                self.update_batch_receipt_device(dispatch_id, |r| {
-                    r.status = TeamDispatchStatus::AcceptedVerified;
-                    r.accepted_item_count = ack.verified_items.len() as u32;
-                    r.transferred_bytes = r.total_bytes;
-                    r.blake3_receipt = Some(hex_receipt.clone());
-                    r.error = None;
-                });
+                if matches!(
+                    self.storage.complete_team_dispatch_verified(
+                        dispatch_id, ack.verified_items.len() as u32, final_bytes,
+                        &ack.aggregate_blake3, now_unix_ms(),
+                    ),
+                    Ok(true)
+                ) {
+                    self.refresh_team_receipt(dispatch_id);
+                }
             }
             Ok(Ok(ack)) => {
                 self.fail_outgoing_dispatch(
@@ -3032,47 +2999,44 @@ impl UniSyncEngine {
     }
 
     fn fail_outgoing_dispatch(&self, dispatch_id: DispatchId, reason: &str) {
-        let _ = self.storage.update_team_dispatch_status(
-            dispatch_id,
-            TeamDispatchStatus::Failed,
-            Some(reason),
-            now_unix_ms(),
-        );
-        self.update_batch_receipt_device(dispatch_id, |r| {
-            r.status = TeamDispatchStatus::Failed;
-            r.error = Some(reason.to_string());
-        });
+        let _ = self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Failed, Some(reason));
     }
 
-    fn update_batch_receipt_device(
+    fn transition_team_dispatch(
         &self,
         dispatch_id: DispatchId,
-        mutate: impl FnOnce(&mut TeamDispatchDeviceReceipt),
-    ) {
-        let updated = {
-            let mut receipts = self
-                .team_runtime
-                .batch_receipts
-                .lock()
-                .expect("batch receipts lock");
-            let mut changed = None;
-            for batch in receipts.values_mut() {
-                if let Some(dev) = batch
-                    .device_receipts
-                    .iter_mut()
-                    .find(|d| d.dispatch_id == dispatch_id)
-                {
-                    mutate(dev);
-                    dev.updated_at_ms = now_unix_ms();
-                    changed = Some(batch.clone());
-                    break;
-                }
-            }
-            changed
-        };
-        if let Some(batch) = updated {
-            let _ = self.events.send(EngineEvent::TeamReceiptUpdated(batch));
+        status: TeamDispatchStatus,
+        reason: Option<&str>,
+    ) -> Result<bool, EngineError> {
+        let changed = self.storage.update_team_dispatch_status(
+            dispatch_id, status, reason, now_unix_ms(),
+        )?;
+        if changed {
+            self.refresh_team_receipt(dispatch_id);
         }
+        Ok(changed)
+    }
+
+    fn refresh_team_receipt(&self, dispatch_id: DispatchId) {
+        // Read back the committed row while serializing receipt updates. The
+        // callback that acquired this lock last may have committed first.
+        let mut receipts = self.team_runtime.batch_receipts.lock().expect("batch receipts lock");
+        let Ok(Some(row)) = self.storage.get_team_dispatch(dispatch_id) else {
+            return;
+        };
+        let Some(batch) = row.batch_id.and_then(|id| receipts.get_mut(&id)) else {
+            return;
+        };
+        let Some(dev) = batch.device_receipts.iter_mut().find(|d| d.dispatch_id == dispatch_id) else {
+            return;
+        };
+        dev.status = row.status;
+        dev.accepted_item_count = row.accepted_items;
+        dev.transferred_bytes = row.transferred_bytes.min(dev.total_bytes);
+        dev.blake3_receipt = row.aggregate_blake3.map(hex::encode);
+        dev.error = row.error_reason;
+        dev.updated_at_ms = row.updated_at_ms;
+        let _ = self.events.send(EngineEvent::TeamReceiptUpdated(batch.clone()));
     }
 
     /// Cancels an active or queued outgoing/incoming Team dispatch immediately on both sides.
@@ -3080,7 +3044,11 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         dispatch_id: DispatchId,
     ) -> Result<(), EngineError> {
-        let now = now_unix_ms();
+        if !self.transition_team_dispatch(
+            dispatch_id, TeamDispatchStatus::Cancelled, Some("cancelled by user"),
+        )? {
+            return Err(EngineError::State("Team dispatch is no longer active".into()));
+        }
         let peer_target = {
             let mut out = self
                 .team_runtime
@@ -3105,17 +3073,6 @@ impl UniSyncEngine {
             .lock()
             .expect("incoming collectors lock")
             .remove(&dispatch_id);
-
-        let _ = self.storage.update_team_dispatch_status(
-            dispatch_id,
-            TeamDispatchStatus::Cancelled,
-            Some("cancelled by user"),
-            now,
-        );
-        self.update_batch_receipt_device(dispatch_id, |r| {
-            r.status = TeamDispatchStatus::Cancelled;
-            r.error = Some("cancelled by user".into());
-        });
 
         let cancel_msg = TeamWireMessage::TeamDispatchCancel {
             dispatch_id,
@@ -3285,20 +3242,16 @@ impl UniSyncEngine {
             }
         };
 
-        if accepted_indices.is_empty() {
-            let _ = self.storage.update_team_dispatch_status(
-                dispatch_id,
-                TeamDispatchStatus::Declined,
-                Some("declined by recipient"),
-                now,
-            );
+        let accepted = !accepted_indices.is_empty();
+        let (status, reason) = if accepted {
+            (TeamDispatchStatus::Streaming, None)
         } else {
-            let _ = self.storage.update_team_dispatch_status(
-                dispatch_id,
-                TeamDispatchStatus::Streaming,
-                None,
-                now,
-            );
+            (TeamDispatchStatus::Declined, Some("declined by recipient"))
+        };
+        if !self.storage.update_team_dispatch_status(dispatch_id, status, reason, now)? {
+            return Err(EngineError::State("Team offer is no longer active".into()));
+        }
+        if accepted {
             let summaries: HashMap<u32, TeamOfferItemSummary> = offer
                 .items
                 .into_iter()
@@ -4390,7 +4343,13 @@ impl UniSyncEngine {
                 dispatch_id,
                 reason,
             } => {
-                let now = now_unix_ms();
+                if !matches!(
+                    self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Cancelled, reason.as_deref()),
+                    Ok(true)
+                ) {
+                    let _ = send.finish();
+                    return;
+                }
                 if let Some(st) = self
                     .team_runtime
                     .outgoing_dispatches
@@ -4410,16 +4369,6 @@ impl UniSyncEngine {
                     .lock()
                     .expect("incoming collectors lock")
                     .remove(&dispatch_id);
-                let _ = self.storage.update_team_dispatch_status(
-                    dispatch_id,
-                    TeamDispatchStatus::Cancelled,
-                    reason.as_deref(),
-                    now,
-                );
-                self.update_batch_receipt_device(dispatch_id, |r| {
-                    r.status = TeamDispatchStatus::Cancelled;
-                    r.error = reason;
-                });
                 let _ = send.finish();
             }
             _ => {
@@ -4663,13 +4612,14 @@ impl UniSyncEngine {
         }
 
         let aggregate_blake3 = compute_aggregate_blake3(&verified_items);
-        let _ = self.storage.complete_team_dispatch_verified(
-            dispatch_id,
-            verified_items.len() as u32,
-            total_bytes,
-            &aggregate_blake3,
-            now,
-        );
+        if !matches!(
+            self.storage.complete_team_dispatch_verified(
+                dispatch_id, verified_items.len() as u32, total_bytes, &aggregate_blake3, now,
+            ),
+            Ok(true)
+        ) {
+            return;
+        }
         let ack = TeamWireMessage::TeamDispatchCompleteAck {
             dispatch_id,
             verified_items,

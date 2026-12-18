@@ -1316,6 +1316,8 @@ impl Storage {
         })
     }
 
+    /// Replies can arrive after cancellation, expiry, revocation or completion.
+    /// Check the persisted state in the write itself. A retry has a new ID.
     pub fn update_team_dispatch_status(
         &self,
         dispatch_id: DispatchId,
@@ -1327,7 +1329,10 @@ impl Storage {
             let changed = conn.execute(
                 "UPDATE team_dispatches
                  SET status = ?2, error_reason = ?3, updated_at_ms = ?4
-                 WHERE dispatch_id = ?1",
+                 WHERE dispatch_id = ?1
+                   AND status IN ('offering', 'queued_offline', 'awaiting_consent', 'streaming')
+                   AND (?2 NOT IN ('queued_offline', 'awaiting_consent')
+                        OR status IN ('offering', 'queued_offline'))",
                 params![
                     dispatch_id.0.to_string(),
                     status.as_str(),
@@ -1350,7 +1355,7 @@ impl Storage {
             let changed = conn.execute(
                 "UPDATE team_dispatches
                  SET accepted_items = ?2, transferred_bytes = ?3, updated_at_ms = ?4
-                 WHERE dispatch_id = ?1",
+                 WHERE dispatch_id = ?1 AND status = 'streaming'",
                 params![
                     dispatch_id.0.to_string(),
                     accepted_items as i64,
@@ -1379,7 +1384,7 @@ impl Storage {
                      aggregate_blake3 = ?4,
                      error_reason = NULL,
                      updated_at_ms = ?5
-                 WHERE dispatch_id = ?1",
+                 WHERE dispatch_id = ?1 AND status = 'streaming'",
                 params![
                     dispatch_id.0.to_string(),
                     accepted_items as i64,

@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-12-19
+## [0.11.1] - 2026-12-19
 
 ### Added
 - Android and iOS now have a **Teams** tab. Create or join a team, manage members, review offers in **Team Inbox**, and send clips with **Split & Route**.
@@ -20,6 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Android capture methods moved to **Settings**. The lightning button still captures immediately.
 - Teams asks you to review a clip again if it changes before you send it.
 - Hide the app’s content without changing capture, sync or notification settings.
+
+### Fixed
+- A late response from a teammate can no longer reopen a cancelled transfer or prevent a retry.
 
 ## [0.10.1] - 2026-12-18
 
