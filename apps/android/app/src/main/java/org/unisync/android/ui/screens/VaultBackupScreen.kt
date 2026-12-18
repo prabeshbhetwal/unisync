@@ -1,11 +1,15 @@
 package org.unisync.android.ui.screens
 
+import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Context
+import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
+import android.view.WindowManager
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,12 +49,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncIcons
@@ -59,11 +67,20 @@ import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
+import java.io.Serializable
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 
 private data class VaultImport(val id: String, val file: File, val bytes: Long)
+private data class VaultExport(val file: File, val bytes: Long) : Serializable
 private class BackupNotice(val text: String) : Exception()
+
+private fun File.discardStagedBackup() {
+    Dispatchers.IO.asExecutor().execute { runCatching { delete() } }
+}
+
+private fun backupLocked() = UniSyncBridge.workspace("backup.status").getBoolean("work_safe")
 
 @Composable
 fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
@@ -72,22 +89,31 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val activity = LocalActivity.current
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
+    val engineState by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
+    val ready = engineState == UniSyncForegroundService.EngineState.READY
+    var workSafe by remember(ready) { mutableStateOf<Boolean?>(null) }
+    var retry by remember { mutableStateOf(false) }
     var restoring by rememberSaveable { mutableStateOf(false) }
     // Never put passphrases in saved instance state or the picker intent.
     var passphrase by remember { mutableStateOf("") }
     var repeated by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<VaultImport?>(null) }
-    var pendingExport by rememberSaveable { mutableStateOf<File?>(null) }
+    var pendingExport by rememberSaveable { mutableStateOf<VaultExport?>(null) }
     var confirming by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var success by remember { mutableStateOf<String?>(null) }
     val busy = progress != null || pendingExport != null
 
-    DisposableEffect(Unit) {
+    DisposableEffect(activity) {
+        val window = activity?.window
+        val flag = WindowManager.LayoutParams.FLAG_SECURE
+        val alreadySecure = ((window?.attributes?.flags ?: 0) and flag) != 0
+        if (!alreadySecure) window?.addFlags(flag)
         onDispose {
-            selected?.file?.delete()
-            if (activity?.isChangingConfigurations != true) pendingExport?.delete()
+            if (!alreadySecure) window?.clearFlags(flag)
+            selected?.file?.discardStagedBackup()
+            if (activity?.isChangingConfigurations != true) pendingExport?.file?.discardStagedBackup()
         }
     }
 
@@ -103,6 +129,25 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         actions.rejectFeedback()
     }
 
+    LaunchedEffect(ready, retry) {
+        if (ready) {
+            error = null
+            try {
+                workSafe = withContext(Dispatchers.IO) { backupLocked() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                error = "Couldn’t check vault access."
+            }
+        }
+        if (!ready || workSafe == true) {
+            clearSecret()
+            confirming = false
+            selected?.file?.discardStagedBackup()
+            selected = null
+        }
+    }
+
     fun perform(label: String, fallback: String, block: suspend () -> Unit) {
         progress = label
         error = null
@@ -116,14 +161,13 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 // Provider errors can include user paths. Only show known safe messages.
                 val message = when {
                     failure is BackupNotice -> failure.text
-                    failure.message?.contains("Work Safe") == true ->
-                        "Work Safe is on. Turn it off in Spaces to use a full vault backup."
+                    failure is ActivityNotFoundException -> "Couldn’t open the file picker."
+                    failure.message?.contains("Work Safe") == true -> LOCKED
                     failure.message?.contains("Another backup") == true -> "Another backup is in progress."
                     failure.message?.contains("64 MiB") == true -> BACKUP_LIMIT
-                    failure.message?.contains("Merge interrupted") == true ->
-                        "Merge interrupted. Some clips may have been restored."
                     else -> fallback
                 }
+                if (message == LOCKED) workSafe = true
                 reportFailure(message)
             } finally {
                 progress = null
@@ -137,17 +181,20 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         val encrypted = pendingExport
         pendingExport = null
         if (uri == null) {
-            encrypted?.delete()
+            encrypted?.file?.discardStagedBackup()
         } else if (encrypted == null) {
             reportFailure("Export interrupted. Create a new backup.")
         } else {
             perform("Saving backup…", "Couldn’t save the backup. Discard any incomplete file and try another location.") {
                 try {
-                    val bytes = withContext(Dispatchers.IO) { saveBackup(context, encrypted, uri) }
-                    success = "Encrypted backup saved · ${formatBytes(bytes)}"
+                    withContext(Dispatchers.IO) {
+                        if (backupLocked()) throw BackupNotice(LOCKED)
+                        saveBackup(context, encrypted, uri)
+                    }
+                    success = "Encrypted backup saved · ${formatBytes(encrypted.bytes)}"
                     actions.confirmFeedback()
                 } finally {
-                    encrypted.delete()
+                    encrypted.file.discardStagedBackup()
                 }
             }
         }
@@ -155,7 +202,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val chooseBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             clearSecret()
-            selected?.file?.delete()
+            selected?.file?.discardStagedBackup()
             selected = null
             perform("Reading backup…", "Couldn’t open this file. Choose a UniSync vault backup.") {
                 var copy: VaultImport? = null
@@ -164,7 +211,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     selected = copy
                     copy = null
                 } finally {
-                    copy?.file?.delete()
+                    copy?.file?.discardStagedBackup()
                 }
             }
         }
@@ -176,18 +223,19 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         perform("Encrypting history…", "Couldn’t create a backup. Check available space and try again.") {
             var file: File? = null
             try {
-                withContext(Dispatchers.IO) {
+                val bytes = withContext(Dispatchers.IO) {
                     val result = UniSyncBridge.workspace("backup.export", JSONObject().put("passphrase", secret))
                     file = File(result.getString("path"))
+                    result.getLong("bytes")
                 }
                 val encrypted = checkNotNull(file)
-                pendingExport = encrypted
+                pendingExport = VaultExport(encrypted, bytes)
                 save.launch(encrypted.name)
                 file = null
             } finally {
                 if (file != null) {
                     pendingExport = null
-                    file?.delete()
+                    file?.discardStagedBackup()
                 }
             }
         }
@@ -201,9 +249,13 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         perform("Verifying and merging…", "Couldn’t restore. Check the passphrase and backup file.") {
             val count = withContext(Dispatchers.IO) {
                 val args = JSONObject().put("id", source.id).put("passphrase", secret).put("confirmMerge", true)
-                UniSyncBridge.workspace("backup.restore", args).getInt("imported")
+                val result = UniSyncBridge.workspace("backup.restore", args)
+                if (result.optBoolean("mergeInterrupted")) {
+                    throw BackupNotice("Merge interrupted. Some clips may have been restored.")
+                }
+                result.getInt("imported")
             }
-            source.file.delete()
+            source.file.discardStagedBackup()
             selected = null
             success = when (count) {
                 0 -> "No clips needed to be added or updated."
@@ -214,7 +266,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         }
     }
 
-    if (confirming) {
+    if (confirming && ready && workSafe == false) {
         AlertDialog(
             onDismissRequest = { confirming = false },
             title = { Text("Merge backup into this vault?") },
@@ -231,6 +283,18 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         modifier.imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (!ready || workSafe != false) {
+            when {
+                !ready -> Text("Wait for the vault to open before backing up or restoring.")
+                workSafe == true -> Text(LOCKED)
+                error != null -> {
+                    Text(error.orEmpty(), color = c.status.danger.fg)
+                    TextButton(onClick = { retry = !retry }) { Text("Try again") }
+                }
+                else -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            return@Column
+        }
         SegmentedControl(
             options = listOf(false, true),
             selected = restoring,
@@ -238,7 +302,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             onSelect = { next ->
                 if (!busy && next != restoring) {
                     clearSecret()
-                    selected?.file?.delete()
+                    selected?.file?.discardStagedBackup()
                     selected = null
                     error = null
                     success = null
@@ -283,7 +347,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     val hint = when {
                         tooLong -> "Use a passphrase of up to 4096 bytes."
                         mismatch -> "Passphrases don’t match."
-                        !restoring -> "Use a strong passphrase and keep it safe. UniSync can’t recover it."
+                        !restoring -> "Use several unrelated words or a password manager. UniSync can’t recover a lost passphrase."
                         else -> null
                     }
                     if (hint != null) Text(
@@ -336,6 +400,7 @@ private fun BackupPassphraseField(label: String, text: String, enabled: Boolean,
 }
 
 private const val BACKUP_LIMIT = "This backup exceeds the 64 MiB mobile limit. Use UniSync desktop."
+private const val LOCKED = "Work Safe is on. Turn it off in Spaces to use a full vault backup."
 
 private fun pickerResolver(context: Context, uri: Uri): ContentResolver {
     require(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrEmpty())
@@ -380,20 +445,60 @@ private fun stageBackup(context: Context, uri: Uri): VaultImport {
     }
 }
 
-private fun saveBackup(context: Context, encrypted: File, uri: Uri): Long {
+private const val NEW_DOCUMENT = "Choose a new, empty file in a writable location."
+
+private fun saveBackup(context: Context, encrypted: VaultExport, uri: Uri) {
     val resolver = pickerResolver(context, uri)
-    val expected = encrypted.length()
-    require(expected >= 64)
-    // "rw" avoids truncating a pre-existing document before we can check it.
-    val fd = checkNotNull(resolver.openFileDescriptor(uri, "rw"))
-    ParcelFileDescriptor.AutoCloseOutputStream(fd).use { output ->
-        val stat = Os.fstat(fd.fileDescriptor)
-        if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_size != 0L) {
-            throw BackupNotice("Choose a new, empty file in a writable location.")
+    val expected = encrypted.bytes
+    require(expected in 64L..(64L * 1024 * 1024))
+    // Only called with a fresh CreateDocument result. A provider may truncate
+    // on opening "w", so never use that mode for a non-empty or unknown size.
+    val reported = try {
+        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (index >= 0 && cursor.moveToFirst() && cursor.getType(index) == Cursor.FIELD_TYPE_INTEGER) {
+                cursor.getLong(index)
+            } else null
         }
-        encrypted.inputStream().use { input -> check(input.copyTo(output) == expected) }
-        output.flush()
-        check(Os.fstat(fd.fileDescriptor).st_size == expected)
+    } catch (_: RuntimeException) {
+        null
     }
-    return expected
+    if (reported != null && reported > 0) throw BackupNotice(NEW_DOCUMENT)
+    encrypted.file.inputStream().use { input ->
+        check(input.channel.size() == expected)
+        // Prefer checking the opened descriptor before any write. Stream-only
+        // providers can reject read/write access.
+        val readWrite = try {
+            resolver.openFileDescriptor(uri, "rw")
+        } catch (failure: Exception) {
+            if (failure !is IOException && failure !is SecurityException &&
+                failure !is UnsupportedOperationException && failure !is IllegalArgumentException
+            ) throw failure
+            null
+        }
+        val fd = readWrite ?: run {
+            if (reported != 0L) throw BackupNotice(NEW_DOCUMENT)
+            checkNotNull(resolver.openFileDescriptor(uri, "w"))
+        }
+        ParcelFileDescriptor.AutoCloseOutputStream(fd).use { output ->
+            try {
+                val stat = Os.fstat(fd.fileDescriptor)
+                val regular = OsConstants.S_ISREG(stat.st_mode)
+                val stream = OsConstants.S_ISFIFO(stat.st_mode) || OsConstants.S_ISSOCK(stat.st_mode)
+                val empty = if (regular) stat.st_size == 0L else stream && reported == 0L
+                if (!empty) throw BackupNotice(NEW_DOCUMENT)
+                check(input.copyTo(output, 64 * 1024) == expected)
+                output.flush()
+                if (regular) {
+                    Os.fsync(fd.fileDescriptor)
+                    check(Os.fstat(fd.fileDescriptor).st_size == expected)
+                } else if (fd.canDetectErrors()) {
+                    fd.checkError()
+                }
+            } catch (failure: Exception) {
+                runCatching { fd.closeWithError("Backup export interrupted") }
+                throw failure
+            }
+        }
+    }
 }

@@ -33,6 +33,11 @@ pub(crate) async fn handle(
     op: &str,
     mut args: Value,
 ) -> Result<Value, String> {
+    // A picker can outlive the screen or return after Work Safe is enabled.
+    // Checking this flag must not create files or wait for another export.
+    if op == "status" {
+        return Ok(json!({"work_safe": engine.get_spaces_state().work_safe}));
+    }
     let secret = match args.get_mut("passphrase").map(Value::take) {
         Some(Value::String(secret)) => Zeroizing::new(secret),
         _ => Zeroizing::default(),
@@ -69,13 +74,18 @@ fn staging_dir(engine: &Arc<UniSyncEngine>) -> Result<PathBuf, &'static str> {
             .ok_or(STORAGE)?
             .join("vault-backup-staging")
     };
-    fs::create_dir_all(&root).map_err(|_| STORAGE)?;
+    prepare_directory(&root)?;
+    Ok(root)
+}
+
+fn prepare_directory(root: &Path) -> Result<(), &'static str> {
+    fs::create_dir_all(root).map_err(|_| STORAGE)?;
     if !root.symlink_metadata().map_err(|_| STORAGE)?.is_dir() {
         return Err(STORAGE);
     }
     // Native views normally delete their files immediately. Reap interrupted
     // picker sessions after a crash without disturbing another active window.
-    for entry in fs::read_dir(&root).map_err(|_| STORAGE)?.flatten() {
+    for entry in fs::read_dir(root).map_err(|_| STORAGE)?.flatten() {
         if entry.file_type().is_ok_and(|t| t.is_file())
             && entry.path().extension().is_some_and(|s| s == "unisync")
             && entry
@@ -88,7 +98,7 @@ fn staging_dir(engine: &Arc<UniSyncEngine>) -> Result<PathBuf, &'static str> {
             let _ = fs::remove_file(entry.path());
         }
     }
-    Ok(root)
+    Ok(())
 }
 
 fn staged_path(dir: &Path, id: Uuid) -> PathBuf {
@@ -116,7 +126,7 @@ fn run(
     }
     match op {
         "export" => {
-            check_export_size(engine)?;
+            check_export_size(engine, MAX_BYTES)?;
             let sealed = engine
                 .export_backup(passphrase)
                 .map_err(|_| "Could not encrypt the vault.")?;
@@ -147,61 +157,72 @@ fn run(
             if engine.get_spaces_state().work_safe {
                 return Err(LOCKED);
             }
-            let imported = engine
-                .import_backup(&sealed, passphrase)
-                .map_err(|_| "Merge interrupted. Some clips may have been restored.")?;
-            Ok(json!({"imported": imported}))
+            // A failed merge can still have changed history. Returning an explicit
+            // outcome lets the Android bridge invalidate its feed in both cases.
+            match engine.import_backup(&sealed, passphrase) {
+                Ok(imported) => Ok(json!({"imported": imported})),
+                Err(_) => Ok(json!({"mergeInterrupted": true})),
+            }
         }
         _ => Err("Unknown backup operation."),
     }
 }
 
-// Avoid asking the in-memory engine to collect an oversized local blob cache.
-// Page through metadata only. The engine remains the sole archive producer.
-fn check_export_size(engine: &UniSyncEngine) -> Result<(), &'static str> {
+// Match export_backup's hash deduplication and cache-only collection. A folder's
+// primary digest can represent many GiB on a peer with no local payload at all.
+fn check_export_size(engine: &UniSyncEngine, limit: u64) -> Result<(), &'static str> {
     let filter = ShelfSearchFilter {
         limit: 64,
         ..Default::default()
     };
     let mut cursor = None;
     let mut seen = HashSet::new();
-    let mut bytes = 0u64;
+    let mut manifests = HashSet::new();
+    let mut remaining = limit;
     loop {
         let page = engine
             .storage()
             .search_items_page(&filter, cursor.as_ref(), false)
             .map_err(|_| STORAGE)?;
         for item in page.items {
-            let spilled = item
-                .representations
-                .iter()
-                .any(|r| r.mime_type == SPILLED_MANIFEST_MIME);
             for rep in &item.representations {
                 if let Some(inline) = &rep.inline_data {
-                    bytes = bytes.saturating_add(inline.len() as u64);
+                    remaining = remaining
+                        .checked_sub(inline.len() as u64)
+                        .ok_or(TOO_LARGE)?;
                 }
                 let Some(blob) = &rep.blob_ref else { continue };
                 if let Some(thumbnail) = &blob.thumbnail_bytes {
-                    bytes = bytes.saturating_add(thumbnail.len() as u64);
+                    remaining = remaining
+                        .checked_sub(thumbnail.len() as u64)
+                        .ok_or(TOO_LARGE)?;
                 }
-                // A spilled bundle's primary hash is a manifest digest. Budget
-                // its file bytes once, even if the children are not all cached.
-                if seen.insert(blob.blob_hash)
-                    && (spilled || engine.blob_store().has_blob(&blob.blob_hash))
+                let mut account = |hash, size| -> Result<(), &'static str> {
+                    if seen.insert(hash) && engine.blob_store().has_blob(&hash) {
+                        remaining = remaining.checked_sub(size).ok_or(TOO_LARGE)?;
+                    }
+                    Ok(())
+                };
+                account(blob.blob_hash, blob.total_size_bytes)?;
+                let mut children = Vec::new();
+                if rep.mime_type == SPILLED_MANIFEST_MIME
+                    && engine.blob_store().has_blob(&blob.blob_hash)
+                    && manifests.insert(blob.blob_hash)
                 {
-                    bytes = bytes.saturating_add(blob.total_size_bytes);
+                    if blob.total_size_bytes > MAX_MANIFEST_BYTES {
+                        return Err(TOO_LARGE);
+                    }
+                    let raw = engine
+                        .read_local_blob(blob.blob_hash, blob.total_size_bytes)
+                        .map_err(|_| INVALID)?
+                        .ok_or(INVALID)?;
+                    children = decode_manifest(&raw)?;
                 }
-                for entry in &blob.file_manifest {
-                    if !entry.is_dir
-                        && seen.insert(entry.blake3)
-                        && engine.blob_store().has_blob(&entry.blake3)
-                    {
-                        bytes = bytes.saturating_add(entry.size_bytes);
+                for entry in blob.file_manifest.iter().chain(&children) {
+                    if !entry.is_dir {
+                        account(entry.blake3, entry.size_bytes)?;
                     }
                 }
-            }
-            if bytes > MAX_BYTES {
-                return Err(TOO_LARGE);
             }
         }
         cursor = page.next_cursor;
@@ -209,6 +230,14 @@ fn check_export_size(engine: &UniSyncEngine) -> Result<(), &'static str> {
             return Ok(());
         }
     }
+}
+
+fn decode_manifest(bytes: &[u8]) -> Result<Vec<FileEntry>, &'static str> {
+    let entries: Vec<FileEntry> = ciborium::from_reader(bytes).map_err(|_| INVALID)?;
+    for entry in &entries {
+        validate_relative_path(&entry.relative_path).map_err(|_| INVALID)?;
+    }
+    Ok(entries)
 }
 
 fn write_new(path: &Path, sealed: &[u8]) -> Result<(), &'static str> {
@@ -297,10 +326,7 @@ fn validate_archive(engine: &UniSyncEngine, archive: &BackupArchive) -> Result<(
                 return Err(INVALID);
             }
             if checked.insert(descriptor.blob_hash) {
-                let entries: Vec<FileEntry> = ciborium::from_reader(bytes).map_err(|_| INVALID)?;
-                for entry in entries {
-                    validate_relative_path(&entry.relative_path).map_err(|_| INVALID)?;
-                }
+                decode_manifest(bytes)?;
             }
         }
     }
@@ -333,6 +359,40 @@ mod tests {
         assert_eq!(read_sealed(&path), Err(TOO_LARGE));
     }
 
+    #[test]
+    fn staging_reaps_only_stale_archives_and_refuses_symlinks() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("staging");
+        prepare_directory(&root).unwrap();
+        let old = staged_path(&root, Uuid::new_v4());
+        let fresh = staged_path(&root, Uuid::new_v4());
+        let unrelated = root.join("other.bin");
+        for path in [&old, &unrelated] {
+            File::create(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(90_000))
+                .unwrap();
+        }
+        write_new(&fresh, BACKUP_MAGIC).unwrap();
+        prepare_directory(&root).unwrap();
+        assert!(!old.exists());
+        assert!(fresh.exists() && unrelated.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("linked");
+            symlink(&root, &link).unwrap();
+            assert_eq!(prepare_directory(&link), Err(STORAGE));
+            let mut fake = [0u8; 64];
+            fake[..8].copy_from_slice(BACKUP_MAGIC);
+            fs::write(&unrelated, fake).unwrap();
+            symlink(&unrelated, &old).unwrap();
+            assert_eq!(read_sealed(&old), Err(INVALID));
+            assert!(write_new(&old, BACKUP_MAGIC).is_err());
+            assert_eq!(fs::read(unrelated).unwrap(), fake);
+        }
+    }
+
     async fn engine(dir: &Path) -> Arc<UniSyncEngine> {
         let mut cfg =
             EngineConfig::default_for(dir.to_owned(), "Backup test".into(), PlatformKind::Linux);
@@ -341,6 +401,70 @@ mod tests {
         cfg.enable_iroh = false;
         cfg.enable_clipboard_download_worker = false;
         UniSyncEngine::start(cfg).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn spilled_export_counts_only_cached_manifest_and_unique_local_children() {
+        let dir = tempdir().unwrap();
+        let src = engine(&dir.path().join("source")).await;
+        let dst = engine(&dir.path().join("destination")).await;
+        let source = dir.path().join("child.txt");
+        let payload = b"synthetic child";
+        fs::write(&source, payload).unwrap();
+        let mut item = src
+            .capture_manual_files(vec![source], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let child = item.representations[0]
+            .blob_ref
+            .as_ref()
+            .unwrap()
+            .file_manifest[0]
+            .clone();
+        let mut duplicate = child.clone();
+        duplicate.relative_path = "second.txt".into();
+        let mut remote = child.clone();
+        remote.relative_path = "uncached.bin".into();
+        remote.blake3 = [23; 32];
+        remote.size_bytes = MAX_BYTES + 1;
+        let total = remote.size_bytes + 2 * child.size_bytes;
+        let mut raw = Vec::new();
+        ciborium::into_writer(&[child.clone(), duplicate, remote], &mut raw).unwrap();
+        let hash = src.blob_store().put_bytes(&raw).unwrap();
+        let len = raw.len() as u64;
+        item.total_size_bytes = total;
+        item.content_hash = [42; 32];
+        let primary = &mut item.representations[0];
+        primary.size_bytes = total;
+        let folder = primary.blob_ref.as_mut().unwrap();
+        folder.total_size_bytes = total;
+        folder.blob_hash = item.content_hash;
+        folder.file_manifest.clear();
+        let mut manifest = primary.clone();
+        manifest.mime_type = SPILLED_MANIFEST_MIME.into();
+        manifest.size_bytes = len;
+        let descriptor = manifest.blob_ref.as_mut().unwrap();
+        descriptor.blob_hash = hash;
+        descriptor.total_size_bytes = len;
+        descriptor.file_name = Some("manifest.cbor".into());
+        item.representations.push(manifest);
+        dst.storage()
+            .insert_or_merge_paste(&item, &[], false)
+            .unwrap();
+
+        assert_eq!(check_export_size(&dst, 0), Ok(()));
+        assert_eq!(dst.blob_store().put_bytes(&raw).unwrap(), hash);
+        assert_eq!(check_export_size(&dst, len), Ok(()));
+        assert_eq!(check_export_size(&dst, len - 1), Err(TOO_LARGE));
+        assert_eq!(dst.blob_store().put_bytes(payload).unwrap(), child.blake3);
+        assert_eq!(check_export_size(&dst, len + child.size_bytes), Ok(()));
+        assert_eq!(
+            check_export_size(&dst, len + child.size_bytes - 1),
+            Err(TOO_LARGE)
+        );
+        src.shutdown();
+        dst.shutdown();
     }
 
     #[tokio::test]
@@ -383,6 +507,14 @@ mod tests {
         let malicious = json!({"id": "../source/identity.vault", "confirmMerge": true});
         assert_eq!(run(&dst, root, "restore", &malicious, secret), Err(INVALID));
         let args = json!({"id":stage["id"], "confirmMerge":true});
+        dst.set_work_safe(true).unwrap();
+        assert_eq!(
+            handle(dst.clone(), "status", json!({})).await.unwrap()["work_safe"],
+            true
+        );
+        assert_eq!(run(&dst, root, "prepare", &json!({}), ""), Err(LOCKED));
+        assert_eq!(run(&dst, root, "restore", &args, secret), Err(LOCKED));
+        dst.set_work_safe(false).unwrap();
         assert!(run(&dst, root, "restore", &args, secret.trim()).is_err());
         assert!(dst.storage().get_item(record.id).unwrap().is_none());
         assert_eq!(
