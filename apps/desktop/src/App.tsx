@@ -2205,7 +2205,7 @@ export default function App() {
                           {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
                             <div className="ocr-lens-box">
                               <span className="caps" style={{ color: "var(--sig-em)" }}>Interactive OCR Lens</span>
-                              <span className="mono" style={{ fontSize: 10.5, color: "#F3F5FA", lineHeight: 1.45, overflowY: "auto" }}>
+                              <span className="mono ocr-lens-text" tabIndex={0}>
                                 {ocrLiveText ?? selectedItem.ocr_text}
                               </span>
                               <div style={{ display: "flex", gap: 5, marginTop: 4 }}>

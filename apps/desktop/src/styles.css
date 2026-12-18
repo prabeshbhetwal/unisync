@@ -1375,22 +1375,35 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: center;
-  max-height: 240px;
+  height: clamp(156px, 34vh, 420px);
 }
 .detail-image-frame img {
   max-width: 100%;
-  max-height: 240px;
+  max-height: 100%;
   object-fit: contain;
   display: block;
 }
 .ocr-lens-box {
+  position: absolute;
+  inset: 8px;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 4px;
   padding: 9px 11px;
   border-radius: 10px;
-  background: var(--sig-iris-sub);
+  background: var(--surface-elev);
   border: 1px solid var(--sig-iris-bdr);
   color: var(--ink-1);
   font-size: 11px;
   line-height: 1.5;
+}
+.ocr-lens-box .ocr-lens-text {
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: 12px;
+  color: var(--ink-1);
 }
 .inline-edit-textarea {
   width: 100%;

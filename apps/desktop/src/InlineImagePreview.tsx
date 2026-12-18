@@ -126,7 +126,7 @@ function SelectedImage({ item, onKeepOffline, children }: PreviewProps) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <div className="detail-image-frame" style={{ height: 156 }}>
+      <div className="detail-image-frame">
         {typeof viewer === "object" ? (
           <img
             src={viewer.image}
